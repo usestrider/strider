@@ -1249,6 +1249,17 @@ and visibility filters count the element as hidden. Opacity alone does not make 
   for CSS visibility and missing boxes; and limiting the exception to pointer actions, which would leave transparent
   text fields unusable by fill despite being enabled and editable.
 
+**Focus and scrolling don't wait for a visible element.** `focus`, `press`, and `pressSequentially` check only not
+inert by default, and `scrollIntoView` only stability, as Playwright's do: a zero-height `tabindex` sentinel focuses,
+and a `visibility: hidden` or zero-height anchor scrolls. Scrolling still needs a layout box, so `scrollIntoView` waits
+with `NotVisible` while its element has none (`display: none`), whatever its checks; a `display: contents` element
+passes when content it shows has one, though, unlike Playwright, Strider doesn't scroll to that content.
+`checks: { visible: true }` opts back in.
+
+- **Rejected:** waiting for visibility by default, which made a zero-size focusable element or a hidden scroll target
+  time out where the browser can act on it; and dropping the wait for a box as well, which would report a scroll of a
+  `display: none` element as done.
+
 ## Local upload transport follows launch and attach
 
 A connection records only whether Strider launched or attached to the browser. Launched `FileInput.local`
@@ -1519,7 +1530,7 @@ or normal source termination ends input and allows `Deadline.DefaultBudget`, as 
 acquired, on the browser clock to finish a started writer, even while the caller scope stays open. The finish stays
 bounded because scope close waits for the writer; a fixed five seconds is rejected because what is left to encode
 at the end depends on the machine's load, not on Strider, and a limit only while input is read is rejected because
-the writer's progress after input ends is not visible. An empty recording fails promptly without starting a writer; source failures
+the writer's progress after input ends is not visible. A recording that ends before its first image while its source is live gets one, a Chromium screenshot or WebKit's capture in flight, within the same budget and stamped no later than the stop time, so a static page or a short recording still writes a file that runs from start to stop; failing at once is rejected because whether a frame has arrived is a race the caller can't control. A source that ended before any image fails without starting a writer; source failures
 retain their errors. A failed or unfinished writer fails
 `file` with `BackendFailure`. Native traces select video when available. Rejected: adding the writer to the
 capability's requirement channel, which would require Firefox callers to provide an unused service; naming the
@@ -1693,6 +1704,10 @@ Virtual authenticators use native Chromium WebAuthn and belong to one page's sco
 ## Shared snapshot and role-filter states
 
 Snapshots and role filters use the same pressed, expanded, and selected readers, with positive snapshot markers only for exactly true, and `pressed=mixed` for a mixed pressed state. Preserve the documented query defaults and ASCII case-insensitive keywords without trimming, rather than introducing browser-dependent accessibility error handling or new malformed-token defaults. Native option selection and details open state take precedence over ARIA; open ordinary details is a native exception to snapshot role gating, without admitting group expanded filters or adding summary semantics. Reject independent attribute-only snapshot parsing because it contradicts query results, and reject copying browser accessibility trees because their native/ARIA conflict resolution can differ from Strider's existing native-property query contract.
+
+## Snapshot depth keeps a sole text child
+
+A snapshot's `depth` counts text runs as nodes, but a node at the last level keeps its children when they are exactly one text run, and drops them otherwise. This matches Playwright, and it keeps the leaf text of a list item or paragraph at the limit, which otherwise came back blank while a button or heading kept its label as its name. Rejected: counting every text run as a level with no exception, which loses that text; and never counting a node's own text against `depth`, which is broader than Playwright and would keep text beside dropped elements.
 
 ## A ref names a locator by generating one in its page
 

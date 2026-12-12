@@ -305,7 +305,7 @@ describe("Shared video lifetime", () => {
       assert.strictEqual(writes, 0)
     }))
 
-  it.effect("releases an acquisition closed before its first image", () =>
+  it.effect("fails an acquisition closed before its first image once the finish budget passes", () =>
     Effect.gen(function*() {
       let released = false
       let writes = 0
@@ -321,11 +321,263 @@ describe("Shared video lifetime", () => {
         }),
         { write: (_, destination) => Effect.sync(() => writes++).pipe(Effect.as(destination.path)) },
         "/tmp"
-      ).pipe(Scope.provide(scope))
+      ).pipe(Scope.provide(scope), Deadline.withDefaultBudget("20 millis"))
       yield* Scope.close(scope, Exit.void)
-      assert.match((yield* Effect.flip(file)).message, /before receiving a frame/)
+      assert.match((yield* Effect.flip(file)).message, /before receiving a frame, and none arrived within 20ms/)
       assert.isTrue(released)
       assert.strictEqual(writes, 0)
+    }))
+
+  it.effect("writes the source's still when a live source sent no image before it is closed", () =>
+    Effect.gen(function*() {
+      const written: Array<VideoWriter.Frame> = []
+      let stills = 0
+      let now = 0
+      const scope = yield* Scope.make()
+      const file = yield* Video.record(
+        Effect.succeed({
+          frames: Stream.never,
+          ended: Effect.never,
+          still: Effect.sync(() => {
+            stills++
+            return { ...frame, at: now, format: "jpeg" as const }
+          })
+        }),
+        {
+          write: (frames, destination) =>
+            frames.pipe(
+              Stream.runForEach((frame) => Effect.sync(() => written.push(frame))),
+              Effect.as(destination.path)
+            )
+        },
+        "/tmp"
+      ).pipe(
+        Scope.provide(scope),
+        Effect.provideService(BrowserClock.CurrentClock, {
+          now: () => now as ReturnType<BrowserClock.BrowserClock["now"]>,
+          sleep: () => Effect.never
+        })
+      )
+      now = 300e6
+      yield* Scope.close(scope, Exit.void)
+      assert.match(yield* file, /^\/tmp\/strider-.*\.webm$/)
+      assert.strictEqual(stills, 1)
+      // The still from the start, at its capture, and again at the stop time
+      assert.deepStrictEqual(written.map((frame) => [frame.at, frame.format]), [[0, "jpeg"], [300e6, "jpeg"], [
+        300e6,
+        "jpeg"
+      ]])
+    }))
+
+  for (const kind of ["still", "polled"] as const) {
+    it.effect(`ends at scope close when the first ${kind} image completes later`, () =>
+      Effect.gen(function*() {
+        const clock = BrowserClock.fromClock(yield* Clock.Clock)
+        const capture = yield* Deferred.make<VideoWriter.Frame>()
+        const closing = yield* Deferred.make<void>()
+        const written: Array<number> = []
+        const scope = yield* Scope.make()
+        const file = yield* Video.record(
+          Effect.succeed({
+            frames: kind === "polled"
+              ? Stream.concat(
+                Stream.fromEffect(
+                  Deferred.await(capture).pipe(
+                    Effect.map((frame) => ({ frame, take: Effect.void }))
+                  )
+                ),
+                Stream.never
+              )
+              : Stream.never,
+            ended: Effect.never,
+            ...(kind === "still" ? { still: Deferred.await(capture) } : {})
+          }),
+          {
+            write: (frames, destination) =>
+              frames.pipe(
+                Stream.runForEach((frame) => Effect.sync(() => written.push(frame.at))),
+                Effect.as(destination.path)
+              )
+          },
+          "/tmp"
+        ).pipe(
+          Scope.provide(scope),
+          Effect.provideService(BrowserClock.CurrentClock, {
+            ...clock,
+            sleep: (millis) => Deferred.succeed(closing, undefined).pipe(Effect.andThen(clock.sleep(millis)))
+          })
+        )
+        yield* TestClock.adjust("300 millis")
+        const close = yield* Effect.forkChild(Scope.close(scope, Exit.void))
+        yield* Deferred.await(closing)
+        yield* TestClock.adjust("2 seconds")
+        yield* Deferred.succeed(capture, { ...frame, at: clock.now() })
+        yield* Fiber.join(close)
+        yield* file
+        assert.strictEqual(written[0], 0)
+        assert.strictEqual(written[written.length - 1], 300e6, "capture latency must not extend the recording")
+        assert.isTrue(written.every((at) => at <= 300e6), "no image is stamped past stop")
+      }))
+  }
+
+  it.effect("keeps the empty-source error when the source ends during the first still", () =>
+    Effect.gen(function*() {
+      const capturing = yield* Deferred.make<void>()
+      const ended = yield* Deferred.make<void>()
+      let released = false
+      const scope = yield* Scope.make()
+      const file = yield* Video.record(
+        Effect.succeed({
+          frames: Stream.never,
+          ended: Deferred.await(ended),
+          still: Deferred.succeed(capturing, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.ensuring(Effect.sync(() => {
+              released = true
+            }))
+          )
+        }),
+        { write: () => Effect.die("must not start") },
+        "/tmp"
+      ).pipe(Scope.provide(scope))
+      const close = yield* Effect.forkChild(Scope.close(scope, Exit.void))
+      yield* Deferred.await(capturing)
+      yield* Deferred.succeed(ended, undefined)
+      yield* Fiber.join(close)
+      assert.match((yield* Effect.flip(file)).message, /ended before receiving a frame; no writer was started/)
+      assert.isTrue(released)
+    }))
+
+  it.effect("finishes with an arriving frame and cancels the pending still even when close is interrupted", () =>
+    Effect.gen(function*() {
+      const capturing = yield* Deferred.make<void>()
+      const arriving = yield* Deferred.make<Video.Delivery>()
+      const written: Array<VideoWriter.Frame> = []
+      let released = false
+      let taken = 0
+      const scope = yield* Scope.make()
+      const file = yield* Video.record(
+        Effect.succeed({
+          frames: Stream.concat(Stream.fromEffect(Deferred.await(arriving)), Stream.never),
+          ended: Effect.never,
+          still: Deferred.succeed(capturing, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.ensuring(Effect.sync(() => {
+              released = true
+            }))
+          )
+        }),
+        {
+          write: (frames, destination) =>
+            frames.pipe(
+              Stream.runForEach((frame) => Effect.sync(() => written.push(frame))),
+              Effect.as(destination.path)
+            )
+        },
+        "/tmp"
+      ).pipe(Scope.provide(scope))
+      const close = yield* Effect.forkChild(Scope.close(scope, Exit.void))
+      yield* Deferred.await(capturing)
+      const interrupt = yield* Effect.forkChild(Fiber.interrupt(close))
+      yield* Deferred.succeed(arriving, {
+        frame,
+        take: Effect.sync(() => {
+          taken++
+        })
+      })
+      yield* Fiber.join(interrupt)
+      yield* file
+      assert.isTrue(released)
+      assert.strictEqual(taken, 1)
+      assert.isTrue(written.every((written) => written.data === frame.data))
+    }))
+
+  it.effect("keeps a failed first still's own error", () =>
+    Effect.gen(function*() {
+      const failure = new Adapter.AdapterError({
+        reason: new Reason.BackendFailure({
+          kind: "Rejected",
+          method: "Page.captureScreenshot",
+          hint: "capture failed"
+        })
+      })
+      const scope = yield* Scope.make()
+      const file = yield* Video.record(
+        Effect.succeed({
+          frames: Stream.never,
+          ended: Effect.never,
+          still: Effect.fail(failure)
+        }),
+        { write: () => Effect.die("must not start") },
+        "/tmp"
+      ).pipe(Scope.provide(scope))
+      yield* Scope.close(scope, Exit.void)
+      assert.strictEqual(yield* Effect.flip(file), failure)
+    }))
+
+  it.effect("takes no still from a source that sent an image", () =>
+    Effect.gen(function*() {
+      let stills = 0
+      const delivered = yield* Deferred.make<void>()
+      const scope = yield* Scope.make()
+      const file = yield* Video.record(
+        Effect.succeed({
+          frames: Stream.concat(Stream.make(image), Stream.never),
+          ended: Effect.never,
+          still: Effect.sync(() => {
+            stills++
+            return frame
+          })
+        }),
+        {
+          write: (frames, destination) =>
+            frames.pipe(
+              Stream.runForEach(() => Deferred.succeed(delivered, undefined)),
+              Effect.as(destination.path)
+            )
+        },
+        "/tmp"
+      ).pipe(Scope.provide(scope))
+      yield* Deferred.await(delivered)
+      yield* Scope.close(scope, Exit.void)
+      yield* file
+      assert.strictEqual(stills, 0)
+    }))
+
+  it.effect("writes the image in flight when a live source is closed before its first image", () =>
+    Effect.gen(function*() {
+      const gate = yield* Deferred.make<void>()
+      const written: Array<number> = []
+      let closing = false
+      const scope = yield* Scope.make()
+      const file = yield* Video.record(
+        Effect.succeed({
+          frames: Stream.fromEffect(Deferred.await(gate).pipe(Effect.as({ ...image, at: 10e9 }))),
+          ended: Effect.never
+        }),
+        {
+          write: (frames, destination) =>
+            frames.pipe(
+              Stream.runForEach((frame) => Effect.sync(() => written.push(frame.at))),
+              Effect.as(destination.path)
+            )
+        },
+        "/tmp"
+      ).pipe(
+        Scope.provide(scope),
+        Effect.provideService(BrowserClock.CurrentClock, {
+          // The recording reads the clock as it is told to end: the capture in flight completes only then.
+          now: () => {
+            if (closing) Deferred.doneUnsafe(gate, Effect.void)
+            return 10e9 as ReturnType<BrowserClock.BrowserClock["now"]>
+          },
+          sleep: () => Effect.never
+        })
+      )
+      closing = true
+      yield* Scope.close(scope, Exit.void)
+      assert.match(yield* file, /^\/tmp\/strider-.*\.webm$/)
+      assert.strictEqual(written[0], 0)
     }))
 
   it.effect("retains capture failures and releases their source", () =>

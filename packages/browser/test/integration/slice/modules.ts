@@ -517,6 +517,35 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      it.effect(
+        "reports no file chooser for a picker no input element backs, and the page's picker is rejected",
+        () =>
+          Effect.gen(function*() {
+            // showOpenFilePicker is Chromium's alone of the three
+            if (name !== "Chromium") return
+            const { url } = yield* fixture(() =>
+              `${
+                button(
+                  "Pick",
+                  "const out = document.getElementById('out'); out.textContent = 'pending'; showOpenFilePicker().then(() => { out.textContent = 'settled: resolved' }, (error) => { out.textContent = 'settled: rejected ' + error.name + ': ' + error.message })"
+                )
+              }<p id="out">nothing yet</p>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+              const choosers = yield* FileChooser.next(page).pipe(Deadline.within("1 second"))
+              yield* page.getByRole("button", { name: "Pick" }).click()
+              const error = yield* Effect.flip(choosers)
+              assert(Deadline.isTimeout(error), String(error))
+              // Chromium rejects the picker itself while it intercepts choosers
+              yield* page.getByText("settled: rejected AbortError").pipe(Expect.toBeVisible)
+            }))
+          }),
+        timeout
+      )
+
       // ── PageNavigation and PageLifecycle on a context ──
 
       it.effect(
