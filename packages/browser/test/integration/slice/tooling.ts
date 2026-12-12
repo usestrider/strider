@@ -182,14 +182,20 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
         )
       }
 
-      it.effect("clears a single file input through a chooser given no files", () =>
-        Effect.gen(function*() {
-          if (!(yield* supports("fileChooser"))) return
-          const url = yield* fixture(`<input type="file" id="file" aria-label="File"><button>Choose</button>
-<p id="out">none</p><script>
+      it.effect(
+        "clears a single file input through a chooser given no files or told to clear, and cancels keeping it",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("fileChooser"))) return
+            const url = yield* fixture(`<input type="file" id="file" aria-label="File"><button>Choose</button>
+<button>Inspect</button><p id="out">none</p><p id="selected">none</p><script>
   const input = document.getElementById("file")
   const events = []
-  document.querySelector("button").onclick = () => input.click()
+  const [choose, inspect] = document.querySelectorAll("button")
+  choose.onclick = () => input.click()
+  inspect.onclick = () => {
+    document.getElementById("selected").textContent = [...input.files].map((file) => file.name).join("|")
+  }
   for (const type of ["input", "change"]) {
     input.addEventListener(type, () => {
       events.push(type)
@@ -197,18 +203,36 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
     })
   }
 </script>`)
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* SharedContext.newPage
-            yield* page.goto(url, { waitUntil: "load" })
-            const out = page.locator("#out")
-            yield* page.getByLabel("File").setInputFiles(made[0]!)
-            yield* out.pipe(Expect.toHaveText("1:input,change"))
-            const clear = yield* FileChooser.handle(page, FileChooser.choose([]))
-            yield* page.getByRole("button", { name: "Choose" }).click()
-            yield* out.pipe(Expect.toHaveText("0:input,change,input,change"))
-            assert.strictEqual(yield* clear.handled, 1)
-          }))
-        }), timeout)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const out = page.locator("#out")
+              const decide = Effect.fnUntraced(function*(
+                handler: (
+                  chooser: FileChooser.Pending
+                ) => Effect.Effect<FileChooser.Decision, FileChooser.FileChooserError>
+              ) {
+                const registration = yield* FileChooser.handle(page, handler)
+                yield* page.getByRole("button", { name: "Choose" }).click()
+                yield* registration.handled.waitFor((count) => count === 1)
+                yield* registration.remove
+              })
+              yield* page.getByLabel("File").setInputFiles(made[0]!)
+              yield* out.pipe(Expect.toHaveText("1:input,change"))
+              // Canceling leaves the input's file, with no input or change
+              yield* decide((chooser) => chooser.cancel)
+              yield* page.getByRole("button", { name: "Inspect" }).click()
+              yield* page.locator("#selected").pipe(Expect.toHaveText("a.txt"))
+              yield* decide(FileChooser.choose([]))
+              yield* out.pipe(Expect.toHaveText("0:input,change,input,change"))
+              yield* page.getByLabel("File").setInputFiles(made[0]!)
+              yield* out.pipe(Expect.toHaveText("1:input,change,input,change,input,change"))
+              yield* decide((chooser) => chooser.clear)
+              yield* out.pipe(Expect.toHaveText("0:input,change,input,change,input,change,input,change"))
+            }))
+          }),
+        timeout
+      )
 
       it.effect("replaces and clears browser-host paths and made files in either order", () =>
         Effect.gen(function*() {

@@ -85,12 +85,19 @@ export const FileChooser = Schema.Union([Schema.TaggedStruct("Single", {}), Sche
 export type FileChooser = typeof FileChooser.Type
 
 /**
- * A file chooser as a handler receives it, with the decisions it offers: `select` and `cancel`.
+ * A file chooser as a handler receives it, with the decisions it offers: `select`, `clear`, and `cancel`.
  *
  * **Details**
  *
- * `select` and `cancel` are Effects: return one directly from a handler, or use `return yield*` after other
- * work in a generator. Its result is the decision the handler machinery sends to the browser.
+ * `select` gives the input the files, replacing what it held. `clear` empties the input, as an empty selection
+ * does, and fires `input` and `change`. `cancel` leaves the input as it was. Each is an Effect: return one
+ * directly from a handler, or use `return yield*` after other work in a generator. Its result is the decision the
+ * handler machinery sends to the browser.
+ *
+ * **Gotchas**
+ *
+ * `clear` needs the browser to identify the chooser's input; otherwise the decision fails with `Unsupported`, and
+ * the chooser is canceled.
  *
  * @stability unstable
  * @category models
@@ -100,11 +107,13 @@ export type Pending =
   | {
     readonly _tag: "Single"
     select(file: FileInput.FileInput): Effect.Effect<Decision>
+    readonly clear: Effect.Effect<Decision>
     readonly cancel: Effect.Effect<Decision>
   }
   | {
     readonly _tag: "Multiple"
     select(files: ReadonlyArray<FileInput.FileInput>): Effect.Effect<Decision>
+    readonly clear: Effect.Effect<Decision>
     readonly cancel: Effect.Effect<Decision>
   }
 
@@ -283,18 +292,18 @@ export const handle = <E, R>(
 /** Sets made files on a chooser's input, then lets the chooser go. */
 
 /**
- * A handler that selects `files`.
+ * A handler that selects `files`, or clears the input when `files` is empty.
  *
  * **Gotchas**
  *
  * A `Single` chooser given several files fails the handler with `InvalidInput`, so the chooser is canceled
- * rather than given the first file.
+ * rather than given the first file. Given none, it clears the input, as a `Multiple` chooser does.
  *
  * Launched local files use native paths, with `Path` needed only for relative paths, and may combine with
  * remote paths. Attached local files transfer through captured `FileSystem` and `Path` services and may combine
  * with bytes. Native paths and transferred files cannot be mixed. Transfer and reads share the handler's original
- * deadline; failures are reported and cancel the chooser. Transferred files and empty multiple selections need
- * the browser to identify the chooser input; otherwise the decision fails with `Unsupported`. See `FileInput.local`
+ * deadline; failures are reported and cancel the chooser. Transferred files and empty selections need the
+ * browser to identify the chooser input; otherwise the decision fails with `Unsupported`. See `FileInput.local`
  * for deployment caveats and the known stock WebKit native replacement limitation.
  *
  * On Chromium, a folder's files arrive once the browser has listed the folder, and the handler's decision learns

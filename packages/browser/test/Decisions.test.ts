@@ -353,7 +353,15 @@ describe("decision Effects", () => {
         const pending = yield* Deferred.await(captured)
         const file = FileInput.local("/tmp/decision-contract")
         const select = pending._tag === "Single" ? pending.select(file) : pending.select([file])
-        for (const effect of [select, pending.cancel, FileChooser.choose(file)(pending)]) {
+        for (
+          const effect of [
+            select,
+            pending.clear,
+            pending.cancel,
+            FileChooser.choose(file)(pending),
+            FileChooser.choose([])(pending)
+          ]
+        ) {
           assert.isTrue(Effect.isEffect(effect))
           assert.isTrue(FileChooser.isDecision(yield* effect))
         }

@@ -35,13 +35,15 @@ const decision = (files: ReadonlyArray<FileInput.FileInput> | undefined): Effect
 
 const canceled = decision(undefined)
 
+const cleared = decision([])
+
 const toFileChooser = (chooser: Model.FileChooserEvent): FileChooser.FileChooser =>
   chooser.multiple ? { _tag: "Multiple" } : { _tag: "Single" }
 
 const toPending = (chooser: Model.FileChooserEvent): FileChooser.Pending =>
   chooser.multiple
-    ? { _tag: "Multiple", select: (files) => decision(files), cancel: canceled }
-    : { _tag: "Single", select: (file) => decision([file]), cancel: canceled }
+    ? { _tag: "Multiple", select: (files) => decision(files), clear: cleared, cancel: canceled }
+    : { _tag: "Single", select: (file) => decision([file]), clear: cleared, cancel: canceled }
 
 const isDecision = (u: unknown): u is FileChooser.Decision => Predicate.hasProperty(u, DecisionTypeId)
 
@@ -169,12 +171,13 @@ export const choose = (
 (chooser: FileChooser.Pending): Effect.Effect<FileChooser.Decision, FileChooser.FileChooserError> => {
   const list: ReadonlyArray<FileInput.FileInput> = Array.isArray(files) ? files : [files as FileInput.FileInput]
   if (chooser._tag === "Multiple") return chooser.select(list)
+  if (list.length === 0) return chooser.clear
   if (list.length === 1) return chooser.select(list[0]!)
   return Effect.fail(
     new FileChooser.FileChooserError({
       reason: new Reason.InvalidInput({
         input: "files",
-        expected: "one file, for a chooser that accepts one",
+        expected: "one file or none, for a chooser that accepts one",
         hint: `${list.length} files were given, so the chooser is canceled rather than given the first`
       }),
       diagnostics: Operation.diagnosticsNow()
