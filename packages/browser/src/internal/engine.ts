@@ -20,8 +20,9 @@
  * - **Text** is an element's text content in the flat tree (a shadow host's shadow tree, a slot's assigned
  *   nodes), skipping `script`, `style`, `noscript` and `template`, with a button-like `input`'s value, and
  *   whitespace collapsed and trimmed. Not `innerText`, which depends on layout and differs between engines;
- *   `toHaveText` and `toContainText` read an HTML element's `innerText` only when asked to (`useInnerText`), and
- *   collapse its whitespace the same way.
+ *   `toHaveText` and `toContainText` read an HTML element's `innerText` only when asked to (`useInnerText`).
+ *   A text matcher, in a query, a filter, or an expectation, is handed the text, label, or attribute as written: a
+ *   string compares with both sides' whitespace collapsed, and a regular expression tests it as it is.
  * - **`getByText`** matches the smallest element that says it: its text matches and no child element's does.
  *   The document's `head` isn't searched.
  * - **`getByRole`** takes the first role token the engine knows from `role`, or else the implicit role under
@@ -1370,10 +1371,15 @@ export function engine(render: (root: SnapNode) => string) {
   /** An element's text: flat-tree text content, whitespace collapsed. */
   const textOf = (element: Element): string => collapse(textOfNode(element))
 
+  /**
+   * Whether a text, as written, matches: a regular expression tests it as it is, line breaks and repeated spaces
+   * included; a string compares with both sides' whitespace collapsed.
+   */
   const matches = (matcher: TextMatcher, text: string): boolean => {
     if (matcher._tag === "RegExp") return new RegExp(matcher.source, matcher.flags).test(text)
+    const actual = collapse(text)
     const expected = collapse(matcher.value)
-    return matcher.exact ? text === expected : text.toLowerCase().includes(expected.toLowerCase())
+    return matcher.exact ? actual === expected : actual.toLowerCase().includes(expected.toLowerCase())
   }
 
   // Roles
@@ -2600,23 +2606,24 @@ export function engine(render: (root: SnapNode) => string) {
     element instanceof HTMLMeterElement || element instanceof HTMLOutputElement ||
     element instanceof HTMLProgressElement
 
+  /** The texts that label an element, as written. */
   const labelTexts = (element: Element): Array<string> => {
     const texts: Array<string> = []
     for (
       const id of (dom.getAttribute(element, "aria-labelledby") ?? "").split(ID_SEPARATOR).filter((id) => id !== "")
     ) {
       const target = byId(element, id)
-      if (target !== null) texts.push(textOf(target))
+      if (target !== null) texts.push(textOfNode(target))
     }
     const label = dom.getAttribute(element, "aria-label")
-    if (label !== null) texts.push(collapse(label))
-    for (const each of labelsOf(element)) texts.push(textOf(each))
+    if (label !== null) texts.push(label)
+    for (const each of labelsOf(element)) texts.push(textOfNode(each))
     return texts
   }
 
   const attributeMatches = (element: Element, attribute: string, matcher: TextMatcher): boolean => {
     const value = dom.getAttribute(element, attribute)
-    return value !== null && matches(matcher, collapse(value))
+    return value !== null && matches(matcher, value)
   }
 
   /**
@@ -2716,7 +2723,7 @@ export function engine(render: (root: SnapNode) => string) {
         const candidates = (scope instanceof Element ? [scope, ...under] : under).filter((element) =>
           !(element instanceof HTMLSlotElement) && !inHead(element) && !SKIPPED.has(dom.localName(element))
         )
-        const says = (element: Element) => matches(step.matcher, textOf(element))
+        const says = (element: Element) => matches(step.matcher, textOfNode(element))
         return candidates.filter((element) => says(element) && !flatChildElements(element).some(says))
       }
       case "Role":
@@ -2831,8 +2838,8 @@ export function engine(render: (root: SnapNode) => string) {
         case "Filter": {
           current = current.filter((scope) => {
             if (!(scope instanceof Element)) return false
-            if (step.hasText !== null && !matches(step.hasText, textOf(scope))) return false
-            if (step.hasNotText !== null && matches(step.hasNotText, textOf(scope))) return false
+            if (step.hasText !== null && !matches(step.hasText, textOfNode(scope))) return false
+            if (step.hasNotText !== null && matches(step.hasNotText, textOfNode(scope))) return false
             if (step.has !== null && resolve(step.has, [scope]).length === 0) return false
             if (step.hasNot !== null && resolve(step.hasNot, [scope]).length > 0) return false
             if (step.visible !== null && visible(scope) !== step.visible) return false
@@ -4205,16 +4212,17 @@ export function engine(render: (root: SnapNode) => string) {
     return whole ? actual === wanted : actual.includes(wanted)
   }
 
+  /** Whether a text, as written, is a string entry with whitespace collapsed, or matches a regular expression one. */
   const expected = (matcher: TextMatcher, text: string): boolean =>
     matcher._tag === "RegExp"
       ? new RegExp(matcher.source, matcher.flags).test(text)
-      : compare(text, collapse(matcher.value), true, matcher.ignoreCase)
+      : compare(collapse(text), collapse(matcher.value), true, matcher.ignoreCase)
 
-  /** Whether a text contains a string entry, or matches a regular expression one. */
+  /** Whether a text, as written, contains a string entry with whitespace collapsed, or matches a regular expression one. */
   const contains = (matcher: TextMatcher, text: string): boolean =>
     matcher._tag === "RegExp"
       ? new RegExp(matcher.source, matcher.flags).test(text)
-      : compare(text, collapse(matcher.value), false, matcher.ignoreCase)
+      : compare(collapse(text), collapse(matcher.value), false, matcher.ignoreCase)
 
   /** A value as written, such as a class or an attribute, matched without collapsing its whitespace. */
   const rawMatches = (matcher: TextMatcher, value: string): boolean =>
@@ -4222,9 +4230,16 @@ export function engine(render: (root: SnapNode) => string) {
       ? new RegExp(matcher.source, matcher.flags).test(value)
       : compare(value, matcher.value, true, matcher.ignoreCase)
 
-  /** An element's text for `toHaveText` and `toContainText`: its rendered text when asked, collapsed alike. */
+  /** An element's text for `toHaveText` and `toContainText`, as written: its rendered text when asked. */
   const expectedTextOf = (element: Element, useInnerText: boolean): string =>
-    useInnerText && element instanceof HTMLElement ? collapse(dom.innerText(element)) : textOf(element)
+    useInnerText && element instanceof HTMLElement ? dom.innerText(element) : textOfNode(element)
+
+  /**
+   * What a text expectation reports it saw: the text as written when an entry is a regular expression, which tests
+   * it so, and otherwise collapsed, as its strings compare it.
+   */
+  const observedTexts = (texts: ReadonlyArray<string>, entries: ReadonlyArray<TextMatcher>): Array<string> =>
+    entries.some((entry) => entry._tag === "RegExp") ? [...texts] : texts.map(collapse)
 
   /** Checks an expectation once: whether it holds, and what was seen. */
   const evaluate = (steps: ReadonlyArray<Step>, expectation: Expectation): { passed: boolean; observed: unknown } => {
@@ -4259,31 +4274,33 @@ export function engine(render: (root: SnapNode) => string) {
         return { passed: found.length === expectation.count, observed: found.length }
       case "Text": {
         const texts = found.map((element) => expectedTextOf(element, expectation.useInnerText))
+        const observed = observedTexts(texts, expectation.expected)
         if (expectation.list) {
           return {
             passed: texts.length === expectation.expected.length &&
               texts.every((text, index) => expected(expectation.expected[index]!, text)),
-            observed: texts
+            observed
           }
         }
         if (found.length !== 1) return { passed: false, observed: { matches: found.length } }
-        return { passed: expected(expectation.expected[0]!, texts[0]!), observed: texts[0] }
+        return { passed: expected(expectation.expected[0]!, texts[0]!), observed: observed[0] }
       }
       case "ContainsText": {
         const texts = found.map((element) => expectedTextOf(element, expectation.useInnerText))
+        const observed = observedTexts(texts, expectation.expected)
         if (expectation.list) {
-          if (expectation.expected.length === 0) return { passed: texts.length === 0, observed: texts }
+          if (expectation.expected.length === 0) return { passed: texts.length === 0, observed }
           // Each entry is contained in a later match than the entry before it
           let next = 0
           for (const entry of expectation.expected) {
             while (next < texts.length && !contains(entry, texts[next]!)) next++
-            if (next === texts.length) return { passed: false, observed: texts }
+            if (next === texts.length) return { passed: false, observed }
             next++
           }
-          return { passed: true, observed: texts }
+          return { passed: true, observed }
         }
         if (found.length !== 1) return { passed: false, observed: { matches: found.length } }
-        return { passed: contains(expectation.expected[0]!, texts[0]!), observed: texts[0] }
+        return { passed: contains(expectation.expected[0]!, texts[0]!), observed: observed[0] }
       }
       case "Class": {
         const texts = found.map((element) => dom.classList(element).toString())
@@ -5464,7 +5481,7 @@ export function engine(render: (root: SnapNode) => string) {
           includeHidden: false
         }]
       }
-      const label = labelTexts(target).find((text) => text !== "")
+      const label = labelTexts(target).map(collapse).find((text) => text !== "")
       if (label !== undefined) yield [{ _tag: "Label", matcher: exact(label) }]
       for (const [name, _tag] of [["placeholder", "Placeholder"], ["alt", "AltText"], ["title", "Title"]] as const) {
         const value = attribute(name)
