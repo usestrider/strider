@@ -91,9 +91,10 @@ export interface ClickOptions {
    */
   readonly steps?: number | undefined
   /**
-   * Modifiers held for the click.
+   * The modifiers the click has: exactly these, replacing the ones held, which are released before it and pressed
+   * again after. Leave it out to carry the modifiers held; `[]` has none, even while Shift is held.
    *
-   * @default none
+   * @default the modifiers held
    */
   readonly modifiers?: ReadonlyArray<Keyboard.Modifier> | undefined
 }
@@ -179,9 +180,9 @@ export interface Mouse {
     options?: MoveOptions | undefined
   ): Effect.Effect<void, MouseError | Target.TargetGone | Deadline.Timeout>
   /**
-   * Moves the pointer to a point and clicks there, with no checks first: there is no element to check. With a
-   * modifier held or asked for, it fails with `Unsupported` on a backend whose pointer can't carry one
-   * (`input.pointerModifiers`), and with the `"back"` or `"forward"` button on one that can't send it
+   * Moves the pointer to a point and clicks there, with no checks first: there is no element to check. When the
+   * click has a modifier, which is one in its `modifiers` or, without `modifiers`, one held, it fails with
+   * `Unsupported` on a backend whose pointer can't carry one (`input.pointerModifiers`), and with the `"back"` or `"forward"` button on one that can't send it
    * (`input.sideButtons`). After a back or forward click, Chromium goes back or forward in the page's history unless
    * a `mouseup` listener cancels the event.
    *
@@ -190,6 +191,9 @@ export interface Mouse {
    * A click that fails, or is cut short, after it may have pressed a button leaves that button's release to the next
    * gesture: when the browser didn't confirm the release, it is sent again before that gesture, which can deliver
    * one extra `mouseup` to a page that already got the first.
+   *
+   * A click whose `modifiers` left out held modifier keys released them before it; when it fails, it presses them
+   * again at once, along with the button's release, rather than waiting for the next gesture.
    *
    * On Chromium, a click sent before the page has rendered is lost, and it still succeeds. `page.goto` returns at
    * commit by default, so a click straight after it can be lost: wait for `load` and for something on the page

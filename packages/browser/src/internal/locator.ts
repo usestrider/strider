@@ -949,7 +949,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           point,
           options?.button ?? "left",
           options?.clickCount ?? 1,
-          options?.modifiers ?? [],
+          options?.modifiers,
           options?.steps ?? 1
         ),
       { button: options?.button }
@@ -960,18 +960,18 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       "Locator.dblclick",
       options,
       (state, point) =>
-        Input.click(state, point, options?.button ?? "left", 2, options?.modifiers ?? [], options?.steps ?? 1),
+        Input.click(state, point, options?.button ?? "left", 2, options?.modifiers, options?.steps ?? 1),
       { button: options?.button }
     )
   }
   tap(options?: Locator.PointerOptions) {
-    return this.pointer("Locator.tap", options, (state, point) => Input.tap(state, point, options?.modifiers ?? []))
+    return this.pointer("Locator.tap", options, (state, point) => Input.tap(state, point, options?.modifiers))
   }
   hover(options?: Locator.PointerOptions) {
     return this.pointer(
       "Locator.hover",
       options,
-      (state, point) => Input.move(state, point, 1, options?.modifiers ?? []),
+      (state, point) => Input.move(state, point, 1, options?.modifiers),
       { guard: false }
     )
   }
@@ -1015,7 +1015,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return Effect.suspend(() => {
       const layout = Devices.layoutOf(this.owner.runtime, this.owner.page)
       if (Keys.strokes(key, layout) === undefined) return Effect.fail(this.unknownKey("Locator.press", key))
-      const wanted = options?.modifiers ?? []
+      const wanted = options?.modifiers
       return Effect.flatMap(Devices.keyRefusal(this.owner), (refused) =>
         this.act(
           "Locator.press",
@@ -1263,7 +1263,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return this.pointer(
       "Locator.dragTo",
       options,
-      (state, point, targetPoint) => Input.drag(state, point, targetPoint!, steps, options?.modifiers ?? []),
+      (state, point, targetPoint) => Input.drag(state, point, targetPoint!, steps, options?.modifiers),
       {
         target: (attempt) => to.pointOf(options?.targetPosition, options?.checks?.rendered, attempt),
         draggable: (record, io) =>
@@ -1778,7 +1778,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       yield* this.pointer(
         operation,
         options,
-        (state, point) => Input.click(state, point, "left", 1, options?.modifiers ?? []),
+        (state, point) => Input.click(state, point, "left", 1, options?.modifiers),
         { checked: true }
       )
       if (options?.trial === true) return
@@ -1886,7 +1886,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           if (ready.draggable && extra.draggable !== undefined && (yield* extra.draggable(record, io)) === "done") {
             return "done" as const
           }
-          if (Input.anyModifier(state, options?.modifiers ?? [])) {
+          if (Input.anyModifier(state, options?.modifiers)) {
             yield* this.requires(operation, "input.pointerModifiers", record.id)
           }
           if (extra.button === "back" || extra.button === "forward") {
@@ -2359,11 +2359,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                   if (Deadline.isTimeout(error) || (error.reason._tag !== "Gone" && error.unsent !== true)) {
                     Input.uncertain(owner.page.inputState, `${operation}: ${error.message}`, events)
                   }
-                })
+                }).pipe(Effect.andThen(Devices.restoring(owner, events)))
               ),
               // Cut short, by a deadline or a dialog, it may still have pressed something
               Effect.onInterrupt(() =>
-                Effect.sync(() => Input.uncertain(owner.page.inputState, `${operation}: interrupted`, events))
+                Effect.sync(() => Input.uncertain(owner.page.inputState, `${operation}: interrupted`, events)).pipe(
+                  Effect.andThen(Devices.restoring(owner, events))
+                )
               ),
               Effect.mapError((error) => Runtime.fromAdapter(error, id, owner.runtime.backend)),
               Effect.raceFirst(Runtime.promptBlocked(owner.page, true)),
