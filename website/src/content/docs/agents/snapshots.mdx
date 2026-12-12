@@ -81,7 +81,7 @@ read-only password inputs keep the designation; explicit ARIA roles are preserve
 An element with no role, such as a `div`, is a `generic` node with a ref when it has a name or holds text of its
 own: `<div title="Element title">Element content</div>` appears as `- generic "Element title" [ref=e3]:` over its
 text. A wrapper with neither gives its children to its parent, and an inline element holding only text, such as a
-`span` in a paragraph, stays part of its parent's text.
+`span` in a paragraph, stays part of its parent's text, even when it has a `title`.
 
 ## The accessibility tree alone
 

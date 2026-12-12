@@ -5062,7 +5062,7 @@ export function engine(render: (root: SnapNode) => string) {
   /**
    * Whether a plain element, with no role or `generic`, is a `generic` node of the interactivity snapshot: when it has
    * a name, or text of its own shows among its children, except an inline element whose only child is text, which
-   * stays part of its parent's text. Any other plain element gives its children to its parent, so wrappers collapse.
+   * stays part of its parent's text even when it has a name. Any other plain element gives its children to its parent, so wrappers collapse.
    * The document's `html` and `body` are the document node's.
    */
   const keptGeneric = (element: Element, walk: Walk): boolean => {
@@ -5070,12 +5070,10 @@ export function engine(render: (root: SnapNode) => string) {
     if (known !== undefined) return known
     const local = dom.localName(element)
     const children = flatChildNodes(element)
-    const kept = local !== "html" && local !== "body" && (
-      collapse(accessibleName(element, false)) !== "" ||
-      (holdsText(element, walk) &&
-        !(getComputedStyle(element).display === "inline" && children.length === 1 &&
-          dom.nodeType(children[0]!) === 3))
-    )
+    const inlineText = getComputedStyle(element).display === "inline" && children.length === 1 &&
+      dom.nodeType(children[0]!) === 3
+    const kept = local !== "html" && local !== "body" && !inlineText &&
+      (collapse(accessibleName(element, false)) !== "" || holdsText(element, walk))
     walk.kept.set(element, kept)
     return kept
   }
