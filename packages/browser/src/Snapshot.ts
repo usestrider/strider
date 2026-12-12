@@ -10,6 +10,12 @@
  * opened with `showModal()` are open, everything outside the topmost one, the one last in the document. That
  * dialog is kept even inside an inert subtree.
  *
+ * An element with no role gives its children to its parent. By default, a snapshot keeps a `generic` node, with its
+ * ref, for one that has a name, such as a `title`, or holds text of its own, so separate blocks of text stay
+ * separate; an inline element holding only text stays part of its parent's text even when it has a name, and a
+ * wrapper with neither still gives its children to its parent. `snapshot({ sources: "aria" })` gives every such
+ * element's children to its parent.
+ *
  * An element another names in `aria-owns` appears under its owner, after the owner's own children, and not where
  * it is in the document. When several elements name it, the first in the document owns it. An id names an element
  * in the owner's own document or shadow root. An element can't own itself or an element above it, by its parents,

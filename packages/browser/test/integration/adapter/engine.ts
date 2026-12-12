@@ -2187,6 +2187,8 @@ export const engine = (backend: Backend) =>
               ),
               [
                 { _tag: "Inferred", role: "editable", evidence: ["password"] },
+                // The label holds text of its own, so it is a generic node over the input
+                { _tag: "Aria", role: "generic" },
                 { _tag: "Inferred", role: "editable", evidence: ["password"] }
               ]
             )
@@ -2198,7 +2200,7 @@ export const engine = (backend: Backend) =>
             const rendered = Engine.renderText(response.root)
             assert.notInclude(rendered, "private-unlabeled")
             assert.notInclude(rendered, "private-labeled")
-            assert.strictEqual(nodes.length, 2, rendered)
+            assert.strictEqual(nodes.length, 3, rendered)
             assert.isTrue(
               nodes.some((node) =>
                 node.name._tag === "Accessible" && node.name.value === "Account password"
