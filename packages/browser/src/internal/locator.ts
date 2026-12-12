@@ -98,10 +98,10 @@ const editChecks: CheckSet = {
   stable: false,
   receivesPointer: false
 }
-const focusChecks: CheckSet = { ...editChecks, enabled: false, editable: false }
+const focusChecks: CheckSet = { ...editChecks, visible: false, enabled: false, editable: false }
 const scrollChecks: CheckSet = { ...focusChecks, notInert: false, stable: true }
 const selectChecks: CheckSet = { ...editChecks, editable: false, notInert: false }
-const noChecks: CheckSet = { ...focusChecks, visible: false, notInert: false }
+const noChecks: CheckSet = { ...focusChecks, notInert: false }
 
 const checksFor = (defaults: CheckSet, checks: Locator.Checks | undefined): Engine.Checks => ({
   rendered: checks?.rendered ?? defaults.rendered,

@@ -98,9 +98,10 @@ Here [`Dialog.handle`](#dialogs-and-file-choosers) accepts every dialog the popu
 before its first document loads, so a handler or route registered on it applies to that document; a Chromium you
 attached to doesn't hold a popup back, so there its first document may load before either.
 
-On Chromium, a popup's opener stops rendering, and actions on it time out with a hint saying so. Call
-[`page.activate`](/docs/api/browser/Page#Page.activate) on the opener first, or make the context with
-[`focus: "emulated"`](/docs/tools/testing#concurrent-pages). Firefox and WebKit keep rendering it, but WebKit
+On Chromium, a popup's opener keeps rendering, since a context Strider creates there emulates focus by default
+([`focus: "emulated"`](/docs/tools/testing#concurrent-pages)). In a context made with `focus: "system"`, it stops
+rendering, and actions on it time out with a hint saying so: call
+[`page.activate`](/docs/api/browser/Page#Page.activate) on the opener first. Firefox and WebKit keep rendering it, but WebKit
 names no opener, so `Popup.next` fails there with `Unsupported`:
 [wait for the context's new page](/docs/browsers/webkit#differences) instead.
 

@@ -2033,7 +2033,7 @@ export interface Page extends ReadonlyPage {
    * **Details**
    *
    * A page in the background, such as a popup's opener, may render too few frames to act on, and actions on it
-   * time out. A context made with `focus: "emulated"` keeps every page rendering instead.
+   * time out. A context with emulated focus, the default on Chromium, keeps every page rendering instead.
    *
    * **Gotchas**
    *

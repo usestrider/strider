@@ -869,7 +869,7 @@ describe("strider export test", () => {
         ...origin,
         steps: [{ _tag: "NewPage", page: "main", url: "https://shop.example.com" }]
       }).text
-    const context = `        const context = yield* Browser.newContext({ focus: "emulated" })\n`
+    const context = `        const context = yield* Browser.newContext()\n`
     assert.include(
       exported({ fork: "login" }),
       `      Effect.scoped(Effect.gen(function*() {\n        // The session started from session login's state (start --fork), which no file holds: this test's context starts empty\n${context}`

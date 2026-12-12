@@ -8,6 +8,8 @@
  *
  * **Gotchas**
  *
+ * - A picker no file input backs, such as `showOpenFilePicker()`'s, is not a chooser and is never reported. On
+ *   Chromium, in a context Strider creates, the page's call is rejected with an `AbortError`.
  * - On Firefox and launched stock WebKit the input gets a `cancel` event as the chooser opens, before any
  *   decision; the files a handler chooses still arrive after it, with `input` and `change` (`fileChooser`).
  * - On a backend without the `fileChooser` capability, such as attached stock WebKit, no chooser is reported:

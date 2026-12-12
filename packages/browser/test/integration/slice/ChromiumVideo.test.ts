@@ -19,6 +19,7 @@ import * as BrowserImpl from "../../../src/internal/browser.ts"
 import * as CdpAdapter from "../../../src/internal/cdpAdapter.ts"
 import * as ChromiumLauncher from "../../../src/internal/chromiumLauncher.ts"
 import { chromium } from "../browsers.ts"
+import { lastVideoFrame } from "../videoFrames.ts"
 import { writerConformance } from "../videoWriterConformance.ts"
 import { supports } from "./capabilities.ts"
 
@@ -145,6 +146,28 @@ describe("Chromium video writer", () => {
         const video = probe(yield* recording.file).streams[0]
         assert.deepStrictEqual([video.width, video.height], [800, 450])
       }), 60_000)
+
+    it.effect(
+      "writes the painted picture of a static page whose recording closes at once",
+      () =>
+        Effect.gen(function*() {
+          const page = yield* Browser.newPage({ emulation: { viewport: { width: 320, height: 240 } } })
+          yield* page.setContent("<style>html{background:rgb(0,200,0)}</style>")
+          // Two animation frames: the page is painted and has nothing left to repaint.
+          yield* page.evaluateInMainWorld(() =>
+            new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+          )
+          const recording = yield* Effect.scoped(page.capability(Capability.Video))
+          const file = yield* recording.file
+          const info = probe(file)
+          assert.deepStrictEqual([info.streams[0].width, info.streams[0].height], [320, 240])
+          const pixels = lastVideoFrame(file, frameTimes(file).length)
+          const center = (120 * 320 + 160) * 3
+          assert.isAbove(pixels[center + 1]!, 150, "the picture is the page's green")
+          assert.isBelow(pixels[center]!, 60)
+        }),
+      60_000
+    )
 
     it.effect("sizes a recording by default when the page navigates as it is acquired", () =>
       Effect.gen(function*() {

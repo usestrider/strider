@@ -507,7 +507,11 @@ describe("WebKit polled video", () => {
         yield* Effect.gen(function*() {
           const page = yield* Browser.newPage()
           const scope = yield* Effect.acquireRelease(Scope.make(), (s) => Scope.close(s, Exit.void))
-          const video = yield* page.capability(Capability.Video).pipe(Scope.provide(scope))
+          // A capture that never answers holds a closed recording until its finish budget passes
+          const video = yield* page.capability(Capability.Video).pipe(
+            Scope.provide(scope),
+            Deadline.withDefaultBudget("1 second")
+          )
           yield* Deferred.await(dispatched)
           if (mode === "earlyClose") yield* Scope.close(scope, Exit.void)
           const error = yield* Effect.flip(video.file)
@@ -515,12 +519,32 @@ describe("WebKit polled video", () => {
           assert.strictEqual(error.reason._tag, "BackendFailure")
           assert.match(
             error.message,
-            mode === "earlyClose" ? /before receiving a frame/ : /injected PNG capture failure/
+            mode === "earlyClose"
+              ? /before receiving a frame, and none arrived within 1s/
+              : /injected PNG capture failure/
           )
           assert.strictEqual(writes, 0)
         }).pipe(Effect.provide(backend))
       })), 60_000)
   }
+
+  it.live(
+    "writes the first PNG of a recording closed right after it is acquired",
+    () =>
+      run(launched(Effect.gen(function*() {
+        const page = yield* Browser.newPage({ emulation: { viewport: { width: 640, height: 480 } } })
+        yield* page.setContent("<style>html{background:rgb(0,200,0)}</style>")
+        const recording = yield* Effect.scoped(page.capability(Capability.Video))
+        const file = yield* recording.file
+        const video = probe(file).streams[0]
+        assert.deepStrictEqual([video.width, video.height], [640, 480])
+        const pixels = lastVideoFrame(file, frameTimes(file).length)
+        const center = (240 * 640 + 320) * 3
+        assert.isAbove(pixels[center + 1]!, 150, "the picture is the page's green")
+        assert.isBelow(pixels[center]!, 60)
+      }))),
+    30_000
+  )
 
   it.live("records an attached browser without requiring download support", () =>
     run(Effect.gen(function*() {

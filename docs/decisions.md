@@ -1249,6 +1249,17 @@ and visibility filters count the element as hidden. Opacity alone does not make 
   for CSS visibility and missing boxes; and limiting the exception to pointer actions, which would leave transparent
   text fields unusable by fill despite being enabled and editable.
 
+**Focus and scrolling don't wait for a visible element.** `focus`, `press`, and `pressSequentially` check only not
+inert by default, and `scrollIntoView` only stability, as Playwright's do: a zero-height `tabindex` sentinel focuses,
+and a `visibility: hidden` or zero-height anchor scrolls. Scrolling still needs a layout box, so `scrollIntoView` waits
+with `NotVisible` while its element has none (`display: none`), whatever its checks; a `display: contents` element
+passes when content it shows has one, though, unlike Playwright, Strider doesn't scroll to that content.
+`checks: { visible: true }` opts back in.
+
+- **Rejected:** waiting for visibility by default, which made a zero-size focusable element or a hidden scroll target
+  time out where the browser can act on it; and dropping the wait for a box as well, which would report a scroll of a
+  `display: none` element as done.
+
 ## Local upload transport follows launch and attach
 
 A connection records only whether Strider launched or attached to the browser. Launched `FileInput.local`
@@ -1519,7 +1530,7 @@ or normal source termination ends input and allows `Deadline.DefaultBudget`, as 
 acquired, on the browser clock to finish a started writer, even while the caller scope stays open. The finish stays
 bounded because scope close waits for the writer; a fixed five seconds is rejected because what is left to encode
 at the end depends on the machine's load, not on Strider, and a limit only while input is read is rejected because
-the writer's progress after input ends is not visible. An empty recording fails promptly without starting a writer; source failures
+the writer's progress after input ends is not visible. A recording that ends before its first image while its source is live gets one, a Chromium screenshot or WebKit's capture in flight, within the same budget and stamped no later than the stop time, so a static page or a short recording still writes a file that runs from start to stop; failing at once is rejected because whether a frame has arrived is a race the caller can't control. A source that ended before any image fails without starting a writer; source failures
 retain their errors. A failed or unfinished writer fails
 `file` with `BackendFailure`. Native traces select video when available. Rejected: adding the writer to the
 capability's requirement channel, which would require Firefox callers to provide an unused service; naming the
@@ -1532,7 +1543,7 @@ codec dependency; no implicit external image tool is introduced.
 
 WebKit reads it only with an explicit polling interval and output directory on its layer; a writer alone
 leaves video unsupported. PNG polling has renderer cost and misses intermediate states, so it is never
-inferred from writer availability. The interval is finite and positive with no hidden default, and an absolute writable directory owned by the caller keeps video independent of unsupported WebKit downloads. The first PNG is
+inferred from writer availability. The interval is finite and positive with no hidden default, and a writable directory owned by the caller keeps video independent of unsupported WebKit downloads. The first PNG is
 immediate, subsequent serial captures wait the configured interval after completion and any backpressure, and
 navigation target replacement does not end the page proxy recording. Actual page, context, or connection end is
 observed independently of writer reads. Rejected: enabling polling whenever a writer is supplied, claiming
@@ -1654,9 +1665,15 @@ redirect hops was rejected because attribution must remain correct.
 
 ## Context proxy routing and authentication
 
-Route a context through an HTTP proxy at its creation, leaving omitted proxy settings unchanged and keeping
-loopback destinations direct. Link-local destinations go through the proxy like any other: Chromium, whose
-implicit direct rules cover them too, gets `<-loopback>` and an explicit loopback list. A launch's default context takes its proxy as the whole browser's (Chromium's command
+Route a context through an HTTP proxy at its creation, leaving omitted proxy settings unchanged. Loopback
+(`localhost`, `*.localhost`, `127.0.0.1`, and `::1`) and link-local destinations go through the proxy like any
+other, and only the context's `bypass` entries go direct, because a bypass the caller didn't write puts local test
+traffic outside the capture and egress control a test relies on a proxy for. Chromium gets `<-loopback>`, which
+lifts its implicit direct rules; a launched Firefox's profile lets a proxy carry loopback; stock WebKit's process
+environment lists only the bypass entries and its own inspector address, which the browser reaches through the same
+resolver. An attached Firefox carries loopback only if its own profile allows it, which a connection can't change.
+Rejected: keeping loopback direct, as each browser does by default, and a `bypassLoopback` flag, which would be a
+second way to say what a `bypass` entry already says. A launch's default context takes its proxy as the whole browser's (Chromium's command
 line, the Firefox session's capability, stock WebKit's first process), because the default context exists before any
 context option could reach it; Chromium and Firefox would give that proxy to every later context, so a context
 created without one is set explicitly to go direct rather than inherit a setting it never asked for. Rejected: a
@@ -1688,6 +1705,10 @@ Virtual authenticators use native Chromium WebAuthn and belong to one page's sco
 
 Snapshots and role filters use the same pressed, expanded, and selected readers, with positive snapshot markers only for exactly true, and `pressed=mixed` for a mixed pressed state. Preserve the documented query defaults and ASCII case-insensitive keywords without trimming, rather than introducing browser-dependent accessibility error handling or new malformed-token defaults. Native option selection and details open state take precedence over ARIA; open ordinary details is a native exception to snapshot role gating, without admitting group expanded filters or adding summary semantics. Reject independent attribute-only snapshot parsing because it contradicts query results, and reject copying browser accessibility trees because their native/ARIA conflict resolution can differ from Strider's existing native-property query contract.
 
+## Snapshot depth keeps a sole text child
+
+A snapshot's `depth` counts text runs as nodes, but a node at the last level keeps its children when they are exactly one text run, and drops them otherwise. This matches Playwright, and it keeps the leaf text of a list item or paragraph at the limit, which otherwise came back blank while a button or heading kept its label as its name. Rejected: counting every text run as a level with no exception, which loses that text; and never counting a node's own text against `depth`, which is broader than Playwright and would keep text beside dropped elements.
+
 ## A ref names a locator by generating one in its page
 
 `normalize` turns a locator, a snapshot's ref included, into an ordinary locator: the engine in the element's document generates the first of the queries a person would write (test id, role and name, label, placeholder, alt text, title, text, then CSS from an id or `name`, then tag and `nth`) that matches that element alone there, and each iframe on the way is named the same way in the document that holds it, through the runtime's frame tree, so cross-origin frames work. Nothing is stored in a snapshot for it: the ref table is already in the page, and a locator generated at the time it is asked for describes the page as it is then, not as the snapshot saw it. Recording a locator for every node when the snapshot is taken was rejected because it would cost every snapshot the generation for refs that are never normalized, and those locators could already be ambiguous by the time they were used. Returning the chain that reached the element was rejected because a ref, or a positional chain, isn't what a person would write and doesn't survive a re-render.
@@ -1696,6 +1717,19 @@ Snapshots and role filters use the same pressed, expanded, and selected readers,
 
 A route is in force for requests that start after its declaration returns. On Chromium, requests already underway without response interception may miss a later response route; existing response pauses select the current routes by precedence. On Chromium, a route added while a dialog is open, on a page with no route yet, can miss the request the page's script starts as that dialog returns (Chromium's request interception, below). This follows the browser's selection of interception stages at request start while keeping later handler selection current. Requiring retroactive response interception was rejected because it would require pausing responses from the start even without response routes.
 
+
+## Removing a route lets its running handlers decide
+
+`remove` on a route stops it claiming new requests, and a handler already running finishes within its budget, its
+decision applied as if the route were still there, so a `fallthrough` reaches the routes below; the route's
+interception ends once the requests it claimed are decided, as a route bounded by `times` already ended. Closing the
+scope a route was registered in still interrupts what runs in it, and an interrupted handler's request falls through
+to the routes below without a log, as if the route had never matched. Removal is the user's own act on a request in
+flight, and Playwright's `unroute` lets the handler finish; the routes below are still in force, so a request should
+not skip them. A handler that interrupts itself while its scope is open keeps the default, `continue`. Rejected:
+interrupting on removal, which cut the handler off mid-decision, so the request took the default and went to the
+network without asking the routes below, still in force; and continuing the request when its handler is interrupted
+by a scope closing, which skips those routes the same way.
 
 ## Pay for what you use
 
@@ -1782,7 +1816,7 @@ backend; `FileInput.remote` paths therefore can't be dropped.
 
 ## Shared DOM roles
 
-Role assertions, role locators, and snapshots use one DOM role computation, retaining HTML-AAM `generic` roles for plain elements such as `div`. This keeps existing locator and snapshot meaning consistent even where Playwright omits generic roles. Presentation conflicts and required-child inheritance are resolved in that shared computation, including inherited-role exceptions on the child and cancellation on its parent. Tabindex focusability uses HTML integer parsing: skip ASCII whitespace, accept an optional sign and leading ASCII digits, and ignore trailing text. This agrees with native focus behavior for `0.5` and `2abc`; copying Playwright’s JavaScript number conversion would reject `2abc` and accept non-ASCII leading whitespace. Rejected: a matcher-specific role model that changes the meaning of the same element between querying, asserting, and inspecting it, and copying upstream inheritance where it conflicts with ARIA's focusability or global-property exceptions.
+Role assertions, role locators, and snapshots use one DOM role computation, retaining HTML-AAM `generic` roles for plain elements such as `div`. This keeps existing locator and snapshot meaning consistent even where Playwright omits generic roles. An implicit `generic` is only HTML-AAM's fallback for an element with no role of its own, such as a bare `a`, a `span`, or an element whose role token is unknown, so it takes the name its author gives it with `aria-label`, `aria-labelledby`, or `title`, as in the browsers and Playwright; only an explicit `role="generic"` prohibits a name, and a presentation conflict on an element whose implicit role is `generic` is resolved as for an element with no role. Presentation conflicts and required-child inheritance are resolved in that shared computation, including inherited-role exceptions on the child and cancellation on its parent. Tabindex focusability uses HTML integer parsing: skip ASCII whitespace, accept an optional sign and leading ASCII digits, and ignore trailing text. This agrees with native focus behavior for `0.5` and `2abc`; copying Playwright’s JavaScript number conversion would reject `2abc` and accept non-ASCII leading whitespace. Rejected: a matcher-specific role model that changes the meaning of the same element between querying, asserting, and inspecting it; copying upstream inheritance where it conflicts with ARIA's focusability or global-property exceptions; dropping the implicit `generic` role to match Playwright, which would change what role locators and snapshots find; and prohibiting a name on an implicit `generic`, which drops labels the browsers and Playwright keep.
 
 ## Retrying CSS assertion cardinality
 

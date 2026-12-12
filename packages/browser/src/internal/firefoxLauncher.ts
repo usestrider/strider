@@ -107,8 +107,8 @@ export const prefsFor = (options: Settings): Prefs => {
 export const untaggedPdfPrefs: Prefs = { "accessibility.tagged_pdf_output.enabled": false }
 
 /**
- * Lets a context's proxy carry loopback traffic, which a client certificate context needs for local sites. Every
- * other proxied context lists loopback in its bypass, so loopback stays direct there (`bidiAdapter/contexts.ts`).
+ * Lets a context's proxy carry loopback traffic, so a proxied context sends local destinations through its proxy
+ * unless its bypass list names them, and a client certificate context reaches local sites through its own.
  */
 export const loopbackProxyPrefs: Prefs = { "network.proxy.allow_hijacking_localhost": true }
 

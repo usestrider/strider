@@ -9,6 +9,7 @@ import * as PlatformError from "effect/PlatformError"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import { vi } from "vitest"
+import * as Deadline from "../../src/Deadline.ts"
 import * as Diagnostics from "../../src/Diagnostics.ts"
 import * as Capabilities from "../../src/internal/capabilities.ts"
 import * as Events from "../../src/internal/events.ts"
@@ -52,7 +53,7 @@ export const scenario = Effect.fnUntraced(
             Effect.succeed({ frames: Stream.fromEffect(Effect.never), ended: Effect.never }),
             { write: () => Effect.die("No frame was delivered, so the writer must not start") },
             "/tmp"
-          )
+          ).pipe(Deadline.withDefaultBudget("20 millis"))
           return { file: Effect.sync(() => stops++).pipe(Effect.andThen(file)) }
         }
         return yield* Effect.succeed({
