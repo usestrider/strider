@@ -4,7 +4,8 @@
  * A route works at one phase: before the request is sent (the default), when its response starts, or at an
  * authentication challenge. Its handler returns an Effect that produces a `Decision` valid at that phase. A
  * handler that fails, interrupts itself, runs out of time, or returns a decision the backend can't apply gets the
- * default, `continue`, and its failure is logged. A handler interrupted because its route's scope closed falls
+ * default, `continue`, and its failure is logged, except an interruption, which is not. A handler interrupted
+ * because its route's scope closed falls
  * through to the routes below instead, with nothing logged. A fulfilled response is an `HttpServerResponse`, and a change to a request is a function
  * of `HttpClientRequest`. The page's routes are asked before its context's, the most recent first.
  * A route is in force for requests that start after its declaration returns. On Chromium, a request already

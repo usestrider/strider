@@ -82,13 +82,14 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
   redirect with a `Location` that a `redirect: "manual"` fetch doesn't follow keeps that up until the page closes
   or Strider lets the request go. WebKit pauses only a redirect's first hop, so there the change reaches only that
   hop.
-- A handler that fails, interrupts itself, or times out lets the request continue. One interrupted because its
-  route's scope closed falls through to the routes below instead. So does a continue to a new URL
+- A handler that fails, interrupts itself, or times out lets the request continue. So does a continue to a new URL
   with another scheme than the request's, such as `http:` to `https:` or `file:`, which Strider refuses on every browser; a
   route below a `fallthroughWith` still sees the new URL and can fulfill or abort it. So does a decision the browser
   can't apply, which fails with `Unsupported`: a `continueWith` to a new URL on Firefox, for anything but a
-  navigation that keeps its host, or an `abort` reason other than `"failed"` anywhere but Chromium. The failure is
-  logged and reported as an [`AutoResolution`](/docs/events/events#event-modules) event.
+  navigation that keeps its host, or an `abort` reason other than `"failed"` anywhere but Chromium. Each is reported
+  as an [`AutoResolution`](/docs/events/events#event-modules) event, and its failure is logged, except a handler's
+  own interruption. A handler interrupted because its route's scope closed falls through to the routes below
+  instead, with nothing logged.
 
 Each decision is an Effect, so a handler returns it directly. After other work in a generator, use
 `return yield*` to return its decision, as in the response handler below.
