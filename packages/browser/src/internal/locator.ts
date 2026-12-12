@@ -124,7 +124,7 @@ const sentInput =
 
 /** What a `NotReady` reason says, as a timeout's hint, suggesting focus emulation only where the backend has it. */
 
-const explain = (reason: Engine.NotReady, frames: number, emulatesFocus: boolean): string => {
+export const explain = (reason: Engine.NotReady, frames: number, emulatesFocus: boolean): string => {
   switch (reason._tag) {
     case "NoMatch":
       return "Nothing matched the locator"

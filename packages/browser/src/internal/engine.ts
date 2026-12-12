@@ -175,6 +175,8 @@ export type Action =
   | { readonly _tag: "Select"; readonly choices: ReadonlyArray<Choice> }
   | { readonly _tag: "Checked" }
   | { readonly _tag: "FileInput" }
+  /** Answer the element's box in its viewport, and the document's scroll offset, from the round that passed. */
+  | { readonly _tag: "Measure" }
   | { readonly _tag: "None" }
 
 /** Whether the action can change the element in its applying round, before native input dispatch. */
@@ -625,7 +627,12 @@ export const Response = Schema.Union([
     /** For `Fill`: whether the value is to be typed (focused, contents selected) or was set. */
     fill: Schema.NullOr(Schema.Literals(["type", "set", "guarded"])),
     /** For `Select`, once applied: the values of the options it selected, in document order. */
-    selected: Schema.NullOr(Schema.Array(Schema.String))
+    selected: Schema.NullOr(Schema.Array(Schema.String)),
+    /** For `Measure`: the element's box in its viewport, and the document's scroll offset, as the round read them. */
+    box: Schema.optionalKey(Schema.Struct({
+      rect: Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number }),
+      scroll: Point
+    }))
   }),
   Schema.TaggedStruct("NotReady", {
     reason: NotReady,
@@ -4022,6 +4029,16 @@ export function engine(render: (root: SnapNode) => string) {
       }
       case "Checked":
         return { ...answer, checked: checkedOf(element) }
+      case "Measure": {
+        const box = dom.getBoundingClientRect(element)
+        return {
+          ...answer,
+          box: {
+            rect: { x: box.x, y: box.y, width: box.width, height: box.height },
+            scroll: { x: scrollX, y: scrollY }
+          }
+        }
+      }
       case "Blur":
         const blur = blurOf(element)
         if (blur === undefined) {

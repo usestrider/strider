@@ -216,6 +216,57 @@ export const FrameTree: Schema.Codec<FrameTree, FrameTreeEncoded> = Schema.Struc
 })
 
 /**
+ * What an element capture waits for before it measures the element: that it is visible, and that its box has held
+ * still.
+ *
+ * **Details**
+ *
+ * Visible means it has a box with a positive width and height and isn't `visibility: hidden`; an element with no
+ * width or height isn't visible, so a capture of it waits for it. Stable means its box stayed the same across
+ * `frames` animation frames. The capture checks at each animation frame until both pass, within its deadline, and
+ * captures the box the passing check measured. It never scrolls. A locator that matches nothing waits too, since
+ * nothing is visible yet; one that matches several fails at once with `StrictViolation`. Turning both off measures
+ * the element once, now, so a capture of an element mid-transition is possible, and a locator that matches nothing
+ * then fails at once with `NoMatch`.
+ *
+ * **Example** (Capturing a banner as it slides in, without waiting for it to stop)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const captureMidSlide = Effect.fn("captureMidSlide")(
+ *   function*(page: Page.ReadonlyPage) {
+ *     const checks: Page.ScreenshotChecks = { visible: false, stable: false }
+ *     return yield* page.screenshot({
+ *       area: { element: page.locator("#banner") },
+ *       checks
+ *     })
+ *   }
+ * )
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export interface ScreenshotChecks {
+  /**
+   * Wait for the element to be visible.
+   *
+   * @default true
+   */
+  readonly visible?: boolean | undefined
+  /**
+   * Wait for the element's box to hold still across animation frames: `true` for 2 frames, or `{ frames }`, a
+   * positive integer.
+   *
+   * @default true
+   */
+  readonly stable?: boolean | { readonly frames: number } | undefined
+}
+
+/**
  * Settings for `screenshot`.
  *
  * **Details**
@@ -281,8 +332,9 @@ export type ScreenshotOptions = ScreenshotFormat & {
    * `{ element }`, the one element a locator matches: the smallest rectangle of whole CSS pixels that holds its box
    * to within a thousandth of a pixel, at least one pixel on each side, so an element with fractional edges keeps its
    * last row and column. A clip is captured as given. A clip or an element is captured beyond the viewport if needed,
-   * unless `beyondViewport` is `false`, never by scrolling. A clip, or an element's box, without a positive width and
-   * height fails the capture with `InvalidInput`. Firefox can't capture an image wider or taller than 65535 pixels: a
+   * unless `beyondViewport` is `false`, never by scrolling. The element is measured once it is visible and its box
+   * stable, as `checks` says. A clip without a positive width and height fails the capture with `InvalidInput`, and
+   * so does an element's box with `checks` that don't wait for it to be visible. Firefox can't capture an image wider or taller than 65535 pixels: a
    * larger area fails the capture with `InvalidInput` naming `area`, with Firefox's message.
    *
    * @default "viewport"
@@ -329,6 +381,14 @@ export type ScreenshotOptions = ScreenshotFormat & {
    * @default true
    */
   readonly beyondViewport?: boolean | undefined
+  /**
+   * What an element capture waits for before it measures the element, within the capture's deadline: that it is
+   * visible and its box stable. Only an `{ element }` area has them: on any other area they fail the capture with
+   * `InvalidInput` naming `checks`.
+   *
+   * @default { visible: true, stable: true }
+   */
+  readonly checks?: ScreenshotChecks | undefined
 }
 
 /**
@@ -1137,6 +1197,9 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    * A screenshot; the viewport as PNG unless options say otherwise.
    *
    * **Details**
+   *
+   * An element capture waits, within its deadline, for the element to be visible and its box to hold still, then
+   * captures the box it measured; `checks` turns either wait off. It never scrolls the element into view.
    *
    * The capture hides the blinking caret of a focused field: for its length, it adopts a stylesheet into each
    * frame's document and open shadow root that makes the caret transparent, and removes it once the capture ends,

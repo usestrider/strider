@@ -816,12 +816,13 @@ export const sendRouted = (
   sending?: ((document: Target.DocumentId) => void) | undefined
 ): Effect.Effect<Answer, SendFailure> =>
   Effect.raceFirst(
-    // An action's frames are scrolled into view on its way, so they render (QUIRKS.md, Q110)
+    // An action's frames are scrolled into view on its way, so they render (QUIRKS.md, Q110); a capture's
+    // measure scrolls nothing, since a capture reads the document as it is
     routing(
       runtime,
       page,
       stepsOf(request),
-      request.op === "act",
+      request.op === "act" && request.action._tag !== "Measure",
       id,
       at,
       Effect.fnUntraced(function*(route: Route, last: ReadonlyArray<Engine.Step>) {
