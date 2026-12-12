@@ -4042,6 +4042,9 @@ export const contents = (
             ].join("\n")
           )
           assert.match(snapshot.text, /- generic "Element title" \[ref=e\d+\]:/)
+          // At the depth limit a kept generic node keeps its sole text child, as any other node does
+          const limited = yield* page.getByRole("main").snapshot({ depth: 1 })
+          assert.strictEqual(limited.text, snapshot.text)
           // The accessibility tree alone keeps giving a roleless element's children to its parent
           const aria = yield* page.getByRole("main").snapshot({ sources: "aria" })
           assert.notInclude(aria.text, "generic")
