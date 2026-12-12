@@ -58,6 +58,9 @@ export const captureChecks = (checks: Page.ScreenshotChecks | undefined): Engine
   }
 }
 
+/** Distinguishes each element capture's carried samples from another's. */
+let measures = 0
+
 /**
  * An element's box in the page's document, in CSS pixels: its box in its frame's viewport, each iframe's origin
  * added, and the page's scroll offset. With checks, the engine checks the element at each animation frame until
@@ -120,6 +123,8 @@ const elementBox = (
           Option.fromNullishOr(record.history.at(-1)?.value as Engine.NotReady | undefined),
           (reason) => LocatorImpl.explain(reason, checks.stable, false)
         )
+      // Each round carries its samples to the next, in the same document
+      const token = `${id}:measure:${++measures}`
       while (true) {
         const left = record.left()
         if (left <= 0) {
@@ -134,7 +139,8 @@ const elementBox = (
             checks,
             cap: Runtime.roundCap(left),
             action: { _tag: "Measure" },
-            apply: false
+            apply: false,
+            measure: token
           },
           id,
           at

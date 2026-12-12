@@ -32,6 +32,9 @@
  *   the action point, which the target's nearest enclosing button or link in the flat tree, or else the target,
  *   must receive; an `input`, `textarea`, `select`, or editable target must receive it itself. The rendered check
  *   independently gates the first check on a rendering update.
+ * - **A measure**, an element capture's, checks only visible and stable, scrolling nothing. Its document may render
+ *   no frame, as an iframe out of view does, so a measure waits 100 ms for each frame at most; once one doesn't
+ *   come, it samples the box every 100 ms on a timer instead, since the page's timers can still move the element.
  */
 
 import * as Schema from "effect/Schema"
@@ -419,6 +422,8 @@ export type Request =
      * @default 0
      */
     readonly alignment?: number
+    /** For `Measure`: the token whose samples a round that ended not ready carries to the next round with it. */
+    readonly measure?: string
   }
   /** Removes the guard an action armed, and says whether it stopped the gesture. */
   | { readonly op: "disarm" }
@@ -3450,6 +3455,12 @@ export function engine(render: (root: SnapNode) => string) {
   const sameRect = (a: DOMRect, b: DOMRect) =>
     a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
 
+  /**
+   * How long a measure waits for a rendered frame before it samples the element's box on a timer instead, and that
+   * timer's interval, in milliseconds.
+   */
+  const measureInterval = 100
+
   const nextFrame = (timeout: number): Promise<boolean> =>
     new Promise((resume) => {
       const timer = setTimer(() => resume(false), Math.max(0, timeout))
@@ -3721,10 +3732,40 @@ export function engine(render: (root: SnapNode) => string) {
     readonly frames: number
   } | null = null
 
+  /**
+   * A measure's samples, carried from a round that ended not ready to the next round with its token, so samples
+   * taken on a timer the browser throttles, as in an iframe out of view, add up across rounds.
+   */
+  let measuring: {
+    readonly token: string
+    readonly tracked: Element | null
+    readonly rects: Array<DOMRect>
+    readonly timed: boolean
+  } | null = null
+
   /** State shared by ordinary and opted-in rounds; no continuation exists on the ordinary path. */
   const createAction = (request: Extract<Request, { op: "act" }>) => {
     const previous = stability !== null && request.stability === stability.token ? stability : null
     stability = null
+    const carried = request.measure !== undefined && measuring?.token === request.measure ? measuring : null
+    measuring = null
+    const state = createActionState(request, previous)
+    if (carried !== null) {
+      state.tracked = carried.tracked
+      state.rects = carried.rects
+      state.timed = carried.timed
+      // The carried samples are the baseline: this round's first sample waits, as any later one does
+      state.sampled = carried.rects.length > 0
+    }
+    return state
+  }
+
+  const createActionState = (
+    request: Extract<Request, { op: "act" }>,
+    previous:
+      | { readonly token: string; readonly element: Element; readonly rect: DOMRect; readonly frames: number }
+      | null
+  ) => {
     return {
       previous,
       end: now() + request.cap,
@@ -3735,6 +3776,8 @@ export function engine(render: (root: SnapNode) => string) {
       alignment: request.alignment ?? 0,
       frames: 0,
       sampled: false,
+      /** Set once a measure's document rendered no frame for `measureInterval`: later samples wait on the timer. */
+      timed: false,
       tracked: null as Element | null,
       rects: [] as Array<DOMRect>,
       /** Set once the owner stops the action; a pending clipping observation then never continues. */
@@ -3742,7 +3785,7 @@ export function engine(render: (root: SnapNode) => string) {
       cancelObservation: undefined as (() => void) | undefined
     }
   }
-  type ActionState = ReturnType<typeof createAction>
+  type ActionState = ReturnType<typeof createActionState>
   const noteAction = (state: ActionState, reason: NotReady) => {
     const key = JSON.stringify(reason)
     if (!state.seen.has(key)) {
@@ -3978,13 +4021,35 @@ export function engine(render: (root: SnapNode) => string) {
 
   const act = async (request: Extract<Request, { op: "act" }>): Promise<Response> => {
     const state = createAction(request)
+    const response = await actRounds(request, state)
+    if (request.action._tag === "Measure") {
+      measuring = response._tag === "NotReady" && request.measure !== undefined
+        ? { token: request.measure, tracked: state.tracked, rects: state.rects, timed: state.timed }
+        : null
+    }
+    return response
+  }
+
+  const actRounds = async (request: Extract<Request, { op: "act" }>, state: ActionState): Promise<Response> => {
     while (true) {
       const left = state.end - now()
       if (left <= 0) return actionTimeout(request, state)
       // The baseline is immediate; later samples and the independent rendered check wait for a frame.
       if (state.sampled || (request.checks.rendered && !(request.checks.stable > 0))) {
-        if (!(await nextFrame(left))) {
-          return actionFrameTimeout(request, state)
+        const measure = request.action._tag === "Measure"
+        if (measure && state.timed) {
+          // A sample a throttled timer takes after the round's end still counts, carried to the next round
+          await new Promise<void>((resume) => setTimer(() => resume(), Math.min(left, measureInterval)))
+        } else {
+          // A document that renders no frame, as an iframe out of view or a page in the background, still runs its
+          // timers, which can move the element: a measure waits `measureInterval` for a frame at most, then samples
+          // on the timer, since a capture never scrolls to make it render
+          const wait = measure ? Math.min(left, measureInterval) : left
+          if (!(await nextFrame(wait))) {
+            if (!measure) return actionFrameTimeout(request, state)
+            if (left <= measureInterval) return actionTimeout(request, state)
+            state.timed = true
+          }
         }
         state.frames++
       }
