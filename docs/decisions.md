@@ -54,6 +54,13 @@ Where Playwright's surface is a string DSL, or overlaps itself, ours isn't and d
 `AriaPattern`, not a YAML template with its own matching rules to specify and parse. The page clock's modes are data
 in `install(mode)`, not `setFixedTime` beside `install({ mode: "fixed" })`.
 
+A locator's string is CSS alone, as the browsers define it, and XPath is a typed value, `Locator.xpath`. Rejected:
+`text=`, `>>`, custom selector engines, and Playwright's CSS extensions (`:has-text()`, `:text()`, `:visible`,
+`:nth-match()`, and the layout pseudo-classes, such as `:right-of()` and `:near()`). Together they are a second,
+non-standard selector grammar inside the string. `filter({ hasText })`, `getByText`, `filter({ visible: true })`, and
+`nth` cover the common ones. The layout pseudo-classes have no typed form yet; one can be added later without breaking
+anything.
+
 **Outcomes come from evidence, never from a guess or a timer.** An adapter reports what the protocol showed. Firefox
 reports an unhandled rejection exactly as it reports a throw, so its exceptions are `kind: "unknown"`, not guessed
 from a missing stack, since a throw can lack one too. Nothing waits for a settling window after an action. Something
@@ -158,6 +165,11 @@ Discovering targets and attaching on `targetCreated` comes too late, so pausing 
 
 Stock WebKit with a reachable automation mode is WebKitGTK and WPE, on Linux. On macOS, WebKit is Safari, reached
 through `safaridriver` or Safari Technology Preview's WebDriver BiDi. Windows has no stock WebKit browser.
+
+**Linux and macOS are supported; Windows is untested and outside 1.0.** No CI runner covers Windows, and supporting it
+needs work outside the public API: ending a browser's whole process tree, which relies on POSIX process groups; the
+`strider` command's session, which is a Unix socket, and its launcher, which is a shell script; and path handling.
+Adding it later is additive, so 1.0 doesn't wait for it.
 
 **On launched stock WebKit, each context is a browser process.** An Automation session has one profile, so
 `Browser.newContext` launches another browser. Sharing one browser between contexts would make two `Browser.newPage`
@@ -365,6 +377,11 @@ when it ends, moving the enclosing dispatch as far as its own went.
   chosen by hand; the record as a parameter of the body, which would make the signature differ from `Effect.fn`'s and
   leave a helper unable to find the operation around it; and new phases for users' operations, since the five say
   where any operation stops and its steps say the rest.
+- **A `Timeout` names the URL its operation was asked to load,** in its `url` field and its message, as Playwright's
+  message does, read from the operation's `url.full` attribute and redacted by the diagnostics preset in force when
+  the operation opens, as its span is. Why: someone reading a timed-out `goto` from a log needs to know which URL was
+  loading. Rejected: the raw URL, which would carry credentials and query values past the preset; and leaving the
+  URL to the span alone, which a log of the error doesn't show.
 
 **Init scripts are ordered, not overridden.** A later script wins only a last-write-wins assignment. It can't undo an
 earlier script's listeners, requests, captured references, or clock. So scripts are an explicitly ordered bundle per
@@ -862,6 +879,12 @@ Rejected: retaining a 30-second wait for this observed race; retrying or returni
 `page.screenshot({ animations: "disabled" })` stops animations through the engine in every document of the page, and its release asks each of those documents to resume them on every exit, success, failure, timeout, or interruption, apart from the operation's deadline. Before the capture, the engine walks each document an animation frame at a time, finishing or cancelling what is playing, until a walk finds nothing playing and no new shadow root, within the operation's deadline, so what an end event's handler starts or plays again is stopped too. Each resumption is bounded at 5 seconds on the browser's clock, all at once, so cleanup adds at most 5 seconds to the capture, and a failure or an unanswered resumption is ignored, leaving that document's animations stopped. Before the capture, each stopped document counts the child frames it needs stopped, a cross-origin one or a same-origin one with animations, and the capture waits within its deadline for the browser to report a document for that many, so a frame an end event's handler adds is stopped too. A document keeps one record of the captures holding its animations stopped, so overlapping captures share it and the last to finish plays them again.
 
 Rejected: an unbounded resumption, which lets a page that stops answering after the capture hold its release, and an interruption, forever; failing the capture when the resumption fails, which would discard a capture the page already gave for cleanup it can't guarantee; keeping each capture's cancelled animations apart, which let the first of two overlapping captures play what the second was still capturing; serializing captures of a page, which would make one capture wait on another for no reason the browser imposes; and counting every child frame (`window.length`), which made a frame still loading, which has no document on Chromium and WebKit until it commits, hold every capture to its deadline.
+
+## An element capture waits for its element to be visible and still
+
+`page.screenshot({ area: { element } })` waits, within its deadline, for the element to be visible, its own box with a positive width and height (so a `display: contents` element, which has none, never passes on what its content shows), and its box to hold still across 2 animation frames, then captures the box the passing check measured, as Playwright's element screenshot does: a capture of an element just shown, or still moving, gave a different image on each browser (hidden, mid-move, refused as empty on Firefox, or transparent on WebKit). `checks: { visible, stable }` turns either wait off, and with both off the box is read once, as it is; a locator that matches nothing then fails at once with `NoMatch`, and otherwise waits, since nothing is visible yet. The capture scrolls nothing, as a clip is captured off-screen without scrolling, and a `ReadonlyPage` can capture. A document that renders no frame, as Chromium's and Firefox's out-of-view cross-site iframes and a page in the background, still runs its timers, which can move the element, so a capture waits 100 ms for each frame at most and then samples the box on a timer, each sample a full 100 ms after the last, even across rounds of checks; each round answers its samples and the capture sends them with the next, so a timer the browser throttles still adds up while the page keeps nothing between rounds; samples of another element, or from a document since replaced, are ignored; a box that keeps changing times out as not stable. Actions keep refusing a page that renders nothing, since their input needs it rendered.
+
+Rejected: measuring now, which a capture did before, and which made visual tests flaky per browser; Playwright's wait with no way to turn it off, which leaves no way to capture an element mid-transition; scrolling each iframe on the way into view, as actions do, which moves a page the caller may only read and departs from capturing off-screen areas without scrolling; passing `stable` at once when the document renders nothing, since its timers can still move the element; and keeping the samples in the page between rounds, since they belong to the capture: the page would have to be told when each capture ends, which a capture that fails or is interrupted may be unable to do and would have to wait for on an unresponsive page, and any limit on what it keeps would drop the samples of captures still running.
 
 ## No drawing wait for Chromium's cross-site iframes
 
@@ -2447,3 +2470,14 @@ Playwright's, the restore runs on failure too. It applies to every action that t
 `modifiers`, presses and hovers included, so the option means one thing everywhere. Rejected: additive modifiers,
 where a list only adds to what is held and `[]` means the same as leaving it out, which keeps a hold's key events to
 the ones asked for but leaves no plain gesture during a hold.
+
+## A text pattern tests the text as written; a string compares it collapsed
+
+Every text matcher, in `getByText`, `getByLabel`, the placeholder, alt, and title queries, a filter's `hasText` and
+`hasNotText`, `toHaveText`, and `toContainText`, with or without `useInnerText`, is handed the text, label, or
+attribute as written. A string compares with whitespace collapsed and trimmed on both sides, so markup's indentation
+and line breaks don't matter to it; a regular expression tests the text as it is. Playwright matches the same way, and
+a pattern is how an author asserts a line break, indentation, or repeated spaces. `readText` still returns the
+collapsed text, and accessible-name matchers still read accname's flat string, which is collapsed already. Rejected:
+collapsing for both, which kept one text for reads and every matcher but left no way to assert whitespace with a
+text matcher.

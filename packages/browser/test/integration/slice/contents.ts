@@ -4225,10 +4225,19 @@ export const contents = (
             assert.deepStrictEqual(box, { width: 120 * ratio, height: 80 * ratio })
             const frame = page.frame(page.locator("#frame"))
             yield* frame.locator("#inner").pipe(Expect.toBeVisible)
+            // The iframe is below the fold, where Chromium and Firefox render no frames for it, and the capture
+            // waits for its element to hold still without scrolling it into view
+            const inside = yield* frame.resolve
+            const scrolls = Effect.all([
+              page.evaluateInMainWorld(() => [scrollX, scrollY]),
+              inside.evaluateInMainWorld(() => [scrollX, scrollY])
+            ])
+            const before = yield* scrolls
             const inner = pngSize(
               yield* page.screenshot({ area: { element: frame.locator("#inner") } })
             )
             assert.deepStrictEqual(inner, { width: 50 * ratio, height: 40 * ratio })
+            assert.deepStrictEqual(yield* scrolls, before)
             const full = pngSize(yield* page.screenshot({ area: "fullPage" }))
             assert.strictEqual(full.height, (1500 + 80 + 200 + 1000) * ratio + (full.height % ratio))
             // Every backend writes JPEG: stock WebKit re-encodes its PNG with its own encoder, as it does WebP
@@ -4247,11 +4256,92 @@ export const contents = (
                 capability: "screenshot.format"
               })
             }
-            const missing = reasonOf(
-              yield* Effect.exit(page.screenshot({ area: { element: page.locator("#none") } }))
+            // An element that isn't there isn't visible yet, so the capture waits for it until its deadline
+            const waited = reasonOf(
+              yield* Effect.exit(
+                page.screenshot({ area: { element: page.locator("#none") } }).pipe(Deadline.within("1 second"))
+              )
             )
-            // A capture never waits: an element that isn't there is the locator's NoMatch (QUIRKS.md, Q126)
+            assert(Deadline.isTimeout(waited), String(waited))
+            // With its checks off, it doesn't wait: an element that isn't there is the locator's NoMatch
+            const missing = reasonOf(
+              yield* Effect.exit(
+                page.screenshot({ area: { element: page.locator("#none") }, checks: { visible: false, stable: false } })
+              )
+            )
             assert.strictEqual((missing as unknown as Page.PageError).reason._tag, "NoMatch")
+          }))
+        }), timeout)
+
+      it.effect("waits for an element to be shown and to hold still before capturing it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><body style="margin:0"><div id="grow" style="display:none;width:10px;height:20px;background:red"></div></body>`
+              ),
+              { waitUntil: "load" }
+            )
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            // Shown after the capture starts, then widened from 10px to 120px by a transition
+            const grow = (delay: number, duration: number) =>
+              page.evaluateInMainWorld(([delay, duration]) => {
+                const element = document.querySelector<HTMLElement>("#grow")!
+                element.style.transition = "none"
+                element.style.display = "none"
+                element.style.width = "10px"
+                setTimeout(() => {
+                  element.style.display = "block"
+                  element.getBoundingClientRect()
+                  element.style.transition = `width ${duration}ms linear`
+                  element.style.width = "120px"
+                }, delay)
+              }, [delay, duration] as const)
+            const element = page.locator("#grow")
+            yield* grow(200, 400)
+            assert.deepStrictEqual(pngSize(yield* page.screenshot({ area: { element } })), {
+              width: 120 * ratio,
+              height: 20 * ratio
+            })
+            // With its checks off, the element is captured as it is, mid-transition
+            yield* grow(0, 3000)
+            yield* element.pipe(Expect.toBeVisible)
+            const now = pngSize(
+              yield* page.screenshot({ area: { element }, checks: { visible: false, stable: false } })
+            )
+            assert.isBelow(now.width, 120 * ratio)
+            assert.strictEqual(now.height, 20 * ratio)
+          }))
+        }), timeout)
+
+      it.effect("waits for a capture element's own box when its contents are visible", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><div id="contents" style="display:contents"><button>Visible</button></div>`
+              ),
+              { waitUntil: "load" }
+            )
+            const error = reasonOf(
+              yield* Effect.exit(
+                page.screenshot({ area: { element: page.locator("#contents") } }).pipe(Deadline.within("1 second"))
+              )
+            )
+            assert(Deadline.isTimeout(error), String(error))
+            assert.match(
+              Option.getOrElse(error.hint, () =>
+                ""),
+              /isn't visible/
+            )
           }))
         }), timeout)
 
@@ -4356,8 +4446,18 @@ export const contents = (
               ),
               { waitUntil: "load" }
             )
+            // An element with no height isn't visible, so by default the capture waits for it until its deadline
+            const waited = reasonOf(
+              yield* Effect.exit(
+                page.screenshot({ area: { element: page.locator("#flat") } }).pipe(Deadline.within("1 second"))
+              )
+            )
+            assert(Deadline.isTimeout(waited), String(waited))
+            assert.match(waited.message, /isn't visible/)
             for (const selector of ["#flat", "#fractional"]) {
-              const exit = yield* Effect.exit(page.screenshot({ area: { element: page.locator(selector) } }))
+              const exit = yield* Effect.exit(
+                page.screenshot({ area: { element: page.locator(selector) }, checks: { visible: false } })
+              )
               assert(Exit.isFailure(exit), `a capture of ${selector}, with no height, succeeded`)
               const error = reasonOf(exit)
               assert.strictEqual(error?._tag, "PageError", String(exit))
@@ -4377,7 +4477,9 @@ export const contents = (
             )
             const element = page.locator("#thin")
             for (const beyondViewport of [false, true]) {
-              const exit = yield* Effect.exit(page.screenshot({ area: { element }, beyondViewport }))
+              const exit = yield* Effect.exit(
+                page.screenshot({ area: { element }, beyondViewport, checks: { visible: false } })
+              )
               assert(Exit.isFailure(exit), "a capture of a zero-width element succeeded")
               const error = reasonOf(exit)
               if (!Page.isPageError(error) || error.reason._tag !== "InvalidInput") {
@@ -5150,9 +5252,7 @@ export const contents = (
             )
             yield* Fiber.interrupt(second)
             assert.strictEqual(
-              yield* page.evaluateInMainWorld(() =>
-                getComputedStyle(document.querySelector("input")!).caretColor
-              ),
+              yield* page.evaluateInMainWorld(() => getComputedStyle(document.querySelector("input")!).caretColor),
               "rgb(255, 0, 0)"
             )
             assert.strictEqual(during, "rgba(0, 0, 0, 0)")
@@ -5179,9 +5279,7 @@ export const contents = (
             const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
-            yield* Effect.addFinalizer(() =>
-              Effect.sync(() => hook.mockRestore())
-            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
             yield* page.locator("#second").focus()
@@ -5263,7 +5361,9 @@ export const contents = (
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
             yield* Effect.addFinalizer(() =>
-              Effect.sync(() => hook.mockRestore())
+              Effect.sync(() =>
+                hook.mockRestore()
+              )
             )
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
@@ -5335,9 +5435,7 @@ export const contents = (
               { waitUntil: "load" }
             )
             yield* page.locator("#field").focus()
-            const ratio = yield* page.evaluateInMainWorld(() =>
-              devicePixelRatio
-            )
+            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
             // Each capture of the field's box, a blink apart, so a caret that shows in any of them is seen
             for (let i = 0; i < 6; i++) {
               const png = yield* page.screenshot()
@@ -5877,7 +5975,9 @@ export const contents = (
             assert.deepStrictEqual(names(yield* jar.listFor(crossSite)), ["other"])
             yield* page.reload()
             assert.include(
-              yield* page.evaluateInMainWorld(() => document.cookie),
+              yield* page.evaluateInMainWorld(() =>
+                document.cookie
+              ),
               "plain=1"
             )
             assert.include(
@@ -5985,9 +6085,7 @@ export const contents = (
             // Where a context's list is the cookies its pages are sent (QUIRKS.md, Q225), this page is sent all four
             yield* page.goto(`${origin}/app/page`)
             const names = Effect.map(jar.list, (cookies) =>
-              cookies.map((cookie) =>
-                cookie.name
-              ).sort())
+              cookies.map((cookie) => cookie.name).sort())
             assert.deepStrictEqual(yield* names, ["keep", "pref_a", "pref_b", "scoped"])
             yield* jar.remove({ name: /^pref_/g })
             assert.deepStrictEqual(yield* names, ["keep", "scoped"])
@@ -6030,9 +6128,9 @@ export const contents = (
               })
               yield* jar.remove({ name: "chip", partitionKey: news })
               const values = Effect.map(jar.list, (cookies) =>
-                cookies.filter((cookie) => cookie.name !== "keep").map((cookie) =>
-                  Redacted.value(cookie.value)
-                )
+                cookies.filter((cookie) =>
+                  cookie.name !== "keep"
+                ).map((cookie) => Redacted.value(cookie.value))
                   .sort())
               assert.deepStrictEqual(yield* values, ["1", "unpartitioned"])
               // With no partition, a remove reaches every one
@@ -6553,7 +6651,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             if (yield* supports("isolatedWorlds")) {
               assert.strictEqual(
-                yield* frame.evaluate(() => Reflect.get(window, "innerGlobal") ?? null),
+                yield* frame.evaluate(() =>
+                  Reflect.get(window, "innerGlobal") ?? null
+                ),
                 null
               )
               assert.strictEqual(

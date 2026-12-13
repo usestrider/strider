@@ -262,6 +262,12 @@ export interface Writable {
    * Closes this side with a code and reason that the page sees in its `close` event, or the real server receives as a
    * native close. A code outside 1000 and 3000–4999, or a reason over 123 UTF-8 bytes, fails with `InvalidInput`.
    *
+   * **Details**
+   *
+   * Closing the page of a proxied connection closes the real server too, with the same code and reason, as a close
+   * the page's own script makes does. Without a code, the server receives a close without one; a reason without a
+   * code is sent with 1000. A server still connecting is abandoned, as a native socket closed while connecting is.
+   *
    * **Example** (Ending the connection with a code)
    *
    * ```ts import.meta.vitest

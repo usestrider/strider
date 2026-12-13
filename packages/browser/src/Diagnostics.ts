@@ -207,8 +207,9 @@ export type Preset = typeof Preset.Type
  * **Details**
  *
  * The default is `"strict"`, tests included; set it with `withPreset`. Each operation's span reads it as it
- * opens, for its `url.full` and a connection's `browser.endpoint`. Connecting to a browser reads it for the endpoint
- * its errors name, and for the spans of the HTTP requests that look the browser up. Under `"strict"`, the error for an
+ * opens, for its `url.full` and a connection's `browser.endpoint`, and so does the operation's `Deadline.Timeout`,
+ * for the URL it names in its `url` field and its message. Connecting to a browser reads it for the endpoint its
+ * errors name, and for the spans of the HTTP requests that look the browser up. Under `"strict"`, the error for an
  * endpoint that doesn't parse leaves the endpoint out.
  *
  * @stability unstable
