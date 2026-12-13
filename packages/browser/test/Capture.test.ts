@@ -1,10 +1,16 @@
 import { assert, describe, it } from "@effect/vitest"
 import { Browser, type Page } from "@usestrider/browser"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import * as CapturePolicy from "../src/ai/CapturePolicy.ts"
+import type * as Adapter from "../src/internal/adapter.ts"
+import * as BrowserImpl from "../src/internal/browser.ts"
+import * as Engine from "../src/internal/engine.ts"
+import * as Fake from "../src/internal/fake.ts"
 import * as SnapshotImpl from "../src/internal/snapshot.ts"
 import * as Toolkit from "../src/internal/toolkit.ts"
 import * as MonotonicInstant from "../src/MonotonicInstant.ts"
@@ -37,6 +43,120 @@ it.effect("refuses screenshot checks on an area that isn't an element", () =>
       }
     }
   })).pipe(Effect.provide(Browser.layerTest(""))))
+
+/** A browser whose engine answers an element capture's requests with `answer`, keeping each request it is sent. */
+const measuring = (answer: (request: Engine.Request) => Effect.Effect<unknown>) => {
+  const requests: Array<{ readonly realm: Target.RealmId; readonly request: Engine.Request }> = []
+  const layer = BrowserImpl.layer((sink) =>
+    Fake.connect([], {
+      info: new Browser.Info(Fake.info),
+      capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+    })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+      ...adapter,
+      realm: (document) => Effect.succeed(Target.RealmId.make(`realm of ${document}`)),
+      screenshot: () => Effect.succeed(new Uint8Array([1])),
+      evaluate: Effect.fnUntraced(function*(realm, call) {
+        if (call.functionDeclaration === Engine.install) {
+          return { _tag: "Value", value: { type: "string", value: "installed" } } as const
+        }
+        const argument = call.arguments[0]
+        assert(argument?._tag === "Value" && argument.value.type === "string")
+        const request = JSON.parse(argument.value.value) as Engine.Request
+        requests.push({ realm, request })
+        const response = request.op === "measureRelease" ? { _tag: "MeasureReleased" } : yield* answer(request)
+        return { _tag: "Value", value: { type: "string", value: JSON.stringify(response) } } as const
+      })
+    })))
+  )
+  /** The realm and token of each round of checks, and of each release. */
+  const rounds = () =>
+    requests.flatMap(({ realm, request }) => request.op === "act" ? [{ realm, token: request.measure }] : [])
+  const releases = () =>
+    requests.flatMap(({ realm, request }) => request.op === "measureRelease" ? [{ realm, token: request.token }] : [])
+  return { layer, releases, rounds }
+}
+
+const measured = {
+  _tag: "Ready",
+  element: "p#target",
+  scrolled: false,
+  point: null,
+  draggable: false,
+  checked: null,
+  fill: null,
+  selected: null,
+  box: { rect: { x: 0, y: 0, width: 10, height: 10 }, scroll: { x: 0, y: 0 } }
+}
+
+const unmeasured = {
+  _tag: "NotReady",
+  reason: { _tag: "NotVisible" },
+  history: [{ _tag: "NotVisible" }],
+  scrolled: false,
+  checked: true
+}
+
+describe("an element capture's samples", () => {
+  it.effect("are released in the first round's document when the capture is interrupted before it answers", () =>
+    Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const { layer, releases, rounds } = measuring(() =>
+        Effect.andThen(Deferred.succeed(sent, undefined), Effect.never)
+      )
+      yield* Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const capture = yield* page.screenshot({ area: { element: page.locator("#target") }, caret: "initial" }).pipe(
+          Effect.forkChild
+        )
+        yield* Deferred.await(sent)
+        yield* Fiber.interrupt(capture)
+        assert.lengthOf(rounds(), 1)
+        assert.isDefined(rounds()[0]!.token)
+        assert.deepStrictEqual(releases(), rounds())
+      }).pipe(Effect.scoped, Effect.provide(layer))
+    }))
+
+  it.effect("need no release once a round has answered with the box", () =>
+    Effect.gen(function*() {
+      for (const waits of [0, 1]) {
+        let round = 0
+        const { layer, releases, rounds } = measuring(() => Effect.sync(() => round++ < waits ? unmeasured : measured))
+        yield* Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          yield* page.screenshot({ area: { element: page.locator("#target") }, caret: "initial" })
+          assert.lengthOf(rounds(), waits + 1)
+          assert.deepStrictEqual(releases(), [])
+        }).pipe(Effect.scoped, Effect.provide(layer))
+      }
+    }))
+
+  it.effect("are released when a later round ends in the search across frames, before it is sent", () =>
+    Effect.gen(function*() {
+      let searches = 0
+      const { layer, releases, rounds } = measuring((request) =>
+        Effect.sync(() =>
+          request.op === "count"
+            ? { _tag: "Count", count: 0 }
+            : request.op === "candidates"
+            ? searches++ === 0
+              ? { _tag: "Strict", count: 1, visible: 1, candidates: [] }
+              : { _tag: "StaleRef", why: "Replaced" }
+            : unmeasured
+        )
+      )
+      yield* Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const error = yield* page.screenshot({
+          area: { element: page.anyFrame.locator("#target") },
+          caret: "initial"
+        }).pipe(Effect.flip)
+        assert.strictEqual(error._tag, "PageError")
+        assert.strictEqual(searches, 2)
+        assert.lengthOf(rounds(), 1)
+        assert.deepStrictEqual(releases(), rounds())
+      }).pipe(Effect.scoped, Effect.provide(layer))
+    }))
+})
 
 it.effect("refuses a PDF outline without tags, printed whole or streamed", () =>
   Effect.scoped(Effect.gen(function*() {
