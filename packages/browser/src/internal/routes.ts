@@ -13,6 +13,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as FiberSet from "effect/FiberSet"
+import * as Headers from "effect/http/Headers"
 import * as HttpBody from "effect/http/HttpBody"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
@@ -30,6 +31,7 @@ import type * as Url from "../Url.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BaseUrl from "./baseUrl.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as BrowserOwnedHeaders from "./browserOwnedHeaders.ts"
 import * as Handlers from "./handlers.ts"
 import * as HeaderFields from "./headerFields.ts"
 import type * as Model from "./model.ts"
@@ -127,11 +129,38 @@ const unchanged = (paused: Model.PausedRequestEvent): HttpClientRequest.HttpClie
 }
 
 /**
+ * `request` with the browser's own headers as `original` has them: a change can't set or remove one. Each header but
+ * `Content-Length`, which follows the body a change sets.
+ */
+const keepingBrowserOwned = (
+  request: HttpClientRequest.HttpClientRequest,
+  original: HttpClientRequest.HttpClientRequest
+): HttpClientRequest.HttpClientRequest => {
+  const owned = (headers: Headers.Headers) =>
+    Object.entries(plain(headers)).filter(([name, value]) =>
+      name.toLowerCase() !== "content-length" && BrowserOwnedHeaders.owned(name, value)
+    )
+  const changed = owned(request.headers)
+  const kept = owned(original.headers)
+  if (changed.length === 0 && kept.length === 0) return request
+  return HttpClientRequest.makeWith(
+    request.method,
+    request.url,
+    request.urlParams,
+    request.hash,
+    Headers.setAll(Headers.removeMany(request.headers, changed.map(([name]) => name)), Object.fromEntries(kept)),
+    request.body
+  )
+}
+
+/**
  * A paused request, changed by `change` on top of the changes before it: what the routes below see, and what
  * continuing it sends, which is only what differs from the request the browser paused, so a header added doesn't
  * resend the body. A body a change set, an empty one included, is read once, and reused while later changes keep it.
  * A new URL with another scheme than the paused request's is never continued to, so the request continues unchanged;
  * the routes below still see it, and one of them may fulfill it.
+ * The browser's own headers stay as it paused them, and a continue leaves out `Cookie`, so the browser sends its
+ * store's cookies as they are when the request goes.
  */
 const changedTo = (
   paused: Model.PausedRequestEvent,
@@ -141,7 +170,7 @@ const changedTo = (
   Effect.gen(function*() {
     const original = unchanged(paused)
     const base = previous?.request ?? original
-    const request = change(base)
+    const request = keepingBrowserOwned(change(base), original)
     const url = (request: HttpClientRequest.HttpClientRequest) =>
       Effect.map(HttpClientRequest.toWeb(request), (web) => web.url).pipe(
         Effect.mapError((error) => new Undecidable({ message: `its URL doesn't parse: ${error.message}` }))
@@ -170,10 +199,15 @@ const changedTo = (
         !Object.keys(request.headers).some((name) => name.toLowerCase() === "content-type")
       ? { ...(headers ?? plain(original.headers)), "content-type": contentType }
       : headers
-    // The browser says a body's length: Chromium refuses the header from a client
+    // The browser says a body's length: Chromium refuses the header from a client. Without a cookie, it sends the
+    // store's current ones
     const withType = typed === undefined
       ? typed
-      : Object.fromEntries(Object.entries(typed).filter(([name]) => name.toLowerCase() !== "content-length"))
+      : Object.fromEntries(
+        Object.entries(typed).filter(([name]) =>
+          name.toLowerCase() !== "content-length" && name.toLowerCase() !== "cookie"
+        )
+      )
     return {
       request,
       seen: new NetworkRequest.NetworkRequest({
@@ -240,7 +274,16 @@ const toAdapter = (
       }
       case "Fulfill": {
         const context = yield* Effect.context<never>()
-        const web = HttpServerResponse.toWeb(data.response, { context })
+        // A web Response can't hold a status below 200, which a browser fulfills: such a response is converted
+        // as a 200 for its headers and body, and keeps its own status and text. Any other takes the converted
+        // one's, which a raw web Response sets
+        const informational = data.response.status < 200
+        const web = HttpServerResponse.toWeb(
+          informational ? HttpServerResponse.setStatus(data.response, 200) : data.response,
+          { context }
+        )
+        const status = informational ? data.response.status : web.status
+        const statusText = informational ? data.response.statusText : web.statusText
         const headers: Record<string, string> = {}
         web.headers.forEach((value, name) => {
           if (name !== "set-cookie") headers[name] = value
@@ -248,7 +291,7 @@ const toAdapter = (
         // Several cookies in one record, a line each, which the adapters send as separate headers
         const cookies = web.headers.getSetCookie()
         if (cookies.length > 0) headers["set-cookie"] = cookies.join("\n")
-        return { _tag: "Fulfill", status: web.status, headers, body: yield* bytesOf(web) }
+        return { _tag: "Fulfill", status, statusText, headers, body: yield* bytesOf(web) }
       }
       case "Abort":
         return { _tag: "Fail", error: data.reason }
@@ -317,8 +360,9 @@ const intercepted = (
 }
 
 /**
- * Registers a route for the caller's scope; removing it, or closing the scope, releases its intercept. With
- * `times`, it runs its handler for that many requests, then removes itself.
+ * Registers a route for the caller's scope. Removing it stops it matching new requests and releases its intercept
+ * once the handlers still running have decided; closing the scope releases it at once, interrupting them, and their
+ * requests fall through. With `times`, it runs its handler for that many requests, then removes itself.
  */
 export const register = <E, R, P extends Route.Phase>(
   owner: Owner,
@@ -369,13 +413,29 @@ export const register = <E, R, P extends Route.Phase>(
     const fibers = yield* FiberSet.make<Route.Decision<P>, E>().pipe(Scope.provide(scope))
     const hits = yield* SubscriptionRef.make(0)
     // Requests are decided concurrently, so a use is claimed before the handler runs: between yields, nothing else
-    // runs. The route removes itself once the last request it claimed is decided, not before, since closing its
-    // scope interrupts the handlers still running and releasing its intercept could let a request go on undecided.
+    // runs. A route that has run out of uses, or was removed, claims no more, and closes its scope once the last
+    // request it claimed is decided, not before, since closing it interrupts the handlers still running and
+    // releasing its intercept could let a request go on undecided.
     let left = times ?? Number.POSITIVE_INFINITY
     let deciding = 0
-    const settled = Effect.suspend(() =>
-      --deciding === 0 && left === 0 ? Operation.detached(Scope.close(scope, Exit.void)) : Effect.void
+    const close = Effect.suspend(() =>
+      deciding === 0 && left === 0 ? Operation.detached(Scope.close(scope, Exit.void)) : Effect.void
     )
+    // A request paused before the scope closed may still ask the route; it claims nothing then, and falls through.
+    // Added after the handlers' FiberSet, so it runs before they are interrupted, and a handler interrupted then can
+    // be told from one that interrupted itself.
+    let closed = false
+    yield* Scope.addFinalizer(
+      scope,
+      Effect.sync(() => {
+        left = 0
+        closed = true
+      })
+    )
+    const settled = Effect.suspend(() => {
+      deciding--
+      return close
+    })
     const route: Model.RouteEntry = {
       phase,
       matches,
@@ -384,7 +444,7 @@ export const register = <E, R, P extends Route.Phase>(
           if (left === 0) return Effect.succeed({ _tag: "Fallthrough" } as const)
           left--
           deciding++
-          return times === undefined ? decide(obligation, paused, changed) : decide(obligation, paused, changed).pipe(
+          return decide(obligation, paused, changed).pipe(
             Effect.map((answer): Model.RouteAnswer => ({ ...answer, settled })),
             Effect.onInterrupt(() => settled)
           )
@@ -411,6 +471,11 @@ export const register = <E, R, P extends Route.Phase>(
         if (Option.isNone(exit)) {
           yield* Fiber.interrupt(fiber)
           return yield* failed(`it took more than ${Duration.format(budget)}`)
+        }
+        // Interrupted by its route's scope closing while it ran: the routes below decide, as they would had it
+        // never matched. A handler that interrupted itself gets the default, as for any other failure.
+        if (closed && Exit.isFailure(exit.value) && Cause.hasInterruptsOnly(exit.value.cause)) {
+          return { _tag: "Fallthrough" } as const
         }
         if (Exit.isFailure(exit.value)) return yield* failed("it failed", exit.value.cause)
         const data = RouteDecision.data(exit.value.value)
@@ -441,7 +506,11 @@ export const register = <E, R, P extends Route.Phase>(
       Effect.onError(() => Scope.close(scope, Exit.void))
     )
     const registration: Route.Registration = {
-      remove: Scope.close(scope, Exit.void),
+      // A handler still running finishes within its budget, and may fall through to the routes below
+      remove: Effect.suspend(() => {
+        left = 0
+        return close
+      }),
       hits: Watchable.make({
         ref: hits,
         project: Option.some,

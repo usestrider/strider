@@ -64,7 +64,7 @@ const activate = Effect.fnUntraced(function*(world: World, page: Target.Navigabl
 
 /** The realm of a page's current document in a world, waiting for it if it isn't there yet. */
 const mainRealm = Effect.fnUntraced(function*(world: World, navigable: Target.NavigableId) {
-  const committed = world.facts.all("DocumentCommitted").filter((fact) => fact.navigable === navigable).at(-1)
+  const committed = world.facts.all("DocumentCommitted").findLast((fact) => fact.navigable === navigable)
   assert.isDefined(committed, `no document committed in ${navigable}`)
   // A main-world realm created for the document, or the initial about:blank's, which it reused (probe 2)
   const isMain = (realm: Target.RealmId) =>
@@ -388,6 +388,31 @@ export const conformance = (backend: Backend) =>
             assert.strictEqual(urlOf(reloaded), `${world.site.origin}/json`)
           }), timeout)
 
+        it.effect("gives a document traversal restores from the back/forward cache its realm, back and forward", () =>
+          Effect.gen(function*() {
+            const world = yield* setup(backend)
+            if (!(yield* supports(world, "navigation.traverse"))) {
+              return
+            }
+            const { page } = yield* newPage(world)
+            yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
+            // Still on the window only when the cache restores the document itself
+            yield* evaluate(world, page, "() => { window.__kept = 1; return true }")
+            yield* gotoLoaded(world, page, `${world.site.origin}/child`)
+            yield* evaluate(world, page, "() => { window.__kept = 2; return true }")
+            for (const [delta, path, kept] of [[-1, "/hello", 1], [1, "/child", 2]] as const) {
+              const navigation = yield* world.adapter.traverse(page, delta)
+              assert(Option.isSome(navigation), "there is an entry")
+              const { outcome } = yield* world.facts.when("NavigationEnded", (fact) =>
+                fact.navigation === navigation.value)
+              assert(outcome._tag === "Committed" || outcome._tag === "Restored", `outcome ${outcome._tag}`)
+              assert.strictEqual(yield* evaluate(world, page, "() => location.pathname"), path)
+              if (outcome._tag === "Restored") {
+                assert.strictEqual(yield* evaluate(world, page, "() => window.__kept"), kept)
+              }
+            }
+          }), timeout)
+
         it.effect("says what served each response: the network, the cache, a service worker, a route", () =>
           Effect.gen(function*() {
             const world = yield* setup(backend)
@@ -442,7 +467,8 @@ export const conformance = (backend: Backend) =>
             )
             const fromWorker = yield* world.facts.when(
               "ResponseReceived",
-              (fact) => fact.response.url === `${world.site.origin}/from-sw`
+              (fact) =>
+                fact.response.url === `${world.site.origin}/from-sw`
             )
             assert.strictEqual(fromWorker.response.servedBy, precise ? "serviceWorker" : "cacheOrServiceWorker")
           }), timeout)
@@ -475,16 +501,21 @@ export const conformance = (backend: Backend) =>
                   frame.frame
                 )
               ]
-              const realms = yield* Effect.forEach(navigables, (navigable) => mainRealm(world, navigable))
+              const realms = yield* Effect.forEach(navigables, (navigable) =>
+                mainRealm(world, navigable))
               // A cross-document navigation replaces the page's document and ends its frames' documents with it.
               yield* goto(world, page, `${world.site.origin}/hello`)
-              const replacement = world.facts.all("DocumentCommitted").filter((fact) => fact.navigable === page).at(-1)!
+              const replacement = world.facts.all("DocumentCommitted").findLast((fact) =>
+                fact.navigable === page
+              )!
               const ends = yield* Effect.forEach(navigables, (navigable, index): Effect.Effect<Adapter.Fact> =>
                 index === 0
                   ? Effect.succeed(replacement)
-                  : world.facts.when("NavigableRemoved", (fact) => fact.navigable === navigable))
+                  : world.facts.when("NavigableRemoved", (fact) =>
+                    fact.navigable === navigable))
               const removals = yield* Effect.forEach(realms, (realm) =>
-                world.facts.when("RealmRemoved", (fact) => fact.realm === realm))
+                world.facts.when("RealmRemoved", (fact) =>
+                  fact.realm === realm))
               // Whether the model still holds the document when its realm is reported gone: a call in the realm
               // that fails there sees a live document.
               const gap = removals.map((removal, index) =>
@@ -541,7 +572,7 @@ export const conformance = (backend: Backend) =>
               yield* mainRealm(world, frame.frame)
             }
             const urls: Array<string> = frames.map((frame) =>
-              world.facts.all("DocumentCommitted").filter((fact) => fact.navigable === frame.frame).at(-1)!.url
+              world.facts.all("DocumentCommitted").findLast((fact) => fact.navigable === frame.frame)!.url
             )
             assert.sameMembers(urls, [`${world.site.origin}/child`, `${world.site.crossSite}/child`])
             // The cross-site frame is evaluated in its own process
@@ -840,7 +871,7 @@ export const conformance = (backend: Backend) =>
             }
             // A node returned from one world is an argument in another
             if (yield* supports(world, "isolatedWorlds")) {
-              const committed = world.facts.all("DocumentCommitted").filter((fact) => fact.navigable === page).at(-1)!
+              const committed = world.facts.all("DocumentCommitted").findLast((fact) => fact.navigable === page)!
               const isolated = yield* world.adapter.realm(committed.document, {
                 _tag: "Isolated",
                 name: "conformance"

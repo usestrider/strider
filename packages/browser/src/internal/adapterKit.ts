@@ -47,6 +47,7 @@ import type * as PageNavigation from "../PageNavigation.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import * as Target from "../Target.ts"
 import * as Adapter from "./adapter.ts"
+import * as BrowserOwnedHeaders from "./browserOwnedHeaders.ts"
 import type * as ConsoleFormat from "./consoleFormat.ts"
 import * as ConsolePreview from "./consolePreview.ts"
 import type * as ProtocolClient from "./protocolClient.ts"
@@ -639,17 +640,17 @@ const own = (headers: Readonly<Record<string, string>>, name: string) => Object.
 const lowered = (headers: Readonly<Record<string, string>>): Record<string, string> =>
   Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]))
 
-// The length belongs to each hop's own body, which the browser sets
-const withoutLength = (headers: Record<string, string>) =>
-  Object.fromEntries(Object.entries(headers).filter(([name]) => name !== "content-length"))
+// A route can't change the browser's own headers, such as each hop's own body's length or its cookies
+const withoutBrowserOwned = (headers: Record<string, string>) =>
+  Object.fromEntries(Object.entries(headers).filter(([name, value]) => !BrowserOwnedHeaders.owned(name, value)))
 
 /** The change from `paused` to `sent`, or `undefined` when there is none. */
 export const headerChange = (
   sent: Readonly<Record<string, string>>,
   paused: Readonly<Record<string, string>>
 ): HeaderChange | undefined => {
-  const after = withoutLength(lowered(sent))
-  const before = withoutLength(lowered(paused))
+  const after = withoutBrowserOwned(lowered(sent))
+  const before = withoutBrowserOwned(lowered(paused))
   const set = Object.fromEntries(
     Object.entries(after).filter(([name, value]) => !own(before, name) || before[name] !== value)
   )

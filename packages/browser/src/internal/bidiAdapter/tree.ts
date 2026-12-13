@@ -1,7 +1,8 @@
 /**
  * The navigable tree as BiDi reports it: user contexts, navigables, documents, realms and navigations, added and
  * ended, with the facts each change makes. Firefox creates a new document's realm before `navigationCommitted`, so
- * a replacement main realm and its sandboxes are held for the next commit, which excludes the old realms.
+ * a replacement main realm and its sandboxes are held for the next commit, which excludes the old realms, unless
+ * nothing could commit another document, when it replaces the old realms in the same document (`evaluation.ts`).
  */
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -146,6 +147,7 @@ export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.Cl
       cancelRestoration(realm.navigable!)
       realm.navigable!.pendingRealms.splice(pending, 1)
     }
+    for (const ended of state.realmEnds) ended(realm, reason)
   })
 
 export const endNavigation = (

@@ -180,7 +180,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
         }), timeout)
 
       it.effect(
-        "keeps a popup's opener rendering: on Firefox as launched, elsewhere with focus emulated",
+        "keeps a popup's opener rendering: on Firefox as launched, on Chromium by default, elsewhere with focus emulated",
         () =>
           Effect.gen(function*() {
             if (yield* popupsRefused()) return
@@ -189,10 +189,10 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
               `<button onclick="document.getElementById('out').textContent = 'clicked'">After</button><p id="out">not yet</p>`
             )
             // Firefox opens the popup as a window, so its opener stays in front of its own (QUIRKS.md, Q71); Chromium
-            // opens it as a tab over its opener, which renders nothing until focus is emulated (Q19)
-            const act = (focus: "system" | "emulated") =>
+            // opens it as a tab over its opener, which renders nothing unless focus is emulated, as it is by default (Q19)
+            const act = (focus: "system" | "emulated" | undefined) =>
               Effect.scoped(Effect.gen(function*() {
-                const context = yield* Browser.newContext({ focus })
+                const context = yield* Browser.newContext(focus === undefined ? {} : { focus })
                 const page = yield* context.newPage
                 yield* page.goto(url)
                 const popup = yield* Popup.next(page, { url: `${origin}/child` })
@@ -213,6 +213,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
                 const error = Option.getOrThrow(Exit.findErrorOption(unemulated))
                 assert(Deadline.isTimeout(error), String(error))
                 assert.include(Option.getOrElse(error.hint, () => ""), `focus: "emulated"`)
+                assert.isTrue(Exit.isSuccess(yield* act(undefined)))
               }
               assert.isTrue(Exit.isSuccess(yield* act("emulated")))
             }

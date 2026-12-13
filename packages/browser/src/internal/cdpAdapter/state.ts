@@ -11,12 +11,14 @@ import type * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
+import type * as Fetch from "../../cdp/Fetch.ts"
 import type * as Input from "../../cdp/Input.ts"
 import type * as Network from "../../cdp/Network.ts"
 import type * as Dialog from "../../Dialog.ts"
 import type * as Download from "../../Download.ts"
 import type * as NetworkConnection from "../../NetworkConnection.ts"
 import type * as NetworkRequest from "../../NetworkRequest.ts"
+import type * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import type * as UserContext from "../../UserContext.ts"
 import type * as Adapter from "../adapter.ts"
@@ -25,6 +27,7 @@ import * as Declarations from "../declarations.ts"
 import * as Groups from "../objectGroups.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import type * as Sizes from "../requestSizes.ts"
+import type * as Timing from "../requestTiming.ts"
 import * as Retired from "../retired.ts"
 import * as WorldNames from "../worldNames.ts"
 
@@ -36,16 +39,16 @@ export type ContextGate = (
   page: PageEntry | undefined,
   waiting: boolean,
   adopted: boolean
-) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | import("../../protocol/Protocol.ts").ProtocolError>
+) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | Protocol.ProtocolError>
 export type WorkerGate = (
   state: State,
   target: TargetEntry,
   waiting: boolean
-) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | import("../../protocol/Protocol.ts").ProtocolError>
+) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | Protocol.ProtocolError>
 
 export class ContextEntry {
-  declare requestSizes?: Map<string, import("../requestSizes.ts").Collector> | undefined
-  declare requestTiming?: Map<string, import("../requestTiming.ts").Collector> | undefined
+  declare requestSizes?: Map<string, Sizes.Collector> | undefined
+  declare requestTiming?: Map<string, Timing.Collector> | undefined
   declare proxy?: Adapter.ProxyOptions | undefined
   declare readonly id: UserContext.Id
   /** CDP's id; the default context's too, once a page in it reports it. */
@@ -148,7 +151,7 @@ export interface TargetEntry {
   cacheConfirmation?:
     | {
       readonly disabled: boolean
-      readonly fiber: Fiber.Fiber<void, import("../../protocol/Protocol.ts").ProtocolError>
+      readonly fiber: Fiber.Fiber<void, Protocol.ProtocolError>
     }
     | undefined
   /** Each init script bundle's identifier in Chromium, by its key, written under `scriptLock`. */
@@ -412,6 +415,17 @@ export type ObligationEntry =
     readonly headers: Readonly<Record<string, string>>
     /** For a later hop of a redirect chain: the header change an earlier hop's continue made, which it carries. */
     readonly carried: Kit.HeaderChange | undefined
+    /**
+     * At the response phase, the response as `Fetch.requestPaused` gave it, which a continue that changes only
+     * its status or only its headers sends the rest of: Chromium takes both or neither.
+     */
+    readonly response:
+      | {
+        readonly status: number
+        readonly statusText: string
+        readonly headers: ReadonlyArray<Fetch.HeaderEntry>
+      }
+      | undefined
   }
   | {
     readonly _tag: "Prompt"
@@ -425,7 +439,7 @@ export type ObligationEntry =
     readonly id: Adapter.ObligationId
     readonly target: TargetEntry
     readonly document: DocumentEntry | undefined
-    readonly backendNodeId: number | undefined
+    readonly backendNodeId: number
   }
 
 export interface DownloadEntry {
@@ -579,7 +593,6 @@ export interface State extends Kit.Ending {
   attachedAtConnect: boolean
   /** The service and shared workers attached at connect, whose first syncs the connect waits for. */
   readonly connectWorkers: Array<ProtocolClient.Session>
-  defaultUserAgent: string
   /** Whether a launch gave the whole browser a proxy, which a context created without one must not take. */
   launchProxy: boolean
 }
@@ -662,7 +675,6 @@ export const make = (options: {
     workerContexts: new Map(),
     attachedAtConnect: true,
     connectWorkers: [],
-    defaultUserAgent: "",
     launchProxy: false
   }
   return state

@@ -3,9 +3,10 @@
  *
  * A route works at one phase: before the request is sent (the default), when its response starts, or at an
  * authentication challenge. Its handler returns an Effect that produces a `Decision` valid at that phase. A
- * handler that fails, is interrupted, runs out of time, or returns a decision the backend can't apply gets the
- * default, `continue`, and
- * its failure is logged. A fulfilled response is an `HttpServerResponse`, and a change to a request is a function
+ * handler that fails, interrupts itself, runs out of time, or returns a decision the backend can't apply gets the
+ * default, `continue`, and its failure is logged, except an interruption, which is not. A handler interrupted
+ * because its route's scope closed falls
+ * through to the routes below instead, with nothing logged. A fulfilled response is an `HttpServerResponse`, and a change to a request is a function
  * of `HttpClientRequest`. The page's routes are asked before its context's, the most recent first.
  * A route is in force for requests that start after its declaration returns. On Chromium, a request already
  * underway without response interception may miss a later response route. Existing response pauses select
@@ -254,7 +255,7 @@ export interface Options<P extends Phase = "request"> {
    *
    * Requests the route matches at the same time each take one of its uses before its handler runs, so the handler
    * runs no more than `times` times; once they are taken, the route falls through at once. It removes itself after
-   * the last request it handled is decided, and `remove` then does nothing.
+   * the last request it handled is decided, so a handler still running finishes, and `remove` then does nothing.
    *
    * **Gotchas**
    *
@@ -343,6 +344,13 @@ export interface ResponseChange {
  * Only what the change altered is sent to the browser, so adding a header doesn't send the body again. At the
  * `response` phase, the change sets the status or headers, and the body stays as the server sent it.
  *
+ * A change can't set or remove a request header the browser owns, the ones a page's script can't set either:
+ * `Cookie`, `Origin`, `Host`, `Referer`, `Content-Length`, `Trailer`, `Connection`, `Accept-Encoding`, the other
+ * forbidden request headers of the Fetch standard, any `Sec-` or `Proxy-` header, and a method override naming
+ * `CONNECT`, `TRACE` or `TRACK`. The request keeps the browser's value, and the routes below see that value too. A
+ * continued request's `Cookie` is the context's cookies as they are when it goes, so a cookie the route set through
+ * `page.context.cookies` is sent (on Firefox, see Gotchas); to send other cookies, set them there.
+ *
  * A request header the change sets or removes carries to each later hop of the request's redirects, applied to the
  * headers the browser sends that hop. The headers the change leaves alone follow the browser's redirect rules: a
  * POST that a 303 turns into a GET drops its body's headers, unless the change set one. A route that matches a later
@@ -359,6 +367,9 @@ export interface ResponseChange {
  * (`interception.redirects`). On Firefox, a 301, 302, 303, 307 or 308 with a `Location` that a `redirect: "manual"`
  * fetch doesn't follow looks like one it follows, so after a header change on such a request the page keeps pausing
  * every request until it closes or the request history lets the request go.
+ *
+ * On Firefox, a request whose headers the change alters sends the cookies it had when it paused: a cookie set through
+ * `page.context.cookies` while the route ran isn't sent with it.
  *
  * **Example** (Adding a header to API calls)
  *
@@ -422,6 +433,10 @@ export const continueWith: {
  *
  * The response is read whole, with its cookies as `Set-Cookie` headers. A fulfilled cross-origin response
  * needs CORS headers, as the server's would.
+ *
+ * The page reads the response's status text as given. Without one, it reads the status's standard reason phrase
+ * (`Unprocessable Content` for 422), or `Unknown` for a status with none, such as 430. Any status from 100 to
+ * 599 can be fulfilled, an informational one such as 100 included.
  *
  * **Gotchas**
  *
@@ -546,7 +561,8 @@ export const fallthrough: Effect.Effect<Decision<Phase>> = Effect.succeed(RouteD
  * - `Route.continue`, and the default when no route is left or a route fails, send the request with every change
  *   made. `continueWith` applies its own change on top. Only what differs from the request the browser paused is
  *   sent. `fulfill` and `abort` leave the changes unsent.
- * - To remove a header, use `HttpClientRequest.removeHeader`.
+ * - To remove a header, use `HttpClientRequest.removeHeader`. A header the browser owns, such as `Cookie` or
+ *   `Origin`, keeps the browser's value, as with `continueWith`.
  *
  * **Gotchas**
  *
@@ -703,6 +719,36 @@ export const provideCredentials = (credentials: {
 
 /**
  * The handle `route` returns.
+ *
+ * **Details**
+ *
+ * `remove` stops the route matching new requests at once. A handler already running for a request finishes within
+ * its budget, and what it returns applies, so a `fallthrough` reaches the routes below; the route's interception
+ * ends once those requests are decided. Closing the scope the route was registered in instead interrupts a handler
+ * still running, and its request falls through to the routes below.
+ *
+ * **Example** (Removing a route without cutting off its handler)
+ *
+ * ```ts import.meta.vitest
+ * import { Page, Route } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ * import { HttpServerResponse } from "effect/http"
+ *
+ * const slowThenLive = Effect.fn("slowThenLive")(function*(page: Page.Page) {
+ *   // Asked last: answers whatever the slow route passes on
+ *   yield* page.route(
+ *     "https://shop.example.com/api/**",
+ *     () => Route.fulfill(HttpServerResponse.jsonUnsafe({ stock: 3 }))
+ *   )
+ *   const slow = yield* page.route(
+ *     "https://shop.example.com/api/**",
+ *     () => Effect.sleep("2 seconds").pipe(Effect.andThen(Route.fallthrough))
+ *   )
+ *   yield* page.goto("https://shop.example.com")
+ *   // Requests still waiting on the slow handler finish it, then reach the route below
+ *   yield* slow.remove
+ * })
+ * ```
  *
  * @stability unstable
  * @category models

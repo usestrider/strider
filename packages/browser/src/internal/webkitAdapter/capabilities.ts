@@ -243,6 +243,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("storageState.partitioned", "supported", [
         "stock WebKit keys a frame's storage by its top-level origin, port included: a state saved without one is restored at its site's default port"
       ]),
+      entry("storageState.partitioned.crossSiteAncestor", "unsupported", [
+        "stock WebKit keys a frame on its top-level site as first-party, whatever the frames above it"
+      ]),
       entry("permissions", "unsupported", [noPermissions]),
       entry("permissions.anyOrigin", "unsupported", [noPermissions]),
       ...[
@@ -264,6 +267,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "emulation.javaScript.disabled",
         "emulation.extraHTTPHeaders",
         "emulation.touch",
+        "emulation.clientHints",
         "emulation.focus",
         "emulation.serviceWorkers",
         "emulation.serviceWorkers.existing"
@@ -353,7 +357,7 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     acceptInsecureCerts: ["supported", ["native capability in the context-owned process"]],
     userContexts: ["supported", ["each context is a browser process of its own"]],
     "userContexts.proxy": ["supported", [
-      "isolated process environment; http, socks5 and socks4 endpoints; loopback stays direct, link-local goes through the proxy"
+      "isolated process environment; http, socks5 and socks4 endpoints; loopback and link-local go through the proxy"
     ]],
     "userContexts.proxy.socks4": ["supported", ["names are resolved at the proxy (SOCKS4a)"]],
     "pauseOnStart.popups": ["unsupported", [
@@ -408,6 +412,7 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     ]],
     "emulation.viewport.mobile": ["unsupported", ["stock WebKit has no setting for a mobile viewport"]],
     "emulation.touch": ["unsupported", ["stock WebKit has no setting for touch"]],
+    "emulation.clientHints": ["unsupported", ["stock WebKit doesn't implement user-agent client hints"]],
     "emulation.viewport.deviceScaleFactor": ["partial", [
       "a whole number, set as the context is created: each context's MiniBrowser takes its scale at launch",
       "a declaration of another scale is refused where it would take effect; removing a viewport can't be refused, so a broader one at another scale can come back into force while the context keeps its launch scale"

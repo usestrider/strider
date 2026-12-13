@@ -72,17 +72,25 @@ are unchanged.
 This capture setting has been validated on Chromium 155.0.8059.79. Other Chrome and Edge builds remain unverified.
 Recheck capture, navigation, and minimized-window behavior when changing the browser version.
 
-## Pages as windows
+## Pages as tabs
 
-Chromium renders nothing for a page behind another in its window, so each page Strider opens gets its own window.
-A popup, though, goes in front of its opener, which stops rendering, and actions on the opener time out. Call
-[`activate`](/docs/api/browser/Page#Page.activate) on the opener before going back to it:
+A context Strider creates on Chromium emulates focus by default
+([`focus: "emulated"`](/docs/tools/testing#concurrent-pages)): every page behaves as if focused, so a flow can go back
+and forth between pages, or run several at once, and Chromium opens the pages you create as tabs, which are faster to
+create and close than windows. A popup's opener keeps rendering behind it, so actions on the opener just work.
+
+Pages can tell focus is emulated, so a test of real focus or visibility makes its context with `focus: "system"`.
+Chromium renders nothing for a page behind another in its window, so under system focus each page Strider opens gets
+its own window. A popup, though, still goes in front of its opener, which stops rendering, and actions on the opener
+time out. Call [`activate`](/docs/api/browser/Page#Page.activate) on the opener before going back to it:
 
 ```ts
-import { Expect, Page, Popup } from "@usestrider/browser"
+import { Browser, Expect, Popup } from "@usestrider/browser"
 import { Effect } from "effect"
 
-const signInWithPopup = Effect.fn("signInWithPopup")(function*(page: Page.Page) {
+const signInWithPopup = Effect.fn("signInWithPopup")(function*() {
+  const context = yield* Browser.newContext({ focus: "system" })
+  const page = yield* context.newPage
   yield* page.goto("https://app.example.com")
   const popups = yield* Popup.next(page)
   yield* page.getByRole("button", { name: "Sign in with Example" }).click()
@@ -90,14 +98,8 @@ const signInWithPopup = Effect.fn("signInWithPopup")(function*(page: Page.Page) 
   yield* popup.getByRole("button", { name: "Allow" }).click()
   yield* page.activate
   yield* page.getByText("Signed in").pipe(Expect.toBeVisible)
-})
+}, Effect.scoped)
 ```
-
-For a flow that goes back and forth between pages, or runs several at once, make the context with
-[`focus: "emulated"`](/docs/tools/testing#concurrent-pages) instead: every page then behaves as if focused. Pages
-can tell, so it isn't the default. It is also the fast option for suites that don't depend on focus: Chromium opens
-the pages you create as tabs, where the default opens a window per page, so a context with many pages is created and closed
-faster.
 
 ## Attaching
 

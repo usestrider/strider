@@ -123,6 +123,28 @@ const withPage = Effect.fnUntraced(function*(protocolSession = session, requestT
   return { state, page, target, facts }
 })
 
+it.effect("refuses a status-only response change when the response pause has only a network error", () =>
+  Effect.gen(function*() {
+    const { state, target } = yield* withPage()
+    const handlers = Obligations.register(Kit.handlers<State.Event>())
+    handlers.apply("Fetch.requestPaused", {
+      requestId: "F1",
+      networkId: "R1",
+      frameId: "T1",
+      resourceType: "Fetch",
+      request: sent(`${origin}/failed`).request,
+      responseErrorReason: "ConnectionRefused"
+    }, { state, target, received: 0 })
+    const obligation = [...state.obligations.values()][0]!
+    assert.strictEqual(obligation._tag, "PausedRequest")
+    const result = yield* Obligations.resolve(state, obligation.id, {
+      _tag: "ContinueResponse",
+      status: Option.some(430),
+      headers: Option.none()
+    }).pipe(Effect.exit)
+    assert.isTrue(Exit.isFailure(result), "a requested change must not silently resolve as an unchanged response")
+  }))
+
 describe("CDP adopted out-of-process frames", () => {
   it.effect("keeps the adopted frame through target detach and re-attach", () =>
     Effect.gen(function*() {
@@ -883,7 +905,7 @@ describe("CDP request attribution snapshots", () => {
           authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
         }, { state, target: parent, received: 0 })
         yield* state.buffer.flush
-        const published = facts.filter((fact) => fact._tag === "RequestSent").at(-1)!
+        const published = facts.findLast((fact) => fact._tag === "RequestSent")!
         assert(published._tag === "RequestSent")
         const auth = facts.flatMap((fact) =>
           fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" && fact.subject.phase === "auth"
@@ -983,7 +1005,7 @@ describe("CDP request attribution snapshots", () => {
         authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
       }, { state, target: frame, received: 0 })
       yield* state.buffer.flush
-      const published = facts.filter((fact) => fact._tag === "RequestSent").at(-1)!
+      const published = facts.findLast((fact) => fact._tag === "RequestSent")!
       assert(published._tag === "RequestSent")
       const auth = facts.flatMap((fact) =>
         fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" && fact.subject.phase === "auth"
@@ -1544,7 +1566,7 @@ describe("CdpAdapter routed response source", () => {
         )
         handlers.apply("Network.responseReceived", landedAs({ hasExtraInfo: false, fromDiskCache: false }), event)
         yield* state.buffer.flush
-        const last = facts.filter((fact) => fact._tag === "ResponseReceived").at(-1)!
+        const last = facts.findLast((fact) => fact._tag === "ResponseReceived")!
         assert.strictEqual(last.response.servedBy, "network")
       }))
   }
@@ -2925,7 +2947,7 @@ it.effect("provides automatic credentials to a challenge that comes before the r
         entry._tag === "PausedRequest" && entry.phase === "auth"
       )!
       yield* Obligations.resolve(state, obligation.id, decision)
-      return calls.filter((command) => command.method === "Fetch.continueWithAuth").at(-1)
+      return calls.findLast((command) => command.method === "Fetch.continueWithAuth")
     })
     assert.deepStrictEqual(yield* answer(), {
       method: "Fetch.continueWithAuth",
@@ -3014,7 +3036,7 @@ it.effect("correlates parent-page Fetch authentication with its worker's Network
       password: "secret",
       once: true
     })
-    assert.deepStrictEqual(calls.filter((command) => command.method === "Fetch.continueWithAuth").at(-1), {
+    assert.deepStrictEqual(calls.findLast((command) => command.method === "Fetch.continueWithAuth"), {
       method: "Fetch.continueWithAuth",
       params: {
         requestId: "F1",
@@ -3068,7 +3090,7 @@ it.effect("provides automatic credentials to a parent-page challenge before its 
         entry._tag === "PausedRequest" && entry.phase === "auth"
       )!
       yield* Obligations.resolve(state, obligation.id, decision)
-      return calls.filter((command) => command.method === "Fetch.continueWithAuth").at(-1)
+      return calls.findLast((command) => command.method === "Fetch.continueWithAuth")
     })
     assert.deepStrictEqual(yield* answer(), {
       method: "Fetch.continueWithAuth",
@@ -3128,7 +3150,7 @@ it.effect("releases a worker credential attempt when its target ends while the p
         entry._tag === "PausedRequest" && entry.phase === "auth"
       )!
       yield* Obligations.resolve(state, obligation.id, decision)
-      return calls.filter((command) => command.method === "Fetch.continueWithAuth").at(-1)
+      return calls.findLast((command) => command.method === "Fetch.continueWithAuth")
     })
     assert.deepStrictEqual(yield* answer(), {
       method: "Fetch.continueWithAuth",
