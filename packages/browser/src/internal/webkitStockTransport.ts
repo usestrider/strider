@@ -12,6 +12,8 @@
  * - **There is no browser session.** `Envelope.enable` announces the pages open, then replies, and the list is
  *   read for new ones from then on.
  * - **The connection** lives while the inspector server answers: a list that can't be read ends it.
+ * - **What it shows of the endpoint**, in its errors and its requests' spans, follows the diagnostics preset it
+ *   connected under, whatever runs the request.
  */
 import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -22,9 +24,11 @@ import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as Transport from "../protocol/Transport.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as EndpointUrl from "./endpointUrl.ts"
+import * as Redaction from "./redaction.ts"
 import * as Envelope from "./webkitEnvelope.ts"
 
 /**
@@ -48,12 +52,6 @@ interface Options {
   readonly poll: Duration.Input
 }
 
-const unanswered = (error: { readonly message: string }) =>
-  new Transport.ConnectionLost({
-    initiator: "remote",
-    description: `The inspector server stopped answering: ${error.message}`
-  })
-
 /** The transport to an inspector server at `endpoint`, `http://host:port`, until the scope closes. */
 export const connect: (endpoint: URL, options: Options) => Effect.Effect<
   Transport.Transport,
@@ -62,12 +60,18 @@ export const connect: (endpoint: URL, options: Options) => Effect.Effect<
 > = Effect.fnUntraced(function*(endpoint: URL, options: Options) {
   const scope = yield* Effect.scope
   const constructor = yield* Socket.WebSocketConstructor
+  const preset = yield* Diagnostics.CurrentPreset
+  const unanswered = (error: { readonly message: string }) =>
+    new Transport.ConnectionLost({
+      initiator: "remote",
+      description: `The inspector server stopped answering: ${Redaction.text(error.message, preset)}`
+    })
   const http = (yield* HttpClient.HttpClient).pipe(HttpClient.filterStatusOk)
   const list = http.execute(
     HttpClientRequest.get(EndpointUrl.under(endpoint, "").href).pipe(
       HttpClientRequest.setHeaders(options.headers ?? {})
     )
-  ).pipe(Effect.flatMap((response) => response.text), Effect.map(pagesOf))
+  ).pipe(Effect.flatMap((response) => response.text), EndpointUrl.requesting(preset), Effect.map(pagesOf))
 
   // A page's WebSocket: its messages in the envelope, then its end
   const attach = Effect.fnUntraced(function*(path: string) {
@@ -126,7 +130,9 @@ export const connect: (endpoint: URL, options: Options) => Effect.Effect<
   // The list is read once now, so an endpoint that isn't an inspector server fails the connection
   yield* list.pipe(Effect.mapError((error) =>
     new Transport.TransportError({
-      reason: new Transport.ConnectFailed({ description: `${endpoint.href} listed no pages: ${error.message}` })
+      reason: new Transport.ConnectFailed({
+        description: Redaction.text(`${endpoint.href} listed no pages: ${error.message}`, preset)
+      })
     })
   ))
   yield* Effect.addFinalizer(() =>

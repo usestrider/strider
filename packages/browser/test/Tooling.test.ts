@@ -44,6 +44,7 @@ import * as Firefox from "../src/internal/firefoxLauncher.ts"
 import * as Handles from "../src/internal/handles.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as Recorders from "../src/internal/recorders.ts"
+import * as Redaction from "../src/internal/redaction.ts"
 import * as Spans from "../src/internal/spans.ts"
 import * as ToolkitImpl from "../src/internal/toolkit.ts"
 
@@ -122,6 +123,17 @@ describe("Diagnostics presets", () => {
       "https://shop.example.com/cart?token=REDACTED&id=REDACTED"
     )
     assert.strictEqual(Spans.redactUrl("not a url", "strict"), "REDACTED")
+  })
+
+  it("shows the URLs inside a text the same way, up to the text's own punctuation", () => {
+    const text =
+      "Can't open 'WSS://user:secret@a.example/it's?token=x'y)z', then (GET http://b.example/?token=abc). Done"
+    assert.strictEqual(Redaction.text(text, "local"), text)
+    assert.strictEqual(
+      Redaction.text(text, "strict"),
+      "Can't open 'wss://a.example/it's?token=REDACTED', then (GET http://b.example/?token=REDACTED). Done"
+    )
+    assert.strictEqual(Redaction.text("no https://host:port/?token=abc", "strict"), "no REDACTED")
   })
 
   it.effect("is strict unless set", () =>

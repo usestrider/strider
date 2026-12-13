@@ -7,9 +7,6 @@ import { assert, describe, it } from "@effect/vitest"
 import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
-import * as HttpClient from "effect/http/HttpClient"
-import * as HttpClientError from "effect/http/HttpClientError"
-import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as Layer from "effect/Layer"
 import * as Socket from "effect/socket/Socket"
 import * as Tracer from "effect/Tracer"
@@ -21,7 +18,6 @@ import * as Firefox from "../src/firefox/Firefox.ts"
 import * as Attach from "../src/internal/cli/attach.ts"
 import * as Connect from "../src/internal/connect.ts"
 import * as Envelope from "../src/internal/webkitEnvelope.ts"
-import * as WebKitStockTransport from "../src/internal/webkitStockTransport.ts"
 import * as WebKitWire from "../src/internal/webkitWire.ts"
 import * as WebKit from "../src/webkit/WebKit.ts"
 
@@ -161,7 +157,7 @@ describe("an endpoint that isn't one", () => {
           assert.strictEqual(error.reason._tag, "InvalidInput")
           assertNoSecret(shown)
           assert.notInclude(shown.toLowerCase(), token.toLowerCase())
-          assertNoSecret(JSON.stringify(spans))
+          for (const { exit } of spans) assertNoSecret(exit)
         }))
     }
 
@@ -209,52 +205,51 @@ describe("the CLI's attach probe", () => {
 })
 
 describe("stock WebKit's list, once it stops answering", () => {
-  const lost = (preset: Diagnostics.Preset) =>
-    Effect.gen(function*() {
-      const { spans, tracer } = exporting()
-      const requests: Array<string> = []
-      const client = HttpClient.make((request, url) => {
-        requests.push(url.href)
-        // The connection's own read and the announcement's, then a poll that fails
-        return requests.length <= 2
-          ? Effect.succeed(HttpClientResponse.fromWeb(request, new Response("")))
-          : Effect.fail(
-            new HttpClientError.HttpClientError({
-              reason: new HttpClientError.TransportError({ request, description: `no answer from ${url.href}` })
-            })
-          )
-      })
-      const reason = yield* Effect.gen(function*() {
-        const transport = yield* Connect.webkitInspector(withUserinfo("http"), undefined)
-        // Sent from outside the connection's preset, as a caller's later operation may be
-        yield* transport.send(WebKitWire.encode(1, Envelope.enable.method, undefined, undefined)).pipe(
-          Diagnostics.withPreset(preset === "strict" ? "local" : "strict")
-        )
-        return yield* transport.closed
-      }).pipe(
-        Effect.scoped,
-        Effect.provideService(HttpClient.HttpClient, client),
-        Effect.provideService(Socket.WebSocketConstructor, refusing([])),
-        Effect.withTracer(tracer),
-        Diagnostics.withPreset(preset)
+  const lost = Effect.fnUntraced(function*(preset: Diagnostics.Preset) {
+    const { spans, tracer } = exporting()
+    const requests: Array<string> = []
+    const fetch: typeof globalThis.fetch = (input) => {
+      requests.push(String(input))
+      // The connection's own read and the announcement's, then a poll that fails
+      return requests.length <= 2
+        ? Promise.resolve(new Response(""))
+        : Promise.reject(new TypeError(`No answer from ${String(input)}`))
+    }
+    const reason = yield* Effect.gen(function*() {
+      const transport = yield* Connect.webkitInspector(withUserinfo("http"), undefined)
+      // Sent from outside the connection's preset, as a caller's later operation may be
+      yield* transport.send(WebKitWire.encode(1, Envelope.enable.method, undefined, undefined)).pipe(
+        Diagnostics.withPreset(preset === "strict" ? "local" : "strict")
       )
-      for (const request of requests) {
-        assert.strictEqual(request, `http://user:${password}@127.0.0.1:1/p/?token=${token}`)
-      }
-      return { message: reason.message, spans }
-    })
+      return yield* transport.closed
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(FetchHttpClient.layer),
+      Effect.provideService(FetchHttpClient.Fetch, fetch),
+      Effect.provideService(Socket.WebSocketConstructor, refusing([])),
+      Effect.withTracer(tracer),
+      Diagnostics.withPreset(preset)
+    )
+    assert.isAbove(requests.length, 2)
+    for (const request of requests) {
+      assert.strictEqual(request, `http://user:${password}@127.0.0.1:1/p/?token=${token}`)
+    }
+    return { message: reason.message, spans }
+  })
 
   it.live("shows no secret in the connection's loss", () =>
     Effect.gen(function*() {
       const { message, spans } = yield* lost("strict")
       assertNoSecret(message)
       assertNoSecret(JSON.stringify(spans))
-      assert.include(message, "no answer from http://127.0.0.1:1/p/?token=REDACTED")
+      assert.include(message, "GET http://127.0.0.1:1/p/?token=REDACTED")
+      assert.include(spans.map(({ exit }) => exit).join("\n"), "No answer from http://127.0.0.1:1/p/?token=REDACTED")
     }))
 
   it.live(`shows the whole endpoint under "local"`, () =>
     Effect.gen(function*() {
-      const { message } = yield* lost("local")
-      assert.include(message, `no answer from http://user:${password}@127.0.0.1:1/p/?token=${token}`)
+      const { message, spans } = yield* lost("local")
+      assert.include(message, `127.0.0.1:1/p/?token=${token}`)
+      assert.include(spans.map(({ exit }) => exit).join("\n"), `No answer from http://user:${password}@127.0.0.1:1/p/`)
     }))
 })

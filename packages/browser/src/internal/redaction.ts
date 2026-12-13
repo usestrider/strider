@@ -1,5 +1,6 @@
 /**
- * How values with preset-dependent detail show: the URL rule the span helper applies to attributes, and the
+ * How values with preset-dependent detail show: the URL rule the span helper applies to attributes, the same rule for
+ * the URLs inside a text, such as an error's message, and the
  * `Redactable` form of the values that carry a URL, which Effect's logger, formatter and inspection render under
  * the preset in the current fiber's context.
  */
@@ -21,6 +22,19 @@ export const url = (url: string, preset: Diagnostics.Preset): string => {
   for (const key of new Set(parsed.searchParams.keys())) parsed.searchParams.set(key, "REDACTED")
   return parsed.href
 }
+
+/**
+ * A text with each URL in it as `url` shows it. A URL runs to the next space, double quote, or angle bracket, which
+ * one that was parsed has only escaped: an apostrophe or a bracket can be part of its query, so only the punctuation
+ * at its end is taken as the text's.
+ */
+export const text = (text: string, preset: Diagnostics.Preset): string =>
+  preset === "local"
+    ? text
+    : text.replace(/\b(?:https?|wss?):\/\/[^\s"<>]+/gi, (found) => {
+      const end = /[)\]'`.,:;]*$/.exec(found)!.index
+      return url(found.slice(0, end), preset) + found.slice(end)
+    })
 
 /**
  * The `Redactable` form of a value that carries a URL: its fields, named by `_id` as handles' descriptions are,
