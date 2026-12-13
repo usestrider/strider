@@ -359,6 +359,23 @@ describe("strider start's launch flags", () => {
       })
     }))
 
+  it.effect("reads a fragment-bearing BiDi attachment from configuration after adding its session path", () =>
+    Effect.gen(function*() {
+      const parsed = yield* startFlags(["--attach", "ws://example.test#section"])
+      assert.isDefined(parsed)
+      const { browser } = yield* Daemon.browserOf(parsed!)
+      const { endpointVariable, text } = ExportTest.render({
+        name: "shop",
+        browser,
+        secrets: {},
+        state: undefined,
+        steps: []
+      })
+      assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT")
+      assert.notInclude(text, "example.test")
+      assert.match(text, /\/\/ Set .* path \/session/)
+    }))
+
   it.effect("launches with the arguments and window it was given, and adds nothing when none were", () =>
     Effect.gen(function*() {
       const none = { chromium: Option.none(), firefox: Option.none(), webkit: Option.none(), attach: Option.none() }
@@ -534,6 +551,13 @@ describe("strider export test", () => {
       assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT", endpoint)
     }
   })
+  for (const endpoint of ["ws://example.test/session?", "ws://example.test/session#", "ws:example.test/session"]) {
+    it(`reads ${endpoint} from configuration even when URL parsing normalizes its spelling`, () => {
+      const { endpointVariable, text } = attached("bidi", endpoint)
+      assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT")
+      assert.notInclude(text, "example.test")
+    })
+  }
   // The session adds /session to a BiDi endpoint without a path, which Bidi.layerConnect doesn't
   it("says a BiDi endpoint read from configuration needs the path the session connected to", () => {
     assert.match(attached("bidi", "ws://h.example/session?token=SECRET").text, /\/\/ Set .* path \/session/)
