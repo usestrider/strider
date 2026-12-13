@@ -17,7 +17,7 @@ export interface Thread {
   readonly wchan?: string
   /** The kernel stack, or why it couldn't be read: only root may. */
   readonly stack?: string
-  /** Set when the thread's state couldn't be read, as when it ended while it was read. */
+  /** Set when `comm` and `state` couldn't be read, as when the thread ended while it was read. */
   readonly error?: string
 }
 
@@ -36,7 +36,10 @@ export interface Member {
    */
   readonly status?: Readonly<Record<string, string>>
   readonly threads?: ReadonlyArray<Thread>
-  /** Set when a file couldn't be read, as when the process exited while it was read. */
+  /**
+   * Which reads failed and why, joined, as when the process exited while it was read. What the others read is kept, and
+   * a field whose own read failed is absent.
+   */
   readonly error?: string
 }
 export interface Snapshot {
@@ -106,38 +109,49 @@ const readOr = (file: string) => {
 const threadsOf = (pid: string): Array<Thread> =>
   readdirSync(`/proc/${pid}/task`).map((tid) => {
     const directory = `/proc/${pid}/task/${tid}`
+    const rest = { wchan: readOr(`${directory}/wchan`), stack: readOr(`${directory}/stack`) }
     try {
       const { comm, fields } = statOf(directory)
-      return {
-        tid: Number(tid),
-        comm,
-        state: fields[0]!,
-        wchan: readOr(`${directory}/wchan`),
-        stack: readOr(`${directory}/stack`)
-      }
+      return { tid: Number(tid), comm, state: fields[0]!, ...rest }
     } catch (error) {
-      return { tid: Number(tid), error: String(error) }
+      return { tid: Number(tid), ...rest, error: String(error) }
     }
   })
 
-const member = (pid: string, comm: string, fields: ReadonlyArray<string>): Member => {
-  const known = { pid: Number(pid), ppid: Number(fields[1]), state: fields[0]!, comm }
-  try {
-    const status: { [name: string]: string } = {}
-    for (const line of readFileSync(`/proc/${pid}/status`, "utf8").split("\n")) {
-      const [name, ...values] = line.split(/:?\t/)
-      if (name !== undefined && statusFields.has(name)) status[name] = values.join(" ").trim()
-    }
-    return {
-      ...known,
-      cmdline: readOr(`/proc/${pid}/cmdline`).split("\0").filter((arg) => arg !== ""),
-      wchan: readOr(`/proc/${pid}/wchan`),
-      status,
-      threads: threadsOf(pid)
-    }
-  } catch (error) {
-    return { ...known, error: String(error) }
+const statusOf = (pid: string) => {
+  const status: { [name: string]: string } = {}
+  for (const line of readFileSync(`/proc/${pid}/status`, "utf8").split("\n")) {
+    const [name, ...values] = line.split(/:?\t/)
+    if (name !== undefined && statusFields.has(name)) status[name] = values.join(" ").trim()
   }
+  return status
+}
+
+/** The process, each of its files read alone: one that fails is named in `error` and loses nothing of the others. */
+const member = (pid: string, stat: () => ReturnType<typeof statOf>): Member => {
+  const errors: Array<string> = []
+  const attempt = <A extends object>(name: string, read: () => A): A | undefined => {
+    try {
+      return read()
+    } catch (error) {
+      errors.push(`${name}: ${String(error)}`)
+      return undefined
+    }
+  }
+  const found = {
+    pid: Number(pid),
+    ...attempt("stat", () => {
+      const { comm, fields } = stat()
+      return { ppid: Number(fields[1]), state: fields[0]!, comm }
+    }),
+    ...attempt("cmdline", () => ({
+      cmdline: readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter((arg) => arg !== "")
+    })),
+    ...attempt("wchan", () => ({ wchan: readFileSync(`/proc/${pid}/wchan`, "utf8") })),
+    ...attempt("status", () => ({ status: statusOf(pid) })),
+    ...attempt("task", () => ({ threads: threadsOf(pid) }))
+  }
+  return errors.length === 0 ? found : { ...found, error: errors.join("; ") }
 }
 
 /** Every process whose group is `pgid`, read from `/proc`. */
@@ -146,8 +160,8 @@ export const members = (pgid: number): Array<Member> => {
   for (const pid of readdirSync("/proc")) {
     if (!/^\d+$/.test(pid)) continue
     try {
-      const { comm, fields } = statOf(`/proc/${pid}`)
-      if (Number(fields[2]) === pgid) found.push(member(pid, comm, fields))
+      const stat = statOf(`/proc/${pid}`)
+      if (Number(stat.fields[2]) === pgid) found.push(member(pid, () => stat))
     } catch {
       // Exited between the listing and the read
     }
@@ -157,16 +171,14 @@ export const members = (pgid: number): Array<Member> => {
 
 /** The processes outside the group that trace one of `found`. */
 const tracersOf = (found: ReadonlyArray<Member>): Array<Member> => {
-  const pids = new Set(found.map((entry) => entry.status?.TracerPid).filter((pid) => pid !== undefined && pid !== "0"))
+  const pids = new Set(
+    found.flatMap((entry) => {
+      const pid = entry.status?.TracerPid
+      return pid === undefined || pid === "0" ? [] : [pid]
+    })
+  )
   for (const entry of found) pids.delete(String(entry.pid))
-  return [...pids].map((pid) => {
-    try {
-      const { comm, fields } = statOf(`/proc/${pid}`)
-      return member(pid!, comm, fields)
-    } catch (error) {
-      return { pid: Number(pid), error: String(error) }
-    }
-  })
+  return [...pids].map((pid) => member(pid, () => statOf(`/proc/${pid}`)))
 }
 
 /** Starts watching the group of a child that has just exited; does nothing off Linux or for a group already gone. */
