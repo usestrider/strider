@@ -1180,6 +1180,10 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
             ["escaped", "Aé\n\\"],
             ["last", false]
           ])
+          const long = `it's \\\\ ${"a".repeat(16 * 1024 * 1024)}`
+          const [first, ...rest] = FirefoxLauncher.statements(`user_pref("long", "${long}");\nuser_pref("next", 1);`)
+          assert.isTrue(first!.value === long.replace("\\\\", "\\"))
+          assert.deepStrictEqual(rest.map(({ name }) => name), ["next"])
           // Put back among others, a statement needs its semicolon
           assert.strictEqual(FirefoxLauncher.statements(text).at(-1)!.text, `user_pref("last", false);`)
         }))
@@ -1319,7 +1323,8 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
             })
           })
           assert.strictEqual(yield* read(`${profile}/prefs.js`), restored)
-          assert.strictEqual(yield* read(`${profile}/user.js`), `user_pref("a.mine", 1);\n`)
+          // The second launch reported no endpoint, so the folder may be in use, and the record stays
+          assert.strictEqual(yield* read(`${profile}/user.js`), left)
         }).pipe(Effect.scoped))
 
       it.effect("closes when it can't take them back, and leaves the next launch to", () =>
@@ -1335,10 +1340,50 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
           }).pipe(Effect.ensuring(fs.chmod(profile, 0o700).pipe(Effect.orDie)))
           assert(error._tag === "BrowserError")
           assert.strictEqual(error.reason._tag, "ProcessExited")
-          assert.include(yield* read(`${profile}/user.js`), `user_pref("a.overridden", 2);`)
+          const left = yield* read(`${profile}/user.js`)
+          assert.include(left, `user_pref("a.overridden", 2);`)
           yield* session(profile, {}, {})
           assert.strictEqual(yield* read(`${profile}/prefs.js`), `user_pref("a.overridden", 1);\n`)
-          assert.isUndefined(yield* read(`${profile}/user.js`))
+          assert.strictEqual(yield* read(`${profile}/user.js`), left)
+        }).pipe(Effect.scoped))
+
+      it.effect("keeps the edits made outside its blocks when it puts back an earlier launch's", () =>
+        Effect.gen(function*() {
+          const profile = yield* profileOf
+          const file = `${profile}/user.js`
+          const mine = `user_pref("a.mine", 1);\n`
+          const left = FirefoxLauncher.profileUserJs(mine, { "a.profile": 2 }, { "a.default": 3 })
+          yield* write(file, left)
+          yield* session(profile, {}, {
+            running: Effect.flatMap(read(file), (text) => write(file, `${text}user_pref("a.added", 4);\n`))
+          })
+          assert.strictEqual(yield* read(file), `${left}user_pref("a.added", 4);\n`)
+        }).pipe(Effect.scoped))
+
+      it.effect("refuses a directory whose user.js or prefs.js can't be read", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          for (const name of ["user.js", "prefs.js"]) {
+            const profile = yield* profileOf
+            yield* write(`${profile}/${name}`, `user_pref("a.mine", 1);\n`)
+            yield* fs.chmod(`${profile}/${name}`, 0o200)
+            const error = yield* session(profile, {}, {})
+            assert(error.reason._tag === "ConnectionFailed", name)
+            assert.strictEqual(error.reason.stage, "refused")
+            assert.deepStrictEqual(yield* fs.readDirectory(profile), [name])
+          }
+        }).pipe(Effect.scoped))
+
+      it.effect("closes when taking them back dies, and leaves its block", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const profile = yield* profileOf
+          yield* write(`${profile}/prefs.js`, `user_pref("a.overridden", 1);\n`)
+          const error = yield* session(profile, { prefs: { "a.overridden": 2 } }, {
+            exiting: write(`${profile}/prefs.js`, `user_pref("a.overridden", 2);\n`)
+          }).pipe(Effect.provideService(FileSystem.FileSystem, { ...fs, rename: () => Effect.die("a defect") }))
+          assert.strictEqual(error.reason._tag, "ProcessExited")
+          assert.include(yield* read(`${profile}/user.js`), `user_pref("a.overridden", 2);`)
         }).pipe(Effect.scoped))
     }
   )

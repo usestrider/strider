@@ -146,15 +146,48 @@ interface Statement {
   readonly end: number
 }
 
-// Every repetition below reads each character one way only, so a file that doesn't match costs no backtracking
-const comment = String.raw`(?:\/\*(?:[^*]|\*(?!\/))*(?:\*\/|$)|(?:\/\/|#)[^\r\n]*(?:[\r\n]|$))`
-const string = String.raw`(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')`
-const gap = String.raw`(?:\s|${comment})*`
-const token = new RegExp(
-  String.raw`${comment}|\buser_pref${gap}\(${gap}(?<name>${string})${gap},${gap}(?<value>${string}|[-+\w.]+)${gap}\)` +
-    String.raw`(?<end>${gap};)?|${string}`,
-  "g"
-)
+// The scanners below step through the text rather than match a repetition, which a long comment or string would
+// exhaust the stack with
+
+/** Where a comment that starts at `at` ends: the line's end, or past a block comment's; `at` when none starts there. */
+const commentEnd = (text: string, at: number): number => {
+  if (text.startsWith("/*", at)) {
+    const end = text.indexOf("*/", at + 2)
+    return end === -1 ? text.length : end + 2
+  }
+  if (text[at] !== "#" && !text.startsWith("//", at)) return at
+  let end = at
+  while (end < text.length && text[end] !== "\n" && text[end] !== "\r") end++
+  return end
+}
+
+/** Where the whitespace and comments from `at` end. */
+const gapEnd = (text: string, at: number): number => {
+  let end = at
+  while (end < text.length) {
+    const next = /\s/.test(text[end]!) ? end + 1 : commentEnd(text, end)
+    if (next === end) break
+    end = next
+  }
+  return end
+}
+
+/** Past the closing quote of the string that opens at `at`; `undefined` when it's never closed. */
+const stringEnd = (text: string, at: number): number | undefined => {
+  for (let index = at + 1; index < text.length; index++) {
+    if (text[index] === "\\") index++
+    else if (text[index] === text[at]) return index + 1
+  }
+  return undefined
+}
+
+/** Past the string, number, or boolean at `at`; `undefined` when there's none. */
+const literalEnd = (text: string, at: number): number | undefined => {
+  if (text[at] === "\"" || text[at] === "'") return stringEnd(text, at)
+  let end = at
+  while (end < text.length && /[-+\w.]/.test(text[end]!)) end++
+  return end === at ? undefined : end
+}
 
 const escapes: Readonly<Record<string, string>> = { n: "\n", r: "\r", t: "\t", b: "\b", f: "\f" }
 
@@ -168,28 +201,60 @@ const unquoted = (quoted: string): string =>
     }
   )
 
+/** The statement that starts at `start`, whose `user_pref` ends at `at`; `undefined` when it isn't a whole one. */
+const statementAt = (text: string, start: number, at: number): Statement | undefined => {
+  const open = gapEnd(text, at)
+  if (text[open] !== "(") return undefined
+  const nameStart = gapEnd(text, open + 1)
+  if (text[nameStart] !== "\"" && text[nameStart] !== "'") return undefined
+  const nameEnd = stringEnd(text, nameStart)
+  if (nameEnd === undefined) return undefined
+  const comma = gapEnd(text, nameEnd)
+  if (text[comma] !== ",") return undefined
+  const valueStart = gapEnd(text, comma + 1)
+  const valueEnd = literalEnd(text, valueStart)
+  if (valueEnd === undefined) return undefined
+  const close = gapEnd(text, valueEnd)
+  if (text[close] !== ")") return undefined
+  const literal = text.slice(valueStart, valueEnd)
+  const value = literal[0] === "\"" || literal[0] === "'"
+    ? unquoted(literal)
+    : literal === "true" || literal === "false"
+    ? literal === "true"
+    : Number(literal)
+  if (Number.isNaN(value)) return undefined
+  const semicolon = gapEnd(text, close + 1)
+  const ended = text[semicolon] === ";"
+  const end = ended ? semicolon + 1 : close + 1
+  return {
+    name: unquoted(text.slice(nameStart, nameEnd)),
+    value,
+    text: `${text.slice(start, end)}${ended ? "" : ";"}`,
+    start,
+    end
+  }
+}
+
 /**
  * The `user_pref` statements of a `prefs.js` or `user.js`, in order, outside comments, which Firefox's parser skips:
  * from `//` or `#` to the line's end, and block comments. Either quote style is read, and a missing semicolon.
  */
 export const statements = (text: string): ReadonlyArray<Statement> => {
   const found: Array<Statement> = []
-  for (const match of text.matchAll(token)) {
-    const { end, name, value } = match.groups!
-    if (name === undefined || value === undefined) continue
-    const decoded = /^["']/.test(value)
-      ? unquoted(value)
-      : value === "true" || value === "false"
-      ? value === "true"
-      : Number(value)
-    if (Number.isNaN(decoded)) continue
-    found.push({
-      name: unquoted(name),
-      value: decoded,
-      text: end === undefined ? `${match[0]};` : match[0],
-      start: match.index,
-      end: match.index + match[0].length
-    })
+  const next = /["'#]|\/[/*]|\buser_pref/g
+  for (let match = next.exec(text); match !== null; match = next.exec(text)) {
+    const start = match.index
+    if (match[0] === "user_pref") {
+      const statement = statementAt(text, start, next.lastIndex)
+      if (statement === undefined) continue
+      found.push(statement)
+      next.lastIndex = statement.end
+    } else {
+      // Nothing inside a comment or a stray string is a statement, and a string never closed runs to the end
+      next.lastIndex = match[0] === "\"" || match[0] === "'"
+        ? stringEnd(text, start) ?? text.length
+        : commentEnd(text, start)
+    }
   }
   return found
 }
@@ -249,6 +314,20 @@ const outside = (lines: ReadonlyArray<string>, block: typeof profileBlock): Read
 /** A `user.js` without Strider's blocks: the caller's own. */
 export const ownUserJs = (text: string): string =>
   outside(outside(text.split("\n"), defaultsBlock), profileBlock).join("\n")
+
+/**
+ * A `user.js` with each block of Strider's replaced by the one `earlier` has, or taken out when it has none; what is
+ * outside the blocks stays.
+ */
+const withBlocksOf = (text: string, earlier: string): string => {
+  const from = earlier.split("\n")
+  return [defaultsBlock, profileBlock].reduce((lines: ReadonlyArray<string>, block) => {
+    const range = rangeOf(lines, block)
+    if (range === undefined) return lines
+    const old = rangeOf(from, block)
+    return [...lines.slice(0, range[0]), ...(old === undefined ? [] : from.slice(...old)), ...lines.slice(range[1])]
+  }, text.split("\n")).join("\n")
+}
 
 /** Starts a comment in a block that records, as a JSON string, the `prefs.js` statement a preference there replaced. */
 const recorded = "// Saved before this launch: "
@@ -315,7 +394,10 @@ export const profileUserJs = (
   defaults: Prefs = {},
   before: Overrides["before"] = new Map()
 ): string => {
-  const kept = ownUserJs(existing).replace(/\n+$/, "")
+  const own = ownUserJs(existing)
+  let end = own.length
+  while (own[end - 1] === "\n") end--
+  const kept = own.slice(0, end)
   return `${blockOf(defaultsBlock, defaults, before)}${kept === "" ? "" : `${kept}\n`}${
     blockOf(profileBlock, prefs, before)
   }`
@@ -352,6 +434,8 @@ interface Kept {
   readonly profile: string
   /** Its `user.js` without Strider's blocks; `undefined` when there was none. */
   readonly own: string | undefined
+  /** Its `user.js` as it was, when an earlier launch left its blocks there; `undefined` otherwise. */
+  readonly left: string | undefined
   readonly userJs: string
   readonly overrides: Overrides
 }
@@ -359,14 +443,23 @@ interface Kept {
 /**
  * Takes back what a launch wrote in a profile directory the caller keeps, once its Firefox has exited and saved the
  * profile. Only then does `user.js` lose its blocks, so a failure on the way leaves them for the next launch there.
+ *
+ * A launch whose Firefox reported no endpoint (`ready` is false) puts back the blocks an earlier launch left. That
+ * launch's Firefox may still be running, which locks the directory, and will save its preferences as it quits: its
+ * blocks are then the only record of what they replaced. Taking the same preferences back twice changes nothing.
  */
-const takeBack = Effect.fnUntraced(function*({ overrides, own, profile, userJs }: Kept) {
+const takeBack = Effect.fnUntraced(function*({ left, overrides, own, profile, userJs }: Kept, ready: boolean) {
   const fs = yield* FileSystem.FileSystem
   const saved = yield* readProfileFile(`${profile}/prefs.js`)
   if (saved !== undefined) yield* restorePrefsJs(profile, saved, overrides)
   const current = yield* readProfileFile(`${profile}/user.js`)
   if (current === undefined) return
-  const restored = current === userJs ? own ?? "" : ownUserJs(current)
+  const untouched = current === userJs
+  const restored = ready || left === undefined
+    ? untouched ? own ?? "" : ownUserJs(current)
+    : untouched
+    ? left
+    : withBlocksOf(current, left)
   if (restored === current) return
   yield* restored === "" && own === undefined
     ? fs.remove(`${profile}/user.js`)
@@ -375,18 +468,24 @@ const takeBack = Effect.fnUntraced(function*({ overrides, own, profile, userJs }
 
 /**
  * Reads a profile directory the caller keeps, after taking back from its `prefs.js` what an earlier launch left
- * there, as one whose program was killed does. Its blocks go from `user.js` as this launch writes its own.
+ * there, as one whose program was killed does. This launch's blocks replace the earlier ones in `user.js`.
  */
 const readKept = Effect.fnUntraced(function*(profile: string, prefs: Prefs, defaults: Prefs) {
   const existing = yield* readProfileFile(`${profile}/user.js`)
   const saved = (yield* readProfileFile(`${profile}/prefs.js`)) ?? ""
-  const left = existing === undefined ? undefined : leftOverrides(existing)
-  const before = left === undefined || saved === "" ? saved : yield* restorePrefsJs(profile, saved, left)
+  const earlier = existing === undefined ? undefined : leftOverrides(existing)
+  const before = earlier === undefined || saved === "" ? saved : yield* restorePrefsJs(profile, saved, earlier)
   // A user.js that held only an earlier launch's blocks is one Strider made
   const text = existing === undefined ? "" : ownUserJs(existing)
-  const own = text === "" && left !== undefined ? undefined : existing === undefined ? undefined : text
+  const own = existing === undefined || (text === "" && earlier !== undefined) ? undefined : text
   const overrides = overridesOf(before, text, prefs, defaults)
-  return { profile, own, overrides, userJs: profileUserJs(text, prefs, defaults, overrides.before) } satisfies Kept
+  return {
+    profile,
+    own,
+    left: earlier === undefined ? undefined : existing,
+    overrides,
+    userJs: profileUserJs(text, prefs, defaults, overrides.before)
+  } satisfies Kept
 })
 
 /** Launches Firefox and connects to its WebDriver BiDi endpoint. */
@@ -400,13 +499,15 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
     "browser.launch.args": args,
     "browser.launch.prefs": JSON.stringify({ ...untaggedPdfPrefs, ...prefs })
   })
+  let ready = false
   yield* Effect.gen(function*() {
     if (options.userDataDir === undefined) {
       return yield* fs.writeFileString(`${profile}/user.js`, profileUserJs("", prefs, untaggedPdfPrefs))
     }
     const kept = yield* readKept(profile, prefs, untaggedPdfPrefs)
-    // Before the browser starts, so it runs after the process release, once Firefox has exited and saved its profile
-    yield* Effect.addFinalizer(() => Effect.ignore(takeBack(kept)))
+    // Before the browser starts, so it runs after the process release, once Firefox has exited and saved its profile.
+    // Closing never fails for it, not even by a defect: what it couldn't take back is left to the next launch
+    yield* Effect.addFinalizer(() => Effect.ignoreCause(takeBack(kept, ready)))
     yield* fs.writeFileString(`${profile}/user.js`, kept.userJs)
   }).pipe(
     Effect.catch((error) =>
@@ -435,6 +536,7 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
       deadline
     )
   }
+  ready = true
   const transport = yield* Transport.webSocket(`${listening.value[1]}/session`).pipe(
     Effect.catch((error) =>
       Launch.fail(new Browser.ConnectionFailed({ stage: "refused", hint: error.message }), "connect")
