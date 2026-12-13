@@ -51,7 +51,7 @@ export const applyCorrections = (
     try {
       current = JsonPatch.apply(correction.operations as JsonPatch.JsonPatch, current)
     } catch (cause) {
-      throw new Error(`${file}: ${cause instanceof Error ? cause.message : String(cause)}`)
+      throw new Error(`${file}: ${cause instanceof Error ? cause.message : String(cause)}`, { cause: cause })
     }
   }
   return sorted(Schema.decodeUnknownSync(ProtocolModelSchema)(current))

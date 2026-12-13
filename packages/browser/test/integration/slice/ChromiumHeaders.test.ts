@@ -1,11 +1,12 @@
-/** Chromium's definitive sent headers, including a response held by a route handler. */
+/** Chromium's definitive sent headers, including a response held by a route handler and an emulated device's Client Hints. */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Deadline, NetworkRequest, Route } from "@usestrider/browser"
+import { Browser, Deadline, Device, NetworkRequest, Route } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
+import { HttpClientRequest } from "effect/http"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import { site } from "../adapter/harness.ts"
@@ -43,6 +44,28 @@ describe("Chromium sent-header waiting", () => {
         assert.strictEqual(sent.host, new URL(origin).host)
       })))
 
+    it.effect("reports the headers a route continued the request with, without one it removed", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* Browser.newPage()
+        yield* page.goto(`${origin}/hello`)
+        const intercepted = yield* Deferred.make<NetworkRequest.NetworkRequest>()
+        yield* page.route(`${origin}/headers`, ({ request }) =>
+          Deferred.succeed(intercepted, request).pipe(
+            Effect.andThen(Route.continueWith(HttpClientRequest.removeHeader("foo")))
+          ))
+        const received = yield* page.evaluateInMainWorld(async () =>
+          (await fetch("/headers", { headers: { foo: "a", bar: "b" } })).json() as Promise<Record<string, string>>
+        )
+        assert.isUndefined(received["foo"])
+        assert.strictEqual(received["bar"], "b")
+        const sent = yield* NetworkRequest.headersSent(page, yield* Deferred.await(intercepted)).pipe(
+          Deadline.within("1 second")
+        )
+        assert.isUndefined(sent["foo"])
+        assert.strictEqual(sent["bar"], "b")
+      })))
+
     it.effect("settles an outstanding headersSent when its page closes", () =>
       Effect.scoped(Effect.gen(function*() {
         const { origin } = yield* site
@@ -73,6 +96,66 @@ describe("Chromium sent-header waiting", () => {
         yield* page.close()
         const sent = yield* Fiber.join(waiting).pipe(Deadline.within("1 second"))
         assert.deepStrictEqual(sent, request.headers)
+      })))
+
+    it.effect("sends a device's Client Hints and reports them in navigator.userAgentData", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const context = yield* Browser.newContext({ emulation: Device.descriptors["Pixel 7"] })
+        const page = yield* context.newPage
+        const request = yield* NetworkRequest.next(page, { url: `${origin}/hello` })
+        yield* page.goto(`${origin}/hello`)
+        const sent = yield* NetworkRequest.headersSent(page, yield* request).pipe(Deadline.within("1 second"))
+        assert.deepStrictEqual(
+          {
+            "sec-ch-ua": sent["sec-ch-ua"] !== undefined,
+            "sec-ch-ua-mobile": sent["sec-ch-ua-mobile"],
+            "sec-ch-ua-platform": sent["sec-ch-ua-platform"]
+          },
+          { "sec-ch-ua": true, "sec-ch-ua-mobile": "?1", "sec-ch-ua-platform": "\"Android\"" }
+        )
+        const reported = yield* page.evaluateInMainWorld(() => {
+          const data = (navigator as unknown as { userAgentData: { mobile: boolean; platform: string } })
+            .userAgentData
+          return { mobile: data.mobile, platform: data.platform }
+        })
+        assert.deepStrictEqual(reported, { mobile: true, platform: "Android" })
+      })))
+
+    it.effect("restores Client Hints through page and context user-agent removal", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const context = yield* Browser.newContext()
+        const page = yield* context.newPage
+        const headers = Effect.gen(function*() {
+          const request = yield* NetworkRequest.next(page, { url: `${origin}/hello` })
+          yield* page.goto(`${origin}/hello`)
+          const sent = yield* NetworkRequest.headersSent(page, yield* request).pipe(Deadline.within("1 second"))
+          return [sent["sec-ch-ua"], sent["sec-ch-ua-mobile"], sent["sec-ch-ua-platform"]]
+        })
+        const baseline = yield* headers
+        assert.isDefined(baseline[0])
+        const device = Device.descriptors["Pixel 7"]
+        const inherited = yield* context.emulate({ userAgent: device.userAgent, clientHints: device.clientHints })
+        const withHints = yield* headers
+        assert.deepStrictEqual(withHints.slice(1), ["?1", "\"Android\""])
+        const plain = yield* page.emulate({ userAgent: "Strider/1" })
+        assert.deepStrictEqual(yield* headers, [undefined, undefined, undefined])
+        yield* plain.remove
+        assert.deepStrictEqual(yield* headers, withHints)
+        yield* inherited.remove
+        assert.deepStrictEqual(yield* headers, baseline)
+      })))
+
+    it.effect("keeps the browser's own Client Hints under a locale alone", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* Browser.newPage({ emulation: { locale: "de-DE" } })
+        const request = yield* NetworkRequest.next(page, { url: `${origin}/hello` })
+        yield* page.goto(`${origin}/hello`)
+        const sent = yield* NetworkRequest.headersSent(page, yield* request).pipe(Deadline.within("1 second"))
+        assert.match(sent["sec-ch-ua"] ?? "", /"Chromium";v="\d+"/)
+        assert.deepStrictEqual([sent["sec-ch-ua-platform"], sent["accept-language"]], ["\"Linux\"", "de-DE"])
       })))
   })
 })
