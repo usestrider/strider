@@ -322,8 +322,8 @@ const rewrittenUrl = Effect.fn("rewrittenUrl")(function*(page: Page.Page) {
   the body alone.
 - `headers` can leave out what the browser adds as it sends, such as `Cookie`, as a request event's can;
   [`headersSent`](#sent-headers) has those.
-- Each redirect hop is a request of its own. A route's header change carries to the later hops, but `continued` is
-  `None` for a hop no route changed itself.
+- Each redirect hop is a request of its own. On Chromium and Firefox a route's header change carries to the later
+  hops, but `continued` is `None` for a hop no route changed itself. On WebKit the change reaches only the first hop.
 
 ## Resending requests
 

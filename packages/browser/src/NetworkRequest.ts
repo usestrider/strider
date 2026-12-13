@@ -633,6 +633,17 @@ export const headersSent = (
  * Header values that carry credentials are redacted where it's logged or inspected, and the URL as a
  * `NetworkRequest`'s is. The body is left out there.
  *
+ * **Example** (Reading the body a route set)
+ *
+ * ```ts import.meta.vitest
+ * import { NetworkRequest } from "@usestrider/browser"
+ * import { Option } from "effect"
+ *
+ * const bodySet = (continued: NetworkRequest.Continued) =>
+ *   Option.map(continued.body, (bytes) => new TextDecoder().decode(bytes))
+ * ```
+ *
+ * @see {@link continued} for reading it
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -671,8 +682,9 @@ export class Continued extends Schema.Class<Continued>("@usestrider/browser/Netw
  * A request is reported before its route decides, so this gives `None` until the browser has taken the change. Read
  * it once the response has arrived, not in the route's handler.
  *
- * Each redirect hop is a request of its own. A header change carries to the later hops, but this gives `None` for one
- * that no route changed itself; `headersSent` gives the headers it was sent with.
+ * Each redirect hop is a request of its own. On Chromium and Firefox a header change carries to the later hops, but
+ * this gives `None` for one that no route changed itself; `headersSent` gives the headers it was sent with. On stock
+ * WebKit the change reaches only the first hop (`interception.redirects`).
  *
  * **Example** (Checking where a route sent a request)
  *
