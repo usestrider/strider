@@ -1976,6 +1976,16 @@ always-on instrumentation were rejected. A page's own routes rank above its cont
 newest matching route of the higher rank answering, as a page's request routes are asked before its context's.
 Optional installation follows [Pay for what you use](#pay-for-what-you-use).
 
+## A WebSocket route handler returns its decision
+
+A `routeWebSocket` handler returns a `WebSocketRoute.Decision`, which only `open`, `connectToServer`, and `fail`
+produce, as a request route's handler returns a `Route.Decision`. A handler that forgets to decide then fails to
+compile, where Playwright leaves the page a silently open socket and Strider's earlier void handler gave a run-time
+close with code 1006; each surprised someone who expected the other. A returned decision that did not decide this
+connection, or a value cast to one, still fails the connection, as the decision deadline does. Rejected: opening the
+socket when the handler returns, as Playwright does, which mocks a server no one asked for; and keeping the void
+handler with its run-time failure, which reports the mistake only when a page connects.
+
 
 ## Explicit script WebSocket observation
 

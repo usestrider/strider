@@ -27,6 +27,7 @@ import type * as Deadline from "./Deadline.ts"
 import type * as Declaration from "./Declaration.ts"
 import * as Diagnostics from "./Diagnostics.ts"
 import * as ReasonCause from "./internal/reasonCause.ts"
+import * as WebSocketDecision from "./internal/webSocketDecision.ts"
 import * as Reason from "./Reason.ts"
 import type * as Subscription from "./Subscription.ts"
 import * as Target from "./Target.ts"
@@ -331,8 +332,58 @@ export interface ProxyHandlers<E, R> {
   readonly fromPage?: ((message: Message, endpoints: Endpoints) => Effect.Effect<void, E, R>) | undefined
   readonly fromServer?: ((message: Message, endpoints: Endpoints) => Effect.Effect<void, E, R>) | undefined
 }
+const DecisionTypeId = WebSocketDecision.TypeId
+
 /**
- * The real server of a proxied connection: send to it or close it, and read the subprotocol it chose.
+ * What a connection's handler decided about its handshake: to open a mock, to connect to the real server, or to
+ * fail the socket. Only `open`, `connectToServer`, and `fail` produce one.
+ *
+ * **Details**
+ *
+ * A `routeWebSocket` handler returns its connection's decision, so a handler that forgets to decide does not
+ * compile. A handler that returns a decision without having decided its own connection, such as another
+ * connection's, has its connection failed as `fail` does.
+ *
+ * **Example** (Mocking chat sockets and refusing the rest)
+ *
+ * ```ts import.meta.vitest
+ * import { WebSocketRoute } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const decide = (
+ *   connection: WebSocketRoute.Connection
+ * ): Effect.Effect<WebSocketRoute.Decision, unknown> =>
+ *   connection.protocols.includes("chat")
+ *     ? connection.open({}, { protocol: "chat" })
+ *     : connection.fail
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export interface Decision {
+  readonly [DecisionTypeId]: typeof DecisionTypeId
+}
+/**
+ * Checks whether a value is a `Decision`.
+ *
+ * **Example** (Checking a handler's result)
+ *
+ * ```ts import.meta.vitest
+ * import { WebSocketRoute } from "@usestrider/browser"
+ *
+ * const decided = (value: unknown) => WebSocketRoute.isDecision(value)
+ * ```
+ *
+ * @stability unstable
+ * @category guards
+ * @since 0.1.0
+ */
+export const isDecision = (u: unknown): u is Decision => Predicate.hasProperty(u, DecisionTypeId)
+/**
+ * The real server of a proxied connection: send to it or close it, and read the subprotocol it chose. It is also the
+ * connection's `Decision`, so a handler can return it.
  *
  * **Example** (Reading the negotiated subprotocol)
  *
@@ -348,7 +399,7 @@ export interface ProxyHandlers<E, R> {
  * @category models
  * @since 0.1.0
  */
-export interface Server extends Writable {
+export interface Server extends Writable, Decision {
   /** The subprotocol the server chose, or an empty string when it chose none. */
   readonly protocol: string
 }
@@ -358,11 +409,11 @@ export interface Server extends Writable {
  *
  * **Details**
  *
- * The socket stays connecting until the handler calls `open` or `connectToServer`. If the handler returns without
- * doing either, the page sees an `error` event and then a close with code 1006, as for a server it cannot reach.
- * The handler has the default operation budget (`Deadline.DefaultBudget`, 30 seconds unless set) to decide, and
- * its connection closes the same way if it does not. Work it does after deciding has no deadline and runs until
- * the connection closes.
+ * The socket stays connecting until the handler decides with `open`, `connectToServer`, or `fail`, and returns the
+ * `Decision` it gets. `fail` gives the page an `error` event and then a close with code 1006, as for a server it
+ * cannot reach. The handler has the default operation budget (`Deadline.DefaultBudget`, 30 seconds unless set) to
+ * decide, and its connection is failed the same way if it does not, or if it returns a decision it did not make for
+ * this connection. Work it does after deciding has no deadline and runs until the connection closes.
  *
  * **Gotchas**
  *
@@ -445,8 +496,9 @@ export interface Connection {
    * import { Effect } from "effect"
    *
    * const push = Effect.fn("push")(function*(connection: WebSocketRoute.Connection) {
-   *   yield* connection.open({})
+   *   const decision = yield* connection.open({})
    *   yield* connection.page.send({ _tag: "Text", data: "welcome" })
+   *   return decision
    * })
    * ```
    */
@@ -480,7 +532,7 @@ export interface Connection {
    *     Stream.runForEach((event) => Effect.log(event._tag)),
    *     Effect.forkScoped
    *   )
-   *   yield* connection.open({})
+   *   return yield* connection.open({})
    * })
    * ```
    */
@@ -490,8 +542,8 @@ export interface Connection {
     Scope.Scope
   >
   /**
-   * Answers the page with a mock instead of connecting to the server. It fails with `InvalidState` if the
-   * connection was already opened or connected.
+   * Answers the page with a mock instead of connecting to the server, and produces the connection's `Decision` for
+   * the handler to return. It fails with `InvalidState` if the connection was already decided.
    *
    * **Example** (Echoing every message)
    *
@@ -505,11 +557,12 @@ export interface Connection {
   open<E = never, R = never>(
     handlers: MockHandlers<E, R>,
     options?: OpenOptions | undefined
-  ): Effect.Effect<void, WebSocketRouteError | Target.TargetGone | Deadline.Timeout, R>
+  ): Effect.Effect<Decision, WebSocketRouteError | Target.TargetGone | Deadline.Timeout, R>
   /**
    * Connects the page's socket to the real server from inside the page, so cookies, origin, and TLS stay the
-   * browser's own. Messages are forwarded unchanged unless a handler takes a direction over. It fails with
-   * `InvalidState` if the connection was already opened or connected.
+   * browser's own. Messages are forwarded unchanged unless a handler takes a direction over. The `Server` it produces
+   * is the connection's `Decision`, for the handler to return. It fails with `InvalidState` if the connection was
+   * already decided.
    *
    * **Example** (Dropping messages the server must not see)
    *
@@ -529,6 +582,23 @@ export interface Connection {
   connectToServer<E = never, R = never>(
     handlers: ProxyHandlers<E, R>
   ): Effect.Effect<Server, WebSocketRouteError | Target.TargetGone | Deadline.Timeout, R>
+  /**
+   * Fails the page's socket instead of answering it: the page sees an `error` event and then a close with code 1006,
+   * as for a server it cannot reach. It produces the connection's `Decision` for the handler to return, and fails
+   * with `InvalidState` if the connection was already decided.
+   *
+   * **Example** (Refusing sockets to one host)
+   *
+   * ```ts import.meta.vitest
+   * import { WebSocketRoute } from "@usestrider/browser"
+   *
+   * const refuseAds = (connection: WebSocketRoute.Connection) =>
+   *   connection.url.startsWith("wss://ads.")
+   *     ? connection.fail
+   *     : connection.connectToServer({})
+   * ```
+   */
+  readonly fail: Effect.Effect<Decision, WebSocketRouteError | Target.TargetGone | Deadline.Timeout>
 }
 /**
  * The registration removed early or with its owning scope, closing only its own routed connections.

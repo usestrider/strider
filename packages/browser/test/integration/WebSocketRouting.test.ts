@@ -373,7 +373,7 @@ for (const [name, backend] of backends) {
                   Stream.runForEach((event) => Effect.sync(() => observations.push(event))),
                   Effect.forkScoped
                 )
-                yield* connection.connectToServer({})
+                return yield* connection.connectToServer({})
               }), options)
             yield* page.context.routeWebSocket(`${target}/edit`, (connection) =>
               connection.connectToServer({
@@ -384,7 +384,7 @@ for (const [name, backend] of backends) {
                   }),
                 fromServer: (message, endpoints) =>
                   endpoints.page.send({ _tag: "Text", data: message._tag === "Text" ? message.data + "!" : "binary" })
-              }).pipe(Effect.asVoid), options)
+              }), options)
             const html = `<pre id="out">pending</pre><script>
             const exchange = path => new Promise((resolve,reject) => {
               const ws = new WebSocket(${JSON.stringify(target)} + path);
@@ -413,7 +413,7 @@ for (const [name, backend] of backends) {
             const target = origin.replace("http:", "ws:")
             yield* page.context.routeWebSocket(
               "**/*-proxy",
-              (connection) => connection.connectToServer({}).pipe(Effect.asVoid),
+              (connection) => connection.connectToServer({}),
               {
                 implementation: "script",
                 timing: name === "WebKit" ? "bestEffort" : "beforeAuthorScript"
@@ -497,7 +497,7 @@ for (const [name, backend] of backends) {
                     }
                     completed = true
                   })
-                }).pipe(Effect.asVoid), {
+                }), {
                 implementation: "script",
                 timing: name === "WebKit" ? "bestEffort" : "beforeAuthorScript"
               })
@@ -669,12 +669,14 @@ for (const [name, backend] of backends) {
         Effect.gen(function*() {
           const page = yield* Browser.newPage()
           if (name === "WebKit") {
-            const error = yield* page.context.routeWebSocket("**", () => Effect.void, { implementation: "script" })
+            const error = yield* page.context.routeWebSocket("**", (connection) => connection.fail, {
+              implementation: "script"
+            })
               .pipe(Effect.flip)
             assert.strictEqual(error._tag, "WebSocketRouteError")
             assert(error._tag === "WebSocketRouteError" && error.reason._tag === "Unsupported")
           } else if (name === "Firefox") {
-            const error = yield* page.context.routeWebSocket("**", () => Effect.void, {
+            const error = yield* page.context.routeWebSocket("**", (connection) => connection.fail, {
               implementation: "script",
               workers: true
             }).pipe(Effect.flip)
@@ -869,8 +871,9 @@ for (const [name, backend] of backends) {
               recorder.closes.set(path, received)
               const registration = yield* page.context.routeWebSocket(`${recorder.origin}${path}`, (connection) =>
                 Effect.gen(function*() {
-                  yield* connection.connectToServer({})
+                  const server = yield* connection.connectToServer({})
                   yield* connection.page.close(close)
+                  return server
                 }), {
                 implementation: "script",
                 timing: name === "WebKit" ? "bestEffort" : "beforeAuthorScript"
@@ -890,36 +893,52 @@ for (const [name, backend] of backends) {
         60_000
       )
 
-      it.effect("closes on handler failure and rejects native-reserved close codes", () =>
-        Effect.gen(function*() {
-          const page = yield* Browser.newPage()
-          const options = {
-            implementation: "script" as const,
-            timing: name === "WebKit" ? "bestEffort" as const : "beforeAuthorScript" as const
-          }
-          yield* page.context.routeWebSocket("**/fail", () => Effect.fail("deliberate handler failure"), options)
-          const failed = yield* page.evaluateInMainWorld(() =>
-            new Promise<number>((resolve) => {
-              const ws = new WebSocket("ws://example.invalid/fail")
-              ws.onclose = (event) => resolve(event.code)
-            })
-          )
-          assert.strictEqual(failed, 1006)
-          yield* page.context.routeWebSocket("**/close", (connection) =>
-            Effect.gen(function*() {
-              yield* connection.open({})
-              const invalid = yield* connection.page.close({ code: 1011 }).pipe(Effect.flip)
-              assert(invalid._tag === "WebSocketRouteError" && invalid.reason._tag === "InvalidInput")
-              yield* connection.page.close({ code: 4001, reason: "finished" })
-            }), options)
-          const closed = yield* page.evaluateInMainWorld(() =>
-            new Promise<number>((resolve) => {
-              const ws = new WebSocket("ws://example.invalid/close")
-              ws.onclose = (event) => resolve(event.code)
-            })
-          )
-          assert.strictEqual(closed, 4001)
-        }), 60_000)
+      it.effect(
+        "closes on handler failure or a failing decision, and rejects native-reserved close codes",
+        () =>
+          Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const options = {
+              implementation: "script" as const,
+              timing: name === "WebKit" ? "bestEffort" as const : "beforeAuthorScript" as const
+            }
+            yield* page.context.routeWebSocket("**/fail", () => Effect.fail("deliberate handler failure"), options)
+            const failed = yield* page.evaluateInMainWorld(() =>
+              new Promise<number>((resolve) => {
+                const ws = new WebSocket("ws://example.invalid/fail")
+                ws.onclose = (event) => resolve(event.code)
+              })
+            )
+            assert.strictEqual(failed, 1006)
+            yield* page.context.routeWebSocket("**/refuse", (connection) => connection.fail, options)
+            const refused = yield* page.evaluateInMainWorld(() =>
+              new Promise<Array<string>>((resolve) => {
+                const seen: Array<string> = []
+                const ws = new WebSocket("ws://example.invalid/refuse")
+                ws.onopen = () => seen.push("open")
+                ws.onerror = () => seen.push("error")
+                ws.onclose = (event) => resolve([...seen, `close ${event.code}`])
+              })
+            )
+            assert.deepStrictEqual(refused, ["error", "close 1006"])
+            yield* page.context.routeWebSocket("**/close", (connection) =>
+              Effect.gen(function*() {
+                const decision = yield* connection.open({})
+                const invalid = yield* connection.page.close({ code: 1011 }).pipe(Effect.flip)
+                assert(invalid._tag === "WebSocketRouteError" && invalid.reason._tag === "InvalidInput")
+                yield* connection.page.close({ code: 4001, reason: "finished" })
+                return decision
+              }), options)
+            const closed = yield* page.evaluateInMainWorld(() =>
+              new Promise<number>((resolve) => {
+                const ws = new WebSocket("ws://example.invalid/close")
+                ws.onclose = (event) => resolve(event.code)
+              })
+            )
+            assert.strictEqual(closed, 4001)
+          }),
+        60_000
+      )
     })
   })
 }

@@ -1825,7 +1825,7 @@ export interface Page extends ReadonlyPage {
    */
   routeWebSocket<E, R>(
     pattern: Url.Pattern | string,
-    handler: (connection: WebSocketRoute.Connection) => Effect.Effect<void, E, R>,
+    handler: (connection: WebSocketRoute.Connection) => Effect.Effect<WebSocketRoute.Decision, E, R>,
     options: WebSocketRoute.Options
   ): Effect.Effect<
     WebSocketRoute.Registration,
