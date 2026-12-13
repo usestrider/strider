@@ -3016,6 +3016,29 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("creates a page that starts with focus, so an element's focus() fires focus, with no activate", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext()
+            // The page is made while the context has another, and is the newest: a browser may focus only one window
+            yield* context.newPage
+            const page = yield* context.newPage
+            yield* page.goto(fixtureUrl(origin, `<input id="field">`), { waitUntil: "load" })
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() => {
+                const input = document.querySelector<HTMLInputElement>("#field")!
+                const events: Array<string> = []
+                for (const type of ["focus", "focusin"]) input.addEventListener(type, () => events.push(type))
+                const hasFocus = document.hasFocus()
+                input.focus()
+                return { hasFocus, events, matches: input.matches(":focus") }
+              }),
+              { hasFocus: true, events: ["focus", "focusin"], matches: true }
+            )
+          }))
+        }), timeout)
+
       // ── The clock ──
 
       it.effect("runs init scripts and the clock in a page's dedicated workers where the backend can", () =>
