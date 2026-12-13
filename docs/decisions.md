@@ -2346,9 +2346,10 @@ the moment of use, which no second check could do, was rejected.
 
 ## Replaying a HAR fails on an unreadable file and repeats recorded failures
 
-`Route.fromHar` reads the whole file as the handler is made, and one that isn't JSON in HAR 1.2's shape fails there with
-a `HarError` that names the field at fault, as [a body file outside the HAR's directory](#a-plain-hars-files-stay-in-its-directory)
-does. A broken fixture then fails the test's setup, not a later assertion about a page that got no data. An entry
+`Route.fromHar` reads the whole file as the handler is made. Invalid JSON, or a log that isn't in HAR 1.2's shape, fails
+there with a `HarError`, and a schema error names the field at fault. A body file outside the HAR's directory fails there
+too, with an error naming the file ([A plain HAR's files stay in its directory](#a-plain-hars-files-stay-in-its-directory)).
+A broken fixture then fails the test's setup, not a later assertion about a page that got no data. An entry
 recorded as failed, with no response, fails the replayed request at once, so the page's network-error path runs as it
 did when recorded. Rejected: Playwright's handling of both. It accepts any JSON as a HAR, and where it can't
 look up an entry treats the request as one the HAR doesn't have, with the reason only in a debug log, so a
@@ -2516,7 +2517,7 @@ text matcher.
 ## The back/forward cache stays on
 
 No launch profile turns the back/forward cache off. Where Chromium or Firefox restores a page from it, `page.back()` and
-`page.forward()` return a `Restored` navigation, and the document comes back as it was left, as it does for a user, with
+`page.forward()` return `Option.some` of a `Restored` navigation, and the document comes back as it was left, as it does for a user, with
 no request for it, so no route is asked. A test can then catch the bugs only a restored page shows, such as
 stale data or a connection that was closed when the page was left, and a launched browser behaves as an attached one
 does, whose launch flags Strider doesn't choose. The cost is that a test that expects a route to answer again on going
