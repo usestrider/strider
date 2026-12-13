@@ -239,7 +239,8 @@ const continued = (fold: Fold.Fold, paused: Model.PausedRequestEvent, decision: 
 /**
  * The headers a continue with changes sent: the route's set, or the request's own where only its body changed. A
  * route's set has no `Content-Length`, which the adapter or the browser states: the new body's length where there is
- * one, and the request's own otherwise.
+ * one, and the request's own otherwise. Nor has it a `Cookie`: where the paused request has one, as on Firefox, the
+ * adapter sends that one again, and elsewhere the browser adds its store's as the request goes.
  */
 const sentHeaders = (
   paused: Readonly<Record<string, unknown>>,
@@ -252,11 +253,13 @@ const sentHeaders = (
     name,
     Redacted.isRedacted(value) ? String(Redacted.value(value)) : String(value)
   ])
+  const cookie = given === undefined ? [] : own.filter(([name]) => name.toLowerCase() === "cookie")
   const length = body === undefined
     ? own.filter(([name]) => isLength(name))
     : [["content-length", String(body.length)] as const]
   return Object.fromEntries([
     ...(given === undefined ? own : Object.entries(given)).filter(([name]) => !isLength(name)),
+    ...cookie,
     ...length
   ])
 }
