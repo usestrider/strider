@@ -12,6 +12,7 @@ import * as Fiber from "effect/Fiber"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
 import * as Socket from "effect/socket/Socket"
+import * as TestClock from "effect/testing/TestClock"
 import * as Tracer from "effect/Tracer"
 import * as net from "node:net"
 import { inspect } from "node:util"
@@ -148,7 +149,7 @@ describe("unusual discovery errors", () => {
 
 describe("cancelling a discovery fetch", () => {
   for (const mode of ["interruption", "timeout"] as const) {
-    it.live(`aborts the request on ${mode}`, () =>
+    it.effect(`aborts the request on ${mode}`, () =>
       Effect.gen(function*() {
         const started = yield* Deferred.make<void>()
         let aborted = false
@@ -170,7 +171,10 @@ describe("cancelling a discovery fetch", () => {
           yield* Deferred.await(started)
           yield* Fiber.interrupt(fiber)
         } else {
-          const error = yield* lookup.pipe(Effect.timeout("20 millis"), Effect.flip)
+          const fiber = yield* lookup.pipe(Effect.timeout("20 millis"), Effect.flip, Effect.forkScoped)
+          yield* Deferred.await(started)
+          yield* TestClock.adjust("20 millis")
+          const error = yield* Fiber.join(fiber)
           assert.include(error._tag, "Timeout")
         }
         assert.isTrue(aborted)

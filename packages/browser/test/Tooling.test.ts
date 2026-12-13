@@ -162,6 +162,55 @@ describe("Diagnostics presets", () => {
     assert.strictEqual(inner.url, url, "the original is unchanged")
   })
 
+  describe("an error that can't all be read", () => {
+    const url = "http://user:secret@a.example/?token=secret"
+    const unreadable = (): never => {
+      throw new Error(`Can't read ${url}`)
+    }
+    const strict = (error: unknown) => {
+      const copy = Redaction.error(error, "strict") as Error & Record<string, unknown>
+      assert.instanceOf(copy, Error)
+      assert.notInclude(inspect(copy, { depth: null, showHidden: true }), "secret")
+      return copy
+    }
+
+    it("keeps the rest when its message throws", () => {
+      const error = Object.assign(new TypeError("x", { cause: new Error(`refused ${url}`) }), { code: "ECONNREFUSED" })
+      const copy = strict(Object.defineProperty(error, "message", { get: unreadable }))
+      assert.strictEqual(copy.message, "[Unreadable]")
+      assert.deepStrictEqual([copy.name, copy.code], ["TypeError", "ECONNREFUSED"])
+      assert.strictEqual((copy.cause as Error).message, "refused http://a.example/?token=REDACTED")
+    })
+
+    it("keeps the rest when a field, a string's conversion, or an item throws", () => {
+      const tried = Object.defineProperty(["a", "b"], 0, { get: unreadable })
+      const error = Object.assign(new Error("fetch failed"), {
+        code: "ECONNREFUSED",
+        tried,
+        name: { toString: unreadable }
+      })
+      const copy = strict(Object.defineProperty(error, "address", { enumerable: true, get: unreadable }))
+      assert.deepStrictEqual([copy.message, copy.name, copy.code], ["fetch failed", "[Unreadable]", "ECONNREFUSED"])
+      assert.deepStrictEqual([copy.address, copy.tried], ["[Unreadable]", ["[Unreadable]", "b"]])
+    })
+
+    it("shows a fixed text for a Proxy whose traps throw", () => {
+      const proxy = new Proxy(new Error(url), {
+        get: unreadable,
+        getOwnPropertyDescriptor: unreadable,
+        getPrototypeOf: unreadable,
+        has: unreadable,
+        ownKeys: unreadable
+      })
+      assert.strictEqual(strict(proxy).message, "[Unreadable]")
+      const copy = strict(new Error("fetch failed", { cause: proxy }))
+      assert.deepStrictEqual([copy.message, copy.cause], ["fetch failed", "[Unreadable]"])
+      const revoked = Proxy.revocable([], {})
+      revoked.revoke()
+      assert.strictEqual(strict(new Error("fetch failed", { cause: revoked.proxy })).cause, "[Unreadable]")
+    })
+  })
+
   it("shows the URLs inside a text the same way, up to the text's own punctuation", () => {
     const text =
       "Can't open 'WSS://user:secret@a.example/it's?token=x'y)z', then (GET http://b.example/?token=abc). Done"
