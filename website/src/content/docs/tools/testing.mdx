@@ -81,9 +81,10 @@ export default defineConfig({
 ## Concurrent pages
 
 `LaunchProfile.concurrent` and `focus: "emulated"` let several pages run at once as if each were in front. A
-browser otherwise throttles background pages' timers and rendering, so their actions can time out, and focuses one
-page only, so `toBeFocused` fails on the rest. Use them when a file's tests run concurrently, or a test drives
-several pages. A context Strider creates on Chromium emulates focus by default, opening each page you create as a
+browser otherwise throttles background pages' timers and rendering, so their actions can time out, and a page opened
+later can take focus from the rest, so `toBeFocused` fails on them; on a WebKit Strider launches with no window
+manager, every page you create keeps focus. Use them when a file's tests run concurrently, or a test drives several
+pages. A context Strider creates on Chromium emulates focus by default, opening each page you create as a
 tab, which is faster to create and to close than a window; `focus: "system"` keeps real focus and a window per page,
 for suites that test focus or visibility. Elsewhere, ask for emulated focus where the browser has it, as a WebKit
 Strider launches does:

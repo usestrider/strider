@@ -23,7 +23,8 @@ import {
   pageHandleOf,
   processOfContext,
   resizeWindow,
-  scaleOfContext
+  scaleOfContext,
+  withFocusPermit
 } from "./automation.ts"
 import { overrideCapability } from "./capabilities.ts"
 import * as FileChooser from "./fileChooser.ts"
@@ -230,14 +231,17 @@ const applyFocus = Effect.fnUntraced(function*(state: State, scope: Adapter.Decl
   const handles = new Map<PageEntry, Automation.BrowsingContextHandle>()
   for (const page of pages) handles.set(page, yield* pageHandleOf(state, page))
   if (pages.length === 0) return
-  yield* state.focusPermit.withPermits(1)(Effect.gen(function*() {
-    for (const [page, handle] of handles) {
-      if (page.ended) continue
-      yield* activateWindow(handle, yield* processOfContext(state, page.context))
-      page.focusGiven = true
-    }
-    yield* confirmFocus(state, focusedPages(state))
-  }))
+  yield* withFocusPermit(
+    state,
+    Effect.gen(function*() {
+      for (const [page, handle] of handles) {
+        if (page.ended) continue
+        yield* activateWindow(handle, yield* processOfContext(state, page.context))
+        page.focusGiven = true
+      }
+      yield* confirmFocus(state, focusedPages(state))
+    })
+  )
 })
 
 const applyDeclaration = (

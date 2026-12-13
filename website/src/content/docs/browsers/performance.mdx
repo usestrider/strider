@@ -33,8 +33,9 @@ const ChromiumLive = Chromium.layer({
 ## Focus
 
 A page you create starts with focus in every browser Strider launches. Under the system's focus, a page opened later
-can take it, and on Chromium a page behind a popup stops rendering, so actions on it time out. `focus: "emulated"` makes every page of a context behave as if focused, so several can run at
-once. It is the default for a context Strider creates on Chromium; elsewhere, ask for it:
+can take it, and on Chromium a page behind a popup stops rendering, so actions on it time out. `focus: "emulated"`
+makes every page of a context behave as if focused, so several can run at once. It is the default for a context
+Strider creates on Chromium; elsewhere, ask for it:
 
 ```ts
 import { Browser, Expect } from "@usestrider/browser"

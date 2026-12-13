@@ -5,6 +5,7 @@
  * (QUIRKS.md, Q206); and the viewport is the window's size.
  */
 import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
@@ -17,6 +18,7 @@ import * as Runtime from "../../webkit-stock-protocol/Runtime.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as BrowserClock from "../browserClock.ts"
+import * as ProtocolClient from "../protocolClient.ts"
 import * as WebKitAutomation from "../webkitAutomation.ts"
 import * as FileChooser from "./fileChooser.ts"
 import { navigateByScript } from "./navigation.ts"
@@ -119,19 +121,50 @@ const settleSetup = (page: PageEntry) => <A, E>(exit: Exit.Exit<A, E>) =>
   })
 
 /**
+ * `effect`, a wait that is no command of its own, ended at the deadline the operation's commands have, if any
+ * (`ProtocolClient.CommandDeadline`), failing as a command left unanswered then does, which the bounded adapter makes
+ * the operation's `Timeout`.
+ */
+const beforeDeadline = <A, E, R>(
+  what: string,
+  effect: Effect.Effect<A, E, R>
+): Effect.Effect<A, E | Adapter.AdapterError, R> =>
+  Effect.gen(function*() {
+    const deadline = yield* ProtocolClient.CommandDeadline
+    if (Option.isNone(deadline)) return yield* effect
+    const left = yield* BrowserClock.left(deadline.value)
+    const result = yield* effect.pipe(BrowserClock.until(deadline.value))
+    if (Option.isSome(result)) return result.value
+    return yield* Effect.fail(Kit.protocolError(
+      new Protocol.ProtocolError({ reason: new Protocol.NoReply({ method: what, timeout: Duration.millis(left) }) })
+    ))
+  })
+
+/**
+ * Runs `effect` under the browser's focus permit, waiting for it no longer than the operation's deadline: another
+ * page's check may hold it for as long as that page's dialog is open.
+ */
+export const withFocusPermit = <A, E, R>(state: Pick<State, "focusPermit">, effect: Effect.Effect<A, E, R>) =>
+  beforeDeadline("WebKit page focus", state.focusPermit.withPermits(1)(effect))
+
+/**
  * One look for the page's handle under the pairing permit. The permit covers finding and storing the handle only,
  * not the setup that follows (`afterPairing`), which runs once it's released: closing the page and answering its
  * dialogs wait for the permit, and the setup, which gives the page focus, may be waiting on them. The setup runs in
- * this fiber, or in the connection's scope `inBackground`, and is settled however it ends.
+ * this fiber, or in the connection's scope where `inBackground` says so of the handle, and is settled however it ends.
  */
-const pairStep = (state: State, page: PageEntry, inBackground: boolean) =>
+const pairStep = (
+  state: State,
+  page: PageEntry,
+  inBackground: (handle: Automation.BrowsingContextHandle) => boolean
+) =>
   Effect.uninterruptibleMask((restore) =>
     restore(state.pairing.withPermits(1)(pairOnce(state, page))).pipe(
       Effect.flatMap((paired) => {
         if (Option.isNone(paired)) return Effect.succeedNone
         const { fresh, handle } = paired.value
         if (fresh === undefined) return Effect.succeed(Option.some(handle))
-        const setup = inBackground
+        const setup = inBackground(handle)
           ? Effect.sync(() =>
             state.buffer.start(afterPairing(state, page, handle, fresh).pipe(Effect.onExit(settleSetup(page))))
           )
@@ -146,7 +179,7 @@ const pairingSchedule = Schedule.spaced("50 millis")
 const pairingAttempts = 99
 
 const findPageHandle = Effect.fnUntraced(function*(state: State, page: PageEntry, inBackground: boolean) {
-  const found = yield* Effect.suspend(() => page.ended ? Effect.succeedNone : pairStep(state, page, inBackground))
+  const found = yield* Effect.suspend(() => page.ended ? Effect.succeedNone : pairStep(state, page, () => inBackground))
     .pipe(
       Effect.repeat({
         schedule: pairingSchedule,
@@ -240,9 +273,8 @@ export const confirmFocus = Effect.fnUntraced(function*(state: State, pages: Ite
 })
 
 /**
- * Gives the page the system's focus, then checks that the browser's other emulated pages given focus, in every
- * context, kept theirs. Stock WebKit has
- * no focus emulation, but each page is a window of its own, and on a display with no window manager, such as Xvfb's,
+ * Gives the page the system's focus, unless it ended while waiting its turn, then checks that the browser's other
+ * emulated pages given focus, in every context, kept theirs. Stock WebKit has no focus emulation, but each page is a window of its own, and on a display with no window manager, such as Xvfb's,
  * a window keeps focus when another is given it, so every page given focus has it. A window manager moves focus
  * instead, across every context's windows, and that's refused rather than left unsaid: the page given focus last is
  * the one refused. The activation and the check run under the browser's focus permit, so no other page's activation,
@@ -254,11 +286,15 @@ export const focusPage = Effect.fnUntraced(function*(
   handle: Automation.BrowsingContextHandle,
   process: WebKitAutomation.Process
 ) {
-  yield* state.focusPermit.withPermits(1)(Effect.gen(function*() {
-    yield* activateWindow(handle, process)
-    page.focusGiven = true
-    yield* confirmFocus(state, focusedPages(state, page))
-  }))
+  yield* withFocusPermit(
+    state,
+    Effect.gen(function*() {
+      if (page.ended) return
+      yield* activateWindow(handle, process)
+      page.focusGiven = true
+      yield* confirmFocus(state, focusedPages(state, page))
+    })
+  )
 })
 
 // Once paired: the page's declared viewport and focus, and a watch for its dialogs
@@ -564,7 +600,8 @@ export const createPageLaunched = Effect.fnUntraced(function*(state: State, id: 
           continue
         }
         yield* Deferred.await(page.ready)
-        const paired = yield* pairStep(state, page, false)
+        // A page that isn't this creation's is set up in the background, so this one's deadline never cuts it short
+        const paired = yield* pairStep(state, page, (found) => found !== handle)
         if (Option.isSome(paired) && paired.value === handle) return Option.some(page.id)
       }
       return Option.none<L1Target.NavigableId>()
@@ -577,15 +614,15 @@ export const createPageLaunched = Effect.fnUntraced(function*(state: State, id: 
       BrowserClock.onLive
     )
     if (Option.isSome(found)) {
-      const page = yield* pageOf(state, found.value)
-      // Paired by another search, its setup may still be running
-      yield* pairedSetup(page)
+      const page = yield* livePageOf(state, found.value)
+      // Paired by another search, its setup may still be running; a refusal of its focus is read once that ends
+      yield* beforeDeadline("WebKit page setup", pairedSetup(page).pipe(Effect.andThen(initialized(page))))
       if (page.viewportFailure !== undefined) return yield* Effect.fail(page.viewportFailure)
       const viewport = state.registry.overrides(placement(page)).get("Viewport")
       if (viewport?._tag === "Viewport") yield* Viewport.confirm(process, handle, viewport)
       // Automation opens the window without focus, so element.focus() would fire no focus event. Emulated focus has
       // been given by the setup, and checked
-      if (!focusEmulated(state, page)) yield* state.focusPermit.withPermits(1)(activateWindow(handle, process))
+      if (!focusEmulated(state, page)) yield* withFocusPermit(state, activateWindow(handle, process))
       return found.value
     }
     return yield* Effect.fail(Kit.gone({ _tag: "Browser" }, new L1Target.Vanished({})))

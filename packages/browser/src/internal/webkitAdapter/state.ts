@@ -305,6 +305,7 @@ export interface State extends Kit.Ending {
    * created under the system's focus is given it, which nothing checks, so that one page's activation never falls
    * between another's activation and its check. One per launched browser, since every
    * context's process puts its windows on the same display, whose window manager moves focus across all of them.
+   * Taken only through `withFocusPermit`, which waits for it no longer than the operation's deadline.
    */
   readonly focusPermit: Semaphore.Semaphore
   /** The window's size less the viewport's, measured once per process: its toolbar. */
