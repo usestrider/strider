@@ -33,7 +33,9 @@ import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as Link from "../internal/link.ts"
+import * as Redaction from "../internal/redaction.ts"
 
 /**
  * A browser connection's messages, in both directions.
@@ -322,6 +324,10 @@ const decoder = new TextDecoder()
  * `openTimeout`. The connection is lost when either side closes it. Closing the scope closes it with code
  * 1000. A message sent while the WebSocket is closing fails rather than vanish.
  *
+ * A URL can carry a credential, and a WebSocket's own error can name its URL. The errors show each URL as the
+ * diagnostics preset in effect at the connect allows: under `"strict"`, the default, without credentials and with
+ * each query value `REDACTED`; under `"local"`, whole.
+ *
  * **Gotchas**
  *
  * The constructor decides the largest message the connection accepts. Node's built-in WebSocket, which
@@ -349,6 +355,7 @@ export const webSocket: (
 ) => Effect.Effect<Transport, TransportError, Scope.Scope | Socket.WebSocketConstructor> = Effect.fnUntraced(
   function*(url: string, options?: WebSocketOptions | undefined) {
     const construct = yield* Socket.WebSocketConstructor
+    const preset = yield* Diagnostics.CurrentPreset
     const timeout = options?.openTimeout ?? "10 seconds"
     const headers = options?.headers === undefined ? undefined : Object.fromEntries(
       Object.entries(options.headers).map((
@@ -369,13 +376,18 @@ export const webSocket: (
     )
     const reader = yield* socket.reader.pipe(
       Effect.mapError((error) =>
-        new TransportError({ reason: new ConnectFailed({ description: openFailure(error.reason, timeout) }) })
+        new TransportError({
+          reason: new ConnectFailed({
+            description: Redaction.text(openFailure(error.reason, timeout), preset)
+          })
+        })
       )
     )
     const writer = yield* socket.writer
     const opened = ws!
     const link = yield* Link.make()
-    const remote = (description: string) => new ConnectionLost({ initiator: "remote", description })
+    const remote = (description: string) =>
+      new ConnectionLost({ initiator: "remote", description: Redaction.text(description, preset) })
 
     // Added after the reader, so it runs before the reader's release: the loss is this side's, never the close
     // the release reports to the reader.

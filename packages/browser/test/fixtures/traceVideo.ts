@@ -115,7 +115,8 @@ export const scenario = Effect.fnUntraced(
       screenshots: "off",
       screencast: "native",
       domSnapshots: false,
-      network: false
+      network: false,
+      scriptBodies: false
     }, yield* Effect.scope)
     yield* Effect.yieldNow
     assert.strictEqual(acquisitions, 1)

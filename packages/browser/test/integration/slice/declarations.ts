@@ -2190,6 +2190,7 @@ export const declarations = (
               // The browser waits on its own answer, and the navigation never commits
               const waited = yield* Effect.flip(page.goto(`${origin}/auth`).pipe(Deadline.within("2 seconds")))
               assert(Deadline.isTimeout(waited), String(waited))
+              assert.include(waited.message, `navigating to "${origin}/auth"`)
               return
             }
             let target = page

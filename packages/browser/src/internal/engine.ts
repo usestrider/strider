@@ -20,8 +20,9 @@
  * - **Text** is an element's text content in the flat tree (a shadow host's shadow tree, a slot's assigned
  *   nodes), skipping `script`, `style`, `noscript` and `template`, with a button-like `input`'s value, and
  *   whitespace collapsed and trimmed. Not `innerText`, which depends on layout and differs between engines;
- *   `toHaveText` and `toContainText` read an HTML element's `innerText` only when asked to (`useInnerText`), and
- *   collapse its whitespace the same way.
+ *   `toHaveText` and `toContainText` read an HTML element's `innerText` only when asked to (`useInnerText`).
+ *   A text matcher, in a query, a filter, or an expectation, is handed the text, label, or attribute as written: a
+ *   string compares with both sides' whitespace collapsed, and a regular expression tests it as it is.
  * - **`getByText`** matches the smallest element that says it: its text matches and no child element's does.
  *   The document's `head` isn't searched.
  * - **`getByRole`** takes the first role token the engine knows from `role`, or else the implicit role under
@@ -32,6 +33,9 @@
  *   the action point, which the target's nearest enclosing button or link in the flat tree, or else the target,
  *   must receive; an `input`, `textarea`, `select`, or editable target must receive it itself. The rendered check
  *   independently gates the first check on a rendering update.
+ * - **A measure**, an element capture's, checks only visible and stable, scrolling nothing. Its document may render
+ *   no frame, as an iframe out of view does, so a measure waits 100 ms for each frame at most; once one doesn't
+ *   come, it samples the box every 100 ms on a timer instead, since the page's timers can still move the element.
  */
 
 import * as Schema from "effect/Schema"
@@ -175,6 +179,8 @@ export type Action =
   | { readonly _tag: "Select"; readonly choices: ReadonlyArray<Choice> }
   | { readonly _tag: "Checked" }
   | { readonly _tag: "FileInput" }
+  /** Answer the element's box in its viewport, and the document's scroll offset, from the round that passed. */
+  | { readonly _tag: "Measure" }
   | { readonly _tag: "None" }
 
 /** Whether the action can change the element in its applying round, before native input dispatch. */
@@ -417,6 +423,8 @@ export type Request =
      * @default 0
      */
     readonly alignment?: number
+    /** For `Measure`: the samples the capture's last round answered (`NotReady.samples`), for this one to go on from. */
+    readonly samples?: MeasureSamples
   }
   /** Removes the guard an action armed, and says whether it stopped the gesture. */
   | { readonly op: "disarm" }
@@ -605,6 +613,27 @@ const NormalizedStep = Schema.Union([
   Schema.TaggedStruct("Nth", { index: Schema.Number })
 ])
 
+/**
+ * What a measure's round that ended not ready has sampled of the element's box. The capture carries it to its next
+ * round, and the engine keeps none of it, so samples taken on a timer the browser throttles, as in an iframe out of
+ * view, add up across rounds.
+ */
+export const MeasureSamples = Schema.Struct({
+  /** The element sampled, by an id only the engine that gave it knows. */
+  element: Schema.String,
+  /** Its box at the last sample. */
+  box: Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number }),
+  /** How many samples in a row, the last included, had that box. */
+  still: Schema.Number,
+  /** How many samples the check has to go by, at most the number it needs: at that many, a moving box is reported. */
+  taken: Schema.Number,
+  /** Whether sampling has moved to the timer. */
+  timed: Schema.Boolean,
+  /** When the last sample was taken, by the page's clock, so a timer sample waits a full interval from it. */
+  sampledAt: Schema.Number
+})
+export type MeasureSamples = typeof MeasureSamples.Type
+
 export const Response = Schema.Union([
   Schema.TaggedStruct("Validation", { lines: Schema.Array(Schema.String) }),
   Schema.TaggedStruct("Count", { count: Schema.Number }),
@@ -625,7 +654,12 @@ export const Response = Schema.Union([
     /** For `Fill`: whether the value is to be typed (focused, contents selected) or was set. */
     fill: Schema.NullOr(Schema.Literals(["type", "set", "guarded"])),
     /** For `Select`, once applied: the values of the options it selected, in document order. */
-    selected: Schema.NullOr(Schema.Array(Schema.String))
+    selected: Schema.NullOr(Schema.Array(Schema.String)),
+    /** For `Measure`: the element's box in its viewport, and the document's scroll offset, as the round read them. */
+    box: Schema.optionalKey(Schema.Struct({
+      rect: Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number }),
+      scroll: Point
+    }))
   }),
   Schema.TaggedStruct("NotReady", {
     reason: NotReady,
@@ -638,7 +672,9 @@ export const Response = Schema.Union([
      * Whether the round recorded reportable evidence in history. An incomplete stability baseline adds none,
      * even with rendered disabled; an observed blocker or established instability does.
      */
-    checked: Schema.Boolean
+    checked: Schema.Boolean,
+    /** For `Measure`, once it has sampled a box: what the next round goes on from, if the capture sends it back. */
+    samples: Schema.optionalKey(MeasureSamples)
   }),
   Schema.TaggedStruct("Final", { final: Final }),
   Schema.TaggedStruct("Guarded", { blocked: Schema.NullOr(Schema.String) }),
@@ -1370,10 +1406,15 @@ export function engine(render: (root: SnapNode) => string) {
   /** An element's text: flat-tree text content, whitespace collapsed. */
   const textOf = (element: Element): string => collapse(textOfNode(element))
 
+  /**
+   * Whether a text, as written, matches: a regular expression tests it as it is, line breaks and repeated spaces
+   * included; a string compares with both sides' whitespace collapsed.
+   */
   const matches = (matcher: TextMatcher, text: string): boolean => {
     if (matcher._tag === "RegExp") return new RegExp(matcher.source, matcher.flags).test(text)
+    const actual = collapse(text)
     const expected = collapse(matcher.value)
-    return matcher.exact ? text === expected : text.toLowerCase().includes(expected.toLowerCase())
+    return matcher.exact ? actual === expected : actual.toLowerCase().includes(expected.toLowerCase())
   }
 
   // Roles
@@ -1991,6 +2032,12 @@ export function engine(render: (root: SnapNode) => string) {
 
   const visible = (element: Element): boolean => rendered(element, true)
 
+  /** Whether the element's own border box has a positive width and height. */
+  const ownArea = (element: Element): boolean => {
+    const box = dom.getBoundingClientRect(element)
+    return box.width > 0 && box.height > 0
+  }
+
   /**
    * Whether the element, or for `display: contents` the flat-tree content it shows, has a layout box, whatever its CSS
    * visibility or size: what a scroll needs. An element under `display: none` has none.
@@ -2600,23 +2647,24 @@ export function engine(render: (root: SnapNode) => string) {
     element instanceof HTMLMeterElement || element instanceof HTMLOutputElement ||
     element instanceof HTMLProgressElement
 
+  /** The texts that label an element, as written. */
   const labelTexts = (element: Element): Array<string> => {
     const texts: Array<string> = []
     for (
       const id of (dom.getAttribute(element, "aria-labelledby") ?? "").split(ID_SEPARATOR).filter((id) => id !== "")
     ) {
       const target = byId(element, id)
-      if (target !== null) texts.push(textOf(target))
+      if (target !== null) texts.push(textOfNode(target))
     }
     const label = dom.getAttribute(element, "aria-label")
-    if (label !== null) texts.push(collapse(label))
-    for (const each of labelsOf(element)) texts.push(textOf(each))
+    if (label !== null) texts.push(label)
+    for (const each of labelsOf(element)) texts.push(textOfNode(each))
     return texts
   }
 
   const attributeMatches = (element: Element, attribute: string, matcher: TextMatcher): boolean => {
     const value = dom.getAttribute(element, attribute)
-    return value !== null && matches(matcher, collapse(value))
+    return value !== null && matches(matcher, value)
   }
 
   /**
@@ -2716,7 +2764,7 @@ export function engine(render: (root: SnapNode) => string) {
         const candidates = (scope instanceof Element ? [scope, ...under] : under).filter((element) =>
           !(element instanceof HTMLSlotElement) && !inHead(element) && !SKIPPED.has(dom.localName(element))
         )
-        const says = (element: Element) => matches(step.matcher, textOf(element))
+        const says = (element: Element) => matches(step.matcher, textOfNode(element))
         return candidates.filter((element) => says(element) && !flatChildElements(element).some(says))
       }
       case "Role":
@@ -2831,8 +2879,8 @@ export function engine(render: (root: SnapNode) => string) {
         case "Filter": {
           current = current.filter((scope) => {
             if (!(scope instanceof Element)) return false
-            if (step.hasText !== null && !matches(step.hasText, textOf(scope))) return false
-            if (step.hasNotText !== null && matches(step.hasNotText, textOf(scope))) return false
+            if (step.hasText !== null && !matches(step.hasText, textOfNode(scope))) return false
+            if (step.hasNotText !== null && matches(step.hasNotText, textOfNode(scope))) return false
             if (step.has !== null && resolve(step.has, [scope]).length === 0) return false
             if (step.hasNot !== null && resolve(step.hasNot, [scope]).length > 0) return false
             if (step.visible !== null && visible(scope) !== step.visible) return false
@@ -3440,8 +3488,16 @@ export function engine(render: (root: SnapNode) => string) {
     return hit
   }
 
-  const sameRect = (a: DOMRect, b: DOMRect) =>
-    a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+  /** A box as it was read: a `DOMRect`, or one a measure's samples carried. */
+  type Box = { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+
+  const sameRect = (a: Box, b: Box) => a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+
+  /**
+   * How long a measure waits for a rendered frame before it samples the element's box on a timer instead, and that
+   * timer's interval, in milliseconds.
+   */
+  const measureInterval = 100
 
   const nextFrame = (timeout: number): Promise<boolean> =>
     new Promise((resume) => {
@@ -3710,7 +3766,7 @@ export function engine(render: (root: SnapNode) => string) {
   let stability: {
     readonly token: string
     readonly element: Element
-    readonly rect: DOMRect
+    readonly rect: Box
     readonly frames: number
   } | null = null
 
@@ -3728,14 +3784,29 @@ export function engine(render: (root: SnapNode) => string) {
       alignment: request.alignment ?? 0,
       frames: 0,
       sampled: false,
+      /** Set once a measure's document rendered no frame for `measureInterval`: later samples wait on the timer. */
+      timed: false,
       tracked: null as Element | null,
-      rects: [] as Array<DOMRect>,
+      /** The tracked element's box at the last sample. */
+      box: null as Box | null,
+      /** How many samples in a row, the last included, had that box. */
+      still: 0,
+      /** How many samples of it the stability check has, at most the number it needs. */
+      taken: 0,
+      /** When this action's last sample was taken, by `now()`. */
+      sampledAt: 0,
       /** Set once the owner stops the action; a pending clipping observation then never continues. */
       stopped: false,
       cancelObservation: undefined as (() => void) | undefined
     }
   }
   type ActionState = ReturnType<typeof createAction>
+  /** Starts the stability check's samples over. */
+  const dropSamples = (state: ActionState) => {
+    state.box = null
+    state.still = 0
+    state.taken = 0
+  }
   const noteAction = (state: ActionState, reason: NotReady) => {
     const key = JSON.stringify(reason)
     if (!state.seen.has(key)) {
@@ -3785,7 +3856,7 @@ export function engine(render: (root: SnapNode) => string) {
     const element = found[0]
     if (element !== state.tracked) {
       state.tracked = element ?? null
-      state.rects = []
+      dropSamples(state)
     }
     // Observation is asynchronous only when a clipping check is needed: a synchronous caller sees no extra turn.
     const observation = element !== undefined && request.checks.inViewport &&
@@ -3831,6 +3902,9 @@ export function engine(render: (root: SnapNode) => string) {
       let inert: NotReady | null = null
       if (element === undefined) reason = { _tag: "NoMatch" }
       else if (checks.visible && !rendered(element, false)) reason = { _tag: "NotVisible" }
+      // A measure captures the element's own box, so one whose box is empty, as a display:contents element whose
+      // content shows, waits until it has an area
+      else if (action._tag === "Measure" && checks.visible && !ownArea(element)) reason = { _tag: "NotVisible" }
       // Scrolling needs a box to bring into view, whatever the checks: an element with none (display:none, or
       // outside the rendering) waits for one. A zero-size or visibility:hidden element has one and scrolls, and a
       // display:contents element passes when content it shows has one.
@@ -3851,16 +3925,12 @@ export function engine(render: (root: SnapNode) => string) {
         }
       } else if (checks.stable > 0) {
         const rect = dom.getBoundingClientRect(element)
-        state.rects.push(rect)
-        if (state.rects.length > checks.stable + 1) state.rects.shift()
+        state.still = state.box !== null && sameRect(state.box, rect) ? state.still + 1 : 1
+        state.taken = Math.min(state.taken + 1, checks.stable + 1)
+        state.box = rect
         const unchanged = evidence !== null && evidence.element === element && evidence.frames === checks.stable &&
           sameRect(evidence.rect, rect)
-        if (
-          !unchanged &&
-          (state.rects.length < checks.stable + 1 || !state.rects.every((rect) => sameRect(rect, state.rects[0]!)))
-        ) {
-          reason = { _tag: "NotStable" }
-        }
+        if (!unchanged && state.still < checks.stable + 1) reason = { _tag: "NotStable" }
       }
       const position = action._tag === "Point" ? action.position : null
       const points = reason === null && element !== undefined && (action._tag === "Point" || checks.receivesPointer)
@@ -3905,7 +3975,7 @@ export function engine(render: (root: SnapNode) => string) {
             active.blur()
             // Blur handlers can replace the target or change any effective check. Resolve and check again
             // through the ordinary wait loop before selecting a range or allowing native insertion.
-            state.rects = []
+            dropSamples(state)
             return
           }
         }
@@ -3925,7 +3995,7 @@ export function engine(render: (root: SnapNode) => string) {
             const captured = {
               token: `${generation}:${++stabilitySequence}`,
               element,
-              rect: state.rects[state.rects.length - 1]!,
+              rect: state.box!,
               frames: checks.stable
             }
             stability = captured
@@ -3938,9 +4008,9 @@ export function engine(render: (root: SnapNode) => string) {
           return response
         }
       }
-      if (reason!._tag !== "NotStable") state.rects = []
+      if (reason!._tag !== "NotStable") dropSamples(state)
       // A rect still settling within its first frames is the check working, not a reason to report
-      if (reason!._tag !== "NotStable" || state.rects.length === checks.stable + 1) noteAction(state, reason!)
+      if (reason!._tag !== "NotStable" || state.taken === checks.stable + 1) noteAction(state, reason!)
       else if (state.history.length === 0) state.last = reason!
     }
     if (observation === null) return proceed(false)
@@ -3969,20 +4039,98 @@ export function engine(render: (root: SnapNode) => string) {
     state.cancelObservation?.()
   }
 
+  /**
+   * The id a measure's samples name each element by. It carries the engine's `generation`, so another document's
+   * engine doesn't know it, and it isn't one of the `refs` a snapshot hands out.
+   */
+  const measuredIds = new WeakMap<Element, string>()
+  let measuredCount = 0
+  const measuredId = (element: Element): string => {
+    let id = measuredIds.get(element)
+    if (id === undefined) {
+      id = `${generation}:${++measuredCount}`
+      measuredIds.set(element, id)
+    }
+    return id
+  }
+
+  /** Goes on from an earlier round's samples, if the one match is still the element they are of. */
+  const resumeMeasure = (
+    request: Extract<Request, { op: "act" }>,
+    state: ActionState,
+    samples: MeasureSamples
+  ) => {
+    treeScope = {}
+    let found: ReadonlyArray<Element>
+    try {
+      clearTreeCaches()
+      found = resolve(request.steps)
+    } finally {
+      treeScope = null
+    }
+    const element = found[0]
+    if (found.length !== 1 || element === undefined || measuredIds.get(element) !== samples.element) return
+    state.tracked = element
+    state.box = samples.box
+    state.still = samples.still
+    state.taken = samples.taken
+    state.timed = samples.timed
+    state.sampledAt = samples.sampledAt
+    // The carried samples are the baseline: this round's first sample waits, as any later one does
+    state.sampled = true
+  }
+
   const act = async (request: Extract<Request, { op: "act" }>): Promise<Response> => {
     const state = createAction(request)
+    const measure = request.action._tag === "Measure"
+    if (measure && request.samples !== undefined) resumeMeasure(request, state, request.samples)
+    const response = await actRounds(request, state)
+    const { box, tracked } = state
+    if (!measure || response._tag !== "NotReady" || tracked === null || box === null) return response
+    return {
+      ...response,
+      samples: {
+        element: measuredId(tracked),
+        box: { x: box.x, y: box.y, width: box.width, height: box.height },
+        still: state.still,
+        taken: state.taken,
+        timed: state.timed,
+        sampledAt: state.sampledAt
+      }
+    }
+  }
+
+  const actRounds = async (request: Extract<Request, { op: "act" }>, state: ActionState): Promise<Response> => {
     while (true) {
       const left = state.end - now()
       if (left <= 0) return actionTimeout(request, state)
       // The baseline is immediate; later samples and the independent rendered check wait for a frame.
       if (state.sampled || (request.checks.rendered && !(request.checks.stable > 0))) {
-        if (!(await nextFrame(left))) {
-          return actionFrameTimeout(request, state)
+        const measure = request.action._tag === "Measure"
+        if (measure && state.timed) {
+          // Each timer sample is a full interval after the last. One due after the round's end waits for the next
+          // round, which carries the time of the last sample. A sample a throttled timer takes after the round's
+          // end still counts, carried to the next round.
+          const due = state.sampledAt + measureInterval - now()
+          if (due > 0) await new Promise<void>((resume) => setTimer(() => resume(), Math.min(left, due)))
+          // A timer can fire a little before the time it was set for: wait out the rest, or end at the round's end
+          if (now() < state.sampledAt + measureInterval) continue
+        } else {
+          // A document that renders no frame, as an iframe out of view or a page in the background, still runs its
+          // timers, which can move the element: a measure waits `measureInterval` for a frame at most, then samples
+          // on the timer, since a capture never scrolls to make it render
+          const wait = measure ? Math.min(left, measureInterval) : left
+          if (!(await nextFrame(wait))) {
+            if (!measure) return actionFrameTimeout(request, state)
+            if (left <= measureInterval) return actionTimeout(request, state)
+            state.timed = true
+          }
         }
         state.frames++
       }
       const first = !state.sampled
       state.sampled = true
+      state.sampledAt = now()
       const checked = checkAction(request, state)
       const response = checked instanceof Promise ? await checked : checked
       if (response !== undefined) return response
@@ -4022,6 +4170,16 @@ export function engine(render: (root: SnapNode) => string) {
       }
       case "Checked":
         return { ...answer, checked: checkedOf(element) }
+      case "Measure": {
+        const box = dom.getBoundingClientRect(element)
+        return {
+          ...answer,
+          box: {
+            rect: { x: box.x, y: box.y, width: box.width, height: box.height },
+            scroll: { x: scrollX, y: scrollY }
+          }
+        }
+      }
       case "Blur":
         const blur = blurOf(element)
         if (blur === undefined) {
@@ -4205,16 +4363,20 @@ export function engine(render: (root: SnapNode) => string) {
     return whole ? actual === wanted : actual.includes(wanted)
   }
 
+  /** Whether a text, as written, is a string entry with whitespace collapsed, or matches a regular expression one. */
   const expected = (matcher: TextMatcher, text: string): boolean =>
     matcher._tag === "RegExp"
       ? new RegExp(matcher.source, matcher.flags).test(text)
-      : compare(text, collapse(matcher.value), true, matcher.ignoreCase)
+      : compare(collapse(text), collapse(matcher.value), true, matcher.ignoreCase)
 
-  /** Whether a text contains a string entry, or matches a regular expression one. */
+  /**
+   * Whether a text, as written, contains a string entry with whitespace collapsed, or matches a regular expression
+   * one.
+   */
   const contains = (matcher: TextMatcher, text: string): boolean =>
     matcher._tag === "RegExp"
       ? new RegExp(matcher.source, matcher.flags).test(text)
-      : compare(text, collapse(matcher.value), false, matcher.ignoreCase)
+      : compare(collapse(text), collapse(matcher.value), false, matcher.ignoreCase)
 
   /** A value as written, such as a class or an attribute, matched without collapsing its whitespace. */
   const rawMatches = (matcher: TextMatcher, value: string): boolean =>
@@ -4222,9 +4384,16 @@ export function engine(render: (root: SnapNode) => string) {
       ? new RegExp(matcher.source, matcher.flags).test(value)
       : compare(value, matcher.value, true, matcher.ignoreCase)
 
-  /** An element's text for `toHaveText` and `toContainText`: its rendered text when asked, collapsed alike. */
+  /** An element's text for `toHaveText` and `toContainText`, as written: its rendered text when asked. */
   const expectedTextOf = (element: Element, useInnerText: boolean): string =>
-    useInnerText && element instanceof HTMLElement ? collapse(dom.innerText(element)) : textOf(element)
+    useInnerText && element instanceof HTMLElement ? dom.innerText(element) : textOfNode(element)
+
+  /**
+   * What a text expectation reports it saw: the text as written when an entry is a regular expression, which tests
+   * it so, and otherwise collapsed, as its strings compare it.
+   */
+  const observedTexts = (texts: ReadonlyArray<string>, entries: ReadonlyArray<TextMatcher>): Array<string> =>
+    entries.some((entry) => entry._tag === "RegExp") ? [...texts] : texts.map(collapse)
 
   /** Checks an expectation once: whether it holds, and what was seen. */
   const evaluate = (steps: ReadonlyArray<Step>, expectation: Expectation): { passed: boolean; observed: unknown } => {
@@ -4259,31 +4428,33 @@ export function engine(render: (root: SnapNode) => string) {
         return { passed: found.length === expectation.count, observed: found.length }
       case "Text": {
         const texts = found.map((element) => expectedTextOf(element, expectation.useInnerText))
+        const observed = observedTexts(texts, expectation.expected)
         if (expectation.list) {
           return {
             passed: texts.length === expectation.expected.length &&
               texts.every((text, index) => expected(expectation.expected[index]!, text)),
-            observed: texts
+            observed
           }
         }
         if (found.length !== 1) return { passed: false, observed: { matches: found.length } }
-        return { passed: expected(expectation.expected[0]!, texts[0]!), observed: texts[0] }
+        return { passed: expected(expectation.expected[0]!, texts[0]!), observed: observed[0] }
       }
       case "ContainsText": {
         const texts = found.map((element) => expectedTextOf(element, expectation.useInnerText))
+        const observed = observedTexts(texts, expectation.expected)
         if (expectation.list) {
-          if (expectation.expected.length === 0) return { passed: texts.length === 0, observed: texts }
+          if (expectation.expected.length === 0) return { passed: texts.length === 0, observed }
           // Each entry is contained in a later match than the entry before it
           let next = 0
           for (const entry of expectation.expected) {
             while (next < texts.length && !contains(entry, texts[next]!)) next++
-            if (next === texts.length) return { passed: false, observed: texts }
+            if (next === texts.length) return { passed: false, observed }
             next++
           }
-          return { passed: true, observed: texts }
+          return { passed: true, observed }
         }
         if (found.length !== 1) return { passed: false, observed: { matches: found.length } }
-        return { passed: contains(expectation.expected[0]!, texts[0]!), observed: texts[0] }
+        return { passed: contains(expectation.expected[0]!, texts[0]!), observed: observed[0] }
       }
       case "Class": {
         const texts = found.map((element) => dom.classList(element).toString())
@@ -5464,7 +5635,7 @@ export function engine(render: (root: SnapNode) => string) {
           includeHidden: false
         }]
       }
-      const label = labelTexts(target).find((text) => text !== "")
+      const label = labelTexts(target).map(collapse).find((text) => text !== "")
       if (label !== undefined) yield [{ _tag: "Label", matcher: exact(label) }]
       for (const [name, _tag] of [["placeholder", "Placeholder"], ["alt", "AltText"], ["title", "Title"]] as const) {
         const value = attribute(name)

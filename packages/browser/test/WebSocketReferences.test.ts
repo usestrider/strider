@@ -17,7 +17,7 @@ it.effect("waits for capture, shares the reference, and releases it after the fi
       const handled = yield* Deferred.make<void>()
       const first = yield* context.routeWebSocket(
         "**",
-        () => Deferred.succeed(handled, undefined).pipe(Effect.asVoid),
+        (socket) => Deferred.succeed(handled, undefined).pipe(Effect.andThen(socket.fail)),
         { implementation: "script" }
       )
       const bridge = getBridge()
@@ -34,7 +34,7 @@ it.effect("waits for capture, shares the reference, and releases it after the fi
       assert.isEmpty(calls)
       yield* bridge.captured(realm, handle)
       yield* Deferred.await(handled)
-      const second = yield* context.routeWebSocket("**", () => Effect.void, { implementation: "script" })
+      const second = yield* context.routeWebSocket("**", (socket) => socket.fail, { implementation: "script" })
       yield* getBridge().captured(realm, duplicate)
       assert.deepStrictEqual(released, [duplicate])
       yield* first.remove
@@ -70,7 +70,7 @@ it.effect("releases destroyed realms independently and captures the replacement 
     (getBridge) =>
       Effect.gen(function*() {
         const context = yield* Browser.newContext()
-        const registration = yield* context.routeWebSocket("**", () => Effect.void, { implementation: "script" })
+        const registration = yield* context.routeWebSocket("**", (socket) => socket.fail, { implementation: "script" })
         const bridge = getBridge()
         yield* bridge.captured(old, "old" as Adapter.HandleId)
         bridge.ended(old)

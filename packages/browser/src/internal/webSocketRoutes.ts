@@ -31,6 +31,7 @@ import * as UrlPattern from "./urlPattern.ts"
 import * as Watchable from "./watchable.ts"
 import * as Admission from "./webSocketAdmission.ts"
 import * as Allocation from "./webSocketAllocation.ts"
+import * as WebSocketDecision from "./webSocketDecision.ts"
 import * as Shim from "./webSocketShim.ts"
 
 // A context shares one constructor shim per realm across registrations.
@@ -84,7 +85,7 @@ interface Connection {
   readonly opened: Deferred.Deferred<string, WebSocketRoute.WebSocketRouteError | Target.TargetGone>
   fromPage?: ((message: WebSocketRoute.Message) => Effect.Effect<void, unknown>) | undefined
   fromServer?: ((message: WebSocketRoute.Message) => Effect.Effect<void, unknown>) | undefined
-  mode?: "mock" | "proxy" | undefined
+  mode?: "mock" | "proxy" | "failed" | undefined
 }
 
 export const register = <E, R>(
@@ -92,7 +93,7 @@ export const register = <E, R>(
   entry: Model.ContextEntry,
   /** The page the routes are for, or none for the whole context. */
   page: Model.PageEntry | undefined,
-  handler: (connection: WebSocketRoute.Connection) => Effect.Effect<void, E, R>,
+  handler: (connection: WebSocketRoute.Connection) => Effect.Effect<WebSocketRoute.Decision, E, R>,
   given: Url.Pattern | string,
   options: WebSocketRoute.Options
 ): Effect.Effect<
@@ -496,6 +497,24 @@ export const register = <E, R>(
             return mode === "mock" ? "" : yield* Deferred.await(opened)
           }
         )
+        // Failing is a decision too: it is recorded before the page is told, and the page is told apart from the
+        // handler, since closing the connection ends the scope the handler runs in. It is also told apart from the
+        // operation, whose deadline would otherwise cut the refusal short after the decision has returned.
+        const refuse = Effect.suspend(() => {
+          if (SubscriptionRef.getUnsafe(status) === "closed") {
+            return Effect.fail(fail(new WebSocketRoute.InvalidState({ state: "closed" })))
+          }
+          if (connection.mode !== undefined) {
+            return Effect.fail(fail(new WebSocketRoute.InvalidState({ state: "already opened" })))
+          }
+          connection.mode = "failed"
+          Deferred.doneUnsafe(decided, Effect.void)
+          return terminate(connection, "routing handler failed the connection").pipe(
+            Operation.detached,
+            Effect.forkIn(scope),
+            Effect.as(WebSocketDecision.decision)
+          )
+        })
         const handle: WebSocketRoute.Connection = {
           id: WebSocketRoute.Id.make(`${token}:${realm}:${message.id}`),
           realm,
@@ -522,12 +541,16 @@ export const register = <E, R>(
             undefined
           ),
           open: (handlers, options) =>
-            choose("mock", handlers, options?.protocol).pipe(Effect.asVoid, Operation.named("WebSocketRoute.open")),
+            choose("mock", handlers, options?.protocol).pipe(
+              Effect.as(WebSocketDecision.decision),
+              Operation.named("WebSocketRoute.open")
+            ),
           connectToServer: (handlers) =>
             choose("proxy", handlers).pipe(
-              Effect.map((protocol) => ({ ...server, protocol })),
+              Effect.map((protocol) => ({ ...server, protocol, ...WebSocketDecision.decision })),
               Operation.named("WebSocketRoute.connectToServer")
-            )
+            ),
+          fail: refuse.pipe(Operation.named("WebSocketRoute.fail"))
         }
         if (!alive() || !live) {
           accounting.destroy(lease.owner, lease.generation)
@@ -544,10 +567,17 @@ export const register = <E, R>(
             handler(handle).pipe(Operation.detached, Scope.provide(child)),
             context
           ).pipe(
-            Effect.andThen(
+            // The type requires a decision, but one made for another connection, or a value cast to one, leaves
+            // this connection undecided.
+            Effect.flatMap((returned) =>
               Effect.suspend(() =>
                 connection.mode === undefined && !connection.released
-                  ? terminate(connection, "routing handler returned without opening the connection")
+                  ? terminate(
+                    connection,
+                    WebSocketRoute.isDecision(returned)
+                      ? "routing handler returned a decision it did not make for this connection"
+                      : "routing handler returned without deciding the connection"
+                  )
                   : Effect.void
               )
             ),

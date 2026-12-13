@@ -426,12 +426,17 @@ export const toBeEditable: Matcher<Locator.ReadonlyLocator> = (locator) => Expec
  *
  * **Details**
  *
- * A string must equal the whole text, case-sensitively, after whitespace is collapsed; a `RegExp` is tested as
- * given. `ignoreCase: true` compares strings without case and sets a regular expression's `i` flag;
- * `ignoreCase: false` clears it; left out, regular expressions keep their flags. Case is folded without regard to
- * the browser's locale. The text is the element's text content, which includes hidden descendants;
- * `useInnerText: true` reads its rendered `innerText` instead, and the text content still for an element that
- * isn't an HTML element, such as an SVG one.
+ * A string must equal the whole text, case-sensitively, after whitespace is collapsed on both sides; a `RegExp` is
+ * tested against the text as written, so it can match line breaks, indentation, and repeated spaces.
+ * `ignoreCase: true` compares strings without case and sets a regular expression's `i` flag; `ignoreCase: false`
+ * clears it; left out, regular expressions keep their flags. Case is folded without regard to the browser's
+ * locale. The text is the element's text content, which includes hidden descendants; `useInnerText: true` reads
+ * its rendered `innerText` instead, and the text content still for an element that isn't an HTML element, such as
+ * an SVG one.
+ *
+ * A failure reports the text it saw, in its message and in the error's `last` and `history`: as written when any
+ * expected entry is a `RegExp`, for every match of a list that mixes strings and patterns, and with whitespace
+ * collapsed when every entry is a string.
  *
  * **Gotchas**
  *
@@ -495,7 +500,7 @@ export interface TextOptions {
    */
   readonly ignoreCase?: boolean | undefined
   /**
-   * Reads each element's rendered `innerText` instead of its text content, with whitespace collapsed alike. An
+   * Reads each element's rendered `innerText` instead of its text content, matched as the text content is. An
    * element that isn't an HTML element, such as an SVG one, has no `innerText`, so its text content is read.
    *
    * @default false
@@ -742,10 +747,11 @@ export const toContainClass: DualMatcher<
  *
  * **Details**
  *
- * A string is matched case-sensitively, after whitespace is collapsed; a `RegExp` is tested as given.
- * `ignoreCase` and `useInnerText` work as in `toHaveText`. A list needs no entry for every match: `["a", "c"]`
- * passes for matches whose texts are `a`, `b`, and `c`, but not for `c`, `b`, and `a`. An empty list passes only
- * when nothing matches.
+ * A string is matched case-sensitively, after whitespace is collapsed on both sides; a `RegExp` is tested against
+ * the text as written, line breaks and repeated spaces included. `ignoreCase`, `useInnerText`, and the text a
+ * failure reports work as in `toHaveText`: as written when any entry is a `RegExp`, collapsed when every entry is a
+ * string. A list needs no entry for every match: `["a", "c"]` passes for matches whose texts are `a`, `b`, and `c`,
+ * but not for `c`, `b`, and `a`. An empty list passes only when nothing matches.
  *
  * **Gotchas**
  *
