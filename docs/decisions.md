@@ -820,9 +820,11 @@ target was not observed. This does not assert permanent inability or prevent a l
 
 A launched WebKitGTK MiniBrowser's viewport is its window, so it can't be narrower than the window's minimum width or
 taller than the display it opens on leaves room for. The height limit is the display's, not WebKit's, so a larger
-display raises it. A size outside those bounds fails with the requested and the measured sizes, so a layout test never
-passes at a width nobody asked for. Rejected: accepting the clamped size silently, which would run the test at another
-layout, and a patched build, which is how Playwright honors any size (Principles: Strider drives stock browsers).
+display raises it. Creating a page or declaring its viewport with a size outside those bounds fails with the requested
+and the measured sizes, so a layout test learns that the size was clamped instead of passing at one nobody asked for.
+A popup's default size is the exception: it stays unconfirmed until the popup's viewport is declared explicitly.
+Rejected: accepting the clamped size silently, which would run the test at another layout, and a patched build, which
+is how Playwright honors any size (Principles: Strider drives stock browsers).
 
 Pair a page before applying its explicit override. Confirm defaults on pages created by an operation; close a
 failed page before returning the failure. Popup defaults have no creation operation to fail and remain attempted
