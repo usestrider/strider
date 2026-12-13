@@ -66,6 +66,60 @@ export const text = (text: string, preset: Diagnostics.Preset): string =>
     })
 
 /**
+ * An error as the preset shows it, whole: itself under `"local"`; under `"strict"`, a copy with `text` applied to its
+ * message, its stack, and all it holds, such as its causes, an `AggregateError`'s errors, and its fields. The copy
+ * keeps the name and fields such as `code`, not the class. For an error another library made, whose causes a span or
+ * a log shows too.
+ */
+export const error = (error: unknown, preset: Diagnostics.Preset): unknown =>
+  preset === "local" ? error : redacted(error, new Map())
+
+/** A value's redacted copy. `seen` holds the copies made so far, so a cycle ends at its own copy. */
+const redacted = (value: unknown, seen: Map<object, unknown>): unknown => {
+  if (typeof value === "string") return text(value, "strict")
+  if (typeof value === "function") return "[Function]"
+  if (typeof value === "symbol") return text(String(value), "strict")
+  if (typeof value !== "object" || value === null) return value
+  if (seen.has(value)) return seen.get(value)
+  if (value instanceof URL) return endpoint(value.href, "strict")
+  if (Array.isArray(value)) {
+    const copy: Array<unknown> = []
+    seen.set(value, copy)
+    for (const item of value) copy.push(redacted(item, seen))
+    return copy
+  }
+  if (value instanceof Error) return redactedError(value, seen)
+  const prototype = Object.getPrototypeOf(value)
+  // Another class's instance, such as a buffer of what was sent or a socket, can hold anything
+  if (prototype !== null && prototype !== Object.prototype) return `[${value.constructor?.name ?? "Object"}]`
+  const copy: Record<string, unknown> = {}
+  seen.set(value, copy)
+  for (const [key, field] of Object.entries(value)) copy[text(key, "strict")] = redacted(field, seen)
+  return copy
+}
+
+const redactedError = (value: Error, seen: Map<object, unknown>): Error => {
+  const copy = new Error(text(String(value.message), "strict"))
+  seen.set(value, copy)
+  const hidden = (key: string, field: unknown) =>
+    Object.defineProperty(copy, key, { value: field, configurable: true, enumerable: false, writable: true })
+  hidden("name", text(String(value.name), "strict"))
+  hidden("stack", text(String(value.stack ?? `${value.name}: ${value.message}`), "strict"))
+  if (value.cause !== undefined) hidden("cause", redacted(value.cause, seen))
+  if ("errors" in value) hidden("errors", redacted(value.errors, seen))
+  // Node's error for a URL that doesn't parse holds it, which `text` may not find as one
+  const unparsed = "code" in value && value.code === "ERR_INVALID_URL"
+  for (const [key, field] of Object.entries(value)) {
+    if (["message", "name", "stack", "cause", "errors"].includes(key)) continue
+    const shown = unparsed && (key === "input" || key === "base")
+      ? endpoint(String(field), "strict")
+      : redacted(field, seen)
+    Object.defineProperty(copy, key, { value: shown, configurable: true, enumerable: true, writable: true })
+  }
+  return copy
+}
+
+/**
  * The `Redactable` form of a value that carries a URL: its fields, named by `_id` as handles' descriptions are,
  * with the URL as the preset in `context` shows it.
  */

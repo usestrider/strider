@@ -2,7 +2,7 @@
 import * as Effect from "effect/Effect"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as UrlParams from "effect/http/UrlParams"
-import type * as Diagnostics from "../Diagnostics.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as Redaction from "./redaction.ts"
 
 /**
@@ -20,18 +20,18 @@ export const under = (url: URL, path: string): URL => {
 /** Every query parameter's name: any of an endpoint's may carry its credential. */
 const everyName = [/^/]
 
-/** `fetch`, whose refusal of a URL with userinfo names the URL whole, with its errors' URLs redacted. */
+/**
+ * `fetch`, with what it fails with redacted whole: its error can name the URL, as its refusal of one with userinfo
+ * does, or hold one that does beneath it, and the HTTP client's span ends with that error.
+ */
 const redactingFetch =
-  (fetch: typeof globalThis.fetch, preset: Diagnostics.Preset): typeof globalThis.fetch => (input, init) =>
-    fetch(input, init).catch((error: unknown) => {
-      if (!(error instanceof Error)) throw error
-      const message = Redaction.text(error.message, preset)
-      if (message === error.message) throw error
-      const shown = new Error(message, { cause: error.cause })
-      shown.name = error.name
-      if (error.stack !== undefined) shown.stack = Redaction.text(error.stack, preset)
-      throw shown
-    })
+  (fetch: typeof globalThis.fetch, preset: Diagnostics.Preset): typeof globalThis.fetch => async (input, init) => {
+    try {
+      return await fetch(input, init)
+    } catch (error) {
+      throw Redaction.error(error, preset)
+    }
+  }
 
 /**
  * Runs requests to an endpoint so that what the HTTP client itself shows of it, in its spans and its errors, follows
@@ -39,7 +39,8 @@ const redactingFetch =
  */
 export const requesting =
   (preset: Diagnostics.Preset) => <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
-    preset === "local" ? self : self.pipe(
+    preset === "local" ? Diagnostics.withPreset(self, preset) : self.pipe(
       Effect.provideService(UrlParams.CurrentRedactedNames, everyName),
-      Effect.updateService(FetchHttpClient.Fetch, (fetch) => redactingFetch(fetch, preset))
+      Effect.updateService(FetchHttpClient.Fetch, (fetch) => redactingFetch(fetch, preset)),
+      Diagnostics.withPreset(preset)
     )

@@ -36,6 +36,7 @@ import * as Tracer from "effect/Tracer"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import { inspect } from "node:util"
 import * as Chromium from "../src/internal/chromiumLauncher.ts"
 import * as ExportTest from "../src/internal/cli/exportTest.ts"
 import * as CliSession from "../src/internal/cli/session.ts"
@@ -134,6 +135,31 @@ describe("Diagnostics presets", () => {
       "ws://host/p?token=REDACTED"
     )
     assert.strictEqual(Redaction.attribute("url.full", "about:blank", "strict"), "about:blank")
+  })
+
+  it("shows an error whole only locally, and otherwise a redacted copy of all it holds", () => {
+    const url = "http://user:secret@a.example/?token=abc"
+    const inner = Object.assign(new Error(`refused ${url}`), { code: "ECONNREFUSED", port: 80, url })
+    const outer = new AggregateError([inner, url], "fetch failed", { cause: inner })
+    inner.cause = outer
+    assert.strictEqual(Redaction.error(outer, "local"), outer)
+
+    const copy = Redaction.error(outer, "strict") as AggregateError
+    const cause = copy.cause as typeof inner
+    assert.instanceOf(copy, Error)
+    assert.strictEqual(copy.name, "AggregateError")
+    assert.strictEqual(copy.message, "fetch failed")
+    assert.strictEqual(cause.message, "refused http://a.example/?token=REDACTED")
+    assert.deepStrictEqual([cause.code, cause.port, cause.url], [
+      "ECONNREFUSED",
+      80,
+      "http://a.example/?token=REDACTED"
+    ])
+    assert.strictEqual(copy.errors[0], cause)
+    assert.strictEqual(copy.errors[1], "http://a.example/?token=REDACTED")
+    assert.strictEqual(cause.cause, copy, "the cycle ends at the copy")
+    assert.notInclude(inspect(copy, { depth: null, showHidden: true }), "secret")
+    assert.strictEqual(inner.url, url, "the original is unchanged")
   })
 
   it("shows the URLs inside a text the same way, up to the text's own punctuation", () => {
