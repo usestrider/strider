@@ -3,15 +3,20 @@
   "upstream": [
     "method:Request.method"
   ],
-  "status": "has",
+  "status": "different",
   "api": [
     {
       "module": "NetworkRequest",
       "symbol": "NetworkRequest",
       "url": "/docs/api/browser/NetworkRequest#NetworkRequest"
+    },
+    {
+      "module": "NetworkRequest",
+      "symbol": "continued",
+      "url": "/docs/api/browser/NetworkRequest#continued"
     }
   ],
-  "notes": "",
+  "notes": "Playwright's request shows a route's changes; Strider's stays the request the page made, and `NetworkRequest.continued` gives the method the route sent.",
   "capabilities": [],
   "audit": {
     "sources": [
@@ -19,5 +24,11 @@
     ],
     "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
   },
-  "requirements": []
+  "requirements": [],
+  "decision": {
+    "file": "docs/decisions.md",
+    "anchor": "a-changed-request-is-read-beside-the-one-the-page-made",
+    "quote": "`NetworkRequest.continued` reads it, so a test of a rewrite sees both what the page asked for and what went out.",
+    "revision": "2598a16e0b29e62330372d72f35ee3480a75585f"
+  }
 }

@@ -1,6 +1,6 @@
 /** A context's navigations: every page's in it, from when a subscription starts, and no other context's. */
 import { assert, describe, it } from "@effect/vitest"
-import { Page, PageNavigation, Target, Url, UserContext } from "@usestrider/browser"
+import { type Page, PageNavigation, type Target, type Url, type UserContext } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Fold from "../src/internal/fold.ts"

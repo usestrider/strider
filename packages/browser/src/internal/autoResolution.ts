@@ -56,6 +56,7 @@ export const { history, next, stream } = EventModule.make<
 >({
   name: "AutoResolution",
   noun: "an automatic decision",
+  describe: (filter) => Filters.described([Filters.describeAmong("about", filter?.subject)]),
   prepare: (target, filter) => {
     const wanted = Filters.among(filter?.subject)
     return Effect.succeed({

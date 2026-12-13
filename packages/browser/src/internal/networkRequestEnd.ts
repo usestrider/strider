@@ -24,6 +24,13 @@ export const { history, next, stream } = EventModule.make<
 >({
   name: "NetworkRequestEnd",
   noun: "a request's end",
+  describe: (filter) =>
+    Filters.described([
+      Filters.describeUrl(filter?.url),
+      Filters.describeAmong("with method", filter?.method),
+      Filters.describeAmong("of type", filter?.resourceType),
+      Filters.describeAmong("that", filter?.end)
+    ]),
   prepare: (target, filter, operation) => {
     const found = Handles.target(target)
     const method = Filters.among<string>(filter?.method)

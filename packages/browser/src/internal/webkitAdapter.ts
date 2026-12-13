@@ -178,6 +178,8 @@ export const connect: (
       info,
       capabilities,
       pauseScope: "browser",
+      continueKeepsCookie: false,
+      defaultFocus: "system",
       closing: Kit.closing(state),
       // Only the load events again (QUIRKS.md, Q11)
       reportsDocumentOpen: false,
@@ -230,8 +232,8 @@ export const connect: (
       setCookies: (context, list) => Storage.setCookiesAttached(state, context, list),
       deleteCookies: (context, list) => Storage.setCookiesAttached(state, context, Adapter.expired(list)),
       clearCookies: (context) => Storage.clearCookiesAttached(state, context),
-      grantPermissions: refuse("permissions", "stock WebKit's inspector has no Emulation domain"),
-      resetPermissions: refuse("permissions", "stock WebKit's inspector has no Emulation domain"),
+      grantPermissions: refuse("permissions", Capabilities.noPermissions),
+      resetPermissions: refuse("permissions", Capabilities.noPermissions),
       responseBody: (hop) => Network.responseBody(state, hop),
       releaseNodes: (nodes) => Evaluation.releaseNodes(state, nodes),
       geometry: Effect.fnUntraced(function*(node, kind) {

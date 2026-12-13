@@ -4,7 +4,8 @@
  * A change acts once: a scope doesn't undo it.
  *
  * - **A cookie's `sameSite`** is `None` where the cookie didn't say, since the browsers' defaults differ; WebKit
- *   reports `Lax` for it. `priority` is Chromium's alone, and only CDP reports a partition.
+ *   reports `Lax` for it. `set` without one leaves it unset too, so a listed cookie sets back unchanged.
+ *   `priority` is Chromium's alone, and only CDP reports a partition.
  * - **`remove`** reads the jar, filters it by the match, and has the adapter delete each cookie that matches, in its
  *   own partition: a browser by setting it again with an expiry in the past, the test backend by dropping it.
  * - **`listFor`** filters the context's cookies as a top-level request to the URL would send them: by domain, path,
@@ -115,6 +116,7 @@ const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput
   }
   let domain: string
   let path: string
+  let secure = input.secure ?? false
   if (input.scope.url !== undefined) {
     const parsed = HttpUrl.fromString(input.scope.url)
     if (Result.isFailure(parsed)) {
@@ -123,6 +125,8 @@ const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput
     const url = parsed.success
     domain = url.hostname
     path = defaultPath(url.pathname)
+    // A cookie for an https URL is Secure unless the caller says otherwise, so SameSite=None, which needs Secure, is kept
+    secure = input.secure ?? url.protocol === "https:"
   } else {
     domain = input.scope.domain
     path = input.scope.path
@@ -136,6 +140,10 @@ const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput
     if (Option.isNone(when)) return invalid("expires", "a date", "It isn't one")
     expires = Option.some(DateTime.toEpochMillis(when.value) / 1000)
   }
+  // Every browser refuses a SameSite=None cookie that isn't Secure, so it could never be stored
+  if (input.sameSite === "none" && !secure) {
+    return invalid("sameSite", "\"lax\" or \"strict\", for a cookie that isn't Secure", "SameSite=None needs Secure")
+  }
   const partition = input.partitionKey
   return {
     name: input.name,
@@ -144,8 +152,8 @@ const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput
     path,
     expires,
     httpOnly: input.httpOnly ?? false,
-    secure: input.secure ?? false,
-    sameSite: Option.some(capitalized(input.sameSite ?? "lax")),
+    secure,
+    sameSite: Option.map(Option.fromUndefinedOr(input.sameSite), capitalized),
     partitionKey: partition === undefined || partition._tag === "Unpartitioned"
       ? Option.none()
       : Option.some({ topLevelSite: partition.topLevelSite, crossSiteAncestor: partition.crossSiteAncestor }),

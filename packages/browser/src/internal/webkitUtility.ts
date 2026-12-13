@@ -56,6 +56,7 @@ export const source = String.raw`(() => {
   const MapType = Map
   const SetType = Set
   const join = Array.prototype.join
+  const slice = Array.prototype.slice
   const trim = String.prototype.trim
   const functionSource = Function.prototype.toString
   const compile = eval
@@ -259,7 +260,8 @@ export const source = String.raw`(() => {
   return {
     run(fn, kinds, args, mode, awaitResult) {
       const values = []
-      for (let i = 0; i < args.length; i++) values.push(kinds[i] === "v" ? deserialize(args[i]) : args[i])
+      const refs = apply(slice, args, [kinds.length])
+      for (let i = 0; i < kinds.length; i++) values.push(kinds[i] === "v" ? deserialize(args[i], refs) : args[i])
       const result = apply(fn, undefined, values)
       const finish = (value) => mode === "value" ? encode(value) : value
       return awaitResult ? apply(then, resolve(result), [finish]) : finish(result)

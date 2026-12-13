@@ -7,8 +7,7 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
-import { Ledger } from "@usestrider/browser"
-import { Declaration, Reason } from "@usestrider/browser"
+import { Declaration, Ledger, Reason } from "@usestrider/browser"
 import * as McpSchema from "effect/ai/McpSchema"
 import * as Tool from "effect/ai/Tool"
 import * as Command from "effect/cli/Command"
@@ -17,7 +16,7 @@ import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
-import * as Scope from "effect/Scope"
+import type * as Scope from "effect/Scope"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -341,6 +340,23 @@ describe("strider start's launch flags", () => {
       // An argument that doesn't start with - may follow it
       const spaced = yield* startFlags(["--chromium", "/bin/chromium", "--browser-arg", "about:blank"])
       assert.deepStrictEqual(spaced?.browserArgs, ["about:blank"])
+    }))
+
+  it.effect("keeps the query when attaching to a bare BiDi endpoint", () =>
+    Effect.gen(function*() {
+      const { browser } = yield* Daemon.browserOf({
+        chromium: Option.none(),
+        firefox: Option.none(),
+        webkit: Option.none(),
+        attach: Option.some("ws://localhost:9222?token=t"),
+        browserArgs: [],
+        headed: false
+      })
+      assert.deepStrictEqual(browser, {
+        _tag: "Attach",
+        backend: "bidi",
+        endpoint: "ws://localhost:9222/session?token=t"
+      })
     }))
 
   it.effect("launches with the arguments and window it was given, and adds nothing when none were", () =>
@@ -852,7 +868,7 @@ describe("strider export test", () => {
         ...origin,
         steps: [{ _tag: "NewPage", page: "main", url: "https://shop.example.com" }]
       }).text
-    const context = `        const context = yield* Browser.newContext({ focus: "emulated" })\n`
+    const context = `        const context = yield* Browser.newContext()\n`
     assert.include(
       exported({ fork: "login" }),
       `      Effect.scoped(Effect.gen(function*() {\n        // The session started from session login's state (start --fork), which no file holds: this test's context starts empty\n${context}`

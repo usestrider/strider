@@ -39,6 +39,7 @@ describe("WebSocket shim proxy lifecycle", () => {
       queueMicrotask,
       WebSocket: class Native {
         constructor() {
+          // oxlint-disable-next-line typescript/no-this-alias -- captures the constructed native WebSocket instance
           native = this
         }
         close() {}
