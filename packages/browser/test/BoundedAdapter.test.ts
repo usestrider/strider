@@ -12,6 +12,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
+import type * as Dialog from "../src/Dialog.ts"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
@@ -555,7 +556,7 @@ describe("BoundedAdapter", () => {
     Effect.gen(function*() {
       const adapter = stub({ claims: { dismiss: () => Effect.succeed(true) } as unknown as Adapter.Claims })
       yield* Effect.gen(function*() {
-        yield* adapter.claims!.dismiss(page, "prompt" as import("../src/Dialog.ts").PromptId)
+        yield* adapter.claims!.dismiss(page, "prompt" as Dialog.PromptId)
         const record = yield* Operation.record
         assert.deepStrictEqual(record.diagnostics().dispatch, { _tag: "Acknowledged", result: "ok" })
       }).pipe(Operation.named("dismiss"))

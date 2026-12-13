@@ -2,7 +2,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Condition, ConsoleMessage, Expect, Popup, Route, WebSocketRoute } from "@usestrider/browser"
+import { Browser, Condition, ConsoleMessage, Expect, Popup, Route, type WebSocketRoute } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import { Firefox } from "@usestrider/browser/firefox"
 import { WebKit } from "@usestrider/browser/webkit"

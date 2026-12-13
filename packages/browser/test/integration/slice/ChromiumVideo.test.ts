@@ -449,7 +449,7 @@ describe("Chromium video writer", () => {
           yield* Deferred.await(firstFrame).pipe(Effect.timeoutOrElse({
             duration: "10 seconds",
             orElse: () =>
-              Effect.fail(new Error("The native trace recorder delivered no frame to its writer within 10 seconds"))
+              Effect.die(new Error("The native trace recorder delivered no frame to its writer within 10 seconds"))
           }))
           const file = path.join(directory, "trace.zip")
           yield* trace.exportTrace(file)

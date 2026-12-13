@@ -1337,9 +1337,10 @@ export interface PointerOptions extends ActionOptions {
    */
   readonly position?: Mouse.Point | undefined
   /**
-   * Modifiers held for the action.
+   * The modifiers the action's gesture has: exactly these, replacing the ones held, which are released before it and pressed
+   * again after. Leave it out to carry the modifiers held; `[]` has none, even while Shift is held.
    *
-   * @default none
+   * @default the modifiers held
    */
   readonly modifiers?: ReadonlyArray<Keyboard.Modifier> | undefined
 }
@@ -1698,8 +1699,10 @@ export interface Locator extends ReadonlyLocator {
    *   editable element always is. If the page covered it between the checks and the input, the gesture is stopped before the page's handlers see
    *   it, and the action checks again. With `receivesPointer` disabled the gesture isn't guarded, and lands on
    *   whatever covers the element.
-   * - `modifiers` are pressed before the gesture and released after it. On a backend without
-   *   `input.pointerModifiers`, an action with modifiers fails with `Unsupported` before anything is sent.
+   * - `modifiers` are exactly the gesture's: held modifier keys it leaves out are released before the gesture and
+   *   pressed again after, and the ones it lists are pressed before and released after. Without `modifiers`, the
+   *   gesture carries the modifiers held. On a backend without `input.pointerModifiers`, an action whose gesture
+   *   has any modifier fails with `Unsupported` before anything is sent.
    *
    * **Gotchas**
    *
@@ -1777,10 +1780,12 @@ export interface Locator extends ReadonlyLocator {
    */
   tap(options?: PointerOptions | undefined): ActionEffect
   /**
-   * Moves the pointer over the one match. Checks: visible, stable, enabled, notInert, inViewport,
-   * receivesPointer.
+   * Moves the pointer over the one match. Checks: visible, stable, notInert, inViewport, receivesPointer.
    *
    * **Details**
+   *
+   * It doesn't wait for the element to be enabled, since a move activates nothing: a disabled button, or text inside
+   * one, is hovered at once, as to show its tooltip. `checks: { enabled: true }` waits for it.
    *
    * Unlike `click`, it isn't guarded: if the page covers the element after the checks, whatever covers it gets the
    * move.
@@ -2055,7 +2060,7 @@ export interface Locator extends ReadonlyLocator {
    * **Details**
    *
    * A key is a UI Events `key` value (`"Enter"`, `"a"`, `"ArrowDown"`), one character, or a key's UI Events `code`
-   * (`"ControlRight"`, `"Numpad1"`, `"KeyW"`), as `Keyboard.Key` describes; anything else fails with `InvalidInput`. `modifiers` are pressed before it and released after, and Shift turns `"a"` into `"A"`.
+   * (`"ControlRight"`, `"Numpad1"`, `"KeyW"`), as `Keyboard.Key` describes; anything else fails with `InvalidInput`. `modifiers` are exactly the press's, replacing the modifiers held for it, though a character its layout types with Shift, such as `"A"`, still gets Shift; Shift turns `"a"` into `"A"`.
    *
    * **Example** (Submitting a search with Enter)
    *

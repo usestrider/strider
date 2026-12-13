@@ -19,7 +19,7 @@ import {
   NetworkRequestEnd,
   NetworkResponse,
   Operation,
-  Page,
+  type Page,
   Route,
   Trace
 } from "@usestrider/browser"

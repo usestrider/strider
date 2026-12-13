@@ -6,7 +6,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Page } from "@usestrider/browser"
+import { Browser, type Page } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
