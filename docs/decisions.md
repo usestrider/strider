@@ -818,6 +818,12 @@ browser-enforced default limit of five seconds capped by the operation deadline,
 that confirmation limit. Report `Reason.ViewportMismatch` with numeric requested and actual dimensions if the
 target was not observed. This does not assert permanent inability or prevent a later window-manager change.
 
+A launched WebKitGTK MiniBrowser's viewport is its window, so it can't be narrower than the window's minimum width or
+taller than the display it opens on leaves room for. The height limit is the display's, not WebKit's, so a larger
+display raises it. A size outside those bounds fails with the requested and the measured sizes, so a layout test never
+passes at a width nobody asked for. Rejected: accepting the clamped size silently, which would run the test at another
+layout, and a patched build, which is how Playwright honors any size (Principles: Strider drives stock browsers).
+
 Pair a page before applying its explicit override. Confirm defaults on pages created by an operation; close a
 failed page before returning the failure. Popup defaults have no creation operation to fail and remain attempted
 but unconfirmed until an explicit declaration. Restore failed overrides under a detached five-second cleanup
@@ -1351,10 +1357,21 @@ while a prepared decision is counted before its final application as before. The
 registration scope; introducing a temporary scope around that user callback would close resources the handler
 intends to keep. The collector is released even if the deadline expires between preparation and application.
 
-Launched stock WebKit supplies upload-time creation timestamps rather than disk modification times on its native
-file path. This existing native limitation remains unchanged; transferred files preserve available open-file stat
-times. Native timestamp expectations are explicit in the integration capability table, including exact disk-time
-assertions for Chromium and Firefox and exact transferred-time assertions for attached Chromium.
+Launched stock WebKit keeps its native file path, though `File.lastModified` there reads the current time instead of
+the file's modification time. The cause is WebKitGTK's sandbox, which hides the file from the web process that reads
+the date. Keeping the native path gives an upload trusted `input` and `change` events, doesn't copy large files through
+the page, and leaves the sandbox around page content. Rejected: transferring every launched upload through the page,
+which keeps the date but gives up the trusted events and copies every byte; turning the sandbox off by default, which
+exposes the host's files to the web process and removes its system call, namespace, and D-Bus limits; and staging
+uploads in a directory on `LD_LIBRARY_PATH`, which the sandbox exposes, but which puts uploaded files on the browser's
+library search path.
+
+A caller who accepts the risk of running without the sandbox gets the file's own date by setting
+`WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1` through the `env` launch option. `env` replaces the whole environment, so
+spread the rest in: `{ ...process.env, WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: "1" }`. Transferred files preserve
+available open-file stat times. Native timestamp expectations are explicit in the integration capability table,
+including exact disk-time assertions for Chromium and Firefox and exact transferred-time assertions for attached
+Chromium.
 
 ## Password snapshot designation
 
