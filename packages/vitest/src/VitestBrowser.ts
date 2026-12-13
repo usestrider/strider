@@ -119,7 +119,10 @@ const testRun = makeTestRun(() => TestRunner.getCurrentTest())
  */
 export type TraceOptions =
   & {
-    /** Screenshots after actions and expectations. @default "perAction" */
+    /**
+     * Screenshots before each action, as it writes its input, and after it; before and after each navigation; and
+     * after each page-associated expectation. @default "perAction"
+     */
     readonly screenshots?: Trace.CaptureOptions["screenshots"]
     /** Frames rendered by the browser, or polled screenshots. @default "off" */
     readonly screencast?: Trace.CaptureOptions["screencast"]

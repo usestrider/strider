@@ -115,11 +115,11 @@ Page captures are opt-in:
 | Option                       | Adds                                                                  |
 | ---------------------------- | --------------------------------------------------------------------- |
 | none                         | operations, available caller locations and sources, logs, errors, and console output                          |
-| `screenshots: "perAction"`   | a screenshot after each action, navigation, and page-associated expectation, on success or failure |
+| `screenshots: "perAction"`   | a screenshot before, at the input of, and after each action, before and after each navigation, and after each page-associated expectation, on success or failure |
 | `screencast`                 | frames as the page renders: `"native"`, the browser's own: the page's [video](/docs/tools/video) where the browser can write one, Chromium's frames otherwise, and `Unsupported` on WebKit without video enabled and an attached Firefox; or `{ polled: "250 millis" }`, screenshots at an interval on any browser |
 | `network: true`              | the page's requests and responses, with their bodies, except those of the scripts the page loads, which the viewer never runs |
 | `includeScriptBodies: true`  | with `network: true`, the bodies of the scripts the page loads, such as a `<script src>`'s; JavaScript fetched with `fetch` keeps its body without it |
-| `domSnapshots: true`         | each frame's DOM before and after every action, which the viewer renders; needs `network` |
+| `domSnapshots: true`         | each frame's DOM before, at the input of, and after every action, and before and after each navigation and `Page.screenshot`, which the viewer renders; needs `network` |
 
 Script bodies only add size, since the viewer never runs a page's scripts. To see the exact script the browser
 received, ask for them beside the network:
@@ -142,8 +142,10 @@ Expectation screenshots show the page when the check finishes, including when it
 Each action, navigation, or expectation waits for its screenshot, with a fixed one-second budget on the browser's
 clock independent of the operation's deadline. If capture fails or times out, the trace omits the screenshot
 and the caller receives the original result.
-Value expectations without a page do not capture screenshots. Screenshots are off by default;
-DOM snapshots still surround only actions and navigation.
+Value expectations without a page do not capture screenshots. Screenshots are off by default.
+
+DOM snapshots are taken before and after each action, navigation, and `Page.screenshot`, and once more as an action
+writes its input. Expectations have none.
 
 [`TestRun`](/docs/tools/testing#attaching-files) attaches a trace to the test that made it.
 
