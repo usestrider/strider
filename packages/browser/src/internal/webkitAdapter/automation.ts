@@ -122,8 +122,8 @@ const settleSetup = (page: PageEntry) => <A, E>(exit: Exit.Exit<A, E>) =>
 
 /**
  * `effect`, a wait that is no command of its own, ended at the deadline the operation's commands have, if any
- * (`ProtocolClient.CommandDeadline`), and not started once it has passed, failing as a command left unanswered then does, which the bounded adapter makes
- * the operation's `Timeout`.
+ * (`ProtocolClient.CommandDeadline`), and not started once it has passed, failing as a command left unanswered then
+ * does, which the bounded adapter makes the operation's `Timeout`.
  */
 const beforeDeadline = <A, E, R>(
   what: string,
