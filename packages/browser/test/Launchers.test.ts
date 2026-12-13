@@ -1210,6 +1210,43 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
           assert.isUndefined(yield* read(`${profile}/user.js`))
         }).pipe(Effect.scoped))
 
+      it.effect("keeps recovery records after a failed launch until the surviving Firefox exits", () =>
+        Effect.gen(function*() {
+          const profile = yield* profileOf
+          const before = `user_pref("a.overridden", 1);\n`
+          yield* write(`${profile}/prefs.js`, before)
+          let left = ""
+          yield* session(profile, { prefs: { "a.overridden": 2 } }, {
+            running: Effect.map(read(`${profile}/user.js`), (text) => {
+              left = text ?? ""
+            })
+          })
+          // The program dies while Firefox is still running, before Firefox saves its preferences.
+          yield* write(`${profile}/user.js`, left)
+          yield* session(profile, { prefs: { "a.overridden": 3 } }, {
+            exiting: write(`${profile}/prefs.js`, `user_pref("a.overridden", 3);\n`)
+          })
+          assert.strictEqual(yield* read(`${profile}/prefs.js`), before)
+          const afterFailedLaunch = yield* read(`${profile}/user.js`)
+          // The surviving Firefox now exits and saves the killed program's launch preferences.
+          yield* write(`${profile}/prefs.js`, `user_pref("a.overridden", 2);\n`)
+          yield* session(profile, {}, {})
+          assert.strictEqual(yield* read(`${profile}/prefs.js`), before)
+          assert.strictEqual(afterFailedLaunch, left)
+        }).pipe(Effect.scoped))
+
+      it.effect("closes when saved preferences contain a large block comment", () =>
+        Effect.gen(function*() {
+          const profile = yield* profileOf
+          const error = yield* session(profile, { prefs: { "a.overridden": 2 } }, {
+            exiting: write(
+              `${profile}/prefs.js`,
+              `/*${"a".repeat(16 * 1024 * 1024)}*/\nuser_pref("a.overridden", 2);\n`
+            )
+          })
+          assert.strictEqual(error.reason._tag, "ProcessExited")
+        }).pipe(Effect.scoped))
+
       it.effect("takes back what it wrote once Firefox has exited, and keeps what the session changed", () =>
         Effect.gen(function*() {
           const fs = yield* FileSystem.FileSystem
