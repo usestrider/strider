@@ -253,11 +253,20 @@ export class Record implements Operation.Operation {
   readonly id: Diagnostics.OperationId
   readonly budget: Budget
   readonly clock: BrowserClock.BrowserClock
-  constructor(name: string, id: Diagnostics.OperationId, budget: Budget, clock: BrowserClock.BrowserClock) {
+  /** The URL the operation was asked to load, as the diagnostics preset showed it when the operation opened. */
+  readonly url: Option.Option<string>
+  constructor(
+    name: string,
+    id: Diagnostics.OperationId,
+    budget: Budget,
+    clock: BrowserClock.BrowserClock,
+    url: Option.Option<string> = Option.none()
+  ) {
     this.name = name
     this.id = id
     this.budget = budget
     this.clock = clock
+    this.url = url
   }
 
   /** Active writes have no reply yet; merely running steps do not hold an overlap open. */
@@ -438,13 +447,15 @@ export class Record implements Operation.Operation {
       last,
       history: [...this.history],
       hint: Option.orElse(hint, () => Option.fromUndefinedOr(this.unanswered?.hint)),
+      url: this.url,
       diagnostics: this.diagnostics()
     })
   }
 
   /**
    * The operation's `Timeout` for one a step ran out with: named for this operation, with its budget, its latest
-   * dispatch and its steps, and the step's phase, history and hint, which say where it stopped.
+   * dispatch and its steps, and the step's phase, history and hint, which say where it stopped. Its URL is this
+   * operation's, or the step's where this operation names none.
    */
   adopt<T extends Deadline.Timeout>(step: T): T {
     return new Deadline.Timeout({
@@ -454,6 +465,7 @@ export class Record implements Operation.Operation {
       last: step.last,
       history: step.history,
       hint: step.hint,
+      url: Option.orElse(this.url, () => step.url),
       diagnostics: this.diagnostics()
     }) as T
   }
@@ -533,11 +545,18 @@ export const recordOf = (operation: Operation.Operation): Effect.Effect<Record> 
     ? Effect.succeed(operation)
     : Effect.die(new Error("Operation.Current holds an operation that Operation.fn or Operation.named didn't start"))
 
-/** A record for an operation starting now: its id, and the deadline in force, on the browser's clock. */
-export const start = (name: string): Effect.Effect<Record> =>
+/**
+ * A record for an operation starting now: its id, the deadline in force, on the browser's clock, and the URL its
+ * attributes name as `url.full`, redacted by the diagnostics preset in force as its span redacts it.
+ */
+export const start = (name: string, attributes?: Spans.Options["attributes"]): Effect.Effect<Record> =>
   Effect.gen(function*() {
     const clock = yield* Effect.service(BrowserClock.CurrentClock)
-    return new Record(name, operationId(), yield* budget, clock)
+    const full = attributes?.["url.full"]
+    const url = typeof full === "string"
+      ? Option.some(Spans.redactUrl(full, yield* Diagnostics.CurrentPreset))
+      : Option.none()
+    return new Record(name, operationId(), yield* budget, clock, url)
   })
 
 /**
@@ -615,7 +634,7 @@ const namedWith = (name: string, options: Spans.Options, fromFn: boolean) => {
   const call = namedCaller(error)
   return <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A, E, Exclude<R, Operation.Current>> =>
     Effect.gen(function*() {
-      const record = yield* start(name)
+      const record = yield* start(name, options.attributes)
       return yield* under(Effect.provideService(self, Current, record), record.budget.at).pipe(
         Effect.mapError((error) =>
           Deadline.isTimeout(error) && error.diagnostics.operationId !== record.id ? record.adopt(error) : error
