@@ -200,6 +200,9 @@ const creating = <A, E, R>(
     )
   })
 
+/** The writes that apply an action's input to the page, which a trace captures the action phase of first. */
+const appliesInput: ReadonlySet<Method> = new Set<Method>(["dispatchInput", "setInputFiles"])
+
 /** The adapter as L1 calls it, its calls bounded by the operation they run in. */
 export const make = (adapter: Connection): Bounded => {
   const bounded: Record<string, unknown> = { ...adapter }
@@ -228,10 +231,11 @@ export const make = (adapter: Connection): Bounded => {
           case "Read":
             return noting(record, kind, record.bound(unbounded, hint(kind)))
           case "Write":
-            return Effect.suspend(() => {
-              record.markSent()
-              return noting(record, kind, record.bound(Operation.answered(record, unbounded), hint(kind)))
-            })
+            return (appliesInput.has(name) ?
+              Effect.andThen(Operation.applyingInput, Operation.sending(record)) :
+              Operation.sending(record)).pipe(
+                Effect.andThen(noting(record, kind, record.bound(Operation.answered(record, unbounded), hint(kind))))
+              )
           case "Create":
             return creating(record, kind, unbounded, (made) => close!(adapter, made as never))
         }

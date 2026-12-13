@@ -89,6 +89,18 @@ export const diagnostics = (
   })
 }
 
+/**
+ * The moment an action's input is about to be applied: a native input write, a dispatching evaluation, or the
+ * cooperative engine round authorized to check and apply the action. The recordings of the operations it runs in see
+ * it the first time, before the input is sent, apart from the operation's record and deadline. Only those call sites
+ * run it; delivery tracking (`sending`, `answered`) doesn't, so creations, dismissals, and an engine round's other
+ * commands never consume it.
+ */
+export const applyingInput: Effect.Effect<void> = Recorders.atInput((self) => detached(self))
+
+/** Marks `record` sent, as `Record.markSent` does. */
+export const sending = (record: Record): Effect.Effect<void> => Effect.sync(() => record.markSent())
+
 /** A reply confirms only this call; interruption and arbitrary failures leave its delivery uncertain. */
 export const answered = <A, E, R>(record: Record, call: Effect.Effect<A, E, R>) =>
   Effect.acquireUseRelease(
