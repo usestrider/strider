@@ -1479,8 +1479,9 @@ takes no extra process beside it. The cost is that the programs still affect the
 the page has the size the other set, which only measuring in the page shows, and a request can pass through both
 programs' routes. The protocols have no command that lists another client's overrides or routes. A server between the
 programs and the browser, which is how Playwright's clients can share a context and its state, was rejected: every
-program would have to connect through it, and a browser started without it couldn't be shared. Guessing the other
-program's settings from the page was rejected too: a measured size doesn't say whether it was declared, or by whom.
+program would have to connect through that server, rather than to the browser itself, to share its declarations.
+Guessing the other program's settings from the page was rejected too: a measured size doesn't say whether it was
+declared, or by whom.
 
 ## What a connection creates closes with it
 
