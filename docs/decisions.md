@@ -103,6 +103,12 @@ option to choose tabs or windows in 1.0; tabs on Firefox and WebKit, whose backg
 at all; choosing tabs from a focus declaration that can be released later; closing a context's pages concurrently,
 which saved nothing.
 
+`Page.activate` brings a page forward and leaves the context's other pages visible under each backend's default, as
+Playwright's `bringToFront` does: emulated Chromium tabs stay focused and visible behind it, and a Firefox or WebKit
+page has a window of its own. A test can then switch between two users' pages without the one behind pausing its
+timers or its rendering. Rejected: making activation hide the other pages, as Puppeteer's tabs of one window do, which
+needs real background tabs, and those render too seldom to act on.
+
 **Nothing of the library's runs in a page's world unless the caller declared it, or the browser leaves no other way.**
 "Never a wrapper in the page." A page can see a wrapper, for example that `alert` isn't the browser's, and a script
 shouldn't change how a site behaves. So:
@@ -886,6 +892,21 @@ Rejected: an unbounded resumption, which lets a page that stops answering after 
 
 Rejected: measuring now, which a capture did before, and which made visual tests flaky per browser; Playwright's wait with no way to turn it off, which leaves no way to capture an element mid-transition; scrolling each iframe on the way into view, as actions do, which moves a page the caller may only read and departs from capturing off-screen areas without scrolling; passing `stable` at once when the document renders nothing, since its timers can still move the element; and keeping the samples in the page between rounds, since they belong to the capture: the page would have to be told when each capture ends, which a capture that fails or is interrupted may be unable to do and would have to wait for on an unresponsive page, and any limit on what it keeps would drop the samples of captures still running.
 
+## A clip is a rectangle of the page
+
+`page.screenshot({ area: { clip } })` takes its clip in page coordinates, in CSS pixels, and captures it whole, beyond
+the viewport where it reaches there, without scrolling. The same clip therefore names the same part of the page
+wherever the page is scrolled, and a caller can capture something below the fold without moving a page that lazy
+loading or a sticky header would change. `beyondViewport: false` cuts the clip to the part the viewport shows, and
+fails with `InvalidInput` when it shows none. Firefox limits this: it cuts a clip that isn't wholly inside the viewport
+at the root element's box, so one that reaches past the document's edge gives a smaller image there, and it refuses one
+wholly past it.
+
+Rejected: Playwright's clip, which without `fullPage` is measured from the viewport's corner, cut to the viewport, and
+refused when wholly outside it. The same numbers then capture another part of the page after a scroll, and an area out
+of view needs a scroll or `fullPage` first. `beyondViewport: false` cuts and refuses as that does, but its coordinates
+stay the page's, so the two agree only on a page that isn't scrolled.
+
 ## No drawing wait for Chromium's cross-site iframes
 
 A Chromium screenshot doesn't wait for out-of-process (cross-site) iframes to draw, so it can show one as it last drew, without a change the capture just made there: its `style`, masks, or hidden caret. `Page.screenshot` documents this as a gotcha, and the capability table marks `screenshot.crossSiteFrames` partial on Chromium. `Page.captureScreenshot` redraws only the top-level renderer and is refused on an iframe's own session, and no protocol command makes such an iframe draw or reports that it has. A wait has nothing to end it on an iframe Chromium has stopped drawing, and it would turn a stale iframe into a screenshot that hangs to its deadline.
@@ -1583,6 +1604,25 @@ navigation target replacement does not end the page proxy recording. Actual page
 observed independently of writer reads. Rejected: enabling polling whenever a writer is supplied, claiming
 polled output is a native capture, and enabling downloads merely to supply a video destination.
 
+## A tap needs no touch emulation
+
+`tap` sends a touch start and end whether or not the context emulates touch. Sending a touch and making the page
+believe it has a touchscreen are separate: `emulation.touch` is for a page that looks for touch support before it
+listens, and a page that simply listens for touches gets them without it. A test can then tap on Firefox, whose
+WebDriver BiDi takes touch input but has no touch emulation. A backend that can't send a touch, as stock WebKit can't,
+refuses the tap with `Unsupported` (`input.touch`). Rejected: Playwright's rule for its page, frame, and locator taps
+and its touchscreen, which fail unless the context was created with `hasTouch`: on stock Firefox no context could meet
+it, so `tap` would be lost there.
+
+## Touch emulation applies from the next document
+
+`emulate({ touch: true })` on a loaded page gives touch event handlers, such as `ontouchstart`, to its next document,
+as turning JavaScript off waits for one, and the document already open keeps its DOM, its form values, and its
+scripts' state. A caller who wants touch from the first document sets it in the context's options, and one who wants it
+on an open page reloads it, in code a reader can see. Playwright has nothing to match here: its touch is a context
+option, `hasTouch`, set as the context is created. Rejected: reloading the page when touch changes, as Puppeteer's
+`setViewport` does, which discards state the caller didn't ask to lose.
+
 ## Expectation observations
 
 Expectation history contains observed values and diagnostic error entries, and `last` is its final entry.
@@ -1593,8 +1633,15 @@ A page can evaluate a value without delivering it in time, so a strict deadline 
 has passed. Only when no check returned a value does it record `{ error: "a check was still running at the deadline" }`
 for the unfinished check; this diagnostic describes that check rather than a value. A check cut off by the deadline
 says less than the value before it, which is what the caller needs to see why the condition didn't hold.
+The deadline bounds the first check as it does the later ones, so an expectation inside a step with two seconds left
+stops checking when they run out, even when the page has stopped answering. A deadline shorter than one round trip to
+the page can therefore fail with no observation though the condition already holds. Explaining a locator's failure (its
+`nearest` and `suggestions`) may then take up to a second more, under a budget of its own. To check once, now, use a
+read (`read*`, `is*`), which never waits for the condition.
 Rejected: inventing a page value Strider never received, and waiting past the deadline for a reply, which breaks
-the caller’s budget. Changing how observations are collected is not required by this contract.
+the caller’s budget. Playwright does the second for its first check, which runs outside the assertion's timeout: a
+condition that already holds passes under a timeout of 1 ms, but a page that doesn't answer holds the assertion past
+its timeout. Changing how observations are collected is not required by this contract.
 
 
 
@@ -2333,6 +2380,25 @@ the usual default, so `Numpad1` types `1`. A backend that can't send a key refus
 capability table. A `{ location }` option on a key value (`press("Control", { location: "right" })`) was rejected:
 it can't name a letter key by place regardless of layout, and code that drives keys by `code` would need translating.
 
+## A shifted character is typed with Shift
+
+A character the layout types with Shift is typed that way by `press` and `pressSequentially`: Shift goes down, then
+the character's key with Shift held, and Shift comes up after. `press("!")` on the `us` layout gives the page
+`keydown` events for `Shift` and then `!`, the second with `shiftKey` true, as a keyboard does, so a shortcut handler or
+an editor that reads `shiftKey` behaves under test as it does for a person. AltGr is pressed the same way where the
+backend types a layout's own keys, which is Chromium; Firefox gets the character without an AltGr press, since
+WebDriver has no such key. Rejected: Playwright's press of the character alone, with `key` `!` and `shiftKey` false, a
+pair a US keyboard doesn't send.
+
+## Press types a character the layout lacks
+
+`press` takes any one character, and one the context's layout has no key for, such as `ё` or an emoji on `us`, is
+pressed as a key that types it. The same call then works for any language without choosing a layout first, and `press`
+and `pressSequentially` accept the same characters. One character means one code point: an emoji joined from several,
+or a flag, is `InvalidInput`, and `insertText` takes it. So is a misspelled key name, such as `Entr`, so a typo still
+fails before anything is sent. Rejected: Playwright's refusal of every key outside its US layout, which fails a press
+of `ё` with `Unknown key` while its `type` inserts the same character without key events.
+
 ## A capture hides the caret by default
 
 `Page.screenshot` hides a focused field's text caret unless `caret` is `"initial"`, by adopting a stylesheet that makes
@@ -2343,6 +2409,18 @@ capture is the same operation, since a subtype never changes what an inherited m
 too, though only control can opt out. Rejected: showing the caret by default, as Puppeteer does, which leaves every
 capture of a focused field to chance on Chromium; and a `<style>` element per document, which `readHtml` and queries
 would see, where an adopted stylesheet adds no node.
+
+## There is no blanket force
+
+An action has no `force`. `checks` turns off the checks it names and leaves the rest on, so a click that must go
+through a moving overlay, with `receivesPointer: false`, still waits for a disabled button to be enabled rather than
+clicking it to no effect, and the action's span records which checks were overridden. `inViewport` is one of them. Left
+on, a pointer action scrolls its target into view, and waits for one that scrolling can't bring there, such as a
+control that slides in. Turned off, nothing scrolls, and a target with no part in view still has no point to click, so
+without an explicit `position` the action waits for it and fails with `Timeout` at its deadline. Neither fails at once:
+a caller who wants a quick failure sets a short deadline. Rejected: Playwright's `force`, which drops the visible,
+stable, enabled, and pointer checks together, so an override meant for one hides a failure of another; it still
+scrolls, and fails at once when the target is out of view after that.
 
 ## A covered target is scrolled to another alignment
 
@@ -2538,6 +2616,16 @@ Playwright's, the restore runs on failure too. It applies to every action that t
 `modifiers`, presses and hovers included, so the option means one thing everywhere. Rejected: additive modifiers,
 where a list only adds to what is held and `[]` means the same as leaving it out, which keeps a hold's key events to
 the ones asked for but leaves no plain gesture during a hold.
+
+## readText reads text content, an SVG element's included
+
+`readText` reads flat-tree text with whitespace collapsed and trimmed, skipping `script`, `style`, `noscript`, and
+`template`, and using a button-like input's value: the same text `getByText` matches, so a locator found by its text
+reads that text back. An SVG element has text content, so a chart's label reads as any other text does. Its
+counterpart in Playwright is `textContent`, which reads SVG too, though as written and with `script` and `style` in it.
+`readInnerText` is the counterpart of `innerText`, the text as the browser lays it out, which only HTML elements have,
+and fails with `WrongElement` on an SVG element. Rejected: refusing SVG in `readText` as well, as Playwright's
+`innerText` does, which would leave a chart's labels findable by their text but not readable.
 
 ## A text pattern tests the text as written; a string compares it collapsed
 
