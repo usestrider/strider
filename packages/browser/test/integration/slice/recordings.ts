@@ -1014,7 +1014,9 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
               assert.match(echo.headers.cookie ?? "", /flavor=(before|after)/, kind)
               const request = yield* next
               const sent = yield* NetworkRequest.headersSent(page, request)
+              const continued = Option.getOrThrow(yield* NetworkRequest.continued(page, request))
               // A backend that doesn't report the cookie sent leaves it out, and never gives another
+              assert.strictEqual(continued.headers.cookie ?? echo.headers.cookie, echo.headers.cookie, kind)
               assert.strictEqual(reported ? sent.cookie : sent.cookie ?? echo.headers.cookie, echo.headers.cookie, kind)
             }
             yield* har.entries.waitFor((count) => count === 2)

@@ -1874,6 +1874,16 @@ interrupting on removal, which cut the handler off mid-decision, so the request 
 network without asking the routes below, still in force; and continuing the request when its handler is interrupted
 by a scope closing, which skips those routes the same way.
 
+## A changed request is read beside the one the page made
+
+A `NetworkRequest` is published when the page sends it, before any route decides, and stays the request the page made.
+What a route's changes sent is recorded on the same hop once the browser has taken them, and
+`NetworkRequest.continued` reads it, so a test of a rewrite sees both what the page asked for and what went out. The
+read never waits, and gives `None` for a request that went on as the page made it, a refused change's included.
+Rejected: rewriting the request with the route's URL, method, and body, as Playwright's request object does, because
+that changes a value already delivered to subscribers and the history, and loses what the page asked for; and
+giving only the request the page made, because then nothing says what a route sent.
+
 ## Pay for what you use
 
 Optional browser features do work only when requested, within the owning context or operation. Contexts that

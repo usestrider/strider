@@ -12,6 +12,7 @@ import {
   Declaration,
   Device,
   Expect,
+  NetworkRequest,
   Page,
   PageClock,
   Pixels,
@@ -924,6 +925,17 @@ export const declarations = (
             )
             // Without it, the request sends the cookie it had when it paused
             assert.deepStrictEqual(result, [continueSendsCurrentCookies[name] ? "foo=v2" : "foo=v1", "1"])
+            const { entries } = yield* NetworkRequest.history(page, { url: `${origin}/echo` })
+            const continued = Option.getOrThrow(yield* NetworkRequest.continued(page, entries[0]!))
+            const expectedCookie = continueSendsCurrentCookies[name] ? "foo=v2" : "foo=v1"
+            const sent = (yield* fullySupports("network.headersSent"))
+              ? (yield* NetworkRequest.headersSent(page, entries[0]!)).cookie
+              : expectedCookie
+            // A cookie the record includes must be the one the server received.
+            assert.deepStrictEqual(
+              { continued: continued.headers.cookie ?? expectedCookie, sent },
+              { continued: expectedCookie, sent: expectedCookie }
+            )
           }))
         }), timeout)
 
@@ -1091,6 +1103,10 @@ export const declarations = (
               `return fetch('/echo', { method: 'POST', body: 'original' }).then((r) => r.json()).then((r) => r.body)`
             )
             assert.deepStrictEqual([bodies, result], [[""], ""])
+            const { entries } = yield* NetworkRequest.history(page, { url: `${origin}/echo` })
+            const continued = Option.getOrThrow(yield* NetworkRequest.continued(page, entries[0]!))
+            assert.deepStrictEqual(continued.body, Option.some(new Uint8Array(0)))
+            assert.strictEqual(continued.headers["content-length"], "0")
           }))
         }), timeout)
 
@@ -1117,6 +1133,16 @@ export const declarations = (
             }
             assert.deepStrictEqual(seen, [`${origin}/echo?moved`])
             assert.strictEqual(yield* below.hits, 1)
+            const { entries } = yield* NetworkRequest.history(page, { url: `${origin}/json` })
+            const continued = yield* NetworkRequest.continued(page, entries[0]!)
+            if (yield* fullySupports("interception.continueUrl")) {
+              const changed = Option.getOrThrow(continued)
+              assert.deepStrictEqual([changed.url, changed.headers["x-first"], changed.headers["x-last"]], [
+                `${origin}/echo?moved`,
+                "1",
+                "1"
+              ])
+            } else assert.deepStrictEqual(continued, Option.none())
             // A backend that can't send a request to a new URL refuses the change, and the request continues as it was
             if (yield* fullySupports("interception.continueUrl")) {
               assert.deepStrictEqual([result.url, result.headers?.["x-first"], result.headers?.["x-last"]], [
@@ -1140,6 +1166,90 @@ export const declarations = (
               Route.continueWith(HttpClientRequest.setUrl(`${origin}/echo-page?to`)))
             yield* page.goto(`${origin}/moved`)
             yield* Expect.toHaveText(page.locator("#echo"), `GET /echo-page?to ${new URL(origin).host} body=`)
+          }))
+        }), timeout)
+
+      // A navigation, since Firefox sends a fetch to no new URL
+      it.effect("reads the request a route's continue sent, beside the one the page made", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/moved*`, () =>
+              Route.continueWith((request) =>
+                request.pipe(
+                  HttpClientRequest.setUrl(`${origin}/echo-page?to`),
+                  HttpClientRequest.setMethod("POST"),
+                  HttpClientRequest.setHeader("x-changed", "yes"),
+                  HttpClientRequest.bodyText("changed=1", "application/x-www-form-urlencoded")
+                )
+              ))
+            yield* page.goto(`${origin}/moved`)
+            yield* Expect.toHaveText(
+              page.locator("#echo"),
+              `POST /echo-page?to ${new URL(origin).host} body=changed=1`
+            )
+            const { entries } = yield* NetworkRequest.history(page, { resourceType: "document" })
+            assert.deepStrictEqual(entries.map(({ method, url }) => [method, url]), [["GET", `${origin}/moved`]])
+            assert.isUndefined(entries[0]!.headers["x-changed"])
+            const continued = Option.getOrThrow(yield* NetworkRequest.continued(page, entries[0]!))
+            assert.deepStrictEqual([continued.method, continued.url], ["POST", `${origin}/echo-page?to`])
+            assert.deepStrictEqual(
+              ["x-changed", "content-type", "content-length"].map((name) =>
+                continued.headers[name]
+              ),
+              ["yes", "application/x-www-form-urlencoded", "9"]
+            )
+            assert.strictEqual(new TextDecoder().decode(Option.getOrThrow(continued.body)), "changed=1")
+          }))
+        }), timeout)
+
+      it.effect("reads a body a route cleared as empty, and nothing for a request no route changed", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/echo?cleared`, () =>
+              Route.continueWith(HttpClientRequest.setBody(HttpBody.empty)))
+            yield* page.route(`${origin}/echo?header`, () =>
+              Route.fallthroughWith(HttpClientRequest.setHeader("x-changed", "yes")))
+            yield* page.route(`${origin}/echo?same`, () =>
+              Route.continue)
+            // Refused on every backend, so the request goes on as the page made it
+            yield* page.route(`${origin}/echo?refused`, () =>
+              Route.continueWith(HttpClientRequest.setUrl("file:///tmp/foo")))
+            const cleared = yield* NetworkRequest.next(page, {
+              url: `${origin}/echo?cleared`,
+              body: (message) =>
+                message.text
+            })
+            const names = ["cleared", "header", "same", "refused", "unrouted"]
+            const bodies = yield* run(
+              page,
+              origin,
+              `const bodies = []
+              for (const name of ${JSON.stringify(names)}) {
+                const response = await fetch('/echo?' + name, { method: 'POST', body: 'original' })
+                bodies.push((await response.json()).body)
+              }
+              return bodies`
+            )
+            assert.deepStrictEqual(bodies, ["", "original", "original", "original", "original"])
+            // The subscription's body is the page's
+            assert.deepStrictEqual((yield* cleared).body, Option.some("original"))
+            const continued = yield* Effect.forEach(names, (name) =>
+              Effect.gen(function*() {
+                const { entries } = yield* NetworkRequest.history(page, { url: `${origin}/echo?${name}` })
+                assert.strictEqual(entries.length, 1)
+                return yield* NetworkRequest.continued(page, entries[0]!)
+              }))
+            const [clearedBody, header, ...unchanged] = continued
+            assert.deepStrictEqual(Option.getOrThrow(clearedBody!).body, Option.some(new Uint8Array(0)))
+            const { body, headers, method, url } = Option.getOrThrow(header!)
+            assert.deepStrictEqual([url, method, headers["x-changed"]], [`${origin}/echo?header`, "POST", "yes"])
+            // The route left the body alone
+            assert.deepStrictEqual(body, Option.none())
+            assert.deepStrictEqual(unchanged, [Option.none(), Option.none(), Option.none()])
           }))
         }), timeout)
 
@@ -1222,6 +1332,13 @@ export const declarations = (
             Route.continueWith(change))
           const result = (yield* run(page, origin, code)) as ReadonlyArray<unknown>
           assert.strictEqual(yield* routed.hits, 1)
+          const { entries } = yield* NetworkRequest.history(page, { url: `${origin}/redirect-to**` })
+          assert.isTrue(Option.isSome(yield* NetworkRequest.continued(page, entries[0]!)))
+          const final = yield* NetworkRequest.history(page, { url: "**/echo" })
+          const last = final.entries.find((request) =>
+            new URL(request.url).pathname === "/echo"
+          )!
+          assert.deepStrictEqual(yield* NetworkRequest.continued(page, last), Option.none())
           if (yield* fullySupports("interception.redirects")) {
             assert.deepStrictEqual(result, expected)
           } else {
