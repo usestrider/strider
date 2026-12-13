@@ -50,6 +50,7 @@ import * as Chromium from "../../chromium/Chromium.ts"
 import * as CurrentSession from "../../cli/CurrentSession.ts"
 import * as Segment from "../../cli/Segment.ts"
 import type * as Deadline from "../../Deadline.ts"
+import * as Diagnostics from "../../Diagnostics.ts"
 import * as Firefox from "../../firefox/Firefox.ts"
 import * as Ledger from "../../Ledger.ts"
 import * as Operation from "../../Operation.ts"
@@ -62,6 +63,7 @@ import * as EndpointUrl from "../endpointUrl.ts"
 import * as Handles from "../handles.ts"
 import * as OperationImpl from "../operation.ts"
 import * as ProxyHttpClient from "../proxyHttpClient.ts"
+import * as Redaction from "../redaction.ts"
 import * as Secrets from "../secrets.ts"
 import * as Serialization from "../serialization.ts"
 import * as StorageStates from "../storageState.ts"
@@ -1971,7 +1973,9 @@ const serve = Effect.fnUntraced(
         }
       }
     }).pipe(Effect.forkScoped)
-    const where = browser._tag === "Launch" ? `at ${browser.executablePath}` : `attached to ${browser.endpoint}`
+    const where = browser._tag === "Launch"
+      ? `at ${browser.executablePath}`
+      : `attached to ${Redaction.endpoint(browser.endpoint, yield* Diagnostics.CurrentPreset)}`
     const launched = launchSpec(browser)
     yield* ready(
       yield* Announce,

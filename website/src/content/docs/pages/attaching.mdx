@@ -56,7 +56,8 @@ it to `layerConnect` unchanged. Strider connects to a `ws:` or `wss:` endpoint d
 so unlike the local Chrome above, there's no debugging port to open and nothing to look up first.
 
 The endpoint usually carries the token that lets you in, so treat it as a secret: read it from the environment, and
-don't log it or commit it:
+don't log it or commit it. Strider's own errors and spans leave out its query values, username, and password, unless
+you set the [diagnostics preset](/docs/errors#secrets-and-urls) to `"local"`:
 
 ```ts
 import { NodeSocket } from "@effect/platform-node"

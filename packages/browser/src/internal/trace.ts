@@ -57,6 +57,7 @@ import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Recorders from "./recorders.ts"
 import * as Recordings from "./recordings.ts"
+import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
 import * as Spans from "./spans.ts"
 
@@ -143,9 +144,7 @@ const videoFailureEvent = (failure: VideoFailure, preset: Diagnostics.Preset): R
   } catch {
     detail = "[Unprintable video failure]"
   }
-  if (preset === "strict") {
-    detail = detail.replace(/\b(?:https?|wss?):\/\/[^\s"'<>]+/g, (url) => Spans.redactUrl(url, preset))
-  }
+  detail = Redaction.text(detail, preset)
   return {
     type: "console",
     time: Recordings.millis(failure.at),
@@ -733,9 +732,7 @@ export const start = Effect.fnUntraced(function*(
             ? []
             : [[
               key,
-              typeof value === "string" && (key === "url.full" || key === "browser.endpoint")
-                ? Spans.redactUrl(value, preset)
-                : value
+              Redaction.attribute(key, value, preset)
             ]]
         )
       )

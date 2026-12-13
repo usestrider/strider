@@ -2336,9 +2336,14 @@ describe("strider", () => {
           const before = yield* inspectorTargetIds(endpoint, backend)
           assert.isNotEmpty(before, "the external browser has tabs before attachment")
           try {
-            const started = yield* run("start", "--name", "remote", "--attach", endpoint)
+            // A hosted endpoint's query carries its token, which the session connects with and its ready line hides
+            const given = backend === "Chromium" ? new URL("/?token=TOKEN-SECRET", endpoint).href : endpoint
+            const started = yield* run("start", "--name", "remote", "--attach", given)
             assert.strictEqual(started.code, 0, started.err)
+            assert.include(started.out, `attached to ${new URL("/", endpoint).href}`)
+            assert.notInclude(started.out, "TOKEN-SECRET")
             const sessions = yield* run("sessions")
+            assert.notInclude(sessions.out, "TOKEN-SECRET")
             assert.include(sessions.out, `attached ${backend === "Chromium" ? "chromium" : "webkit"}`)
             const tabs = yield* run("-s", "remote", "tabs")
             assert.strictEqual(tabs.code, 0, tabs.err)
