@@ -37,6 +37,17 @@ describe("Timeout URL compatibility", () => {
     assert.strictEqual(decoded.message, timeout.message)
   })
 
+  it("decodes a Timeout serialized before URLs were added, with no URL and its message unchanged", () => {
+    const codec = Schema.toCodecJson(Deadline.Timeout)
+    const encoded = Schema.encodeSync(codec)(new Deadline.Timeout({ ...fields, hint: Option.some("never found") }))
+    const { url, ...earlier } = encoded as Record<string, unknown>
+    assert.isDefined(url)
+    const decoded = Schema.decodeUnknownSync(codec)(JSON.parse(JSON.stringify(earlier)))
+    assert.isTrue(Deadline.isTimeout(decoded))
+    assert.deepStrictEqual(decoded.url, Option.none())
+    assert.strictEqual(decoded.message, "Test.wait timed out while resolving: never found")
+  })
+
   it.effect("captures the opening preset before the body changes it", () =>
     Effect.gen(function*() {
       const record = yield* Operation.record
