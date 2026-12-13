@@ -5,6 +5,7 @@
  */
 import { assert, describe, it } from "@effect/vitest"
 import * as Cause from "effect/Cause"
+import * as ConfigProvider from "effect/ConfigProvider"
 import * as Effect from "effect/Effect"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
@@ -17,6 +18,7 @@ import * as Diagnostics from "../src/Diagnostics.ts"
 import * as Firefox from "../src/firefox/Firefox.ts"
 import * as Attach from "../src/internal/cli/attach.ts"
 import * as Connect from "../src/internal/connect.ts"
+import * as ProxyHttpClient from "../src/internal/proxyHttpClient.ts"
 import * as Envelope from "../src/internal/webkitEnvelope.ts"
 import * as WebKitWire from "../src/internal/webkitWire.ts"
 import * as Transport from "../src/protocol/Transport.ts"
@@ -93,6 +95,60 @@ const lookups = [
   ["Chromium.layerConnect", Chromium.layerConnect],
   ["WebKit.layerAttach", WebKit.layerAttach]
 ] as const
+
+describe("discovery failures below the top-level message", () => {
+  for (
+    const kind of [
+      "nested cause",
+      "nested cause with a URL in the outer message",
+      "stack only",
+      "malformed redirect"
+    ] as const
+  ) {
+    for (const preset of ["strict", "local"] as const) {
+      it.effect(`shows ${kind} as "${preset}" allows in request span exits`, () =>
+        Effect.gen(function*() {
+          const { spans, tracer } = exporting()
+          const requests: Array<string> = []
+          const fetch: typeof globalThis.fetch = (input) => {
+            requests.push(String(input))
+            if (kind === "malformed redirect") {
+              return Promise.resolve(
+                new Response(null, {
+                  status: 302,
+                  headers: { location: `http://user:${password}@host:invalid/?token=${token}` }
+                })
+              )
+            }
+            const outer = new TypeError(
+              kind === "nested cause with a URL in the outer message"
+                ? `fetch failed: ${String(input)}`
+                : "fetch failed",
+              { cause: new Error(`Cannot reach ${withUserinfo("http")}`) }
+            )
+            if (kind === "stack only") {
+              delete outer.cause
+              outer.stack = `TypeError: fetch failed\n    at ${withUserinfo("http")}:1:1`
+            }
+            return Promise.reject(outer)
+          }
+          yield* Connect.chromiumWebSocket(withToken("http"), undefined).pipe(
+            Effect.provide(ProxyHttpClient.layer),
+            Effect.provideService(FetchHttpClient.Fetch, fetch),
+            Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} }))),
+            Effect.withTracer(tracer),
+            Diagnostics.withPreset(preset),
+            Effect.flip
+          )
+          assert.deepStrictEqual(requests, [`http://127.0.0.1:1/p/json/version?token=${token}`])
+          const exits = spans.map((span) => span.exit).join("\n")
+          assert.include(exits, kind === "malformed redirect" ? "redirect" : "fetch failed")
+          if (preset === "strict") assertNoSecret(exits)
+          else assert.include(exits, token)
+        }))
+    }
+  }
+})
 
 describe("a WebSocket endpoint whose constructor's error names it", () => {
   for (const [name, connect] of sockets) {
