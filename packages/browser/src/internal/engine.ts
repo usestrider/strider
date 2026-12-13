@@ -755,7 +755,6 @@ export const Response = Schema.Union([
 ])
 export type Response = typeof Response.Type
 
-/** Decodes the engine's answer: the JSON text it returns. */
 /** A measure's samples, carried between its rounds under its token. */
 interface MeasureSamples {
   tracked: Element | null
@@ -765,6 +764,7 @@ interface MeasureSamples {
   sampledAt: number
 }
 
+/** Decodes the engine's answer: the JSON text it returns. */
 export const decodeResponse = Schema.decodeUnknownEffect(Schema.fromJsonString(Response))
 
 /**
@@ -2016,16 +2016,16 @@ export function engine(render: (root: SnapNode) => string) {
 
   const visible = (element: Element): boolean => rendered(element, true)
 
-  /**
-   * Whether the element, or for `display: contents` the flat-tree content it shows, has a layout box, whatever its CSS
-   * visibility or size: what a scroll needs. An element under `display: none` has none.
-   */
   /** Whether the element's own border box has a positive width and height. */
   const ownArea = (element: Element): boolean => {
     const box = dom.getBoundingClientRect(element)
     return box.width > 0 && box.height > 0
   }
 
+  /**
+   * Whether the element, or for `display: contents` the flat-tree content it shows, has a layout box, whatever its CSS
+   * visibility or size: what a scroll needs. An element under `display: none` has none.
+   */
   const hasBox = (element: Element): boolean => {
     if (dom.getClientRects(element).length > 0) return true
     if (getComputedStyle(element).display !== "contents") return false
