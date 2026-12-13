@@ -11,6 +11,7 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import * as HostBridge from "./hostBridge.ts"
+import { endRemovedDocument } from "./network.ts"
 import { holdForDocument, releaseHeld } from "./responses.ts"
 import {
   ContextEntry,
@@ -116,6 +117,8 @@ export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.Cl
       }
     }
     retireFrame(state, frame.page.context, frame.frameId)
+    // A page's document ends with its target; a subframe's can outlive its target's events
+    if (frame.parent !== undefined) endRemovedDocument(state, frame)
     if (frame.document !== undefined) {
       for (const realm of frame.document.realms) removeRealm(state, realm, reason)
       state.documents.delete(frame.document.id)
@@ -203,6 +206,12 @@ export const commit = (
   }
   state.documents.set(document.id, document)
   state.documentsByLoader.set(snapshot.loaderId, document)
+  // A body stream of its request waits for it (`settled`)
+  const committed = state.commits.get(snapshot.loaderId)
+  if (committed !== undefined) {
+    state.commits.delete(snapshot.loaderId)
+    Deferred.doneUnsafe(committed, Effect.void)
+  }
   frame.document = document
   state.buffer.emit({
     _tag: "DocumentCommitted",
