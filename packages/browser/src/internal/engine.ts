@@ -4218,7 +4218,10 @@ export function engine(render: (root: SnapNode) => string) {
       ? new RegExp(matcher.source, matcher.flags).test(text)
       : compare(collapse(text), collapse(matcher.value), true, matcher.ignoreCase)
 
-  /** Whether a text, as written, contains a string entry with whitespace collapsed, or matches a regular expression one. */
+  /**
+   * Whether a text, as written, contains a string entry with whitespace collapsed, or matches a regular expression
+   * one.
+   */
   const contains = (matcher: TextMatcher, text: string): boolean =>
     matcher._tag === "RegExp"
       ? new RegExp(matcher.source, matcher.flags).test(text)
