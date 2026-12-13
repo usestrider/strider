@@ -1749,7 +1749,7 @@ A snapshot node keeps its accessible name even when its content repeats it: a he
 
 ## A snapshot never waits
 
-A snapshot reads the page as it is, and never waits for an element to appear or for the page to load. A locator that matches nothing fails at once with `NoMatch`, and a page that has only committed can read as empty. So an agent, or a diagnostic taken after a failure, gets a prompt and true answer instead of hanging on a missing element or a stalled resource, and waiting is one explicit step: `Expect`, or the navigation's `waitUntil`. The agent tools take that step in their navigations, which [wait for the parsed document](#agents) by default; their snapshots don't wait either. Rejected: waiting by default, as Playwright's default locator snapshot does for its element, which makes a missing element cost the whole deadline; Playwright's AI mode tries a locator once and throws.
+A snapshot reads the page as it is, and never waits for an element to appear or for the page to load. A locator that matches nothing fails at once with `NoMatch`, and a page that has only committed can read as empty. So an agent, or a diagnostic taken after a failure, gets a prompt and true answer instead of hanging on a missing element or a stalled resource, and waiting is one explicit step: `Expect`, or the navigation's `waitUntil`. The agent tools' `newPage` and `goto` take that step, since they [wait for the parsed document](#agents) by default; the tools' snapshots don't wait either. Rejected: waiting by default, as Playwright's default locator snapshot does for its element, which makes a missing element cost the whole deadline; Playwright's AI mode tries a locator once and throws.
 
 ## A snapshot includes its iframes' content by default
 
