@@ -3,11 +3,15 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import type * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as Option from "effect/Option"
 import * as Semaphore from "effect/Semaphore"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import * as Deadline from "../src/Deadline.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
+import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as Declarations from "../src/internal/declarations.ts"
+import * as Operation from "../src/internal/operation.ts"
 import * as Focus from "../src/internal/webkitAdapter/automation.ts"
 import { declare } from "../src/internal/webkitAdapter/declare.ts"
 import * as State from "../src/internal/webkitAdapter/state.ts"
@@ -44,6 +48,42 @@ const fixture = Effect.fnUntraced(function*(
     automation: { process: () => process }
   } as unknown as State.State
   return { state, process, first, second, handles, scope }
+})
+
+// A created page whose inspector identity has already arrived and been paired.
+const creationFixture = Effect.fnUntraced(function*(
+  activate: Effect.Effect<unknown, Protocol.ProtocolError>,
+  read: Effect.Effect<unknown, Protocol.ProtocolError> = Effect.succeed({ result: "true" })
+) {
+  const sent: Array<string> = []
+  const f = yield* fixture((command) =>
+    Effect.suspend(() => {
+      sent.push(command.method)
+      switch (command.method) {
+        case "Automation.createBrowsingContext":
+          state.pages.set(f.second.id, f.second)
+          state.creating.set("context", 0)
+          return Effect.succeed({ handle: "second" })
+        case "Automation.switchToBrowsingContext":
+          return activate
+        case "Automation.evaluateJavaScriptFunction":
+          return read
+        case "Automation.closeBrowsingContext":
+          f.second.ended = true
+          return Effect.succeed({})
+        default:
+          return Effect.succeed({})
+      }
+    }), false)
+  const state = {
+    ...f.state,
+    contexts: new Map([[f.second.context.id, f.second.context]]),
+    pages: new Map(),
+    creating: new Map(),
+    root: () => ({ drainObserved: Effect.void }),
+    buffer: { waitFor: (check: () => unknown) => Effect.sync(check) }
+  } as unknown as State.State
+  return { ...f, state, sent, create: Focus.createPageLaunched(state, f.second.context.id) }
 })
 
 // Execute commands and deliver their replies independently: receiving an activation reply is
@@ -228,6 +268,100 @@ const crossContextOrderings = Effect.fnUntraced(function*(movesFocus: boolean, a
 })
 
 describe("WebKit focus confirmation", () => {
+  it.effect("closes a created page and preserves its activation rejection", () =>
+    Effect.gen(function*() {
+      const error = new Protocol.ProtocolError({
+        reason: new Protocol.Rejected({
+          method: "Automation.switchToBrowsingContext",
+          reason: "Unrecognized",
+          code: -32000,
+          description: "InternalError"
+        })
+      })
+      const f = yield* creationFixture(Effect.fail(error))
+      const result = yield* f.create.pipe(Effect.flip)
+      assert.strictEqual(result.reason._tag, "Protocol")
+      if (result.reason._tag === "Protocol") assert.strictEqual(result.reason.error, error)
+      assert.isTrue(f.second.ended)
+      assert.include(f.sent, "Automation.closeBrowsingContext")
+      assert.isTrue(Option.isSome(yield* f.state.focusPermit.withPermitsIfAvailable(1)(Effect.void)))
+    }))
+
+  it.effect("closes a created page when interrupted during activation or while waiting for the focus permit", () =>
+    Effect.gen(function*() {
+      for (const queued of [false, true]) {
+        const started = yield* Deferred.make<void>()
+        const f = yield* creationFixture(Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)))
+        if (queued) yield* f.state.focusPermit.take(1)
+        const creating = yield* Effect.forkChild(f.create)
+        if (queued) yield* Effect.yieldNow
+        else yield* Deferred.await(started)
+        yield* Fiber.interrupt(creating)
+        assert.isTrue(f.second.ended)
+        assert.include(f.sent, "Automation.closeBrowsingContext")
+        if (queued) yield* f.state.focusPermit.release(1)
+        assert.isTrue(Option.isSome(yield* f.state.focusPermit.withPermitsIfAvailable(1)(Effect.void)))
+      }
+    }))
+
+  it.effect("waits for an emulated context's confirmation before activating a system-focus page", () =>
+    Effect.gen(function*() {
+      const reading = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const f = yield* creationFixture(
+        Effect.succeed({}),
+        Deferred.succeed(reading, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+          Effect.as({ result: "true" })
+        )
+      )
+      const emulated = { id: f.state.ids.userContext(), browserContextId: "emulated" } as State.ContextEntry
+      Object.assign(f.first, { context: emulated, focusGiven: true })
+      const popup = { id: f.state.ids.navigable(), context: emulated, ended: false } as State.PageEntry
+      f.state.pages.set(f.first.id, f.first)
+      f.state.pages.set(popup.id, popup)
+      f.state.pageHandles.set(popup, "popup" as Automation.BrowsingContextHandle)
+      f.state.registry.add({ _tag: "UserContext", context: emulated.id }, declaration, f.state.ids.registration())
+      const confirming = yield* Effect.forkChild(
+        Focus.focusPage(f.state, popup, "popup" as Automation.BrowsingContextHandle, f.process)
+      )
+      yield* Deferred.await(reading)
+      const creating = yield* Effect.forkChild(f.create)
+      yield* Effect.yieldNow
+      assert.strictEqual(f.sent.filter((method) => method === "Automation.switchToBrowsingContext").length, 1)
+      assert.isUndefined(creating.pollUnsafe())
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(confirming)
+      assert.strictEqual(yield* Fiber.join(creating), f.second.id)
+      assert.strictEqual(f.sent.filter((method) => method === "Automation.switchToBrowsingContext").length, 2)
+      assert.strictEqual(f.sent.filter((method) => method === "Automation.evaluateJavaScriptFunction").length, 1)
+    }))
+
+  it.effect("cleans up a created page at its deadline while another focus check holds the permit", () =>
+    Effect.gen(function*() {
+      const f = yield* creationFixture(Effect.succeed({}))
+      // A popup's focus confirmation can hold this permit while its page has an open dialog.
+      yield* f.state.focusPermit.take(1)
+      const adapter = BoundedAdapter.make({
+        createPage: () => f.create,
+        closePage: () => Effect.void
+      } as unknown as Adapter.AdapterConnection)
+      yield* Effect.gen(function*() {
+        const result = yield* adapter.createPage(f.second.context.id).pipe(
+          Operation.named("UserContext.newPage"),
+          Deadline.within("50 millis"),
+          Effect.flip
+        )
+        assert.isTrue(Deadline.isTimeout(result), "the caller receives its timeout")
+        yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 50)))
+        assert.include(
+          f.sent,
+          "Automation.closeBrowsingContext",
+          "an already paired page must not stay open behind the permit after its deadline"
+        )
+      }).pipe(Effect.ensuring(f.state.focusPermit.release(1)))
+    }))
+
   for (const applying of [false, true]) {
     for (const movesFocus of [false, true]) {
       it.effect(`checks every ordering of ${applying ? "applyFocus and a popup" : "two popups"} on a display that ${movesFocus ? "moves" : "keeps"} focus`, () =>
