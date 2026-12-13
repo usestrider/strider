@@ -134,14 +134,22 @@ describe("Playwright matrix", () => {
     entry.status = "has"
     expect(() => assertValueGaps(altered)).toThrow(/status differs from its parent's/)
   })
-  it("rejects conflicting parent entries for the same linked value", () => {
+  it("rejects a row that lists a value twice", () => {
     const altered = structuredClone(rows)
     const parent = altered.find((row) => row.id === "method-page-locator")
     const entry = parent.valueCoverage.find((entry: any) =>
       entry.gap === "method-page-locator-value-xpath-and-playwright-selector-dsl"
     )
     parent.valueCoverage.push({ ...entry, status: "missing" })
-    expect(() => assertValueGaps(altered)).toThrow()
+    expect(() => assertValueGaps(altered))
+      .toThrow("method-page-locator: value XPath and Playwright selector DSL is listed twice")
+
+    const unlinked = structuredClone(rows)
+    const option = unlinked.find((row) => row.id === "option-page-goto-waituntil")
+    const load = option.valueCoverage.find((entry: any) => entry.value === "load")
+    expect(load.gap).toBeUndefined()
+    option.valueCoverage.push({ ...load })
+    expect(() => assertValueGaps(unlinked)).toThrow("option-page-goto-waituntil: value load is listed twice")
   })
   it("rejects another chapter heading that contains separate decisions", () => {
     expect(() =>

@@ -124,6 +124,11 @@ export interface GapRow {
 export const assertValueGaps = (rows: ReadonlyArray<GapRow>): void => {
   const byId = new Map(rows.map((row) => [row.id, row]))
   for (const row of rows) {
+    const values = new Set<string>()
+    for (const { value } of row.valueCoverage ?? []) {
+      assert.ok(!values.has(value), `${row.id}: value ${value} is listed twice`)
+      values.add(value)
+    }
     for (const gapId of row.gaps ?? []) {
       const gap = byId.get(gapId)
       assert.ok(

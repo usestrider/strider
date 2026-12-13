@@ -12,7 +12,7 @@ It isn't published: the data is committed in `scripts/playwright-matrix/`, and t
   name. IDs are permanent links: preserve them when changing descriptions or mappings. `has` needs public API
   evidence; `different` also needs an existing decision, a stable link to its specific paragraph and a verified quotation from that decision and its committed source revision; `missing` does not mean out of scope.
   A row compares the capability, not every overload, nested value or behavioral detail of two implementations.
-  `valueCoverage` accounts for finite upstream option values. An unsupported subset has an explicit row of its own, linked
+  `valueCoverage` accounts for finite upstream option values, each listed once. An unsupported subset has an explicit row of its own, linked
   bidirectionally through `gaps`/`parent`: `missing`, or `different` when a decision excludes it in favor of another
   form. The parent's `valueCoverage` entry states the same status as that row. Its `value` is included in search. Missing whole options already expose
   their absent values and do not need a separate row for each. Preserve existing row IDs when adding value gaps.
