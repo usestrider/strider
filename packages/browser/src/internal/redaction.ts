@@ -24,6 +24,35 @@ export const url = (url: string, preset: Diagnostics.Preset): string => {
 }
 
 /**
+ * Whether `//` follows a URL's scheme. Without it, what's before the first colon may be no scheme at all:
+ * `user:password@host` parses, with the scheme `user:` and the password in its path.
+ */
+export const hasAuthority = (url: URL): boolean => url.href.startsWith(`${url.protocol}//`)
+
+/**
+ * A browser's endpoint as the preset shows it: as `url` does, but `REDACTED` under `"strict"` when no `//` follows its
+ * scheme. `url` keeps the path of such a URL, which a page's may be, such as `about:blank`.
+ */
+export const endpoint = (endpoint: string, preset: Diagnostics.Preset): string => {
+  if (preset === "local") return endpoint
+  const parsed = URL.parse(endpoint)
+  return parsed !== null && hasAuthority(parsed) ? url(endpoint, preset) : "REDACTED"
+}
+
+/** An operation's attribute as the preset shows it: one that holds a URL or an endpoint by its rule, any other as is. */
+export const attribute = (name: string, value: unknown, preset: Diagnostics.Preset): unknown => {
+  if (typeof value !== "string") return value
+  switch (name) {
+    case "url.full":
+      return url(value, preset)
+    case "browser.endpoint":
+      return endpoint(value, preset)
+    default:
+      return value
+  }
+}
+
+/**
  * A text with each URL in it as `url` shows it. A URL runs to the next space, double quote, or angle bracket, which
  * one that was parsed has only escaped: an apostrophe or a bracket can be part of its query, so only the punctuation
  * at its end is taken as the text's.

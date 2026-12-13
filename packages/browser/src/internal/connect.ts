@@ -55,7 +55,7 @@ const parse = (endpoint: string, schemes: ReadonlyArray<string>, expected: strin
     }
     const url = parsed.success
     if (schemes.includes(url.protocol)) return Effect.succeed(url)
-    const scheme = preset === "local" || url.href.startsWith(`${url.protocol}//`) ? url.protocol : "the scheme"
+    const scheme = preset === "local" || Redaction.hasAuthority(url) ? url.protocol : "the scheme"
     return invalid(expected, `${scheme} isn't one of ${schemes.join(", ")}`)
   })
 

@@ -1975,7 +1975,7 @@ const serve = Effect.fnUntraced(
     }).pipe(Effect.forkScoped)
     const where = browser._tag === "Launch"
       ? `at ${browser.executablePath}`
-      : `attached to ${Redaction.url(browser.endpoint, yield* Diagnostics.CurrentPreset)}`
+      : `attached to ${Redaction.endpoint(browser.endpoint, yield* Diagnostics.CurrentPreset)}`
     const launched = launchSpec(browser)
     yield* ready(
       yield* Announce,

@@ -702,9 +702,7 @@ export const start = Effect.fnUntraced(function*(
             ? []
             : [[
               key,
-              typeof value === "string" && (key === "url.full" || key === "browser.endpoint")
-                ? Spans.redactUrl(value, preset)
-                : value
+              Redaction.attribute(key, value, preset)
             ]]
         )
       )

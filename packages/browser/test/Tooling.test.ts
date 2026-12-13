@@ -125,6 +125,17 @@ describe("Diagnostics presets", () => {
     assert.strictEqual(Spans.redactUrl("not a url", "strict"), "REDACTED")
   })
 
+  it("shows an endpoint with no // after its scheme only locally", () => {
+    const endpoint = "user:secret@host/?token=abc"
+    assert.strictEqual(Redaction.attribute("browser.endpoint", endpoint, "local"), endpoint)
+    assert.strictEqual(Redaction.attribute("browser.endpoint", endpoint, "strict"), "REDACTED")
+    assert.strictEqual(
+      Redaction.attribute("browser.endpoint", "ws://user:secret@host/p?token=abc", "strict"),
+      "ws://host/p?token=REDACTED"
+    )
+    assert.strictEqual(Redaction.attribute("url.full", "about:blank", "strict"), "about:blank")
+  })
+
   it("shows the URLs inside a text the same way, up to the text's own punctuation", () => {
     const text =
       "Can't open 'WSS://user:secret@a.example/it's?token=x'y)z', then (GET http://b.example/?token=abc). Done"
