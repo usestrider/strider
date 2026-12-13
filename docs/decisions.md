@@ -1923,6 +1923,26 @@ page with one narrow route a round trip. Re-applying the whole header map was re
 headers a redirect drops. Ending a record after a timeout was rejected because it could drop the change before a
 late successor. Stock WebKit pauses only a redirect's first hop, so there the change reaches only that hop.
 
+## Routes see every redirect hop the browser pauses
+
+On Chromium and Firefox, each hop of a redirect chain is its own request to a route: the route is asked about every hop
+its pattern matches, and each counts in its `hits` and toward its `times`. So a test can mock the page a redirect leads
+to by routing that URL, and a route that aborts a URL also stops a request that reaches it through a 302.
+[Carried header changes](#carried-header-changes) relies on the same pauses. The cost is that a test ported from
+Playwright can count more hits. Stock WebKit pauses only a redirect's first hop, so there a route can't mock or abort
+a later one, which the capability `interception.redirects` says. Rejected: asking about the first request only, as
+Playwright does, which lets a redirect reach a URL the test meant to mock or block, with nothing to say so.
+
+## Strider adds no CORS headers and answers no preflight
+
+A fulfilled response is sent without any CORS header the route didn't set, and Strider never answers a CORS preflight
+itself. So a cross-origin mock that leaves out `Access-Control-Allow-Origin` fails in the test as the real server's
+response would without it, and a request a route continues isn't let past a preflight its server refuses: a test
+doesn't pass on a CORS setup that fails in production. The cost is a line in the mock: the caller sets the
+header, and, for a request that needs a preflight, can answer the `OPTIONS` request in a route where the browser
+pauses it. Rejected: Playwright's two defaults, adding `Access-Control-Allow-Origin` to a fulfilled cross-origin
+response that has none, and answering the preflights its routes intercept with permission for whatever they ask.
+
 ## Context HTTP credentials
 
 Context HTTP credentials supply one default pair with an optional origin restriction; auth routes select different
@@ -2324,6 +2344,17 @@ starts, and a directory changed while they are read or written isn't guarded aga
 `FileSystem` can't open a file without following links, or relative to a directory already checked, so guarding at
 the moment of use, which no second check could do, was rejected.
 
+## Replaying a HAR fails on an unreadable file and repeats recorded failures
+
+`Route.fromHar` reads the whole file as the handler is made, and one that isn't JSON in HAR 1.2's shape fails there with
+a `HarError` that names the field at fault, as [a body file outside the HAR's directory](#a-plain-hars-files-stay-in-its-directory)
+does. A broken fixture then fails the test's setup, not a later assertion about a page that got no data. An entry
+recorded as failed, with no response, fails the replayed request at once, so the page's network-error path runs as it
+did when recorded. Rejected: Playwright's handling of both. It accepts any JSON as a HAR, and where it can't
+look up an entry treats the request as one the HAR doesn't have, with the reason only in a debug log, so a
+broken file looks like a recording with nothing in it. It leaves a request recorded as failed unanswered, so the page
+waits until a timeout of its own, if it has one, and its network-error path is never tested.
+
 ## A trace leaves out the scripts' bodies
 
 A trace with `network: true` records no body for a request whose resource type is `script`, unless
@@ -2481,3 +2512,14 @@ a pattern is how an author asserts a line break, indentation, or repeated spaces
 collapsed text, and accessible-name matchers still read accname's flat string, which is collapsed already. Rejected:
 collapsing for both, which kept one text for reads and every matcher but left no way to assert whitespace with a
 text matcher.
+
+## The back/forward cache stays on
+
+No launch profile turns the back/forward cache off. Where Chromium or Firefox restores a page from it, `page.back()` and
+`page.forward()` return a `Restored` navigation, and the document comes back as it was left, as it does for a user, with
+no request for it, so no route is asked. A test can then catch the bugs only a restored page shows, such as
+stale data or a connection that was closed when the page was left, and a launched browser behaves as an attached one
+does, whose launch flags Strider doesn't choose. The cost is that a test that expects a route to answer again on going
+back has to navigate or reload instead. Rejected: turning the cache off for the whole browser at launch, as Playwright
+does on Chromium, so that going back always makes a request, which hides those bugs; and turning it off only for pages
+with a route, since neither CDP nor WebDriver BiDi has a switch for one page.
