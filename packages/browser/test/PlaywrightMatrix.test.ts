@@ -115,6 +115,25 @@ describe("Playwright matrix", () => {
     altered.splice(altered.findIndex((row) => row.id === "navigation-networkidle"), 1)
     expect(() => assertValueGaps(altered)).toThrow(/invalid linked value gap/)
   })
+  it("accepts a linked value that differs by decision", () => {
+    const altered = structuredClone(rows)
+    const gap = altered.find((row) => row.id === "navigation-networkidle")
+    const parent = altered.find((row) => row.id === gap.parent)
+    gap.status = "different"
+    parent.valueCoverage.find((entry: any) => entry.gap === gap.id).status = "different"
+    expect(() => assertValueGaps(altered)).not.toThrow()
+    gap.status = "has"
+    expect(() => assertValueGaps(altered)).toThrow(/invalid linked value gap/)
+  })
+  it("rejects a linked value whose parent states another status", () => {
+    const altered = structuredClone(rows)
+    const gap = altered.find((row) => row.id === "navigation-networkidle")
+    const entry = altered.find((row) => row.id === gap.parent).valueCoverage.find((entry: any) => entry.gap === gap.id)
+    entry.status = "different"
+    expect(() => assertValueGaps(altered)).toThrow(/status differs from its parent's/)
+    entry.status = "has"
+    expect(() => assertValueGaps(altered)).toThrow(/status differs from its parent's/)
+  })
   it("rejects another chapter heading that contains separate decisions", () => {
     expect(() =>
       assertDecision({
