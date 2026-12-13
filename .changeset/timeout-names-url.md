@@ -9,3 +9,6 @@ operation starts, so under the default, `"strict"`, credentials and fragment are
 `REDACTED`; under `"local"`, it's whole. Any operation whose span attributes name a `url.full`, including one of your
 own through `Operation.fn` or `Operation.named`, gets the same. Before, the `Timeout` didn't say which URL was loading.
 An operation that loads no URL has `url` as `None` and the same message as before.
+
+Existing code and data keep working: a `Timeout` constructed without `url`, or decoded from one an earlier release
+serialized, has `url` as `None`.
