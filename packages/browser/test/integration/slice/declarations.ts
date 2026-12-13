@@ -1170,7 +1170,9 @@ export const declarations = (
             const continued = Option.getOrThrow(yield* NetworkRequest.continued(page, entries[0]!))
             assert.deepStrictEqual([continued.method, continued.url], ["POST", `${origin}/echo-page?to`])
             assert.deepStrictEqual(
-              ["x-changed", "content-type", "content-length"].map((name) => continued.headers[name]),
+              ["x-changed", "content-type", "content-length"].map((name) =>
+                continued.headers[name]
+              ),
               ["yes", "application/x-www-form-urlencoded", "9"]
             )
             assert.strictEqual(new TextDecoder().decode(Option.getOrThrow(continued.body)), "changed=1")
@@ -1186,13 +1188,15 @@ export const declarations = (
               Route.continueWith(HttpClientRequest.setBody(HttpBody.empty)))
             yield* page.route(`${origin}/echo?header`, () =>
               Route.fallthroughWith(HttpClientRequest.setHeader("x-changed", "yes")))
-            yield* page.route(`${origin}/echo?same`, () => Route.continue)
+            yield* page.route(`${origin}/echo?same`, () =>
+              Route.continue)
             // Refused on every backend, so the request goes on as the page made it
             yield* page.route(`${origin}/echo?refused`, () =>
               Route.continueWith(HttpClientRequest.setUrl("file:///tmp/foo")))
             const cleared = yield* NetworkRequest.next(page, {
               url: `${origin}/echo?cleared`,
-              body: (message) => message.text
+              body: (message) =>
+                message.text
             })
             const names = ["cleared", "header", "same", "refused", "unrouted"]
             const bodies = yield* run(
