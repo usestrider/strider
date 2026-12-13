@@ -1,5 +1,5 @@
 import { assert, it } from "@effect/vitest"
-import { Browser, Target, type WebSocketRoute } from "@usestrider/browser"
+import { Browser, Deadline, Target, type WebSocketRoute } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -27,6 +27,52 @@ const recording = (yieldSend = false) => {
       ))) as never
   }
 }
+
+it.effect("finishes refusing a socket after the deciding operation's deadline", () => {
+  const started = Deferred.makeUnsafe<void>()
+  const release = Deferred.makeUnsafe<void>()
+  const returned = Deferred.makeUnsafe<void>()
+  const drained = Deferred.makeUnsafe<void>()
+  let interrupted = false
+  const evaluate =
+    ((_realm: Target.RealmId, options: { readonly functionDeclaration: string }) =>
+      Effect.gen(function*() {
+        if (options.functionDeclaration.includes("\"type\":\"fail\"")) {
+          yield* Deferred.succeed(started, undefined)
+          yield* Deferred.await(release).pipe(Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              interrupted = true
+            })
+          ))
+        }
+        if (options.functionDeclaration.includes("\"type\":\"drain\"")) {
+          yield* Deferred.succeed(drained, undefined)
+        }
+        return { _tag: "Value" as const, value: { type: "undefined" as const } }
+      })) as never
+  return harness((getBridge) =>
+    Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      const registration = yield* context.routeWebSocket("**", (socket) =>
+        socket.fail.pipe(
+          Deadline.within("1 second"),
+          Effect.tap(() => Deferred.succeed(returned, undefined))
+        ), { implementation: "script" })
+      const bridge = getBridge()
+      const realm = Target.RealmId.make("R-refusal-deadline")
+      assert.isTrue(bridge.receive(realm, Effect.succeed(create(bridge.token, "1")), { _tag: "Worker", realm }, {
+        isAlive: () => true
+      }))
+      yield* Deferred.await(started)
+      yield* Deferred.await(returned)
+      // The decision has returned, but the browser has not acknowledged the refusal yet.
+      yield* TestClock.adjust("2 seconds")
+      assert.isFalse(interrupted, "refusal must outlive the operation that returned its decision")
+      yield* Deferred.succeed(release, undefined)
+      yield* Deferred.await(drained)
+      yield* registration.remove
+    }), evaluate)
+})
 
 it.effect("fails the connection a handler fails, and frees the slot", () => {
   const seen = recording()
