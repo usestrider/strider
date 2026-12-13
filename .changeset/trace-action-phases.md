@@ -13,3 +13,6 @@ The capture at an action's input runs before the input is sent, for actions whos
 those the page's engine applies, such as `selectOption` and `focus`. It can't be interrupted, and adds at most about
 seven seconds to the action for each recording: the target's lookup within a second, the frames' snapshots within
 five seconds together, and the screenshot within a second.
+
+The failure traces of `@usestrider/vitest`, which turn on both `screenshots: "perAction"` and `domSnapshots` by
+default, capture these phases too.
