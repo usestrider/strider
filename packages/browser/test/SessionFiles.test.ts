@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import { spawn, spawnSync } from "node:child_process"
 import * as fs from "node:fs"
+import * as http from "node:http"
 import * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -125,6 +126,55 @@ describe("session files", () => {
         fs.rmSync(temporary, { recursive: true, force: true })
       }
     }
+  )
+
+  // Linux-only: the daemon's arguments are read from /proc/<pid>/cmdline, as any local user can.
+  it.skipIf(process.platform !== "linux")(
+    "keeps an attached endpoint's credentials out of the session daemon's command line",
+    async () => {
+      const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "strider-files-"))
+      const daemons = () =>
+        fs.readdirSync("/proc").filter((pid) => /^\d+$/.test(pid)).flatMap((pid) => {
+          try {
+            const args = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")
+            return args.includes("__daemon") && args.some((arg) => arg.startsWith(temporary + "/")) ? [args] : []
+          } catch {
+            return [] // The process ended, or is another user's
+          }
+        })
+      // The daemon asks the endpoint what browser it is, so it is running, with its arguments, as this answers
+      const seen: Array<{ readonly url: string | undefined; readonly daemons: ReadonlyArray<ReadonlyArray<string>> }> =
+        []
+      const server = http.createServer((request, response) => {
+        seen.push({ url: request.url, daemons: daemons() })
+        response.writeHead(404).end()
+      })
+      try {
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+        const { port } = server.address() as net.AddressInfo
+        const { XDG_RUNTIME_DIR: _, ...inherited } = process.env
+        const child = spawn(
+          process.execPath,
+          [bin, "start", "--name", "a", "--attach", `http://127.0.0.1:${port}/?token=query-secret#fragment-secret`],
+          {
+            stdio: "ignore",
+            timeout: 20_000,
+            env: { ...inherited, NO_COLOR: "1", XDG_RUNTIME_DIR: temporary, XDG_STATE_HOME: temporary }
+          }
+        )
+        await new Promise((resolve) => child.once("exit", resolve))
+        assert.lengthOf(seen, 1, "the daemon asks the endpoint once")
+        assert.include(seen[0]!.url, "token=query-secret", "the daemon still gets the whole endpoint")
+        assert.lengthOf(seen[0]!.daemons, 1, "the session's daemon is running")
+        const commandLine = seen[0]!.daemons[0]!.join(" ")
+        assert.notInclude(commandLine, "query-secret")
+        assert.notInclude(commandLine, "fragment-secret")
+      } finally {
+        server.close()
+        fs.rmSync(temporary, { recursive: true, force: true })
+      }
+    },
+    30_000
   )
 
   it("rejects aliases beneath writable parents and aliases to unsafe ancestry", async () => {
