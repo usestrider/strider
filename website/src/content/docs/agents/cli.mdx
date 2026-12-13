@@ -321,8 +321,9 @@ saved 14 cookies and 1 origin for mail.example.com to /home/ada/.local/state/str
 ```
 
 [`export test`](#exporting-a-test) writes the endpoint into the test only when it's just an origin and a path. One with
-a username, a password, a query, or a fragment may hold a credential, such as a
-[hosted browser's](/docs/pages/attaching#a-hosted-browser) token, so the test reads it from a variable, which the command names:
+a username, a password, a `?`, or a `#` may hold a credential, such as a
+[hosted browser's](/docs/pages/attaching#a-hosted-browser) token, so the test reads it from a variable, which the
+command names. A token in the path isn't recognized, so check for one before you commit the test:
 
 ```
 wrote 4 steps to /home/ada/shop/mail.test.ts

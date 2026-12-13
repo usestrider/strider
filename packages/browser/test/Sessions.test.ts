@@ -355,7 +355,8 @@ describe("strider start's launch flags", () => {
       assert.deepStrictEqual(browser, {
         _tag: "Attach",
         backend: "bidi",
-        endpoint: "ws://localhost:9222/session?token=t"
+        endpoint: "ws://localhost:9222/session?token=t",
+        supplied: "ws://localhost:9222?token=t"
       })
     }))
 

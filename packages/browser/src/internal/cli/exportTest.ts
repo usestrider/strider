@@ -19,7 +19,6 @@ import type * as PageNavigation from "../../PageNavigation.ts"
 import * as Reason from "../../Reason.ts"
 import type * as Snapshot from "../../Snapshot.ts"
 import * as Keys from "../keys.ts"
-import * as Redaction from "../redaction.ts"
 import * as Secrets from "../secrets.ts"
 import * as ToolkitImpl from "../toolkit.ts"
 import * as Tools from "../tools.ts"
@@ -145,7 +144,14 @@ export type Browser =
     /** `false` when the session showed the browser's window. */
     readonly headless?: false | undefined
   }
-  | { readonly _tag: "Attach"; readonly backend: "chromium" | "bidi" | "webkit"; readonly endpoint: string }
+  | {
+    readonly _tag: "Attach"
+    readonly backend: "chromium" | "bidi" | "webkit"
+    /** The endpoint the session connects to. */
+    readonly endpoint: string
+    /** The endpoint as `--attach` gave it, when the session connects to another: a BiDi one it added `/session` to. */
+    readonly supplied?: string | undefined
+  }
 
 const quote = (text: string) => JSON.stringify(text)
 
@@ -299,14 +305,15 @@ const imports: Readonly<Record<string, string>> = {
 }
 
 /**
- * Whether an endpoint is only an origin and a path, which the test file can hold. A username, a password, a query, or
- * a fragment may be a credential, and so may any part of an endpoint that doesn't parse or has no `//` after its
- * scheme.
+ * Whether the test file can hold an endpoint, given as `--attach` was: one that parses, with `//` right after its
+ * scheme, no username or password, and no `?` or `#` anywhere, even with nothing after it. Any other may hold a
+ * credential. The text itself is read for all but the username and password, since parsing adds a missing `//` and
+ * drops an empty query or fragment. A token in the path isn't recognized.
  */
-const isPublic = (endpoint: string): boolean => {
-  const url = URL.parse(endpoint)
-  return url !== null && Redaction.hasAuthority(url) && url.username === "" && url.password === "" &&
-    url.search === "" && url.hash === ""
+const isPublic = (supplied: string): boolean => {
+  const url = URL.parse(supplied)
+  return url !== null && url.username === "" && url.password === "" &&
+    /^\s*[a-z][a-z\d+.-]*:\/\//i.test(supplied) && !/[?#]/.test(supplied)
 }
 
 /** The variable the test reads its browser's endpoint from: one that holds none of the session's secrets. */
@@ -719,7 +726,7 @@ export const render = (options: {
     ? { module: "webkit", name: "WebKit" }
     : { module: "bidi", name: "Bidi" }
   const attachedTo = options.browser._tag === "Attach" ? options.browser : undefined
-  const endpointVariable = attachedTo === undefined || isPublic(attachedTo.endpoint)
+  const endpointVariable = attachedTo === undefined || isPublic(attachedTo.supplied ?? attachedTo.endpoint)
     ? undefined
     : endpointVariableOf(options.secrets)
   if (endpointVariable !== undefined) used.add("Config").add("Redacted")

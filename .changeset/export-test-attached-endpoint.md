@@ -2,6 +2,8 @@
 "@usestrider/browser": patch
 ---
 
-`strider export test` no longer writes an attached browser's credentials into the test file. For a session started with `--attach`, it wrote the endpoint whole, so a hosted browser's token, username, or password ended up in a file meant to be committed. An endpoint with a username, a password, a query, or a fragment, or one that doesn't parse, is now read from `Config.Redacted("BROWSER_WS_ENDPOINT")`, and the file and the command's output name the variable to set. An endpoint that is only an origin and a path is still written as given.
+`strider export test` no longer writes an attached browser's endpoint into the test file when it has a username, a password, a `?`, or a `#`, doesn't parse, or has no `//` right after its scheme. For a session started with `--attach`, it wrote the endpoint whole, so a hosted browser's token or password ended up in a file meant to be committed. The test now reads such an endpoint with `Config.Redacted` from `BROWSER_WS_ENDPOINT`, or from `BROWSER_WS_ENDPOINT_2` and so on when one of the session's secrets is read from that variable, and the file and the command's output name the variable to set.
 
-A test exported from such a session by an earlier version holds the credential: replace it, and revoke it if the file was shared.
+An endpoint that is only an origin and a path is still written, so a token in its path is too.
+
+A test exported by an earlier version from a session whose endpoint held a credential still holds it: export it again, and revoke the credential if the file was shared.
