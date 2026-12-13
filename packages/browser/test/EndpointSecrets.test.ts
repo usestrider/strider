@@ -19,6 +19,7 @@ import * as Attach from "../src/internal/cli/attach.ts"
 import * as Connect from "../src/internal/connect.ts"
 import * as Envelope from "../src/internal/webkitEnvelope.ts"
 import * as WebKitWire from "../src/internal/webkitWire.ts"
+import * as Transport from "../src/protocol/Transport.ts"
 import * as WebKit from "../src/webkit/WebKit.ts"
 
 const password = "PASSWORD-SECRET"
@@ -157,7 +158,8 @@ describe("an endpoint that isn't one", () => {
           assert.strictEqual(error.reason._tag, "InvalidInput")
           assertNoSecret(shown)
           assert.notInclude(shown.toLowerCase(), token.toLowerCase())
-          for (const { exit } of spans) assertNoSecret(exit)
+          assertNoSecret(JSON.stringify(spans))
+          assert.notInclude(JSON.stringify(spans).toLowerCase(), token.toLowerCase())
         }))
     }
 
@@ -252,4 +254,73 @@ describe("stock WebKit's list, once it stops answering", () => {
       assert.include(message, `127.0.0.1:1/p/?token=${token}`)
       assert.include(spans.map(({ exit }) => exit).join("\n"), `No answer from http://user:${password}@127.0.0.1:1/p/`)
     }))
+})
+
+describe("Transport.webSocket", () => {
+  const url = withUserinfo("ws")
+
+  /** An open WebSocket whose errors name its URL: its error event's, and a send's. */
+  const naming = () => {
+    const failures: Array<(event: Socket.WebSocketEvent) => void> = []
+    const ws: Socket.WebSocketLike = {
+      readyState: 1,
+      addEventListener: (type, listener) => void (type === "error" && failures.push(listener)),
+      removeEventListener: () => {},
+      close: () => {},
+      send: () => {
+        throw new Error(`Can't send to ${url}`)
+      }
+    }
+    const fail = () => {
+      for (const listener of failures) listener({ message: `${url} went away` } as Socket.WebSocketEvent)
+    }
+    return { ws, fail }
+  }
+
+  const shows = (message: string, preset: Diagnostics.Preset) => {
+    if (preset === "strict") assertNoSecret(message)
+    assert.include(message, preset === "strict" ? "ws://127.0.0.1:1/p?token=REDACTED" : url)
+  }
+
+  for (const preset of ["strict", "local"] as const) {
+    it.effect(`shows its URL as "${preset}" allows when it doesn't open`, () =>
+      Effect.gen(function*() {
+        const error = yield* Transport.webSocket(url).pipe(
+          Effect.scoped,
+          Effect.provideService(Socket.WebSocketConstructor, refusing([])),
+          Diagnostics.withPreset(preset),
+          Effect.flip
+        )
+        assert.strictEqual(error.reason._tag, "ConnectFailed")
+        shows(error.message, preset)
+      }))
+
+    it.effect(`shows its URL as "${preset}" allows when it's lost after opening`, () =>
+      Effect.gen(function*() {
+        const { fail, ws } = naming()
+        const transport = yield* Transport.webSocket(url).pipe(
+          Effect.provideService(Socket.WebSocketConstructor, () => ws),
+          Diagnostics.withPreset(preset)
+        )
+        fail()
+        const lost = yield* transport.closed
+        assert.include(lost.message, "went away")
+        shows(lost.message, preset)
+      }))
+
+    it.effect(`shows its URL as "${preset}" allowed at the connect when a send fails`, () =>
+      Effect.gen(function*() {
+        const transport = yield* Transport.webSocket(url).pipe(
+          Effect.provideService(Socket.WebSocketConstructor, () => naming().ws),
+          Diagnostics.withPreset(preset)
+        )
+        const error = yield* transport.send("{}").pipe(
+          Diagnostics.withPreset(preset === "strict" ? "local" : "strict"),
+          Effect.flip
+        )
+        assert.include(error.message, "Can't send")
+        shows(error.message, preset)
+        shows((yield* transport.closed).message, preset)
+      }))
+  }
 })
