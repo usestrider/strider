@@ -56,6 +56,7 @@ import {
 import { consoleCalls } from "./consoleCalls.ts"
 import { garbage } from "./garbage.ts"
 import { overlays } from "./overlays.ts"
+import { pageConstructors } from "./pageConstructors.ts"
 import { scriptTags } from "./scriptTags.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -254,6 +255,7 @@ export const contents = (
       scriptTags(name, it)
       consoleCalls(name, it)
       overlays(it)
+      pageConstructors(it)
       animations(it)
       garbage(name, it)
 

@@ -1,0 +1,111 @@
+/**
+ * What the engine does once the page removes or replaces a constructor the engine uses. Where the backend makes no
+ * world of its own, the engine shares the page's globals, so each case changes them in the page's world.
+ */
+import { assert, describe } from "@effect/vitest"
+import { Deadline, Expect, type Page } from "@usestrider/browser"
+import * as Effect from "effect/Effect"
+import { site } from "../adapter/harness.ts"
+import * as SharedContext from "./sharedContext.ts"
+
+const timeout = 60_000
+
+const fixtureUrl = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+
+export const pageConstructors = <R>(it: ReturnType<typeof SharedContext.guard<R>>) => {
+  describe("after the page takes away a constructor the engine uses", () => {
+    const removeObserver = () => {
+      Reflect.deleteProperty(globalThis, "MutationObserver")
+    }
+    // Each wait starts before what it waits for, which the page adds half a second later
+    const addLater = () => {
+      setTimeout(() => {
+        document.body.insertAdjacentHTML("beforeend", `<p id="later">Later</p>`)
+      }, 500)
+    }
+    const waitsForLater = Effect.fnUntraced(function*(page: Page.Page) {
+      assert.strictEqual(
+        yield* page.evaluateInMainWorld(() => typeof MutationObserver),
+        "undefined"
+      )
+      yield* page.evaluateInMainWorld(addLater)
+      yield* page.locator("#later").pipe(Expect.toHaveText("Later"), Deadline.within("5 seconds"))
+    })
+
+    it.effect("waits when MutationObserver goes after the engine's first answer", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* SharedContext.newPage
+        yield* page.goto(fixtureUrl(origin, `<p id="seen">Seen</p>`), { waitUntil: "load" })
+        assert.strictEqual(yield* page.locator("#seen").count, 1)
+        yield* page.evaluateInMainWorld(removeObserver)
+        yield* waitsForLater(page)
+      }), timeout)
+
+    it.effect("waits when the page's own script removes MutationObserver as it loads", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* SharedContext.newPage
+        yield* page.goto(
+          fixtureUrl(origin, `<script>delete globalThis.MutationObserver</script><p>Seen</p>`),
+          { waitUntil: "load" }
+        )
+        yield* waitsForLater(page)
+      }), timeout)
+
+    it.effect(
+      "waits when MutationObserver goes from a new page's first document before any request",
+      () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.evaluateInMainWorld(removeObserver)
+          yield* waitsForLater(page)
+        }),
+      timeout
+    )
+
+    // With a locator handler registered, expectations wait in the cooperative engine, which has an observer of its own
+    it.effect("waits with a locator handler registered when MutationObserver goes", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* SharedContext.newPage
+        yield* page.goto(fixtureUrl(origin, `<p id="seen">Seen</p>`), { waitUntil: "load" })
+        const registration = yield* page.addLocatorHandler(page.locator("#absent-overlay"), () => Effect.void)
+        yield* page.locator("#seen").pipe(Expect.toHaveText("Seen"), Deadline.within("5 seconds"))
+        yield* page.evaluateInMainWorld(removeObserver)
+        yield* waitsForLater(page)
+        yield* registration.remove
+      }).pipe(Effect.scoped), timeout)
+
+    it.effect("selects an option after the page replaces Event", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* SharedContext.newPage
+        yield* page.goto(
+          fixtureUrl(
+            origin,
+            `<select><option>One</option><option>Two</option></select><output></output><script>` +
+              `for (const type of ["input", "change"]) document.querySelector("select").addEventListener(type, ` +
+              `() => { document.querySelector("output").textContent += type + " " })</script>`
+          ),
+          { waitUntil: "load" }
+        )
+        const select = page.locator("select")
+        assert.strictEqual(yield* select.readValue, "One")
+        yield* page.evaluateInMainWorld(() => {
+          Object.defineProperty(globalThis, "Event", {
+            // oxlint-disable-next-line typescript/no-extraneous-class -- replaces Event with a throwing constructor
+            value: class {
+              constructor() {
+                throw new Error("page event replacement")
+              }
+            },
+            configurable: true
+          })
+        })
+        yield* select.selectOption({ label: "Two" }).pipe(Deadline.within("5 seconds"))
+        assert.strictEqual(yield* select.readValue, "Two")
+        assert.strictEqual(yield* page.locator("output").readText, "input change")
+      }), timeout)
+  })
+}
