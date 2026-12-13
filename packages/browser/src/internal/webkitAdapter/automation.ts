@@ -583,6 +583,9 @@ export const createPageLaunched = Effect.fnUntraced(function*(state: State, id: 
       if (page.viewportFailure !== undefined) return yield* Effect.fail(page.viewportFailure)
       const viewport = state.registry.overrides(placement(page)).get("Viewport")
       if (viewport?._tag === "Viewport") yield* Viewport.confirm(process, handle, viewport)
+      // Automation opens the window without focus, so element.focus() would fire no focus event. Emulated focus has
+      // been given by the setup, and checked
+      if (!focusEmulated(state, page)) yield* state.focusPermit.withPermits(1)(activateWindow(handle, process))
       return found.value
     }
     return yield* Effect.fail(Kit.gone({ _tag: "Browser" }, new L1Target.Vanished({})))

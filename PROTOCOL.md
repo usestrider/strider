@@ -1065,6 +1065,7 @@ Adapter responsibilities:
 - **The adapter's launched profile** (`webkitAdapter.ts`, `Options.automation`):
   - a page made by `createBrowsingContext`, a window, waited for until its first document loads (Q211), and reported `Created`; a page another opened is reported `Opened`, with no opener (Q212);
   - a page's handle paired with its target by `performance.timeOrigin`, read through both (Q219), after which its declared viewport is applied and its dialogs watched;
+  - a created page given the system's focus by one `switchToBrowsingContext`, with no check after it, since `createBrowsingContext` opens the window without focus: until then `document.hasFocus()` is false, and an element's `focus()` fires `focusin` but no `focus`. An activation that fails fails the creation, which closes the page. Under emulated focus the page's setup gives it focus and checks it instead;
   - navigation by `navigateBrowsingContext` with no load strategy, a child frame's by script; history refused (Q215);
   - input as interaction sequences of the mouse, keyboard, and wheel, each step naming its interaction, never a touch source (Q214); text never by `InsertByKey`, which types each character as a key: the engine inserts it with the page's editing command (`Adapter.textInsertion`);
   - dialogs found by `isShowingJavaScriptDialog` every 100 ms, reported `unknown` with their message, and answered by accepting, dismissing, or setting a prompt's text first, which fails for a dialog that wasn't one (Q206);

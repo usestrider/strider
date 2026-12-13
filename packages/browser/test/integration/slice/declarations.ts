@@ -3029,7 +3029,10 @@ export const declarations = (
               yield* page.evaluateInMainWorld(() => {
                 const input = document.querySelector<HTMLInputElement>("#field")!
                 const events: Array<string> = []
-                for (const type of ["focus", "focusin"]) input.addEventListener(type, () => events.push(type))
+                for (const type of ["focus", "focusin"]) {
+                  input.addEventListener(type, () =>
+                    events.push(type))
+                }
                 const hasFocus = document.hasFocus()
                 input.focus()
                 return { hasFocus, events, matches: input.matches(":focus") }

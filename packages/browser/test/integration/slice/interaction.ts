@@ -791,8 +791,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               events.textContent = ""
               return { hasFocus, events: recorded }
             })
+            assert.isTrue(native.hasFocus)
             assert.include(native.events, "focusout:a;")
-            if (native.hasFocus) assert.include(native.events, "blur:a;")
+            assert.include(native.events, "blur:a;")
             yield* page.locator("#a").focus()
             yield* page.locator("#a").blur({ trial: true })
             yield* page.locator("#b").blur()
@@ -2620,13 +2621,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               value: yield* page.locator("#field").readValue,
               events: yield* page.locator("#events").readText
             }
-            // Stock WebKit doesn't focus a range here, so its handler never runs and the fill stands.
-            assert.deepStrictEqual(
-              state,
-              state.events.startsWith("focus;")
-                ? { refused: true, value: "10", events: "focus;" }
-                : { refused: false, value: "42", events: "input;change;" }
-            )
+            assert.deepStrictEqual(state, { refused: true, value: "10", events: "focus;" })
           }))
         }), timeout)
 
@@ -2658,16 +2653,6 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                     )
                     const events = yield* page.locator("#events").readText
                     const value = yield* page.locator("#field").readValue
-                    // Stock WebKit can leave date inputs unfocused. This branch covers only that path.
-                    if (name === "WebKit" && !events.startsWith("focus;")) {
-                      assert.deepStrictEqual({ result: result._tag, value, events }, {
-                        result: "Success",
-                        value: "2020-03-03",
-                        events: "input;change;"
-                      })
-                      return
-                    }
-                    assert.isTrue(events.startsWith("focus;"), "the focus handler ran")
                     if (restores) {
                       assert.deepStrictEqual({
                         result: result._tag,
@@ -2984,8 +2969,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         "rechecks a modal created by a fill focus callback before writing",
         () =>
           Effect.scoped(Effect.gen(function*() {
+            // On focus, not focusin: WebKit fires no focusin for a date input's focus() in a page that has focus
             const { url } = yield* fixture(() =>
-              `<input id="field" type="date" value="2020-03-02" onfocusin="if (!document.querySelector('dialog')) { const d = document.createElement('dialog'); d.textContent = 'Stop'; document.body.append(d); d.showModal(); }">`
+              `<input id="field" type="date" value="2020-03-02" onfocus="if (!document.querySelector('dialog')) { const d = document.createElement('dialog'); d.textContent = 'Stop'; document.body.append(d); d.showModal(); }">`
             )
             const page = yield* newPage
             yield* page.goto(url)
@@ -3231,16 +3217,6 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               value: yield* page.locator("#field").readValue,
               events: yield* page.locator("#events").readText
             }
-            // Stock WebKit leaves this input unfocused, so the read-only transition is unexercised.
-            if (name === "WebKit" && !state.events.startsWith("focus;")) {
-              assert.deepStrictEqual(state, {
-                result: "Success",
-                timeout: false,
-                value: "new",
-                events: "input;"
-              })
-              return
-            }
             assert.deepStrictEqual(state, { result: "Failure", timeout: true, value: "old", events: "focus;" })
           }))
         }), timeout)
@@ -3266,11 +3242,6 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   result: result._tag,
                   value: yield* page.locator("#field").readValue,
                   events: yield* page.locator("#events").readText
-                }
-                // This asserts WebKit's unchanged typing path, not a post-focus transition.
-                if (name === "WebKit" && !state.events.startsWith("focus;")) {
-                  assert.deepStrictEqual(state, { result: "Success", value: "new", events: "input;" })
-                  return
                 }
                 if (mode === "blocked") {
                   assert.deepStrictEqual(state, { result: "Failure", value: "old", events: "focus;" })
@@ -3330,12 +3301,6 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                     value: kind === "type checkbox" ? yield* field.readValue : yield* field.readText,
                     events: yield* page.locator("#events").readText
                   }
-                  // Stock WebKit may leave the target unfocused; then the transition is unexercised.
-                  if (name === "WebKit" && !state.events.startsWith("focus;")) {
-                    assert.strictEqual(result._tag, "Success")
-                    assert.deepStrictEqual(state, { notEditable: false, value: "new", events: "input;" })
-                    return
-                  }
                   assert.strictEqual(result._tag, editable ? "Failure" : "Success")
                   assert.deepStrictEqual(
                     state,
@@ -3365,12 +3330,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 value: yield* page.locator("#field").readValue,
                 events: yield* page.locator("#events").readText
               }
-              // As with range, stock WebKit may leave this input unfocused; then its type stays date.
               assert.deepStrictEqual(
                 state,
-                state.events.startsWith("focus;")
-                  ? { refused: true, value: yield* page.locator("#before").readText, events: "focus;" }
-                  : { refused: false, value: "2020-03-03", events: "input;change;" }
+                { refused: true, value: yield* page.locator("#before").readText, events: "focus;" }
               )
             }))
           }), timeout)
@@ -3396,15 +3358,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   value: yield* page.locator("#field").readValue,
                   events: yield* page.locator("#events").readText
                 }
-                assert.deepStrictEqual(
-                  state,
-                  state.events.startsWith("focus;")
-                    ? { refused: true, value: "7", events: "focus;" }
-                    : { refused: false, value, events: "input;change;" }
-                )
-                if (state.events.startsWith("focus;")) {
-                  assert.strictEqual(yield* page.locator("#before").readText, "7")
-                }
+                assert.deepStrictEqual(state, { refused: true, value: "7", events: "focus;" })
+                assert.strictEqual(yield* page.locator("#before").readText, "7")
               }))
             }),
           timeout

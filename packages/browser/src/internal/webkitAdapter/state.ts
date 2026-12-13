@@ -301,8 +301,9 @@ export interface State extends Kit.Ending {
   readonly pairedHandles: Set<string>
   readonly pairing: Semaphore.Semaphore
   /**
-   * Held while a page is given emulated focus and the browser's other emulated pages are checked, so that one page's
-   * activation never falls between another's activation and its check. One per launched browser, since every
+   * Held while a page is given emulated focus and the browser's other emulated pages are checked, and while a page
+   * created under the system's focus is given it, which nothing checks, so that one page's activation never falls
+   * between another's activation and its check. One per launched browser, since every
    * context's process puts its windows on the same display, whose window manager moves focus across all of them.
    */
   readonly focusPermit: Semaphore.Semaphore
