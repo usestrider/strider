@@ -3442,6 +3442,28 @@ export const engine = (backend: Backend) =>
             assert.notInclude(tree, "Hidden")
           }), timeout)
 
+        it.effect("text a closed details hides doesn't make a roleless element a generic node", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<div><details role="generic"><summary></summary>Hidden text</details></div>`
+            )
+            const snapshot = send({ op: "snapshot", steps: null, interactivity: true, depth: null })
+            const closed = yield* snapshot
+            assert(closed._tag === "Snapshot")
+            assert.deepStrictEqual(closed.root.children, [])
+            yield* call(`() => { document.querySelector('details').open = true }`, [])
+            const opened = yield* snapshot
+            assert(opened._tag === "Snapshot")
+            assert.deepStrictEqual(
+              opened.root.children.map((child) =>
+                child.role
+              ),
+              [{ _tag: "Aria", role: "generic" }]
+            )
+            assert.include(JSON.stringify(opened.root), `"Hidden text"`)
+          }), timeout)
+
         it.effect("a textarea's initial text is its value, not a child of its textbox", () =>
           Effect.gen(function*() {
             const { send } = yield* open(backend, `<textarea>Initial</textarea>`)
