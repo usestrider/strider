@@ -95,8 +95,9 @@ inert, or pointer coverage. Native focus may scroll. The settings below apply: t
 and the visibility check can be turned off. Focus and selection handlers can change what remains selected.
 
 [`blur()`](/docs/api/browser/Locator#Locator.blur) removes focus without pressing keys or moving the pointer.
-Events follow the browser's native behavior. In stock WebKitGTK's MiniBrowser, when the page doesn't have focus
-(`document.hasFocus()` is false), the element gets `focusout` but no `blur` event.
+Events follow the browser's native behavior. In stock WebKitGTK's MiniBrowser, a page you create starts with focus,
+but when it has lost it (`document.hasFocus()` is false), as to a later window where a window manager runs, the
+element gets `focusout` but no `blur` event.
 It waits for one match, accepts hidden, disabled, and inert elements by default, and leaves an unfocused element
 unchanged.
 
