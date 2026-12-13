@@ -134,6 +134,15 @@ describe("Playwright matrix", () => {
     entry.status = "has"
     expect(() => assertValueGaps(altered)).toThrow(/status differs from its parent's/)
   })
+  it("rejects conflicting parent entries for the same linked value", () => {
+    const altered = structuredClone(rows)
+    const parent = altered.find((row) => row.id === "method-page-locator")
+    const entry = parent.valueCoverage.find((entry: any) =>
+      entry.gap === "method-page-locator-value-xpath-and-playwright-selector-dsl"
+    )
+    parent.valueCoverage.push({ ...entry, status: "missing" })
+    expect(() => assertValueGaps(altered)).toThrow()
+  })
   it("rejects another chapter heading that contains separate decisions", () => {
     expect(() =>
       assertDecision({
