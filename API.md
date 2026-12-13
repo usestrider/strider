@@ -1535,7 +1535,7 @@ class Timeout extends Schema.TaggedError<Timeout>(TimeoutTypeId)("Timeout", {
   budget: Schema.Duration,
   last: Schema.Option(Diagnostics.ObservedValue), history: Schema.Array(Diagnostics.ObservedValue),
   hint: Schema.Option(Schema.String),
-  url: Schema.Option(Schema.String),   // the URL the operation was asked to load, as the preset shows it; the message names it
+  url: Schema.Option(Schema.String),   // the URL the operation was asked to load, as the preset shows it; the message names it; constructor default Option.none()
   diagnostics: Diagnostics.Diagnostics }) {}
 // "Page.goto timed out while dispatchedUnconfirmed, navigating to \"https://shop.example.com/cart?session=REDACTED\""
 

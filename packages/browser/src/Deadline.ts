@@ -209,7 +209,7 @@ const TimeoutTypeId = "~@usestrider/browser/Deadline/Timeout"
  * printed.
  *
  * `url` is the URL the operation was asked to load, such as `Page.goto`'s, and `None` for an operation that loads
- * none. It is shown as `Diagnostics.CurrentPreset` shows URLs when the operation starts: under the default,
+ * none; a `Timeout` constructed without it has `None`. It is shown as `Diagnostics.CurrentPreset` shows URLs when the operation starts: under the default,
  * `"strict"`, without credentials or fragment and with each query value `REDACTED`; under `"local"`, whole. The
  * message names it after the phase, as in `Page.goto timed out while dispatchedUnconfirmed, navigating to
  * "https://shop.example.com/cart?session=REDACTED"`.
@@ -249,7 +249,12 @@ export class Timeout extends Schema.TaggedError<Timeout>(TimeoutTypeId)("Timeout
   last: Schema.Option(Diagnostics.ObservedValue),
   history: Schema.Array(Diagnostics.ObservedValue),
   hint: Schema.Option(Schema.String),
-  url: Schema.Option(Schema.String),
+  /**
+   * The URL the operation was asked to load, as the diagnostics preset showed it when the operation started.
+   *
+   * @default Option.none()
+   */
+  url: Schema.Option(Schema.String).pipe(Schema.withConstructorDefault(Effect.succeed(Option.none()))),
   diagnostics: Diagnostics.Diagnostics
 }) {
   readonly [TimeoutTypeId] = TimeoutTypeId
