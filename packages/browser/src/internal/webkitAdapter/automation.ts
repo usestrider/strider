@@ -274,7 +274,8 @@ export const confirmFocus = Effect.fnUntraced(function*(state: State, pages: Ite
 
 /**
  * Gives the page the system's focus, unless it ended while waiting its turn, then checks that the browser's other
- * emulated pages given focus, in every context, kept theirs. Stock WebKit has no focus emulation, but each page is a window of its own, and on a display with no window manager, such as Xvfb's,
+ * emulated pages given focus, in every context, kept theirs. Stock WebKit has no focus emulation, but each page is a
+ * window of its own, and on a display with no window manager, such as Xvfb's,
  * a window keeps focus when another is given it, so every page given focus has it. A window manager moves focus
  * instead, across every context's windows, and that's refused rather than left unsaid: the page given focus last is
  * the one refused. The activation and the check run under the browser's focus permit, so no other page's activation,

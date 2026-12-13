@@ -10,8 +10,10 @@ import * as Deadline from "../src/Deadline.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
+import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Declarations from "../src/internal/declarations.ts"
 import * as Operation from "../src/internal/operation.ts"
+import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Focus from "../src/internal/webkitAdapter/automation.ts"
 import { declare } from "../src/internal/webkitAdapter/declare.ts"
 import * as State from "../src/internal/webkitAdapter/state.ts"
@@ -442,6 +444,56 @@ describe("WebKit focus confirmation", () => {
           "an already paired page must not stay open behind the permit after its deadline"
         )
       }).pipe(Effect.ensuring(f.state.focusPermit.release(1)))
+    }))
+
+  it.effect("does not activate when the focus deadline has already passed", () =>
+    Effect.gen(function*() {
+      const f = yield* creationFixture(Effect.succeed({}))
+      const deadline = yield* BrowserClock.after(-1)
+      const result = yield* Focus.withFocusPermit(
+        f.state,
+        Focus.activateWindow(f.handles[1]!, f.process)
+      ).pipe(
+        Effect.provideService(ProtocolClient.CommandDeadline, Option.some(deadline)),
+        Effect.exit
+      )
+      assert.notInclude(f.sent, "Automation.switchToBrowsingContext")
+      assert.strictEqual(result._tag, "Failure")
+      assert.isTrue(Option.isSome(yield* f.state.focusPermit.withPermitsIfAvailable(1)(Effect.void)))
+    }))
+
+  it.effect("does not activate background setup after its creation times out and starts closing the page", () =>
+    Effect.gen(function*() {
+      const f = yield* unpairedCreationFixture()
+      const closing = yield* Deferred.make<void>()
+      const closed = yield* Deferred.make<void>()
+      const send = f.process.automation.send
+      Object.assign(f.process.automation, {
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          command.method === "Automation.closeBrowsingContext"
+            ? Deferred.succeed(closing, undefined).pipe(
+              Effect.andThen(Deferred.await(closed)),
+              Effect.andThen(send(command))
+            )
+            : send(command)
+      })
+      // Another creation has paired this page and started its setup in the connection's scope.
+      f.state.pageHandles.set(f.second, f.handles[1]!)
+      const setup = yield* Deferred.make<void, Adapter.AdapterError>()
+      f.second.setup = setup
+      yield* f.state.focusPermit.take(1)
+      f.state.buffer.start(
+        Focus.afterPairing(f.state, f.second, f.handles[1]!, f.process).pipe(
+          Effect.ensuring(Deferred.succeed(setup, undefined))
+        )
+      )
+      yield* Effect.gen(function*() {
+        assert.isTrue(Deadline.isTimeout(yield* timedOut(f)))
+        yield* Deferred.await(closing)
+        yield* f.state.focusPermit.release(1)
+        yield* settle
+        assert.notInclude(f.sent, "Automation.switchToBrowsingContext second")
+      }).pipe(Effect.ensuring(Deferred.succeed(closed, undefined)))
     }))
 
   it.effect("cleans up an emulated-focus page at its deadline while another focus check holds the permit", () =>
