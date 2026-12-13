@@ -59,7 +59,10 @@ const AdasFirefox = Firefox.layer({
 - Closing the browser takes back every preference the launch wrote to a `userDataDir`, the headless pointer's and your
   `prefs` included: both blocks leave `user.js`, and each preference Firefox saved into `prefs.js` gets the value it had
   before, or is unset. A preference changed to another value while Firefox ran stays, as do cookies, storage, and
-  history. If your program is killed first, the next launch in that directory takes them back.
+  history. If your program is killed first, or taking them back fails, which doesn't fail the close, the next launch in
+  that directory takes them back.
+- A launch reads a `userDataDir`'s `user.js` and `prefs.js` before it writes there. If either file exists but can't be
+  read, the layer fails with [`ConnectionFailed`](/docs/api/browser/Browser#ConnectionFailed), at the stage `refused`.
 - Closing the layer's scope asks Firefox to quit and waits up to five seconds for it to exit, since Firefox writes
   cookies and localStorage to the profile as it quits. A Firefox still running after that is stopped with signals.
 

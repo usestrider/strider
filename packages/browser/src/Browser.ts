@@ -497,8 +497,9 @@ export interface LaunchOptions {
    *
    * On Firefox, closing the browser takes back the preferences the launch wrote to this directory, in `user.js` and
    * `prefs.js`: each gets the value it had before, or is unset. A preference changed to another value while Firefox ran
-   * stays, as do cookies, storage, and history. If the program is killed first, the next launch in the directory takes
-   * them back.
+   * stays, as do cookies, storage, and history. If the program is killed first, or taking them back fails, which
+   * doesn't fail the close, the next launch in the directory takes them back. A launch reads both files first, so it
+   * fails with `ConnectionFailed`, at the stage `refused`, when one is there and can't be read.
    *
    * **Example** (Keeping a profile in a directory beside the program)
    *

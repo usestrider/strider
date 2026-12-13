@@ -1412,10 +1412,10 @@ Chromium's switches do. Firefox takes a `user.js` line for a preference the user
 quits, so after it exits the launch gives each preference back the statement it had there, or removes it, and takes its
 blocks out of `user.js`. What the session itself saved stays: cookies, storage, history, and any preference that has
 another value than the launch wrote. The block in `user.js` records the statements it replaces, so when a program is
-killed first, the next launch in the directory takes them back. Leaving the preferences was rejected: a headless
-launch's pointer, or a proxy setting, would change what a later launch, or Firefox opened by hand, does there, and a
-value of the caller's that the launch overrode would be lost. Restoring both files byte for byte, as Puppeteer does, was
-rejected too: it would also undo the preferences the session changed.
+killed first, or taking them back fails, the next launch in the directory takes them back. Leaving the preferences was
+rejected: a headless launch's pointer, or a proxy setting, would change what a later launch, or Firefox opened by hand,
+does there, and a value of the caller's that the launch overrode would be lost. Restoring both files byte for byte, as
+Puppeteer does, was rejected too: it would also undo the preferences the session changed.
 
 ## A launch's environment replaces the launching process's
 
