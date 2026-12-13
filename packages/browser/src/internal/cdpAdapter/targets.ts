@@ -633,13 +633,17 @@ export const installHostBridgeGates = Effect.fnUntraced(
 )
 
 /**
- * A target's renderer crashed. Chromium keeps the target's session attached but answers nothing sent on it, so the
- * session ends, with the sessions under it (a page's workers and out-of-process frames): the commands waiting on
- * them fail at once, and so does any sent after, rather than each waiting out its deadline. A page ends as crashed
- * first, and its session once that end is delivered, so what waits on the page sees `PageCrashed`. A crashed
- * out-of-process frame leaves its page open; its realms go as when its session detaches.
+ * A page's or an out-of-process frame's renderer crashed. Chromium keeps its session attached but answers nothing
+ * sent on it, so the session ends, with the sessions under it (a page's workers and out-of-process frames): the
+ * commands waiting on them fail at once, and so does any sent after, rather than each waiting out its deadline. A
+ * page ends as crashed first, and its session once that end is delivered, so what waits on the page sees
+ * `PageCrashed`. A crashed out-of-process frame leaves its page open; its realms go as when its session detaches.
+ *
+ * Any other target's session is left alone: for a service worker the event means that it stopped, and the same
+ * session carries its restart (`Inspector.targetReloadedAfterCrash`).
  */
 const crashed = (state: State, target: TargetEntry, evidence: string) => {
+  if (target.kind !== "page" && target.kind !== "iframe") return
   if (target.kind === "page" && target.page !== undefined) {
     endPage(state, target.page, new L1Target.PageCrashed({}), evidence)
   }
@@ -675,6 +679,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Inspector.workerScriptLoaded, (_params, { target }) => {
       if (target !== undefined) release(target)
     })
+    // Both crash events end only a page's or an out-of-process frame's session: a service worker that merely stops
+    // sends `Inspector.targetCrashed` too, and needs its session to start again
     .on(Target.targetCrashed, (params, { state }) => {
       const target = state.targetsById.get(params.targetId)
       if (target !== undefined) crashed(state, target, "cdp:Target.targetCrashed")

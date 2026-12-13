@@ -174,7 +174,7 @@ describe("CDP crash session cleanup", () => {
     it.effect(`${ends ? "ends" : "keeps"} a ${kind} session on Inspector.targetCrashed`, () =>
       Effect.gen(function*() {
         const fixture = yield* withPage()
-        const ended: Array<readonly [string, string]> = []
+        const ended: Array<readonly [string | undefined, string]> = []
         const state: State.State = {
           ...fixture.state,
           control: { ...control, end: (session, why) => void ended.push([session.key, why]) }
