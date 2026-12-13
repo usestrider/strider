@@ -2758,7 +2758,9 @@ export const engine = (backend: Backend) =>
 
         it.effect("starts a measure afresh when its samples are from another document's engine", () =>
           Effect.gen(function*() {
-            const before = yield* (yield* measurable)("#go")
+            // The first page closes before the second opens: raw engine cases have one page at a time
+            const before = yield* Effect.scoped(Effect.flatMap(measurable, (round) =>
+              round("#go")))
             assert(before._tag === "NotReady" && before.samples !== undefined, JSON.stringify(before))
             const round = yield* measurable
             // This engine has sampled an element of its own, the first it named, as the other's was
