@@ -1658,8 +1658,8 @@ A trace captures an action in Playwright's three phases: before it, as it writes
 with a screenshot under `screenshots: "perAction"` and DOM snapshots under `domSnapshots`, the target marked in the
 last two. A navigation writes no input and has two phases; `Page.screenshot` gets snapshots before and after. The
 trace viewer, a trace's only consumer, is built around these phases and shows empty Before and Action tabs without
-them. Rejected: one screenshot after each action, which the earlier screenshot would mostly repeat but leaves the
-viewer unable to show the page as the input landed.
+them. Rejected: one screenshot after each action. A screenshot before an action mostly repeats the previous action's
+after, but without all three the viewer can't show the page at the input.
 
 ## Operation caller stacks
 
