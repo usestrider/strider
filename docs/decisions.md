@@ -2079,16 +2079,6 @@ with its `summary` attribute only where there's no caption. Rejected: the HTML-A
 names the browser gives, such as a table's summary and an image input's value; and Playwright's `roleUtils`, which
 reads no label on a submit, reset, or button input and names one with a blank value `Submit` or `Reset`.
 
-## `aria-placeholder` doesn't name an element
-
-An element whose only hint is `aria-placeholder` has no accessible name, while a native `placeholder` still names an
-`input` or `textarea` that nothing else does. The accname and HTML-AAM specifications have no `aria-placeholder`
-source, and neither do Playwright and Firefox; Chromium and WebKit use it as a fallback name. The rule above, that
-Chromium decides, covers only names on which the specifications and Playwright disagree, and here they agree. So a
-role query finds the same name on all three browsers, and a hint isn't taken for a label the field lacks. A snapshot
-can still show the hint on a control it inferred that has no accessible name, as an `Inferred` name. Rejected:
-the name Chromium and WebKit give, which would let a test that looks for a labeled field pass on a hint alone.
-
 ## A timer that throws fails the page clock's operation
 
 When a timer that `adjust` or `setTime` fires on a controlled page clock throws, the error is still reported to
