@@ -166,6 +166,34 @@ describe("CDP crash session cleanup", () => {
       assert(error.reason._tag === "Gone")
       assert.strictEqual(error.reason.reason._tag, "PageCrashed")
     }).pipe(Effect.scoped))
+
+  // Chromium sends a service worker's session this event when the worker stops, and restarts it on that session
+  for (
+    const [kind, ends] of [["page", true], ["iframe", true], ["service_worker", false]] as const
+  ) {
+    it.effect(`${ends ? "ends" : "keeps"} a ${kind} session on Inspector.targetCrashed`, () =>
+      Effect.gen(function*() {
+        const fixture = yield* withPage()
+        const ended: Array<readonly [string, string]> = []
+        const state: State.State = {
+          ...fixture.state,
+          control: { ...control, end: (session, why) => void ended.push([session.key, why]) }
+        }
+        const target: State.TargetEntry = kind === "page" ? fixture.target : {
+          ...fixture.target,
+          kind,
+          targetId: "T2",
+          page: kind === "iframe" ? fixture.page : undefined,
+          session: { ...session, key: "S2" as Protocol.SessionKey }
+        }
+        state.targets.set(target.session, target)
+        const handlers = Kit.handlers<State.Event>()
+        Targets.register(handlers)
+        handlers.apply("Inspector.targetCrashed", {}, { state, target, received: 0 })
+        yield* state.buffer.flush
+        assert.deepStrictEqual(ended, ends ? [[target.session.key, "crashed"]] : [])
+      }).pipe(Effect.scoped))
+  }
 })
 
 it.effect("refuses a status-only response change when the response pause has only a network error", () =>
