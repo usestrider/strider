@@ -70,11 +70,40 @@ export const text = (text: string, preset: Diagnostics.Preset): string =>
  * message, its stack, and all it holds, such as its causes, an `AggregateError`'s errors, and its fields. The copy
  * keeps the name and fields such as `code`, not the class. For an error another library made, whose causes a span or
  * a log shows too.
+ *
+ * It always returns, unless a read of the error never does, and shows nothing a read threw: what can't be read is
+ * `[Unreadable]`, beside the rest.
  */
-export const error = (error: unknown, preset: Diagnostics.Preset): unknown =>
-  preset === "local" ? error : redacted(error, new Map())
+export const error = (error: unknown, preset: Diagnostics.Preset): unknown => {
+  if (preset === "local") return error
+  try {
+    return redacted(error, new Map())
+  } catch {
+    return new Error(unreadable)
+  }
+}
 
-/** A value's redacted copy. `seen` holds the copies made so far, so a cycle ends at its own copy. */
+const unreadable = "[Unreadable]"
+
+/**
+ * What `read` gives, or `[Unreadable]` when it throws. A getter, a proxy's trap, or a `toString` of an unknown value
+ * can, and what it throws can name the URL too, so it's dropped.
+ */
+const guarded = <A>(read: () => A): A | typeof unreadable => {
+  try {
+    return read()
+  } catch {
+    return unreadable
+  }
+}
+
+const define = (target: object, key: string, value: unknown, enumerable: boolean) =>
+  Object.defineProperty(target, key, { value, configurable: true, enumerable, writable: true })
+
+/**
+ * A value's redacted copy. `seen` holds the copies made so far, so a cycle ends at its own copy. It throws only where
+ * nothing of the value itself can be read, so each call for a value inside another is guarded.
+ */
 const redacted = (value: unknown, seen: Map<object, unknown>): unknown => {
   if (typeof value === "string") return text(value, "strict")
   if (typeof value === "function") return "[Function]"
@@ -84,37 +113,46 @@ const redacted = (value: unknown, seen: Map<object, unknown>): unknown => {
   if (value instanceof URL) return endpoint(value.href, "strict")
   if (Array.isArray(value)) {
     const copy: Array<unknown> = []
+    const length = value.length
     seen.set(value, copy)
-    for (const item of value) copy.push(redacted(item, seen))
+    for (let i = 0; i < length; i++) copy.push(guarded(() => redacted(value[i], seen)))
     return copy
   }
   if (value instanceof Error) return redactedError(value, seen)
   const prototype = Object.getPrototypeOf(value)
   // Another class's instance, such as a buffer of what was sent or a socket, can hold anything
-  if (prototype !== null && prototype !== Object.prototype) return `[${value.constructor?.name ?? "Object"}]`
-  const copy: Record<string, unknown> = {}
+  if (prototype !== null && prototype !== Object.prototype) {
+    return `[${text(String(value.constructor?.name ?? "Object"), "strict")}]`
+  }
+  const keys = Object.keys(value)
+  const copy = {}
   seen.set(value, copy)
-  for (const [key, field] of Object.entries(value)) copy[text(key, "strict")] = redacted(field, seen)
+  for (const key of keys) {
+    define(copy, text(key, "strict"), guarded(() => redacted((value as Record<string, unknown>)[key], seen)), true)
+  }
   return copy
 }
 
 const redactedError = (value: Error, seen: Map<object, unknown>): Error => {
-  const copy = new Error(text(String(value.message), "strict"))
+  const shown = (read: () => unknown) => guarded(() => text(String(read()), "strict"))
+  const copy = new Error(shown(() => value.message))
   seen.set(value, copy)
-  const hidden = (key: string, field: unknown) =>
-    Object.defineProperty(copy, key, { value: field, configurable: true, enumerable: false, writable: true })
-  hidden("name", text(String(value.name), "strict"))
-  hidden("stack", text(String(value.stack ?? `${value.name}: ${value.message}`), "strict"))
-  if (value.cause !== undefined) hidden("cause", redacted(value.cause, seen))
-  if ("errors" in value) hidden("errors", redacted(value.errors, seen))
+  define(copy, "name", shown(() => value.name), false)
+  define(copy, "stack", shown(() => value.stack ?? `${value.name}: ${value.message}`), false)
+  for (const key of ["cause", "errors"] as const) {
+    const held = guarded(() => redacted((value as { readonly cause?: unknown; readonly errors?: unknown })[key], seen))
+    if (held !== undefined) define(copy, key, held, false)
+  }
   // Node's error for a URL that doesn't parse holds it, which `text` may not find as one
-  const unparsed = "code" in value && value.code === "ERR_INVALID_URL"
-  for (const [key, field] of Object.entries(value)) {
+  const unparsed = guarded(() => (value as { readonly code?: unknown }).code) === "ERR_INVALID_URL"
+  const keys = guarded(() => Object.keys(value))
+  for (const key of keys === unreadable ? [] : keys) {
     if (["message", "name", "stack", "cause", "errors"].includes(key)) continue
-    const shown = unparsed && (key === "input" || key === "base")
-      ? endpoint(String(field), "strict")
-      : redacted(field, seen)
-    Object.defineProperty(copy, key, { value: shown, configurable: true, enumerable: true, writable: true })
+    const field = guarded(() => {
+      const held = (value as unknown as Record<string, unknown>)[key]
+      return unparsed && (key === "input" || key === "base") ? endpoint(String(held), "strict") : redacted(held, seen)
+    })
+    define(copy, text(key, "strict"), field, true)
   }
   return copy
 }
