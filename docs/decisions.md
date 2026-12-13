@@ -2447,3 +2447,14 @@ Playwright's, the restore runs on failure too. It applies to every action that t
 `modifiers`, presses and hovers included, so the option means one thing everywhere. Rejected: additive modifiers,
 where a list only adds to what is held and `[]` means the same as leaving it out, which keeps a hold's key events to
 the ones asked for but leaves no plain gesture during a hold.
+
+## A text pattern tests the text as written; a string compares it collapsed
+
+Every text matcher, in `getByText`, `getByLabel`, the placeholder, alt, and title queries, a filter's `hasText` and
+`hasNotText`, `toHaveText`, and `toContainText`, with or without `useInnerText`, is handed the text, label, or
+attribute as written. A string compares with whitespace collapsed and trimmed on both sides, so markup's indentation
+and line breaks don't matter to it; a regular expression tests the text as it is. Playwright matches the same way, and
+a pattern is how an author asserts a line break, indentation, or repeated spaces. `readText` still returns the
+collapsed text, and accessible-name matchers still read accname's flat string, which is collapsed already. Rejected:
+collapsing for both, which kept one text for reads and every matcher but left no way to assert whitespace with a
+text matcher.
