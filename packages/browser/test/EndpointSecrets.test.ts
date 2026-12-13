@@ -11,6 +11,8 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
 import * as Socket from "effect/socket/Socket"
 import * as Tracer from "effect/Tracer"
+import * as net from "node:net"
+import { inspect } from "node:util"
 import * as Bidi from "../src/bidi/Bidi.ts"
 import type * as Browser from "../src/Browser.ts"
 import * as Chromium from "../src/chromium/Chromium.ts"
@@ -35,12 +37,15 @@ const withToken = (scheme: string) => `${scheme}://127.0.0.1:1/p?token=${token}`
 const exporting = () => {
   const spans: Array<{ readonly name: string; readonly attributes: Record<string, unknown>; readonly exit: string }> =
     []
+  /** What each failed request's error holds beneath it, with every field an exporter could reach. */
+  const causes: Array<unknown> = []
   const tracer = Tracer.make({
     span(options) {
       const span = new Tracer.NativeSpan(options)
       const end = span.end.bind(span)
       span.end = (endTime, exit) => {
         end(endTime, exit)
+        if (exit._tag === "Failure") causes.push((Cause.squash(exit.cause) as Error).cause)
         spans.push({
           name: span.name,
           attributes: Object.fromEntries(span.attributes),
@@ -50,7 +55,7 @@ const exporting = () => {
       return span
     }
   })
-  return { spans, tracer }
+  return { causes, spans, tracer }
 }
 
 const assertNoSecret = (shown: string) => {
@@ -97,34 +102,61 @@ const lookups = [
 ] as const
 
 describe("discovery failures below the top-level message", () => {
+  const locations: Readonly<Record<string, string>> = {
+    "malformed redirect": `http://user:${password}@host:invalid/?token=${token}`,
+    "malformed redirect with no scheme": `//user:${password}@host:invalid/?token=${token}`,
+    "redirect to userinfo with no scheme": `user:${password}@host/?token=${token}`
+  }
+  const beneath = (kind: string): unknown => {
+    const message = `Cannot reach ${withUserinfo("http")}`
+    switch (kind) {
+      case "an AggregateError's errors":
+        return new AggregateError([new Error(message), message], "")
+      case "a string cause":
+        return message
+      case "an object cause":
+        return { reason: message, tried: [{ url: withUserinfo("http") }, new URL(withUserinfo("http"))] }
+      case "an invalid URL's input":
+        // As `fetch` fails when a redirect it follows itself doesn't parse
+        return Object.assign(new TypeError("Invalid URL"), {
+          code: "ERR_INVALID_URL",
+          input: `//user:${password}@host:invalid/?token=${token}`
+        })
+      default:
+        return new Error(message)
+    }
+  }
+
   for (
     const kind of [
       "nested cause",
       "nested cause with a URL in the outer message",
       "stack only",
-      "malformed redirect"
+      "an AggregateError's errors",
+      "a string cause",
+      "an object cause",
+      "an invalid URL's input",
+      "malformed redirect",
+      "malformed redirect with no scheme",
+      "redirect to userinfo with no scheme"
     ] as const
   ) {
     for (const preset of ["strict", "local"] as const) {
       it.effect(`shows ${kind} as "${preset}" allows in request span exits`, () =>
         Effect.gen(function*() {
-          const { spans, tracer } = exporting()
+          const { causes, spans, tracer } = exporting()
           const requests: Array<string> = []
           const fetch: typeof globalThis.fetch = (input) => {
             requests.push(String(input))
-            if (kind === "malformed redirect") {
-              return Promise.resolve(
-                new Response(null, {
-                  status: 302,
-                  headers: { location: `http://user:${password}@host:invalid/?token=${token}` }
-                })
-              )
+            const location = locations[kind]
+            if (location !== undefined) {
+              return Promise.resolve(new Response(null, { status: 302, headers: { location } }))
             }
             const outer = new TypeError(
               kind === "nested cause with a URL in the outer message"
                 ? `fetch failed: ${String(input)}`
                 : "fetch failed",
-              { cause: new Error(`Cannot reach ${withUserinfo("http")}`) }
+              { cause: beneath(kind) }
             )
             if (kind === "stack only") {
               delete outer.cause
@@ -142,11 +174,52 @@ describe("discovery failures below the top-level message", () => {
           )
           assert.deepStrictEqual(requests, [`http://127.0.0.1:1/p/json/version?token=${token}`])
           const exits = spans.map((span) => span.exit).join("\n")
-          assert.include(exits, kind === "malformed redirect" ? "redirect" : "fetch failed")
-          if (preset === "strict") assertNoSecret(exits)
-          else assert.include(exits, token)
+          const shown = `${exits}\n${inspect(causes, { depth: null, showHidden: true })}`
+          assert.include(exits, locations[kind] === undefined ? "fetch failed" : "redirect")
+          if (preset === "strict") {
+            assertNoSecret(shown)
+            assertNoSecret(JSON.stringify(spans))
+          } else assert.include(shown, token)
         }))
     }
+  }
+})
+
+describe("a lookup through a proxy that fails", () => {
+  /** A proxy that answers each request with the request itself, which isn't HTTP, so Node's error carries its bytes. */
+  const echoing = Effect.acquireRelease(
+    Effect.callback<net.Server>((resume) => {
+      const server = net.createServer((socket) => {
+        socket.on("error", () => {})
+        socket.once("data", (data) => socket.end(data))
+      })
+      server.listen(0, "127.0.0.1", () => resume(Effect.succeed(server)))
+    }),
+    (server) => Effect.sync(() => void server.close())
+  )
+
+  for (const preset of ["strict", "local"] as const) {
+    it.live(`shows the request as "${preset}" allows`, () =>
+      Effect.gen(function*() {
+        const { port } = (yield* echoing).address() as net.AddressInfo
+        const { causes, spans, tracer } = exporting()
+        const env = { http_proxy: `http://proxy:${password}@127.0.0.1:${port}` }
+        const error = yield* Connect.chromiumWebSocket(withUserinfo("http"), undefined).pipe(
+          Effect.provide(ProxyHttpClient.layer),
+          Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+          Effect.withTracer(tracer),
+          Diagnostics.withPreset(preset),
+          Effect.flip
+        )
+        assert.include(error.message, `(proxy 127.0.0.1:${port})`)
+        const cause = causes.find((cause) => cause !== undefined) as { code: string; rawPacket: unknown }
+        assert.match(cause.code, /^HPE_/)
+        if (preset === "strict") {
+          assertNoSecret(error.message)
+          assertNoSecret(JSON.stringify(spans))
+          assert.strictEqual(cause.rawPacket, "[Buffer]")
+        } else assert.include(String(cause.rawPacket), token)
+      }))
   }
 })
 
