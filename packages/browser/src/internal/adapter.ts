@@ -1196,6 +1196,12 @@ export interface AdapterConnection {
    */
   readonly pauseScope: PauseScope
   /**
+   * Whether a request continued with new headers or a new body goes with the `Cookie` it had when it paused, which
+   * the adapter sends again. Elsewhere the browser attaches its store's as the request goes, so the paused request's
+   * isn't evidence of the one sent.
+   */
+  readonly continueKeepsCookie: boolean
+  /**
    * The focus a context Strider creates has when its options name none: `"emulated"` where the backend can open its
    * pages as tabs that keep rendering behind one another, `"system"` elsewhere.
    */

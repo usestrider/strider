@@ -222,7 +222,12 @@ const decideRequest = (
  * Records on the request's hop what a decision the browser took sent, when it continued the request with changes,
  * so what reads the request as sent, such as a HAR, sees them.
  */
-const continued = (fold: Fold.Fold, paused: Model.PausedRequestEvent, decision: Adapter.Decision) => {
+const continued = (
+  fold: Fold.Fold,
+  adapter: Adapter.AdapterConnection,
+  paused: Model.PausedRequestEvent,
+  decision: Adapter.Decision
+) => {
   if (paused.phase !== "request" || decision._tag !== "Continue" || Option.isNone(decision.overrides)) {
     return Effect.void
   }
@@ -231,7 +236,7 @@ const continued = (fold: Fold.Fold, paused: Model.PausedRequestEvent, decision: 
   return fold.continued(paused.request.hop, {
     url: (url ?? paused.request.url) as Url.Url,
     method: (method ?? paused.request.method) as Model.ContinuedRequest["method"],
-    headers: Option.fromUndefinedOr(sentHeaders(paused.request.headers, headers, body)),
+    headers: Option.fromUndefinedOr(sentHeaders(adapter, paused.request.headers, headers, body)),
     body: Option.fromUndefinedOr(body)
   })
 }
@@ -239,10 +244,11 @@ const continued = (fold: Fold.Fold, paused: Model.PausedRequestEvent, decision: 
 /**
  * The headers a continue with changes sent: the route's set, or the request's own where only its body changed. A
  * route's set has no `Content-Length`, which the adapter or the browser states: the new body's length where there is
- * one, and the request's own otherwise. Nor has it a `Cookie`: where the paused request has one, as on Firefox, the
- * adapter sends that one again, and elsewhere the browser adds its store's as the request goes.
+ * one, and the request's own otherwise. `Cookie` is the paused request's where the adapter sends that one again
+ * (`continueKeepsCookie`), and left out elsewhere, where only the browser's report says which one went.
  */
 const sentHeaders = (
+  adapter: Adapter.AdapterConnection,
   paused: Readonly<Record<string, unknown>>,
   given: Readonly<Record<string, string>> | undefined,
   body: Uint8Array | undefined
@@ -253,12 +259,13 @@ const sentHeaders = (
     name,
     Redacted.isRedacted(value) ? String(Redacted.value(value)) : String(value)
   ])
-  const cookie = given === undefined ? [] : own.filter(([name]) => name.toLowerCase() === "cookie")
+  const isCookie = (name: string) => name.toLowerCase() === "cookie"
+  const cookie = adapter.continueKeepsCookie ? own.filter(([name]) => isCookie(name)) : []
   const length = body === undefined
     ? own.filter(([name]) => isLength(name))
     : [["content-length", String(body.length)] as const]
   return Object.fromEntries([
-    ...(given === undefined ? own : Object.entries(given)).filter(([name]) => !isLength(name)),
+    ...(given === undefined ? own : Object.entries(given)).filter(([name]) => !isLength(name) && !isCookie(name)),
     ...cookie,
     ...length
   ])
@@ -289,7 +296,7 @@ const decideByRoutes = Effect.fnUntraced(function*(
     }
     if (answer._tag === "Decided") {
       const sent = yield* Effect.exit(adapter.resolve(obligation, answer.decision))
-      if (Exit.isSuccess(sent)) return yield* continued(fold, paused, answer.decision)
+      if (Exit.isSuccess(sent)) return yield* continued(fold, adapter, paused, answer.decision)
       // A request that ended has nothing left to decide; one the backend refused a decision for still waits for
       // one, so it gets the default
       const why = refused(sent)
@@ -310,7 +317,7 @@ const decideByRoutes = Effect.fnUntraced(function*(
     if (Result.isFailure(changed.decision)) why = Option.some(changed.decision.failure)
     else {
       const sent = yield* Effect.exit(adapter.resolve(obligation, changed.decision.success))
-      if (Exit.isSuccess(sent)) return yield* continued(fold, paused, changed.decision.success)
+      if (Exit.isSuccess(sent)) return yield* continued(fold, adapter, paused, changed.decision.success)
       why = refused(sent)
     }
     if (Option.isNone(why)) return

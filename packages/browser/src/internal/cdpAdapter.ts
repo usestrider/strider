@@ -452,6 +452,7 @@ export const connect: (
       info,
       capabilities: capabilitySet,
       pauseScope: options.ownership === "launched" ? "browser" : "related",
+      continueKeepsCookie: false,
       defaultFocus: "emulated",
       closing: Kit.closing(state),
       closeBrowser: () =>
