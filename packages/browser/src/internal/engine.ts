@@ -4088,7 +4088,8 @@ export function engine(render: (root: SnapNode) => string) {
           // end still counts, carried to the next round.
           const due = state.sampledAt + measureInterval - now()
           if (due > 0) await new Promise<void>((resume) => setTimer(() => resume(), Math.min(left, due)))
-          if (now() < state.sampledAt + measureInterval) return actionTimeout(request, state)
+          // A timer can fire a little before the time it was set for: wait out the rest, or end at the round's end
+          if (now() < state.sampledAt + measureInterval) continue
         } else {
           // A document that renders no frame, as an iframe out of view or a page in the background, still runs its
           // timers, which can move the element: a measure waits `measureInterval` for a frame at most, then samples
