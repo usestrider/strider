@@ -127,17 +127,20 @@ export const assertValueGaps = (rows: ReadonlyArray<GapRow>): void => {
     for (const gapId of row.gaps ?? []) {
       const gap = byId.get(gapId)
       assert.ok(
-        gap && gap.status === "missing" && gap.value !== undefined && gap.parent === row.id,
+        gap && (gap.status === "missing" || gap.status === "different") && gap.value !== undefined &&
+          gap.parent === row.id,
         `${row.id}: invalid linked value gap ${gapId}`
       )
       assert.deepEqual(gap.upstream, row.upstream, `${gapId}: wrong upstream owner`)
       assert.equal(gap.option, row.option, `${gapId}: wrong option owner`)
+      const entry = row.valueCoverage?.find((entry) => entry.gap === gapId)
+      assert.equal(entry?.status, gap.status, `${gapId}: status differs from its parent's`)
     }
     for (const entry of row.valueCoverage ?? []) {
-      if (entry.status !== "missing" || (row.status === "missing" && !entry.gap)) continue
+      if (!entry.gap && (entry.status === "has" || row.status === "missing")) continue
       assert.ok(
         entry.gap && row.gaps?.includes(entry.gap),
-        `${row.id}: missing value ${entry.value} must have a discoverable gap row`
+        `${row.id}: ${entry.status} value ${entry.value} must have a discoverable gap row`
       )
       assert.equal(byId.get(entry.gap)?.value, entry.value, `${row.id}: wrong value in gap row`)
     }

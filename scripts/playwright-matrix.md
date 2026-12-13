@@ -12,8 +12,9 @@ It isn't published: the data is committed in `scripts/playwright-matrix/`, and t
   name. IDs are permanent links: preserve them when changing descriptions or mappings. `has` needs public API
   evidence; `different` also needs an existing decision, a stable link to its specific paragraph and a verified quotation from that decision and its committed source revision; `missing` does not mean out of scope.
   A row compares the capability, not every overload, nested value or behavioral detail of two implementations.
-  `valueCoverage` accounts for finite upstream option values. Unsupported subsets have explicit missing rows linked
-  bidirectionally through `gaps`/`parent`; their `value` is included in search. Missing whole options already expose
+  `valueCoverage` accounts for finite upstream option values. An unsupported subset has an explicit row of its own, linked
+  bidirectionally through `gaps`/`parent`: `missing`, or `different` when a decision excludes it in favor of another
+  form. The parent's `valueCoverage` entry states the same status as that row. Its `value` is included in search. Missing whole options already expose
   their absent values and do not need a separate row for each. Preserve existing row IDs when adding value gaps.
 - `.data/playwright-matrix/browsers.json` records the current generated adapter tables. Each row's `capabilities` names requirements in these
   tables. `requirements` records explicit input/access constraints with source files and quotations; input can be
@@ -107,7 +108,7 @@ and the rendered page; completeness checks cannot determine whether the stated s
 
 Effect compositions cite the installed, version-pinned `effect` package source (currently Fiber.interrupt and Effect.sleep). The checker binds the module and export to that source URL, verifies the quotation, and hashes the installed source and package version. Review cancellation separately from deadlines: interruption is cooperative and cannot undo dispatched browser effects. Signal options inherit their implemented parent’s browser requirements; absent parents remain absent. Wait-state compositions use visibility/count expectations, with strictness, lazy identity and handle-return differences stated explicitly.
 
-`scopeDecisions` records accepted 1.0 exclusions and their affected missing rows; `selectorDecisions` separately records planned XPath/test-id work and excluded selector/readiness forms. Scope metadata never changes implementation status. A mixed selector gap may include planned, excluded and undecided subsets; review its values rather than treating the whole row as excluded.
+`scopeDecisions` records accepted 1.0 exclusions and their affected missing rows; `selectorDecisions` separately records excluded selector/readiness forms that have no counterpart, again with their missing rows. Scope metadata never changes implementation status, and the checker refuses a listed row that isn't `missing`. A form a decision in `docs/decisions.md` replaces with a typed one, such as Playwright's selector string, isn't listed there: its rows are `different` and cite that decision.
 
 ## Migrating feature branches
 
