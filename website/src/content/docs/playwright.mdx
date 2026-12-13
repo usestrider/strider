@@ -4,7 +4,7 @@ description: Moving from Playwright to Strider.
 order: 5
 ---
 
-A Playwright program translates almost line by line, except where a habit changes: reads don't wait for an
+A Playwright program translates almost line by line, except where a habit changes: locator reads don't wait for an
 element, a page closes with its scope, and `goto` returns before the load. Each section pairs Playwright's calls
 with Strider's.
 
@@ -52,7 +52,7 @@ const orderStatus = Effect.fn("orderStatus")(function*(orderId: string) {
 | `locator.getAttribute(name)`         | `locator.readAttribute(name)`, an `Option`                                                   |
 | `page.evaluate(fn)`                  | `page.evaluateInMainWorld(fn)`; `page.evaluate` runs in an isolated world, where the page's globals are invisible, and fails with `Unsupported` on WebKit |
 | `page.addStyleTag({ content })`      | [`page.addStyleTag({ source })`](/docs/events/style-tags), which returns a handle to the element, released with its scope |
-| `page.locator(selector)`             | `page.locator(css)`, CSS only: `text=` and `:has-text()` become `getByText` or `filter({ hasText })`, and `>>` a locator inside a locator |
+| `page.locator(selector)`             | `page.locator(css)`, CSS only: `text=` and `:has-text()` become `getByText` or `filter({ hasText })`, `:visible` becomes `filter({ visible: true })`, which also leaves out `opacity: 0`, `:nth-match()` becomes `nth`, which counts from 0, and `>>` a locator inside a locator. The layout pseudo-classes, such as `:right-of()` and `:near()`, have no equivalent |
 | `locator.waitFor()`                  | `locator.pipe(Expect.toBeVisible)`                                                           |
 | `locator.waitFor({ state: "hidden" })` | `locator.pipe(Expect.toBeHidden)`                                                          |
 | `expect(locator).toHaveText(text)`, and each matcher | [`locator.pipe(Expect.toHaveText(text))`](/docs/pages/expectations), and so on |
@@ -92,9 +92,10 @@ const openHelp = Effect.fn("openHelp")(function*(page: Page.Page) {
 Subscribe after the click and the wait times out with a hint: "waited for a popup; a popup came 12 ms before
 Popup.next subscribed; call Popup.next before the action that causes it".
 
-Playwright emulates focus for every page. Strider doesn't by default, so on Chromium the opener stops rendering
-once the popup opens, and actions on it time out until [`page.activate`](/docs/api/browser/Page#Page.activate).
-`Browser.newContext({ focus: "emulated" })` does as Playwright does, on Chromium and a WebKit Strider launches. WebKit doesn't say which
+Playwright emulates focus for every page. Strider does too on Chromium, by default, so the opener keeps rendering
+once the popup opens. A context made with `focus: "system"` keeps real focus instead, and there the opener stops
+rendering, and actions on it time out until [`page.activate`](/docs/api/browser/Page#Page.activate).
+`Browser.newContext({ focus: "emulated" })` emulates focus on a WebKit Strider launches too. WebKit doesn't say which
 page opened a popup, so there `Popup.next` fails with `Unsupported`:
 [wait for the context's new page](/docs/browsers/webkit#differences) instead.
 

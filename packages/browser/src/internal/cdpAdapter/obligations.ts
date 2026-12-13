@@ -398,9 +398,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Page.fileChooserOpened, (params, { state, target }) => {
       const frame = frameOf(state, params.frameId)
-      if (target === undefined || frame === undefined) return
+      // A picker no input element backs, such as showOpenFilePicker()'s, has no backendNodeId: nothing can
+      // set its files, and Chromium has already rejected the page's call with an AbortError, so it's no chooser
+      if (target === undefined || frame === undefined || params.backendNodeId === undefined) return
       const obligation = state.ids.obligation()
-      const backendNodeId = params.backendNodeId as number | undefined
+      const backendNodeId = params.backendNodeId as number
       state.obligations.set(obligation, {
         _tag: "FileChooser",
         id: obligation,
@@ -415,7 +417,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           _tag: "FileChooser",
           navigable: frame.id,
           multiple: params.mode === "selectMultiple",
-          element: backendNodeId === undefined || frame.document === undefined
+          element: frame.document === undefined
             ? Option.none()
             : Option.some({ document: frame.document.id, binding: String(backendNodeId) })
         }
@@ -605,9 +607,7 @@ export const resolve = Effect.fnUntraced(
       }
       case "FileChooser": {
         state.obligations.delete(id)
-        if (
-          decision._tag === "SetFiles" && obligation.backendNodeId !== undefined && obligation.document !== undefined
-        ) {
+        if (decision._tag === "SetFiles" && obligation.document !== undefined) {
           yield* Input.setFileInputFiles(state, obligation.document, obligation.backendNodeId, decision.files)
         }
         yield* state.buffer.run(() =>

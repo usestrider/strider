@@ -18,6 +18,7 @@ import type * as Dialog from "../../Dialog.ts"
 import type * as Download from "../../Download.ts"
 import type * as NetworkConnection from "../../NetworkConnection.ts"
 import type * as NetworkRequest from "../../NetworkRequest.ts"
+import type * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import type * as UserContext from "../../UserContext.ts"
 import type * as Adapter from "../adapter.ts"
@@ -26,6 +27,7 @@ import * as Declarations from "../declarations.ts"
 import * as Groups from "../objectGroups.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import type * as Sizes from "../requestSizes.ts"
+import type * as Timing from "../requestTiming.ts"
 import * as Retired from "../retired.ts"
 import * as WorldNames from "../worldNames.ts"
 
@@ -37,16 +39,16 @@ export type ContextGate = (
   page: PageEntry | undefined,
   waiting: boolean,
   adopted: boolean
-) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | import("../../protocol/Protocol.ts").ProtocolError>
+) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | Protocol.ProtocolError>
 export type WorkerGate = (
   state: State,
   target: TargetEntry,
   waiting: boolean
-) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | import("../../protocol/Protocol.ts").ProtocolError>
+) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | Protocol.ProtocolError>
 
 export class ContextEntry {
-  declare requestSizes?: Map<string, import("../requestSizes.ts").Collector> | undefined
-  declare requestTiming?: Map<string, import("../requestTiming.ts").Collector> | undefined
+  declare requestSizes?: Map<string, Sizes.Collector> | undefined
+  declare requestTiming?: Map<string, Timing.Collector> | undefined
   declare proxy?: Adapter.ProxyOptions | undefined
   declare readonly id: UserContext.Id
   /** CDP's id; the default context's too, once a page in it reports it. */
@@ -149,7 +151,7 @@ export interface TargetEntry {
   cacheConfirmation?:
     | {
       readonly disabled: boolean
-      readonly fiber: Fiber.Fiber<void, import("../../protocol/Protocol.ts").ProtocolError>
+      readonly fiber: Fiber.Fiber<void, Protocol.ProtocolError>
     }
     | undefined
   /** Each init script bundle's identifier in Chromium, by its key, written under `scriptLock`. */
@@ -319,7 +321,13 @@ export const dropPending = (state: State, key: string, targetClosed = false) => 
 
 export interface RequestEntry {
   readonly id: NetworkRequest.Id
-  readonly target: TargetEntry
+  /**
+   * The target whose session answers for the request's body: the one that sent it or, for a frame's document
+   * request, the target that owns the frame now (`handOver`): the out-of-process frame's own once it attaches, and
+   * the parent's again if it rejoins the parent's process. Events of the request on a session it moved from still
+   * find it until it ends (`RequestTable`).
+   */
+  target: TargetEntry
   readonly requestId: string
   redirects: number
   hop: NetworkRequest.HopId
@@ -431,7 +439,7 @@ export type ObligationEntry =
     readonly id: Adapter.ObligationId
     readonly target: TargetEntry
     readonly document: DocumentEntry | undefined
-    readonly backendNodeId: number | undefined
+    readonly backendNodeId: number
   }
 
 export interface DownloadEntry {
@@ -507,7 +515,7 @@ export interface State extends Kit.Ending {
   readonly realmsByContext: Map<string, RealmEntry>
   readonly realmsByUnique: Map<string, RealmEntry>
   readonly navigations: Map<string, NavigationEntry>
-  readonly requests: Map<string, RequestEntry>
+  readonly requests: RequestTable
   readonly hops: Map<NetworkRequest.HopId, RequestEntry>
   /** The requests whose response is held (`RequestEntry.held`), which `releaseHeld` reports when its wait ends. */
   readonly held: Set<RequestEntry>
@@ -517,6 +525,8 @@ export interface State extends Kit.Ending {
   readonly pendingAttribution: Map<string, Attribution>
   /** How many bodies each session is streaming, whose `Network.dataReceived` events are kept for them. */
   readonly streaming: Map<ProtocolClient.Session, number>
+  /** Commits a frame's document body stream waits for, by loader id, until the document commits or its request ends. */
+  readonly commits: Map<string, Deferred.Deferred<void>>
   /**
    * The pages whose response bodies a collection streams, and the contexts whose service and shared workers' it
    * does, whose `Network.dataReceived` events are counted (`streamOwner`).
@@ -598,7 +608,7 @@ export const make = (options: {
   readonly root: () => ProtocolClient.Session
   readonly release: (state: State, request: RequestEntry) => void
 }): State => {
-  const requests = new Map<string, RequestEntry>()
+  const requests = new RequestTable()
   const hops = new Map<NetworkRequest.HopId, RequestEntry>()
   const state: State = {
     handlers: options.handlers,
@@ -640,6 +650,7 @@ export const make = (options: {
     }),
     pendingAttribution: new Map(),
     streaming: new Map(),
+    commits: new Map(),
     bodyStreams: new Set(),
     credentialsAttempted: new Map(),
     earlyHeaders: new Map(),
@@ -695,6 +706,57 @@ export const dispatchContext = (state: State, target: TargetEntry | undefined): 
 export const contextKey = (target: TargetEntry, contextId: number) => `${target.session.key ?? ""}|${contextId}`
 
 export const requestKey = (target: TargetEntry, requestId: string) => `${target.session.key ?? ""}|${requestId}`
+
+/**
+ * The adapter's requests by key (`requestKey`). A request moved to another session (`move`) keeps the keys it had
+ * as aliases, so an event of its on a session it left still finds it: Chromium can report a frame's document
+ * request on the parent's session after handing it to the frame's own, as a load the frame's removal aborted. An
+ * alias answers while the request is in the table under its key, and goes with it. Iterating the table visits each
+ * request once, under its key.
+ */
+export class RequestTable extends Map<string, RequestEntry> {
+  readonly #aliases = new Map<string, RequestEntry>()
+
+  override get(key: string): RequestEntry | undefined {
+    const own = super.get(key)
+    if (own !== undefined) return own
+    const aliased = this.#aliases.get(key)
+    if (aliased === undefined) return undefined
+    if (super.get(requestKey(aliased.target, aliased.requestId)) === aliased) return aliased
+    this.#aliases.delete(key)
+    return undefined
+  }
+
+  override has(key: string): boolean {
+    return this.get(key) !== undefined
+  }
+
+  /** Forgets a request by its key or an alias, with every alias it has. */
+  override delete(key: string): boolean {
+    const request = this.get(key)
+    if (request === undefined) return false
+    super.delete(requestKey(request.target, request.requestId))
+    for (const [alias, each] of this.#aliases) {
+      if (each === request) this.#aliases.delete(alias)
+    }
+    return true
+  }
+
+  override clear(): void {
+    super.clear()
+    this.#aliases.clear()
+  }
+
+  /** Moves a request to `target`'s session; the key it had stays an alias of it. */
+  move(request: RequestEntry, target: TargetEntry): void {
+    const from = requestKey(request.target, request.requestId)
+    super.delete(from)
+    request.target = target
+    super.set(requestKey(target, request.requestId), request)
+    this.#aliases.delete(requestKey(target, request.requestId))
+    this.#aliases.set(from, request)
+  }
+}
 
 /**
  * What a request's `Network` id is unique within for credentials: its page, whose own and whose dedicated

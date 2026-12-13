@@ -208,6 +208,13 @@ const TimeoutTypeId = "~@usestrider/browser/Deadline/Timeout"
  * message ends with the hint when there is one, so the failure says what the operation waited on wherever it's
  * printed.
  *
+ * `url` is the URL the operation was asked to load, such as `Page.goto`'s, and `None` for an operation that loads
+ * none. A `Timeout` constructed without it, or decoded from data without it, such as one an earlier release
+ * serialized, has `None` too. It is shown as `Diagnostics.CurrentPreset` shows URLs when the operation starts: under
+ * the default, `"strict"`, without credentials or fragment and with each query value `REDACTED`; under `"local"`,
+ * whole. The message names it after the phase, as in `Page.goto timed out while dispatchedUnconfirmed, navigating to
+ * "https://shop.example.com/cart?session=REDACTED"`.
+ *
  * **Example** (Recovering when a click may have happened)
  *
  * ```ts import.meta.vitest
@@ -243,11 +250,22 @@ export class Timeout extends Schema.TaggedError<Timeout>(TimeoutTypeId)("Timeout
   last: Schema.Option(Diagnostics.ObservedValue),
   history: Schema.Array(Diagnostics.ObservedValue),
   hint: Schema.Option(Schema.String),
+  /**
+   * The URL the operation was asked to load, as the diagnostics preset showed it when the operation started.
+   * Construction and decoding supply `None` when it is omitted.
+   *
+   * @default Option.none()
+   */
+  url: Schema.Option(Schema.String).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(Option.none())),
+    Schema.withConstructorDefault(Effect.succeed(Option.none()))
+  ),
   diagnostics: Diagnostics.Diagnostics
 }) {
   readonly [TimeoutTypeId] = TimeoutTypeId
   override get message(): string {
-    const base = `${this.operation} timed out while ${this.phase}`
+    const phase = `${this.operation} timed out while ${this.phase}`
+    const base = Option.isSome(this.url) ? `${phase}, navigating to "${this.url.value}"` : phase
     return Option.isSome(this.hint) ? `${base}: ${this.hint.value}` : base
   }
 }

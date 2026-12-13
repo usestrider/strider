@@ -1,6 +1,6 @@
 /** A page awaiting its scripts-off confirmation must not escape through another event channel. */
 import { assert, it } from "@effect/vitest"
-import { Download, Page, Popup, Target, Url, UserContext } from "@usestrider/browser"
+import { Download, type Page, Popup, type Target, type Url, type UserContext } from "@usestrider/browser"
 import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"

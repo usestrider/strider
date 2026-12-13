@@ -100,7 +100,7 @@ export const capabilities = (
         "a loopback proxy per context for HTTPS and WebSocket over TLS; not with proxy or a reclaimable context"
       ]),
       entry("userContexts.proxy", "supported", [
-        "http, https and socks5 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback stays direct, link-local goes through the proxy"
+        "http, https and socks5 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback and link-local go through the proxy"
       ]),
       entry("userContexts.proxy.socks4", "unsupported", ["Chromium's SOCKS4 resolves names locally, not at the proxy"]),
       entry("userContexts.proxy.https", "supported", ["the proxy's certificate must be one the browser trusts"]),
@@ -169,6 +169,7 @@ export const capabilities = (
         "opaque partition reachability across surviving descendants and workers is not established; replacement conservatively refuses for the context lifetime"
       ]),
       entry("storageState.partitioned", "supported"),
+      entry("storageState.partitioned.crossSiteAncestor", "supported"),
       entry("popups.opener", "supported"),
       entry("network.responseBody.terminalRedirect", "supported"),
       entry("network.responseBody.textBytes", "supported"),
@@ -451,6 +452,8 @@ export const connect: (
       info,
       capabilities: capabilitySet,
       pauseScope: options.ownership === "launched" ? "browser" : "related",
+      continueKeepsCookie: false,
+      defaultFocus: "emulated",
       closing: Kit.closing(state),
       closeBrowser: () =>
         Kit.closeBrowser(

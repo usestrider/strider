@@ -213,6 +213,10 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
                 )
               } else assert.deepStrictEqual(sizes.responseBodySize, Option.none())
               if (yield* supports("network.sizes.request")) {
+                assert.isTrue(Option.isSome(sizes.requestHeadersSize), path)
+              } else assert.deepStrictEqual(sizes.requestHeadersSize, Option.none())
+              // Firefox counts a request's headers but not its body
+              if (yield* fullySupports("network.sizes.request")) {
                 assert.deepStrictEqual(sizes.requestBodySize, Option.some(path === "/fixed" ? 3 : 0))
               } else assert.deepStrictEqual(sizes.requestBodySize, Option.none())
             }
@@ -243,8 +247,9 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
               yield* har.exportHar(out)
             }))
             const entries: ReadonlyArray<{
-              readonly request: { readonly url: string }
+              readonly request: { readonly url: string; readonly headersSize: number }
               readonly response: {
+                readonly headersSize: number
                 readonly bodySize: number
                 readonly _transferSize: number
                 readonly content: { readonly size: number; readonly compression?: number }
@@ -259,6 +264,21 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
               assert.strictEqual(bodySize, Option.getOrElse(counted.responseBodySize, () => -1), path)
               assert.strictEqual(bodySize, (yield* bodyCounted(path)) ? entity[path]! : -1, path)
               assert.strictEqual(_transferSize, Option.getOrElse(counted.responseTransferSize, () => -1), path)
+              // The header blocks as the backend counted them on the wire, or -1 where it doesn't
+              assert.strictEqual(
+                entry.request.headersSize,
+                Option.getOrElse(counted.requestHeadersSize, () => -1),
+                `${path} request`
+              )
+              assert.strictEqual(
+                entry.response.headersSize,
+                Option.getOrElse(counted.responseHeadersSize, () => -1),
+                `${path} response`
+              )
+              // Every backend counts a response's headers over this server's HTTP/1.1
+              if (yield* supports("network.sizes.responseHeaders")) {
+                assert.isAbove(entry.response.headersSize, 0, `${path} response`)
+              }
               // Stock WebKit keeps no content for an empty response, so the HAR has no body to measure
               if (entity[path]! === 0) assert.include([0, -1], content.size, path)
               else assert.strictEqual(content.size, text.length, path)
@@ -311,8 +331,11 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
             const context = yield* Browser.newContext({ requestSizes: true })
             const page = yield* context.newPage
             yield* page.goto(served.origin, { waitUntil: "load" })
+            const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-har-failed-sizes-"))
+            yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true })))
+            const har = yield* Har.record(page, { content: "omit" })
             for (const failed of [false, true]) {
-              const path = failed ? "/broken" : "/redirect"
+              const requestPath = failed ? "/broken" : "/redirect"
               const sent = yield* NetworkRequest.next(page, { url: served.origin + (failed ? "/broken" : "/stream") })
               const first = failed ? undefined : yield* NetworkRequest.next(page, { url: served.origin + "/redirect" })
               const headers = yield* NetworkResponse.next(page, {
@@ -320,7 +343,7 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
               })
               const fetched = yield* page.evaluateInMainWorld(
                 (path) => fetch(path).then((r) => r.text()).catch(() => "failed"),
-                path
+                requestPath
               ).pipe(Effect.forkScoped)
               const original = yield* sent
               yield* headers
@@ -334,6 +357,22 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
               if (failed) {
                 assert.deepStrictEqual(after.responseTransferSize, Option.none())
                 assert.deepStrictEqual(after.responseBodyDecodedSize, Option.none())
+                const out = path.join(directory, "failed.har")
+                yield* har.exportHar(out)
+                const entries: ReadonlyArray<{
+                  readonly request: { readonly url: string; readonly headersSize: number }
+                  readonly response: { readonly headersSize: number }
+                }> = JSON.parse(fs.readFileSync(out, "utf8")).log.entries
+                const entry = entries.find((entry) => entry.request.url === served.origin + "/broken")
+                assert(entry !== undefined)
+                assert.deepStrictEqual(
+                  [entry.request.headersSize, entry.response.headersSize],
+                  [
+                    Option.getOrElse(after.requestHeadersSize, () => -1),
+                    Option.getOrElse(after.responseHeadersSize, () => -1)
+                  ],
+                  "failed hop retains native request and response header evidence"
+                )
               } else {
                 assert.isTrue(Option.isSome(after.responseTransferSize))
                 const earlier = yield* NetworkRequest.sizes(page, yield* first!)

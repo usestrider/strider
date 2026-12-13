@@ -7,7 +7,6 @@
 import { dual } from "effect/Function"
 import type { Pipeable } from "effect/Pipeable"
 import * as Predicate from "effect/Predicate"
-import type * as P from "effect/Predicate"
 import * as ConditionImpl from "./internal/condition.ts"
 
 const TypeId = ConditionImpl.TypeId
@@ -52,7 +51,7 @@ export const isCondition = (u: unknown): u is Condition<never> => Predicate.hasP
  * @category constructors
  * @since 0.1.0
  */
-export const make = <A>(description: string, predicate: P.Predicate<A>): Condition<A> =>
+export const make = <A>(description: string, predicate: Predicate.Predicate<A>): Condition<A> =>
   ConditionImpl.make(description, predicate)
 
 /**

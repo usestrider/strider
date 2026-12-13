@@ -220,3 +220,13 @@ export const answersAlertInSameProcessPopup: Readonly<Record<"Chromium" | "Firef
   Firefox: true,
   WebKit: false
 }
+
+/**
+ * Whether an option inside a listbox select (`size` above 1) is visible, so an action can click it: stock WebKit
+ * gives such an option no box of its own, so it is never visible there.
+ */
+export const listboxOptionsVisible: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
+}
