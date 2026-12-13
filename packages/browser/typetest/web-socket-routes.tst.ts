@@ -1,5 +1,5 @@
-import { Deadline, Page, Target, UserContext, WebSocketRoute } from "@usestrider/browser"
-import { Effect, Scope } from "effect"
+import type { Deadline, Page, Target, UserContext, WebSocketRoute } from "@usestrider/browser"
+import { Effect, type Scope } from "effect"
 import { expect, it } from "tstyche"
 
 declare const context: UserContext.UserContext

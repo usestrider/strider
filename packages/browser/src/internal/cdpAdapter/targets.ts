@@ -38,7 +38,9 @@ import { releaseHeld } from "./responses.ts"
 import {
   closingReason,
   ContextEntry,
+  type ContextGate,
   credentialsScope,
+  type DispatchContext,
   dispatchContext,
   dropPending,
   type Event,
@@ -47,7 +49,8 @@ import {
   pageless,
   placement,
   type State,
-  type TargetEntry
+  type TargetEntry,
+  type WorkerGate
 } from "./state.ts"
 import { addFrame, commit, contextFor, endNavigation, endPage, newFrame, removeRealm } from "./tree.ts"
 
@@ -75,7 +78,7 @@ const newTarget = (
   frame: FrameEntry | undefined
 ): TargetEntry => {
   const target: TargetEntry = {
-    event: undefined as unknown as import("./state.ts").DispatchContext,
+    event: undefined as unknown as DispatchContext,
     kind,
     targetId: info.targetId,
     session,
@@ -572,7 +575,7 @@ ContextEntry.prototype.workerGate = workerGate
 // capture script are part of the staged setup, so a page that opens with no URL, such as a popup, gets them with its
 // routes, headers and overrides before its one resume. Its first navigation is then intercepted like any other.
 // Bridge calls that arrived before their realm was known are delivered once the snapshot is installed.
-export const webSocketGate: import("./state.ts").ContextGate = Effect.fnUntraced(
+export const webSocketGate: ContextGate = Effect.fnUntraced(
   function*(state, target, page, waiting, adopted) {
     const synced = yield* gate(state, target, page, waiting, adopted)
     return {
@@ -585,7 +588,7 @@ export const webSocketGate: import("./state.ts").ContextGate = Effect.fnUntraced
   }
 )
 
-export const webSocketWorkerGate: import("./state.ts").WorkerGate = Effect.fnUntraced(
+export const webSocketWorkerGate: WorkerGate = Effect.fnUntraced(
   function*(state, target, waiting) {
     const bindings = yield* HostBridge.prepare(state, target, undefined, false)
     const results = yield* Effect.all([

@@ -88,13 +88,13 @@ const sending = <E>(
             if (Deadline.isTimeout(error) || (error.reason._tag !== "Gone" && error.unsent !== true)) {
               Input.uncertain(state, `${operation}: ${error.message}`, events as ReadonlyArray<Adapter.InputEvent>)
             }
-          })
+          }).pipe(Effect.andThen(restoring(owner, events as ReadonlyArray<Adapter.InputEvent>)))
         ),
         // Cut short, by a deadline or a dialog, it may still have pressed something
         Effect.onInterrupt(() =>
           Effect.sync(() =>
             Input.uncertain(state, `${operation}: interrupted`, events as ReadonlyArray<Adapter.InputEvent>)
-          )
+          ).pipe(Effect.andThen(restoring(owner, events as ReadonlyArray<Adapter.InputEvent>)))
         ),
         Effect.catch((error) => {
           const mapped = Operation.fromAdapter(error, id, owner.runtime.backend)
@@ -111,6 +111,14 @@ const sending = <E>(
         ))
     )
   }).pipe(Operation.named(operation, { attributes: { "browser.page.id": owner.page.id } }))
+
+/** Starts pressing again at once the held keys a failed gesture lifted, with what else the page is owed. */
+export const restoring = (owner: Owner, events: ReadonlyArray<Adapter.InputEvent>) =>
+  Input.restore(
+    owner.page.inputState,
+    events,
+    (owed) => owner.runtime.model.adapter.dispatchInput(owner.page.id, owed)
+  )
 
 /** Fails with `Unsupported`, before anything is sent, for a side button the backend can't deliver. */
 const sideButton = Effect.fnUntraced(function*(owner: Owner, operation: string, button: Mouse.Button | undefined) {
@@ -135,17 +143,8 @@ const unsupported = (owner: Owner, capability: string) =>
   })
 
 /**
- * The keys a gesture holds before its key: those held already, and the modifiers it presses around the key, which
- * are the left-hand keys, pressed only where no key of that modifier is held.
- */
-const gestureHolds = (state: Input.State, wanted: ReadonlyArray<Keyboard.Modifier>): ReadonlyArray<Keys.Definition> => [
-  ...state.keys,
-  ...wanted.filter((modifier) => !state.keys.some((held) => held.key === modifier)).map(Keys.modifier)
-]
-
-/**
  * What refuses a key the backend can't send as asked, read from its capability table before the input permit and
- * applied to the input state under it, with the modifiers held and asked for:
+ * applied to the input state under it, with the modifiers the gesture holds:
  *
  * - a code naming a layout's place where a US keyboard types its character, with Shift or not, on another key, on
  *   a backend that sends characters rather than places, which would type it at its US place (`input.keyboardLayout`);
@@ -164,9 +163,9 @@ export const keyRefusal = (owner: Owner) =>
       state: Input.State,
       key: string,
       layout: Keyboard.Layout,
-      wanted: ReadonlyArray<Keyboard.Modifier> = []
+      wanted?: ReadonlyArray<Keyboard.Modifier> | undefined
     ): Reason.Unsupported | undefined => {
-      const shift = Input.modifiers(state, wanted).shift
+      const shift = Input.gestureModifiers(state, wanted).shift
       if (
         layoutEntry !== undefined && layoutEntry.status !== "supported" && Keys.placedOffUs(key, layout, shift)
       ) {
@@ -178,7 +177,7 @@ export const keyRefusal = (owner: Owner) =>
       const definition = Keys.definition(key, layout)
       if (
         sidesEntry !== undefined && sidesEntry.status === "unsupported" && definition !== undefined &&
-        Keys.otherSideHeld(gestureHolds(state, wanted), definition)
+        Keys.otherSideHeld(Input.gestureKeys(state, wanted), definition)
       ) {
         return refusal(
           "input.modifierSides",
@@ -197,26 +196,33 @@ const releasing = (
   forget: (state: Input.State) => void
 ) => {
   let released = false
+  // A failed gesture's restore still in flight goes first, so the release follows the keys it presses again. Only
+  // once the input is forgotten is it released: a call interrupted before then, while it waits, leaves the release to
+  // the next call, such as its scope's finalizer, and one past it runs to the end.
   const release = Effect.suspend(() => {
     if (released) return Effect.void
-    released = true
-    return owner.page.input.withPermit(Effect.suspend(() => {
-      const state = owner.page.inputState
-      const sent = events(state)
-      forget(state)
-      return owner.runtime.model.adapter.dispatchInput(owner.page.id, sent).pipe(
-        Effect.catch((error) =>
-          Effect.sync(() => {
-            // A page that is gone took its input with it
-            if (Deadline.isTimeout(error) || error.reason._tag !== "Gone") {
-              state.broken = Option.some({ description: `${describe}: ${error.message}`, release: sent })
-            }
-          })
-        ),
-        // A release is cleanup, which no operation's deadline ends
-        Operation.detached
-      )
-    }))
+    return owner.page.input.withPermit(Effect.andThen(
+      Input.settle(owner.page.inputState),
+      Effect.uninterruptible(Effect.suspend(() => {
+        if (released) return Effect.void
+        released = true
+        const state = owner.page.inputState
+        const sent = events(state)
+        forget(state)
+        return owner.runtime.model.adapter.dispatchInput(owner.page.id, sent).pipe(
+          Effect.catch((error) =>
+            Effect.sync(() => {
+              // A page that is gone took its input with it
+              if (Deadline.isTimeout(error) || error.reason._tag !== "Gone") {
+                Input.owe(state, `${describe}: ${error.message}`, Input.owing(sent))
+              }
+            })
+          ),
+          // A release is cleanup, which no operation's deadline ends
+          Operation.detached
+        )
+      }))
+    ))
   })
   return release
 }
@@ -251,7 +257,7 @@ export const keyboard = (owner: Owner): Keyboard.Keyboard => ({
   press: Effect.fnUntraced(function*(key: Keyboard.Key | string, options?: Keyboard.PressOptions) {
     const layout = layoutOf(owner.runtime, owner.page)
     const refused = yield* keyRefusal(owner)
-    const wanted = options?.modifiers ?? []
+    const wanted = options?.modifiers
     yield* sending(
       owner,
       "Keyboard.press",
@@ -309,6 +315,8 @@ export const keyboard = (owner: Owner): Keyboard.Keyboard => ({
     const release = releasing(owner, `the ${key} key`, (state) => [Input.keyUp(state, definition)], (state) => {
       const index = state.keys.indexOf(definition)
       if (index >= 0) state.keys.splice(index, 1)
+      // A failed gesture that lifted the key owes pressing it again, which would now leave it down
+      if (!state.keys.some((held) => held.code === definition.code)) Input.released(state, definition)
     })
     yield* Effect.addFinalizer(() => release)
     return { release } satisfies Keyboard.HeldKey
@@ -328,7 +336,7 @@ export const mouse = (owner: Owner): Mouse.Mouse => ({
       }
     ),
   click: Effect.fnUntraced(function*(at: Mouse.Point, options?: Mouse.ClickOptions) {
-    const modifiers = options?.modifiers ?? []
+    const modifiers = options?.modifiers
     if (Input.anyModifier(owner.page.inputState, modifiers)) {
       const missing = yield* unsupported(owner, "input.pointerModifiers")
       if (Option.isSome(missing)) {

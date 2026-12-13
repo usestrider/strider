@@ -2913,6 +2913,27 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "hovers a disabled button and a span inside one without waiting for enabled",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // Browsers may not deliver mouse events to a disabled control, so the hover is read from its wrapper
+            const { url } = yield* fixture(() =>
+              `<div id="a"><button disabled>Plain</button></div>` +
+              `<div id="b"><button disabled><span>Inner</span></button></div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            // The browser updates :hover after the move, so the expectations wait for it
+            yield* page.getByRole("button", { name: "Plain" }).hover().pipe(Deadline.within("1 second"))
+            yield* page.locator("#a:hover").pipe(Expect.toBeVisible, Deadline.within("1 second"))
+            yield* page.getByText("Inner").hover().pipe(Deadline.within("1 second"))
+            yield* page.locator("#b:hover").pipe(Expect.toBeVisible, Deadline.within("1 second"))
+            yield* page.locator("#a:hover").pipe(Expect.toHaveCount(0), Deadline.within("1 second"))
+          })),
+        timeout
+      )
+
+      it.effect(
         "refuses a pointer-events none element outside any button or link",
         () =>
           Effect.scoped(Effect.gen(function*() {
@@ -5230,6 +5251,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               // Exercise the production watch with overlapping waits, independently of the locator input permit.
               // Completion still comes from Chromium's native events, not synthetic events or timers.
               yield* page.evaluate((source) => {
+                // oxlint-disable-next-line eslint/no-eval -- installs the helper script under test in the page
                 globalThis.eval(source)
                 const watch = Reflect.get(globalThis, "__striderFolderWatch") as (input: Element) => Promise<void>
                 const root = document.getElementById("host")!.shadowRoot!
@@ -5298,6 +5320,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               yield* page.goto(url, { waitUntil: "load" })
               // The input's own root is open; its closed ancestor hides it from the window's event path.
               yield* page.evaluate((source) => {
+                // oxlint-disable-next-line eslint/no-eval -- installs the helper script under test in the page
                 globalThis.eval(source)
                 const outer = document.getElementById("host")!.attachShadow({ mode: "closed" })
                 const host = outer.appendChild(document.createElement("div"))
@@ -6487,6 +6510,34 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             }
           }))
         }), timeout)
+
+      it.effect(
+        "clicks with exactly the modifiers given while a modifier is held, then carries it again",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="m" onclick="${say("'shift ' + event.shiftKey")}">Modified</button>${out}`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.keyboard.hold("Shift")
+              // An empty list lifts the held Shift for the click, on every backend
+              yield* page.locator("#m").click({ modifiers: [] })
+              yield* page.getByText("shift false").pipe(Expect.toBeVisible)
+              const plain = page.locator("#m").click()
+              if (!(yield* supports("input.pointerModifiers"))) {
+                const error = yield* Effect.flip(plain)
+                assert(Locator.isLocatorError(error) && error.reason._tag === "Unsupported", String(error))
+                assert.strictEqual(error.reason.capability, "input.pointerModifiers")
+              } else {
+                yield* plain
+                yield* page.getByText("shift true").pipe(Expect.toBeVisible)
+              }
+            }))
+          }),
+        timeout
+      )
 
       it.effect(
         "taps with one identifier for a first touch, 0 where the backend names it",

@@ -2,8 +2,8 @@
  * BiDi's values as L1's, and L1's as BiDi's: resource types, headers and bytes, keys and buttons, URL patterns,
  * and Firefox's error pages.
  */
-import * as Effect from "effect/Effect"
-import * as Headers from "effect/http/Headers"
+import type * as Effect from "effect/Effect"
+import type * as Headers from "effect/http/Headers"
 import type * as Network from "../../bidi-protocol/Network.ts"
 import type * as NetworkRequest from "../../NetworkRequest.ts"
 import type * as Adapter from "../adapter.ts"

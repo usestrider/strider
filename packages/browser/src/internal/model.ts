@@ -42,6 +42,7 @@ import * as Kit from "./adapterKit.ts"
 import * as BoundedAdapter from "./boundedAdapter.ts"
 import * as ConsoleArguments from "./consoleArguments.ts"
 import type * as Events from "./events.ts"
+import type * as Execution from "./execution.ts"
 import * as Fold from "./fold.ts"
 import type * as Input from "./input.ts"
 import * as Obligations from "./obligations.ts"
@@ -435,7 +436,7 @@ export interface PageState {
 }
 
 export interface PageEntry {
-  execution: import("./execution.ts").Dispatch
+  execution: Execution.Dispatch
   readonly id: Target.NavigableId
   /** Fixed: a page never changes context. */
   readonly context: UserContext.Id

@@ -17,7 +17,7 @@ import type * as Model from "../../src/internal/model.ts"
 import type * as Runtime from "../../src/internal/runtime.ts"
 import * as Trace from "../../src/internal/trace.ts"
 import * as Video from "../../src/internal/video.ts"
-import * as Target from "../../src/Target.ts"
+import type * as Target from "../../src/Target.ts"
 
 vi.mock("../../src/internal/capabilities.ts", () => ({ acquire: vi.fn() }))
 

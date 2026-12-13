@@ -1,5 +1,5 @@
 import { assert, it } from "@effect/vitest"
-import { Browser, Deadline, Target, WebSocketRoute } from "@usestrider/browser"
+import { Browser, Deadline, Target, type WebSocketRoute } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -118,7 +118,7 @@ it.effect("rejects a queued constructor after its realm destruction has complete
         bridge.ended(realm)
         // The fault consumer is serial: reaching the following faultRealm
         // command proves the preceding destroyed event has finished.
-        yield* bridge.captured(faultSentinel, "sentinel" as import("../src/internal/adapter.ts").HandleId)
+        yield* bridge.captured(faultSentinel, "sentinel" as Adapter.HandleId)
         bridge.failed(faultSentinel)
         yield* Deferred.await(faultsFinished)
         yield* Deferred.succeed(fetchRelease, undefined)

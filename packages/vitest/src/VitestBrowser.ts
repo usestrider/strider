@@ -8,7 +8,7 @@
  */
 import * as Browser from "@usestrider/browser/Browser"
 import type * as FilePath from "@usestrider/browser/FilePath"
-import { TestRun } from "@usestrider/browser/test"
+import * as TestRun from "@usestrider/browser/test/TestRun"
 import * as Trace from "@usestrider/browser/Trace"
 import type * as UserContext from "@usestrider/browser/UserContext"
 import * as Cause from "effect/Cause"

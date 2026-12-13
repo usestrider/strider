@@ -699,9 +699,9 @@ describe("CDP combined locale and user-agent declarations", () => {
               const sessionId = timing === "new targets" ? `S${target}` : "S1"
               observed.push({
                 step,
-                params: commands.filter((command) =>
+                params: commands.findLast((command) =>
                   command.sessionId === sessionId && command.method === "Emulation.setUserAgentOverride"
-                ).at(-1)?.params
+                )?.params
               })
               expected.push({
                 step,
@@ -1131,7 +1131,7 @@ describe("CDP locale declaration release", () => {
           1
         )
         assert.deepStrictEqual(
-          commands.filter((command) => command.method === "Emulation.setUserAgentOverride").at(-1)?.params,
+          commands.findLast((command) => command.method === "Emulation.setUserAgentOverride")?.params,
           { userAgent: "" }
         )
       })
@@ -2414,7 +2414,7 @@ for (const mode of ["live", "absent", "ended", "effect-disabled", "browser-disab
         yield* drain
         yield* page.activate
         assert.strictEqual(h.commands.at(-1)?.method, "Page.bringToFront")
-        assert.strictEqual(h.facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)?.url, "about:blank")
+        assert.strictEqual(h.facts.findLast((fact) => fact._tag === "DocumentCommitted")?.url, "about:blank")
         const malformedWarnings = warnings.filter((entry) => entry["browser.url.reported"] === "REDACTED")
         assert.strictEqual(malformedWarnings.length, 2)
         for (const warning of malformedWarnings) assert.strictEqual(warning["test.ingestion"], "captured")

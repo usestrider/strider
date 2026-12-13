@@ -527,7 +527,7 @@ const startProcess = Effect.fnUntraced(function*(
       )
     )
   const automationLink = yield* Link.make()
-  let connectionId = 0n
+  let connectionId = BigInt("0")
   let automationTarget: bigint | undefined
   // Page targets announced, by target id, and the ones that are this process's anchors
   const announced = new Map<bigint, string>()

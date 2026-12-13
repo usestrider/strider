@@ -6095,7 +6095,8 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
     const bytes = 2 * (text.length + session.session.length + session.document.length +
       session.operation.length + (token?.length ?? 0))
     if (bytes > terminalByteLimit) return
-    while (terminals.size >= terminalLimit || terminalBytes + bytes > terminalByteLimit) {
+    while (terminals.size > 0) {
+      if (terminals.size < terminalLimit && terminalBytes + bytes <= terminalByteLimit) break
       forgetTerminal(terminals.keys().next().value!)
     }
     terminals.set(session.session, {

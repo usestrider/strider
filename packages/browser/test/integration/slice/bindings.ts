@@ -1,8 +1,7 @@
 /** Host bindings through the public API, one case per rule, on every backend. */
 import { assert, describe, layer } from "@effect/vitest"
-import { Binding, Browser, Expect, Popup } from "@usestrider/browser"
+import { Binding, Browser, Expect, Popup, Reason } from "@usestrider/browser"
 import type { Page } from "@usestrider/browser"
-import { Reason } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
