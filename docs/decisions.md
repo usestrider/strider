@@ -54,6 +54,13 @@ Where Playwright's surface is a string DSL, or overlaps itself, ours isn't and d
 `AriaPattern`, not a YAML template with its own matching rules to specify and parse. The page clock's modes are data
 in `install(mode)`, not `setFixedTime` beside `install({ mode: "fixed" })`.
 
+A locator's string is CSS alone, as the browsers define it, and XPath is a typed value, `Locator.xpath`. Rejected:
+`text=`, `>>`, custom selector engines, and Playwright's CSS extensions (`:has-text()`, `:text()`, `:visible`,
+`:nth-match()`, and the layout pseudo-classes, such as `:right-of()` and `:near()`). Together they are a second,
+non-standard selector grammar inside the string. `filter({ hasText })`, `getByText`, `filter({ visible: true })`, and
+`nth` cover the common ones. The layout pseudo-classes have no typed form yet; one can be added later without breaking
+anything.
+
 **Outcomes come from evidence, never from a guess or a timer.** An adapter reports what the protocol showed. Firefox
 reports an unhandled rejection exactly as it reports a throw, so its exceptions are `kind: "unknown"`, not guessed
 from a missing stack, since a throw can lack one too. Nothing waits for a settling window after an action. Something
@@ -158,6 +165,11 @@ Discovering targets and attaching on `targetCreated` comes too late, so pausing 
 
 Stock WebKit with a reachable automation mode is WebKitGTK and WPE, on Linux. On macOS, WebKit is Safari, reached
 through `safaridriver` or Safari Technology Preview's WebDriver BiDi. Windows has no stock WebKit browser.
+
+**Linux and macOS are supported; Windows is untested and outside 1.0.** No CI runner covers Windows, and supporting it
+needs work outside the public API: ending a browser's whole process tree, which relies on POSIX process groups; the
+`strider` command's session, which is a Unix socket, and its launcher, which is a shell script; and path handling.
+Adding it later is additive, so 1.0 doesn't wait for it.
 
 **On launched stock WebKit, each context is a browser process.** An Automation session has one profile, so
 `Browser.newContext` launches another browser. Sharing one browser between contexts would make two `Browser.newPage`
