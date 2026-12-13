@@ -61,7 +61,7 @@ describe("BoundedAdapter", () => {
         })
         const call = kind === "creation"
           ? adapter.createPage(context).pipe(Effect.asVoid)
-          : adapter.claims!.dismiss(page, "prompt" as import("../src/Dialog.ts").PromptId).pipe(Effect.asVoid)
+          : adapter.claims!.dismiss(page, "prompt" as Dialog.PromptId).pipe(Effect.asVoid)
         yield* call.pipe(Operation.named("Test.pendingAction"))
         assert.strictEqual(captures, 0, `${kind} is not the action's input`)
       })))

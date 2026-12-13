@@ -8,7 +8,7 @@ import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Engine from "../src/internal/engine.ts"
 import * as Fake from "../src/internal/fake.ts"
-import { LocatorImpl } from "../src/internal/locator.ts"
+import type { LocatorImpl } from "../src/internal/locator.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as Recorders from "../src/internal/recorders.ts"
 import * as Trace from "../src/internal/trace.ts"
@@ -51,7 +51,8 @@ it.effect("bounds target resolution at the input phase independently of the acti
       screenshots: "off",
       screencast: "off",
       domSnapshots: true,
-      network: false
+      network: false,
+      scriptBodies: false
     }, yield* Effect.scope)
     yield* Effect.gen(function*() {
       const record = yield* Operation.record
