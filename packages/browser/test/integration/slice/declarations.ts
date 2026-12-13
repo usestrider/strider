@@ -925,6 +925,17 @@ export const declarations = (
             )
             // Without it, the request sends the cookie it had when it paused
             assert.deepStrictEqual(result, [continueSendsCurrentCookies[name] ? "foo=v2" : "foo=v1", "1"])
+            const { entries } = yield* NetworkRequest.history(page, { url: `${origin}/echo` })
+            const continued = Option.getOrThrow(yield* NetworkRequest.continued(page, entries[0]!))
+            const expectedCookie = continueSendsCurrentCookies[name] ? "foo=v2" : "foo=v1"
+            const sent = (yield* fullySupports("network.headersSent"))
+              ? (yield* NetworkRequest.headersSent(page, entries[0]!)).cookie
+              : expectedCookie
+            // A cookie the record includes must be the one the server received.
+            assert.deepStrictEqual(
+              { continued: continued.headers.cookie ?? expectedCookie, sent },
+              { continued: expectedCookie, sent: expectedCookie }
+            )
           }))
         }), timeout)
 
@@ -1092,6 +1103,10 @@ export const declarations = (
               `return fetch('/echo', { method: 'POST', body: 'original' }).then((r) => r.json()).then((r) => r.body)`
             )
             assert.deepStrictEqual([bodies, result], [[""], ""])
+            const { entries } = yield* NetworkRequest.history(page, { url: `${origin}/echo` })
+            const continued = Option.getOrThrow(yield* NetworkRequest.continued(page, entries[0]!))
+            assert.deepStrictEqual(continued.body, Option.some(new Uint8Array(0)))
+            assert.strictEqual(continued.headers["content-length"], "0")
           }))
         }), timeout)
 
@@ -1118,6 +1133,16 @@ export const declarations = (
             }
             assert.deepStrictEqual(seen, [`${origin}/echo?moved`])
             assert.strictEqual(yield* below.hits, 1)
+            const { entries } = yield* NetworkRequest.history(page, { url: `${origin}/json` })
+            const continued = yield* NetworkRequest.continued(page, entries[0]!)
+            if (yield* fullySupports("interception.continueUrl")) {
+              const changed = Option.getOrThrow(continued)
+              assert.deepStrictEqual([changed.url, changed.headers["x-first"], changed.headers["x-last"]], [
+                `${origin}/echo?moved`,
+                "1",
+                "1"
+              ])
+            } else assert.deepStrictEqual(continued, Option.none())
             // A backend that can't send a request to a new URL refuses the change, and the request continues as it was
             if (yield* fullySupports("interception.continueUrl")) {
               assert.deepStrictEqual([result.url, result.headers?.["x-first"], result.headers?.["x-last"]], [
@@ -1307,6 +1332,13 @@ export const declarations = (
             Route.continueWith(change))
           const result = (yield* run(page, origin, code)) as ReadonlyArray<unknown>
           assert.strictEqual(yield* routed.hits, 1)
+          const { entries } = yield* NetworkRequest.history(page, { url: `${origin}/redirect-to**` })
+          assert.isTrue(Option.isSome(yield* NetworkRequest.continued(page, entries[0]!)))
+          const final = yield* NetworkRequest.history(page, { url: "**/echo" })
+          const last = final.entries.find((request) =>
+            new URL(request.url).pathname === "/echo"
+          )!
+          assert.deepStrictEqual(yield* NetworkRequest.continued(page, last), Option.none())
           if (yield* fullySupports("interception.redirects")) {
             assert.deepStrictEqual(result, expected)
           } else {

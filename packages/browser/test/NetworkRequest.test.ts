@@ -201,6 +201,26 @@ describe("NetworkRequest.failure", () => {
       )
     }))
 
+  it.effect("reads an early continuation once Chromium reports its request, without waiting before it", () =>
+    Effect.gen(function*() {
+      const { fold, page, sent } = yield* setup()
+      const request = sent("early")
+      yield* fold.sink({ _tag: "HopIssued", hop: request.hop })
+      assert.deepStrictEqual(yield* NetworkRequest.continued(page, request), Option.none())
+      yield* fold.continued(request.hop, {
+        url: "https://example.com/changed" as Url.Url,
+        method: "POST",
+        headers: Option.none(),
+        body: Option.some(new TextEncoder().encode("changed"))
+      })
+      assert.deepStrictEqual(yield* NetworkRequest.continued(page, request), Option.none())
+      yield* fold.sink({ _tag: "RequestSent", request })
+      const continued = Option.getOrThrow(yield* NetworkRequest.continued(page, request))
+      assert.strictEqual(continued.url, "https://example.com/changed")
+      assert.strictEqual(continued.method, "POST")
+      assert.strictEqual(new TextDecoder().decode(Option.getOrThrow(continued.body)), "changed")
+    }))
+
   it.effect("refuses an evicted hop", () =>
     Effect.gen(function*() {
       const { fold, page, request, sent } = yield* setup()
