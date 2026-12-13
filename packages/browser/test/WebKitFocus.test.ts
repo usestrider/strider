@@ -86,6 +86,88 @@ const creationFixture = Effect.fnUntraced(function*(
   return { ...f, state, sent, create: Focus.createPageLaunched(state, f.second.context.id) }
 })
 
+// A created page whose handle the creation has yet to pair, in a context that emulates focus or keeps the system's.
+// With `another`, the first page is another creation's in the same context, which this one's search comes to first.
+const unpairedCreationFixture = Effect.fnUntraced(function*(
+  { another = false, emulated = true }: { readonly another?: boolean; readonly emulated?: boolean } = {}
+) {
+  const sent: Array<string> = []
+  const f = yield* fixture((command) =>
+    Effect.sync(() => {
+      const params = (command.params ?? {}) as { handle?: string; browsingContextHandle?: string; function?: string }
+      const handle = params.browsingContextHandle ?? params.handle
+      sent.push(`${command.method} ${handle ?? ""}`.trim())
+      switch (command.method) {
+        case "Automation.createBrowsingContext":
+          if (another) state.pages.set(f.first.id, f.first)
+          state.pages.set(f.second.id, f.second)
+          state.creating.set("context", 0)
+          return { handle: "second" }
+        case "Automation.getBrowsingContexts":
+          return { contexts: [{ handle: "first" }, { handle: "second" }] }
+        case "Automation.evaluateJavaScriptFunction":
+          // The document's time origin, which pairs the page, or whether it has focus
+          return {
+            result: params.function?.includes("hasFocus")
+              ? "true"
+              : JSON.stringify(handle)
+          }
+        case "Automation.closeBrowsingContext":
+          f.second.ended = true
+          return {}
+        default:
+          return { result: false }
+      }
+    }), emulated)
+  for (const [index, page] of [f.first, f.second].entries()) {
+    const ready = yield* Deferred.make<void, Adapter.AdapterError>()
+    yield* Deferred.succeed(ready, undefined)
+    Object.assign(page, {
+      ready,
+      target: {
+        ended: false,
+        session: { send: () => Effect.succeed({ result: { value: f.handles[index] } }), ended: Effect.never }
+      }
+    })
+  }
+  const state = {
+    ...f.state,
+    contexts: new Map([[f.second.context.id, f.second.context]]),
+    pages: new Map(),
+    pageHandles: new Map(),
+    pairedHandles: new Set(),
+    creating: new Map(),
+    root: () => ({ drainObserved: Effect.void }),
+    buffer: {
+      waitFor: (check: () => unknown) => Effect.sync(check),
+      run: (effect: () => void) => Effect.sync(effect),
+      // Work in the connection's scope, which has no operation's deadline
+      start: (effect: Effect.Effect<unknown, unknown>) => {
+        scope.push(Effect.runFork(effect))
+      }
+    }
+  } as unknown as State.State
+  const scope: Array<Fiber.Fiber<unknown, unknown>> = []
+  yield* Effect.addFinalizer(() => Fiber.interruptAll(scope))
+  return { ...f, state, sent, create: Focus.createPageLaunched(state, f.second.context.id) }
+})
+
+/** The error of a creation given 50 milliseconds, through the bounded adapter. */
+const timedOut = (
+  f: { readonly create: Effect.Effect<L1Target.NavigableId, unknown>; readonly second: State.PageEntry }
+) =>
+  BoundedAdapter.make({
+    createPage: () => f.create,
+    closePage: () => Effect.void
+  } as unknown as Adapter.AdapterConnection).createPage(f.second.context.id).pipe(
+    Operation.named("UserContext.newPage"),
+    Deadline.within("50 millis"),
+    Effect.flip
+  )
+
+/** Real time for what a timed-out creation leaves running, since its deadline is on the live clock. */
+const settle = Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 50)))
+
 // Execute commands and deliver their replies independently: receiving an activation reply is
 // not the instant the display gave that window focus. Replay every runnable choice to cover
 // all command/read/reply interleavings, including replies delayed past another confirmation.
@@ -360,6 +442,72 @@ describe("WebKit focus confirmation", () => {
           "an already paired page must not stay open behind the permit after its deadline"
         )
       }).pipe(Effect.ensuring(f.state.focusPermit.release(1)))
+    }))
+
+  it.effect("cleans up an emulated-focus page at its deadline while another focus check holds the permit", () =>
+    Effect.gen(function*() {
+      const f = yield* unpairedCreationFixture()
+      yield* f.state.focusPermit.take(1)
+      yield* Effect.gen(function*() {
+        assert.isTrue(Deadline.isTimeout(yield* timedOut(f)), "the caller receives its timeout")
+        yield* settle
+        assert.include(f.sent, "Automation.closeBrowsingContext second")
+      }).pipe(Effect.ensuring(f.state.focusPermit.release(1)))
+    }))
+
+  for (const emulated of [false, true]) {
+    it.effect(`never activates a page whose ${emulated ? "emulated" : "system"}-focus creation gave up in the queue`, () =>
+      Effect.gen(function*() {
+        const f = yield* unpairedCreationFixture({ emulated })
+        yield* f.state.focusPermit.take(1)
+        yield* timedOut(f)
+        yield* settle
+        yield* f.state.focusPermit.release(1)
+        yield* settle
+        assert.notInclude(f.sent, "Automation.switchToBrowsingContext second")
+        assert.isTrue(Option.isSome(yield* f.state.focusPermit.withPermitsIfAvailable(1)(Effect.void)))
+      }))
+  }
+
+  it.effect("cleans up a page at its deadline while the setup another creation started for it is queued", () =>
+    Effect.gen(function*() {
+      const f = yield* unpairedCreationFixture()
+      // Paired by another creation's search, whose setup of it has yet to finish
+      f.state.pageHandles.set(f.second, f.handles[1]!)
+      f.second.setup = yield* Deferred.make<void, Adapter.AdapterError>()
+      assert.isTrue(Deadline.isTimeout(yield* timedOut(f)))
+      yield* settle
+      assert.include(f.sent, "Automation.closeBrowsingContext second")
+    }))
+
+  it.effect("fails a creation whose page another creation's setup found it couldn't keep focused", () =>
+    Effect.gen(function*() {
+      const f = yield* unpairedCreationFixture()
+      f.state.pageHandles.set(f.second, f.handles[1]!)
+      const setup = yield* Deferred.make<void, Adapter.AdapterError>()
+      f.second.setup = setup
+      const creating = yield* Effect.forkChild(Effect.flip(f.create))
+      yield* settle
+      assert.isUndefined(creating.pollUnsafe())
+      const refusal = Kit.unsupported("emulation.focus", "the display cannot keep every page focused")
+      f.second.focusFailure = refusal
+      yield* Deferred.succeed(setup, undefined)
+      assert.strictEqual(yield* Fiber.join(creating), refusal)
+      assert.include(f.sent, "Automation.closeBrowsingContext second")
+    }))
+
+  it.effect("leaves another creation's page to be set up after the creation that paired it times out", () =>
+    Effect.gen(function*() {
+      const f = yield* unpairedCreationFixture({ another: true })
+      yield* f.state.focusPermit.take(1)
+      assert.isTrue(Deadline.isTimeout(yield* timedOut(f)))
+      yield* settle
+      yield* f.state.focusPermit.release(1)
+      yield* settle
+      assert.strictEqual(f.state.pageHandles.get(f.first), "first", "the search paired the other page too")
+      assert.isTrue((yield* Effect.exit(Focus.pairedSetup(f.first)))._tag === "Success")
+      assert.isUndefined(f.first.focusFailure, "one creation's deadline is no failure of another's page")
+      assert.include(f.sent, "Automation.switchToBrowsingContext first")
     }))
 
   for (const applying of [false, true]) {
