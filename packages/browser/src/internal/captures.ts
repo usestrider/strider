@@ -58,28 +58,6 @@ export const captureChecks = (checks: Page.ScreenshotChecks | undefined): Engine
   }
 }
 
-/** Distinguishes each element capture's carried samples from another's. */
-let measures = 0
-
-/** Drops the samples a measure's rounds carried under `token` in each document they ran in. */
-const releaseMeasure = (
-  runtime: Runtime.Runtime,
-  page: Model.PageEntry,
-  token: string,
-  documents: ReadonlySet<Target.DocumentId>,
-  id: Diagnostics.OperationId
-): Effect.Effect<void> =>
-  Effect.forEach(
-    documents,
-    (document) =>
-      Runtime.sendToDocument(runtime, page, document, { op: "measureRelease", token }, id).pipe(
-        Effect.interruptible,
-        BrowserClock.timeoutOption(5000),
-        Effect.ignore
-      ),
-    { discard: true, concurrency: "unbounded" }
-  ).pipe(Operation.detached)
-
 /**
  * An element's box in the page's document, in CSS pixels: its box in its frame's viewport, each iframe's origin
  * added, and the page's scroll offset. With checks, the engine checks the element at each animation frame until
@@ -142,17 +120,15 @@ const elementBox = (
           Option.fromNullishOr(record.history.at(-1)?.value as Engine.NotReady | undefined),
           (reason) => LocatorImpl.explain(reason, checks.stable, false)
         )
-      // Each round carries its samples to the next, in the same document, until the capture ends
-      const token = `${id}:measure:${++measures}`
-      // The documents that may hold samples
-      const documents = new Set<Target.DocumentId>()
+      // What each round sampled, for the next to go on from: the page keeps none of it, so a capture that ends,
+      // however it ends, leaves nothing there
+      let samples: Engine.MeasureSamples | undefined
       const rounds = Effect.gen(function*() {
         while (true) {
           const left = record.left()
           if (left <= 0) {
             return yield* Effect.fail<Runtime.SendFailure>({ _tag: "Deadline", hint: Option.getOrUndefined(hint()) })
           }
-          let sent: Target.DocumentId | undefined
           const answer = yield* Runtime.sendRouted(
             runtime,
             page,
@@ -163,15 +139,10 @@ const elementBox = (
               cap: Runtime.roundCap(left),
               action: { _tag: "Measure" },
               apply: false,
-              measure: token
+              ...(samples === undefined ? {} : { samples })
             },
             id,
-            at,
-            // Owned before the round can store samples, so a capture cut short before the reply still releases them
-            (document) => {
-              sent = document
-              documents.add(document)
-            }
+            at
           ).pipe(
             Effect.mapError((failure): Runtime.SendFailure =>
               failure._tag === "Deadline" && failure.hint === undefined && failure.error === undefined
@@ -180,23 +151,16 @@ const elementBox = (
             )
           )
           const response = answer.response
-          // A round that ends any other way than not ready drops its samples as it answers. One the routing answered
-          // was never sent, so samples an earlier round stored are still there
-          if (response._tag !== "NotReady" && sent === answer.routed.document) documents.delete(answer.routed.document)
-          if (response._tag === "Strict") {
-            return strict(response)
-          }
+          if (response._tag === "Strict") return strict(response)
           if (response._tag === "NotReady") {
             for (const reason of response.history) record.observe(reason)
+            samples = response.samples
             continue
           }
           if (response._tag !== "Ready" || response.box === undefined) return unmatched(response)
           return { answer, rect: response.box.rect, scroll: response.box.scroll }
         }
-      }).pipe(
-        // The samples go with the capture, however it ends
-        Effect.ensuring(Effect.suspend(() => releaseMeasure(runtime, page, token, documents, id)))
-      )
+      })
       const result = yield* rounds
       if (Page.isPageError(result)) return result
       measured = result

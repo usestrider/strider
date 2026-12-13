@@ -423,8 +423,8 @@ export type Request =
      * @default 0
      */
     readonly alignment?: number
-    /** For `Measure`: the token whose samples a round that ended not ready carries to the next round with it. */
-    readonly measure?: string
+    /** For `Measure`: the samples the capture's last round answered (`NotReady.samples`), for this one to go on from. */
+    readonly samples?: MeasureSamples
   }
   /** Removes the guard an action armed, and says whether it stopped the gesture. */
   | { readonly op: "disarm" }
@@ -515,8 +515,6 @@ export type Request =
   | { readonly op: "explain"; readonly steps: ReadonlyArray<Step> }
   /** The one match's box in its viewport, and its document's scroll offset. */
   | { readonly op: "rect"; readonly steps: ReadonlyArray<Step> }
-  /** Drops the samples a measure's rounds carried under its token: the capture they belong to has ended. */
-  | { readonly op: "measureRelease"; readonly token: string }
   /**
    * Stops the document's animations for a capture, its open shadow roots' included, until every token that stopped
    * them has resumed (`animationsResume`): a finite one is finished, firing its end events, and an infinite one
@@ -615,6 +613,27 @@ const NormalizedStep = Schema.Union([
   Schema.TaggedStruct("Nth", { index: Schema.Number })
 ])
 
+/**
+ * What a measure's round that ended not ready has sampled of the element's box. The capture carries it to its next
+ * round, and the engine keeps none of it, so samples taken on a timer the browser throttles, as in an iframe out of
+ * view, add up across rounds.
+ */
+export const MeasureSamples = Schema.Struct({
+  /** The element sampled, by an id only the engine that gave it knows. */
+  element: Schema.String,
+  /** Its box at the last sample. */
+  box: Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number }),
+  /** How many samples in a row, the last included, had that box. */
+  still: Schema.Number,
+  /** How many samples the check has to go by, at most the number it needs: at that many, a moving box is reported. */
+  taken: Schema.Number,
+  /** Whether sampling has moved to the timer. */
+  timed: Schema.Boolean,
+  /** When the last sample was taken, by the page's clock, so a timer sample waits a full interval from it. */
+  sampledAt: Schema.Number
+})
+export type MeasureSamples = typeof MeasureSamples.Type
+
 export const Response = Schema.Union([
   Schema.TaggedStruct("Validation", { lines: Schema.Array(Schema.String) }),
   Schema.TaggedStruct("Count", { count: Schema.Number }),
@@ -653,7 +672,9 @@ export const Response = Schema.Union([
      * Whether the round recorded reportable evidence in history. An incomplete stability baseline adds none,
      * even with rendered disabled; an observed blocker or established instability does.
      */
-    checked: Schema.Boolean
+    checked: Schema.Boolean,
+    /** For `Measure`, once it has sampled a box: what the next round goes on from, if the capture sends it back. */
+    samples: Schema.optionalKey(MeasureSamples)
   }),
   Schema.TaggedStruct("Final", { final: Final }),
   Schema.TaggedStruct("Guarded", { blocked: Schema.NullOr(Schema.String) }),
@@ -667,8 +688,6 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("Masked", { count: Schema.Number }),
   /** A `mask` whose color isn't a CSS color: nothing was drawn. */
   Schema.TaggedStruct("InvalidColor", {}),
-  /** A `measureRelease` dropped its token's samples, if there were any. */
-  Schema.TaggedStruct("MeasureReleased", {}),
   /** A `style` adopted, or an `unstyle` removed. */
   Schema.TaggedStruct("Styled", {}),
   Schema.TaggedStruct("Inserted", { inserted: Schema.Boolean }),
@@ -755,15 +774,6 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("StaleRef", { why: Stale })
 ])
 export type Response = typeof Response.Type
-
-/** A measure's samples, carried between its rounds under its token. */
-interface MeasureSamples {
-  tracked: Element | null
-  rects: Array<DOMRect>
-  timed: boolean
-  /** When the last sample was taken, by `now()`, so a timer sample waits `measureInterval` from it. */
-  sampledAt: number
-}
 
 /** Decodes the engine's answer: the JSON text it returns. */
 export const decodeResponse = Schema.decodeUnknownEffect(Schema.fromJsonString(Response))
@@ -3478,8 +3488,10 @@ export function engine(render: (root: SnapNode) => string) {
     return hit
   }
 
-  const sameRect = (a: DOMRect, b: DOMRect) =>
-    a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+  /** A box as it was read: a `DOMRect`, or one a measure's samples carried. */
+  type Box = { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+
+  const sameRect = (a: Box, b: Box) => a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
 
   /**
    * How long a measure waits for a rendered frame before it samples the element's box on a timer instead, and that
@@ -3754,57 +3766,14 @@ export function engine(render: (root: SnapNode) => string) {
   let stability: {
     readonly token: string
     readonly element: Element
-    readonly rect: DOMRect
+    readonly rect: Box
     readonly frames: number
   } | null = null
-
-  /**
-   * Each measure's samples by its token, carried from a round that ended not ready to the next round with that
-   * token, so samples taken on a timer the browser throttles, as in an iframe out of view, add up across rounds.
-   * A round claims its token's entry as it starts, replacing it, and stores its samples only while its entry is
-   * still the token's: a release (`measureRelease`), or a later round of the same token, ends an older round's claim.
-   * At most `measuringLimit` tokens are held; the least recently claimed goes first.
-   */
-  const measuring = new Map<string, MeasureSamples>()
-  const measuringLimit = 32
-  const claimMeasure = (token: string): MeasureSamples => {
-    const carried = measuring.get(token)
-    const entry: MeasureSamples = carried === undefined
-      ? { tracked: null, rects: [], timed: false, sampledAt: 0 }
-      : { ...carried }
-    measuring.delete(token)
-    measuring.set(token, entry)
-    for (const oldest of measuring.keys()) {
-      if (measuring.size <= measuringLimit) break
-      measuring.delete(oldest)
-    }
-    return entry
-  }
 
   /** State shared by ordinary and opted-in rounds; no continuation exists on the ordinary path. */
   const createAction = (request: Extract<Request, { op: "act" }>) => {
     const previous = stability !== null && request.stability === stability.token ? stability : null
     stability = null
-    const state = createActionState(request, previous)
-    if (request.action._tag === "Measure" && request.measure !== undefined) {
-      const carried = claimMeasure(request.measure)
-      state.claim = carried
-      state.tracked = carried.tracked
-      state.rects = carried.rects
-      state.timed = carried.timed
-      state.sampledAt = carried.sampledAt
-      // The carried samples are the baseline: this round's first sample waits, as any later one does
-      state.sampled = carried.rects.length > 0
-    }
-    return state
-  }
-
-  const createActionState = (
-    request: Extract<Request, { op: "act" }>,
-    previous:
-      | { readonly token: string; readonly element: Element; readonly rect: DOMRect; readonly frames: number }
-      | null
-  ) => {
     return {
       previous,
       end: now() + request.cap,
@@ -3818,17 +3787,26 @@ export function engine(render: (root: SnapNode) => string) {
       /** Set once a measure's document rendered no frame for `measureInterval`: later samples wait on the timer. */
       timed: false,
       tracked: null as Element | null,
-      rects: [] as Array<DOMRect>,
+      /** The tracked element's box at the last sample. */
+      box: null as Box | null,
+      /** How many samples in a row, the last included, had that box. */
+      still: 0,
+      /** How many samples of it the stability check has, at most the number it needs. */
+      taken: 0,
       /** When this action's last sample was taken, by `now()`. */
       sampledAt: 0,
-      /** A measure's entry in `measuring`, which it stores its samples in if the entry is still its token's. */
-      claim: null as MeasureSamples | null,
       /** Set once the owner stops the action; a pending clipping observation then never continues. */
       stopped: false,
       cancelObservation: undefined as (() => void) | undefined
     }
   }
-  type ActionState = ReturnType<typeof createActionState>
+  type ActionState = ReturnType<typeof createAction>
+  /** Starts the stability check's samples over. */
+  const dropSamples = (state: ActionState) => {
+    state.box = null
+    state.still = 0
+    state.taken = 0
+  }
   const noteAction = (state: ActionState, reason: NotReady) => {
     const key = JSON.stringify(reason)
     if (!state.seen.has(key)) {
@@ -3878,7 +3856,7 @@ export function engine(render: (root: SnapNode) => string) {
     const element = found[0]
     if (element !== state.tracked) {
       state.tracked = element ?? null
-      state.rects = []
+      dropSamples(state)
     }
     // Observation is asynchronous only when a clipping check is needed: a synchronous caller sees no extra turn.
     const observation = element !== undefined && request.checks.inViewport &&
@@ -3947,16 +3925,12 @@ export function engine(render: (root: SnapNode) => string) {
         }
       } else if (checks.stable > 0) {
         const rect = dom.getBoundingClientRect(element)
-        state.rects.push(rect)
-        if (state.rects.length > checks.stable + 1) state.rects.shift()
+        state.still = state.box !== null && sameRect(state.box, rect) ? state.still + 1 : 1
+        state.taken = Math.min(state.taken + 1, checks.stable + 1)
+        state.box = rect
         const unchanged = evidence !== null && evidence.element === element && evidence.frames === checks.stable &&
           sameRect(evidence.rect, rect)
-        if (
-          !unchanged &&
-          (state.rects.length < checks.stable + 1 || !state.rects.every((rect) => sameRect(rect, state.rects[0]!)))
-        ) {
-          reason = { _tag: "NotStable" }
-        }
+        if (!unchanged && state.still < checks.stable + 1) reason = { _tag: "NotStable" }
       }
       const position = action._tag === "Point" ? action.position : null
       const points = reason === null && element !== undefined && (action._tag === "Point" || checks.receivesPointer)
@@ -4001,7 +3975,7 @@ export function engine(render: (root: SnapNode) => string) {
             active.blur()
             // Blur handlers can replace the target or change any effective check. Resolve and check again
             // through the ordinary wait loop before selecting a range or allowing native insertion.
-            state.rects = []
+            dropSamples(state)
             return
           }
         }
@@ -4021,7 +3995,7 @@ export function engine(render: (root: SnapNode) => string) {
             const captured = {
               token: `${generation}:${++stabilitySequence}`,
               element,
-              rect: state.rects[state.rects.length - 1]!,
+              rect: state.box!,
               frames: checks.stable
             }
             stability = captured
@@ -4034,9 +4008,9 @@ export function engine(render: (root: SnapNode) => string) {
           return response
         }
       }
-      if (reason!._tag !== "NotStable") state.rects = []
+      if (reason!._tag !== "NotStable") dropSamples(state)
       // A rect still settling within its first frames is the check working, not a reason to report
-      if (reason!._tag !== "NotStable" || state.rects.length === checks.stable + 1) noteAction(state, reason!)
+      if (reason!._tag !== "NotStable" || state.taken === checks.stable + 1) noteAction(state, reason!)
       else if (state.history.length === 0) state.last = reason!
     }
     if (observation === null) return proceed(false)
@@ -4065,21 +4039,65 @@ export function engine(render: (root: SnapNode) => string) {
     state.cancelObservation?.()
   }
 
+  /**
+   * The id a measure's samples name each element by. It carries the engine's `generation`, so another document's
+   * engine doesn't know it, and it isn't one of the `refs` a snapshot hands out.
+   */
+  const measuredIds = new WeakMap<Element, string>()
+  let measuredCount = 0
+  const measuredId = (element: Element): string => {
+    let id = measuredIds.get(element)
+    if (id === undefined) {
+      id = `${generation}:${++measuredCount}`
+      measuredIds.set(element, id)
+    }
+    return id
+  }
+
+  /** Goes on from an earlier round's samples, if the one match is still the element they are of. */
+  const resumeMeasure = (
+    request: Extract<Request, { op: "act" }>,
+    state: ActionState,
+    samples: MeasureSamples
+  ) => {
+    treeScope = {}
+    let found: ReadonlyArray<Element>
+    try {
+      clearTreeCaches()
+      found = resolve(request.steps)
+    } finally {
+      treeScope = null
+    }
+    const element = found[0]
+    if (found.length !== 1 || element === undefined || measuredIds.get(element) !== samples.element) return
+    state.tracked = element
+    state.box = samples.box
+    state.still = samples.still
+    state.taken = samples.taken
+    state.timed = samples.timed
+    state.sampledAt = samples.sampledAt
+    // The carried samples are the baseline: this round's first sample waits, as any later one does
+    state.sampled = true
+  }
+
   const act = async (request: Extract<Request, { op: "act" }>): Promise<Response> => {
     const state = createAction(request)
+    const measure = request.action._tag === "Measure"
+    if (measure && request.samples !== undefined) resumeMeasure(request, state, request.samples)
     const response = await actRounds(request, state)
-    const claim = state.claim
-    if (claim !== null && request.measure !== undefined && measuring.get(request.measure) === claim) {
-      if (response._tag === "NotReady") {
-        claim.tracked = state.tracked
-        claim.rects = state.rects
-        claim.timed = state.timed
-        claim.sampledAt = state.sampledAt
-      } else {
-        measuring.delete(request.measure)
+    const { box, tracked } = state
+    if (!measure || response._tag !== "NotReady" || tracked === null || box === null) return response
+    return {
+      ...response,
+      samples: {
+        element: measuredId(tracked),
+        box: { x: box.x, y: box.y, width: box.width, height: box.height },
+        still: state.still,
+        taken: state.taken,
+        timed: state.timed,
+        sampledAt: state.sampledAt
       }
     }
-    return response
   }
 
   const actRounds = async (request: Extract<Request, { op: "act" }>, state: ActionState): Promise<Response> => {
@@ -6021,9 +6039,6 @@ export function engine(render: (root: SnapNode) => string) {
           return JSON.stringify(explain(request.steps))
         case "rect":
           return JSON.stringify(rect(request.steps))
-        case "measureRelease":
-          measuring.delete(request.token)
-          return JSON.stringify({ _tag: "MeasureReleased" } satisfies Response)
         case "animationsStop":
           return JSON.stringify(await stopAnimations(request.token))
         case "animationsResume":

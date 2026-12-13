@@ -46,7 +46,7 @@ it.effect("refuses screenshot checks on an area that isn't an element", () =>
 
 /** A browser whose engine answers an element capture's requests with `answer`, keeping each request it is sent. */
 const measuring = (answer: (request: Engine.Request) => Effect.Effect<unknown>) => {
-  const requests: Array<{ readonly realm: Target.RealmId; readonly request: Engine.Request }> = []
+  const requests: Array<Engine.Request> = []
   const layer = BrowserImpl.layer((sink) =>
     Fake.connect([], {
       info: new Browser.Info(Fake.info),
@@ -55,25 +55,19 @@ const measuring = (answer: (request: Engine.Request) => Effect.Effect<unknown>) 
       ...adapter,
       realm: (document) => Effect.succeed(Target.RealmId.make(`realm of ${document}`)),
       screenshot: () => Effect.succeed(new Uint8Array([1])),
-      evaluate: Effect.fnUntraced(function*(realm, call) {
+      evaluate: Effect.fnUntraced(function*(_realm, call) {
         if (call.functionDeclaration === Engine.install) {
           return { _tag: "Value", value: { type: "string", value: "installed" } } as const
         }
         const argument = call.arguments[0]
         assert(argument?._tag === "Value" && argument.value.type === "string")
         const request = JSON.parse(argument.value.value) as Engine.Request
-        requests.push({ realm, request })
-        const response = request.op === "measureRelease" ? { _tag: "MeasureReleased" } : yield* answer(request)
-        return { _tag: "Value", value: { type: "string", value: JSON.stringify(response) } } as const
+        requests.push(request)
+        return { _tag: "Value", value: { type: "string", value: JSON.stringify(yield* answer(request)) } } as const
       })
     })))
   )
-  /** The realm and token of each round of checks, and of each release. */
-  const rounds = () =>
-    requests.flatMap(({ realm, request }) => request.op === "act" ? [{ realm, token: request.measure }] : [])
-  const releases = () =>
-    requests.flatMap(({ realm, request }) => request.op === "measureRelease" ? [{ realm, token: request.token }] : [])
-  return { layer, releases, rounds }
+  return { layer, requests }
 }
 
 const measured = {
@@ -96,12 +90,38 @@ const unmeasured = {
   checked: true
 }
 
+const samples: Engine.MeasureSamples = {
+  element: "1:1",
+  box: { x: 0.1, y: 0, width: 10, height: 10 },
+  still: 2,
+  taken: 3,
+  timed: true,
+  sampledAt: 100.5
+}
+
 describe("an element capture's samples", () => {
-  it.effect("are released in the first round's document when the capture is interrupted before it answers", () =>
+  it.effect("go from each round's answer to the next round's request", () =>
+    Effect.gen(function*() {
+      const answers = [{ ...unmeasured, samples }, unmeasured, measured]
+      let round = 0
+      const { layer, requests } = measuring(() => Effect.sync(() => answers[round++]))
+      yield* Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* page.screenshot({ area: { element: page.locator("#target") }, caret: "initial" })
+        assert.deepStrictEqual(
+          requests.map((request) => request.op === "act" ? request.samples : request.op),
+          [undefined, samples, undefined]
+        )
+      }).pipe(Effect.scoped, Effect.provide(layer))
+    }))
+
+  it.effect("leave nothing to send the page when the capture is interrupted", () =>
     Effect.gen(function*() {
       const sent = yield* Deferred.make<void>()
-      const { layer, releases, rounds } = measuring(() =>
-        Effect.andThen(Deferred.succeed(sent, undefined), Effect.never)
+      const { layer, requests } = measuring(() =>
+        requests.length === 1
+          ? Effect.succeed({ ...unmeasured, samples })
+          : Effect.andThen(Deferred.succeed(sent, undefined), Effect.never)
       )
       yield* Effect.gen(function*() {
         const page = yield* Browser.newPage()
@@ -110,50 +130,7 @@ describe("an element capture's samples", () => {
         )
         yield* Deferred.await(sent)
         yield* Fiber.interrupt(capture)
-        assert.lengthOf(rounds(), 1)
-        assert.isDefined(rounds()[0]!.token)
-        assert.deepStrictEqual(releases(), rounds())
-      }).pipe(Effect.scoped, Effect.provide(layer))
-    }))
-
-  it.effect("need no release once a round has answered with the box", () =>
-    Effect.gen(function*() {
-      for (const waits of [0, 1]) {
-        let round = 0
-        const { layer, releases, rounds } = measuring(() => Effect.sync(() => round++ < waits ? unmeasured : measured))
-        yield* Effect.gen(function*() {
-          const page = yield* Browser.newPage()
-          yield* page.screenshot({ area: { element: page.locator("#target") }, caret: "initial" })
-          assert.lengthOf(rounds(), waits + 1)
-          assert.deepStrictEqual(releases(), [])
-        }).pipe(Effect.scoped, Effect.provide(layer))
-      }
-    }))
-
-  it.effect("are released when a later round ends in the search across frames, before it is sent", () =>
-    Effect.gen(function*() {
-      let searches = 0
-      const { layer, releases, rounds } = measuring((request) =>
-        Effect.sync(() =>
-          request.op === "count"
-            ? { _tag: "Count", count: 0 }
-            : request.op === "candidates"
-            ? searches++ === 0
-              ? { _tag: "Strict", count: 1, visible: 1, candidates: [] }
-              : { _tag: "StaleRef", why: "Replaced" }
-            : unmeasured
-        )
-      )
-      yield* Effect.gen(function*() {
-        const page = yield* Browser.newPage()
-        const error = yield* page.screenshot({
-          area: { element: page.anyFrame.locator("#target") },
-          caret: "initial"
-        }).pipe(Effect.flip)
-        assert.strictEqual(error._tag, "PageError")
-        assert.strictEqual(searches, 2)
-        assert.lengthOf(rounds(), 1)
-        assert.deepStrictEqual(releases(), rounds())
+        assert.deepStrictEqual(requests.map((request) => request.op), ["act", "act"])
       }).pipe(Effect.scoped, Effect.provide(layer))
     }))
 })
