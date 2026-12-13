@@ -985,6 +985,52 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
         })), timeout)
 
       it.effect(
+        "records the cookie the server received when one is set while a route changes the request",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const out = path.join(directory(), "changed-cookie.har")
+            const context = yield* Browser.newContext()
+            const page = yield* context.newPage
+            yield* page.goto(`${served.origin}/cookie`, { waitUntil: "load" })
+            const har = yield* Har.record(page, { content: "embed", url: "**/echo*", inFlightAtStop: "wait" })
+            const setCookie = (value: string) =>
+              context.cookies.set({ name: "flavor", value, scope: { url: served.origin } })
+            const changes = {
+              header: HttpClientRequest.setHeader("x-changed", "yes"),
+              body: HttpClientRequest.bodyText("changed", "text/plain;charset=UTF-8")
+            }
+            const reported = yield* fullySupports("network.headersSent")
+            const received: Array<string | undefined> = []
+            for (const [kind, change] of Object.entries(changes)) {
+              yield* setCookie("before")
+              yield* page.route(`**/echo?${kind}`, () => Effect.andThen(setCookie("after"), Route.continueWith(change)))
+              const next = yield* NetworkRequest.next(page, { url: `**/echo?${kind}` })
+              const echo = (yield* page.evaluateInMainWorld(
+                (url) => fetch(url, { method: "POST", body: "original" }).then((response) => response.json()),
+                `/echo?${kind}`
+              )) as { readonly headers: Readonly<Record<string, string>> }
+              received.push(echo.headers.cookie)
+              assert.match(echo.headers.cookie ?? "", /flavor=(before|after)/, kind)
+              const request = yield* next
+              const sent = yield* NetworkRequest.headersSent(page, request)
+              const continued = Option.getOrThrow(yield* NetworkRequest.continued(page, request))
+              // A backend that doesn't report the cookie sent leaves it out, and never gives another
+              assert.strictEqual(continued.headers.cookie ?? echo.headers.cookie, echo.headers.cookie, kind)
+              assert.strictEqual(reported ? sent.cookie : sent.cookie ?? echo.headers.cookie, echo.headers.cookie, kind)
+            }
+            yield* har.entries.waitFor((count) => count === 2)
+            yield* har.exportHar(out, { include: ["cookies"] })
+            const entries: ReadonlyArray<HarEntry> = JSON.parse(fs.readFileSync(out, "utf8")).log.entries
+            const recorded = entries.map((entry) =>
+              entry.request.headers.find((header) => header.name.toLowerCase() === "cookie")?.value
+            )
+            assert.deepStrictEqual(reported ? recorded : recorded.map((cookie, i) => cookie ?? received[i]), received)
+          })),
+        timeout
+      )
+
+      it.effect(
         "records an unchanged request when a route URL change is refused",
         () =>
           Effect.scoped(Effect.gen(function*() {
