@@ -2596,6 +2596,76 @@ export const engine = (backend: Backend) =>
             assert.deepStrictEqual(response.reason, { _tag: "NotStable" })
           }), timeout)
 
+        it.effect("doesn't shorten a measure's timer interval at a round boundary", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              `<button id="go">Go</button>`,
+              `() => {
+                (${controlledCooperativeClock})()
+                globalThis[Symbol.for("@usestrider/browser/clock/real")].requestAnimationFrame = () => 0
+              }`
+            )
+            const result = yield* call(
+              `async (json) => {
+                const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+                let response
+                engine.run(json).then(value => { response = JSON.parse(value) })
+                const advance = async (ms) => {
+                  globalThis.engineTestAdvance(ms)
+                  for (let i = 0; i < 20; i++) await Promise.resolve()
+                }
+                await advance(100)
+                await advance(50)
+                const early = response?._tag ?? "Pending"
+                // A sample at 200 ms would observe this movement; one at 150 ms misses it.
+                document.getElementById("go").style.marginLeft = "10px"
+                await advance(50)
+                return early
+              }`,
+              [string(JSON.stringify({ ...measure(2), cap: 150, measure: "interval" }))]
+            )
+            assert(result._tag === "Value" && result.value.type === "string")
+            assert.notStrictEqual(result.value.value, "Ready", "two 100 ms intervals have not elapsed")
+          }), timeout)
+
+        it.effect("keeps independent measure samples when captures alternate rounds", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              `<button id="go">Go</button>`,
+              `() => {
+                (${controlledCooperativeClock})()
+                globalThis[Symbol.for("@usestrider/browser/clock/real")].requestAnimationFrame = () => 0
+              }`
+            )
+            const result = yield* call(
+              `async (json) => {
+                const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+                const request = JSON.parse(json)
+                const ready = new Set()
+                for (let round = 0; round < 4; round++) {
+                  for (const token of ["first", "second"]) {
+                    if (ready.has(token)) continue
+                    let response
+                    engine.run(JSON.stringify({ ...request, measure: token })).then(value => {
+                      response = JSON.parse(value)
+                    })
+                    for (let sample = 0; sample < 10; sample++) {
+                      globalThis.engineTestAdvance(100)
+                      for (let i = 0; i < 20; i++) await Promise.resolve()
+                    }
+                    if (response?._tag === "Ready") ready.add(token)
+                  }
+                }
+                return ready.size
+              }`,
+              [string(JSON.stringify(measure(20)))]
+            )
+            assert(result._tag === "Value" && result.value.type === "number")
+            assert.strictEqual(result.value.value, 2, "both captures must accumulate their own stable samples")
+          }), timeout)
+
         it.effect("filters role queries by native and ARIA states", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
