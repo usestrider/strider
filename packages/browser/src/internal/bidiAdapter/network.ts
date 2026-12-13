@@ -186,6 +186,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // A redirect the browser follows goes on with the same request, which still carries its header change
       if (!([301, 302, 303, 307, 308].includes(params.response.status) && !request.terminalRedirect)) {
         Carry.drop(state, params.request.request)
+        disownSkipped(state, request, resourceType(params.request))
       }
       Deferred.doneUnsafe(request.finished, Effect.void)
       state.retire(params.request.request)
@@ -262,6 +263,19 @@ const hopOf = (state: State, hop: NetworkRequest.HopId): Effect.Effect<RequestEn
     hop,
     () => Kit.unsupported("body.notCollected", "Strider no longer keeps this request: it keeps the last ones finished")
   )
+
+// A collector keeps every body in its scope; Firefox frees one once no collector owns it, so a collection that leaves
+// out a resource type gives up its hold on each such response as it ends, and only another collection's keeps it
+const disownSkipped = (state: State, request: RequestEntry, type: NetworkRequest.ResourceType) => {
+  if (request.navigable === undefined) return
+  for (const id of state.registry.bodySkippers(placement(request.navigable), type)) {
+    const collector = state.collectors.get(id)
+    if (collector === undefined) continue
+    state.buffer.later(
+      state.send(Network.disownData({ dataType: "response", collector, request: request.bidi })).pipe(Effect.ignore)
+    )
+  }
+}
 
 const notCollected = (error: Parameters<typeof Kit.protocolError>[0]) =>
   error.reason._tag === "Rejected"

@@ -223,7 +223,8 @@ const sendBig = (page: WebSocketRoute.Writable, data: string) =>
 ```
 
 When the real server closes a proxied socket, the page sees the close only after every message the server sent
-before it has been forwarded or dropped. When something fails on the library's side, the real server of a proxied socket is closed with code 4000 and a
+before it has been forwarded or dropped. Closing the page of a proxied socket, with `connection.page.close`,
+closes the real server with the same code and reason. When something fails on the library's side, the real server of a proxied socket is closed with code 4000 and a
 short reason, and the page sees an `error` event and a synthetic close with code 1006, which is never sent to a
 server.
 

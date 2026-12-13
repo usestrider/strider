@@ -80,6 +80,8 @@ export interface Settings {
   readonly content: "embed" | "attach" | "omit"
   /** Whether requests' bodies are read, which only an export that can include them needs. */
   readonly requestBodies: boolean
+  /** Requests whose response bodies aren't read, by resource type, such as a trace's scripts. */
+  readonly skipResponses?: ReadonlyArray<NetworkRequest.ResourceType> | undefined
   readonly matches: (url: string) => boolean
   /** Whose WebSocket frames are recorded, the browser's or the page script's, or none. */
   readonly webSocketFrames: NetworkConnection.ObservedBy | undefined
@@ -103,7 +105,8 @@ export const collect = (
   found: ReturnType<typeof Handles.target>,
   bodies: ReadonlyArray<"request" | "response">,
   limit: ByteSize.ByteSize,
-  id: Diagnostics.OperationId
+  id: Diagnostics.OperationId,
+  skipResponses?: ReadonlyArray<NetworkRequest.ResourceType> | undefined
 ): Effect.Effect<void, Reason.BackendFailure | Reason.Unsupported | Deadline.Timeout, Scope.Scope> => {
   const scope: Adapter.DeclarationScope = found._tag === "Page"
     ? { _tag: "Page", page: (found.behind.entry as Model.PageEntry).id }
@@ -111,7 +114,8 @@ export const collect = (
   return runtime.model.adapter.declare(scope, {
     _tag: "BodyCollection",
     bodies,
-    maxBytes: ByteSize.toNumberUnsafe(limit)
+    maxBytes: ByteSize.toNumberUnsafe(limit),
+    ...(skipResponses === undefined || skipResponses.length === 0 ? {} : { skipResponses })
   })
     .pipe(
       Effect.asVoid,
@@ -164,7 +168,7 @@ export const start = (
       const response = (yield* hop.state.get).response
       if (
         settings.content !== "omit" && end._tag === "Finished" && Option.isSome(response) &&
-        hasBody(response.value.status)
+        hasBody(response.value.status) && settings.skipResponses?.includes(recorded.request.resourceType) !== true
       ) {
         recorded.body = yield* runtime.model.adapter.responseBody(recorded.request.hop).pipe(
           Effect.option

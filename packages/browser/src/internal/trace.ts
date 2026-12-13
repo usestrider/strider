@@ -13,7 +13,8 @@
  * - **DOM snapshots** (`capture.ts`): every frame of the action's page captured before and after each
  *   action, the target, resolved by the action's locator, marked in the one after. A snapshot's secret values
  *   are redacted at export under the strict preset.
- * - **Network.** The HAR's entries, in `trace.network`, with their bodies in `resources/`.
+ * - **Network.** The HAR's entries, in `trace.network`, with their bodies in `resources/`, but for the scripts' a
+ *   page loads unless asked.
  *
  * Times come from the library's monotonic clock, never Effect's `Clock`; params are redacted under
  * the diagnostics preset in force at export.
@@ -37,6 +38,7 @@ import * as Diagnostics from "../Diagnostics.ts"
 import * as Expect from "../Expect.ts"
 import type * as FilePath from "../FilePath.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
+import type * as NetworkRequest from "../NetworkRequest.ts"
 import type * as Target from "../Target.ts"
 import * as TestRun from "../test/TestRun.ts"
 import type * as UncaughtException from "../UncaughtException.ts"
@@ -56,11 +58,19 @@ import * as Recordings from "./recordings.ts"
 import * as Runtime from "./runtime.ts"
 import * as Spans from "./spans.ts"
 
+/**
+ * The requests whose response bodies a trace leaves out unless asked: the scripts a page loads, which the viewer
+ * never runs. JavaScript fetched with `fetch` or `XMLHttpRequest` is data the page reads, so it keeps its body.
+ */
+export const scriptResources: ReadonlyArray<NetworkRequest.ResourceType> = ["script"]
+
 /** What a recording asks for. */
 export interface Settings {
   readonly screenshots: "perAction" | "off"
   readonly screencast: "native" | { readonly polled: Duration.Input } | "off"
   readonly network: boolean
+  /** Whether the network keeps the bodies of the scripts a page loads, which the viewer never runs. */
+  readonly scriptBodies: boolean
   readonly domSnapshots: boolean
 }
 
@@ -645,12 +655,13 @@ export const start = Effect.fnUntraced(function*(
     }
   }
 
-  // Network entries, with their bodies, as a HAR records them
+  // Network entries, with their bodies, as a HAR records them, but for the scripts' unless asked
   const network = settings.network
     ? Option.some(
       (yield* HarImpl.start(runtime, target.entry, {
         content: "attach",
         requestBodies: false,
+        ...(settings.scriptBodies ? {} : { skipResponses: scriptResources }),
         matches: () => true,
         // The browser's frames where it reports them, else those of a page script a caller put in place
         webSocketFrames: (yield* Filters.supported(runtime, "webSocketFrames")) ? "browser" : "script",

@@ -2311,6 +2311,18 @@ starts, and a directory changed while they are read or written isn't guarded aga
 `FileSystem` can't open a file without following links, or relative to a directory already checked, so guarding at
 the moment of use, which no second check could do, was rejected.
 
+## A trace leaves out the scripts' bodies
+
+A trace with `network: true` records no body for a request whose resource type is `script`, unless
+`includeScriptBodies: true` asks for them; the entry stays, with its headers and sizes. The trace viewer never runs a
+snapshot's scripts, so their bodies only add size, and a trace shared from CI would carry every bundle the page
+loaded, at a cost in archive size, in the browser's memory, and in a body read for each. The rule goes by resource
+type, as Playwright's does: JavaScript fetched with `fetch` or `XMLHttpRequest` is data the page reads, and keeps its
+body. Leaving out by MIME type was rejected, since it would drop that data too. The trace declares its body
+collection without scripts, so a backend that keeps a body for each collection, Firefox's, releases a script's for the
+trace as its response ends; a `Har` recorded beside the trace still keeps every body. Keeping every body, so the
+network tab shows the exact script the browser received, was rejected as the default and is the option.
+
 ## Firefox launches print untagged PDFs
 
 Every Firefox Strider launches writes `accessibility.tagged_pdf_output.enabled` as `false`, whatever the launch profile,
@@ -2445,3 +2457,14 @@ Playwright's, the restore runs on failure too. It applies to every action that t
 `modifiers`, presses and hovers included, so the option means one thing everywhere. Rejected: additive modifiers,
 where a list only adds to what is held and `[]` means the same as leaving it out, which keeps a hold's key events to
 the ones asked for but leaves no plain gesture during a hold.
+
+## A text pattern tests the text as written; a string compares it collapsed
+
+Every text matcher, in `getByText`, `getByLabel`, the placeholder, alt, and title queries, a filter's `hasText` and
+`hasNotText`, `toHaveText`, and `toContainText`, with or without `useInnerText`, is handed the text, label, or
+attribute as written. A string compares with whitespace collapsed and trimmed on both sides, so markup's indentation
+and line breaks don't matter to it; a regular expression tests the text as it is. Playwright matches the same way, and
+a pattern is how an author asserts a line break, indentation, or repeated spaces. `readText` still returns the
+collapsed text, and accessible-name matchers still read accname's flat string, which is collapsed already. Rejected:
+collapsing for both, which kept one text for reads and every matcher but left no way to assert whitespace with a
+text matcher.

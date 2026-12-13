@@ -12,6 +12,9 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Layer from "effect/Layer"
 import * as Logger from "effect/Logger"
 import * as Stream from "effect/Stream"
+import { createHash } from "node:crypto"
+import * as http from "node:http"
+import type * as net from "node:net"
 import { site } from "./adapter/harness.ts"
 import { chromium, firefox, webkitgtk } from "./browsers.ts"
 import { socketConnector } from "./sockets.ts"
@@ -33,6 +36,51 @@ const backends = [
     )
   ]
 ] as const
+
+// A WebSocket server that records the close frame each connection receives, by path, and answers it.
+const closeRecorder = Effect.acquireRelease(
+  Effect.callback<{
+    readonly server: http.Server
+    readonly sockets: Set<net.Socket>
+    readonly origin: string
+    readonly closes: Map<string, Deferred.Deferred<{ readonly code: number; readonly reason: string }>>
+  }>((resume) => {
+    const closes = new Map<string, Deferred.Deferred<{ readonly code: number; readonly reason: string }>>()
+    const sockets = new Set<net.Socket>()
+    const server = http.createServer((_, response) => response.end())
+    server.on("upgrade", (request: http.IncomingMessage, socket: net.Socket) => {
+      sockets.add(socket)
+      socket.on("close", () => sockets.delete(socket))
+      socket.on("end", () => socket.end())
+      const key = request.headers["sec-websocket-key"]
+      const accept = createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64")
+      socket.write(
+        `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
+      )
+      socket.on("data", (data: Buffer) => {
+        if ((data[0]! & 0x0f) !== 8) return
+        const length = data[1]! & 0x7f
+        const mask = data.subarray(2, 6)
+        const payload = Buffer.from(data.subarray(6, 6 + length).map((byte, i) => byte ^ mask[i % 4]!))
+        const close = payload.length >= 2
+          ? { code: payload.readUInt16BE(0), reason: payload.subarray(2).toString("utf8") }
+          : { code: 1005, reason: "" }
+        const recorded = closes.get(request.url ?? "")
+        if (recorded !== undefined) Deferred.doneUnsafe(recorded, Effect.succeed(close))
+        socket.end(Buffer.concat([Buffer.from([0x88, payload.length]), payload]))
+      })
+    })
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as net.AddressInfo
+      resume(Effect.succeed({ server, sockets, origin: `ws://127.0.0.1:${port}`, closes }))
+    })
+  }),
+  ({ server, sockets }) =>
+    Effect.callback<void>((resume) => {
+      for (const socket of sockets) socket.destroy()
+      server.close(() => resume(Effect.void))
+    })
+)
 
 for (const [name, backend] of backends) {
   describe(`${name} context WebSocket routing`, () => {
@@ -804,6 +852,46 @@ for (const [name, backend] of backends) {
           yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(document)}`)
           yield* page.locator("#out").pipe(Expect.toHaveText("[\"replacement\",\"replacement\"]"))
         }), 60_000)
+
+      it.effect(
+        "forwards a page-side close of a proxied connection to the server with its code and reason",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const recorder = yield* closeRecorder
+            const page = yield* Browser.newPage()
+            yield* page.goto(origin, { waitUntil: "load" })
+            const cases = [
+              { path: "/close-coded", close: { code: 3009, reason: "oops" } as const },
+              // A close without a code is what the browser's own close() sends: an empty close frame
+              { path: "/close-bare", close: {} as const }
+            ]
+            for (const { close, path } of cases) {
+              const received = yield* Deferred.make<{ readonly code: number; readonly reason: string }>()
+              recorder.closes.set(path, received)
+              const registration = yield* page.context.routeWebSocket(`${recorder.origin}${path}`, (connection) =>
+                Effect.gen(function*() {
+                  const server = yield* connection.connectToServer({})
+                  yield* connection.page.close(close)
+                  return server
+                }), {
+                implementation: "script",
+                timing: name === "WebKit" ? "bestEffort" : "beforeAuthorScript"
+              })
+              const seen = yield* page.evaluateInMainWorld((url: string) =>
+                new Promise<{ code: number; reason: string }>((resolve) => {
+                  const socket = new WebSocket(url)
+                  socket.onclose = (event) =>
+                    resolve({ code: event.code, reason: event.reason })
+                }), `${recorder.origin}${path}`)
+              const server = yield* Deferred.await(received)
+              yield* registration.remove
+              const expected = "code" in close ? close : { code: 1005, reason: "" }
+              assert.deepStrictEqual({ page: seen, server }, { page: expected, server: expected })
+            }
+          }),
+        60_000
+      )
 
       it.effect(
         "closes on handler failure or a failing decision, and rejects native-reserved close codes",
