@@ -1633,10 +1633,11 @@ A page can evaluate a value without delivering it in time, so a strict deadline 
 has passed. Only when no check returned a value does it record `{ error: "a check was still running at the deadline" }`
 for the unfinished check; this diagnostic describes that check rather than a value. A check cut off by the deadline
 says less than the value before it, which is what the caller needs to see why the condition didn't hold.
-The deadline bounds the first check as it does the later ones, so budgets compose: an expectation inside a step with
-two seconds left ends within them, even when the page has stopped answering. A deadline shorter than one round trip to
-the page can therefore fail with no observation though the condition already holds. To check once, now, use a read
-(`read*`, `is*`), which never waits for the condition.
+The deadline bounds the first check as it does the later ones, so an expectation inside a step with two seconds left
+stops checking when they run out, even when the page has stopped answering. A deadline shorter than one round trip to
+the page can therefore fail with no observation though the condition already holds. Explaining a locator's failure (its
+`nearest` and `suggestions`) may then take up to a second more, under a budget of its own. To check once, now, use a
+read (`read*`, `is*`), which never waits for the condition.
 Rejected: inventing a page value Strider never received, and waiting past the deadline for a reply, which breaks
 the caller’s budget. Playwright does the second for its first check, which runs outside the assertion's timeout: a
 condition that already holds passes under a timeout of 1 ms, but a page that doesn't answer holds the assertion past
@@ -2550,13 +2551,13 @@ the ones asked for but leaves no plain gesture during a hold.
 
 ## readText reads text content, an SVG element's included
 
-`readText` reads an element's text content with whitespace collapsed, leaving out `script` and `style`: the text
-`getByText` matches, so a locator found by its text reads that text back. An SVG element has text content, so a chart's
-label reads as any other text does. Its counterpart in Playwright is `textContent`, which reads SVG too, though as
-written and with `script` and `style` in it. `readInnerText` is the counterpart of `innerText`, the text as the browser
-lays it out, which only HTML elements have, and fails with `WrongElement` on an SVG element. Rejected: refusing SVG in
-`readText` as well, as Playwright's `innerText` does, which would leave a chart's labels findable by their text but not
-readable.
+`readText` reads flat-tree text with whitespace collapsed and trimmed, skipping `script`, `style`, `noscript`, and
+`template`, and using a button-like input's value: the same text `getByText` matches, so a locator found by its text
+reads that text back. An SVG element has text content, so a chart's label reads as any other text does. Its
+counterpart in Playwright is `textContent`, which reads SVG too, though as written and with `script` and `style` in it.
+`readInnerText` is the counterpart of `innerText`, the text as the browser lays it out, which only HTML elements have,
+and fails with `WrongElement` on an SVG element. Rejected: refusing SVG in `readText` as well, as Playwright's
+`innerText` does, which would leave a chart's labels findable by their text but not readable.
 
 ## A text pattern tests the text as written; a string compares it collapsed
 
