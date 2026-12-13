@@ -1162,6 +1162,54 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
 
   layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
     (it) => {
+      it.effect("reads the preferences a prefs.js sets, as Firefox does", () =>
+        Effect.sync(() => {
+          const text = [
+            `// user_pref("commented", 1);`,
+            `# user_pref("commented", 1);`,
+            `/* user_pref("commented", 1);`,
+            `*/ user_pref('single', 'it\\'s // "text"');`,
+            `user_pref( "spaced" /* here */ , -5 ) ;user_pref("same.line", true);`,
+            `user_pref("escaped", "\\x41\\u00e9\\n\\\\");`,
+            `user_pref("last", false)`
+          ].join("\n")
+          assert.deepStrictEqual(FirefoxLauncher.statements(text).map(({ name, value }) => [name, value]), [
+            ["single", `it's // "text"`],
+            ["spaced", -5],
+            ["same.line", true],
+            ["escaped", "Aé\n\\"],
+            ["last", false]
+          ])
+          // Put back among others, a statement needs its semicolon
+          assert.strictEqual(FirefoxLauncher.statements(text).at(-1)!.text, `user_pref("last", false);`)
+        }))
+
+      it.effect("doesn't take back a default that a line of the caller's user.js sets", () =>
+        Effect.sync(() => {
+          const mine = `user_pref("a.default", 1);\n`
+          const overrides = FirefoxLauncher.overridesOf("", mine, { "a.profile": 2 }, { "a.default": 1 })
+          const saved = `user_pref("a.default", 1);\nuser_pref("a.profile", 2);\n`
+          assert.strictEqual(FirefoxLauncher.restoredPrefsJs(saved, overrides), mine)
+          const left = FirefoxLauncher.leftOverrides(
+            FirefoxLauncher.profileUserJs(mine, { "a.profile": 2 }, { "a.default": 1 })
+          )
+          assert.strictEqual(FirefoxLauncher.restoredPrefsJs(saved, left!), mine)
+          assert.isUndefined(FirefoxLauncher.leftOverrides(mine))
+        }))
+
+      it.effect("keeps the recorded values when a second launch in the folder fails while the first runs", () =>
+        Effect.gen(function*() {
+          const profile = yield* profileOf
+          const before = `user_pref("a.overridden", 1);\n`
+          yield* write(`${profile}/prefs.js`, before)
+          yield* session(profile, { prefs: { "a.overridden": 2 } }, {
+            running: session(profile, { prefs: { "a.overridden": 3 } }, {}).pipe(Effect.orDie, Effect.asVoid),
+            exiting: write(`${profile}/prefs.js`, `user_pref("a.overridden", 2);\n`)
+          })
+          assert.strictEqual(yield* read(`${profile}/prefs.js`), before)
+          assert.isUndefined(yield* read(`${profile}/user.js`))
+        }).pipe(Effect.scoped))
+
       it.effect("takes back what it wrote once Firefox has exited, and keeps what the session changed", () =>
         Effect.gen(function*() {
           const fs = yield* FileSystem.FileSystem
