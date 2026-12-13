@@ -1491,6 +1491,30 @@ rejected for that reason, and a `close` that only disconnects an attached browse
 Automation protocols have no command that ends the browser, so its capability table lists `browser.close` as
 unsupported rather than `close` doing nothing there.
 
+## Declarations belong to the connection that made them
+
+A viewport, a route, or any other declaration belongs to the connection that made it. When two programs attach to one
+Chromium, `page.viewportSize` gives each the size it declared itself, and `None` where only the other program set one.
+So a program can trust what it reads back, releasing a declaration restores its own earlier one, and sharing a browser
+takes no extra process beside it. The cost is that the programs still affect the same page without Strider saying so:
+the page has the size the other set, which only measuring in the page shows, and a request can pass through both
+programs' routes. The protocols have no command that lists another client's overrides or routes. A server between the
+programs and the browser, which is how Playwright's clients can share a context and its state, was rejected: every
+program would have to connect through that server, rather than to the browser itself, to share its declarations.
+Guessing the other program's settings from the page was rejected too: a measured size doesn't say whether it was
+declared, or by whom.
+
+## What a connection creates closes with it
+
+A page or context closes with the scope that acquired it, at the latest as its connection's layer closes, on an attached
+browser as on a launched one. Pages that were already open stay open. A program that attaches to someone's browser
+therefore leaves no tabs behind when it finishes, fails, or is interrupted, with no cleanup of its own to write. A
+process killed outright runs no cleanup, so what is left is up to the browser: Chromium removes the contexts the
+connection created, with their pages, unless the experimental API made them reclaimable, but keeps a page opened in the
+default context, and Firefox removes nothing. The cost is that a program can't open a tab and leave it for someone when
+it exits: such a tab has to be one it didn't create. Leaving created pages open on disconnect was rejected, since every
+run that didn't close its own would add tabs to a browser others use.
+
 ## Chromium screencast ownership belongs to the session
 
 CDP's parameterless Page.stopScreencast stops the session's stream, not one acquisition. Pinned Chromium
@@ -2493,6 +2517,15 @@ body. Leaving out by MIME type was rejected, since it would drop that data too. 
 collection without scripts, so a backend that keeps a body for each collection, Firefox's, releases a script's for the
 trace as its response ends; a `Har` recorded beside the trace still keeps every body. Keeping every body, so the
 network tab shows the exact script the browser received, was rejected as the default and is the option.
+
+## Recordings of one context are independent
+
+A context or page can have several recordings at once, each with its own scope, options, and export, and no recording's
+snapshots refer to another's. A test runner can trace every test while a test records a trace of its own on the same
+context, and neither has to know of the other or stop early. The cost is that each recording does its own capture work:
+two traces with DOM snapshots and screenshots take each twice around an action, one recording after the other, so the
+action takes longer, and each keeps its own copy of the response bodies it records. Refusing the second trace, as
+Playwright does, was rejected: a test's own trace would fail whenever its runner was already tracing.
 
 ## Firefox launches print untagged PDFs
 
