@@ -109,7 +109,9 @@ const testRun = makeTestRun(() => TestRunner.getCurrentTest())
  * **Details**
  *
  * Screenshots default to `"perAction"`, DOM snapshots and network to `true`, and screencast to `"off"`.
- * Disabling network requires explicitly disabling DOM snapshots too.
+ * Disabling network requires explicitly disabling DOM snapshots too. The network leaves out the bodies of the
+ * scripts a page loads, such as a `<script src>`'s, unless `includeScriptBodies` is `true`; JavaScript fetched with
+ * `fetch` or `XMLHttpRequest` keeps its body.
  *
  * @stability unstable
  * @category models
@@ -123,18 +125,20 @@ export type TraceOptions =
     readonly screencast?: Trace.CaptureOptions["screencast"]
     /** Directory for failed attempts; created recursively when an archive is exported. */
     readonly directory: string
+    /** Keeps the bodies of the scripts a page loads in the network entries; needs network capture. @default false */
+    readonly includeScriptBodies?: boolean | undefined
   }
   & (
     | {
       /** DOM snapshots rendered with recorded network resources. @default true */
       readonly domSnapshots?: true | undefined
-      /** Requests and response bodies. @default true */
+      /** Requests and response bodies, but for the scripts'. @default true */
       readonly network?: true | undefined
     }
     | {
       /** Disables DOM snapshots, allowing network capture to be disabled too. */
       readonly domSnapshots: false
-      /** Requests and response bodies. @default true */
+      /** Requests and response bodies, but for the scripts'. @default true */
       readonly network?: boolean | undefined
     }
   )
@@ -208,7 +212,8 @@ export const withTest = (
           if (!active) return
           const capture = {
             screenshots: options.screenshots ?? "perAction",
-            screencast: options.screencast ?? "off"
+            screencast: options.screencast ?? "off",
+            ...(options.includeScriptBodies === true ? { includeScriptBodies: true } : {})
           } as const
           const settings: Trace.Options = options.domSnapshots === false
             ? { ...capture, domSnapshots: false, network: options.network ?? true }

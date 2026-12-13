@@ -2301,6 +2301,18 @@ starts, and a directory changed while they are read or written isn't guarded aga
 `FileSystem` can't open a file without following links, or relative to a directory already checked, so guarding at
 the moment of use, which no second check could do, was rejected.
 
+## A trace leaves out the scripts' bodies
+
+A trace with `network: true` records no body for a request whose resource type is `script`, unless
+`includeScriptBodies: true` asks for them; the entry stays, with its headers and sizes. The trace viewer never runs a
+snapshot's scripts, so their bodies only add size, and a trace shared from CI would carry every bundle the page
+loaded, at a cost in archive size, in the browser's memory, and in a body read for each. The rule goes by resource
+type, as Playwright's does: JavaScript fetched with `fetch` or `XMLHttpRequest` is data the page reads, and keeps its
+body. Leaving out by MIME type was rejected, since it would drop that data too. The trace declares its body
+collection without scripts, so a backend that keeps a body for each collection, Firefox's, releases a script's for the
+trace as its response ends; a `Har` recorded beside the trace still keeps every body. Keeping every body, so the
+network tab shows the exact script the browser received, was rejected as the default and is the option.
+
 ## Firefox launches print untagged PDFs
 
 Every Firefox Strider launches writes `accessibility.tagged_pdf_output.enabled` as `false`, whatever the launch profile,
