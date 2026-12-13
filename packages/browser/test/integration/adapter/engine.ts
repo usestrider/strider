@@ -2666,6 +2666,49 @@ export const engine = (backend: Backend) =>
             assert.strictEqual(result.value.value, 2, "both captures must accumulate their own stable samples")
           }), timeout)
 
+        // Each round runs 150 ms. A second round that carried the first's two samples would read its third, 100 ms
+        // after the last, and answer Ready; one that starts afresh has only two samples by its end.
+        const releaseCase = (name: string, releaseAt: "after" | "during") =>
+          it.effect(name, () =>
+            Effect.gen(function*() {
+              const { call } = yield* open(
+                backend,
+                `<button id="go">Go</button>`,
+                `() => {
+                  (${controlledCooperativeClock})()
+                  globalThis[Symbol.for("@usestrider/browser/clock/real")].requestAnimationFrame = () => 0
+                }`
+              )
+              const result = yield* call(
+                `async (json, releaseAt) => {
+                  const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+                  const advance = async (ms) => {
+                    globalThis.engineTestAdvance(ms)
+                    for (let i = 0; i < 20; i++) await Promise.resolve()
+                  }
+                  const release = () => engine.run(JSON.stringify({ op: "measureRelease", token: "released" }))
+                  const round = async () => {
+                    let response
+                    engine.run(json).then(value => { response = JSON.parse(value) })
+                    await advance(50)
+                    if (releaseAt === "during") await release()
+                    await advance(50)
+                    await advance(50)
+                    return response?._tag ?? "Pending"
+                  }
+                  const first = await round()
+                  if (releaseAt === "after") await release()
+                  return first + " " + (await round())
+                }`,
+                [string(JSON.stringify({ ...measure(2), cap: 150, measure: "released" })), string(releaseAt)]
+              )
+              assert(result._tag === "Value" && result.value.type === "string")
+              assert.strictEqual(result.value.value, "NotReady NotReady", "the second round starts afresh")
+            }), timeout)
+
+        releaseCase("drops a measure's samples once its capture releases them", "after")
+        releaseCase("doesn't keep the samples of a measure round that finishes after its release", "during")
+
         it.effect("filters role queries by native and ARIA states", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
