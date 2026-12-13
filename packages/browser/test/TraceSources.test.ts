@@ -60,7 +60,8 @@ const scenario = (run: Effect.Effect<void>, read?: "missing" | "interrupt", page
       screenshots: "off",
       screencast: "off",
       domSnapshots: false,
-      network: false
+      network: false,
+      scriptBodies: false
     }, yield* Effect.scope)
     yield* run
     yield* trace.exportTrace("/trace.zip")
