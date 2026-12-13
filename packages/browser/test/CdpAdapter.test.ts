@@ -8,6 +8,7 @@ import {
   NetworkRequest,
   Reason,
   Route,
+  Trace,
   VideoWriter
 } from "@usestrider/browser"
 import * as Context from "effect/Context"
@@ -2458,6 +2459,80 @@ const replyCapture = (browser: Effect.Success<typeof makeBrowser>, command: Sent
   browser.receive({ id: command.id, sessionId: command.sessionId, result: { data: "AA==" } })
 
 describe("Chromium capture document replacement", () => {
+  it.effect("returns capture invalidation only after its background is reset", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders()
+        const page = yield* h.page.control
+        const pending = yield* Effect.forkScoped(
+          page.screenshot({ caret: "initial", omitBackground: true }).pipe(Effect.flip)
+        )
+        yield* Queue.take(h.captures)
+        yield* h.browser.receive(replacementEvent())
+        yield* h.barrier
+        let reset = yield* Queue.take(h.preparation)
+        while (reset.method !== "Emulation.setDefaultBackgroundColorOverride") reset = yield* Queue.take(h.preparation)
+        yield* drain
+        assert.isUndefined(pending.pollUnsafe(), "invalidation returns after the background reset")
+        yield* h.browser.receive({ id: reset.id, sessionId: reset.sessionId, result: {} })
+        const error = yield* Fiber.join(pending)
+        assert.strictEqual(error._tag, "PageError")
+        if (error._tag === "PageError") assert.strictEqual(error.reason._tag, "CaptureInvalidated")
+      })
+    ).pipe(onTestClock))
+
+  it.effect("does not let an unanswered polled trace capture block replacement screenshots", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders()
+        const page = yield* h.page.control
+        yield* Trace.record(page, { screenshots: "off", screencast: { polled: "10 millis" } })
+        yield* TestClock.adjust("10 millis")
+        yield* Queue.take(h.captures)
+        // Chromium can leave the pre-navigation capture unanswered; deliver only the committed replacement.
+        yield* h.browser.receive(replacementEvent())
+        yield* h.barrier
+        const next = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
+        yield* drain
+        assert.strictEqual(yield* Queue.size(h.captures), 1, "replacement capture must not wait for the old document")
+        yield* replyCapture(h.browser, yield* Queue.take(h.captures))
+        assert.deepStrictEqual(Array.from(yield* Fiber.join(next)), [0])
+      })
+    ).pipe(onTestClock))
+
+  it.effect("returns an omitBackground screenshot only once its background is reset", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders()
+        const page = yield* h.page.control
+        const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial", omitBackground: true }))
+        yield* replyCapture(h.browser, yield* Queue.take(h.captures))
+        let reset = yield* Queue.take(h.preparation)
+        while (reset.method !== "Emulation.setDefaultBackgroundColorOverride") reset = yield* Queue.take(h.preparation)
+        yield* drain
+        assert.isUndefined(pending.pollUnsafe(), "the screenshot returns after its background reset")
+        yield* h.browser.receive({ id: reset.id, sessionId: reset.sessionId, result: {} })
+        assert.deepStrictEqual(Array.from(yield* Fiber.join(pending)), [0])
+      })
+    ).pipe(onTestClock))
+
+  it.effect("keeps an interrupted native capture exclusive until its reply", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders()
+        const page = yield* h.page.control
+        const first = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
+        const command = yield* Queue.take(h.captures)
+        yield* Fiber.interrupt(first)
+        const second = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
+        yield* drain
+        assert.strictEqual(yield* Queue.size(h.captures), 0, "the first native command has not replied")
+        yield* replyCapture(h.browser, command)
+        yield* replyCapture(h.browser, yield* Queue.take(h.captures))
+        assert.deepStrictEqual(Array.from(yield* Fiber.join(second)), [0])
+      })
+    ).pipe(onTestClock))
+
   for (const preparation of ["native", "layout", "element"] as const) {
     it.effect(`fails promptly during ${preparation} capture preparation or dispatch`, () =>
       Effect.gen(function*() {

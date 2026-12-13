@@ -199,6 +199,11 @@ export interface PageEntry {
    */
   closeRequested: L1Target.PageClosed | undefined
   ended: boolean
+  /**
+   * One screenshot of the page at a time, since Chromium applies a capture's clip to the whole page: taken before its
+   * layout metrics, and once sent, held until the capture settles or the page's main document is replaced.
+   */
+  captureLock?: Semaphore.Semaphore | undefined
 }
 
 export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
