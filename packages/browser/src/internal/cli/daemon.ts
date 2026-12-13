@@ -42,6 +42,7 @@ import * as RpcServer from "effect/rpc/RpcServer"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import type * as Socket from "effect/socket/Socket"
+import * as Stdio from "effect/Stdio"
 import * as Stream from "effect/Stream"
 import * as CapturePolicy from "../../ai/CapturePolicy.ts"
 import * as Bidi from "../../bidi/Bidi.ts"
@@ -2041,16 +2042,31 @@ const ready = (path: string, text: string) => announce(path, { _tag: "Ready", te
 /** Where the client that started the daemon listens for what became of the start. */
 class Announce extends Context.Service<Announce, string>()("@usestrider/browser/cli/Announce") {}
 
+/** `strider start`'s arguments, which the client writes to standard input and closes. */
+const startArguments = Effect.flatMap(Stdio.Stdio, (stdio) => stdio.stdin.pipe(Stream.decodeText(), Stream.mkString))
+  .pipe(
+    Effect.flatMap(Schema.decodeEffect(Protocol.StartArgumentsJson)),
+    // The error would show what was read, which can hold a credential
+    Effect.mapError(() =>
+      new CommandFailed({
+        error: "InvalidStart",
+        message: "the session's daemon didn't get start's arguments on its standard input"
+      })
+    )
+  )
+
 /**
  * The daemon: `strider start`'s flags, the session they describe, and its end. `announceTo` is the socket the
- * client that started it listens on.
+ * client that started it listens on. The flags come on standard input, since a command line shows to other users;
+ * when they are missing or malformed, the client hears that the start failed.
  */
-export const daemon = (announceTo: string, argv: ReadonlyArray<string>) => {
+export const daemon = (announceTo: string) => {
   const lines: Array<string> = []
-  return Effect.flatMap(
-    Session.version,
-    (version) => Command.runWith(Command.make("strider").pipe(Command.withSubcommands([start])), { version })(argv)
-  ).pipe(
+  return Effect.gen(function*() {
+    const version = yield* Session.version
+    const argv = yield* startArguments
+    yield* Command.runWith(Command.make("strider").pipe(Command.withSubcommands([start])), { version })(argv)
+  }).pipe(
     Effect.provideService(Console.Console, capture((line) => void lines.push(line.text))),
     Effect.provideService(Announce, announceTo),
     Effect.exit,

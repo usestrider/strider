@@ -1,6 +1,7 @@
 /**
  * What the `strider` client, `strider mcp` and a forking `strider start` ask a session's daemon (CLI.md): an
- * `effect/rpc` group, served as NDJSON over the session's Unix socket, and the line a daemon prints as it starts.
+ * `effect/rpc` group, served as NDJSON over the session's Unix socket; and what a start passes between the client and
+ * the daemon: the arguments the client writes, and the line the daemon answers.
  *
  * - **Command** forwards a command's arguments, parsed in the daemon, and streams what it prints. A command that
  *   fails ends the stream with its exit code. Interrupting the call, as Ctrl-C does, interrupts the command alone.
@@ -59,6 +60,12 @@ export const Rpcs = RpcGroup.make(
   /** The storage state, encoded by `StorageState.Json`, which writes each secret value in full. */
   Rpc.make("State", { success: Schema.String, error: Tools.ToolFailure })
 )
+
+/**
+ * `strider start`'s arguments, as the client writes them to the daemon's standard input: one JSON array, which ends
+ * with the input.
+ */
+export const StartArgumentsJson = Schema.fromJsonString(Schema.Array(Schema.String))
 
 /** What a daemon prints on its standard output as it starts: its spec, once it serves, or why it couldn't. */
 export const Started = Schema.Union([

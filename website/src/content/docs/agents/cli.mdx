@@ -270,9 +270,10 @@ Otherwise, stop sending it commands and wait for its configured `--idle` timeout
 an explicit value at startup takes precedence, and further commands reset its idle timer.
 
 For manual termination, treat the old session's `lock` as a lead, not proof of process identity. Independently
-verify that its `pid` still belongs to your account's Strider daemon for that session: inspect its owner,
-command line, and session arguments, and compare its process start time with the lock's `startedAt` (Unix epoch
-milliseconds). A stale PID may now identify another process; neither a matching process name nor a live PID
+verify that its `pid` still belongs to your account's Strider daemon for that session: inspect its owner and
+command line, and compare its process start time with the lock's `startedAt` (Unix epoch milliseconds). The
+command line of a daemon that 0.19.0 or earlier started includes its session's arguments; a later one's has only
+`__daemon` and a socket's path, so there the start time is what ties it to the session. A stale PID may now identify another process; neither a matching process name nor a live PID
 alone is enough. If identity is uncertain, use the old CLI or wait instead. Only after verifying identity,
 request termination of that daemon with your OS process tools (for example, SIGTERM) and wait for it to exit.
 
