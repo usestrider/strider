@@ -5481,7 +5481,7 @@ it.effect("retires a Firefox missing realm without a handler error and reclaims 
           const registration = yield* context.routeWebSocket(
             "**",
             Effect.fnUntraced(function*(socket) {
-              yield* socket.open({})
+              const decision = yield* socket.open({})
               if (socket.realm === realm.id) {
                 old.push(socket)
                 if (old.length === 14) yield* Deferred.succeed(ready, undefined)
@@ -5493,6 +5493,7 @@ it.effect("retires a Firefox missing realm without a handler error and reclaims 
                 next.push(socket)
                 if (next.length === 14) yield* Deferred.succeed(replaced, undefined)
               }
+              return decision
             }),
             { implementation: "script" }
           )
