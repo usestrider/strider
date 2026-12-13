@@ -144,6 +144,7 @@ const elementBox = (
         )
       // Each round carries its samples to the next, in the same document, until the capture ends
       const token = `${id}:measure:${++measures}`
+      // The documents that may hold samples
       const documents = new Set<Target.DocumentId>()
       const rounds = Effect.gen(function*() {
         while (true) {
@@ -151,6 +152,7 @@ const elementBox = (
           if (left <= 0) {
             return yield* Effect.fail<Runtime.SendFailure>({ _tag: "Deadline", hint: Option.getOrUndefined(hint()) })
           }
+          let sent: Target.DocumentId | undefined
           const answer = yield* Runtime.sendRouted(
             runtime,
             page,
@@ -164,7 +166,12 @@ const elementBox = (
               measure: token
             },
             id,
-            at
+            at,
+            // Owned before the round can store samples, so a capture cut short before the reply still releases them
+            (document) => {
+              sent = document
+              documents.add(document)
+            }
           ).pipe(
             Effect.mapError((failure): Runtime.SendFailure =>
               failure._tag === "Deadline" && failure.hint === undefined && failure.error === undefined
@@ -172,8 +179,10 @@ const elementBox = (
                 : failure
             )
           )
-          documents.add(answer.routed.document)
           const response = answer.response
+          // A round that ends any other way than not ready drops its samples as it answers. One the routing answered
+          // was never sent, so samples an earlier round stored are still there
+          if (response._tag !== "NotReady" && sent === answer.routed.document) documents.delete(answer.routed.document)
           if (response._tag === "Strict") {
             return strict(response)
           }
