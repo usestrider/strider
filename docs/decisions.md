@@ -2039,6 +2039,14 @@ which charges disabled contexts, and a browser-wide enabled switch, which charge
 
 Convert malformed browser-reported URLs to `about:blank` across adapters, including network and obligation events, so one unparseable string cannot end the connection's event fold. Show the reported string according to Diagnostics.CurrentPreset (REDACTED under default strict, exact under local) in a warning and an event on its own short-lived span, using the ingestion context's tracer and respecting tracing suppression. Reject throwing as an adapter defect at this boundary: browser data is outside the adapter's control. Use the same span naming and suppression settings as operations, with browser.operation identifying the original operation or diagnostic name. Keep the warning visible when tracing is suppressed. Reject raw malformed strings under strict because they may contain secrets. Keep empty and colon placeholders silent and optional script locations absent when unparseable.
 
+## A frame with no URL of its own reads `about:blank`
+
+Where a browser reports a frame's URL as empty, or as Chromium's `":"`, Strider reports `about:blank`, as for an iframe
+whose `javascript:""` source a Content-Security-Policy blocks. That is what `location.href` returns in such a frame, it
+is the same on all three browsers, and it is a valid absolute URL, so code can parse or compare a frame's URL with no
+case for an empty one. Playwright reports `about:blank` for that iframe on WebKit too. Rejected: the empty string
+Playwright reports for it on Chromium and Firefox, which would give one page different frame URLs in different browsers.
+
 ## Disable Firefox new-tab preloading in the automation profile
 
 Firefox's automation profile disables new-tab preloading with `browser.newtab.preload: false`. Firefox can announce its hidden preload as a top-level BiDi context even though its tab tree omits that browser. Preventing the preload avoids both that unusable context and its background load. Re-selecting a page was rejected because the preload is not a tab hiding it; closing or suppressing contexts by user-context/window identity was rejected because that can affect real tabs. Stock and caller-created launch profiles keep their own preferences.
@@ -2173,6 +2181,17 @@ matching document fails every operation, `count` and `all` included, with `Stric
 does. Rejected: page queries that search frames by default, which would make every query's cost and meaning depend on
 the frames a page happens to embed; and taking the first frame that matches, which would depend on the order frames
 load in.
+
+## A frame locator waits for its iframe, even one that was removed
+
+A frame locator finds its iframe again on every attempt, so a removed iframe is an element not there yet: an action, or
+an expectation that needs an element, waits for it until the deadline, and a read of an element fails at once with
+`NoMatch`. A test therefore keeps working when an app removes an iframe and adds it back, as a re-render does.
+Playwright's `frameLocator` does the same. The cost is that when the iframe never comes back, the failure arrives only
+at the deadline. Rejected: failing at once with `FrameDetached`, as a wait on Playwright's held `Frame` does, since the
+iframe's replacement could never satisfy the wait. Code that means one particular frame holds its `Frame`, from the
+frame locator's `resolve` or `page.frameById`, whose operations fail with `TargetGone` (`FrameDetached`) once that frame
+is removed.
 
 ## Handles don't lead back to their browser
 
