@@ -30,9 +30,7 @@ describe.runIf(process.platform === "linux")("group probe", () => {
     const waiting: Array<{ kind: Kind; count: number; resolve: () => void }> = []
     Object.assign(settings, {
       enabled: true,
-      firstMs: 200,
-      secondMs: 600,
-      lastMs: 5_000,
+      atMs: [200, 600, 5_000],
       pollMs: 20,
       onRecord: (kind: Kind, record: Snapshot) => {
         records.push({ kind, record })
@@ -82,6 +80,16 @@ describe.runIf(process.platform === "linux")("group probe", () => {
       // SIGTERM is signal 15: bit 14 of the ignored mask
       assert.isTrue((BigInt(`0x${sleep!.status!.SigIgn}`) & (1n << 14n)) !== 0n, sleep!.status!.SigIgn)
       assert.containsAllKeys(sleep!.status, ["SigBlk", "SigCgt", "SigPnd", "ShdPnd"])
+      assert.strictEqual(sleep!.status!.TracerPid, "0")
+      for (const field of ["NSpid", "NStgid"]) {
+        assert.include(sleep!.status![field]!.split(" "), String(sleep!.pid), field)
+      }
+      assert.strictEqual(sleep!.threads!.length, 1)
+      const [thread] = sleep!.threads!
+      assert.include(thread!, { tid: sleep!.pid, comm: "sleep", state: "S", wchan: sleep!.wchan! })
+      // Only root may read a kernel stack
+      assert.match(thread!.stack!, /^unreadable: E|^\[</)
+      assert.deepStrictEqual(left.record.tracers, [])
     }
     assert.isAtLeast(second!.record.afterMs, 600)
     assert.strictEqual(empty!.kind, "group-empty")
