@@ -20,6 +20,7 @@ import type * as CommandLine from "effect/process/CommandLine"
 import * as Random from "effect/Random"
 import * as Redacted from "effect/Redacted"
 import * as Schedule from "effect/Schedule"
+import type * as Scope from "effect/Scope"
 import * as Sink from "effect/Sink"
 import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
@@ -1105,6 +1106,155 @@ describe("Firefox launcher", () => {
           assert.strictEqual(written(once), once)
           assert.strictEqual(FirefoxLauncher.profileUserJs(once, {}), mine)
         }))
+    }
+  )
+})
+
+describe("Firefox's launch in a profile directory the caller keeps", () => {
+  const read = (file: string) =>
+    Effect.flatMap(FileSystem.FileSystem, (fs) => fs.readFileString(file)).pipe(Effect.orElseSucceed(() => undefined))
+  const write = (file: string, text: string) =>
+    Effect.flatMap(FileSystem.FileSystem, (fs) => fs.writeFileString(file, text))
+
+  /**
+   * Launches a Firefox that runs `running` as it starts and `exiting` as it's stopped, which is when a real one writes
+   * `prefs.js`, and that reports no endpoint, so the launch fails; then closes the launch's scope.
+   */
+  const session = <E, R>(
+    profile: string,
+    settings: FirefoxLauncher.Settings,
+    { exiting, running }: {
+      readonly running?: Effect.Effect<void, E, R>
+      readonly exiting?: Effect.Effect<void, E, R>
+    }
+  ) => {
+    const stderr = Stream.empty
+    const spawner = ChildProcessSpawner.make(() =>
+      Effect.gen(function*() {
+        yield* Effect.addFinalizer(() => (exiting ?? Effect.void).pipe(Effect.orDie))
+        yield* (running ?? Effect.void).pipe(Effect.orDie)
+        return ChildProcessSpawner.makeHandle({
+          pid: ChildProcessSpawner.ProcessId(9000004),
+          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(3)),
+          isRunning: Effect.succeed(false),
+          kill: () => Effect.void,
+          stdin: Sink.drain,
+          stdout: Stream.empty,
+          stderr,
+          all: stderr,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+          unref: Effect.succeed(Effect.void)
+        })
+      }) as Effect.Effect<ChildProcessSpawner.ChildProcessHandle, never, Scope.Scope>
+    )
+    return FirefoxLauncher.launch({ executablePath: process.execPath, userDataDir: profile, ...settings }).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.scoped,
+      Effect.flip
+    )
+  }
+  const profileOf = Effect.flatMap(
+    FileSystem.FileSystem,
+    (fs) => fs.makeTempDirectoryScoped({ prefix: "strider-test-profile-" })
+  )
+  const header = "// Mozilla User Preferences\n\n"
+
+  layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
+    (it) => {
+      it.effect("takes back what it wrote once Firefox has exited, and keeps what the session changed", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const profile = yield* profileOf
+          const overridden = `user_pref('a.overridden', "caf\\xe9"); // mine`
+          yield* write(
+            `${profile}/prefs.js`,
+            `${header}${overridden}\nuser_pref("a.reset", "2.0");\nuser_pref("a.session", 1);\n`
+          )
+          yield* fs.chmod(`${profile}/prefs.js`, 0o600)
+          yield* session(profile, {
+            prefs: { "a.overridden": `a "quote"`, "a.reset": "-1.0", "a.session": 2, "a.unset": true }
+          }, {
+            running: Effect.gen(function*() {
+              assert.include(yield* read(`${profile}/user.js`), `user_pref("a.unset", true);`)
+            }),
+            // Firefox doesn't write a preference at its default, as `a.reset` is here
+            exiting: write(
+              `${profile}/prefs.js`,
+              `${header}user_pref("a.overridden", "a \\"quote\\"");\nuser_pref("a.session", 3);\n` +
+                `user_pref("a.unset", true);\nuser_pref("b.session", "new");\n` +
+                `user_pref("dom.testing.testutils.enabled", true);\nuser_pref("ui.allPointerCapabilities", 6);\n`
+            )
+          })
+          assert.strictEqual(
+            yield* read(`${profile}/prefs.js`),
+            `${header}user_pref('a.overridden', "caf\\xe9");\nuser_pref("a.session", 3);\n` +
+              `user_pref("b.session", "new");\nuser_pref("a.reset", "2.0");\n`
+          )
+          assert.strictEqual((yield* fs.stat(`${profile}/prefs.js`)).mode & 0o777, 0o600)
+          // No user.js of Strider's, and no temporary file
+          assert.deepStrictEqual(yield* fs.readDirectory(profile), ["prefs.js"])
+        }).pipe(Effect.scoped))
+
+      it.effect("gives back the caller's user.js, with the edits made while Firefox ran", () =>
+        Effect.gen(function*() {
+          const profile = yield* profileOf
+          const file = `${profile}/user.js`
+          const mine = `user_pref("a.mine", 1);\n\n`
+          yield* write(file, mine)
+          yield* session(profile, {}, {})
+          assert.strictEqual(yield* read(file), mine)
+          yield* session(profile, {}, {
+            running: Effect.flatMap(read(file), (text) => write(file, `${text}user_pref("a.added", 2);\n`))
+          })
+          assert.strictEqual(yield* read(file), `user_pref("a.mine", 1);\nuser_pref("a.added", 2);\n`)
+        }).pipe(Effect.scoped))
+
+      it.effect("takes back at the next launch what a killed program left", () =>
+        Effect.gen(function*() {
+          const profile = yield* profileOf
+          const before = `${header}user_pref("a.overridden", "one\\ntwo");\n`
+          yield* write(`${profile}/prefs.js`, before)
+          yield* write(`${profile}/user.js`, `user_pref("a.mine", 1);\n`)
+          const saved = `${header}user_pref("a.overridden", 5);\nuser_pref("a.unset", 6);\nuser_pref("b.session", 7);\n`
+          let left = ""
+          yield* session(profile, { prefs: { "a.overridden": 5, "a.unset": 6 } }, {
+            running: Effect.map(read(`${profile}/user.js`), (text) => {
+              left = text ?? ""
+            })
+          })
+          // What the folder holds when the program dies before it can take anything back
+          yield* write(`${profile}/prefs.js`, saved)
+          yield* write(`${profile}/user.js`, left)
+          const restored = `${before}user_pref("b.session", 7);\n`
+          yield* session(profile, { headless: false }, {
+            running: Effect.gen(function*() {
+              assert.strictEqual(yield* read(`${profile}/prefs.js`), restored)
+              assert.notInclude(yield* read(`${profile}/user.js`), "a.overridden")
+            })
+          })
+          assert.strictEqual(yield* read(`${profile}/prefs.js`), restored)
+          assert.strictEqual(yield* read(`${profile}/user.js`), `user_pref("a.mine", 1);\n`)
+        }).pipe(Effect.scoped))
+
+      it.effect("closes when it can't take them back, and leaves the next launch to", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const profile = yield* profileOf
+          yield* write(`${profile}/prefs.js`, `user_pref("a.overridden", 1);\n`)
+          const error = yield* session(profile, { prefs: { "a.overridden": 2 } }, {
+            exiting: Effect.gen(function*() {
+              yield* write(`${profile}/prefs.js`, `user_pref("a.overridden", 2);\n`)
+              yield* fs.chmod(profile, 0o500)
+            })
+          }).pipe(Effect.ensuring(fs.chmod(profile, 0o700).pipe(Effect.orDie)))
+          assert(error._tag === "BrowserError")
+          assert.strictEqual(error.reason._tag, "ProcessExited")
+          assert.include(yield* read(`${profile}/user.js`), `user_pref("a.overridden", 2);`)
+          yield* session(profile, {}, {})
+          assert.strictEqual(yield* read(`${profile}/prefs.js`), `user_pref("a.overridden", 1);\n`)
+          assert.isUndefined(yield* read(`${profile}/user.js`))
+        }).pipe(Effect.scoped))
     }
   )
 })
