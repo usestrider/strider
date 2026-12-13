@@ -481,7 +481,11 @@ describe("strider export test", () => {
       state: undefined,
       steps: []
     })
-  const attaches = { chromium: "Chromium.layerConnect", bidi: "Bidi.layerConnect", webkit: "WebKit.layerAttach" } as const
+  const attaches = {
+    chromium: "Chromium.layerConnect",
+    bidi: "Bidi.layerConnect",
+    webkit: "WebKit.layerAttach"
+  } as const
   for (const backend of ["chromium", "bidi", "webkit"] as const) {
     it(`reads a ${backend} endpoint that carries a credential from configuration`, () => {
       const { endpointVariable, text } = attached(backend, "wss://u:PW@h.example/session?token=SECRET")

@@ -7,6 +7,7 @@
  * Reads (`pages`, `tabs`, `snapshot`, `find`, `screenshot`, `history`) aren't repeated. What runs only in a session,
  * a segment and a tab taken with `control` until its `release`, is a marked placeholder, which `placeholders` lists.
  * A check of a text with a secret in it is left out, with a comment, since a failed check prints the text (Q248).
+ * An attached browser's endpoint that may hold a credential is read from a variable, which `endpointVariable` names.
  *
  * A page the session came to know without a command that opened it is declared where a later statement names it,
  * as a reader would declare it: a popup with `Popup.next` from just before the command that opened it, or with the
@@ -18,6 +19,7 @@ import type * as PageNavigation from "../../PageNavigation.ts"
 import * as Reason from "../../Reason.ts"
 import type * as Snapshot from "../../Snapshot.ts"
 import * as Keys from "../keys.ts"
+import * as Redaction from "../redaction.ts"
 import * as Secrets from "../secrets.ts"
 import * as ToolkitImpl from "../toolkit.ts"
 import * as Tools from "../tools.ts"
@@ -296,7 +298,31 @@ const imports: Readonly<Record<string, string>> = {
   StorageState: "StorageState"
 }
 
-/** The test file, and what each of its placeholders stands for, which `export test` lists. */
+/**
+ * Whether an endpoint is only an origin and a path, which the test file can hold. A username, a password, a query, or
+ * a fragment may be a credential, and so may any part of an endpoint that doesn't parse or has no `//` after its
+ * scheme.
+ */
+const isPublic = (endpoint: string): boolean => {
+  const url = URL.parse(endpoint)
+  return url !== null && Redaction.hasAuthority(url) && url.username === "" && url.password === "" &&
+    url.search === "" && url.hash === ""
+}
+
+/** The variable the test reads its browser's endpoint from: one that holds none of the session's secrets. */
+const endpointVariableOf = (secrets: Readonly<Record<string, string>>): string => {
+  const taken = new Set(Object.values(secrets))
+  const name = "BROWSER_WS_ENDPOINT"
+  if (!taken.has(name)) return name
+  let n = 2
+  while (taken.has(`${name}_${n}`)) n++
+  return `${name}_${n}`
+}
+
+/**
+ * The test file, what each of its placeholders stands for, and the variable it reads its browser's endpoint from when
+ * that may hold a credential, both of which `export test` lists.
+ */
 export const render = (options: {
   readonly name: string
   readonly browser: Browser
@@ -308,7 +334,11 @@ export const render = (options: {
   readonly userDataDir?: string | undefined
   readonly viewport?: { readonly width: number; readonly height: number } | undefined
   readonly steps: ReadonlyArray<Step>
-}): { readonly text: string; readonly placeholders: ReadonlyArray<string> } => {
+}): {
+  readonly text: string
+  readonly placeholders: ReadonlyArray<string>
+  readonly endpointVariable: string | undefined
+} => {
   const used = new Set<string>(["Browser"])
   const placeholders: Array<string> = []
   const contextOptions = [
@@ -688,6 +718,17 @@ export const render = (options: {
     : options.browser.backend === "webkit"
     ? { module: "webkit", name: "WebKit" }
     : { module: "bidi", name: "Bidi" }
+  const attachedTo = options.browser._tag === "Attach" ? options.browser : undefined
+  const endpointVariable = attachedTo === undefined || isPublic(attachedTo.endpoint)
+    ? undefined
+    : endpointVariableOf(options.secrets)
+  if (endpointVariable !== undefined) used.add("Config").add("Redacted")
+  // The session adds /session to a BiDi endpoint given without a path, which Bidi.layerConnect takes as it is
+  const endpointPath = attachedTo?.backend === "bidi" && URL.parse(attachedTo.endpoint)?.pathname === "/session"
+    ? ", with the path /session"
+    : ""
+  const connect = (endpoint: string) =>
+    `${layer.name}.${attachedTo?.backend === "webkit" ? "layerAttach" : "layerConnect"}(${endpoint})`
   const browserLayer = options.browser._tag === "Launch"
     ? `${layer.name}.layer({ ${
       [
@@ -696,9 +737,14 @@ export const render = (options: {
         ...(options.browser.headless === undefined ? [] : ["headless: false"])
       ].join(", ")
     } })`
-    : `${layer.name}.${options.browser.backend === "webkit" ? "layerAttach" : "layerConnect"}(${
-      quote(options.browser.endpoint)
-    })`
+    : endpointVariable === undefined
+    ? connect(quote(options.browser.endpoint))
+    : [
+      `Layer.unwrap(Effect.gen(function*() {`,
+      `  const endpoint = yield* Config.Redacted(${quote(endpointVariable)})`,
+      `  return ${connect("Redacted.value(endpoint)")}`,
+      `}))`
+    ].join("\n")
   const library = [...used].filter((each) => each !== "Config" && each !== "Redacted").map((each) =>
     imports[each] ?? each
   ).sort()
@@ -729,6 +775,9 @@ export const render = (options: {
       ? [`import { SocketConnector } from "@usestrider/browser/protocol"`]
       : []),
     ``,
+    ...(endpointVariable === undefined ? [] : [
+      `// Set ${endpointVariable} to the endpoint the session attached to${endpointPath}: it may hold a credential, so it isn't written here`
+    ]),
     launchesWebKit(options.browser)
       ? `const browser = ${browserLayer}.pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, SocketConnector.layer((endpoint) => NodeSocket.makeNet({ host: endpoint.host, port: endpoint.port })))))`
       : options.browser._tag === "Attach"
@@ -745,5 +794,5 @@ export const render = (options: {
     `})`,
     ``
   ]
-  return { text: lines.join("\n"), placeholders }
+  return { text: lines.join("\n"), placeholders, endpointVariable }
 }

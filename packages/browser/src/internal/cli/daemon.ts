@@ -879,7 +879,7 @@ ${expressionSource}
             }
             yield* writeStateFile(savedState, snapshot)
           }
-          const { placeholders, text } = ExportTest.render({
+          const { endpointVariable, placeholders, text } = ExportTest.render({
             name: getDaemon().name,
             browser: getDaemon().browser,
             viewport: getDaemon().viewport,
@@ -894,6 +894,11 @@ ${expressionSource}
           const commands = getDaemon().recorder.steps.filter((step) => step._tag !== "Popup" && step._tag !== "Listed")
           yield* Console.log(`wrote ${commands.length} steps to ${resolved}`)
           for (const placeholder of placeholders) yield* Console.log(`  a placeholder for ${placeholder}`)
+          if (endpointVariable !== undefined) {
+            yield* Console.log(
+              `  set ${endpointVariable} to the attached browser's endpoint, which may hold a credential`
+            )
+          }
         })).pipe(Command.withDescription("Write the recorded session as a TypeScript test"))
     ])
   )

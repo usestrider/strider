@@ -2548,6 +2548,22 @@ describe("strider", () => {
         } finally {
           yield* run("-s", "remote", "stop")
         }
+        // One that may hold a credential is read from the variable the command names
+        const hosted = new URL(endpoint)
+        hosted.search = "?token=SECRET"
+        try {
+          const started = yield* run("start", "--name", "hosted", "--attach", hosted.href)
+          assert.strictEqual(started.code, 0, started.err)
+          const written = yield* run("-s", "hosted", "export", "test", file)
+          assert.strictEqual(written.code, 0, written.err)
+          assert.include(written.out, "set BROWSER_WS_ENDPOINT to the attached browser's endpoint")
+          assert.notInclude(started.out + started.err + written.out + written.err, "SECRET")
+          const text = fs.readFileSync(file, "utf8")
+          assert.include(text, `Config.Redacted("BROWSER_WS_ENDPOINT")`)
+          assert.notInclude(text, "SECRET")
+        } finally {
+          yield* run("-s", "hosted", "stop")
+        }
       }).pipe(Effect.provide(NodeServices.layer))
     ), timeout)
 
