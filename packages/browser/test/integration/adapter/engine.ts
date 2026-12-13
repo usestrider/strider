@@ -2551,6 +2551,226 @@ export const engine = (backend: Backend) =>
             assert.strictEqual(response.reason._tag, "NoRenderingOpportunity")
           }), timeout)
 
+        const measure = (stable: number): Extract<Engine.Request, { op: "act" }> => ({
+          op: "act",
+          steps: [{ _tag: "Css", selector: "#go" }],
+          checks: {
+            ...all,
+            rendered: false,
+            enabled: false,
+            notInert: false,
+            inViewport: false,
+            receivesPointer: false,
+            stable
+          },
+          cap: 1000,
+          action: { _tag: "Measure" },
+          apply: false
+        })
+
+        it.effect("measures a still element on a timer when its document renders no frame", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button id="go" style="position:absolute;left:10px;top:20px;width:30px;height:40px">Go</button>`,
+              "() => { globalThis.requestAnimationFrame = () => 0 }"
+            )
+            const response = yield* send(measure(2))
+            assert(response._tag === "Ready", JSON.stringify(response))
+            assert.deepInclude(response.box?.rect, { x: 10, y: 20, width: 30, height: 40 })
+          }), timeout)
+
+        it.effect("doesn't measure an element a timer keeps moving when its document renders no frame", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button id="go" style="position:absolute;left:10px;top:20px">Go</button>`,
+              `() => {
+                globalThis.requestAnimationFrame = () => 0
+                let left = 10
+                setInterval(() => { document.getElementById("go").style.left = (left += 1) + "px" }, 30)
+              }`
+            )
+            const response = yield* send(measure(2))
+            assert(response._tag === "NotReady", JSON.stringify(response))
+            assert.deepStrictEqual(response.reason, { _tag: "NotStable" })
+          }), timeout)
+
+        it.effect("doesn't shorten a measure's timer interval at a round boundary", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              `<button id="go">Go</button>`,
+              `() => {
+                (${controlledCooperativeClock})()
+                globalThis[Symbol.for("@usestrider/browser/clock/real")].requestAnimationFrame = () => 0
+              }`
+            )
+            const result = yield* call(
+              `async (json) => {
+                const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+                let response
+                engine.run(json).then(value => { response = JSON.parse(value) })
+                const advance = async (ms) => {
+                  globalThis.engineTestAdvance(ms)
+                  for (let i = 0; i < 20; i++) await Promise.resolve()
+                }
+                await advance(100)
+                await advance(50)
+                const early = response?._tag ?? "Pending"
+                // A sample at 200 ms would observe this movement; one at 150 ms misses it.
+                document.getElementById("go").style.marginLeft = "10px"
+                await advance(50)
+                return early
+              }`,
+              [string(JSON.stringify({ ...measure(2), cap: 150 }))]
+            )
+            assert(result._tag === "Value" && result.value.type === "string")
+            assert.notStrictEqual(result.value.value, "Ready", "two 100 ms intervals have not elapsed")
+          }), timeout)
+
+        it.effect("keeps independent measure samples when captures alternate rounds", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              `<button id="go">Go</button>`,
+              `() => {
+                (${controlledCooperativeClock})()
+                globalThis[Symbol.for("@usestrider/browser/clock/real")].requestAnimationFrame = () => 0
+              }`
+            )
+            const result = yield* call(
+              `async (json) => {
+                const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+                const request = JSON.parse(json)
+                const ready = new Set()
+                const samples = {}
+                for (let round = 0; round < 4; round++) {
+                  for (const capture of ["first", "second"]) {
+                    if (ready.has(capture)) continue
+                    let response
+                    engine.run(JSON.stringify({ ...request, samples: samples[capture] })).then(value => {
+                      response = JSON.parse(value)
+                    })
+                    for (let sample = 0; sample < 10; sample++) {
+                      globalThis.engineTestAdvance(100)
+                      for (let i = 0; i < 20; i++) await Promise.resolve()
+                    }
+                    samples[capture] = response?.samples
+                    if (response?._tag === "Ready") ready.add(capture)
+                  }
+                }
+                return ready.size
+              }`,
+              [string(JSON.stringify(measure(20)))]
+            )
+            assert(result._tag === "Value" && result.value.type === "number")
+            assert.strictEqual(result.value.value, 2, "both captures must accumulate their own stable samples")
+          }), timeout)
+
+        it.effect("keeps active capture samples when more than 32 captures overlap", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              `<button id="go">Go</button>`,
+              `() => {
+                (${controlledCooperativeClock})()
+                globalThis[Symbol.for("@usestrider/browser/clock/real")].requestAnimationFrame = () => 0
+              }`
+            )
+            const result = yield* call(
+              `async (json) => {
+                const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+                const request = JSON.parse(json)
+                const ready = new Set()
+                const samples = []
+                for (let round = 0; round < 4; round++) {
+                  const pending = []
+                  for (let capture = 0; capture < 33; capture++) {
+                    if (ready.has(capture)) continue
+                    pending.push(engine.run(JSON.stringify({ ...request, samples: samples[capture] })).then(value => {
+                      const response = JSON.parse(value)
+                      samples[capture] = response.samples
+                      if (response._tag === "Ready") ready.add(capture)
+                    }))
+                  }
+                  for (let sample = 0; sample < 10; sample++) {
+                    globalThis.engineTestAdvance(100)
+                    for (let i = 0; i < 20; i++) await Promise.resolve()
+                  }
+                  await Promise.all(pending)
+                }
+                return ready.size
+              }`,
+              [string(JSON.stringify(measure(20)))]
+            )
+            assert(result._tag === "Value" && result.value.type === "number")
+            assert.strictEqual(result.value.value, 33, "active captures must retain their progress")
+          }), timeout)
+
+        // Two buttons with one box, so only which element the samples are of can tell them apart. A round runs 150 ms,
+        // time for two samples: one that goes on from another's two reads its third and answers Ready, and one that
+        // starts afresh answers NotReady with its own two.
+        const measurable = Effect.gen(function*() {
+          const { call } = yield* open(
+            backend,
+            ["go", "other"].map((id) =>
+              `<button id="${id}" style="position:absolute;left:10px;top:20px;width:30px;height:40px">Go</button>`
+            ).join(""),
+            `() => {
+              (${controlledCooperativeClock})()
+              globalThis[Symbol.for("@usestrider/browser/clock/real")].requestAnimationFrame = () => 0
+            }`
+          )
+          return Effect.fnUntraced(function*(selector: string, samples?: Engine.MeasureSamples) {
+            const result = yield* call(
+              `async (json) => {
+                const pending = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})].run(json)
+                for (const ms of [100, 50]) {
+                  globalThis.engineTestAdvance(ms)
+                  for (let i = 0; i < 20; i++) await Promise.resolve()
+                }
+                return await pending
+              }`,
+              [string(JSON.stringify({
+                ...measure(2),
+                steps: [{ _tag: "Css", selector }],
+                cap: 150,
+                ...(samples === undefined ? {} : { samples })
+              }))]
+            )
+            assert(result._tag === "Value" && result.value.type === "string")
+            return yield* Engine.decodeResponse(result.value.value)
+          })
+        })
+
+        it.effect("starts a measure afresh when its samples are of another element", () =>
+          Effect.gen(function*() {
+            const round = yield* measurable
+            const first = yield* round("#go")
+            assert(first._tag === "NotReady" && first.samples !== undefined, JSON.stringify(first))
+            assert.strictEqual((yield* round("#go", first.samples))._tag, "Ready")
+            const other = yield* round("#other", first.samples)
+            assert(other._tag === "NotReady", JSON.stringify(other))
+            assert.strictEqual(other.samples?.still, 2)
+            assert.notStrictEqual(other.samples?.element, first.samples.element)
+          }), timeout)
+
+        it.effect("starts a measure afresh when its samples are from another document's engine", () =>
+          Effect.gen(function*() {
+            // The first page closes before the second opens: raw engine cases have one page at a time
+            const before = yield* Effect.scoped(Effect.flatMap(measurable, (round) =>
+              round("#go")))
+            assert(before._tag === "NotReady" && before.samples !== undefined, JSON.stringify(before))
+            const round = yield* measurable
+            // This engine has sampled an element of its own, the first it named, as the other's was
+            const own = yield* round("#go")
+            assert(own._tag === "NotReady" && own.samples !== undefined, JSON.stringify(own))
+            const after = yield* round("#go", before.samples)
+            assert(after._tag === "NotReady", JSON.stringify(after))
+            assert.strictEqual(after.samples?.still, 2)
+          }), timeout)
+
         it.effect("filters role queries by native and ARIA states", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
