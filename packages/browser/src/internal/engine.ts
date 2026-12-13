@@ -5289,13 +5289,13 @@ export function engine(render: (root: SnapNode) => string) {
     // An aria-owns cycle reads as no text
     walk.texts.set(element, false)
     const holds = showsText(cssContent(element, "::before")) || showsText(cssContent(element, "::after")) ||
-      flatChildNodes(element).some((child) => textIn(child, true, walk, false)) ||
+      renderedChildNodes(element).some((child) => textIn(child, true, walk, false)) ||
       (walk.owns.get(element) ?? []).some((owned) => !hiddenFromAccessibility(owned) && textIn(owned, true, walk, true))
     walk.texts.set(element, holds)
     return holds
   }
 
-  /** Whether a node adds text to its parent's in the snapshot, read as `childrenOf` reads it. */
+  /** Whether a node adds text to its parent's in the snapshot: only rendered children count, as in `childrenOf`. */
   const textIn = (node: Node, textShown: boolean, walk: Walk, owned: boolean): boolean => {
     if (dom.nodeType(node) === 3) return textShown && showsText(dom.textContent(node))
     if (!(node instanceof Element) || SKIPPED.has(dom.localName(node)) || drawn(node)) return false
@@ -5303,7 +5303,7 @@ export function engine(render: (root: SnapNode) => string) {
     const present = presence(node)
     if (present === "absent" || present === "inert") return false
     if (present === "hidden") {
-      return flatChildNodes(node).some((child) => textIn(child, false, walk, false)) ||
+      return renderedChildNodes(node).some((child) => textIn(child, false, walk, false)) ||
         (walk.owns.get(node) ?? []).some((child) => !hiddenFromAccessibility(child) && textIn(child, true, walk, true))
     }
     return !isNode(node, walk) && holdsText(node, walk)
