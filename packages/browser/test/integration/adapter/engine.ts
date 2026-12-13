@@ -2666,6 +2666,83 @@ export const engine = (backend: Backend) =>
             assert.strictEqual(result.value.value, 2, "both captures must accumulate their own stable samples")
           }), timeout)
 
+        it.effect("keeps active capture samples when more than 32 captures overlap", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              `<button id="go">Go</button>`,
+              `() => {
+                (${controlledCooperativeClock})()
+                globalThis[Symbol.for("@usestrider/browser/clock/real")].requestAnimationFrame = () => 0
+              }`
+            )
+            const result = yield* call(
+              `async (json) => {
+                const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+                const request = JSON.parse(json)
+                const ready = new Set()
+                for (let round = 0; round < 4; round++) {
+                  const pending = []
+                  for (let token = 0; token < 33; token++) {
+                    if (ready.has(token)) continue
+                    pending.push(engine.run(JSON.stringify({ ...request, measure: String(token) })).then(value => {
+                      if (JSON.parse(value)._tag === "Ready") ready.add(token)
+                    }))
+                  }
+                  for (let sample = 0; sample < 10; sample++) {
+                    globalThis.engineTestAdvance(100)
+                    for (let i = 0; i < 20; i++) await Promise.resolve()
+                  }
+                  await Promise.all(pending)
+                }
+                return ready.size
+              }`,
+              [string(JSON.stringify(measure(20)))]
+            )
+            assert(result._tag === "Value" && result.value.type === "number")
+            assert.strictEqual(result.value.value, 33, "active captures must retain their progress")
+          }), timeout)
+
+        it.effect("drops a measure's samples when its ref becomes stale", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              `<button id="go">Go</button>`,
+              `() => {
+                (${controlledCooperativeClock})()
+                globalThis[Symbol.for("@usestrider/browser/clock/real")].requestAnimationFrame = () => 0
+              }`
+            )
+            const result = yield* call(
+              `async (json) => {
+                const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+                const request = JSON.parse(json)
+                const snapshot = JSON.parse(await engine.run(JSON.stringify({
+                  op: "snapshot", steps: request.steps, interactivity: false, depth: null
+                })))
+                request.steps = [{ _tag: "Ref", document: "test-document", generation: snapshot.generation, ref: snapshot.root.ref }]
+                const round = async () => {
+                  const pending = engine.run(JSON.stringify(request))
+                  for (const ms of [100, 50]) {
+                    globalThis.engineTestAdvance(ms)
+                    for (let i = 0; i < 20; i++) await Promise.resolve()
+                  }
+                  return JSON.parse(await pending)._tag
+                }
+                const first = await round()
+                const element = document.getElementById("go")
+                element.remove()
+                const failed = await round()
+                // Reattach the same node so a new round exposes any samples retained after the terminal failure.
+                document.body.append(element)
+                return first + " " + failed + " " + (await round())
+              }`,
+              [string(JSON.stringify({ ...measure(2), cap: 150, measure: "stale" }))]
+            )
+            assert(result._tag === "Value" && result.value.type === "string")
+            assert.strictEqual(result.value.value, "NotReady StaleRef NotReady", "a terminal failure drops the samples")
+          }), timeout)
+
         // Each round runs 150 ms. A second round that carried the first's two samples would read its third, 100 ms
         // after the last, and answer Ready; one that starts afresh has only two samples by its end.
         const releaseCase = (name: string, releaseAt: "after" | "during") =>
