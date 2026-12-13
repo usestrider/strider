@@ -67,12 +67,15 @@ export const Rpcs = RpcGroup.make(
  */
 export const StartArgumentsJson = Schema.fromJsonString(Schema.Array(Schema.String))
 
-/** What a daemon prints on its standard output as it starts: its spec, once it serves, or why it couldn't. */
+/**
+ * What a daemon answers as it starts, over the socket the client that started it listens on: its spec, once it
+ * serves, or why it couldn't.
+ */
 export const Started = Schema.Union([
   Schema.TaggedStruct("Ready", { text: Schema.String }),
   Schema.TaggedStruct("Failed", { text: Schema.String, code: Schema.Number })
 ])
 export type Started = typeof Started.Type
 
-/** `Started` as the one JSON line a daemon prints. */
+/** `Started` as the one JSON line a daemon writes to that socket. */
 export const StartedJson = Schema.fromJsonString(Started)

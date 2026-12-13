@@ -270,12 +270,16 @@ Otherwise, stop sending it commands and wait for its configured `--idle` timeout
 an explicit value at startup takes precedence, and further commands reset its idle timer.
 
 For manual termination, treat the old session's `lock` as a lead, not proof of process identity. Independently
-verify that its `pid` still belongs to your account's Strider daemon for that session: inspect its owner and
-command line, and compare its process start time with the lock's `startedAt` (Unix epoch milliseconds). The
-command line of a daemon that 0.19.0 or earlier started includes its session's arguments; a later one's has only
-`__daemon` and a socket's path, so there the start time is what ties it to the session. A stale PID may now identify another process; neither a matching process name nor a live PID
-alone is enough. If identity is uncertain, use the old CLI or wait instead. Only after verifying identity,
-request termination of that daemon with your OS process tools (for example, SIGTERM) and wait for it to exit.
+verify that its `pid` still belongs to your account's Strider daemon: inspect its owner and command line, and
+compare its process start time with the lock's `startedAt` (Unix epoch milliseconds). A stale PID may now
+identify another process; neither a matching process name nor a live PID alone is enough.
+
+Then verify that the daemon is that session's. One started by 0.19.0 or earlier shows its session's arguments on
+its command line: check the name there. A later one shows only `__daemon` and a socket's path, and its PID and
+start time identify the process, not the session: rely on the lock being in that session's own private directory,
+or on other evidence that links the process to the session. If either is uncertain, use the old CLI or wait
+instead. Only after verifying both, request termination of that daemon with your OS process tools (for example,
+SIGTERM) and wait for it to exit.
 
 After the daemon and the browser it launched have exited, inspect and remove only identified leftovers you
 own in the old session directory, then restart the session with the new CLI. Do not remove a live profile,
