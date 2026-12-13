@@ -1,6 +1,6 @@
 /** Immediate failure observations use existing model facts, without browser work. */
 import { assert, describe, it } from "@effect/vitest"
-import { NetworkRequest, NetworkResponse, Page, Target, Url, UserContext } from "@usestrider/browser"
+import { NetworkRequest, NetworkResponse, type Page, Target, type Url, type UserContext } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Headers from "effect/http/Headers"
@@ -46,6 +46,7 @@ const setup = Effect.fnUntraced(function*(protocol: "cdp" | "bidi" | "webkit" = 
       hop: `${id}.0` as NetworkRequest.HopId,
       method: "GET",
       url: "https://example.com/" as Url.Url,
+      headerFields: [],
       headers: Headers.empty,
       resourceType: "fetch",
       cause: Option.none(),
@@ -57,6 +58,8 @@ const setup = Effect.fnUntraced(function*(protocol: "cdp" | "bidi" | "webkit" = 
   const fail = (canceled = false, error = "net::ERR_FAILED") =>
     fold.sink({
       _tag: "RequestFailed",
+      requestHeadersBytes: Option.none(),
+      responseHeadersBytes: Option.none(),
       hop: request.hop,
       error,
       canceled,
@@ -82,6 +85,7 @@ describe("NetworkRequest.failure", () => {
           httpVersion: Option.none(),
           serverAddress: Option.none(),
           securityDetails: Option.none(),
+          headerFields: [],
           headers: Headers.empty,
           servedBy: "network",
           at: request.at
@@ -92,6 +96,8 @@ describe("NetworkRequest.failure", () => {
         hop: request.hop,
         transferBytes: Option.none(),
         bodyBytes: Option.none(),
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
         at: request.at
       })
       assert.isTrue(Option.isNone(yield* NetworkRequest.failure(context, request)))
@@ -194,7 +200,15 @@ describe("NetworkRequest.failure", () => {
           }
         )
         yield* fold.sink({ _tag: "RequestSent", request })
-        yield* fold.sink({ _tag: "RequestFailed", hop: request.hop, error: "failed", canceled: false, at: request.at })
+        yield* fold.sink({
+          _tag: "RequestFailed",
+          requestHeadersBytes: Option.none(),
+          responseHeadersBytes: Option.none(),
+          hop: request.hop,
+          error: "failed",
+          canceled: false,
+          at: request.at
+        })
         const target = terminal === "worker" ? context : page
         assert.isTrue(Option.isSome(yield* NetworkRequest.failure(target, request)))
         if (terminal === "frame" || terminal === "page") {

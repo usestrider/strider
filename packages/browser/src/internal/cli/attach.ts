@@ -5,6 +5,9 @@ import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
+import * as Diagnostics from "../../Diagnostics.ts"
+import * as EndpointUrl from "../endpointUrl.ts"
+import * as Redaction from "../redaction.ts"
 
 class DetectionError extends Data.TaggedError("DetectionError")<{ readonly message: string }> {}
 
@@ -25,8 +28,8 @@ export const detect = Effect.fnUntraced(
     }
     const client = yield* HttpClient.HttpClient
     const response = yield* HttpClient.withScope(client).execute(
-      HttpClientRequest.get(new URL("/json/version", url).href)
-    )
+      HttpClientRequest.get(EndpointUrl.under(url, "json/version").href)
+    ).pipe(EndpointUrl.requesting(yield* Diagnostics.CurrentPreset))
     // The exact product token is sent even on WebKit's 404 and when there are no targets.
     if (/(?:^|\s)WebKitInspectorHTTPServer(?:\s|$)/.test(response.headers.server ?? "")) {
       return { browser: { _tag: "Attach", backend: "webkit", endpoint }, connectionEndpoint: undefined } as const
@@ -70,5 +73,10 @@ export const detect = Effect.fnUntraced(
     duration: "5 seconds",
     orElse: () => Effect.fail(failure("HTTP attachment detection timed out after 5 seconds"))
   }),
-  Effect.mapError((error) => failure(`Cannot detect attachment backend: ${error.message.slice(0, 512)}`))
+  Effect.catch((error) =>
+    Effect.flatMap(Diagnostics.CurrentPreset, (preset) =>
+      Effect.fail(
+        failure(`Cannot detect attachment backend: ${Redaction.text(error.message, preset).slice(0, 512)}`)
+      ))
+  )
 )

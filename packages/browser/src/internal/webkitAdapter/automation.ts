@@ -18,6 +18,7 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as BrowserClock from "../browserClock.ts"
 import * as WebKitAutomation from "../webkitAutomation.ts"
+import * as FileChooser from "./fileChooser.ts"
 import { navigateByScript } from "./navigation.ts"
 import { beforeNavigation } from "./network.ts"
 import { promptClosed, promptOpened } from "./obligations.ts"
@@ -32,7 +33,7 @@ import {
   placement,
   type State
 } from "./state.ts"
-import { withoutFragment } from "./tree.ts"
+import { releaseContextRequests, withoutFragment } from "./tree.ts"
 import * as Viewport from "./viewport.ts"
 
 // ── Processes and pages ───────────────────────────────────────────────────────────────────────────────────
@@ -454,6 +455,7 @@ export const createUserContextLaunched = Effect.fnUntraced(
     }
     state.contexts.set(entry.id, entry)
     state.contextsByWk.set(process.key, entry)
+    yield* FileChooser.watch(state, process)
     yield* state.buffer.run(() =>
       state.buffer.emit({
         _tag: "UserContextAdded",
@@ -485,6 +487,7 @@ export const removeUserContextLaunched = Effect.fnUntraced(function*(state: Stat
   // under a budget of its own (`Model.remove`)
   state.buffer.start(Effect.gen(function*() {
     yield* Effect.forEach(inContext, (page) => page.session.ended, { discard: true })
+    releaseContextRequests(state, (request) => request.context === context)
     state.contexts.delete(id)
     if (context.browserContextId !== undefined) state.contextsByWk.delete(context.browserContextId)
     yield* state.buffer.run(() => state.buffer.emit({ _tag: "UserContextRemoved", context: id }))

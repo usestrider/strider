@@ -83,9 +83,10 @@ export default defineConfig({
 `LaunchProfile.concurrent` and `focus: "emulated"` let several pages run at once as if each were in front. A
 browser otherwise throttles background pages' timers and rendering, so their actions can time out, and focuses one
 page only, so `toBeFocused` fails on the rest. Use them when a file's tests run concurrently, or a test drives
-several pages. On Chromium, `focus: "emulated"` is also the fast option for suites that don't depend on real focus:
-it opens each page you create as a tab, where the default opens a window per page, which is slower to create and to
-close:
+several pages. A context Strider creates on Chromium emulates focus by default, opening each page you create as a
+tab, which is faster to create and to close than a window; `focus: "system"` keeps real focus and a window per page,
+for suites that test focus or visibility. Elsewhere, ask for emulated focus where the browser has it, as a WebKit
+Strider launches does:
 
 ```ts title="dashboards.test.ts"
 import { NodeServices } from "@effect/platform-node"
@@ -123,9 +124,10 @@ layer(BrowserLive, { concurrent: true, excludeTestServices: true })(
 ```
 
 - `LaunchProfile.concurrent` turns off throttling of background timers and renderers.
-- `focus: "emulated"` makes every page behave as if focused.
+- `focus: "emulated"` makes every page behave as if focused. On Chromium it is the default, and stating it changes
+  nothing.
 - `concurrent: true` runs the file's tests at once, on its one browser.
-- Pages can tell both apart from a normal browser, so neither is a default.
+- Pages can tell both apart from a normal browser.
 
 For automatic recording and attachment on failure, see [Traces for failed tests](/docs/tools/test-traces).
 

@@ -1,5 +1,29 @@
 # @usestrider/cli
 
+## 0.3.12
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.19.0.
+
+## 0.3.11
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.18.0.
+
+## 0.3.10
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.17.0.
+
+## 0.3.9
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.16.0.
+
 ## 0.3.8
 
 ### Patch Changes

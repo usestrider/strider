@@ -11,12 +11,14 @@ import type * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
+import type * as Fetch from "../../cdp/Fetch.ts"
 import type * as Input from "../../cdp/Input.ts"
 import type * as Network from "../../cdp/Network.ts"
 import type * as Dialog from "../../Dialog.ts"
 import type * as Download from "../../Download.ts"
 import type * as NetworkConnection from "../../NetworkConnection.ts"
 import type * as NetworkRequest from "../../NetworkRequest.ts"
+import type * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import type * as UserContext from "../../UserContext.ts"
 import type * as Adapter from "../adapter.ts"
@@ -24,7 +26,10 @@ import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as Groups from "../objectGroups.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
+import type * as Sizes from "../requestSizes.ts"
+import type * as Timing from "../requestTiming.ts"
 import * as Retired from "../retired.ts"
+import * as WorldNames from "../worldNames.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -34,16 +39,16 @@ export type ContextGate = (
   page: PageEntry | undefined,
   waiting: boolean,
   adopted: boolean
-) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | import("../../protocol/Protocol.ts").ProtocolError>
+) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | Protocol.ProtocolError>
 export type WorkerGate = (
   state: State,
   target: TargetEntry,
   waiting: boolean
-) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | import("../../protocol/Protocol.ts").ProtocolError>
+) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | Protocol.ProtocolError>
 
 export class ContextEntry {
-  declare requestSizes?: Map<string, import("../requestSizes.ts").Collector> | undefined
-  declare requestTiming?: Map<string, import("../requestTiming.ts").Collector> | undefined
+  declare requestSizes?: Map<string, Sizes.Collector> | undefined
+  declare requestTiming?: Map<string, Timing.Collector> | undefined
   declare proxy?: Adapter.ProxyOptions | undefined
   declare readonly id: UserContext.Id
   /** CDP's id; the default context's too, once a page in it reports it. */
@@ -87,6 +92,11 @@ export type TargetKind = "page" | "iframe" | "worker" | "service_worker" | "shar
 
 export interface TargetEntry {
   event: DispatchContext
+  /**
+   * The receive sequence number of the last `Network.policyUpdated` on the target's session: the browser process
+   * sends it as it takes in a document a frame of the target committed.
+   */
+  policyUpdated?: number | undefined
   proxyAuth?: Map<string, { readonly networkId: string | undefined; attempted: boolean }> | undefined
   readonly kind: TargetKind
   readonly targetId: string
@@ -141,7 +151,7 @@ export interface TargetEntry {
   cacheConfirmation?:
     | {
       readonly disabled: boolean
-      readonly fiber: Fiber.Fiber<void, import("../../protocol/Protocol.ts").ProtocolError>
+      readonly fiber: Fiber.Fiber<void, Protocol.ProtocolError>
     }
     | undefined
   /** Each init script bundle's identifier in Chromium, by its key, written under `scriptLock`. */
@@ -215,6 +225,8 @@ export interface DocumentEntry {
   loaderId: string | undefined
   url: string
   generation: number
+  /** The frame's initial `about:blank`, which a page opened to load a URL shows until that URL commits. */
+  readonly initialBlank: boolean
   readonly realms: Set<RealmEntry>
 }
 
@@ -265,8 +277,12 @@ export interface NavigationEntry extends Kit.NavigationNode {
 /** A hop's headers as the network sent or received them, from an `ExtraInfo` event. */
 export interface ExtraInfo {
   readonly statusCode?: number | undefined
+  /** The status line's reason phrase, from the raw headers' text, which Chromium gives only for HTTP/1. */
+  readonly statusText?: string | undefined
   readonly phase: "request" | "response"
   readonly headers: Network.Headers
+  /** The response's status line and header lines as received, over HTTP/1. */
+  readonly headersText?: string | undefined
 }
 
 /** Shared by a Fetch pause and its Network hop, even when the pause comes first. */
@@ -332,12 +348,19 @@ export interface RequestEntry {
    * route, and not a 304's revalidation: only then are its byte counts its own.
    */
   network: boolean
+  /** What the current hop's response said of its bytes as it arrived, for the counts at its end. */
+  framing?: Sizes.CdpFraming | undefined
   /** The current hop's route attribution, shared with its Fetch pauses. */
   attribution: Attribution
   /** What the `Network` domain calls it: `Fetch` calls a `fetch()` an `XHR`. */
   readonly resourceType: NetworkRequest.ResourceType
   /** The current hop's headers as received, from `responseReceivedExtraInfo` (QUIRKS.md, Q158). */
-  received: Network.Headers | undefined
+  received: ReadonlyArray<NetworkRequest.HeaderField> | undefined
+  /**
+   * The current hop's status as the server sent it, from `responseReceivedExtraInfo`: a revalidated response's 304,
+   * where the response event gives the cached response's status.
+   */
+  receivedStatus: { readonly code: number; readonly text: string } | undefined
   /** The current hop's headers as the request event gave them, and whether the headers sent were reported. */
   requestHeaders: Network.Headers
   sentReported: boolean
@@ -358,9 +381,16 @@ export interface RequestEntry {
   readonly sentBodies: Array<{ readonly hasBody: boolean; readonly carried: Option.Option<Uint8Array> }>
   /**
    * A response that said `hasExtraInfo`, held until its `ExtraInfo` arrives, with the facts that came after it
-   * (QUIRKS.md, Q158).
+   * (QUIRKS.md, Q158). A document's also takes its place before its navigation's commit or end (`place`), where
+   * every later fact waits for it, for as long as its frame lasts. `State.held` lists every held response.
    */
-  held: { readonly response: Network.Response; readonly after: Array<Adapter.Fact> } | undefined
+  held:
+    | {
+      readonly response: Network.Response
+      readonly after: Array<() => void>
+      place: { readonly frame: FrameEntry; readonly fill: (first: () => void) => void } | undefined
+    }
+    | undefined
 }
 
 export type ObligationEntry =
@@ -381,6 +411,17 @@ export type ObligationEntry =
     readonly headers: Readonly<Record<string, string>>
     /** For a later hop of a redirect chain: the header change an earlier hop's continue made, which it carries. */
     readonly carried: Kit.HeaderChange | undefined
+    /**
+     * At the response phase, the response as `Fetch.requestPaused` gave it, which a continue that changes only
+     * its status or only its headers sends the rest of: Chromium takes both or neither.
+     */
+    readonly response:
+      | {
+        readonly status: number
+        readonly statusText: string
+        readonly headers: ReadonlyArray<Fetch.HeaderEntry>
+      }
+      | undefined
   }
   | {
     readonly _tag: "Prompt"
@@ -394,7 +435,7 @@ export type ObligationEntry =
     readonly id: Adapter.ObligationId
     readonly target: TargetEntry
     readonly document: DocumentEntry | undefined
-    readonly backendNodeId: number | undefined
+    readonly backendNodeId: number
   }
 
 export interface DownloadEntry {
@@ -439,6 +480,8 @@ export interface State extends Kit.Ending {
   readonly captures: Set<CaptureGuard>
   readonly options: Adapter.ConnectOptions
   readonly ids: Kit.Ids
+  /** The names this connection gives its isolated worlds on the wire. */
+  readonly worlds: WorldNames.WorldNames
   readonly buffer: Kit.FactBuffer
   readonly control: ProtocolClient.FoldControl
   /** The browser's session, once the client is made: the fold never needs it. */
@@ -470,6 +513,8 @@ export interface State extends Kit.Ending {
   readonly navigations: Map<string, NavigationEntry>
   readonly requests: Map<string, RequestEntry>
   readonly hops: Map<NetworkRequest.HopId, RequestEntry>
+  /** The requests whose response is held (`RequestEntry.held`), which `releaseHeld` reports when its wait ends. */
+  readonly held: Set<RequestEntry>
   /** Retires a finished request by its key: finished requests stay answerable while there is room (Q177). */
   readonly retire: (key: string) => void
   /** A Fetch pause preceding its Network request shares this hop record until the request arrives or ends. */
@@ -540,7 +585,8 @@ export interface State extends Kit.Ending {
   readonly workerContexts: Map<TargetEntry, ContextEntry>
   /** Targets attached now existed before the connection: they are adopted. */
   attachedAtConnect: boolean
-  defaultUserAgent: string
+  /** The service and shared workers attached at connect, whose first syncs the connect waits for. */
+  readonly connectWorkers: Array<ProtocolClient.Session>
   /** Whether a launch gave the whole browser a proxy, which a context created without one must not take. */
   launchProxy: boolean
 }
@@ -564,6 +610,7 @@ export const make = (options: {
     captures: new Set(),
     options: options.connect,
     ids: options.ids,
+    worlds: WorldNames.make(),
     buffer: options.buffer,
     control: options.control,
     root: options.root,
@@ -586,6 +633,7 @@ export const make = (options: {
     navigations: new Map(),
     requests,
     hops,
+    held: new Set(),
     retire: Retired.make((key: string) => {
       const request = requests.get(key)
       if (request === undefined) return
@@ -619,7 +667,7 @@ export const make = (options: {
     escapeCanceled: new Set(),
     workerContexts: new Map(),
     attachedAtConnect: true,
-    defaultUserAgent: "",
+    connectWorkers: [],
     launchProxy: false
   }
   return state
@@ -629,16 +677,20 @@ export const make = (options: {
 export interface Event {
   readonly state: State
   readonly target: TargetEntry | undefined
+  /** The receive sequence number of the event. */
+  readonly received: number
 }
 
 /** The native target's cached dispatch. Ordinary targets share the connection's default table. */
 export interface DispatchContext extends Event {
   target: TargetEntry | undefined
+  received: number
   handlers: Kit.Handlers<Event>
 }
 export const dispatchContext = (state: State, target: TargetEntry | undefined): DispatchContext => ({
   state,
   target,
+  received: 0,
   handlers: state.handlers
 })
 

@@ -391,6 +391,7 @@ describe("WebKit focus confirmation", () => {
         navigables: new Map(),
         endedPages: new Map(),
         pagesByProxy: new Map(),
+        requests: new Map(),
         obligations: new Map(),
         buffer: { emit: () => {}, later: () => {} }
       } as unknown as State.State
@@ -422,6 +423,7 @@ describe("WebKit focus confirmation", () => {
         navigables: new Map(),
         endedPages: new Map(),
         pagesByProxy: new Map(),
+        requests: new Map(),
         obligations: new Map(),
         buffer: { emit: () => {}, later: () => {} }
       } as unknown as State.State

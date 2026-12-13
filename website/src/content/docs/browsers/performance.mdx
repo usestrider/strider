@@ -1,17 +1,17 @@
 ---
 title: Performance tuning
-description: Faster settings and their trade-offs.
+description: Settings that trade speed against behavior, with their defaults.
 order: 6
 ---
 
-Strider's defaults favor behaving like a real browser over speed. Where that costs time, there's a faster setting,
-and each section below says what it gives up.
+Each section below is a setting that trades speed against behavior: what Strider does by default, what the other
+choice changes, and what it gives up. Some defaults are the faster choice, and others are the one that behaves like a
+real browser.
 
 ## Chromium's startup window
 
-Chromium opens a window as it starts, and Strider keeps it. Chromium's own trace puts about 129 ms of its startup in
-building that window; `--no-startup-window` skips it, which, measured from launch to the first page, saves about 40
-to 60 ms, once per launch:
+Chromium can open a window with a first tab as it starts. Strider launches it without one, which saves about
+125 ms of launch and first page, and you open pages with `Browser.newPage`. `startupWindow: true` keeps the window:
 
 ```ts
 import { NodeServices } from "@effect/platform-node"
@@ -20,19 +20,21 @@ import { Layer } from "effect"
 
 const ChromiumLive = Chromium.layer({
   executablePath: "/usr/bin/chromium",
-  args: ["--no-startup-window"]
+  startupWindow: true
 }).pipe(Layer.provide(NodeServices.layer))
 ```
 
-- Without the window, a page you open in the [default context](/docs/pages/contexts#logging-in-once) is its last, so
-  closing it drops the context's session cookies. Contexts made with `Browser.newContext` or `Browser.newPage()` keep
-  theirs.
-- Until you open a page, the agent toolkit's [`tabs`](/docs/agents/toolkit#browser-access) lists nothing.
+- Without the window, a page you open in the [default context](/docs/pages/contexts#logging-in-once) can be its
+  last, so closing it drops the context's session cookies. Contexts made with `Browser.newContext` or
+  `Browser.newPage()` keep theirs.
+- The `strider` command keeps the window, so the agent toolkit's [`tabs`](/docs/agents/toolkit#browser-access) lists
+  the first tab.
 
 ## Focus
 
-On Chromium only the page in front has focus, and a page behind a popup stops rendering, so actions on it time out.
-`focus: "emulated"` makes every page of a context behave as if focused, so several can run at once:
+Under the system's focus, only the page in front has focus, and on Chromium a page behind a popup stops rendering, so
+actions on it time out. `focus: "emulated"` makes every page of a context behave as if focused, so several can run at
+once. It is the default for a context Strider creates on Chromium; elsewhere, ask for it:
 
 ```ts
 import { Browser, Expect } from "@usestrider/browser"
@@ -57,8 +59,9 @@ only on a display with no window manager, such as Xvfb; where a window manager t
 emulated pages, in any of its contexts, the page fails with [`Unsupported`](/docs/browsers/choosing#checking-capabilities). Firefox, and a WebKit
 Strider attaches to, refuse it with `Unsupported`, and keep rendering a page behind a popup without it.
 
-On Chromium, `focus: "emulated"` also opens each page you create as a tab instead of a window of its own. Creating twenty
-pages in one context, using them and closing the context took 44% less time that way.
+On Chromium, `focus: "emulated"` also opens each page you create as a tab instead of a window of its own, as
+`focus: "system"` does. Creating twenty pages in one context, using them and closing the context took 44% less time
+that way.
 
 ## Launch profiles
 
@@ -198,8 +201,9 @@ const checkoutRequest = Effect.fn("checkoutRequest")(function*() {
 - `requestTiming` and `requestSizes` keep a record for each of the context's requests, read as
   [request timings](/docs/events/request-timings) and [byte counts](/docs/events/request-sizes). On Chromium,
   `requestSizes` also counts every chunk of each response as it arrives.
-- `storageStateTracking` keeps every origin and partition the context visits, for the context's life, so
-  [replacing its storage](/docs/pages/contexts#replacing-storage-in-a-live-context) can clear them.
+- `storageStateTracking` costs nothing more to record: every context records the origins and partitions it visits,
+  for [exporting its storage](/docs/pages/contexts#logging-in-once), and the option only lets
+  [replacing its storage](/docs/pages/contexts#replacing-storage-in-a-live-context) clear them.
 - A [`body` decoder](/docs/events/network#decoding-bodies) copies each matching response's body out of the browser,
   up to 10 MiB. On WebKit, while one is open, a navigation waits for its main document to finish loading.
 - [`routeWebSocket`](/docs/events/websockets) puts its script in pages only once a route is registered.
