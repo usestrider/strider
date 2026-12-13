@@ -139,7 +139,7 @@ export interface CommandLine {
   readonly ignoreCase: boolean
   /** Whether the browser trims ASCII whitespace from an argument before reading it, as Chromium does. */
   readonly trims: boolean
-  /** Whether `--` ends the switches, so every argument after it is an operand. */
+  /** Whether every `--` ends the switches, so each argument after it is an operand, never a switch. */
   readonly terminator: boolean
   readonly owned: ReadonlyArray<OwnedSwitches>
 }

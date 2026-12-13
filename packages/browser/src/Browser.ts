@@ -460,8 +460,8 @@ export interface LaunchOptions {
    *
    * An argument spelled as one of those switches is refused even where the browser would read it as the value of
    * the option before it, as in `["--cookies-file", "--profile-dir"]`. Join such a value to its option with `=`
-   * (`--cookies-file=--profile-dir`), which the browser reads as one argument. On Chromium and WebKit, an argument
-   * after `--` isn't checked, since the browser doesn't read it as a switch.
+   * (`--cookies-file=--profile-dir`), which the browser reads as one argument. Only on Chromium does the check
+   * stop at `--`: an argument after it isn't checked there, and on Firefox and WebKit it still is.
    *
    * **Example** (Keeping a profile directory with `userDataDir`, not `--user-data-dir`)
    *

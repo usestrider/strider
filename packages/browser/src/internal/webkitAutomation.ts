@@ -58,13 +58,15 @@ export const automationArguments = (executablePath: string): Option.Option<Reado
   executablePath.split(/[\\/]/).at(-1) === "MiniBrowser" ? Option.some(["--automation"]) : Option.none()
 
 /**
- * MiniBrowser's command line, which GLib parses: it stops at `--`. A launch manages the profile directory, through
- * the process's XDG directories, which `--profile-dir`, the same in WebKitGTK's and WPE's MiniBrowser, would replace.
+ * MiniBrowser's command line, which GLib parses. A `--` doesn't always end its switches: an option that needs a value
+ * takes a `--` after it as that value, as in `--user-agent --`, so arguments after one are checked too. A launch
+ * manages the profile directory, through the process's XDG directories. WebKitGTK's and WPE's MiniBrowser read
+ * `--profile-dir` only outside automation mode, which a launch always uses, so they would ignore the caller's.
  */
 export const commandLine: Launch.CommandLine = {
   ignoreCase: false,
   trims: false,
-  terminator: true,
+  terminator: false,
   owned: [{ switches: ["--profile-dir"], sets: "the profile directory", option: "userDataDir" }]
 }
 

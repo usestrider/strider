@@ -2480,12 +2480,13 @@ describe("Launch profile location and environment", () => {
           refused: [
             ["--profile-dir=/kept"],
             ["--profile-dir", "/kept"],
-            ["--cookies-file=/cookies", "--profile-dir=/kept"]
+            ["--cookies-file=/cookies", "--profile-dir=/kept"],
+            // An option before -- may take it as its value, so what follows is checked
+            ["--", "--profile-dir=kept"]
           ],
           accepted: [
             ["--private"],
             ["--profile-directory"],
-            ["--", "--profile-dir=kept"],
             // A value joined to its option with = is one argument
             ["--cookies-file=--profile-dir"]
           ],
