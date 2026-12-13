@@ -413,8 +413,7 @@ export interface Server extends Writable, Decision {
  * `Decision` it gets. `fail` gives the page an `error` event and then a close with code 1006, as for a server it
  * cannot reach. The handler has the default operation budget (`Deadline.DefaultBudget`, 30 seconds unless set) to
  * decide, and its connection is failed the same way if it does not, or if it returns a decision it did not make for
- * this connection. Work it does after deciding has no deadline and runs until
- * the connection closes.
+ * this connection. Work it does after deciding has no deadline and runs until the connection closes.
  *
  * **Gotchas**
  *

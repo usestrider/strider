@@ -93,8 +93,8 @@ const chatOnly = Effect.fn("chatOnly")(function*(page: Page.Page) {
 ```
 
 The handler has the default operation budget (`Deadline.DefaultBudget`, 30 seconds unless set) to decide. If it
-takes longer, or returns a decision it did not make for its own connection, the connection is failed the same way. Once it has decided, the work it leaves running has no deadline
-and lasts until the connection closes.
+takes longer, or returns a decision it did not make for its own connection, the connection is failed the same way.
+Once it has decided, the work it leaves running has no deadline and lasts until the connection closes.
 
 ## Push, observe, and close
 
