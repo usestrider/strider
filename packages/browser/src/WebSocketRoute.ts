@@ -30,7 +30,7 @@ import * as ReasonCause from "./internal/reasonCause.ts"
 import * as Reason from "./Reason.ts"
 import type * as Subscription from "./Subscription.ts"
 import * as Target from "./Target.ts"
-import * as Url from "./Url.ts"
+import type * as Url from "./Url.ts"
 import type * as Watchable from "./Watchable.ts"
 
 /**

@@ -4,7 +4,7 @@
  * base64 the browser sent that doesn't decode fails rather than giving empty bytes.
  */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, WebSocketRoute } from "@usestrider/browser"
+import { Browser, type WebSocketRoute } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
@@ -2028,7 +2028,7 @@ describe("BidiAdapter state", () => {
         }
         yield* state.buffer.flush
         if (outcome === "Failed") {
-          const document = facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)!
+          const document = facts.findLast((fact) => fact._tag === "DocumentCommitted")!
           assert.deepStrictEqual(document.createdBy, { _tag: "ErrorPage", navigation: reserved })
         }
         const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
@@ -2133,7 +2133,7 @@ describe("BidiAdapter state", () => {
         assert.lengthOf(ends, 1)
         assert.strictEqual(ends[0]!.outcome._tag, "Failed")
         assert.strictEqual(page.document!.url, errorUrl)
-        const errorDocument = facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)!
+        const errorDocument = facts.findLast((fact) => fact._tag === "DocumentCommitted")!
         assert.strictEqual(errorNavigation(facts, errorDocument), reserved)
         assert.isEmpty(page.expected.list)
         assert.isEmpty(page.navigationCommands)
@@ -2864,7 +2864,7 @@ describe("BidiAdapter state", () => {
       assert.deepStrictEqual(failedEnds.map((fact) => fact.outcome._tag), ["Failed"])
       const failedOutcome = failedEnds[0]!.outcome
       if (failedOutcome._tag === "Failed") assert.strictEqual(failedOutcome.error, "NS_ERROR_UNKNOWN_HOST")
-      const errorDocument = facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)!
+      const errorDocument = facts.findLast((fact) => fact._tag === "DocumentCommitted")!
       assert.strictEqual(errorNavigation(facts, errorDocument), failed)
       // The overlapping goto's own request was aborted and its command failed: it ends with that failure
       const ends = endsOf(reserved)
@@ -4177,7 +4177,7 @@ describe("BidiAdapter state", () => {
         assert.lengthOf(ended, 1)
         assert.strictEqual(ended[0]!.navigation, reserved)
         assert.strictEqual(ended[0]!.outcome._tag, "Failed")
-        const document = facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)!
+        const document = facts.findLast((fact) => fact._tag === "DocumentCommitted")!
         assert.strictEqual(errorNavigation(facts, document), reserved)
         assert.isEmpty(page.commandNavigations)
         assert.isEmpty(page.pendingTerminals)

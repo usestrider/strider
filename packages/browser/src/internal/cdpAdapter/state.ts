@@ -18,6 +18,7 @@ import type * as Dialog from "../../Dialog.ts"
 import type * as Download from "../../Download.ts"
 import type * as NetworkConnection from "../../NetworkConnection.ts"
 import type * as NetworkRequest from "../../NetworkRequest.ts"
+import type * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import type * as UserContext from "../../UserContext.ts"
 import type * as Adapter from "../adapter.ts"
@@ -26,6 +27,7 @@ import * as Declarations from "../declarations.ts"
 import * as Groups from "../objectGroups.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import type * as Sizes from "../requestSizes.ts"
+import type * as Timing from "../requestTiming.ts"
 import * as Retired from "../retired.ts"
 import * as WorldNames from "../worldNames.ts"
 
@@ -37,16 +39,16 @@ export type ContextGate = (
   page: PageEntry | undefined,
   waiting: boolean,
   adopted: boolean
-) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | import("../../protocol/Protocol.ts").ProtocolError>
+) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | Protocol.ProtocolError>
 export type WorkerGate = (
   state: State,
   target: TargetEntry,
   waiting: boolean
-) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | import("../../protocol/Protocol.ts").ProtocolError>
+) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | Protocol.ProtocolError>
 
 export class ContextEntry {
-  declare requestSizes?: Map<string, import("../requestSizes.ts").Collector> | undefined
-  declare requestTiming?: Map<string, import("../requestTiming.ts").Collector> | undefined
+  declare requestSizes?: Map<string, Sizes.Collector> | undefined
+  declare requestTiming?: Map<string, Timing.Collector> | undefined
   declare proxy?: Adapter.ProxyOptions | undefined
   declare readonly id: UserContext.Id
   /** CDP's id; the default context's too, once a page in it reports it. */
@@ -149,7 +151,7 @@ export interface TargetEntry {
   cacheConfirmation?:
     | {
       readonly disabled: boolean
-      readonly fiber: Fiber.Fiber<void, import("../../protocol/Protocol.ts").ProtocolError>
+      readonly fiber: Fiber.Fiber<void, Protocol.ProtocolError>
     }
     | undefined
   /** Each init script bundle's identifier in Chromium, by its key, written under `scriptLock`. */

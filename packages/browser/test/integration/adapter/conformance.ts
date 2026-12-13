@@ -64,7 +64,7 @@ const activate = Effect.fnUntraced(function*(world: World, page: Target.Navigabl
 
 /** The realm of a page's current document in a world, waiting for it if it isn't there yet. */
 const mainRealm = Effect.fnUntraced(function*(world: World, navigable: Target.NavigableId) {
-  const committed = world.facts.all("DocumentCommitted").filter((fact) => fact.navigable === navigable).at(-1)
+  const committed = world.facts.all("DocumentCommitted").findLast((fact) => fact.navigable === navigable)
   assert.isDefined(committed, `no document committed in ${navigable}`)
   // A main-world realm created for the document, or the initial about:blank's, which it reused (probe 2)
   const isMain = (realm: Target.RealmId) =>
@@ -505,9 +505,9 @@ export const conformance = (backend: Backend) =>
                 mainRealm(world, navigable))
               // A cross-document navigation replaces the page's document and ends its frames' documents with it.
               yield* goto(world, page, `${world.site.origin}/hello`)
-              const replacement = world.facts.all("DocumentCommitted").filter((fact) =>
+              const replacement = world.facts.all("DocumentCommitted").findLast((fact) =>
                 fact.navigable === page
-              ).at(-1)!
+              )!
               const ends = yield* Effect.forEach(navigables, (navigable, index): Effect.Effect<Adapter.Fact> =>
                 index === 0
                   ? Effect.succeed(replacement)
@@ -572,7 +572,7 @@ export const conformance = (backend: Backend) =>
               yield* mainRealm(world, frame.frame)
             }
             const urls: Array<string> = frames.map((frame) =>
-              world.facts.all("DocumentCommitted").filter((fact) => fact.navigable === frame.frame).at(-1)!.url
+              world.facts.all("DocumentCommitted").findLast((fact) => fact.navigable === frame.frame)!.url
             )
             assert.sameMembers(urls, [`${world.site.origin}/child`, `${world.site.crossSite}/child`])
             // The cross-site frame is evaluated in its own process
@@ -871,7 +871,7 @@ export const conformance = (backend: Backend) =>
             }
             // A node returned from one world is an argument in another
             if (yield* supports(world, "isolatedWorlds")) {
-              const committed = world.facts.all("DocumentCommitted").filter((fact) => fact.navigable === page).at(-1)!
+              const committed = world.facts.all("DocumentCommitted").findLast((fact) => fact.navigable === page)!
               const isolated = yield* world.adapter.realm(committed.document, {
                 _tag: "Isolated",
                 name: "conformance"

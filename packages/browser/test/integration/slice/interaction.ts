@@ -5251,6 +5251,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               // Exercise the production watch with overlapping waits, independently of the locator input permit.
               // Completion still comes from Chromium's native events, not synthetic events or timers.
               yield* page.evaluate((source) => {
+                // oxlint-disable-next-line eslint/no-eval -- installs the helper script under test in the page
                 globalThis.eval(source)
                 const watch = Reflect.get(globalThis, "__striderFolderWatch") as (input: Element) => Promise<void>
                 const root = document.getElementById("host")!.shadowRoot!
@@ -5319,6 +5320,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               yield* page.goto(url, { waitUntil: "load" })
               // The input's own root is open; its closed ancestor hides it from the window's event path.
               yield* page.evaluate((source) => {
+                // oxlint-disable-next-line eslint/no-eval -- installs the helper script under test in the page
                 globalThis.eval(source)
                 const outer = document.getElementById("host")!.attachShadow({ mode: "closed" })
                 const host = outer.appendChild(document.createElement("div"))
@@ -6508,6 +6510,34 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             }
           }))
         }), timeout)
+
+      it.effect(
+        "clicks with exactly the modifiers given while a modifier is held, then carries it again",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="m" onclick="${say("'shift ' + event.shiftKey")}">Modified</button>${out}`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.keyboard.hold("Shift")
+              // An empty list lifts the held Shift for the click, on every backend
+              yield* page.locator("#m").click({ modifiers: [] })
+              yield* page.getByText("shift false").pipe(Expect.toBeVisible)
+              const plain = page.locator("#m").click()
+              if (!(yield* supports("input.pointerModifiers"))) {
+                const error = yield* Effect.flip(plain)
+                assert(Locator.isLocatorError(error) && error.reason._tag === "Unsupported", String(error))
+                assert.strictEqual(error.reason.capability, "input.pointerModifiers")
+              } else {
+                yield* plain
+                yield* page.getByText("shift true").pipe(Expect.toBeVisible)
+              }
+            }))
+          }),
+        timeout
+      )
 
       it.effect(
         "taps with one identifier for a first touch, 0 where the backend names it",

@@ -1,6 +1,6 @@
 /** Document-end signals used by cleanup must settle when the owning page closes. */
 import { assert, it } from "@effect/vitest"
-import { Target, Url, UserContext } from "@usestrider/browser"
+import { Target, type Url, type UserContext } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"

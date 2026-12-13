@@ -12,7 +12,7 @@ import * as ConsoleArguments from "../../../src/internal/consoleArguments.ts"
 import * as Handles from "../../../src/internal/handles.ts"
 import { site } from "../adapter/harness.ts"
 import { fullySupports, status } from "./capabilities.ts"
-import * as SharedContext from "./sharedContext.ts"
+import type * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
 
 const fixtureUrl = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
