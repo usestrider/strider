@@ -548,6 +548,75 @@ describe("WebKit focus confirmation", () => {
       assert.include(f.sent, "Automation.closeBrowsingContext second")
     }))
 
+  it.effect("fails the one of two overlapping creations whose page a display that moves focus refuses", () =>
+    Effect.gen(function*() {
+      const f = yield* unpairedCreationFixture()
+      const loaded = yield* Deferred.make<void>()
+      const background = yield* Deferred.make<void>()
+      const opened = [{ handle: "first", page: f.first }, { handle: "second", page: f.second }]
+      const creations = [...opened]
+      let focused: string | undefined
+      const send = f.process.automation.send
+      Object.assign(f.process.automation, {
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.suspend(() => {
+            const params = (command.params ?? {}) as {
+              handle?: string
+              browsingContextHandle?: string
+              function?: string
+            }
+            const handle = params.browsingContextHandle ?? params.handle
+            switch (command.method) {
+              case "Automation.createBrowsingContext": {
+                const created = creations.shift()!
+                f.state.pages.set(created.page.id, created.page)
+                return Effect.succeed({ handle: created.handle })
+              }
+              // The first creation's document loads only once the second's search has paired its page
+              case "Automation.waitForNavigationToComplete":
+                return handle === "first" ? Effect.as(Deferred.await(loaded), {}) : Effect.succeed({})
+              case "Automation.switchToBrowsingContext":
+                focused = handle
+                return send(command)
+              case "Automation.evaluateJavaScriptFunction":
+                return params.function?.includes("hasFocus")
+                  ? Effect.succeed({ result: JSON.stringify(focused === handle) })
+                  : send(command)
+              case "Automation.closeBrowsingContext":
+                f.sent.push(`${command.method} ${handle}`)
+                opened.find((each) => each.handle === handle)!.page.ended = true
+                return Effect.succeed({})
+              default:
+                return send(command)
+            }
+          })
+      })
+      // The connection's scope gets to the first page's setup after the second creation has given its own page focus
+      const start = f.state.buffer.start
+      Object.assign(f.state.buffer, {
+        start: (effect: Effect.Effect<unknown, unknown>) => start(Effect.andThen(Deferred.await(background), effect))
+      })
+      const first = yield* Effect.forkChild(Effect.flip(f.create))
+      yield* Effect.yieldNow
+      assert.strictEqual(yield* f.create, f.second.id, "nothing had focus to lose when the second page took it")
+      assert.strictEqual(
+        f.state.pageHandles.get(f.first),
+        "first",
+        "the second creation's search paired the first page"
+      )
+      yield* Deferred.succeed(loaded, undefined)
+      yield* settle
+      assert.isUndefined(first.pollUnsafe(), "the first creation waits for its page's setup")
+      yield* Deferred.succeed(background, undefined)
+      const refusal = yield* Fiber.join(first)
+      assert(refusal.reason._tag === "Unsupported", String(refusal))
+      assert.strictEqual(refusal.reason.capability, "emulation.focus")
+      assert.deepStrictEqual(
+        f.sent.filter((command) => command.startsWith("Automation.closeBrowsingContext")),
+        ["Automation.closeBrowsingContext first"]
+      )
+    }))
+
   it.effect("leaves another creation's page to be set up after the creation that paired it times out", () =>
     Effect.gen(function*() {
       const f = yield* unpairedCreationFixture({ another: true })
