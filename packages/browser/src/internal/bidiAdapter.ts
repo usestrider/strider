@@ -581,6 +581,7 @@ export const connect: (
       info,
       capabilities: capabilitySet,
       pauseScope: "context",
+      continueKeepsCookie: true,
       defaultFocus: "system",
       closing: Kit.closing(state),
       closeBrowser: () =>

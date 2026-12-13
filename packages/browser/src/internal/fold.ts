@@ -127,6 +127,11 @@ export interface Fold {
   readonly stayed: (page: Model.PageEntry) => Effect.Effect<void>
   /** The page's open prompt, which nothing will decide: operations on the page fail with `PromptBlocking`. */
   readonly undecided: (page: Model.PageEntry, prompt: Model.PromptEvent) => Effect.Effect<void>
+  /**
+   * Records on a hop the request as a route's changes sent it, once the browser took them; on a hop whose request
+   * event hasn't come yet, the hop the event makes.
+   */
+  readonly continued: (hop: NetworkRequest.HopId, request: Model.ContinuedRequest) => Effect.Effect<void>
   /** Publishes a decision a policy or the default made, on the page's and the context's channels. */
   readonly autoResolved: (owner: Model.Owner, event: Model.AutoResolutionEvent) => Effect.Effect<void>
   /** Publishes a handler's decision for a dialog, which the browser applied, on the page's channel. */
@@ -248,9 +253,13 @@ export const make = Effect.fnUntraced(function*(options: {
     if (Option.isSome(hop.context)) hop.context.value.sizes?.delete(hop.request.hop)
     Deferred.doneUnsafe(hop.sentKnown, Effect.void)
   })
+  // The requests routes changed before their request event came, which the event's hop takes, bounded as the hops are
+  const continuedEarly = new Map<NetworkRequest.HopId, Model.ContinuedRequest>()
   // Hops the adapter named before their request event, until the event comes or the adapter withdraws them
   const issued = new Map<NetworkRequest.HopId, Deferred.Deferred<Model.IssuedHop>>()
   const settleIssued = (hop: NetworkRequest.HopId, settled: Model.IssuedHop) => {
+    // Its request event has made its hop, which took any early record, or won't come
+    continuedEarly.delete(hop)
     const waiting = issued.get(hop)
     if (waiting === undefined) return
     issued.delete(hop)
@@ -1103,13 +1112,15 @@ export const make = Effect.fnUntraced(function*(options: {
             state: yield* cell<Model.HopState>({
               response: Option.none(),
               sent: Option.none(),
-              received: Option.none()
+              received: Option.none(),
+              continued: Option.fromUndefinedOr(continuedEarly.get(fact.request.hop))
             }),
             sentKnown: Deferred.makeUnsafe<void>(),
             end: Deferred.makeUnsafe<Model.HopEnd>(),
             page: owner.page,
             context: owner.context
           })
+          continuedEarly.delete(fact.request.hop)
           publish(owner, fact.request, (events) => events.request, (events) => events.request)
           const kept = hops.get(fact.request.hop)
           if (Option.isSome(kept)) settleIssued(fact.request.hop, { _tag: "Reported", hop: kept.value })
@@ -1501,6 +1512,16 @@ export const make = Effect.fnUntraced(function*(options: {
         Option.isSome(open.prompt) && open.prompt.value.id === prompt.prompt
           ? { ...open, undecided: Option.some({ kind: prompt.kind, text: prompt.message }) }
           : open)),
+    continued: (hop, request) =>
+      apply(Effect.gen(function*() {
+        const found = hops.get(hop)
+        if (Option.isSome(found)) {
+          return yield* update(found.value.state, (state) => ({ ...state, continued: Option.some(request) }))
+        }
+        if (!issued.has(hop)) return
+        continuedEarly.set(hop, request)
+        if (continuedEarly.size > maxHops) continuedEarly.delete(continuedEarly.keys().next().value!)
+      })),
     autoResolved: (owner, event) =>
       apply(
         Effect.sync(() => publish(owner, event, (events) => events.autoResolution, (events) => events.autoResolution))
