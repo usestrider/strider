@@ -6,7 +6,9 @@
 import { assert, describe, it } from "@effect/vitest"
 import * as Cause from "effect/Cause"
 import * as ConfigProvider from "effect/ConfigProvider"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
 import * as Socket from "effect/socket/Socket"
@@ -21,6 +23,7 @@ import * as Firefox from "../src/firefox/Firefox.ts"
 import * as Attach from "../src/internal/cli/attach.ts"
 import * as Connect from "../src/internal/connect.ts"
 import * as ProxyHttpClient from "../src/internal/proxyHttpClient.ts"
+import * as Redaction from "../src/internal/redaction.ts"
 import * as Envelope from "../src/internal/webkitEnvelope.ts"
 import * as WebKitWire from "../src/internal/webkitWire.ts"
 import * as Transport from "../src/protocol/Transport.ts"
@@ -100,6 +103,80 @@ const lookups = [
   ["Chromium.layerConnect", Chromium.layerConnect],
   ["WebKit.layerAttach", WebKit.layerAttach]
 ] as const
+
+describe("unusual discovery errors", () => {
+  const inaccessible = () =>
+    Object.defineProperty(new Error("fetch failed"), "cause", {
+      get() {
+        throw new Error(`Cannot read cause for ${withUserinfo("http")}`)
+      }
+    })
+
+  it("does not throw while redacting an error with a throwing getter", () => {
+    let shown: unknown
+    assert.doesNotThrow(() => {
+      shown = Redaction.error(inaccessible(), "strict")
+    })
+    assertNoSecret(inspect(shown, { depth: null }))
+  })
+
+  it.effect("does not expose a getter's exception in a lookup span", () =>
+    Effect.gen(function*() {
+      const { spans, tracer } = exporting()
+      yield* Connect.chromiumWebSocket(withToken("http"), undefined).pipe(
+        Effect.provide(ProxyHttpClient.layer),
+        Effect.provideService(FetchHttpClient.Fetch, () => Promise.reject(inaccessible())),
+        Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} }))),
+        Effect.withTracer(tracer),
+        Diagnostics.withPreset("strict"),
+        Effect.flip
+      )
+      assert.isNotEmpty(spans)
+      assertNoSecret(JSON.stringify(spans))
+    }))
+
+  it("copies a frozen error with a frozen null-prototype cause", () => {
+    const cause = Object.freeze(Object.assign(Object.create(null), { url: withUserinfo("http") }))
+    const original = Object.freeze(new Error("fetch failed", { cause }))
+    const shown = Redaction.error(original, "strict") as Error
+    assertNoSecret(inspect(shown, { depth: null }))
+    assert.strictEqual((shown.cause as { url: string }).url, "http://127.0.0.1:1/p?token=REDACTED")
+    assert.strictEqual(Redaction.error(original, "local"), original)
+    assert.strictEqual(cause.url, withUserinfo("http"))
+  })
+})
+
+describe("cancelling a discovery fetch", () => {
+  for (const mode of ["interruption", "timeout"] as const) {
+    it.live(`aborts the request on ${mode}`, () =>
+      Effect.gen(function*() {
+        const started = yield* Deferred.make<void>()
+        let aborted = false
+        const fetch: typeof globalThis.fetch = (_input, init) =>
+          new Promise((_resolve, reject) => {
+            init!.signal!.addEventListener("abort", () => {
+              aborted = true
+              reject(new DOMException("aborted", "AbortError"))
+            }, { once: true })
+            Effect.runSync(Deferred.succeed(started, undefined))
+          })
+        const lookup = Connect.chromiumWebSocket(withToken("http"), undefined).pipe(
+          Effect.provide(FetchHttpClient.layer),
+          Effect.provideService(FetchHttpClient.Fetch, fetch),
+          Diagnostics.withPreset("strict")
+        )
+        if (mode === "interruption") {
+          const fiber = yield* lookup.pipe(Effect.forkScoped)
+          yield* Deferred.await(started)
+          yield* Fiber.interrupt(fiber)
+        } else {
+          const error = yield* lookup.pipe(Effect.timeout("20 millis"), Effect.flip)
+          assert.include(error._tag, "Timeout")
+        }
+        assert.isTrue(aborted)
+      }).pipe(Effect.scoped))
+  }
+})
 
 describe("discovery failures below the top-level message", () => {
   const locations: Readonly<Record<string, string>> = {
