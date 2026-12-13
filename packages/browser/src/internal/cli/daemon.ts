@@ -35,7 +35,7 @@ import * as Predicate from "effect/Predicate"
 import * as ChildProcess from "effect/process/ChildProcess"
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Queue from "effect/Queue"
-import * as Redacted from "effect/Redacted"
+import type * as Redacted from "effect/Redacted"
 import * as Result from "effect/Result"
 import * as RpcSerialization from "effect/rpc/RpcSerialization"
 import * as RpcServer from "effect/rpc/RpcServer"
@@ -50,6 +50,7 @@ import * as Chromium from "../../chromium/Chromium.ts"
 import * as CurrentSession from "../../cli/CurrentSession.ts"
 import * as Segment from "../../cli/Segment.ts"
 import type * as Deadline from "../../Deadline.ts"
+import * as Diagnostics from "../../Diagnostics.ts"
 import * as Firefox from "../../firefox/Firefox.ts"
 import * as Ledger from "../../Ledger.ts"
 import * as Operation from "../../Operation.ts"
@@ -62,6 +63,7 @@ import * as EndpointUrl from "../endpointUrl.ts"
 import * as Handles from "../handles.ts"
 import * as OperationImpl from "../operation.ts"
 import * as ProxyHttpClient from "../proxyHttpClient.ts"
+import * as Redaction from "../redaction.ts"
 import * as Secrets from "../secrets.ts"
 import * as Serialization from "../serialization.ts"
 import * as StorageStates from "../storageState.ts"
@@ -1153,7 +1155,10 @@ const exportState = Effect.fnUntraced(function*(
       ? daemon.context.exportStorageState
       : Effect.flatMap(
         source.control,
-        (controlled) => StorageStates.exportState(Handles.target(controlled).behind.runtime, controlled.id, hosts)
+        (controlled) => {
+          const { entry, runtime } = Handles.context(controlled)
+          return StorageStates.exportState(runtime, controlled, entry, { hosts })
+        }
       )
   ).pipe(Effect.mapError(ToolkitImpl.toFailure))
   const empty = state.cookies.length === 0 && state.origins.length === 0
@@ -1865,9 +1870,10 @@ const serve = Effect.fnUntraced(
       Effect.mapError(failedWith)
     )
     const instance = Context.get(services, Browser.Browser)
-    // Every page of the session keeps rendering while another is in front, as a person's would: focus is
-    // emulated where the backend can, and Firefox opens new pages as windows (QUIRKS.md, Q19 and Q71)
-    const focus = ExportTest.focusFor(browser)
+    // The context takes the backend's own focus, as the exported test's does: emulated on Chromium, which opens its
+    // pages as tabs that keep rendering behind one another; the system's on Firefox, which opens them as windows,
+    // and on stock WebKit, whose emulation holds only where no window manager takes focus (QUIRKS.md, Q19 and Q71)
+    const focus = browser.backend === "chromium" ? "emulated" : "system"
     const capabilities = yield* instance.capabilities
     const reportsDownloads = capabilities.entries.every((entry) =>
       entry.name !== "downloads" || entry.status !== "unsupported"
@@ -1884,7 +1890,6 @@ const serve = Effect.fnUntraced(
     }
     const context = yield* (inspector ? instance.defaultContext.control : instance.newContext({
       ...Option.match(initial, { onNone: () => ({}), onSome: (storageState) => ({ storageState }) }),
-      focus,
       ...(viewport === undefined ? {} : { emulation: { viewport } }),
       // The session's own directory, which strider stop --keep keeps
       downloads: reportsDownloads ? { directory: paths.downloads } : undefined
@@ -1968,7 +1973,9 @@ const serve = Effect.fnUntraced(
         }
       }
     }).pipe(Effect.forkScoped)
-    const where = browser._tag === "Launch" ? `at ${browser.executablePath}` : `attached to ${browser.endpoint}`
+    const where = browser._tag === "Launch"
+      ? `at ${browser.executablePath}`
+      : `attached to ${Redaction.endpoint(browser.endpoint, yield* Diagnostics.CurrentPreset)}`
     const launched = launchSpec(browser)
     yield* ready(
       yield* Announce,

@@ -27,6 +27,7 @@ import * as DeclarationCleanup from "../src/internal/declarationCleanup.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
+import type * as UserContext from "../src/UserContext.ts"
 
 interface Sent {
   readonly method: string
@@ -231,7 +232,7 @@ describe("BidiAdapter viewports", () => {
       })
       const adapter = Bounded.make({
         createUserContext: () => Contexts.createUserContext(state, options),
-        removeUserContext: (id: import("../src/UserContext.ts").Id) => Contexts.removeUserContext(state, id)
+        removeUserContext: (id: UserContext.Id) => Contexts.removeUserContext(state, id)
       } as unknown as Adapter.AdapterConnection)
       yield* Effect.gen(function*() {
         const creating = yield* adapter.createUserContext(options).pipe(

@@ -32,8 +32,10 @@ const ChromiumLive = Chromium.layer({
 
 ## Focus
 
-On Chromium only the page in front has focus, and a page behind a popup stops rendering, so actions on it time out.
-`focus: "emulated"` makes every page of a context behave as if focused, so several can run at once:
+A page you create starts with focus in every browser Strider launches. Under the system's focus, a page opened later
+can take it, and on Chromium a page behind a popup stops rendering, so actions on it time out. `focus: "emulated"`
+makes every page of a context behave as if focused, so several can run at once. It is the default for a context
+Strider creates on Chromium; elsewhere, ask for it:
 
 ```ts
 import { Browser, Expect } from "@usestrider/browser"
@@ -58,8 +60,9 @@ only on a display with no window manager, such as Xvfb; where a window manager t
 emulated pages, in any of its contexts, the page fails with [`Unsupported`](/docs/browsers/choosing#checking-capabilities). Firefox, and a WebKit
 Strider attaches to, refuse it with `Unsupported`, and keep rendering a page behind a popup without it.
 
-On Chromium, `focus: "emulated"` also opens each page you create as a tab instead of a window of its own. Creating twenty
-pages in one context, using them and closing the context took 44% less time that way.
+On Chromium, `focus: "emulated"` also opens each page you create as a tab instead of a window of its own, as
+`focus: "system"` does. Creating twenty pages in one context, using them and closing the context took 44% less time
+that way.
 
 ## Launch profiles
 
@@ -199,8 +202,9 @@ const checkoutRequest = Effect.fn("checkoutRequest")(function*() {
 - `requestTiming` and `requestSizes` keep a record for each of the context's requests, read as
   [request timings](/docs/events/request-timings) and [byte counts](/docs/events/request-sizes). On Chromium,
   `requestSizes` also counts every chunk of each response as it arrives.
-- `storageStateTracking` keeps every origin and partition the context visits, for the context's life, so
-  [replacing its storage](/docs/pages/contexts#replacing-storage-in-a-live-context) can clear them.
+- `storageStateTracking` costs nothing more to record: every context records the origins and partitions it visits,
+  for [exporting its storage](/docs/pages/contexts#logging-in-once), and the option only lets
+  [replacing its storage](/docs/pages/contexts#replacing-storage-in-a-live-context) clear them.
 - A [`body` decoder](/docs/events/network#decoding-bodies) copies each matching response's body out of the browser,
   up to 10 MiB. On WebKit, while one is open, a navigation waits for its main document to finish loading.
 - [`routeWebSocket`](/docs/events/websockets) puts its script in pages only once a route is registered.
