@@ -56,6 +56,7 @@ import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Recordings from "./recordings.ts"
 import type * as Runtime from "./runtime.ts"
+import * as SentHeaders from "./sentHeaders.ts"
 import * as Version from "./version.ts"
 import * as WebSocketObservations from "./webSocketObservations.ts"
 
@@ -159,7 +160,11 @@ export const start = (
       recorded.end = Option.some(end)
       // A body the browser didn't keep is left out, as a response's is
       if (settings.requestBodies) {
-        recorded.requestBody = yield* runtime.model.adapter.requestBody(recorded.request.hop).pipe(Effect.option)
+        // A body a route sent is its own: the browser gives back the one the page made
+        const given = Option.flatMap((yield* hop.state.get).continued, (continued) => continued.body)
+        recorded.requestBody = Option.isSome(given)
+          ? Option.some(Option.filter(given, (body) => body.length > 0))
+          : yield* runtime.model.adapter.requestBody(recorded.request.hop).pipe(Effect.option)
       }
       const response = (yield* hop.state.get).response
       if (
@@ -495,7 +500,13 @@ export const entryOf = (
   // The headers as the network sent and received them, where the backend reports them apart (CDP's ExtraInfo)
   const sent = Option.flatMap(received_, (state) => state.sent)
   const received = Option.flatMap(received_, (state) => state.received)
-  const requestFields = Option.getOrElse(sent, () => request.headerFields)
+  const requestFields = Option.isSome(recorded.hop) && Option.isSome(received_)
+    ? SentHeaders.of(recorded.hop.value, received_.value)
+    : Option.getOrElse(sent, () => request.headerFields)
+  // The URL and method as sent, which a route's changes can make other than the page's
+  const continued = Option.flatMap(received_, (state) => state.continued)
+  const url = Option.match(continued, { onNone: () => request.url, onSome: (continued) => continued.url })
+  const method = Option.match(continued, { onNone: () => request.method, onSome: (continued) => continued.method })
   const responseFields = Option.match(response, {
     onNone: () => [],
     onSome: (response) => Option.getOrElse(received, () => response.headerFields)
@@ -602,12 +613,12 @@ export const entryOf = (
     startedDateTime: Recordings.wallTime(clock, request.at),
     time,
     request: {
-      method: request.method,
-      url: urlOf(request.url, writing),
+      method,
+      url: urlOf(url, writing),
       httpVersion,
       cookies: minimal ? [] : requestCookies(requestHeaders, writing),
       headers: minimal ? [] : headersOf(requestFields, writing),
-      queryString: queryOf(request.url),
+      queryString: queryOf(url),
       ...(Option.isSome(sentBody) ? { postData: sentBody.value.postData } : {}),
       headersSize: minimal
         ? -1

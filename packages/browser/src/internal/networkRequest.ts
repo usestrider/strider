@@ -16,6 +16,7 @@ import * as BaseUrl from "./baseUrl.ts"
 import * as Events from "./events.ts"
 import type * as Model from "./model.ts"
 import type * as Runtime from "./runtime.ts"
+import * as SentHeaders from "./sentHeaders.ts"
 /**
  * The requests a page or a context makes (`NetworkRequest`): which entries a filter takes, and the headers the
  * browser sent.
@@ -100,10 +101,7 @@ export const headersSent = (
       () => Option.some("The browser hadn't said which headers it sent by the deadline"),
       "waitingForEvent"
     )
-    return Option.match((yield* hop.state.get).sent, {
-      onNone: () => request.headers,
-      onSome: HeaderFields.headersOf
-    })
+    return HeaderFields.headersOf(SentHeaders.of(hop, yield* hop.state.get))
   }).pipe(Operation.named("NetworkRequest.headersSent", { attributes: { "browser.hop.id": request.hop } }))
 
 export const history = plain.history

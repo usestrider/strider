@@ -9,9 +9,11 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
+import * as Redacted from "effect/Redacted"
 import * as References from "effect/References"
 import * as Result from "effect/Result"
 import * as Diagnostics from "../Diagnostics.ts"
+import type * as Url from "../Url.ts"
 import * as Adapter from "./adapter.ts"
 import type * as Fold from "./fold.ts"
 import * as Handoff from "./handoff.ts"
@@ -216,6 +218,49 @@ const decideRequest = (
   )
 }
 
+/**
+ * Records on the request's hop what a decision the browser took sent, when it continued the request with changes,
+ * so what reads the request as sent, such as a HAR, sees them.
+ */
+const continued = (fold: Fold.Fold, paused: Model.PausedRequestEvent, decision: Adapter.Decision) => {
+  if (paused.phase !== "request" || decision._tag !== "Continue" || Option.isNone(decision.overrides)) {
+    return Effect.void
+  }
+  const { body, headers, method, url } = decision.overrides.value
+  if (url === undefined && method === undefined && headers === undefined && body === undefined) return Effect.void
+  return fold.continued(paused.request.hop, {
+    url: (url ?? paused.request.url) as Url.Url,
+    method: (method ?? paused.request.method) as Model.ContinuedRequest["method"],
+    headers: Option.fromUndefinedOr(sentHeaders(paused.request.headers, headers, body)),
+    body: Option.fromUndefinedOr(body)
+  })
+}
+
+/**
+ * The headers a continue with changes sent: the route's set, or the request's own where only its body changed. A
+ * route's set has no `Content-Length`, which the adapter or the browser states: the new body's length where there is
+ * one, and the request's own otherwise.
+ */
+const sentHeaders = (
+  paused: Readonly<Record<string, unknown>>,
+  given: Readonly<Record<string, string>> | undefined,
+  body: Uint8Array | undefined
+): Readonly<Record<string, string>> | undefined => {
+  if (given === undefined && body === undefined) return undefined
+  const isLength = (name: string) => name.toLowerCase() === "content-length"
+  const own = Object.entries(paused).map(([name, value]): [string, string] => [
+    name,
+    Redacted.isRedacted(value) ? String(Redacted.value(value)) : String(value)
+  ])
+  const length = body === undefined
+    ? own.filter(([name]) => isLength(name))
+    : [["content-length", String(body.length)] as const]
+  return Object.fromEntries([
+    ...(given === undefined ? own : Object.entries(given)).filter(([name]) => !isLength(name)),
+    ...length
+  ])
+}
+
 const decideByRoutes = Effect.fnUntraced(function*(
   fold: Fold.Fold,
   adapter: Adapter.AdapterConnection,
@@ -241,7 +286,7 @@ const decideByRoutes = Effect.fnUntraced(function*(
     }
     if (answer._tag === "Decided") {
       const sent = yield* Effect.exit(adapter.resolve(obligation, answer.decision))
-      if (Exit.isSuccess(sent)) return
+      if (Exit.isSuccess(sent)) return yield* continued(fold, paused, answer.decision)
       // A request that ended has nothing left to decide; one the backend refused a decision for still waits for
       // one, so it gets the default
       const why = refused(sent)
@@ -258,9 +303,13 @@ const decideByRoutes = Effect.fnUntraced(function*(
     at: Adapter.now()
   })
   if (changed !== undefined) {
-    const why = Result.isFailure(changed.decision)
-      ? Option.some(changed.decision.failure)
-      : refused(yield* Effect.exit(adapter.resolve(obligation, changed.decision.success)))
+    let why: Option.Option<string>
+    if (Result.isFailure(changed.decision)) why = Option.some(changed.decision.failure)
+    else {
+      const sent = yield* Effect.exit(adapter.resolve(obligation, changed.decision.success))
+      if (Exit.isSuccess(sent)) return yield* continued(fold, paused, changed.decision.success)
+      why = refused(sent)
+    }
     if (Option.isNone(why)) return
     yield* logUnhandled(
       `The changes routes made to ${shown} couldn't be applied, so it continues unchanged: ${why.value}`
