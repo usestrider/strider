@@ -1,5 +1,5 @@
 import { assert, it } from "@effect/vitest"
-import { Browser, Target, type WebSocketRoute } from "@usestrider/browser"
+import { Browser, Deadline, Target, type WebSocketRoute } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -28,15 +28,62 @@ const recording = (yieldSend = false) => {
   }
 }
 
-it.effect("fails closed when a handler returns without opening, and frees the slot", () => {
+it.effect("finishes refusing a socket after the deciding operation's deadline", () => {
+  const started = Deferred.makeUnsafe<void>()
+  const release = Deferred.makeUnsafe<void>()
+  const returned = Deferred.makeUnsafe<void>()
+  const drained = Deferred.makeUnsafe<void>()
+  let interrupted = false
+  const evaluate =
+    ((_realm: Target.RealmId, options: { readonly functionDeclaration: string }) =>
+      Effect.gen(function*() {
+        if (options.functionDeclaration.includes("\"type\":\"fail\"")) {
+          yield* Deferred.succeed(started, undefined)
+          yield* Deferred.await(release).pipe(Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              interrupted = true
+            })
+          ))
+        }
+        if (options.functionDeclaration.includes("\"type\":\"drain\"")) {
+          yield* Deferred.succeed(drained, undefined)
+        }
+        return { _tag: "Value" as const, value: { type: "undefined" as const } }
+      })) as never
+  return harness((getBridge) =>
+    Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      const registration = yield* context.routeWebSocket("**", (socket) =>
+        socket.fail.pipe(
+          Deadline.within("1 second"),
+          Effect.tap(() => Deferred.succeed(returned, undefined))
+        ), { implementation: "script" })
+      const bridge = getBridge()
+      const realm = Target.RealmId.make("R-refusal-deadline")
+      assert.isTrue(bridge.receive(realm, Effect.succeed(create(bridge.token, "1")), { _tag: "Worker", realm }, {
+        isAlive: () => true
+      }))
+      yield* Deferred.await(started)
+      yield* Deferred.await(returned)
+      // The decision has returned, but the browser has not acknowledged the refusal yet.
+      yield* TestClock.adjust("2 seconds")
+      assert.isFalse(interrupted, "refusal must outlive the operation that returned its decision")
+      yield* Deferred.succeed(release, undefined)
+      yield* Deferred.await(drained)
+      yield* registration.remove
+    }), evaluate)
+})
+
+it.effect("fails the connection a handler fails, and frees the slot", () => {
   const seen = recording()
   return harness((getBridge) =>
     Effect.gen(function*() {
       const context = yield* Browser.newContext()
       const sockets: Array<WebSocketRoute.Connection> = []
       const registration = yield* context.routeWebSocket("**", (socket) =>
-        Effect.sync(() => {
+        Effect.gen(function*() {
           sockets.push(socket)
+          return yield* socket.fail
         }), { implementation: "script" })
       const bridge = getBridge()
       const realm = Target.RealmId.make("R-undecided")
@@ -48,6 +95,10 @@ it.effect("fails closed when a handler returns without opening, and frees the sl
       yield* Deferred.await(seen.failed)
       assert.lengthOf(sockets, 1)
       assert.strictEqual(yield* sockets[0]!.status, "closed")
+      assert.isTrue(
+        seen.commands.some((command) => command.includes("routing handler failed the connection")),
+        "the page is failed with the handler's own reason"
+      )
       // The slot and credit are free again: fourteen more sockets are admitted.
       for (let index = 0; index < 14; index++) {
         assert.isTrue(
@@ -56,6 +107,53 @@ it.effect("fails closed when a handler returns without opening, and frees the sl
           })
         )
       }
+      yield* registration.remove
+    }), seen.evaluate)
+})
+
+it.effect("fails a connection whose handler returns a decision it did not make for it", () => {
+  const seen = recording()
+  return harness((getBridge) =>
+    Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      const sockets: Array<WebSocketRoute.Connection> = []
+      const first = yield* Deferred.make<WebSocketRoute.Decision>()
+      const refused: Array<Exit.Exit<WebSocketRoute.Decision, unknown>> = []
+      const registration = yield* context.routeWebSocket("**", (socket) =>
+        Effect.gen(function*() {
+          sockets.push(socket)
+          if (socket.id.endsWith(":first")) {
+            const decision = yield* socket.open({})
+            refused.push(yield* Effect.exit(socket.fail))
+            yield* Deferred.succeed(first, decision)
+            return decision
+          }
+          // Another connection's decision decides nothing here.
+          if (socket.id.endsWith(":foreign")) return yield* Deferred.await(first)
+          return { "~@usestrider/browser/WebSocketRoute/Decision": "forged" } as unknown as WebSocketRoute.Decision
+        }), { implementation: "script" })
+      const bridge = getBridge()
+      const realm = Target.RealmId.make("R-foreign")
+      for (const id of ["first", "foreign", "cast"]) {
+        assert.isTrue(
+          bridge.receive(realm, Effect.succeed(create(bridge.token, id)), { _tag: "Worker", realm }, {
+            isAlive: () => true
+          })
+        )
+      }
+      yield* Deferred.await(seen.failed)
+      yield* Effect.yieldNow
+      const status = (suffix: string) => sockets.find((socket) => socket.id.endsWith(suffix))!.status
+      while ((yield* status(":foreign")) !== "closed" || (yield* status(":cast")) !== "closed") {
+        yield* Effect.yieldNow
+      }
+      assert.strictEqual(yield* status(":first"), "open")
+      assert.isTrue(Exit.isFailure(refused[0]!), "a connection already opened can't be failed")
+      assert.isTrue(
+        seen.commands.some((command) =>
+          command.includes("routing handler returned a decision it did not make for this connection")
+        )
+      )
       yield* registration.remove
     }), seen.evaluate)
 })
@@ -99,10 +197,10 @@ it.effect("rechecks the route pattern on the host before admitting a constructor
     Effect.gen(function*() {
       const context = yield* Browser.newContext()
       let handled = 0
-      const registration = yield* context.routeWebSocket("ws://allowed.test/**", () =>
+      const registration = yield* context.routeWebSocket("ws://allowed.test/**", (socket) =>
         Effect.sync(() => {
           handled++
-        }).pipe(Effect.andThen(Effect.never)), { implementation: "script" })
+        }).pipe(Effect.andThen(socket.fail)), { implementation: "script" })
       const bridge = getBridge()
       const realm = Target.RealmId.make("R-pattern")
       const envelope = JSON.stringify({
@@ -131,11 +229,12 @@ it.effect("allows the deciding handler to send after its decision budget has ela
       const sent = yield* Deferred.make<Exit.Exit<void, unknown>>()
       const registration = yield* context.routeWebSocket("**", (socket) =>
         Effect.gen(function*() {
-          yield* socket.open({})
+          const decision = yield* socket.open({})
           yield* Deferred.succeed(opened, undefined)
           yield* Deferred.await(resume)
           const result = yield* socket.page.send({ _tag: "Text", data: "still here" }).pipe(Effect.exit)
           yield* Deferred.succeed(sent, result)
+          return decision
         }), { implementation: "script" })
       const bridge = getBridge()
       const realm = Target.RealmId.make("R-late-send")

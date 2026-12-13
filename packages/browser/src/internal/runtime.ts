@@ -354,7 +354,9 @@ const callInDocument = Effect.fnUntraced(function*(
   replay = true,
   prepareRealm: Effect.Effect<Target.RealmId, Adapter.AdapterError | Deadline.Timeout> = engineRealm(runtime, document),
   // Called when the realm or document was gone, so `None` is not the engine's own `missing`
-  onGone?: () => void
+  onGone?: () => void,
+  // Whether this call applies an action's input, which a trace captures the action phase of just before it is sent
+  input = false
 ) {
   let sent = false
   return yield* prepareRealm.pipe(
@@ -363,9 +365,10 @@ const callInDocument = Effect.fnUntraced(function*(
         request === undefined || typeof request === "string" ? Effect.succeed(request) : request,
         Effect.fnUntraced(function*(encoded: string | undefined) {
           // Realm lookup and installation cannot apply this round. Its own evaluation may do so once started.
+          if (input) yield* Operation.applyingInput
           if (!replay) {
             const record = yield* Operation.current
-            if (Option.isSome(record)) record.value.markSent()
+            if (Option.isSome(record)) yield* Operation.sending(record.value)
           }
           sent = true
           return yield* encoded === undefined
@@ -840,6 +843,7 @@ export const sendRouted = (
         // Plain title reads need the same isolated world and replay rules, but none of the query engine.
         // Backends without isolated worlds retain the existing shared-world engine path.
         const directTitle = request.op === "title" && !(yield* makesNoWorlds(runtime))
+        const applying = request.op === "act" && request.apply && Engine.appliesInRound(request.action)
         sending?.(routed.document)
         const pending = directTitle
           ? callInDocument(
@@ -875,7 +879,11 @@ export const sendRouted = (
             }),
             id,
             undefined,
-            request.op !== "act" || !request.apply || !Engine.appliesInRound(request.action)
+            !applying,
+            engineRealm(runtime, routed.document),
+            undefined,
+            // A round that applies an action checks and applies it in one call
+            applying
           )
         const owned = token === undefined ? pending : pending.pipe(
           Effect.onExit((exit) =>
@@ -939,6 +947,7 @@ export const sendCooperative = <E, R>(
         const session = `cooperative-${++cooperativeSessions}-${Math.random().toString(36).slice(2)}`
         let completed = false
         type Payload<T> = T extends unknown ? Omit<T, "document" | "operation" | "session"> : never
+        const applying = request.op === "act" && request.apply && Engine.appliesInRound(request.action)
         const command = (
           value: Payload<Engine.CooperativeCommand>
         ): Effect.Effect<Option.Option<Engine.CooperativeResponse>, SendFailure> =>
@@ -966,7 +975,12 @@ export const sendCooperative = <E, R>(
               }),
               id,
               undefined,
-              request.op !== "act" || !request.apply || !Engine.appliesInRound(request.action)
+              !applying,
+              engineRealm(runtime, destination.document),
+              undefined,
+              // Only the resume authorized to check and apply acts; `start` only opens the session, and the
+              // round can still be refused before its check
+              applying && value.command === "resume" && value.decision !== "restart"
             ),
             (reply) => {
               if (Option.isNone(reply)) return Effect.succeed(Option.none<Engine.CooperativeResponse>())
@@ -1137,7 +1151,18 @@ export const sendToDocument = (
   Effect.raceFirst(
     Effect.suspend(() =>
       Option.isSome(runtime.model.document(document))
-        ? callInDocument(runtime, document, Engine.run, JSON.stringify(request), id, undefined, replay).pipe(
+        ? callInDocument(
+          runtime,
+          document,
+          Engine.run,
+          JSON.stringify(request),
+          id,
+          undefined,
+          replay,
+          engineRealm(runtime, document),
+          undefined,
+          request.op === "insert"
+        ).pipe(
           Effect.flatMap((value) =>
             Option.isSome(value) && value.value.type === "string"
               ? Effect.asSome(decode(value.value.value))

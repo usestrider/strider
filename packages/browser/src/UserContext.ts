@@ -391,6 +391,9 @@ export interface UserContext extends ObservedUserContext {
    *
    * **Details**
    *
+   * The handler returns its connection's decision, the `Decision` that `open`, `connectToServer` or `fail`
+   * produces, so a handler that decides nothing does not compile.
+   *
    * Requires explicit script consent. The shim also reaches loaded documents, but cannot capture existing sockets
    * or constructors saved before installation. A page's own routes (`Page.routeWebSocket`) come first; among the
    * context's, the newest matching registration wins. WebKit and attached Chromium require explicit bestEffort timing,
@@ -418,7 +421,7 @@ export interface UserContext extends ObservedUserContext {
    */
   routeWebSocket<E, R>(
     pattern: Url.Pattern | string,
-    handler: (connection: WebSocketRoute.Connection) => Effect.Effect<void, E, R>,
+    handler: (connection: WebSocketRoute.Connection) => Effect.Effect<WebSocketRoute.Decision, E, R>,
     options: WebSocketRoute.Options
   ): Effect.Effect<
     WebSocketRoute.Registration,

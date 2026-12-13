@@ -1677,6 +1677,13 @@ disabling snapshots. These defaults make failed-test traces useful without chang
 Rejected: changing the general recording defaults, which adds capture cost outside tests, and owning recordings
 in the memoized browser layer, which shares one callback's identity with later callbacks.
 
+A trace captures an action in Playwright's three phases: before it, as it writes its first input, and after it, each
+with a screenshot under `screenshots: "perAction"` and DOM snapshots under `domSnapshots`, the target marked in the
+last two. A navigation writes no input and has two phases; `Page.screenshot` gets snapshots before and after. The
+trace viewer, a trace's only consumer, is built around these phases and shows empty Before and Action tabs without
+them. Rejected: one screenshot after each action. A screenshot before an action mostly repeats the previous action's
+after, but without all three the viewer can't show the page at the input.
+
 ## Operation caller stacks
 
 Capture six caller frames in the operation constructor before calling the formatting helper,
@@ -1976,6 +1983,16 @@ always-on instrumentation were rejected. A page's own routes rank above its cont
 newest matching route of the higher rank answering, as a page's request routes are asked before its context's.
 Optional installation follows [Pay for what you use](#pay-for-what-you-use).
 
+## A WebSocket route handler returns its decision
+
+A `routeWebSocket` handler returns a `WebSocketRoute.Decision`, which only `open`, `connectToServer`, and `fail`
+produce, as a request route's handler returns a `Route.Decision`. A handler that forgets to decide then fails to
+compile, where Playwright leaves the page a silently open socket and Strider's earlier void handler gave a run-time
+close with code 1006; each surprised someone who expected the other. A returned decision that did not decide this
+connection, or a value cast to one, still fails the connection, as the decision deadline does. Rejected: opening the
+socket when the handler returns, as Playwright does, which mocks a server no one asked for; and keeping the void
+handler with its run-time failure, which reports the mistake only when a page connects.
+
 
 ## Explicit script WebSocket observation
 
@@ -2021,6 +2038,14 @@ which charges disabled contexts, and a browser-wide enabled switch, which charge
 ## Malformed browser-reported URLs
 
 Convert malformed browser-reported URLs to `about:blank` across adapters, including network and obligation events, so one unparseable string cannot end the connection's event fold. Show the reported string according to Diagnostics.CurrentPreset (REDACTED under default strict, exact under local) in a warning and an event on its own short-lived span, using the ingestion context's tracer and respecting tracing suppression. Reject throwing as an adapter defect at this boundary: browser data is outside the adapter's control. Use the same span naming and suppression settings as operations, with browser.operation identifying the original operation or diagnostic name. Keep the warning visible when tracing is suppressed. Reject raw malformed strings under strict because they may contain secrets. Keep empty and colon placeholders silent and optional script locations absent when unparseable.
+
+## A frame with no URL of its own reads `about:blank`
+
+Where a browser reports a frame's URL as empty, or as Chromium's `":"`, Strider reports `about:blank`, as for an iframe
+whose `javascript:""` source a Content-Security-Policy blocks. That is what `location.href` returns in such a frame, it
+is the same on all three browsers, and it is a valid absolute URL, so code can parse or compare a frame's URL with no
+case for an empty one. Playwright reports `about:blank` for that iframe on WebKit too. Rejected: the empty string
+Playwright reports for it on Chromium and Firefox, which would give one page different frame URLs in different browsers.
 
 ## Disable Firefox new-tab preloading in the automation profile
 
@@ -2156,6 +2181,17 @@ matching document fails every operation, `count` and `all` included, with `Stric
 does. Rejected: page queries that search frames by default, which would make every query's cost and meaning depend on
 the frames a page happens to embed; and taking the first frame that matches, which would depend on the order frames
 load in.
+
+## A frame locator waits for its iframe, even one that was removed
+
+A frame locator finds its iframe again on every attempt, so a removed iframe is an element not there yet: an action, or
+an expectation that needs an element, waits for it until the deadline, and a read of an element fails at once with
+`NoMatch`. A test therefore keeps working when an app removes an iframe and adds it back, as a re-render does.
+Playwright's `frameLocator` does the same. The cost is that when the iframe never comes back, the failure arrives only
+at the deadline. Rejected: failing at once with `FrameDetached`, as a wait on Playwright's held `Frame` does, since the
+iframe's replacement could never satisfy the wait. Code that means one particular frame holds its `Frame`, from the
+frame locator's `resolve` or `page.frameById`, whose operations fail with `TargetGone` (`FrameDetached`) once that frame
+is removed.
 
 ## Handles don't lead back to their browser
 
