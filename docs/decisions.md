@@ -1445,6 +1445,18 @@ replaces the whole profile and can't override what a launch writes after it. Str
 `dom.testing.testutils.enabled`, give way rather than refuse the launch: overriding one turns off what it gives, which
 the option's documentation names.
 
+## A Firefox launch takes back its preferences as it closes
+
+In a profile directory the caller keeps, the preferences a Firefox launch writes last as long as the launch, as
+Chromium's switches do. Firefox takes a `user.js` line for a preference the user set and saves it into `prefs.js` as it
+quits, so after it exits the launch gives each preference back the statement it had there, or removes it, and takes its
+blocks out of `user.js`. What the session itself saved stays: cookies, storage, history, and any preference that has
+another value than the launch wrote. The block in `user.js` records the statements it replaces, so when a program is
+killed first, or taking them back fails, the next launch in the directory takes them back. Leaving the preferences was
+rejected: a headless launch's pointer, or a proxy setting, would change what a later launch, or Firefox opened by hand,
+does there, and a value of the caller's that the launch overrode would be lost. Restoring both files byte for byte, as
+Puppeteer does, was rejected too: it would also undo the preferences the session changed.
+
 ## A launch's environment replaces the launching process's
 
 `env` is the browser process's whole environment, as in Playwright and Puppeteer, not variables merged over the
@@ -2276,8 +2288,8 @@ the profile, `stock` included; a launch with a window reports the machine's own 
 automation profile was rejected: a `stock` headless launch would still report no pointer, which no desktop browser
 does. A caller's own `--blink-settings`, or a profile's own pointer preferences, win, and Chromium's mobile touch
 emulation still overrides them. On Firefox they're user values, as a launch profile's are, so in a profile directory
-the caller keeps, Firefox saves them into `prefs.js` and a later launch there, headed too, keeps them. Writing them
-as default values with `pref()`, which Firefox doesn't save, was rejected: Firefox 158 ignores them there.
+the caller keeps, Firefox saves them into `prefs.js`, and the launch takes them back as it closes. Writing them as
+default values with `pref()`, which Firefox doesn't save, was rejected: Firefox 158 ignores them there.
 
 ## A route's cache setting on Chromium is confirmed except during a navigation
 
