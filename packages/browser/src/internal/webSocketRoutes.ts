@@ -498,7 +498,8 @@ export const register = <E, R>(
           }
         )
         // Failing is a decision too: it is recorded before the page is told, and the page is told apart from the
-        // handler, since closing the connection ends the scope the handler runs in.
+        // handler, since closing the connection ends the scope the handler runs in. It is also told apart from the
+        // operation, whose deadline would otherwise cut the refusal short after the decision has returned.
         const refuse = Effect.suspend(() => {
           if (SubscriptionRef.getUnsafe(status) === "closed") {
             return Effect.fail(fail(new WebSocketRoute.InvalidState({ state: "closed" })))
@@ -509,6 +510,7 @@ export const register = <E, R>(
           connection.mode = "failed"
           Deferred.doneUnsafe(decided, Effect.void)
           return terminate(connection, "routing handler failed the connection").pipe(
+            Operation.detached,
             Effect.forkIn(scope),
             Effect.as(WebSocketDecision.decision)
           )
