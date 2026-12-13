@@ -235,7 +235,7 @@ const applyFocus = Effect.fnUntraced(function*(state: State, scope: Adapter.Decl
     state,
     Effect.gen(function*() {
       for (const [page, handle] of handles) {
-        if (page.ended) continue
+        if (page.ended || page.closing !== undefined) continue
         yield* activateWindow(handle, yield* processOfContext(state, page.context))
         page.focusGiven = true
       }

@@ -122,7 +122,7 @@ const settleSetup = (page: PageEntry) => <A, E>(exit: Exit.Exit<A, E>) =>
 
 /**
  * `effect`, a wait that is no command of its own, ended at the deadline the operation's commands have, if any
- * (`ProtocolClient.CommandDeadline`), failing as a command left unanswered then does, which the bounded adapter makes
+ * (`ProtocolClient.CommandDeadline`), and not started once it has passed, failing as a command left unanswered then does, which the bounded adapter makes
  * the operation's `Timeout`.
  */
 const beforeDeadline = <A, E, R>(
@@ -133,7 +133,8 @@ const beforeDeadline = <A, E, R>(
     const deadline = yield* ProtocolClient.CommandDeadline
     if (Option.isNone(deadline)) return yield* effect
     const left = yield* BrowserClock.left(deadline.value)
-    const result = yield* effect.pipe(BrowserClock.until(deadline.value))
+    // With no time left, `until` would still start the effect, which could send a command before it ended
+    const result = left > 0 ? yield* effect.pipe(BrowserClock.until(deadline.value)) : Option.none()
     if (Option.isSome(result)) return result.value
     return yield* Effect.fail(Kit.protocolError(
       new Protocol.ProtocolError({ reason: new Protocol.NoReply({ method: what, timeout: Duration.millis(left) }) })
@@ -273,13 +274,13 @@ export const confirmFocus = Effect.fnUntraced(function*(state: State, pages: Ite
 })
 
 /**
- * Gives the page the system's focus, unless it ended while waiting its turn, then checks that the browser's other
- * emulated pages given focus, in every context, kept theirs. Stock WebKit has no focus emulation, but each page is a
- * window of its own, and on a display with no window manager, such as Xvfb's,
- * a window keeps focus when another is given it, so every page given focus has it. A window manager moves focus
- * instead, across every context's windows, and that's refused rather than left unsaid: the page given focus last is
- * the one refused. The activation and the check run under the browser's focus permit, so no other page's activation,
- * in any context, can fall between them.
+ * Gives the page the system's focus, unless it ended or began closing while waiting its turn, then checks that the
+ * browser's other emulated pages given focus, in every context, kept theirs. Stock WebKit has no focus emulation, but
+ * each page is a window of its own, and on a display with no window manager, such as Xvfb's, a window keeps focus when
+ * another is given it, so every page given focus has it. A window manager moves focus instead, across every context's
+ * windows, and that's refused rather than left unsaid: the page given focus last is the one refused. The activation
+ * and the check run under the browser's focus permit, so no other page's activation, in any context, can fall between
+ * them.
  */
 export const focusPage = Effect.fnUntraced(function*(
   state: State,
@@ -290,7 +291,7 @@ export const focusPage = Effect.fnUntraced(function*(
   yield* withFocusPermit(
     state,
     Effect.gen(function*() {
-      if (page.ended) return
+      if (page.ended || page.closing !== undefined) return
       yield* activateWindow(handle, process)
       page.focusGiven = true
       yield* confirmFocus(state, focusedPages(state, page))
@@ -542,6 +543,11 @@ export const closeFailedPage = Effect.fnUntraced(function*(
   handle: Automation.BrowsingContextHandle,
   before: ReadonlySet<L1Target.NavigableId>
 ) {
+  const paired = () =>
+    [...state.pageHandles].find(([page, pairedHandle]) => page.context === context && pairedHandle === handle)?.[0]
+  let known = paired()
+  // Said before the close is sent, so a setup of the page still waiting its turn doesn't give it focus meanwhile
+  if (known !== undefined) known.closing ??= new L1Target.PageClosed({ by: "command" })
   const closed = yield* Automation.closeBrowsingContext({ handle }).pipe(
     Protocol.on(process.automation),
     Kit.protocol,
@@ -549,9 +555,7 @@ export const closeFailedPage = Effect.fnUntraced(function*(
     Effect.catch((error) => Viewport.isGone(error) ? Effect.succeed(false) : Effect.fail(error))
   )
   if (!closed) return true
-  const paired = () =>
-    [...state.pageHandles].find(([page, pairedHandle]) => page.context === context && pairedHandle === handle)?.[0]
-  let known = paired()
+  known ??= paired()
   yield* state.root().drainObserved
   const unpaired = (page: PageEntry) =>
     !page.ended && page.context === context &&
