@@ -396,12 +396,7 @@ export interface RequestEntry {
   /**
    * Hops that ended saying `ExtraInfo` would come, before it did: the next of each phase is theirs, oldest first.
    */
-  readonly owed: Array<{
-    readonly hop: NetworkRequest.HopId
-    readonly phase: ExtraInfo["phase"]
-    /** A redirect's status, which its response's `ExtraInfo` has too. */
-    readonly status: number | undefined
-  }>
+  readonly owed: Array<{ readonly hop: NetworkRequest.HopId; readonly phase: ExtraInfo["phase"] }>
   /**
    * The `ExtraInfo` its response says will follow may never come, so a document's response waits for it no longer
    * than its load (`mayMissExtraInfo`).

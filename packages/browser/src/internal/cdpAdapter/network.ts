@@ -99,42 +99,18 @@ const deliver = (
 const assign = (state: State, request: RequestEntry, extra: ExtraInfo) => {
   const owed = request.owed.findIndex((entry) => entry.phase === extra.phase)
   if (owed === -1) return void request.ahead.push(extra)
-  const { hop, status } = request.owed.splice(owed, 1)[0]!
-  checkRedirect(state, request, status, extra)
+  const { hop } = request.owed.splice(owed, 1)[0]!
   deliver(state, request, hop, extra)
 }
 
-/**
- * A redirect given an `ExtraInfo` of another status may have been given the next hop's, whose own then never comes.
- * A 304 can be the redirect's, revalidated, or the next hop's: nothing says which.
- */
-const checkRedirect = (state: State, request: RequestEntry, status: number | undefined, extra: ExtraInfo) => {
-  if (extra.phase === "response" && status !== undefined && extra.statusCode !== status) {
-    mayMissExtraInfo(state, request)
-  }
-}
-
-/**
- * The current hop gets `ExtraInfo`: what of it waits is its own, as hops come in order, and the rest is owed it.
- * `status` is a redirect's.
- */
-const expectExtraInfo = (
-  state: State,
-  request: RequestEntry,
-  phases: ReadonlyArray<ExtraInfo["phase"]>,
-  status?: number
-) => {
+/** The current hop gets `ExtraInfo`: what of it waits is its own, as hops come in order, and the rest is owed it. */
+const expectExtraInfo = (state: State, request: RequestEntry, phases: ReadonlyArray<ExtraInfo["phase"]>) => {
   const hop = request.hop
   for (const phase of phases) {
     if (phase === "request" ? request.sentReported : request.received !== undefined) continue
     const waiting = request.ahead.findIndex((extra) => extra.phase === phase)
-    if (waiting === -1) {
-      request.owed.push({ hop, phase, status })
-      continue
-    }
-    const extra = request.ahead.splice(waiting, 1)[0]!
-    checkRedirect(state, request, status, extra)
-    deliver(state, request, hop, extra)
+    if (waiting === -1) request.owed.push({ hop, phase })
+    else deliver(state, request, hop, request.ahead.splice(waiting, 1)[0]!)
   }
 }
 
@@ -384,7 +360,9 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       if (request !== undefined && params.redirectResponse !== undefined) {
         // The redirect says whether `ExtraInfo` comes for the hop it ends
         if (params.redirectHasExtraInfo === true) {
-          expectExtraInfo(state, request, ["request", "response"], params.redirectResponse.status)
+          expectExtraInfo(state, request, ["request", "response"])
+          // It can say so and get none, as one served from a prefetch does, and is then given a later hop's
+          mayMissExtraInfo(state, request)
         } else noExtraInfo(state, request)
         request.frame?.page.context.requestTiming?.get(request.hop)?.response(params.redirectResponse.timing)
         request.frame?.page.context.requestTiming?.get(request.hop)?.finish(params.timestamp)
@@ -617,7 +595,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       }
       if (request.held !== undefined) request.held.after.push(finish)
       else finish()
-      // A document's response still waits for an `ExtraInfo` that is sure to come, which can be after this
+      // A document's response still waits for its `ExtraInfo`, which can come after this, unless it may never come
       if (request.held?.place !== undefined && request.extraInfoUnsure === true) release(state, request)
       Deferred.doneUnsafe(request.finished, Effect.void)
       endCommitWait(state, request)
