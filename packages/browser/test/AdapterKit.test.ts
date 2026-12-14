@@ -205,6 +205,33 @@ describe("AdapterKit", () => {
         assert.deepStrictEqual(seen, ["PageReady", "afterDelivery"])
       }).pipe(Effect.scoped))
 
+    it.effect("delivers every fact it took when its flush is interrupted, before what waits on them", () =>
+      Effect.gen(function*() {
+        const entered = yield* Deferred.make<void>()
+        const resume = yield* Deferred.make<void>()
+        const seen: Array<string> = []
+        const buffer = yield* Kit.makeFactBuffer((fact) =>
+          Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Deferred.await(resume)),
+            Effect.andThen(Effect.sync(() => void seen.push(fact._tag)))
+          )
+        )
+        const page = Kit.makeIds().navigable()
+        buffer.emit({ _tag: "PageReady", page })
+        buffer.emit({ _tag: "PageInitializationFailed", page, description: "second" })
+        buffer.afterDelivery(Effect.sync(() => void seen.push("afterDelivery")))
+        const first = yield* Effect.forkChild(buffer.flush)
+        yield* Deferred.await(entered)
+        const interrupted = yield* Effect.forkChild(Fiber.interrupt(first), { startImmediately: true })
+        const second = yield* Effect.forkChild(buffer.flush, { startImmediately: true })
+        yield* Effect.yieldNow
+        yield* Deferred.succeed(resume, undefined)
+        yield* Fiber.join(interrupted)
+        yield* Fiber.join(second)
+        yield* Effect.yieldNow
+        assert.deepStrictEqual(seen, ["PageReady", "PageInitializationFailed", "afterDelivery"])
+      }).pipe(Effect.scoped))
+
     it.effect("wakes a wait after the flush that satisfies it, with what it found", () =>
       Effect.gen(function*() {
         const { buffer, facts } = yield* recording()
