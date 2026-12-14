@@ -323,6 +323,41 @@ export const engine = (backend: Backend) =>
             assert.include(waited.text, "The page has no MutationObserver")
           }), timeout)
 
+        it.effect("reports a missing role cache when a match appears during an expectation round", () =>
+          Effect.gen(function*() {
+            const { adapter, call } = yield* open(
+              backend,
+              "<main></main>",
+              `() => { Object.defineProperty(globalThis, "Map", { value: undefined, configurable: true }) }`
+            )
+            const request = {
+              op: "expect",
+              steps: [{ _tag: "Css", selector: "h1" }],
+              expectation: { _tag: "Role", expected: "heading" },
+              cap: 500
+            } satisfies Engine.Request
+            const result = yield* call(
+              `async function(request) {
+                const round = (${Engine.run})(request)
+                document.querySelector("main").append(document.createElement("h1"))
+                return await round
+              }`,
+              [string(JSON.stringify(request))]
+            )
+            const capabilities = yield* SubscriptionRef.get(adapter.capabilities)
+            if (
+              capabilities.entries.some((entry) =>
+                entry.name === "isolatedWorlds" && entry.status === "unsupported"
+              )
+            ) {
+              assert(result._tag === "Value" && result.value.type === "string", JSON.stringify(result))
+              assert.isTrue(JSON.parse(result.value.value).passed)
+            } else {
+              assert(result._tag === "Exception", JSON.stringify(result))
+              assert.include(result.text, "The page has no Map")
+            }
+          }), timeout)
+
         it.effect("stops Web Animations started by chained finish handlers during a capture", () =>
           Effect.gen(function*() {
             const { call, send } = yield* open(backend, "<div id=\"box\"></div>")

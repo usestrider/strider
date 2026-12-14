@@ -53,6 +53,17 @@ export const pageConstructors = <R>(it: ReturnType<typeof SharedContext.guard<R>
         assert.strictEqual(yield* page.locator("p").count.pipe(Deadline.within("5 seconds")), 1)
       }), timeout)
 
+    it.effect("matches text when the page's own script removes RegExp as it loads", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* SharedContext.newPage
+        yield* page.goto(
+          fixtureUrl(origin, `<script>delete globalThis.RegExp</script><p>Seen</p>`),
+          { waitUntil: "load" }
+        )
+        yield* page.locator("p").pipe(Expect.toHaveText(/^Seen$/), Deadline.within("5 seconds"))
+      }), timeout)
+
     it.effect("waits when the page's own script removes MutationObserver as it loads", () =>
       Effect.gen(function*() {
         const { origin } = yield* site

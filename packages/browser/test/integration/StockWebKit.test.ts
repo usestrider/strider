@@ -363,6 +363,8 @@ describe("Stock WebKit, attached through its remote inspector", () => {
           const exit = yield* Effect.exit(reader.locator("h1").count)
           assert(Exit.isFailure(exit))
           assert.include(Cause.pretty(exit.cause), "The engine threw: TypeError: The page has no Set")
+          const title = yield* Effect.exit(reader.pipe(Expect.toHaveTitle("Heading")))
+          if (Exit.isFailure(title)) assert.include(Cause.pretty(title.cause), "The page has no Promise")
         }).pipe(Effect.scoped, Effect.provide(attach(endpoint)))
       }))
 
