@@ -1857,6 +1857,48 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect(
+        "scrolls an explicit position out from under the border of a half-turned scrollport",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // The half turn draws the left and top borders at the right and bottom, over the requested point. Without
+            // the pointer check, only the viewport check's scroll can bring the point out.
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0}</style><div id="s" style="width:200px;height:200px;overflow:auto;border:solid red;border-width:60px 0 0 60px;transform:rotate(180deg)"><button id="go" style="display:block;width:6000px;height:6000px;border:0;padding:0">Go</button></div><output id="out"></output><script>s.scrollTo(2000,2000)</script>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 4030, y: 4030 }, checks: { receivesPointer: false } })
+              .pipe(
+                Deadline.within("1 second")
+              )
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "leaves a scroller at its end there when the page brings an explicit position into view",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // The scroller straddles the viewport's bottom edge, and the point is just below that edge. It would stay
+            // in the scroller's view if measuring the scroller left it short of its end.
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0;height:5000px}</style><div style="height:calc(100vh - 100px)"></div><div id="s" style="width:200px;height:300px;overflow:auto"><button id="go" style="display:block;width:100px;height:2000px;border:0;padding:0">Go</button></div><output id="out"></output><script>s.scrollTop=1700</script>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 10, y: 1810 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+            const at = yield* page.evaluateInMainWorld(() => ({
+              scroller: document.getElementById("s")!.scrollTop,
+              page: window.scrollY > 0
+            }))
+            assert.deepStrictEqual(at, { scroller: 1700, page: true })
+          })),
+        timeout
+      )
+
       for (const behavior of ["scroll-behavior:smooth", "scroll-snap-type:both mandatory"] as const) {
         it.effect(`scrolls an explicit position with ${behavior}`, () =>
           Effect.scoped(Effect.gen(function*() {
