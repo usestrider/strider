@@ -574,15 +574,13 @@ export const toHttpClientRequest = (request: NetworkRequest): HttpClientRequest.
  *   headers arrive, so they cannot be confused with another redirect hop's headers. On WebKit it waits for the
  *   response, or, for a request a route paused, until its body has loaded. On Firefox, whose request event leaves
  *   out `Priority`, it waits for the response or the failure. The operation's deadline bounds the wait.
- * - After a route continues a request with changed headers, these are the headers sent, with the route's changes.
- *   On WebKit, a routed request that redirects or fails gives the headers the route sent, without what the network
- *   adds, such as `Content-Length` and `Host`.
  * - If the request finishes, fails, is canceled, is evicted from retention, or loses its frame, worker, context, page,
  *   or browser connection before its sent headers are known, this
  *   returns the available sent headers. If none were reported, it returns the headers a route sent where one changed
  *   the request, and the request event's otherwise. Those can omit network additions such as `Cookie`.
  * - Where a route changed the request's headers or body and the browser took the change, they are the headers the
  *   route set, with the new body's `Content-Length`, and with those the browser adds as it sends, such as `Cookie`.
+ *   On WebKit, a routed request that redirects or fails leaves out what the network adds, such as `Host`.
  * - `target` is the page or context the request was seen on.
  * - Strider keeps the last 1000 redirect hops; for an older request, this gives its event's headers.
  * - On Chromium, a route handler can get its request before the browser has reported the request itself; this
