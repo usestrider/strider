@@ -246,6 +246,18 @@ export const make = Effect.fnUntraced(function*(options: {
       readonly url: Url.Url
     }
   >(maxNavigations)
+  // The page of each navigation in a page's `navigating`, until it ends: kept apart from `started`, which forgets
+  // the oldest starts past its bound while their navigations may still be under way
+  const navigatingPages = new Map<PageNavigation.Id, Model.PageEntry>()
+  // A removed frame's navigations, and a closed page's, end with it, with no NavigationEnded of their own
+  const forgetNavigations = (page: Model.PageEntry, gone: (frame: Target.NavigableId) => boolean) => {
+    for (const each of started.values()) {
+      if (each.page === page && gone(each.frame)) started.delete(each.navigation)
+    }
+    for (const each of page.state.getUnsafe().navigating) {
+      if (gone(each.frame)) navigatingPages.delete(each.navigation)
+    }
+  }
   const navigationHops = new Set<NetworkRequest.HopId>()
   const responses = NetworkIndex.bounded<NetworkRequest.HopId, NetworkResponse.NetworkResponse>(maxResponses)
   const hops = NetworkIndex.hops<Model.HopEntry, Model.HopEnd>(maxHops, { _tag: "Forgotten" }, (hop) => {
@@ -411,7 +423,12 @@ export const make = Effect.fnUntraced(function*(options: {
         (events) => events.navigation
       )
     }
-    yield* update(page.state, (state) => ({ ...state, frames: state.frames.filter((frame) => !gone.has(frame.id)) }))
+    forgetNavigations(page, (frame) => gone.has(frame))
+    yield* update(page.state, (state) => ({
+      ...state,
+      frames: state.frames.filter((frame) => !gone.has(frame.id)),
+      navigating: state.navigating.filter((each) => !gone.has(each.frame))
+    }))
     for (const document of Array.from(documents.values())) {
       if (gone.has(document.navigable)) yield* endDocument(document.id, new Target.FrameDetached({}))
     }
@@ -608,12 +625,14 @@ export const make = Effect.fnUntraced(function*(options: {
     // Its close is an event before its channels end, so a page's stream and its context's both see it
     publishLifecycle(page, { _tag: "Closed", page: page.id, frame: page.id, reason })
     heldPages.delete(page.id)
+    forgetNavigations(page, () => true)
     const how = endOf(reason)
     for (const channel of Object.values(page.events)) Events.end(channel as Events.Channel<unknown>, how)
     yield* update(page.state, (state): Model.PageState => ({
       ...state,
       status: state.status._tag === "Closed" ? state.status : { _tag: "Closed", reason, url: state.status.url },
-      frames: []
+      frames: [],
+      navigating: []
     }))
     // Out of its context's pages before its end is told, so whoever waits for the end, as `Page.close` does, finds
     // it gone from the context too
@@ -793,6 +812,7 @@ export const make = Effect.fnUntraced(function*(options: {
               status: { _tag: "Opening", url: fact.url },
               frames: [],
               workers: [],
+              navigating: [],
               owner,
               promptHandlers: [],
               chooserHandlers: [],
@@ -907,6 +927,13 @@ export const make = Effect.fnUntraced(function*(options: {
               frame: fact.navigable,
               url: fact.url
             })
+            if (!fact.sameDocument) {
+              navigatingPages.set(fact.navigation, page.value)
+              yield* update(page.value.state, (state) => ({
+                ...state,
+                navigating: [...state.navigating, { navigation: fact.navigation, frame: fact.navigable }]
+              }))
+            }
           }
           return
         }
@@ -1071,6 +1098,14 @@ export const make = Effect.fnUntraced(function*(options: {
         case "NavigationEnded": {
           // The event first, then the outcome: `goto` returns once the outcome is latched, and a `next` its caller
           // subscribes then must not see the navigation `goto` made
+          const pending = navigatingPages.get(fact.navigation)
+          if (pending !== undefined) {
+            navigatingPages.delete(fact.navigation)
+            yield* update(pending.state, (state) => ({
+              ...state,
+              navigating: state.navigating.filter((each) => each.navigation !== fact.navigation)
+            }))
+          }
           const start = started.get(fact.navigation)
           if (Option.isSome(start)) {
             started.delete(fact.navigation)
