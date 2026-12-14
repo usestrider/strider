@@ -230,6 +230,7 @@ export const connect: (
       setCookies: (context, list) => Storage.setCookiesAttached(state, context, list),
       deleteCookies: (context, list) => Storage.setCookiesAttached(state, context, Adapter.expired(list)),
       clearCookies: (context) => Storage.clearCookiesAttached(state, context),
+      permissionNames: (name) => [name],
       grantPermissions: refuse("permissions", Capabilities.noPermissions),
       resetPermissions: refuse("permissions", Capabilities.noPermissions),
       responseBody: (hop) => Network.responseBody(state, hop),
