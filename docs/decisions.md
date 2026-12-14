@@ -866,7 +866,7 @@ authenticity. An attached inspector uses scoped control of its existing default 
 creating a context the inspector cannot supply. Startup state and viewport defaults are rejected in this mode;
 existing tabs remain available for explicit control, and stopping releases control without closing them. The
 session keeps the supplied endpoint, and an exported test connects to it too, reading it from a variable when it may
-hold a credential; the discovered socket is connection state for this startup alone, since Chromium's browser socket
+hold a credential or came from a variable (`--attach-env`); the discovered socket is connection state for this startup alone, since Chromium's browser socket
 identity changes when the browser restarts. Every exported attachment supplies
 its required WebSocket constructor.
 

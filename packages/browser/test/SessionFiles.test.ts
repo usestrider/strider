@@ -128,67 +128,183 @@ describe("session files", () => {
     }
   )
 
-  // Linux-only: the daemon's arguments are read from /proc/<pid>/cmdline, as any local user can.
-  it.skipIf(process.platform !== "linux").each([
-    {
-      command: "start",
-      args: ["start", "--name", "a", "--attach"],
-      endpoint: (port: number) => `http://127.0.0.1:${port}/?token=query-secret#fragment-secret`
-    },
-    {
-      command: "mcp --start",
-      args: ["mcp", "--start", "--name", "a", "--attach"],
-      // Only a WebSocket endpoint may have a username and password: fetch refuses a URL with them
-      endpoint: (port: number) =>
-        `ws://user-secret:password-secret@127.0.0.1:${port}/devtools/browser/a?token=query-secret`
+  /**
+   * Runs a command that attaches to an endpoint of a server here, which refuses it, and the command lines any local
+   * user could read as the daemon asked the endpoint what browser it is: the daemon's, and the command's own.
+   */
+  const attaching = async (
+    endpoint: (port: number) => string,
+    command: (endpoint: string) => {
+      readonly args: ReadonlyArray<string>
+      readonly env?: Readonly<Record<string, string>>
     }
-  ])(
-    "keeps an attached endpoint's credentials out of the session daemon's command line ($command)",
-    async ({ args, endpoint }) => {
+  ) => {
+    const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "strider-files-"))
+    const commandLine = (pid: number | string | undefined) => {
+      try {
+        return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")
+      } catch {
+        return [] // The process ended, or is another user's
+      }
+    }
+    const daemons = () =>
+      fs.readdirSync("/proc").filter((pid) => /^\d+$/.test(pid)).map(commandLine).filter((args) =>
+        args.includes("__daemon") && args.some((arg) => arg.startsWith(temporary + "/"))
+      )
+    // The daemon is running, with its arguments, as this answers, and so is the command that waits for it
+    const seen: Array<{
+      readonly url: string | undefined
+      readonly daemons: ReadonlyArray<ReadonlyArray<string>>
+      readonly command: ReadonlyArray<string>
+    }> = []
+    let pid: number | undefined
+    const see = (url: string | undefined) => seen.push({ url, daemons: daemons(), command: commandLine(pid) })
+    const server = http.createServer((request, response) => {
+      see(request.url)
+      response.writeHead(404).end()
+    })
+    server.on("upgrade", (request, socket) => {
+      see(request.url)
+      socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
+    })
+    try {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+      const { port } = server.address() as net.AddressInfo
+      const { args, env } = command(endpoint(port))
+      const { XDG_RUNTIME_DIR: _, ...inherited } = process.env
+      const child = spawn(process.execPath, [bin, ...args], {
+        stdio: ["ignore", "ignore", "pipe"],
+        timeout: 20_000,
+        env: { ...inherited, NO_COLOR: "1", XDG_RUNTIME_DIR: temporary, XDG_STATE_HOME: temporary, ...env }
+      })
+      pid = child.pid
+      let stderr = ""
+      child.stderr.on("data", (data) => void (stderr += String(data)))
+      await new Promise((resolve) => child.once("close", resolve))
+      assert.lengthOf(seen, 1, `the daemon asks the endpoint once: ${stderr}`)
+      assert.include(seen[0]!.url, "token=query-secret", "the daemon still gets the whole endpoint")
+      assert.lengthOf(seen[0]!.daemons, 1, "the session's daemon is running")
+      return { port, stderr, daemon: seen[0]!.daemons[0]!.join(" "), command: seen[0]!.command.join(" ") }
+    } finally {
+      server.close()
+      fs.rmSync(temporary, { recursive: true, force: true })
+    }
+  }
+  it("keeps a variable-sourced endpoint's path out of a failed HTTP probe's diagnostic", () => {
+    const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "strider-files-"))
+    try {
+      const result = strider(
+        {
+          XDG_RUNTIME_DIR: temporary,
+          XDG_STATE_HOME: temporary,
+          no_proxy: "127.0.0.1",
+          REMOTE_BROWSER: "http://127.0.0.1:1/private-route"
+        },
+        "start",
+        "--name",
+        "remote",
+        "--attach-env",
+        "REMOTE_BROWSER"
+      )
+      assert.isUndefined(result.error)
+      assert.notStrictEqual(result.status, 0)
+      assert.include(result.stderr, "Cannot detect attachment backend")
+      assert.notInclude(result.stderr, "private-route")
+      assert.notInclude(result.stderr, "127.0.0.1")
+      assert.include(result.stderr, "the endpoint in REMOTE_BROWSER")
+    } finally {
+      fs.rmSync(temporary, { recursive: true, force: true })
+    }
+  })
+
+  it(
+    "keeps the WebSocket a variable-sourced endpoint resolved to out of a failed connection's diagnostic",
+    async () => {
       const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "strider-files-"))
-      const daemons = () =>
-        fs.readdirSync("/proc").filter((pid) => /^\d+$/.test(pid)).flatMap((pid) => {
-          try {
-            const args = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")
-            return args.includes("__daemon") && args.some((arg) => arg.startsWith(temporary + "/")) ? [args] : []
-          } catch {
-            return [] // The process ended, or is another user's
-          }
-        })
-      // The daemon asks the endpoint what browser it is, so it is running, with its arguments, as this answers
-      const seen: Array<{ readonly url: string | undefined; readonly daemons: ReadonlyArray<ReadonlyArray<string>> }> =
-        []
+      const asked: Array<string | undefined> = []
       const server = http.createServer((request, response) => {
-        seen.push({ url: request.url, daemons: daemons() })
-        response.writeHead(404).end()
+        asked.push(request.url)
+        const { port } = server.address() as net.AddressInfo
+        response.end(JSON.stringify({
+          Browser: "Chrome/155",
+          "Protocol-Version": "1.3",
+          webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/private-id`
+        }))
       })
       server.on("upgrade", (request, socket) => {
-        seen.push({ url: request.url, daemons: daemons() })
+        asked.push(request.url)
         socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
       })
       try {
         await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
         const { port } = server.address() as net.AddressInfo
         const { XDG_RUNTIME_DIR: _, ...inherited } = process.env
-        const child = spawn(
-          process.execPath,
-          [bin, ...args, endpoint(port)],
-          {
-            stdio: "ignore",
-            timeout: 20_000,
-            env: { ...inherited, NO_COLOR: "1", XDG_RUNTIME_DIR: temporary, XDG_STATE_HOME: temporary }
+        const child = spawn(process.execPath, [bin, "start", "--name", "remote", "--attach-env", "REMOTE_BROWSER"], {
+          stdio: ["ignore", "ignore", "pipe"],
+          timeout: 20_000,
+          env: {
+            ...inherited,
+            NO_COLOR: "1",
+            no_proxy: "127.0.0.1",
+            XDG_RUNTIME_DIR: temporary,
+            XDG_STATE_HOME: temporary,
+            REMOTE_BROWSER: `http://127.0.0.1:${port}/private-route`
           }
-        )
-        await new Promise((resolve) => child.once("exit", resolve))
-        assert.lengthOf(seen, 1, "the daemon asks the endpoint once")
-        assert.include(seen[0]!.url, "token=query-secret", "the daemon still gets the whole endpoint")
-        assert.lengthOf(seen[0]!.daemons, 1, "the session's daemon is running")
-        const commandLine = seen[0]!.daemons[0]!.join(" ")
-        for (const part of ["user", "password", "query", "fragment"]) assert.notInclude(commandLine, `${part}-secret`)
+        })
+        let stderr = ""
+        child.stderr.on("data", (data) => void (stderr += String(data)))
+        await new Promise((resolve) => child.once("close", resolve))
+        assert.deepStrictEqual(asked, ["/private-route/json/version", "/devtools/browser/private-id"])
+        assert.include(stderr, "the endpoint in REMOTE_BROWSER")
+        for (const part of ["private-route", "private-id", "127.0.0.1", String(port)]) assert.notInclude(stderr, part)
       } finally {
         server.close()
         fs.rmSync(temporary, { recursive: true, force: true })
       }
+    },
+    30_000
+  )
+
+  const credentials = ["user-secret", "password-secret", "query-secret", "fragment-secret"]
+  const attachCases = [
+    {
+      command: "start",
+      args: ["start", "--name", "a"],
+      endpoint: (port: number) => `http://127.0.0.1:${port}/?token=query-secret#fragment-secret`
+    },
+    {
+      command: "mcp --start",
+      args: ["mcp", "--start", "--name", "a"],
+      // Only a WebSocket endpoint may have a username and password: fetch refuses a URL with them
+      endpoint: (port: number) =>
+        `ws://user-secret:password-secret@127.0.0.1:${port}/devtools/browser/a?token=query-secret`
+    }
+  ]
+
+  // Linux-only: the arguments are read from /proc/<pid>/cmdline, as any local user can.
+  it.skipIf(process.platform !== "linux").each(attachCases)(
+    "keeps an attached endpoint's credentials out of the session daemon's command line ($command)",
+    async ({ args, endpoint }) => {
+      const { daemon } = await attaching(endpoint, (endpoint) => ({ args: [...args, "--attach", endpoint] }))
+      for (const part of credentials) assert.notInclude(daemon, part)
+    },
+    30_000
+  )
+
+  it.skipIf(process.platform !== "linux").each(attachCases)(
+    "keeps an endpoint named by --attach-env out of every command line ($command)",
+    async ({ args, endpoint }) => {
+      const { command, daemon, port, stderr } = await attaching(endpoint, (endpoint) => ({
+        args: [...args, "--attach-env", "REMOTE_BROWSER"],
+        env: { REMOTE_BROWSER: endpoint }
+      }))
+      assert.include(command, "--attach-env REMOTE_BROWSER", "the command is still running")
+      for (const part of [...credentials, "127.0.0.1", String(port)]) {
+        assert.notInclude(command, part)
+        assert.notInclude(daemon, part)
+      }
+      for (const part of [...credentials, "127.0.0.1", String(port)]) assert.notInclude(stderr, part)
+      assert.include(stderr, "the endpoint in REMOTE_BROWSER")
     },
     30_000
   )
