@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import { runInNewContext } from "node:vm"
 import * as Adapter from "../src/internal/adapter.ts"
+import * as Engine from "../src/internal/engine.ts"
 import * as Evaluation from "../src/internal/evaluation.ts"
 import * as Argument from "../src/internal/evaluationArgument.ts"
 import * as Operation from "../src/internal/operation.ts"
@@ -124,6 +125,46 @@ describe("Evaluation argument reconstruction", () => {
       assert.include(result, "\"value\":42")
     })
   }
+
+  it("runs, serializes and compiles staged functions where the page has no Map, Set or Promise", async () => {
+    const [encoded, compiled, awaited] = runInNewContext(`(() => {
+      for (const name of ["Map", "Set", "Promise"]) delete globalThis[name]
+      const helper = ${Utility.source}
+      helper.stage(1, 0, "() => ")
+      helper.stage(1, 1, "42")
+      const cyclic = { shared: {} }
+      cyclic.again = cyclic.shared
+      cyclic.self = cyclic
+      return [
+        helper.run(() => cyclic, [], [], "value", false),
+        helper.compile(1)(),
+        helper.run(() => 7, [], [], "value", true)
+      ]
+    })()`)
+    assert.deepStrictEqual(JSON.parse(encoded).value, {
+      type: "object",
+      value: [
+        ["shared", { type: "object", value: [] }],
+        ["again", { type: "object", value: [] }],
+        ["self", { type: "object" }]
+      ]
+    })
+    assert.strictEqual(compiled, 42)
+    assert.deepStrictEqual(JSON.parse(await awaited).value, { type: "number", value: 7 })
+  })
+
+  it("takes the constructors kept as the document started over ones the page replaced", () => {
+    const encoded = runInNewContext(`(() => {
+      const original = Map;
+      ${Engine.keepConstructors}
+      for (const name of ["Map", "Set", "Promise"]) {
+        globalThis[name] = class { constructor() { throw new Error("page " + name) } }
+      }
+      const helper = ${Utility.source}
+      return helper.run(() => new original([["a", 1]]), [], [], "value", false)
+    })()`)
+    assert.deepStrictEqual(JSON.parse(encoded).value, { type: "map", value: [["a", { type: "number", value: 1 }]] })
+  })
 
   it("does not revive a released upload after more than 256 other releases", () => {
     const maps: Array<Map<unknown, unknown>> = []

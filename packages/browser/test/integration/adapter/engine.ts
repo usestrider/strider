@@ -27,12 +27,6 @@ const timeout = 60_000
 
 const string = (value: string): Adapter.LocalValue => ({ _tag: "Value", value: { type: "string", value } })
 
-/**
- * The engine's install where no script kept the document's constructors, so it takes the page's own. On launched stock
- * WebKit the kept ones come first, and what a case puts in their place before the install would go unused.
- */
-const installWithoutKept = Engine.install.replaceAll("@usestrider/browser/constructors", "engineTest/noConstructors")
-
 /** A page showing `html`, and a function that sends the engine a request in the world the library would use. */
 const open = Effect.fnUntraced(function*(
   _backend: Backend,
@@ -76,7 +70,7 @@ const open = Effect.fnUntraced(function*(
     const prepared = yield* call(beforeInstall, [])
     assert(prepared._tag === "Value", prepared._tag === "Exception" ? prepared.text : "")
   }
-  const installed = yield* call(beforeInstall === undefined ? Engine.install : installWithoutKept, [])
+  const installed = yield* call(Engine.install, [])
   assert(installed._tag === "Value", installed._tag === "Exception" ? installed.text : "")
   const send = Effect.fnUntraced(function*(request: Engine.Request) {
     const result = yield* call(Engine.run, [string(JSON.stringify(request))])
@@ -198,11 +192,10 @@ const trackCooperativeResources = `() => {
     return id
   }
   globalThis.cancelAnimationFrame = (id) => { resources.frames.delete(id); cancel(id) }
-  const Observer = globalThis.MutationObserver
-  globalThis.MutationObserver = class extends Observer {
-    observe(...args) { resources.observers.add(this); return super.observe(...args) }
-    disconnect() { resources.observers.delete(this); return super.disconnect() }
-  }
+  // The methods, not the constructor, which launched stock WebKit keeps for the engine before this runs
+  const { observe, disconnect } = MutationObserver.prototype
+  MutationObserver.prototype.observe = function(...args) { resources.observers.add(this); return observe.apply(this, args) }
+  MutationObserver.prototype.disconnect = function() { resources.observers.delete(this); return disconnect.call(this) }
   const add = globalThis.addEventListener.bind(globalThis)
   const remove = globalThis.removeEventListener.bind(globalThis)
   globalThis.addEventListener = (type, callback, options) => {
@@ -286,15 +279,14 @@ export const engine = (backend: Backend) =>
       (it) => {
         it.effect("installs where the page has removed the constructors it takes", () =>
           Effect.gen(function*() {
-            assert.notStrictEqual(installWithoutKept, Engine.install)
             const { call, send } = yield* open(
               backend,
               "<p>Seen</p>",
               // Not deleted: Firefox's sandbox has them from the window behind it, which a delete leaves there
               `() => {
                 for (const name of [
-                  "CSSStyleSheet", "Event", "InputEvent", "IntersectionObserver", "MutationObserver", "WeakRef",
-                  "XMLSerializer"
+                  "CSSStyleSheet", "Event", "InputEvent", "IntersectionObserver", "Map", "MutationObserver",
+                  "WeakMap", "WeakRef", "XMLSerializer"
                 ]) Object.defineProperty(globalThis, name, { value: undefined, configurable: true })
               }`
             )
@@ -313,6 +305,20 @@ export const engine = (backend: Backend) =>
                 cap: 100
               } satisfies Engine.Request
             ))])
+            // Launched stock WebKit kept them as the document started, so there nothing is missing
+            const kept = yield* call(
+              `() => globalThis[Symbol.for("@usestrider/browser/constructors")] !== undefined`,
+              []
+            )
+            assert.deepStrictEqual(kept, {
+              _tag: "Value",
+              value: { type: "boolean", value: backend.name.startsWith("WebKit") }
+            })
+            if (backend.name.startsWith("WebKit")) {
+              assert(waited._tag === "Value" && waited.value.type === "string", JSON.stringify(waited))
+              assert.strictEqual(JSON.parse(waited.value.value)._tag, "Expected")
+              return
+            }
             assert(waited._tag === "Exception", JSON.stringify(waited))
             assert.include(waited.text, "The page has no MutationObserver")
           }), timeout)
@@ -438,6 +444,7 @@ export const engine = (backend: Backend) =>
               const forgotten = await send({ op: "change", steps: [], token: first.token, next: "forgotten", cap: 0 })
               await send({ op: "unwatch", token: forgotten.token })
               const second = await arm("second")
+              const live = sizes().observers
               const pending = send({ op: "change", steps: [], token: second.token, next: "successor", cap: 1000 })
               await send({ op: "unwatch", token: second.token })
               const released = await pending
@@ -445,13 +452,14 @@ export const engine = (backend: Backend) =>
               await send({ op: "unwatch", token: second.token })
               const afterRelease = sizes()
               globalThis.engineTestAdvance(60000)
-              return JSON.stringify({ forgotten: forgotten.changed, released, afterRelease, afterExpiry: sizes() })
+              return JSON.stringify({ forgotten: forgotten.changed, live, released, afterRelease, afterExpiry: sizes() })
             }`,
               []
             )
             assert(result._tag === "Value" && result.value.type === "string")
             const observed = JSON.parse(result.value.value)
             assert.isTrue(observed.forgotten)
+            assert.strictEqual(observed.live, 1)
             assert.deepStrictEqual(observed.released, { _tag: "Watching", changed: false, token: "" })
             assert.deepStrictEqual(observed.afterRelease, { timers: 1, frames: 0, observers: 0, listeners: 0 })
             assert.deepStrictEqual(observed.afterExpiry, { timers: 0, frames: 0, observers: 0, listeners: 0 })
@@ -465,6 +473,7 @@ export const engine = (backend: Backend) =>
               const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
               const send = async (request) => JSON.parse(await engine.run(JSON.stringify(request)))
               await send({ op: "change", steps: [], token: null, next: "first", cap: 0, signals: "mutations" })
+              const live = globalThis.engineTestResources.observers.size
               const pending = send({ op: "change", steps: [], token: "first", next: "next", cap: 10, signals: "mutations" })
               await send({ op: "unwatch", token: "next" })
               globalThis.engineTestAdvance(10)
@@ -472,7 +481,7 @@ export const engine = (backend: Backend) =>
               const resources = globalThis.engineTestResources
               const beforeExpiry = { observers: resources.observers.size, frames: resources.frames.size, listeners: resources.listeners.size }
               globalThis.engineTestAdvance(60000)
-              return JSON.stringify({ answer, beforeExpiry,
+              return JSON.stringify({ answer, live, beforeExpiry,
                 afterExpiry: Object.fromEntries(Object.entries(resources).map(([key, value]) => [key, value.size])) })
             }`,
               []
@@ -480,6 +489,7 @@ export const engine = (backend: Backend) =>
             assert(result._tag === "Value" && result.value.type === "string")
             const observed = JSON.parse(result.value.value)
             assert.strictEqual(observed.answer.changed, false)
+            assert.strictEqual(observed.live, 1)
             assert.deepStrictEqual(observed.beforeExpiry, { observers: 0, frames: 0, listeners: 0 })
             assert.deepStrictEqual(observed.afterExpiry, { timers: 0, frames: 0, observers: 0, listeners: 0 })
           }), timeout)
@@ -631,25 +641,21 @@ export const engine = (backend: Backend) =>
                 backend,
                 `<style>#s{height:40px;overflow:auto}#go{margin-top:120px}#tail{height:300px}</style><div id="s"><button id="go">Go</button><div id="tail"></div></div>`,
                 `() => {
-                  const Native = IntersectionObserver
+                  // The engine reads the observed box in its callback, so the page changes right before its answer
                   let changed = false
-                  globalThis.IntersectionObserver = class extends Native {
-                    constructor(callback, options) {
-                      super((entries, observer) => {
-                        if (!changed) {
-                          changed = true
-                          const go = document.getElementById("go")
-                          ${
+                  Object.defineProperty(IntersectionObserverEntry.prototype, "intersectionRect", { get() {
+                    if (!changed) {
+                      changed = true
+                      const go = document.getElementById("go")
+                      ${
                   mutation === "disable"
                     ? "go.disabled = true"
                     : `go.outerHTML = '<button id="go" disabled>Replacement</button>'`
                 }
-                          document.getElementById("s").scrollTop = 120
-                        }
-                        callback(entries.map(entry => ({ target: entry.target, intersectionRect: { width: 20, height: 20 } })), observer)
-                      }, options)
+                      document.getElementById("s").scrollTop = 120
                     }
-                  }
+                    return { width: 20, height: 20 }
+                  } })
                 }`
               )
               const response = yield* send({
@@ -675,16 +681,13 @@ export const engine = (backend: Backend) =>
                 backend,
                 `<style>#s{height:40px;overflow:auto}#go{margin-top:120px}#tail{height:300px}</style><div id="s"><button id="go">Go</button><div id="tail"></div></div>`,
                 `() => {
-                  const Native = IntersectionObserver
+                  const { observe } = IntersectionObserver.prototype
                   globalThis.clippingObservations = 0
                   let started
                   globalThis.clippingStarted = new Promise(resolve => { started = resolve })
-                  globalThis.IntersectionObserver = class extends Native {
-                    constructor(callback, options) {
-                      super(callback, options)
-                      globalThis.clippingObservations++
-                      if (globalThis.clippingObservations === 2) started()
-                    }
+                  IntersectionObserver.prototype.observe = function(element) {
+                    observe.call(this, element)
+                    if (++globalThis.clippingObservations === 2) started()
                   }
                 }`
               )
@@ -946,13 +949,12 @@ export const engine = (backend: Backend) =>
               `() => {
               (${controlledCooperativeClock})()
               let observations = 0
-              globalThis.IntersectionObserver = class {
-                constructor(callback) { this.callback = callback }
-                observe() {
-                  if (++observations === 1) queueMicrotask(() => this.callback([{ intersectionRatio: 0 }]))
-                }
-                disconnect() {}
+              const { observe } = IntersectionObserver.prototype
+              // Only the first observation is ever answered
+              IntersectionObserver.prototype.observe = function(element) {
+                if (++observations === 1) observe.call(this, element)
               }
+              Object.defineProperty(IntersectionObserverEntry.prototype, "intersectionRatio", { get: () => 0 })
             }`
             )
             const result = yield* cooperativeExercise(
@@ -998,15 +1000,12 @@ export const engine = (backend: Backend) =>
               backend,
               "<div id=\"moving\" style=\"width:100px;height:100px\">Moving</div>",
               `() => {
-                const Observer = globalThis.IntersectionObserver
+                const { observe } = IntersectionObserver.prototype
                 let offset = 0
-                globalThis.IntersectionObserver = class extends Observer {
-                  constructor(callback, options) {
-                    super((entries, observer) => {
-                      document.querySelector('#moving').style.transform = 'translateX(' + ++offset + 'px)'
-                      callback(entries, observer)
-                    }, options)
-                  }
+                // Each observation's target moves before the observer answers
+                IntersectionObserver.prototype.observe = function(element) {
+                  observe.call(this, element)
+                  document.querySelector('#moving').style.transform = 'translateX(' + ++offset + 'px)'
                 }
               }`
             )
@@ -1194,15 +1193,19 @@ export const engine = (backend: Backend) =>
               const request = { op: "expect", steps: [{ _tag: "Css", selector: "#done" }], expectation: { _tag: "Visible" }, cap: 2000 }
               const first = await command({ command: "start", budget: 2000, request })
               const pending = command({ command: "resume", token: first.token, left: 2000, decision: "continue" })
+              // The round arms its observer within a few microtasks, before the frame that ends it
+              for (let i = 0; i < 50 && globalThis.engineTestResources.observers.size === 0; i++) await null
+              const live = globalThis.engineTestResources.observers.size
               await command({ command: "cancel" })
               await pending
               const afterCancel = Object.values(globalThis.engineTestResources).map((set) => set.size)
               const second = await command({ command: "start", budget: 2000, request })
               const expired = await command({ command: "resume", token: second.token, left: 0, decision: "continue" })
               const afterExpiry = Object.values(globalThis.engineTestResources).map((set) => set.size)
-              return JSON.stringify({ afterCancel, expired, afterExpiry })
+              return JSON.stringify({ live, afterCancel, expired, afterExpiry })
             `
             )
+            assert.strictEqual(result.live, 1)
             assert.deepStrictEqual(result.afterCancel, [0, 0, 0, 0])
             assert.strictEqual(result.expired._tag, "Done")
             assert.isFalse(result.expired.response.passed)
@@ -1508,19 +1511,18 @@ export const engine = (backend: Backend) =>
               `function() {
                 globalThis.viewportActive = 0;
                 globalThis.viewportCreated = 0;
-                const Native = globalThis.IntersectionObserver;
-                globalThis.IntersectionObserver = class {
-                  active = true;
-                  constructor(callback, options) {
-                    this.native = new Native(callback, options);
-                    globalThis.viewportActive++;
-                    globalThis.viewportCreated++;
-                  }
-                  observe(element) { this.native.observe(element); }
-                  disconnect() {
-                    if (this.active) { globalThis.viewportActive--; this.active = false; }
-                    this.native.disconnect();
-                  }
+                const active = new Set();
+                const { observe, disconnect } = IntersectionObserver.prototype;
+                IntersectionObserver.prototype.observe = function(element) {
+                  if (!active.has(this)) globalThis.viewportCreated++;
+                  active.add(this);
+                  globalThis.viewportActive = active.size;
+                  observe.call(this, element);
+                };
+                IntersectionObserver.prototype.disconnect = function() {
+                  active.delete(this);
+                  globalThis.viewportActive = active.size;
+                  disconnect.call(this);
                 };
               }`
             )

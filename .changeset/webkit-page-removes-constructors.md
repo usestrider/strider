@@ -2,4 +2,6 @@
 "@usestrider/browser": patch
 ---
 
-On a WebKit Strider launches, `Expect` waits and `selectOption` work on a page that deletes or replaces `MutationObserver`, `Event`, or another constructor Strider's queries use. Strider now keeps each document's own constructors before the page's scripts run. Before, such a wait failed at once with `ReferenceError: Can't find variable: MutationObserver`. On a WebKit it attaches to, a change the page makes after Strider's first query no longer matters either.
+On a WebKit Strider launches, locators, `Expect` waits, and `selectOption` work on a page that deletes or replaces `Map`, `MutationObserver`, `Event`, or another constructor Strider's queries use. Strider now keeps each document's own constructors before the page's scripts run. Before, an `Expect` wait on a page without `MutationObserver` failed at once with `ReferenceError: Can't find variable: MutationObserver`, and a locator on a page without `Map` timed out. A popup is the exception: Strider can't keep a constructor its opener deletes or replaces in the same task that opens it.
+
+On a WebKit Strider attaches to, deleting or replacing one of these globals no longer affects Strider's queries in a document once its first query there has run. One that was already missing fails only the queries that need it, with an error that names it.

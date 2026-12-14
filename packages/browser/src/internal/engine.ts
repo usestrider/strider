@@ -15,8 +15,10 @@
  *
  * It takes every constructor it calls with `new`, such as `MutationObserver`, once as it loads, and its cooperative
  * part gets them from it, so a page that deletes or replaces one afterward changes nothing. Where it shares the page's
- * world, the page may do so before the engine is installed: there it takes first the ones a script kept as the
- * document started, before any of the page's ran (`keepConstructors`), which launched stock WebKit runs.
+ * world, the page may do so before the engine is installed: there it takes first the ones a script kept
+ * (`keepConstructors`), which launched stock WebKit runs as each document starts, before the page's own scripts. A
+ * popup's opener can still change the popup's window before that. A constructor the engine finds nowhere fails only
+ * the requests that need it, naming it; the engine installs without it.
  *
  * - **The tree** is the document's elements and those of every open shadow root, in tree order, a shadow
  *   root's elements right after its host. Closed shadow roots are invisible to scripts, so to the engine too;
@@ -820,6 +822,7 @@ const constructorNames = [
   "Promise",
   "RegExp",
   "Set",
+  "TypeError",
   "WeakMap",
   "WeakRef",
   "XMLSerializer"
@@ -841,14 +844,32 @@ export function engine(render: (root: SnapNode) => string) {
   // Each one the engine calls with `new`, taken once as the engine loads and shadowing the global of its name, so a
   // page that deletes or replaces one afterward changes nothing here. Where the engine shares the page's world, the
   // originals kept as the document started (`keepConstructors`) come first. One that's missing stops only what
-  // needs it, as it's called, never the install.
+  // needs it, never the install: `new` throws, naming it, but for the collections, which the engine makes as it
+  // loads. A missing collection's stand-in is empty, so clearing it does nothing, and any other use of it throws.
   const keptConstructors = (globalThis as any)[Symbol.for("@usestrider/browser/constructors")] as
     | Partial<typeof globalThis>
     | undefined
+  const TypeError = keptConstructors?.TypeError ?? globalThis.TypeError as TypeErrorConstructor | undefined
+  const missingConstructor = (name: string): any => {
+    const refuse = (): never => {
+      const message = `The page has no ${name}`
+      throw TypeError === undefined ? message : new TypeError(message)
+    }
+    if (name !== "Map" && name !== "Set" && name !== "WeakMap") {
+      return function() {
+        refuse()
+      }
+    }
+    const collection = function() {}
+    for (
+      const member of ["add", "delete", "entries", "forEach", "get", "has", "keys", "set", "size", "values"]
+        .concat(Symbol.iterator as any)
+    ) Object.defineProperty(collection.prototype, member, { get: refuse })
+    collection.prototype.clear = () => {}
+    return collection
+  }
   const constructorOf = <K extends (typeof constructorNames)[number]>(name: K): (typeof globalThis)[K] =>
-    keptConstructors?.[name] ?? globalThis[name] ?? function() {
-      throw new TypeError(`The page has no ${name}`)
-    } as any
+    keptConstructors?.[name] ?? globalThis[name] ?? missingConstructor(name)
   const CSSStyleSheet = constructorOf("CSSStyleSheet")
   const Event = constructorOf("Event")
   const InputEvent = constructorOf("InputEvent")
@@ -2794,13 +2815,13 @@ export function engine(render: (root: SnapNode) => string) {
         }
         const found = new Set<Element>()
         for (const root of roots) {
+          let all: NodeListOf<Element>
           try {
-            const all = root instanceof Document
+            all = root instanceof Document
               ? dom.documentQuerySelectorAll(root, step.selector)
               : root instanceof Element
               ? dom.querySelectorAll(root, step.selector)
               : root.querySelectorAll(step.selector)
-            for (const element of Array.from(all)) found.add(element)
           } catch (error) {
             throw {
               invalidSelector: true,
@@ -2808,6 +2829,7 @@ export function engine(render: (root: SnapNode) => string) {
               message: error instanceof Error ? error.message : String(error)
             } satisfies InvalidSelector
           }
+          for (const element of Array.from(all)) found.add(element)
         }
         return under.filter((element) => found.has(element))
       }
@@ -3072,7 +3094,8 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   /** Text inputs whose value is typed; the other input types have it set. */
-  const TYPED = new Set(["text", "search", "email", "password", "tel", "url", "number"])
+  const TYPED_TYPES = ["text", "search", "email", "password", "tel", "url", "number"]
+  const TYPED = new Set(TYPED_TYPES)
 
   const typed = (element: Element): element is HTMLInputElement | HTMLTextAreaElement =>
     element instanceof HTMLTextAreaElement ||
@@ -3081,7 +3104,7 @@ export function engine(render: (root: SnapNode) => string) {
   const SET = new Set(["date", "datetime-local", "month", "week", "time", "color", "range"])
 
   /** Input types the readonly attribute applies to; it doesn't stop a color or range input changing. */
-  const READONLY_APPLIES = new Set([...TYPED, "date", "datetime-local", "month", "week", "time"])
+  const READONLY_APPLIES = new Set([...TYPED_TYPES, "date", "datetime-local", "month", "week", "time"])
 
   const settable = (element: Element): element is HTMLInputElement =>
     element instanceof HTMLInputElement && SET.has(element.type)

@@ -8,6 +8,7 @@ import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
 import { Browser, ConsoleMessage, Dialog, Expect, type Page, Route, Target } from "@usestrider/browser"
 import { WebKit } from "@usestrider/browser/webkit"
+import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -345,6 +346,23 @@ describe("Stock WebKit, attached through its remote inspector", () => {
           const browser = yield* Browser.Browser
           const reader = yield* (yield* byTitle(browser, "Heading")).inspect
           assert.strictEqual(yield* reader.locator("h1").count, 1)
+        }).pipe(Effect.scoped, Effect.provide(attach(endpoint)))
+      }))
+
+    it.effect("names the constructor a query needs on a page that removed the collections before attachment", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const { endpoint } = yield* startMiniBrowser(fixtureUrl(
+          origin,
+          `<title>Heading</title><script>for (const name of ["Map", "Promise", "Set", "WeakMap"]) ` +
+            `delete window[name]</script><h1>Heading</h1>`
+        ))
+        yield* Effect.gen(function*() {
+          const browser = yield* Browser.Browser
+          const reader = yield* (yield* byTitle(browser, "Heading")).inspect
+          const exit = yield* Effect.exit(reader.locator("h1").count)
+          assert(Exit.isFailure(exit))
+          assert.include(Cause.pretty(exit.cause), "The engine threw: TypeError: The page has no Set")
         }).pipe(Effect.scoped, Effect.provide(attach(endpoint)))
       }))
 
