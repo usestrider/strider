@@ -1372,6 +1372,11 @@ export function engine(render: (root: SnapNode) => string) {
     return summary === undefined ? [] : [summary]
   }
 
+  /** Whether `parent`, the flat-tree parent of `child`, renders it: `renderedChildNodes`, asked from the child. */
+  const rendersChild = (parent: Element, child: Element): boolean =>
+    !(parent instanceof HTMLTextAreaElement || parent instanceof HTMLDetailsElement) ||
+    renderedChildNodes(parent).includes(child)
+
   /**
    * Whether a node's text runs into its neighbours': text and inline elements do, and `<br>` always separates. A
    * `display: contents` element has no box, so it adds no boundary of its own and its children decide.
@@ -1898,7 +1903,8 @@ export function engine(render: (root: SnapNode) => string) {
    * Whether a `display: contents` element shows what it holds. It has no box of its own, so it's judged by its
    * computed `visibility` and by its nearest flat-tree ancestor with a box: that one must not be `display: none`,
    * inside one, or skipping its content (`content-visibility: hidden`, or `auto` off screen with
-   * `contentVisibilityAuto`). With `opacityProperty`, opacity 0 hides it too: its own, a `display: contents`
+   * `contentVisibilityAuto`). Each ancestor up to that one must also render the child on the way, which a closed
+   * details does only for its first summary and a textarea for none. With `opacityProperty`, opacity 0 hides it too: its own, a `display: contents`
    * ancestor's on the way up, or that boxed ancestor's or one above it.
    */
   const contentsShown = (
@@ -1908,7 +1914,9 @@ export function engine(render: (root: SnapNode) => string) {
     const opacityProperty = options?.opacityProperty ?? false
     const own = getComputedStyle(element)
     if (own.visibility !== "visible" || (opacityProperty && own.opacity === "0")) return false
-    for (let current = flatParent(element); current !== null; current = flatParent(current)) {
+    let child = element
+    for (let current = flatParent(element); current !== null; child = current, current = flatParent(current)) {
+      if (!rendersChild(current, child)) return false
       const style = getComputedStyle(current)
       if (style.display === "contents") {
         if (opacityProperty && style.opacity === "0") return false

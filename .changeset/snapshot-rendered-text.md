@@ -12,3 +12,7 @@ element a `generic` node. A textarea's textbox no longer has its initial text as
 
 A name a snapshot infers from an element's text or a nearby label now reads text as the snapshot's text does: hidden
 elements add nothing to it, and block elements are separated by a space.
+
+A `display: contents` element that a closed `details` or a `textarea` doesn't render now counts as hidden, as one with
+a box does: role locators and visibility checks treat it as hidden, and an element that names it in `aria-owns` no
+longer brings it into a snapshot.
