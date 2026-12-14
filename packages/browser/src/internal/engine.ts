@@ -3461,12 +3461,13 @@ export function engine(render: (root: SnapNode) => string) {
   /**
    * Scrolls an explicit position's point into view: in each ancestor with scrollable overflow, innermost first, then
    * in the viewport. Aligning the element can't reach a point far inside an element larger than the scrollport.
-   * Which ancestors scroll the point, and by how much, is measured, not read from their styles: an ancestor counts
-   * only when its scroll offset moves the point, and the move gives its scale. The point is placed in the part of
+   * Which ancestors scroll the point, which way, and by how much, is measured on each axis, not read from their
+   * styles: an ancestor counts only when its scroll offset moves the point, and the move gives its scale, negative in
+   * a mirrored scroller. An ancestor that can't bring the point closer is put back. The point is placed in the part of
    * each scroller the viewport and the parent frames leave in view, or in all of it when none is. Without an
    * alignment, only a scroller the point lies outside is scrolled, to put it at the centre; with one, every scroller
    * puts it at that edge or the centre. Without an alignment, a point the browser already paints the element at
-   * is left where it is, and no ancestor is tried. Answers whether a scroller that moves the point had it outside.
+   * is left where it is, and no ancestor is tried. Answers whether a scroller brought the point closer.
    */
   const scrollToPoint = (
     element: Element,
@@ -3474,7 +3475,7 @@ export function engine(render: (root: SnapNode) => string) {
     inherited?: Clip,
     alignment?: typeof coverAlignments[number]
   ): boolean => {
-    let outside = false
+    let scrolled = false
     const bounds = viewportBounds(inherited)
     // A point already exposed, inside the viewport and the parent frames' clip with the element in the paint stack
     // there, needs no scroll: nothing is tried, so no ancestor sees a scroll event
@@ -3489,34 +3490,39 @@ export function engine(render: (root: SnapNode) => string) {
       if (point >= low && point < high && alignment === undefined) return 0
       return point - (alignment === "start" ? low : alignment === "end" ? high - 1 : (low + high) / 2)
     }
-    // Moves the point by `dx`, `dy` in viewport pixels with one scroller, whose scale is first estimated from its box.
-    // A scroller whose offset doesn't move the point, as for a fixed target or a box that doesn't scroll, is put back.
-    const shift = (scroller: Element, region: Clip, scaleX: number, scaleY: number) => {
-      const before = positionPoint(element, position)
-      const dx = offset(before.x, region.left, region.right)
-      const dy = offset(before.y, region.top, region.bottom)
-      if (dx === 0 && dy === 0) return
-      const left = dom.scrollLeft(scroller)
-      const top = dom.scrollTop(scroller)
-      dom.scrollBy(scroller, { left: dx / scaleX, top: dy / scaleY, behavior: "instant" })
-      const after = positionPoint(element, position)
-      const movedX = before.x - after.x
-      const movedY = before.y - after.y
-      if (movedX === 0 && movedY === 0) {
-        dom.scrollTo(scroller, { left, top, behavior: "instant" })
-        return
+    // Moves the point into a scroller's region along one axis, with the scale first estimated from its box. A mirrored
+    // scroller's borders and scrollbar are drawn on the other side, so it has a region of its own; the viewport, which
+    // no transform mirrors, has none.
+    const shift = (scroller: Element, axis: "x" | "y", scale: number, upright: Clip, mirrored: Clip | null) => {
+      const read = () => positionPoint(element, position)[axis]
+      const before = read()
+      const scrollOffset = () => axis === "x" ? dom.scrollLeft(scroller) : dom.scrollTop(scroller)
+      const scrollBy = (by: number) =>
+        dom.scrollBy(scroller, { left: axis === "x" ? by : 0, top: axis === "y" ? by : 0, behavior: "instant" })
+      const distance = (region: Clip) =>
+        axis === "x" ? offset(before, region.left, region.right) : offset(before, region.top, region.bottom)
+      const start = scrollOffset()
+      const estimate = distance(upright) || (mirrored === null ? 0 : distance(mirrored))
+      if (estimate === 0) return
+      // A scroller at its end has room only the other way, and a mirrored one moves the point the other way
+      scrollBy(estimate / scale)
+      if (mirrored !== null && scrollOffset() === start) scrollBy(-estimate / scale)
+      const by = scrollOffset() - start
+      if (by === 0) return
+      let moved = before - read()
+      let wanted = estimate
+      // Less than a hundredth of a pixel is the rounding of a transform, not a move
+      if (Math.abs(moved) >= 0.01) {
+        wanted = distance(mirrored !== null && moved / by < 0 ? mirrored : upright)
+        // The measured scale and direction correct what the estimate left
+        const rest = (wanted - moved) * by / moved
+        if (Math.abs(rest) >= 1) {
+          scrollBy(rest)
+          moved = before - read()
+        }
       }
-      if (before.x < region.left || before.x >= region.right || before.y < region.top || before.y >= region.bottom) {
-        outside = true
-      }
-      // The measured scale corrects what the estimate left
-      const scrolledX = dom.scrollLeft(scroller) - left
-      const scrolledY = dom.scrollTop(scroller) - top
-      const restX = movedX !== 0 && scrolledX !== 0 ? (dx - movedX) * scrolledX / movedX : 0
-      const restY = movedY !== 0 && scrolledY !== 0 ? (dy - movedY) * scrolledY / movedY : 0
-      if (Math.abs(restX) >= 1 || Math.abs(restY) >= 1) {
-        dom.scrollBy(scroller, { left: restX, top: restY, behavior: "instant" })
-      }
+      if (Math.abs(wanted) - Math.abs(wanted - moved) >= 0.01) scrolled = true
+      else dom.scrollTo(scroller, { [axis === "x" ? "left" : "top"]: start, behavior: "instant" })
     }
     const viewport = dom.scrollingElement(document)
     for (let ancestor = flatParent(element); ancestor !== null; ancestor = flatParent(ancestor)) {
@@ -3531,24 +3537,32 @@ export function engine(render: (root: SnapNode) => string) {
       const height = ancestor instanceof HTMLElement ? dom.offsetHeight(ancestor) : 0
       const scaleX = width > 0 && rect.width > 0 ? rect.width / width : 1
       const scaleY = height > 0 && rect.height > 0 ? rect.height / height : 1
-      const left = rect.left + dom.clientLeft(ancestor) * scaleX
-      const top = rect.top + dom.clientTop(ancestor) * scaleY
-      const box = {
-        left,
-        top,
-        right: left + dom.clientWidth(ancestor) * scaleX,
-        bottom: top + dom.clientHeight(ancestor) * scaleY
+      const region = (mirrored: boolean): Clip => {
+        const startX = dom.clientLeft(ancestor) * scaleX
+        const startY = dom.clientTop(ancestor) * scaleY
+        const clientWidth = dom.clientWidth(ancestor) * scaleX
+        const clientHeight = dom.clientHeight(ancestor) * scaleY
+        const left = mirrored ? rect.right - startX - clientWidth : rect.left + startX
+        const top = mirrored ? rect.bottom - startY - clientHeight : rect.top + startY
+        const box = { left, top, right: left + clientWidth, bottom: top + clientHeight }
+        const shown = {
+          left: Math.max(box.left, bounds.left),
+          top: Math.max(box.top, bounds.top),
+          right: Math.min(box.right, bounds.right),
+          bottom: Math.min(box.bottom, bounds.bottom)
+        }
+        return shown.right > shown.left && shown.bottom > shown.top ? shown : box
       }
-      const shown = {
-        left: Math.max(box.left, bounds.left),
-        top: Math.max(box.top, bounds.top),
-        right: Math.min(box.right, bounds.right),
-        bottom: Math.min(box.bottom, bounds.bottom)
-      }
-      shift(ancestor, shown.right > shown.left && shown.bottom > shown.top ? shown : box, scaleX, scaleY)
+      const upright = region(false)
+      const mirrored = region(true)
+      shift(ancestor, "x", scaleX, upright, mirrored)
+      shift(ancestor, "y", scaleY, upright, mirrored)
     }
-    if (viewport !== null) shift(viewport, bounds, 1, 1)
-    return outside
+    if (viewport !== null) {
+      shift(viewport, "x", 1, bounds, null)
+      shift(viewport, "y", 1, bounds, null)
+    }
+    return scrolled
   }
 
   /** Keep integer-coordinate backends inside the fragment whenever it contains an integer point. */
