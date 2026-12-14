@@ -8,9 +8,11 @@ import * as Cause from "effect/Cause"
 import * as ConfigProvider from "effect/ConfigProvider"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
+import * as Logger from "effect/Logger"
 import * as Socket from "effect/socket/Socket"
 import * as TestClock from "effect/testing/TestClock"
 import * as Tracer from "effect/Tracer"
@@ -545,45 +547,257 @@ describe("an endpoint that came from a variable", () => {
   }
   const fromVariable = Effect.provideService(EndpointSource.Variable, "REMOTE_BROWSER")
 
-  for (
-    const [name, connect] of [
-      ["Chromium", Chromium.layerConnect],
-      ["BiDi", Bidi.layerConnect]
-    ] as const
-  ) {
+  /** A WebSocket that opens, and answers each command as `answer` says: with messages, or with its close. */
+  const answering = (
+    answer: (
+      command: { readonly id: number; readonly method: string },
+      url: string
+    ) => ReadonlyArray<string> | { readonly code: number; readonly reason: string }
+  ): Socket.WebSocketConstructor["Service"] =>
+  (url) => {
+    const listeners = new Map<string, (event: Socket.WebSocketEvent) => void>()
+    return {
+      readyState: 1,
+      addEventListener: (type, listener) => void listeners.set(type, listener),
+      removeEventListener: () => {},
+      close: () => {},
+      send: (data) => {
+        const answered = answer(JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data)), url)
+        if ("code" in answered) return listeners.get("close")!(answered as unknown as Socket.WebSocketEvent)
+        for (const data of answered) listeners.get("message")!({ data })
+      }
+    }
+  }
+  const connecting = (
+    layer: Layer.Layer<Browser.Browser, Browser.BrowserError, Socket.WebSocketConstructor>,
+    constructor: Socket.WebSocketConstructor["Service"]
+  ) =>
+    Layer.build(layer).pipe(
+      Effect.scoped,
+      Effect.provideService(Socket.WebSocketConstructor, constructor),
+      Effect.flip
+    )
+  const handshakes = {
+    Chromium: {
+      connect: Chromium.layerConnect,
+      method: "Browser.getVersion",
+      accepted: {
+        protocolVersion: "1.3",
+        product: "Chrome/155",
+        revision: "r",
+        userAgent: "Chrome",
+        jsVersion: "15"
+      },
+      later: "Target.setAutoAttach",
+      rejection: (id: number, message: string) => ({ id, error: { code: -32000, message } })
+    },
+    BiDi: {
+      connect: Bidi.layerConnect,
+      method: "session.new",
+      accepted: {
+        sessionId: "s",
+        capabilities: {
+          acceptInsecureCerts: false,
+          browserName: "firefox",
+          browserVersion: "158.0",
+          platformName: "linux",
+          setWindowRect: true,
+          userAgent: "Firefox"
+        }
+      },
+      later: "session.subscribe",
+      rejection: (id: number, message: string, error = "session not created") => ({ id, type: "error", error, message })
+    }
+  } as const
+
+  for (const name of ["Chromium", "BiDi"] as const) {
+    const { accepted, connect, later, method, rejection } = handshakes[name]
+    const accept = (id: number) => JSON.stringify({ id, result: accepted, ...(name === "BiDi" && { type: "success" }) })
+
     it.effect(`keeps the variable's endpoint out of a rejected ${name} protocol handshake`, () =>
       Effect.gen(function*() {
         const methods: Array<string> = []
-        const constructor: Socket.WebSocketConstructor["Service"] = (url) => {
-          let receive: ((event: Socket.WebSocketEvent) => void) | undefined
+        const refuse = answering(({ id, method }, url) => {
+          methods.push(method)
+          return [JSON.stringify(rejection(id, `Session unavailable at ${url}`))]
+        })
+        const error = yield* connecting(connect(at("ws")), refuse).pipe(fromVariable)
+        assert.deepStrictEqual(methods, [method])
+        assertNamed(error.message)
+        assert.include(
+          error.message,
+          `rejected ${method}: Unrecognized (${name === "BiDi" ? "session not created" : -32000})`
+        )
+        // Any other endpoint keeps the browser's own words
+        const plain = yield* connecting(connect(at("ws")), refuse)
+        assert.include(plain.message, `Session unavailable at ${at("ws")}`)
+      }))
+
+    it.effect(`keeps it out of ${name}'s refusal of what follows the handshake as it connects`, () =>
+      Effect.gen(function*() {
+        const error = yield* connecting(
+          connect(at("ws")),
+          answering((command, url) => [
+            command.method === method ? accept(command.id) : JSON.stringify(rejection(command.id, `No ${url}`))
+          ])
+        ).pipe(fromVariable)
+        assertNamed(error.message)
+        assert.include(error.message, `rejected ${later}`)
+      }))
+
+    for (
+      const [what, answer, says] of [
+        ["isn't JSON", (_: number, url: string) => `403 at ${url}`, "The browser sent a malformed message"],
+        [
+          "doesn't decode",
+          (id: number, url: string) =>
+            JSON.stringify({ id, type: "success", result: { product: [url], capabilities: url, sessionId: [url] } }),
+          "with what doesn't decode"
+        ]
+      ] as const
+    ) {
+      it.effect(`keeps it out of ${name}'s handshake when the answer ${what}`, () =>
+        Effect.gen(function*() {
+          const error = yield* connecting(
+            connect(at("ws")),
+            answering(({ id }, url) => [answer(id, url)])
+          ).pipe(fromVariable)
+          assertNamed(error.message)
+          assert.include(error.message, says)
+        }))
+    }
+
+    it.effect(`says the code ${name}'s WebSocket closed with during the handshake, not the reason`, () =>
+      Effect.gen(function*() {
+        const error = yield* connecting(
+          connect(at("ws")),
+          answering((_, url) => ({ code: 1008, reason: `No ${url}` }))
+        ).pipe(fromVariable)
+        assertNamed(error.message)
+        assert.include(error.message, "The WebSocket closed with code 1008")
+      }))
+  }
+
+  it.effect("shows a BiDi error code only when the protocol defines it, and none of an error without an id", () =>
+    Effect.gen(function*() {
+      const refused = (reply: (id: number, url: string) => object) =>
+        connecting(Bidi.layerConnect(at("ws")), answering(({ id }, url) => [JSON.stringify(reply(id, url))])).pipe(
+          fromVariable
+        )
+      const coded = yield* refused((id, url) => handshakes.BiDi.rejection(id, "", `denied ${url}`))
+      assertNamed(coded.message)
+      assert.include(coded.message, "rejected session.new: Unrecognized)")
+      const unsupported = yield* refused((id, url) => handshakes.BiDi.rejection(id, url, "unknown command"))
+      assertNamed(unsupported.message)
+      assert.include(unsupported.message, "doesn't support session.new")
+      assertNamed((yield* refused((_, url) => ({ id: null, type: "error", error: url, message: url }))).message)
+    }))
+
+  it.effect("keeps the advice for Firefox's one session, without Firefox's words", () =>
+    Effect.gen(function*() {
+      const error = yield* connecting(
+        Firefox.layerConnect(at("ws")),
+        answering(({ id }, url) => [
+          JSON.stringify(handshakes.BiDi.rejection(id, `Maximum number of active sessions at ${url}`))
+        ])
+      ).pipe(fromVariable)
+      assertNamed(error.message)
+      assert.notInclude(error.message, "Maximum number")
+      assert.include(error.message, "Firefox allows one WebDriver BiDi session at a time")
+    }))
+
+  /** Stock WebKit's inspector server with pages whose WebSockets answer as given; what connecting showed. */
+  const inspecting = Effect.fnUntraced(function*(constructor: Socket.WebSocketConstructor["Service"], pages = 1) {
+    const list = Array.from(
+      { length: pages },
+      (_, index) =>
+        `<input onclick="window.open('Main.html?ws=' + window.location.host + '/socket/1/${index + 1}/WebPage')">`
+    ).join("")
+    const logged: Array<string> = []
+    const exit = yield* Effect.gen(function*() {
+      yield* Layer.build(WebKit.layerAttach(at("http")))
+      // The page's target is set up apart from the connection
+      yield* Effect.sleep("100 millis")
+    }).pipe(
+      Effect.scoped,
+      Effect.provideService(
+        FetchHttpClient.Fetch,
+        () =>
+          Promise.resolve(
+            new Response(list)
+          )
+      ),
+      Effect.provideService(Socket.WebSocketConstructor, constructor),
+      Effect.provide(
+        Logger.layer([Logger.make(({ cause, message }) => void logged.push(inspect({ cause, message })))])
+      ),
+      fromVariable,
+      Effect.exit
+    )
+    return { exit, logged }
+  })
+  const targetCreated = JSON.stringify({
+    method: "Target.targetCreated",
+    params: { targetInfo: { targetId: "page-1", type: "page" } }
+  })
+
+  it.live("says nothing of what a stock WebKit page's WebSocket refuses while it connects", () =>
+    Effect.gen(function*() {
+      const refused: Array<string> = []
+      const { exit, logged } = yield* inspecting((url, options) => {
+        const ws = answering(({ id, method }) => {
+          refused.push(method)
+          return [JSON.stringify({ id, error: { code: -32000, message: `No ${url}` } })]
+        })(url, options)
+        return {
+          ...ws,
+          addEventListener: (type, listener, options) => {
+            ws.addEventListener(type, listener, options)
+            if (type === "message") queueMicrotask(() => listener({ data: targetCreated }))
+          }
+        }
+      })
+      assert.isTrue(Exit.isSuccess(exit))
+      assert.include(refused, "Target.setPauseOnStart")
+      assert.include(refused, "Target.sendMessageToTarget")
+      assert.deepStrictEqual(logged, [])
+    }))
+
+  it.live("keeps it out of stock WebKit's handshake when a page's message isn't JSON", () =>
+    Effect.gen(function*() {
+      const { exit, logged } = yield* inspecting((url, options) => {
+        const ws = answering(() => [])(url, options)
+        if (url.includes("/1/1/")) {
           return {
-            readyState: 1,
-            addEventListener: (type, listener) => {
-              if (type === "message") receive = listener
-            },
-            removeEventListener: () => {},
-            close: () => {},
-            send: (data) => {
-              const { id, method } = JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data))
-              methods.push(method)
-              const message = `Session unavailable at ${url}`
-              const reply = name === "BiDi"
-                ? { id, type: "error", error: "session not created", message }
-                : { id, error: { code: -32000, message } }
-              receive!({ data: JSON.stringify(reply) })
+            ...ws,
+            addEventListener: (type, listener, options) => {
+              ws.addEventListener(type, listener, options)
+              if (type === "message") listener({ data: `403 at ${url}` })
             }
           }
         }
-        const error = yield* Layer.build(connect(at("ws"))).pipe(
-          Effect.scoped,
-          Effect.provideService(Socket.WebSocketConstructor, constructor),
-          fromVariable,
-          Effect.flip
-        )
-        assert.deepStrictEqual(methods, [name === "BiDi" ? "session.new" : "Browser.getVersion"])
-        assertNamed(error.message)
-      }))
-  }
+        // The second page opens later, and the handshake waits for it
+        const second = {
+          ...ws,
+          readyState: 0,
+          addEventListener: (type: string, listener: (event: Socket.WebSocketEvent) => void) => {
+            if (type !== "open") return
+            setTimeout(() => {
+              second.readyState = 1
+              listener({} as Socket.WebSocketEvent)
+            }, 50)
+          }
+        }
+        return second
+      }, 2)
+      assert.isTrue(Exit.isFailure(exit))
+      if (Exit.isFailure(exit)) {
+        const shown = (Cause.squash(exit.cause) as Error).message
+        assertNamed(shown)
+        assert.include(shown, "The browser sent a malformed message")
+      }
+      assert.deepStrictEqual(logged, [])
+    }))
 
   for (const preset of ["strict", "local"] as const) {
     for (const [name, connect] of sockets) {

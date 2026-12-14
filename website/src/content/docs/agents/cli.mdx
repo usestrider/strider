@@ -313,12 +313,16 @@ mail at https://mail.example.com/inbox, controlled until strider release -p mail
 `--attach-env` takes the name of an environment variable that holds the endpoint. Use it for an endpoint with a
 username, a password, or a token, such as a [hosted browser's](/docs/pages/attaching#a-hosted-browser): other users of
 the machine can read a command's arguments while it runs, and [`strider mcp --start`](#mcp) runs for as long as it
-serves. What the session prints names the variable, and shows no part of the endpoint. With the endpoint in
-`REMOTE_BROWSER`:
+serves. With the endpoint in `REMOTE_BROWSER`:
 
 ```sh
 strider start --name hosted --attach-env REMOTE_BROWSER
 ```
+
+While it connects, the session prints no part of the endpoint: its messages name the variable, and leave out the
+browser's own text, which can quote the URL. Once it's connected, a command the browser rejects shows the browser's
+description, as in any session. The `browser.endpoint` attribute of a [span](/docs/errors#secrets-and-urls) keeps the
+endpoint as a redacted URL, with its path; only a tracer you install yourself sees it.
 
 `state save` takes only the held tabs' state from the browser: the cookies their hosts are sent, and the storage of
 tabs open on them. `--site` adds a domain and its subdomains, such as a sign-in provider's, and `--all` saves

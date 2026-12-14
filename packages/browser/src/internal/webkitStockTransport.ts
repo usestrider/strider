@@ -13,7 +13,8 @@
  *   read for new ones from then on.
  * - **The connection** lives while the inspector server answers: a list that can't be read ends it.
  * - **What it shows of the endpoint**, in its errors and its requests' spans, follows the diagnostics preset it
- *   connected under, whatever runs the request; an endpoint that came from a variable is never shown.
+ *   connected under, whatever runs the request. Its errors show none of an endpoint that came from a variable
+ *   (`endpointSource.ts`); its requests' spans still show that one as the preset does.
  */
 import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"

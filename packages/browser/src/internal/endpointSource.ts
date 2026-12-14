@@ -1,11 +1,14 @@
 /**
  * Where a browser's endpoint came from, when it may not be shown. A credential can be anywhere in an endpoint, its path
  * included, so a connection to one that came from a variable shows none of it, under any diagnostics preset. Each
- * message of the connection is built from the variable's name and from facts that can't hold the endpoint: an error's
- * code and a response's status, never the text of an error another library made, which can quote the URL.
+ * message of connecting, up to the protocol's handshake, and of the connection's loss is built from the variable's name
+ * and from facts that can't hold the endpoint: an error's code, a response's status, a command's method. The text of an
+ * error the browser or another library wrote can quote the URL, so it's never used. Once connected, a command the
+ * browser rejects shows the browser's description, as on any connection.
  */
 import * as Context from "effect/Context"
 import * as Predicate from "effect/Predicate"
+import type * as Protocol from "../protocol/Protocol.ts"
 
 /**
  * The environment variable the endpoint being connected to came from, or `undefined` when messages may show the
@@ -42,5 +45,42 @@ export const detail = (error: unknown): string => {
     return fact === undefined ? "" : ` (${fact})`
   } catch {
     return ""
+  }
+}
+
+/** The WebDriver BiDi error codes a session's start can be refused with. Any other code is whatever the peer wrote. */
+const bidiCodes: ReadonlySet<unknown> = new Set([
+  "invalid argument",
+  "invalid session id",
+  "no such frame",
+  "session not created",
+  "unknown command",
+  "unknown error",
+  "unsupported operation"
+])
+
+/**
+ * Why a command of the handshake failed, for an endpoint that came from `variable`: the command's method, and what
+ * Strider knows of the failure, without the browser's description or the value that didn't decode.
+ */
+export const handshakeFailure = (variable: string, error: Protocol.ProtocolError): string => {
+  const reason = error.reason
+  const endpoint = named(variable)
+  switch (reason._tag) {
+    case "Rejected": {
+      const code = typeof reason.code === "number" || bidiCodes.has(reason.code) ? ` (${reason.code})` : ""
+      return `${endpoint} rejected ${reason.method}: ${reason.reason}${code}`
+    }
+    case "Unsupported":
+      return `${endpoint} doesn't support ${reason.method}`
+    case "Decode":
+      return `${endpoint} answered ${reason.method} with what doesn't decode`
+    case "Encode":
+      return `the parameters of ${reason.method} to ${endpoint} didn't encode`
+    // The connection's loss is described without the endpoint where it's made
+    case "SessionEnded":
+    case "NoReply":
+    case "EventOverflow":
+      return `${endpoint}: ${error.message}`
   }
 }
