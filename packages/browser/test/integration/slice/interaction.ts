@@ -1832,6 +1832,29 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       }
 
       it.effect(
+        "clicks an explicit position in the visible corner of a horizontally mirrored scroller",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // Only the top-right corner is visible. Reflecting X leaves the bottom border below that corner.
+            // Start partway across so the scroller has room to move in either direction.
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>
+                #s { position:fixed;left:-150px;top:calc(100vh - 40px);width:200px;height:200px;
+                     overflow:auto;transform:scaleX(-1);border-bottom:80px solid }
+                #go { display:block;width:6000px;height:100px;border:0;padding:0 }
+              </style><div id="s"><button id="go">Go</button></div><output id="out"></output>
+              <script>s.scrollLeft=3000</script>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 1900, y: 10 }, checks: { receivesPointer: false } })
+              .pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
         "scrolls an explicit position inside a reflected scrollport",
         () =>
           Effect.scoped(Effect.gen(function*() {
