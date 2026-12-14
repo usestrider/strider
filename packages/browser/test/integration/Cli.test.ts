@@ -136,6 +136,13 @@ const mcpTools = (
     Effect.map((answers) => calls.map((_, index) => answers.find((answer) => answer.id === index + 2)))
   )
 
+/** A finished WebM: an EBML header, then more than an empty recording would hold. */
+const assertWebM = (file: string) => {
+  const bytes = fs.readFileSync(file)
+  assert.strictEqual(bytes.subarray(0, 4).toString("hex"), "1a45dfa3", file)
+  assert.isAbove(bytes.length, 500, file)
+}
+
 /** The page names `strider pages` lists, one a line before its URL. */
 const names = (listing: { readonly out: string }) =>
   listing.out.split("\n").filter((line) => line.includes("  ")).map((line) => line.split("  ")[0]!)
@@ -816,7 +823,7 @@ describe("strider", () => {
       ), timeout)
   }
 
-  it.live("starts a stock WebKit session, drives a page, refuses download waits, and stops", () =>
+  it.live("starts a stock WebKit session, drives and records a page, refuses download waits, and stops", () =>
     Effect.scoped(
       Effect.gen(function*() {
         yield* useXvfb()
@@ -827,7 +834,7 @@ describe("strider", () => {
         const removed = yield* Deferred.make<void>()
         const directory = path.join(env.XDG_RUNTIME_DIR, "strider", "webkit")
         try {
-          const started = yield* run("start", "--name", "webkit", "--webkit", webkitgtk.executable)
+          const started = yield* run("start", "--name", "webkit", "--webkit", webkitgtk.executable, "--ffmpeg", process.env["STRIDER_FFMPEG"]!)
           assert.strictEqual(started.code, 0, started.err)
           yield* Effect.acquireRelease(
             Effect.sync(() =>
@@ -849,8 +856,13 @@ describe("strider", () => {
           const evaluated = yield* session("-p", "home", "--json", "eval", "--main-world", "Promise.resolve(42)")
           assert.strictEqual(evaluated.code, 0, evaluated.err)
           assert.strictEqual(JSON.parse(evaluated.out).value, 42)
+          const recording = yield* session("-p", "home", "video", "start")
+          assert.strictEqual(recording.code, 0, recording.err)
           const clicked = yield* session("-p", "home", "click", "role=button[name=\"Go\"]")
           assert.strictEqual(clicked.code, 0, clicked.err)
+          const recorded = yield* session("-p", "home", "--json", "video", "stop")
+          assert.strictEqual(recorded.code, 0, recorded.err)
+          assertWebM(JSON.parse(recorded.out).files[0])
           const checked = yield* session("-p", "home", "expect", "css=button", "visible", "--text", "Done")
           assert.strictEqual(checked.code, 0, checked.err)
           const download = yield* session("-p", "home", "next", "download")
@@ -1400,6 +1412,118 @@ describe("strider", () => {
       })),
     timeout
   )
+
+  it.live(
+    "records pages to WebM files, one recording a page, finished by video stop, the page closing, or the session's stop",
+    () =>
+      Effect.gen(function*() {
+        const env = environment()
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-cli-video-"))
+        const started = yield* strider(
+          env,
+          "start",
+          "--name",
+          "film",
+          "--chromium",
+          chromium.executable,
+          "--ffmpeg",
+          process.env["STRIDER_FFMPEG"]!
+        )
+        assert.strictEqual(started.code, 0, started.err)
+        const run = (...args: ReadonlyArray<string>) => strider(env, "-s", "film", ...args)
+        const left = path.join(directory, "new", "left.webm")
+        try {
+          for (const name of ["main", "closing", "left"]) {
+            assert.strictEqual((yield* run("page", "new", "--name", name, `data:text/html,<p>${name}`)).code, 0)
+          }
+          const idle = yield* run("-p", "main", "video", "stop")
+          assert.strictEqual(idle.code, 15, idle.err)
+          assert.include(idle.err, "main isn't being recorded")
+
+          // In the session's artifacts by default, and whole once stop answers, while the session goes on
+          const recording = yield* run("-p", "main", "video", "start")
+          assert.strictEqual(recording.code, 0, recording.err)
+          const again = yield* run("-p", "main", "video", "start")
+          assert.strictEqual(again.code, 15, again.err)
+          assert.include(again.err, "main is already being recorded")
+          assert.strictEqual(
+            (yield* run("-p", "main", "eval", "document.body.style.background = 'teal'")).code,
+            0
+          )
+          const stopped = yield* run("-p", "main", "--json", "video", "stop")
+          assert.strictEqual(stopped.code, 0, stopped.err)
+          const [file] = JSON.parse(stopped.out).files
+          assert.strictEqual(path.dirname(file), path.join(env.XDG_RUNTIME_DIR, "strider", "film", "artifacts"))
+          assert.include(recording.out, file)
+          assertWebM(file)
+
+          // A page that closes finishes its file, which video stop then names
+          const closing = path.join(directory, "closing.webm")
+          assert.strictEqual((yield* run("-p", "closing", "video", "start", "--path", closing)).code, 0)
+          yield* run("-p", "closing", "eval", "--main-world", "setTimeout(() => window.close(), 0)")
+          const closed = yield* run("-p", "closing", "video", "stop")
+          assert.strictEqual(closed.code, 0, closed.err)
+          assert.include(closed.out, closing)
+          assertWebM(closing)
+
+          assert.strictEqual((yield* run("-p", "left", "video", "start", "--path", left)).code, 0)
+          const exported = path.join(directory, "film.test.ts")
+          assert.strictEqual((yield* run("export", "test", exported)).code, 0)
+          assert.notInclude(fs.readFileSync(exported, "utf8"), "ideo")
+        } finally {
+          const ended = yield* run("stop")
+          assert.strictEqual(ended.code, 0, ended.err)
+          assert.include(ended.out, left)
+        }
+        assertWebM(left)
+        fs.rmSync(directory, { recursive: true })
+      }),
+    timeout
+  )
+
+  it.live("denies video under strict capture, unless --allow-video allows it", () =>
+    Effect.gen(function*() {
+      const env = environment()
+      const session = Effect.fnUntraced(function*(name: string, ...flags: ReadonlyArray<string>) {
+        const started = yield* strider(env, "start", "--name", name, "--capture", "strict", ...flags)
+        assert.strictEqual(started.code, 0, started.err)
+        const run = (...args: ReadonlyArray<string>) => strider(env, "-s", name, ...args)
+        yield* Effect.addFinalizer(() => run("stop"))
+        assert.strictEqual((yield* run("page", "new", "--name", "main", "data:text/html,<p>film")).code, 0)
+        return { started, run }
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const denied = yield* session(
+          "denied",
+          "--chromium",
+          chromium.executable,
+          "--ffmpeg",
+          process.env["STRIDER_FFMPEG"]!
+        )
+        assert.notInclude(denied.started.out, "video allowed")
+        const refused = yield* denied.run("-p", "main", "video", "start")
+        assert.strictEqual(refused.code, 17, refused.err)
+        assert.include(refused.err, "--allow-video")
+      }))
+      // Past the policy, Chromium without a writer says which flag gives it one
+      yield* Effect.scoped(Effect.gen(function*() {
+        const allowed = yield* session("allowed", "--chromium", chromium.executable, "--allow-video")
+        assert.include(allowed.started.out, "capture strict · video allowed")
+        const missing = yield* allowed.run("-p", "main", "--json", "video", "start")
+        assert.notStrictEqual(missing.code, 0)
+        assert.strictEqual(JSON.parse(missing.out).outcome.reason, "Unsupported")
+        assert.include(missing.err, "--ffmpeg")
+      }))
+      // Firefox writes its own files, with no --ffmpeg
+      yield* Effect.scoped(Effect.gen(function*() {
+        const native = yield* session("native", "--firefox", firefox.executable, "--allow-video")
+        const recording = yield* native.run("-p", "main", "video", "start")
+        assert.strictEqual(recording.code, 0, recording.err)
+        const stopped = yield* native.run("-p", "main", "--json", "video", "stop")
+        assert.strictEqual(stopped.code, 0, stopped.err)
+        assertWebM(JSON.parse(stopped.out).files[0])
+      }))
+    }), timeout)
 
   it.live("finishes stop cleanup while keeping the session directory", () =>
     Effect.gen(function*() {
