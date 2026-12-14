@@ -45,15 +45,25 @@ const numberValue = (value: number | string): number | "NaN" | "-0" | "Infinity"
     ? value
     : Number(value)
 
+/** How deep `script.callFunction` serializes a result by value. */
+const valueDepth = 64
+
 /**
  * A value BiDi serialized, as the contract's `RemoteValue`. With `keep`, an object's handle is held for the
  * caller; a node names its document by the realm's.
+ *
+ * Firefox serializes a built-in browser object, such as a `URL`, as an `object` with no value, no handle and no
+ * `internalId`, as it does an object at the depth limit. Given the `maxObjectDepth` it was serialized with, `limit`,
+ * such an object above the limit is a platform object. One with an `internalId` and no value is an object the
+ * serialization reached before, in a cycle or twice.
  */
 export const toRemote = (
   state: State,
   value: Script.RemoteValue,
   realm: RealmEntry,
-  keep: boolean
+  keep: boolean,
+  limit?: number | undefined,
+  depth = 0
 ): Adapter.RemoteValue => {
   const hold = (handle: Script.Handle | undefined) => {
     if (!keep || handle === undefined) return undefined
@@ -61,7 +71,7 @@ export const toRemote = (
     state.handles.set(id, { handle, realm: realm.bidi })
     return id
   }
-  const item = (item: Script.RemoteValue) => toRemote(state, item, realm, keep)
+  const item = (item: Script.RemoteValue) => toRemote(state, item, realm, keep, limit, depth + 1)
   switch (value.type) {
     case "undefined":
     case "null":
@@ -85,6 +95,10 @@ export const toRemote = (
       return { type: value.type, handle: hold(value.handle), value: value.value?.map(item) }
     case "object":
     case "map":
+      if (
+        value.type === "object" && value.value === undefined && value.handle === undefined &&
+        value.internalId === undefined && limit !== undefined && depth < limit
+      ) return { type: "platformobject" }
       return {
         type: value.type,
         handle: hold(value.handle),
@@ -478,7 +492,7 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
     functionDeclaration: string,
     args: ReadonlyArray<Script.LocalValue>,
     owned: boolean,
-    serialized: boolean,
+    depth: number,
     receiver?: Script.LocalValue
   ) =>
     state.send(Script.callFunction({
@@ -488,7 +502,7 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       arguments: [...args],
       ...(receiver === undefined ? {} : { this: receiver }),
       resultOwnership: owned ? "root" : "none",
-      serializationOptions: { maxObjectDepth: serialized ? 64 : 0, maxDomDepth: 0 },
+      serializationOptions: { maxObjectDepth: depth, maxDomDepth: 0 },
       userActivation: call.userActivation
     })).pipe(
       Effect.catch((error) => {
@@ -509,7 +523,8 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
         )
       )
     )
-  const resultOf = (reply: Script.EvaluateResult, owned: boolean): Adapter.RemoteResult => {
+  // `depth` is the one the reply was serialized with
+  const resultOf = (reply: Script.EvaluateResult, owned: boolean, depth: number): Adapter.RemoteResult => {
     if (reply.type === "exception") {
       const details = reply.exceptionDetails
       if (owned && "handle" in details.exception && details.exception.handle !== undefined) {
@@ -519,30 +534,31 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       return {
         _tag: "Exception",
         text: details.text,
-        exception: toRemote(state, details.exception, realm, false),
+        exception: toRemote(state, details.exception, realm, false, depth),
         stack: Option.none()
       }
     }
     if (owned && !keep && "handle" in reply.result && reply.result.handle !== undefined) {
       disown(reply.result.handle, reply.realm)
     }
-    return { _tag: "Value", value: toRemote(state, reply.result, realm, keep) }
+    return { _tag: "Value", value: toRemote(state, reply.result, realm, keep, depth) }
   }
+  const depth = keep ? 0 : valueDepth
   if (!call.awaitPromise) {
-    return resultOf(yield* send(call.functionDeclaration, args, keep, !keep), keep)
+    return resultOf(yield* send(call.functionDeclaration, args, keep, depth), keep, depth)
   }
   // Firefox has awaited a native promise. What it returned may still be a thenable, which only an object or a
   // function can be: that is read through a handle, and settled by a second call.
-  const reply = yield* send(call.functionDeclaration, args, true, false)
+  const reply = yield* send(call.functionDeclaration, args, true, 0)
   const first = reply.type === "success" ? reply.result : undefined
   if (
     first === undefined || first.type === "symbol" || !("handle" in first) || first.handle === undefined
   ) {
-    return resultOf(reply, true)
+    return resultOf(reply, true, 0)
   }
   const handle = first.handle
-  return yield* send(settle, [], keep, !keep, { handle }).pipe(
-    Effect.map((settled) => resultOf(settled, keep)),
+  return yield* send(settle, [], keep, depth, { handle }).pipe(
+    Effect.map((settled) => resultOf(settled, keep, depth)),
     Effect.ensuring(Effect.sync(() => disown(handle, reply.realm)))
   )
 })

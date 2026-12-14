@@ -248,9 +248,107 @@ describe("evaluation results are what arrives", () => {
     expect<JSHandle.Serialized<Point>>().type.toBe<{ readonly x: number }>()
   })
 
+  it("a user class matching EventTarget still arrives as its data", () => {
+    class UserEvents {
+      readonly count = 1
+      addEventListener() {}
+      removeEventListener() {}
+      dispatchEvent() {
+        return true
+      }
+    }
+    expect<UserEvents>().type.toBeAssignableTo<EventTarget>()
+    expect<JSHandle.Serialized<UserEvents>>().type.toBe<{ readonly count: 1 }>()
+  })
+
   it("DOM nodes don't cross by value", () => {
     expect<JSHandle.Serialized<HTMLElement>>().type.toBe<
       JSHandle.NotSerializable<"DOM nodes don't cross by value; use evaluateHandle">
     >()
+  })
+
+  it("built-in browser objects don't cross by value", () => {
+    type Refused = JSHandle.NotSerializable<
+      "Built-in browser objects such as URL don't cross by value; return the fields you need, or use evaluateHandle"
+    >
+    expect<JSHandle.Serialized<{ readonly url: URL }>>().type.toBe<{ readonly url: Refused }>()
+    // A performance entry's shape is a plain object's, so it types as its fields; the browser refuses it
+    expect<JSHandle.Serialized<Array<PerformanceMeasure>>>().type.toBe<
+      Array<{
+        readonly detail: any
+        readonly duration: number
+        readonly entryType: string
+        readonly name: string
+        readonly startTime: number
+      }>
+    >()
+    expect<JSHandle.Serialized<Performance>>().type.toBe<Refused>()
+    expect<JSHandle.Serialized<URLSearchParams>>().type.toBe<Refused>()
+  })
+
+  it("collections, and data shaped like a built-in's fields, still arrive", () => {
+    expect<JSHandle.Serialized<ReadonlyMap<string, number>>>().type.toBe<Map<string, number>>()
+    expect<JSHandle.Serialized<ReadonlySet<string>>>().type.toBe<Set<string>>()
+    expect<JSHandle.Serialized<ReadonlyArray<number>>>().type.toBe<Array<number>>()
+    type Rect = {
+      x: number
+      y: number
+      width: number
+      height: number
+      top: number
+      right: number
+      bottom: number
+      left: number
+    }
+    expect<JSHandle.Serialized<Rect>>().type.toBe<Rect>()
+    type Entry = { name: string; entryType: string; startTime: number; duration: number }
+    expect<JSHandle.Serialized<Entry>>().type.toBe<Entry>()
+  })
+})
+
+describe("serialization structural boundaries", () => {
+  it("preserves collections, nodes and unconstrained values", () => {
+    expect<JSHandle.Serialized<Map<string, number>>>().type.toBe<Map<string, number>>()
+    expect<JSHandle.Serialized<Set<number>>>().type.toBe<Set<number>>()
+    expect<JSHandle.Serialized<Array<number>>>().type.toBe<Array<number>>()
+    expect<JSHandle.Serialized<Node>>().type.toBe<
+      JSHandle.NotSerializable<"DOM nodes don't cross by value; use evaluateHandle">
+    >()
+    expect<JSHandle.Serialized<any>>().type.toBe<any>()
+    expect<JSHandle.Serialized<unknown>>().type.toBe<{}>()
+    expect<JSHandle.Serialized<never>>().type.toBe<never>()
+  })
+
+  it("serializes user dimensions with a close method as data", () => {
+    class Surface {
+      width = 640
+      height = 480
+      close() {}
+    }
+    expect<Surface>().type.toBeAssignableTo<ImageBitmap>()
+    expect<JSHandle.Serialized<Surface>>().type.toBe<{ width: number; height: number }>()
+  })
+
+  it("serializes user timing records with a toJSON method as data", () => {
+    type Timing = { name: string; entryType: string; startTime: number; duration: number }
+    type JsonTiming = Timing & { toJSON(): Timing }
+    expect<JsonTiming>().type.toBeAssignableTo<PerformanceEntry>()
+    expect<JSHandle.Serialized<JsonTiming>>().type.toBe<Timing>()
+  })
+
+  it("serializes user rectangles with a toJSON method as data", () => {
+    type Rect = {
+      x: number
+      y: number
+      width: number
+      height: number
+      top: number
+      right: number
+      bottom: number
+      left: number
+    }
+    type JsonRect = Rect & { toJSON(): Rect }
+    expect<JsonRect>().type.toBeAssignableTo<DOMRectReadOnly>()
+    expect<JSHandle.Serialized<JsonRect>>().type.toBe<Rect>()
   })
 })
