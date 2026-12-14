@@ -3634,6 +3634,15 @@ document.getElementById("list").attachShadow({ mode: "open" }).innerHTML = '<ul>
             }
           }), timeout)
 
+        it.effect("reads a CSS nesting selector outside a style rule as the scope", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div><p></p></div>")
+            const selector = "& > p, :is(&) > div > p"
+            const native = yield* call("(selector) => document.querySelectorAll(selector).length", [string(selector)])
+            assert.deepStrictEqual(native, { _tag: "Value", value: { type: "number", value: 0 } })
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })), 0)
+          }), timeout)
+
         it.effect("crosses an open shadow boundary with a CSS combinator, from the host to its shadow tree", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
