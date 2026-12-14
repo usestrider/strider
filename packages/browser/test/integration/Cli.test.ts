@@ -2554,14 +2554,24 @@ describe("strider", () => {
         const before = yield* inspectorTargetIds(endpoint, "stock WebKit")
         assert.isNotEmpty(before)
         try {
-          assert.strictEqual((yield* run("start", "--name", "remote", "--attach", endpoint)).code, 0)
+          assert.strictEqual(
+            (yield* run("start", "--name", "remote", "--attach", endpoint, "--ffmpeg", process.env["STRIDER_FFMPEG"]!))
+              .code,
+            0
+          )
           const tabs = yield* run("-s", "remote", "tabs")
           const id = tabs.out.split("\n")[0]!.split("  ")[0]!
           const taken = yield* run("-s", "remote", "control", id, "--name", "own")
           assert.strictEqual(taken.code, 0, taken.err)
           assert.include((yield* run("-s", "remote", "pages")).out, "own")
           assert.strictEqual((yield* run("-s", "remote", "-p", "own", "snapshot")).code, 0)
+          const recording = yield* run("-s", "remote", "-p", "own", "video", "start")
+          assert.strictEqual(recording.code, 0, recording.err)
           assert.strictEqual((yield* run("-s", "remote", "release", "-p", "own")).code, 0)
+          // The tab stays open, and is recorded no more
+          const recorded = yield* run("-s", "remote", "-p", "own", "--json", "video", "stop")
+          assert.strictEqual(recorded.code, 0, recorded.err)
+          assertWebM(JSON.parse(recorded.out).files[0])
           assert.include((yield* run("-s", "remote", "tabs")).out, tab)
           assert.includeMembers(
             yield* inspectorTargetIds(endpoint, "stock WebKit"),

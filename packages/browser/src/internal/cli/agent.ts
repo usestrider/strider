@@ -40,6 +40,13 @@ export const examples = {
     ["strider", "-s", "shop", "-p", "main", "snapshot", "--json"],
     ["strider", "-s", "shop", "-p", "main", "screenshot"]
   ],
+  "video": [
+    ["strider", "start", "--name", "demo", "--chromium", "/usr/bin/chromium", "--ffmpeg", "/usr/bin/ffmpeg"],
+    ["strider", "-s", "demo", "page", "new", "--name", "main", "https://shop.example.com"],
+    ["strider", "-s", "demo", "-p", "main", "video", "start", "--path", "checkout.webm"],
+    ["strider", "-s", "demo", "-p", "main", "click", "role=button[name=\"Add to cart\"]"],
+    ["strider", "-s", "demo", "-p", "main", "video", "stop"]
+  ],
   "login": [
     "# APP_PASSWORD is already set in the environment.",
     ["strider", "start", "--name", "login", "--chromium", "/usr/bin/chromium", "--secret", "password=APP_PASSWORD"],
@@ -181,6 +188,14 @@ ${Object.entries(Session.exitCodes).map(([error, code]) => `| ${code} | ${error}
 
 Codes identify the outer error, not its nested reason: a LocatorError with an InvalidInput reason exits with ${Session.exitCodes.LocatorError}.
 
+## Recording a page
+
+\`video start\` records the selected page to a WebM file, and \`video stop\` finishes the file and prints its path:
+
+${example(examples.video)}
+
+Chromium and WebKit need \`--ffmpeg\` at \`start\`, with an absolute path; a Firefox that the session launched needs no flag, and an attached one cannot record. Without \`--path\`, the file goes in the session's artifacts directory, which \`stop\` deletes unless given \`--keep\`. A page has one recording at a time. Closing the page or stopping the session also finishes the file, except in Firefox, where a page that closes first leaves no video: run \`video stop\` before it closes.
+
 ## Login state and separate jobs
 
 Named secrets are read from environment variables at startup. Tools substitute \`%name%\` in supported inputs without printing the secret value.
@@ -221,7 +236,7 @@ An MCP client can run \`${
     shellCommand(examples.mcpShare[0])
   }\` serves an existing session and uses its existing capture policy. Shell commands and MCP tools can act on the same named pages.
 
-The default capture policy is \`local\`: screenshots, field text, and console text can reach the client. \`--capture strict\` on \`start\` or \`mcp --start\` denies screenshots, masks editable fields in snapshots, and omits console text from the digest; other page text is still returned. The tools report structured failures and events with each result. This guide explains CLI syntax; MCP clients use their supplied tool schemas for arguments.
+The default capture policy is \`local\`: screenshots, field text, and console text can reach the client. \`--capture strict\` on \`start\` or \`mcp --start\` denies screenshots and, unless \`--allow-video\` is given too, \`video start\`, masks editable fields in snapshots, and omits console text from the digest; other page text is still returned. The tools report structured failures and events with each result. This guide explains CLI syntax; MCP clients use their supplied tool schemas for arguments.
 
 Full CLI guide: https://usestrider.dev/docs/agents/cli
 `
