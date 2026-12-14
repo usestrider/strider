@@ -13,7 +13,8 @@
  *   read for new ones from then on.
  * - **The connection** lives while the inspector server answers: a list that can't be read ends it.
  * - **What it shows of the endpoint**, in its errors and its requests' spans, follows the diagnostics preset it
- *   connected under, whatever runs the request.
+ *   connected under, whatever runs the request. Its errors show none of an endpoint that came from a variable
+ *   (`endpointSource.ts`); its requests' spans still show that one as the preset does.
  */
 import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -27,6 +28,7 @@ import * as Stream from "effect/Stream"
 import * as Diagnostics from "../Diagnostics.ts"
 import * as Transport from "../protocol/Transport.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as EndpointSource from "./endpointSource.ts"
 import * as EndpointUrl from "./endpointUrl.ts"
 import * as Redaction from "./redaction.ts"
 import * as Envelope from "./webkitEnvelope.ts"
@@ -61,10 +63,13 @@ export const connect: (endpoint: URL, options: Options) => Effect.Effect<
   const scope = yield* Effect.scope
   const constructor = yield* Socket.WebSocketConstructor
   const preset = yield* Diagnostics.CurrentPreset
+  const variable = yield* EndpointSource.Variable
   const unanswered = (error: { readonly message: string }) =>
     new Transport.ConnectionLost({
       initiator: "remote",
-      description: `The inspector server stopped answering: ${Redaction.text(error.message, preset)}`
+      description: variable === undefined
+        ? `The inspector server stopped answering: ${Redaction.text(error.message, preset)}`
+        : `The inspector server at ${EndpointSource.named(variable)} stopped answering${EndpointSource.detail(error)}`
     })
   const http = (yield* HttpClient.HttpClient).pipe(HttpClient.filterStatusOk)
   const list = http.execute(
@@ -131,7 +136,9 @@ export const connect: (endpoint: URL, options: Options) => Effect.Effect<
   yield* list.pipe(Effect.mapError((error) =>
     new Transport.TransportError({
       reason: new Transport.ConnectFailed({
-        description: Redaction.text(`${endpoint.href} listed no pages: ${error.message}`, preset)
+        description: variable === undefined
+          ? Redaction.text(`${endpoint.href} listed no pages: ${error.message}`, preset)
+          : `${EndpointSource.named(variable)} listed no pages${EndpointSource.detail(error)}`
       })
     })
   ))

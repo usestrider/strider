@@ -387,9 +387,10 @@ export const connect: (
         for (const target of state.targets.values()) target.proxyAuth?.clear()
       })
     )
-    const failConnect = (error: Protocol.ProtocolError) =>
-      Launch.fail(new Browser.ConnectionFailed({ stage: "handshake", hint: error.message }), "connect")
-    const version = yield* BrowserCdp.getVersion().pipe(Protocol.on(root), Effect.catch(failConnect))
+    const version = yield* BrowserCdp.getVersion().pipe(
+      Protocol.on(root),
+      Effect.catch((error) => Launch.handshakeFailed(error))
+    )
     const info = new Browser.Info({
       product: version.product,
       version: version.product.split("/")[1] ?? version.product,
@@ -431,7 +432,7 @@ export const connect: (
         { type: "shared_worker" },
         { exclude: true }
       ]
-    }).pipe(Protocol.on(root), Effect.catch(failConnect))
+    }).pipe(Protocol.on(root), Effect.catch((error) => Launch.handshakeFailed(error)))
     // Targets that existed before are attached by now; from here on, new pages were created
     yield* root.drainObserved
     state.attachedAtConnect = false

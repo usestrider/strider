@@ -2,7 +2,8 @@
 /**
  * The `strider` command (CLI.md). It runs on Node, or Bun's Node compatibility, through `@effect/platform-node`, an
  * optional peer dependency that only the command needs: a program that launches a browser on Node provides it already. `__daemon` is a session's
- * daemon, which `strider start` starts; everything else is `internal/cli.ts`'s.
+ * daemon, which `strider start` starts with the socket to answer on, and `start`'s arguments on standard input, where
+ * other users can't read them; everything else is `internal/cli.ts`'s.
  *
  * @since 0.1.0
  */
@@ -32,7 +33,7 @@ if (node === undefined) {
       import("../protocol/index.ts")
     ])
     // The daemon's process ends with its session
-    daemon(argv[1] ?? "", argv.slice(2)).pipe(
+    daemon(argv[1] ?? "").pipe(
       Effect.ensuring(Effect.sync(() => process.exit(0))),
       Effect.provide(Layer.mergeAll(
         NodeServices.layer,

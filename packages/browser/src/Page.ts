@@ -1220,19 +1220,27 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    * Every Chromium screenshot first reads renderer layout metrics, including viewport captures. This adds a
    * renderer round trip and style/layout work within the existing deadline; a paused or slow renderer can
    * exhaust that deadline before capture dispatch. Interruption stops waiting and prevents later dispatch.
-   * The browser may hold this read while it processes a navigation. It does not wait for the page to load
-   * or an earlier screenshot to finish, and another navigation can still intervene before dispatch.
+   * The browser may hold this read while it processes a navigation. It does not wait for the page to load,
+   * and another navigation can still intervene before dispatch.
+   *
+   * Chromium screenshots of one page run one at a time, since Chromium applies a capture's area to the whole
+   * page while it captures. A screenshot started while another of the same page is capturing waits, within its
+   * own deadline, until Chromium answers that capture or gives up on it, even if the screenshot that started it
+   * was interrupted or timed out, or until the page's main document is replaced. Screenshots of different pages
+   * still run together.
    *
    * On Chromium and Firefox, committed main-document replacement before the native capture reply fails with
    * `CaptureInvalidated`, naming both documents, including a same-URL reload, whether the browser then answered
    * with an image or an error. Preparation belongs to the original document too. Same-document changes and
    * canceled navigations do not invalidate capture. The first received native reply keeps its result across a
-   * later replacement, even while decoding. This does not cancel the browser's pending command, restore its
-   * temporary settings, or retry. A caller may explicitly capture again. In a controlled overlap on Chromium
-   * 155.0.8059.79, an immediate second capture returned replacement-document pixels at the requested viewport
-   * dimensions. Completion and unchanged dimensions are not guaranteed for every invalidation. On a page that
-   * keeps replacing its document, most captures fail this way. Stock WebKit, subframe replacement, and hangs
-   * without a main-document commit keep the existing deadline.
+   * later replacement, even while decoding. On Chromium, once the capture was sent, the error returns only after
+   * an `omitBackground` capture's background is reset and the next screenshot of the page may start, as a
+   * screenshot that succeeds does. This does not cancel the browser's pending command or retry. A caller may
+   * explicitly capture again. In a controlled overlap on Chromium 155.0.8059.79, an immediate second capture
+   * returned replacement-document pixels at the requested viewport dimensions. Completion and unchanged
+   * dimensions are not guaranteed for every invalidation. On a page that keeps replacing its document, most
+   * captures fail this way. Stock WebKit, subframe replacement, and hangs without a main-document commit keep the
+   * existing deadline.
    *
    * **Example** (Capturing one element)
    *
@@ -2364,9 +2372,10 @@ export class CloseCanceled extends Schema.Error<CloseCanceled>("@usestrider/brow
  *
  * **Details**
  *
- * The capture is not retried. The browser's outstanding command cannot be canceled, and on Chromium its temporary
- * capture settings may remain changed. A caller may explicitly capture the replacement document, but this error
- * does not guarantee that a subsequent capture will complete. An immediate explicit replacement capture completed
+ * The capture is not retried, and the browser's outstanding command cannot be canceled. On Chromium, a capture
+ * already sent returns this error only after its transparent background, if it asked for one, is reset. A caller
+ * may explicitly capture the replacement document, but this error does not guarantee that a subsequent capture
+ * will complete. An immediate explicit replacement capture completed
  * with the expected pixels and viewport dimensions in a controlled Chromium 155.0.8059.79 overlap.
  * Stock WebKit retains its existing behavior.
  *

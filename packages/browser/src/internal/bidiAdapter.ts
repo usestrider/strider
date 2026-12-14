@@ -480,14 +480,11 @@ export const connect: (
     const on = Protocol.on(root)
 
     const failConnect = (error: Protocol.ProtocolError) =>
-      Launch.fail(
-        new Browser.ConnectionFailed({
-          stage: "handshake",
-          hint: error.message.includes("Maximum number of active sessions")
-            ? `${error.message}: Firefox allows one WebDriver BiDi session at a time, and another client holds it; a session ends with session.end, not when its connection closes, or with the browser`
-            : error.message
-        }),
-        "connect"
+      Launch.handshakeFailed(
+        error,
+        error.message.includes("Maximum number of active sessions")
+          ? ": Firefox allows one WebDriver BiDi session at a time, and another client holds it; a session ends with session.end, not when its connection closes, or with the browser"
+          : ""
       )
     let product = "WebDriver BiDi"
     let version = ""
