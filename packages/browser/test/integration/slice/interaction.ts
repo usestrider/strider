@@ -4282,7 +4282,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
-        "delivers Escape to the body when the root element has focus",
+        "delivers Escape to the root element when it has the focus",
         () =>
           Effect.scoped(Effect.gen(function*() {
             const { url } = yield* fixture(() =>
@@ -4292,7 +4292,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             yield* page.goto(url)
             yield* page.locator("html").focus()
             yield* page.locator("#panel").press("Escape")
-            assert.strictEqual(yield* page.locator("#events").readText, "BODY")
+            assert.strictEqual(yield* page.locator("#events").readText, "HTML")
           })),
         timeout
       )

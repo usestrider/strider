@@ -129,9 +129,9 @@ const fillHidden = Effect.fn("fillHidden")(function*(page: Page.Page) {
 ```
 
 `press` and `pressSequentially` fail with `WrongElement`, sending nothing, only when another element has the focus. When
-no element has it, as when the target is a plain `<div>`, which can't take it, the keys are sent and reach the
-page's `body`. For an element in a frame, the same holds in each document above it, where the frame that leads to the element
-may have the focus. To send keys to whichever element has the focus, use the page's keyboard:
+nothing specific has it, as when the target is a plain `<div>`, which can't take it, the keys are sent and go where the
+browser sends them: usually the page's `body`, or the root element (`<html>`) when it has the focus. For an element in a
+frame, the same holds in each document above it, where the frame that leads to the element may have the focus. To send keys to whichever element has the focus, use the page's keyboard:
 
 ```ts
 import { Page } from "@usestrider/browser"

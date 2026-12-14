@@ -10,8 +10,9 @@ Some calls that succeeded before, sending their input to whichever element had t
 and send nothing:
 
 - `press` and `pressSequentially` on an element that can't take the focus, or whose focus handler moves it, while
-  another element has it. With no element focused, the keys are still sent and reach the page's `body`, so
-  `press("Escape")` on a plain `<div>` works as before.
+  another element has it. With nothing specific focused, the keys are still sent, so `press("Escape")` on a
+  plain `<div>` works as before: they go where the browser sends them, usually the page's `body`, or the root element
+  (`<html>`) when it has the focus.
 - `fill` and `clear` on an element that can't keep the focus with its checks turned off, as one with
   `visibility: hidden`, an inert one, or a disabled one, or whose focus handler moves the focus elsewhere.
 

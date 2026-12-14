@@ -2084,10 +2084,11 @@ export interface Locator extends ReadonlyLocator {
    * The step that focuses it runs as a user gesture, which the page sees as user activation that may outlast it.
    * When another element then has the focus, as when this one can't take it or its focus handler moved it, the action
    * fails with `WrongElement` and sends no key, so no other field gets it. The focus may be on the element, inside it,
-   * or on the editing host or design-mode document it edits in. When no element has it, the keys are sent too, and
-   * reach the page's `body`, so `press("Escape")` works on a plain `<div>`. For an element in a frame, the same holds
-   * in each document above it, where the frame that leads to the element may have the focus. To send keys to whichever
-   * element has the focus, use `page.keyboard`.
+   * or on the editing host or design-mode document it edits in. When nothing specific has it, the keys are sent too,
+   * so `press("Escape")` works on a plain `<div>`. They go where the browser sends them: usually the page's `body`, or
+   * the root element (`<html>`) when it has the focus. For an element in a frame, the same holds in each document
+   * above it, where the frame that leads to the element may have the focus. To send keys to whichever element has the
+   * focus, use `page.keyboard`.
    *
    * **Example** (Submitting a search with Enter)
    *
@@ -2116,10 +2117,11 @@ export interface Locator extends ReadonlyLocator {
    * The step that focuses it runs as a user gesture, which the page sees as user activation that may outlast it.
    * When another element then has the focus, as when this one can't take it or its focus handler moved it, the action
    * fails with `WrongElement` and sends no key, so no other field gets it. The focus may be on the element, inside it,
-   * or on the editing host or design-mode document it edits in. When no element has it, the keys are sent too, and
-   * reach the page's `body`, so `press("Escape")` works on a plain `<div>`. For an element in a frame, the same holds
-   * in each document above it, where the frame that leads to the element may have the focus. To send keys to whichever
-   * element has the focus, use `page.keyboard`.
+   * or on the editing host or design-mode document it edits in. When nothing specific has it, the keys are sent too,
+   * so `press("Escape")` works on a plain `<div>`. They go where the browser sends them: usually the page's `body`, or
+   * the root element (`<html>`) when it has the focus. For an element in a frame, the same holds in each document
+   * above it, where the frame that leads to the element may have the focus. To send keys to whichever element has the
+   * focus, use `page.keyboard`.
    *
    * **Example** (Typing into an autocomplete)
    *
