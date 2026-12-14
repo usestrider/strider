@@ -181,6 +181,30 @@ describe("AdapterKit", () => {
         assert.deepStrictEqual(seen, ["later", "unheld", "PageReady", "held"])
       }).pipe(Effect.scoped))
 
+    it.effect("waits for facts still being delivered by an earlier flush", () =>
+      Effect.gen(function*() {
+        const entered = yield* Deferred.make<void>()
+        const resume = yield* Deferred.make<void>()
+        const seen: Array<string> = []
+        const buffer = yield* Kit.makeFactBuffer((fact) =>
+          Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Deferred.await(resume)),
+            Effect.andThen(Effect.sync(() => void seen.push(fact._tag)))
+          )
+        )
+        buffer.emit({ _tag: "PageReady", page: Kit.makeIds().navigable() })
+        const first = yield* Effect.forkChild(buffer.flush)
+        yield* Deferred.await(entered)
+        buffer.afterDelivery(Effect.sync(() => void seen.push("afterDelivery")))
+        const second = yield* Effect.forkChild(buffer.flush, { startImmediately: true })
+        yield* Effect.yieldNow
+        yield* Deferred.succeed(resume, undefined)
+        yield* Fiber.join(first)
+        yield* Fiber.join(second)
+        yield* Effect.yieldNow
+        assert.deepStrictEqual(seen, ["PageReady", "afterDelivery"])
+      }).pipe(Effect.scoped))
+
     it.effect("wakes a wait after the flush that satisfies it, with what it found", () =>
       Effect.gen(function*() {
         const { buffer, facts } = yield* recording()
