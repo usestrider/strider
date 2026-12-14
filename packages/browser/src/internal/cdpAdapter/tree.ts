@@ -267,6 +267,7 @@ export const startNavigation = (
     documentHop: undefined,
     status: undefined,
     responded: false,
+    announced: false,
     failed: undefined,
     ended: false
   }

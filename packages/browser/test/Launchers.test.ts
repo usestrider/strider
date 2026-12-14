@@ -454,6 +454,38 @@ describe("Chromium launcher", () => {
         assert.notInclude(ChromiumLauncher.argsFor({ startupWindow: true, headless: false }, "/p", "pipe"), pointer)
       }))
 
+    it.effect("leaves out its own debugging port when launching with a port and the caller's args set one", () =>
+      Effect.sync(() => {
+        for (const arg of ["--remote-debugging-port=9470", "-remote-debugging-port=9470"]) {
+          const args = ChromiumLauncher.argsFor({ startupWindow: false, args: [arg] }, "/p", "port")
+          assert.include(args, arg)
+          assert.notInclude(args, "--remote-debugging-port=0", arg)
+          assert.include(
+            ChromiumLauncher.argsFor({ startupWindow: false, args: [arg] }, "/p", "pipe"),
+            "--remote-debugging-pipe",
+            arg
+          )
+        }
+        assert.strictEqual(ChromiumLauncher.debuggingPort(["--lang=de", "-remote-debugging-port=9470"]), "9470")
+        assert.include(ChromiumLauncher.argsFor({ startupWindow: false }, "/p", "port"), "--remote-debugging-port=0")
+        assert.include(
+          ChromiumLauncher.argsFor(
+            { startupWindow: false, args: ["--remote-debugging-address=0.0.0.0"] },
+            "/p",
+            "port"
+          ),
+          "--remote-debugging-port=0"
+        )
+      }))
+
+    it.effect("reports the last debugging port switch, as Chromium reads it", () =>
+      Effect.sync(() => {
+        assert.strictEqual(
+          ChromiumLauncher.debuggingPort(["--remote-debugging-port=12345", "--remote-debugging-port=23456"]),
+          "23456"
+        )
+      }))
+
     it.effect("hides infobars in the automation and concurrent profiles, not the stock one", () =>
       Effect.sync(() => {
         for (const profile of ["automation", "concurrent"] as const) {
@@ -995,6 +1027,67 @@ describe("Firefox launcher", () => {
           )
           assert.strictEqual(FirefoxLauncher.userJs(FirefoxLauncher.profilePrefs.stock), "")
           assert.include(FirefoxLauncher.argsFor({}, "/p"), "--headless")
+        }))
+
+      it.effect("leaves out its own debugging port when the caller's args set one", () =>
+        Effect.sync(() => {
+          const forms = [
+            ["--remote-debugging-port=9470"],
+            ["-remote-debugging-port=9470"],
+            ["--remote-debugging-port", "9470"],
+            ["-remote-debugging-port", "9470"],
+            ["--remote-debugging-port"],
+            ["-remote-debugging-port"]
+          ]
+          for (const args of forms) {
+            const all = FirefoxLauncher.argsFor({ args }, "/p")
+            assert.notInclude(all, "--remote-debugging-port=0", args.join(" "))
+            assert.deepStrictEqual(all.slice(-args.length - 1, -1), args)
+          }
+          assert.deepStrictEqual(forms.map(FirefoxLauncher.debuggingPort), [
+            "9470",
+            "9470",
+            "9470",
+            "9470",
+            "9222",
+            "9222"
+          ])
+          assert.include(FirefoxLauncher.argsFor({}, "/p"), "--remote-debugging-port=0")
+          assert.include(
+            FirefoxLauncher.argsFor({ args: ["--remote-debugging-portal"] }, "/p"),
+            "--remote-debugging-port=0"
+          )
+        }))
+
+      it.effect("reports Firefox's default port for a non-numeric equals value", () =>
+        Effect.sync(() => {
+          assert.strictEqual(FirefoxLauncher.debuggingPort(["--remote-debugging-port=abc"]), "9222")
+          assert.strictEqual(FirefoxLauncher.debuggingPort(["--remote-debugging-port", "abc"]), "9222")
+          assert.strictEqual(FirefoxLauncher.debuggingPort(["--remote-debugging-port="]), "0")
+          assert.strictEqual(
+            FirefoxLauncher.debuggingPort(["--remote-debugging-port=12345", "--remote-debugging-port=23456"]),
+            "12345"
+          )
+        }))
+
+      it.effect("reports the numeric port Firefox reads beyond decimal digit strings", () =>
+        Effect.sync(() => {
+          assert.deepStrictEqual(
+            ["+12345", "1e4", "0x3039", " 12345 ", "12345.0"].map((value) =>
+              FirefoxLauncher.debuggingPort([`--remote-debugging-port=${value}`])
+            ),
+            ["12345", "10000", "12345", "12345", "12345"]
+          )
+        }))
+
+      it.effect("reports an ephemeral port for Firefox's separate empty value", () =>
+        Effect.sync(() => {
+          assert.strictEqual(FirefoxLauncher.debuggingPort(["--remote-debugging-port", ""]), "0")
+        }))
+
+      it.effect("reports Firefox's default port when an equals value starts with a minus", () =>
+        Effect.sync(() => {
+          assert.strictEqual(FirefoxLauncher.debuggingPort(["--remote-debugging-port=-0"]), "9222")
         }))
 
       it.effect("allows system access only when the launch asks for it", () =>
