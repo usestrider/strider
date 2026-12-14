@@ -11,6 +11,7 @@ import { Declaration, Ledger, Reason } from "@usestrider/browser"
 import * as McpSchema from "effect/ai/McpSchema"
 import * as Tool from "effect/ai/Tool"
 import * as Command from "effect/cli/Command"
+import * as ConfigProvider from "effect/ConfigProvider"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
@@ -424,6 +425,88 @@ describe("strider start's launch flags", () => {
       }
       const { browser } = yield* Daemon.browserOf({ ...attach, browserArgs: [], headed: false })
       assert.strictEqual(browser._tag, "Attach")
+    }))
+
+  /** The browser `start` finds for its flags, run with these environment variables. */
+  const browserIn = (env: Readonly<Record<string, string>>, ...argv: ReadonlyArray<string>) =>
+    Effect.gen(function*() {
+      const parsed = yield* startFlags(argv)
+      assert.isDefined(parsed)
+      return (yield* Daemon.browserOf(parsed!)).browser
+    }).pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))))
+
+  it.effect("reads --attach-env's endpoint from the variable, and never exports it", () =>
+    Effect.gen(function*() {
+      // Each would be written into the test, or not, had --attach given it
+      for (
+        const [endpoint, backend] of [
+          ["ws://browser.example/secret-path", "bidi"],
+          ["ws://browser.example", "bidi"],
+          ["ws://browser.example/devtools/browser/a", "chromium"],
+          ["wss://u:PW@browser.example/session?token=t", "bidi"]
+        ] as const
+      ) {
+        const browser = yield* browserIn({ REMOTE_BROWSER: endpoint }, "--attach-env", "REMOTE_BROWSER")
+        assert.strictEqual(browser._tag, "Attach")
+        assert.strictEqual(browser.backend, backend)
+        if (browser._tag === "Attach") {
+          assert.strictEqual(browser.endpoint, endpoint === "ws://browser.example" ? `${endpoint}/session` : endpoint)
+        }
+        const { endpointVariable, text } = ExportTest.render({
+          name: "shop",
+          browser,
+          secrets: {},
+          state: undefined,
+          steps: []
+        })
+        assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT")
+        assert.include(text, `Config.Redacted("BROWSER_WS_ENDPOINT")`)
+        assert.notInclude(text, "browser.example")
+        assert.notInclude(text, "secret-path")
+      }
+    }))
+
+  it.effect("refuses --attach-env with another browser, with launch flags, or with no endpoint in the variable", () =>
+    Effect.gen(function*() {
+      const env = { REMOTE_BROWSER: "ws://u:PW@browser.example/session", EMPTY: "" }
+      const refuse = Effect.fnUntraced(function*(...argv: ReadonlyArray<string>) {
+        const refused = yield* Effect.flip(browserIn(env, ...argv))
+        assert.strictEqual(refused._tag, "CommandFailed")
+        if (refused._tag !== "CommandFailed") return ""
+        assert.strictEqual(refused.error, "InvalidInput")
+        assert.notInclude(refused.message, "PW")
+        return refused.message
+      })
+      const attach = ["--attach-env", "REMOTE_BROWSER"]
+      for (
+        const other of [
+          ["--attach", "ws://127.0.0.1:9222/session"],
+          ["--chromium", "/bin/chromium"],
+          ["--firefox", "/bin/firefox"],
+          ["--webkit", "/bin/MiniBrowser"]
+        ]
+      ) {
+        assert.match(yield* refuse(...attach, ...other), /exactly one of .*--attach-env/)
+      }
+      for (const launch of ["--headed", "--browser-arg=--lang=fr"]) {
+        assert.match(yield* refuse(...attach, launch), /--headed .*--attach-env/)
+      }
+      assert.strictEqual(yield* refuse("--attach-env", "MISSING"), "--attach-env MISSING: MISSING isn't set")
+      assert.strictEqual(yield* refuse("--attach-env", "EMPTY"), "--attach-env EMPTY: EMPTY is empty")
+      // The endpoint itself, given where its variable's name belongs, isn't repeated
+      assert.include(yield* refuse("--attach-env", env.REMOTE_BROWSER), "takes the name of an environment variable")
+    }))
+
+  it.effect("forwards --attach-env's variable through MCP, not its endpoint", () =>
+    Effect.gen(function*() {
+      const plan = yield* Mcp.parse(["mcp", "--start", "--attach-env", "REMOTE_BROWSER"], 7, {
+        REMOTE_BROWSER: "ws://browser.example/session"
+      }).pipe(Effect.provide(NodeServices.layer))
+      assert.deepStrictEqual(plan, {
+        _tag: "Start",
+        session: "mcp-7",
+        start: ["start", "--name", "mcp-7", "--attach-env", "REMOTE_BROWSER", "--owner-pid", "7"]
+      })
     }))
 })
 
