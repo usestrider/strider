@@ -425,6 +425,17 @@ export const profileUserJs = (
   }`
 }
 
+/**
+ * Firefox's command line: it reads a switch with one dash or two, in any case. A launch manages the profile, which
+ * `-profile` names by its directory and `-P` by its name; Firefox reads only the first copy of `-profile`.
+ */
+export const commandLine: Launch.CommandLine = {
+  ignoreCase: true,
+  trims: false,
+  terminator: false,
+  owned: [{ switches: ["-profile", "--profile", "-P", "--P"], sets: "the profile", option: "userDataDir" }]
+}
+
 /** A profile's file, or `undefined` when it isn't there. */
 const readProfileFile = (file: string) =>
   Effect.flatMap(FileSystem.FileSystem, (fs) => fs.readFileString(file)).pipe(
@@ -512,6 +523,7 @@ const readKept = Effect.fnUntraced(function*(profile: string, prefs: Prefs, defa
 
 /** Launches Firefox and connects to its WebDriver BiDi endpoint. */
 export const launch = Effect.fnUntraced(function*(options: Options) {
+  yield* Launch.checkArgs([{ input: "args", args: options.args }], commandLine)
   const fs = yield* FileSystem.FileSystem
   const path = yield* Launch.executable(options.executablePath)
   const profile = yield* Launch.profileDirectory(options, "strider-firefox-")

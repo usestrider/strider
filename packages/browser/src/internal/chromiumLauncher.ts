@@ -125,6 +125,25 @@ export const argsFor = (options: Settings, userDataDir: string, debugging: "pipe
 ]
 
 /**
+ * Chromium's command line: it trims ASCII whitespace from each argument, reads a switch with one dash as with two,
+ * takes a switch's value only after `=`, reads only the last copy of a switch, and stops at `--`. A launch manages
+ * the profile directory.
+ */
+export const commandLine: Launch.CommandLine = {
+  ignoreCase: false,
+  trims: true,
+  terminator: true,
+  owned: [{ switches: ["--user-data-dir", "-user-data-dir"], sets: "the profile directory", option: "userDataDir" }]
+}
+
+/** Checks the caller's arguments, the launch profile's and then `args`, in the order the launch passes them. */
+const checkArgs = (options: Settings) =>
+  Launch.checkArgs([
+    { input: "profile", args: options.profileArgs },
+    { input: "args", args: options.args }
+  ], commandLine)
+
+/**
  * A launch that asks for the startup window and passes the switch that removes it, refused before the browser
  * starts: Chromium would open no window, and the launch would claim one.
  */
@@ -145,6 +164,7 @@ export const launch: (
   Browser.BrowserError,
   Scope.Scope | FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner
 > = Effect.fnUntraced(function*(options: Options) {
+  yield* checkArgs(options)
   yield* refuseConflict(options)
   const path = yield* Launch.executable(options.executablePath)
   const userDataDir = yield* Launch.profileDirectory(options, "strider-chromium-")
@@ -166,6 +186,7 @@ export const launch: (
 export const launchWithPort = Effect.fnUntraced(function*(
   options: Options & { readonly timeout?: Duration.Input | undefined }
 ) {
+  yield* checkArgs(options)
   yield* refuseConflict(options)
   const path = yield* Launch.executable(options.executablePath)
   const userDataDir = yield* Launch.profileDirectory(options, "strider-chromium-")
