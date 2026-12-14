@@ -2325,6 +2325,44 @@ export const contents = (
         timeout
       )
 
+      it.effect(
+        "keeps the URL an evaluated function's own sourceURL comment names, in a stack and a console frame",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, "<p>hi</p>"), { waitUntil: "load" })
+              const evaluate = yield* evaluator(page)
+              // Built from fixed text, so its lines and columns are the same whatever compiles this file
+              const own = (statement: string) =>
+                new Function(
+                  `return function own() {\n  ${statement}\n  //# sourceURL=https://example.com/mine.js\n}`
+                )() as () => void
+              const reason =
+                (reasonOf(yield* Effect.exit(evaluate(own("throw new Error(\"boom\")")))) as unknown as Page.PageError)
+                  .reason
+              const logged = yield* ConsoleMessage.next(page, { text: "boom" })
+              yield* evaluate(own("console.log(\"boom\")"))
+              const top = (yield* logged).stackTrace[0]
+              assert.deepStrictEqual(
+                {
+                  thrown: reason._tag === "EvaluationThrown" ? reason.exception.stack : undefined,
+                  logged: [top?.functionName, top?.url]
+                },
+                // Stock WebKit names no URL for the evaluated code's frames, in either
+                evaluationStackPositions[name]
+                  ? {
+                    thrown: Option.some("Error: boom\n    at own (https://example.com/mine.js:2:9)"),
+                    logged: ["own", Option.some("https://example.com/mine.js")]
+                  }
+                  : { thrown: Option.some("Error: boom\n    at own"), logged: ["own", Option.none()] }
+              )
+            }))
+          }),
+        timeout
+      )
+
       it.effect("preserves a user run frame, an async frame, and a last-line frame", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
