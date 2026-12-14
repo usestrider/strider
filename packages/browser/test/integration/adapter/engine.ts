@@ -3923,18 +3923,25 @@ document.getElementById("list").attachShadow({ mode: "open" }).innerHTML = '<ul>
             assert.strictEqual(invalid._tag, "InvalidSelector")
           }), timeout)
 
-        it.effect("crosses a shadow boundary after a CSS comment-open token followed by a URL token", () =>
-          Effect.gen(function*() {
-            const { call, send } = yield* open(
-              backend,
-              `<div id="host"><p></p></div>
-<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<p></p>'</script>`
-            )
-            const selector = ":is(div, <!--url([)) > p"
-            const native = yield* call("(selector) => document.querySelectorAll(selector).length", [string(selector)])
-            assert.deepStrictEqual(native, { _tag: "Value", value: { type: "number", value: 1 } })
-            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })), 2)
-          }), timeout)
+        it.effect(
+          "keeps list and shadow combinator boundaries after a CSS comment-open token followed by a URL token",
+          () =>
+            Effect.gen(function*() {
+              const { call, send } = yield* open(backend, "<main><div id=\"host\"><p></p></div></main><aside></aside>")
+              const selector = "main :is(div, <!--url([)) > p, aside"
+              const matches = () =>
+                send({ op: "count", steps: [{ _tag: "Css", selector }] }).pipe(Effect.map(count))
+              const native = yield* call("(selector) => document.querySelectorAll(selector).length", [string(selector)])
+              assert.deepStrictEqual(native, { _tag: "Value", value: { type: "number", value: 2 } })
+              const plain = yield* matches()
+              yield* call(
+                `() => { document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = "<p></p>" }`,
+                []
+              )
+              assert.deepStrictEqual([plain, yield* matches()], [2, 3])
+            }),
+          timeout
+        )
 
         it.effect("keeps a CSS URL token in a forgiving pseudo-class from changing attribute boundaries", () =>
           Effect.gen(function*() {
