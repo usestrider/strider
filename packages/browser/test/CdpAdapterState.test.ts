@@ -45,6 +45,7 @@ import * as Input from "../src/internal/input.ts"
 import * as Groups from "../src/internal/objectGroups.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as Retired from "../src/internal/retired.ts"
 import * as Serialization from "../src/internal/serialization.ts"
 import * as Request from "../src/NetworkRequest.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
@@ -353,7 +354,10 @@ describe("CdpAdapter headers of a document response", () => {
   const url = `${origin}/cookie`
 
   // A document response awaiting ExtraInfo, with its commit left to the caller.
-  const pendingDocument = Effect.fnUntraced(function*(child = false) {
+  const pendingDocument = Effect.fnUntraced(function*(
+    child = false,
+    headers: Record<string, string> = { "content-type": "text/html" }
+  ) {
     const { facts, page, state, target: parentTarget } = yield* withPage()
     const frameId = child ? "C1" : "T1"
     const frame = child ? Tree.addFrame(state, frameId, state.frames.get("T1")!, parentTarget) : undefined
@@ -389,7 +393,7 @@ describe("CdpAdapter headers of a document response", () => {
       frameId,
       requestId: "L1",
       type: "Document",
-      response: { ...landed.response, url, headers: { "content-type": "text/html" }, mimeType: "text/html" }
+      response: { ...landed.response, url, headers, mimeType: "text/html" }
     })
     const commit = () =>
       apply("Page.frameNavigated", {
@@ -461,19 +465,167 @@ describe("CdpAdapter headers of a document response", () => {
       assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
     }).pipe(Effect.scoped))
 
-  it.effect("reports a document response when its load finished before its commit", () =>
+  const finished = { requestId: "L1", timestamp: 0, encodedDataLength: 20 }
+  const reported = ["ResponseReceived", "RequestFinished", "DocumentCommitted", "NavigationEnded"]
+
+  it.effect("holds a document response whose load finished before its commit until its ExtraInfo", () =>
     Effect.gen(function*() {
       const { apply, commit, facts, state } = yield* pendingDocument()
-      apply("Network.loadingFinished", { requestId: "L1", timestamp: 0, encodedDataLength: 20 })
+      apply("Network.loadingFinished", finished)
       commit()
       yield* state.buffer.flush
-      assert.deepStrictEqual(tags(facts), [
-        "ResponseReceived",
-        "RequestFinished",
-        "DocumentCommitted",
-        "NavigationEnded"
-      ])
+      assert.deepStrictEqual(tags(facts), [])
+      apply("Network.responseReceivedExtraInfo", {
+        ...received(200, { "content-type": "text/html", "set-cookie": "flavor=oat; Path=/" }),
+        requestId: "L1"
+      })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), reported)
+      assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], "flavor=oat; Path=/")
     }).pipe(Effect.scoped))
+
+  // As macOS Chrome for Testing 155 sent them, the ExtraInfo 7 ms and 16 ms after the load's end
+  const repeated = [
+    {
+      name: "a field's three values in order",
+      field: "x-dup",
+      value: "v1, v2, v3",
+      response: { "Content-Type": "text/html", "X-DUP": "v3", "X-Dup": "v1", "x-dup": "v2" },
+      extra: {
+        headers: { "Content-Type": "text/html", "X-DUP": "v3", "X-Dup": "v1", "x-dup": "v2" },
+        headersText: "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-Dup: v1\r\nx-dup: v2\r\nX-DUP: v3\r\n\r\n"
+      }
+    },
+    {
+      name: "both Set-Cookie fields",
+      field: "set-cookie",
+      value: "a=b; Expires=Wed, 21 Oct 2037 07:28:00 GMT\nc=d",
+      response: { "Content-Type": "text/html" },
+      extra: {
+        headers: { "Content-Type": "text/html", "Set-Cookie": "a=b; Expires=Wed, 21 Oct 2037 07:28:00 GMT\nc=d" },
+        headersText:
+          "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: a=b; Expires=Wed, 21 Oct 2037 07:28:00 GMT\r\nSet-Cookie: c=d\r\n\r\n"
+      }
+    }
+  ]
+  for (const { extra, field, name, response, value } of repeated) {
+    for (const first of ["commit", "load"] as const) {
+      it.effect(`gives a document ${name} when its ExtraInfo comes after the load's end, the ${first} first`, () =>
+        Effect.gen(function*() {
+          const { apply, commit, facts, state } = yield* pendingDocument(false, response)
+          if (first === "commit") commit()
+          apply("Network.loadingFinished", finished)
+          if (first === "load") commit()
+          apply("Network.responseReceivedExtraInfo", { ...received(200, {}), ...extra, requestId: "L1" })
+          yield* state.buffer.flush
+          assert.deepStrictEqual(tags(facts), reported)
+          assert.strictEqual(responses(facts)[0]!.headers[field], value)
+        }).pipe(Effect.scoped))
+    }
+  }
+
+  // The load's end doesn't end the wait, so whatever else ends has to
+  const ends: ReadonlyArray<
+    readonly [string, (fixture: Effect.Success<ReturnType<typeof pendingDocument>>) => void]
+  > = [
+    ["frame is removed", ({ apply }) => apply("Page.frameDetached", { frameId: "C1", reason: "remove" })],
+    [
+      "session ends",
+      ({ state, target }) => Targets.ended(state, target.session, new Protocol.SessionEnded({ why: "detached" }))
+    ],
+    ["session loses events", ({ state, target }) => Targets.lost(state, target.session)],
+    [
+      "page ends",
+      ({ page, state }) => Tree.endPage(state, page, new Target.PageClosed({ by: "script" }), "test page end")
+    ],
+    ["request is evicted", ({ state }) => {
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+    }],
+    ["frame moves to another session", ({ state, target }) => {
+      const frame = state.frames.get("C1")!
+      frame.owner = { ...target, session: { ...session, key: "S3" as Protocol.SessionKey } }
+      Network.handOver(state, frame)
+    }]
+  ]
+  for (const [end, apply] of ends) {
+    it.effect(`releases a document response held past its load's end when its ${end}`, () =>
+      Effect.gen(function*() {
+        const fixture = yield* pendingDocument(true)
+        const { commit, facts, state } = fixture
+        commit()
+        fixture.apply("Network.loadingFinished", finished)
+        yield* state.buffer.flush
+        assert.deepStrictEqual(tags(facts), [])
+        apply(fixture)
+        state.buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true })
+        yield* state.buffer.flush
+        assert.deepStrictEqual(tags(facts), reported)
+        assert.strictEqual(facts.at(-1)?._tag, "UserContextAdded")
+        assert.strictEqual(state.held.size, 0)
+      }).pipe(Effect.scoped))
+  }
+
+  // Chromium sends a frame's ExtraInfo to the session the frame has then, and drops it when that session hasn't
+  // enabled `Network` yet
+  for (const first of ["commit", "load"] as const) {
+    it.effect(`reports a document response at its load's end when its request changed session, the ${first} first`, () =>
+      Effect.gen(function*() {
+        const { commit, facts, state, target } = yield* pendingDocument(true)
+        const frame = state.frames.get("C1")!
+        frame.owner = { ...target, session: { ...session, key: "S3" as Protocol.SessionKey } }
+        Network.handOver(state, frame)
+        if (first === "commit") commit()
+        Network.register(Kit.handlers<State.Event>()).apply("Network.loadingFinished", finished, {
+          state,
+          target: frame.owner,
+          received: 0
+        })
+        if (first === "load") commit()
+        yield* state.buffer.flush
+        assert.deepStrictEqual(tags(facts), reported)
+      }).pipe(Effect.scoped))
+  }
+
+  // Chromium says a redirect it serves from a prefetch has ExtraInfo, which came for the prefetch's own request. When
+  // the next hop isn't served from it, as once that site's cookies changed, the hop's own is the first to come
+  for (const first of ["ExtraInfo", "load"] as const) {
+    it.effect(`reports a document response after a prefetched redirect at its load's end, the ${first} first`, () =>
+      Effect.gen(function*() {
+        const { facts, state, target } = yield* withPage()
+        const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
+        const apply = (method: string, params: unknown) =>
+          handlers.apply(method, params, { state, target, received: 0 })
+        const document = { requestId: "L1", documentURL: url, initiator: { type: "other" }, type: "Document" }
+        apply("Page.frameStartedNavigating", {
+          frameId: "T1",
+          url,
+          loaderId: "L1",
+          navigationType: "differentDocument"
+        })
+        apply("Network.requestWillBeSent", { ...sent(`${origin}/redirect`), ...document })
+        apply("Network.requestWillBeSent", { ...sent(url, { location: "/cookie" }), ...document })
+        apply("Network.responseReceived", { ...landed, requestId: "L1", type: "Document" })
+        Tree.commit(
+          state,
+          state.frames.get("T1")!,
+          { loaderId: "L1", url, origin },
+          () => ({ _tag: "InitialBlank" }),
+          state.navigations.get("L1"),
+          "test commit"
+        )
+        const extra = () => {
+          apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "L1" })
+          apply("Network.responseReceivedExtraInfo", { ...received(200, {}), requestId: "L1" })
+        }
+        if (first === "ExtraInfo") extra()
+        apply("Network.loadingFinished", finished)
+        if (first === "load") extra()
+        yield* state.buffer.flush
+        assert.deepStrictEqual(responses(facts).map((response) => response.status), [302, 200])
+        assert.include(tags(facts), "DocumentCommitted")
+        assert.strictEqual(state.held.size, 0)
+      }).pipe(Effect.scoped))
+  }
 
   it.effect("releases a held document response when its iframe session ends", () =>
     Effect.gen(function*() {
@@ -536,24 +688,19 @@ describe("CdpAdapter headers of a document response", () => {
       assert.strictEqual(facts.at(-1)?._tag, "NavigableRemoved")
     }).pipe(Effect.scoped))
 
-  it.effect("reports a held document response before its commit when its load finishes first", () =>
+  it.effect("keeps a held document response and its commit waiting when its load finishes first", () =>
     Effect.gen(function*() {
       const { apply, facts, state } = yield* committedAhead()
-      apply("Network.loadingFinished", { requestId: "L1", timestamp: 0, encodedDataLength: 20 })
+      apply("Network.loadingFinished", finished)
       yield* state.buffer.flush
-      assert.deepStrictEqual(tags(facts), [
-        "ResponseReceived",
-        "RequestFinished",
-        "DocumentCommitted",
-        "NavigationEnded"
-      ])
-      // An ExtraInfo that comes after it still reports the hop's headers
+      assert.deepStrictEqual(tags(facts), [])
       apply("Network.responseReceivedExtraInfo", {
         ...received(200, { "content-type": "text/html", "set-cookie": "flavor=oat; Path=/" }),
         requestId: "L1"
       })
       yield* state.buffer.flush
-      assert.strictEqual(responses(facts).length, 1)
+      assert.deepStrictEqual(tags(facts), reported)
+      assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], "flavor=oat; Path=/")
       assert.isTrue(
         facts.some((fact) =>
           fact._tag === "HopHeaders" && HeaderFields.headersOf(fact.fields)["set-cookie"] === "flavor=oat; Path=/"
