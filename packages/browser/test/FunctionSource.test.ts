@@ -243,6 +243,12 @@ describe("FunctionSource.sourceUrl", () => {
       ["a deprecated line comment", "() => {\n//@ sourceURL=a.js\n}", "a.js"],
       ["a block comment", "() => { /*# sourceURL=a.js*/ }", "a.js"],
       ["a block comment's later line", "() => { /**\n * //# sourceURL=a.js\n */ }", "a.js"],
+      ["a block comment's middle", "() => { /* as # sourceURL=a.js */ }", "a.js"],
+      ["a block comment after a source map's URL", "() => { /*# sourceMappingURL=a.map # sourceURL=a.js */ }", "a.js"],
+      ["a URL that ends in a hash", "() => { /*# sourceURL=a.js# sourceURL=b.js */ }", "a.js#"],
+      ["a comment after a string", "() => { '# sourceMappingURL=a' /*# sourceURL=a.js*/ }", "a.js"],
+      ["a comment right after another", "() => { /*# sourceMappingURL=a*//*# sourceURL=a.js*/ }", "a.js"],
+      ["a comment before one with no URL", "() => { /*# sourceURL=a.js */ /*# sourceURL= */ }", "a.js"],
       ["the last of two comments", "() => {\n//# sourceURL=a.js\n//# sourceURL=b.js\n}", "b.js"],
       ["a comment before a string", "() => {\n//# sourceURL=a.js\nreturn '//# sourceURL=b.js' }", "a.js"]
     ] as const
@@ -259,6 +265,9 @@ describe("FunctionSource.sourceUrl", () => {
       ["a regular expression", "(code) => /\\/\\/# sourceURL=(.*)/.exec(code)"],
       ["a regular expression's class", "(code) => /[//# sourceURL=a]/.exec(code)"],
       ["a line comment's middle", "() => {\n// as //# sourceURL=a.js\n}"],
+      ["a source map's URL that ends in a hash", "() => { /*# sourceMappingURL=a.map# sourceURL=a.js */ }"],
+      ["a line comment's source map URL", "() => {\n//# sourceMappingURL=a.map # sourceURL=a.js\n}"],
+      ["a tab before the name", "() => { /*#\tsourceURL=a.js */ }"],
       ["a comment with no URL", "() => { /*# sourceURL=*/ }"],
       ["a source that doesn't parse", "() => {\n//# sourceURL=a.js\n"]
     ] as const
