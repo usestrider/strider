@@ -355,8 +355,26 @@ describe("strider start's launch flags", () => {
       assert.deepStrictEqual(browser, {
         _tag: "Attach",
         backend: "bidi",
-        endpoint: "ws://localhost:9222/session?token=t"
+        endpoint: "ws://localhost:9222/session?token=t",
+        supplied: "ws://localhost:9222?token=t"
       })
+    }))
+
+  it.effect("reads a fragment-bearing BiDi attachment from configuration after adding its session path", () =>
+    Effect.gen(function*() {
+      const parsed = yield* startFlags(["--attach", "ws://example.test#section"])
+      assert.isDefined(parsed)
+      const { browser } = yield* Daemon.browserOf(parsed!)
+      const { endpointVariable, text } = ExportTest.render({
+        name: "shop",
+        browser,
+        secrets: {},
+        state: undefined,
+        steps: []
+      })
+      assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT")
+      assert.notInclude(text, "example.test")
+      assert.match(text, /\/\/ Set .* path \/session/)
     }))
 
   it.effect("launches with the arguments and window it was given, and adds nothing when none were", () =>
@@ -468,6 +486,93 @@ describe("strider export test", () => {
       steps: []
     })
     assert.include(text, "NodeSocket.layerWebSocketConstructor")
+  })
+  const attached = (
+    backend: "chromium" | "bidi" | "webkit",
+    endpoint: string,
+    secrets: Readonly<Record<string, string>> = {}
+  ) =>
+    ExportTest.render({
+      name: "remote",
+      browser: { _tag: "Attach", backend, endpoint },
+      secrets,
+      state: undefined,
+      steps: []
+    })
+  const attaches = {
+    chromium: "Chromium.layerConnect",
+    bidi: "Bidi.layerConnect",
+    webkit: "WebKit.layerAttach"
+  } as const
+  for (const backend of ["chromium", "bidi", "webkit"] as const) {
+    it(`reads a ${backend} endpoint that carries a credential from configuration`, () => {
+      const { endpointVariable, text } = attached(backend, "wss://u:PW@h.example/session?token=SECRET")
+      assert.notInclude(text, "PW")
+      assert.notInclude(text, "SECRET")
+      assert.notInclude(text, "h.example")
+      assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT")
+      assert.match(text, /\/\/ Set BROWSER_WS_ENDPOINT to .*\nconst browser = /)
+      assert.include(text, `import { Config, Effect, Layer, Redacted } from "effect"`)
+      assert.include(
+        text,
+        `const browser = Layer.unwrap(Effect.gen(function*() {
+  const endpoint = yield* Config.Redacted("BROWSER_WS_ENDPOINT")
+  return ${attaches[backend]}(Redacted.value(endpoint))
+})).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor)))`
+      )
+    })
+    it(`writes a ${backend} endpoint without a credential as it was given`, () => {
+      const { endpointVariable, text } = attached(backend, "ws://127.0.0.1:9222/session")
+      assert.isUndefined(endpointVariable)
+      assert.include(
+        text,
+        `\n\nconst browser = ${
+          attaches[backend]
+        }("ws://127.0.0.1:9222/session").pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor)))`
+      )
+      assert.include(text, `import { Effect, Layer } from "effect"`)
+    })
+  }
+  it("takes any part of an endpoint but its origin and path for a credential, and one it can't read", () => {
+    for (
+      const endpoint of [
+        "wss://u:SECRET@h.example/session",
+        "wss://SECRET@h.example/session",
+        "wss://:SECRET@h.example/session",
+        "wss://h.example/session?token=SECRET",
+        "wss://h.example/session?SECRET",
+        "wss://h.example/session#SECRET",
+        // Parsed, its scheme is `u:` and the password is in its path
+        "u:SECRET@h.example",
+        "wss://u:SECRET@h.example:port/session"
+      ]
+    ) {
+      const { endpointVariable, text } = attached("bidi", endpoint)
+      assert.notInclude(text, "SECRET", endpoint)
+      assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT", endpoint)
+    }
+  })
+  for (const endpoint of ["ws://example.test/session?", "ws://example.test/session#", "ws:example.test/session"]) {
+    it(`reads ${endpoint} from configuration even when URL parsing normalizes its spelling`, () => {
+      const { endpointVariable, text } = attached("bidi", endpoint)
+      assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT")
+      assert.notInclude(text, "example.test")
+    })
+  }
+  // The session adds /session to a BiDi endpoint without a path, which Bidi.layerConnect doesn't
+  it("says a BiDi endpoint read from configuration needs the path the session connected to", () => {
+    assert.match(attached("bidi", "ws://h.example/session?token=SECRET").text, /\/\/ Set .* path \/session/)
+    assert.notMatch(attached("bidi", "ws://h.example/other?token=SECRET").text, /path \/session/)
+    assert.notMatch(attached("chromium", "ws://h.example/session?token=SECRET").text, /path \/session/)
+  })
+  it("reads the endpoint from a variable none of the session's secrets is read from", () => {
+    const { endpointVariable, text } = attached("chromium", "wss://h.example/?token=SECRET", {
+      password: "BROWSER_WS_ENDPOINT",
+      other: "BROWSER_WS_ENDPOINT_2"
+    })
+    assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT_3")
+    assert.include(text, `Config.Redacted("BROWSER_WS_ENDPOINT_3")`)
+    assert.notInclude(text, `"BROWSER_WS_ENDPOINT"`)
   })
   const tool = <K extends Tools.ToolName>(name: K, params: Tools.Params<K>, result?: string): ExportTest.Step => {
     const call: Tools.Call = Tools.call(name, params)

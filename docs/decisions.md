@@ -865,8 +865,9 @@ Proxies removing the inspector identity are rejected rather than guessed. This d
 authenticity. An attached inspector uses scoped control of its existing default context, rather than
 creating a context the inspector cannot supply. Startup state and viewport defaults are rejected in this mode;
 existing tabs remain available for explicit control, and stopping releases control without closing them. The
-supplied endpoint stays in the spec and export; the discovered socket is connection state for this startup alone,
-since Chromium's browser socket identity changes when the browser restarts. Every exported attachment supplies
+session keeps the supplied endpoint, and an exported test connects to it too, reading it from a variable when it may
+hold a credential; the discovered socket is connection state for this startup alone, since Chromium's browser socket
+identity changes when the browser restarts. Every exported attachment supplies
 its required WebSocket constructor.
 
 Shared-context tabs are listed as held pages only while explicitly controlled. Digest subscriptions in this mode
