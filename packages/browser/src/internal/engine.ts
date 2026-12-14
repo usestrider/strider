@@ -1360,6 +1360,33 @@ export function engine(render: (root: SnapNode) => string) {
     return Array.from(dom.childNodes(node))
   }
 
+  /**
+   * The flat-tree child nodes whose content a node renders: none for a textarea, whose child text is its default
+   * value, and for a closed details only its first summary, unless `hidden` asks for the content it hides too.
+   */
+  const renderedChildNodes = (node: Node, hidden = false): Array<Node> => {
+    if (node instanceof HTMLTextAreaElement) return []
+    const children = flatChildNodes(node)
+    if (hidden || !(node instanceof HTMLDetailsElement) || node.open) return children
+    const summary = children.find((child) => child instanceof Element && dom.localName(child) === "summary")
+    return summary === undefined ? [] : [summary]
+  }
+
+  /** Whether `parent`, the flat-tree parent of `child`, renders it: `renderedChildNodes`, asked from the child. */
+  const rendersChild = (parent: Element, child: Element): boolean =>
+    !(parent instanceof HTMLTextAreaElement || parent instanceof HTMLDetailsElement) ||
+    renderedChildNodes(parent).includes(child)
+
+  /**
+   * Whether a node's text runs into its neighbours': text and inline elements do, and `<br>` always separates. A
+   * `display: contents` element has no box, so it adds no boundary of its own and its children decide.
+   */
+  const runsInline = (node: Node): boolean => {
+    if (!(node instanceof Element)) return true
+    const display = getComputedStyle(node).display
+    return display === "contents" || (display === "inline" && dom.localName(node) !== "br")
+  }
+
   const flatChildElements = (element: Element): Array<Element> => {
     const out: Array<Element> = []
     for (const child of flatChildNodes(element)) {
@@ -1876,7 +1903,8 @@ export function engine(render: (root: SnapNode) => string) {
    * Whether a `display: contents` element shows what it holds. It has no box of its own, so it's judged by its
    * computed `visibility` and by its nearest flat-tree ancestor with a box: that one must not be `display: none`,
    * inside one, or skipping its content (`content-visibility: hidden`, or `auto` off screen with
-   * `contentVisibilityAuto`). With `opacityProperty`, opacity 0 hides it too: its own, a `display: contents`
+   * `contentVisibilityAuto`). Each ancestor up to that one must also render the child on the way, which a closed
+   * details does only for its first summary and a textarea for none. With `opacityProperty`, opacity 0 hides it too: its own, a `display: contents`
    * ancestor's on the way up, or that boxed ancestor's or one above it.
    */
   const contentsShown = (
@@ -1886,7 +1914,9 @@ export function engine(render: (root: SnapNode) => string) {
     const opacityProperty = options?.opacityProperty ?? false
     const own = getComputedStyle(element)
     if (own.visibility !== "visible" || (opacityProperty && own.opacity === "0")) return false
-    for (let current = flatParent(element); current !== null; current = flatParent(current)) {
+    let child = element
+    for (let current = flatParent(element); current !== null; child = current, current = flatParent(current)) {
+      if (!rendersChild(current, child)) return false
       const style = getComputedStyle(current)
       if (style.display === "contents") {
         if (opacityProperty && style.opacity === "0") return false
@@ -2279,20 +2309,17 @@ export function engine(render: (root: SnapNode) => string) {
       // Content on the element itself replaces its children.
       content += own
     } else {
-      for (const node of flatChildNodes(element)) {
+      for (const node of renderedChildNodes(element, child.includeHidden || child.hiddenReference)) {
         if (node instanceof Element && SKIPPED.has(dom.localName(node))) continue
         const name = nameOfNode(node, child)
-        // Only an inline child runs into its neighbours; <br> always separates.
-        const inline = !(node instanceof Element) ||
-          (getComputedStyle(node).display === "inline" && dom.localName(node) !== "br")
-        content += inline ? name : ` ${name} `
+        content += runsInline(node) ? name : ` ${name} `
       }
       // Elements it owns through aria-owns follow its children
       for (const owned of (dom.getAttribute(element, "aria-owns") ?? "").split(ID_SEPARATOR)) {
         const target = owned === "" ? null : byId(element, owned)
         if (target === null) continue
         const name = nameOfElement(target, child)
-        content += getComputedStyle(target).display === "inline" ? name : ` ${name} `
+        content += runsInline(target) ? name : ` ${name} `
       }
     }
     return content + (cssContent(element, "::after") ?? "")
@@ -5039,6 +5066,8 @@ export function engine(render: (root: SnapNode) => string) {
 
   const clearTreeCaches = (): void => {
     rawText.clear()
+    shownText.clear()
+    shownTextOf.clear()
     roleCache.clear()
     nameCache.clear()
     hiddenNameCache.clear()
@@ -5069,13 +5098,13 @@ export function engine(render: (root: SnapNode) => string) {
         ...(namesFromFields.has(element) ? { fieldContent: true } : {})
       }
     }
-    const text = textOf(element)
-    if (text !== "") {
+    const own = renderedTextOf(element, false)
+    if (own.text !== "") {
       return {
         _tag: "Inferred",
-        value: clip(text),
+        value: clip(own.text),
         from: "text",
-        ...(textContainsField(element) ? { fieldContent: true } : {})
+        ...(own.field ? { fieldContent: true } : {})
       }
     }
     const title = collapse(dom.getAttribute(element, "title") ?? "")
@@ -5096,13 +5125,13 @@ export function engine(render: (root: SnapNode) => string) {
       }
     }
     const previous = dom.previousElementSibling(element)
-    const nearby = previous === null ? "" : textOf(previous)
-    if (nearby !== "" && nearby.length <= 40) {
+    const nearby = previous === null ? null : renderedTextOf(previous, true)
+    if (nearby !== null && nearby.text !== "" && nearby.text.length <= 40) {
       return {
         _tag: "Inferred",
-        value: nearby,
+        value: nearby.text,
         from: "nearbyLabel",
-        ...(previous !== null && textContainsField(previous) ? { fieldContent: true } : {})
+        ...(nearby.field ? { fieldContent: true } : {})
       }
     }
     return { _tag: "None" }
@@ -5118,24 +5147,31 @@ export function engine(render: (root: SnapNode) => string) {
     frame: false
   })
 
-  /** The nodes under `parent`: text runs merged, elements without a role giving theirs to the parent. */
-  const childrenOf = (parent: Node, level: number, walk: Walk): Array<SnapNode> => {
-    const out: Array<SnapNode> = []
-    let pending = ""
-    const flush = () => {
-      const text = collapse(pending.replace(/[\u200b\u00ad]/g, ""))
-      pending = ""
-      if (text !== "") out.push(textNode(text))
-    }
-    const visit = (node: Node, textShown: boolean, owned = false) => {
+  /** What a rendered-text walk does with what it reads. */
+  interface TextReader {
+    /** Adds text the walk reads: a text node's, or `node`'s pseudo-element content. */
+    readonly text: (value: string, node: Node) => void
+    /** Whether the walk enters an element, `owned` when an owner reaches it through `aria-owns`. */
+    readonly enters: (element: Element, owned: boolean) => boolean
+    /** Reads a shown element as a node of its own, returning `true` when it does, so its content isn't text here. */
+    readonly node: (element: Element) => boolean
+    /** The elements an element owns through `aria-owns`, read after its children. */
+    readonly owns: (element: Element) => Iterable<Element>
+  }
+
+  /**
+   * Walks what a page renders as text, as a snapshot reads it: elements outside the accessibility tree add nothing,
+   * only rendered children are read, `::before` and `::after` content counts, and an element that doesn't run inline
+   * is separated from its neighbours by spaces. `visit` reads a node itself; `contents` reads a node's content.
+   */
+  const renderedTextWalk = (reader: TextReader) => {
+    const visit = (node: Node, textShown: boolean, owned = false): void => {
       if (dom.nodeType(node) === 3) {
-        if (textShown) pending += dom.textContent(node) ?? ""
+        if (textShown) reader.text(dom.textContent(node) ?? "", node)
         return
       }
       if (!(node instanceof Element) || SKIPPED.has(dom.localName(node)) || drawn(node)) return
-      // An owned element appears under its owner instead of where it is
-      if ((!owned && walk.owned.has(node)) || walk.visited.has(node)) return
-      walk.visited.add(node)
+      if (!reader.enters(node, owned)) return
       const present = presence(node)
       if (present === "absent") return
       if (present === "inert") {
@@ -5146,30 +5182,91 @@ export function engine(render: (root: SnapNode) => string) {
         return
       }
       const shown = present === "shown"
-      const made = shown ? elementNode(node, level, walk) : null
-      if (made === null) {
-        if (shown) pending += cssContent(node, "::before") ?? ""
-        for (const child of flatChildNodes(node)) visit(child, shown)
-        if (shown) pending += cssContent(node, "::after") ?? ""
-        visitOwned(node)
-        return
-      }
-      flush()
-      out.push(made)
+      if (shown && reader.node(node)) return
+      // As in a name, only an inline element's text runs into its neighbours'
+      const separator = runsInline(node) ? "" : " "
+      reader.text(separator, node)
+      if (shown) reader.text(cssContent(node, "::before") ?? "", node)
+      for (const child of renderedChildNodes(node)) visit(child, shown)
+      if (shown) reader.text(cssContent(node, "::after") ?? "", node)
+      visitOwned(node)
+      reader.text(separator, node)
     }
     // The elements an element owns through aria-owns follow its children, unless where they are hides them
     const visitOwned = (owner: Element) => {
-      for (const owned of walk.owns.get(owner) ?? []) {
+      for (const owned of reader.owns(owner)) {
         if (!hiddenFromAccessibility(owned)) visit(owned, true, true)
       }
     }
-    // Pseudo-element content is part of the text, as it is of a name
-    if (parent instanceof Element) pending += cssContent(parent, "::before") ?? ""
-    for (const child of flatChildNodes(parent)) visit(child, true)
-    if (parent instanceof Element) {
-      pending += cssContent(parent, "::after") ?? ""
-      visitOwned(parent)
+    const contents = (parent: Node): void => {
+      // Pseudo-element content is part of the text, as it is of a name
+      if (parent instanceof Element) reader.text(cssContent(parent, "::before") ?? "", parent)
+      for (const child of renderedChildNodes(parent)) visit(child, true)
+      if (parent instanceof Element) {
+        reader.text(cssContent(parent, "::after") ?? "", parent)
+        visitOwned(parent)
+      }
     }
+    return { visit, contents }
+  }
+
+  const shownText = new Map<Element, { readonly text: string; readonly field: boolean }>()
+  const shownTextOf = new Map<Element, { readonly text: string; readonly field: boolean }>()
+  /**
+   * The text a snapshot reads in an element, whitespace collapsed, for a name it infers: its content, or with
+   * `itself` the element as a whole, which gives nothing when it isn't rendered. `field` says whether text a field
+   * holds contributes to it.
+   */
+  const renderedTextOf = (element: Element, itself: boolean): { readonly text: string; readonly field: boolean } => {
+    const cache = itself ? shownTextOf : shownText
+    const cached = cache.get(element)
+    if (cached !== undefined) return cached
+    let text = ""
+    let field = false
+    const walk = renderedTextWalk({
+      text: (value, node) => {
+        text += value
+        if (!field && value.trim() !== "" && inField(node)) field = true
+      },
+      enters: () => true,
+      node: () => false,
+      owns: () => []
+    })
+    if (itself) walk.visit(element, true)
+    else walk.contents(element)
+    const read = { text: collapse(text.replace(/[\u200b\u00ad]/g, "")), field }
+    cache.set(element, read)
+    return read
+  }
+
+  /** The nodes under `parent`: text runs merged, elements without a role giving theirs to the parent. */
+  const childrenOf = (parent: Node, level: number, walk: Walk): Array<SnapNode> => {
+    const out: Array<SnapNode> = []
+    let pending = ""
+    const flush = () => {
+      const text = collapse(pending.replace(/[\u200b\u00ad]/g, ""))
+      pending = ""
+      if (text !== "") out.push(textNode(text))
+    }
+    renderedTextWalk({
+      text: (value) => {
+        pending += value
+      },
+      // An owned element appears under its owner instead of where it is
+      enters: (element, owned) => {
+        if ((!owned && walk.owned.has(element)) || walk.visited.has(element)) return false
+        walk.visited.add(element)
+        return true
+      },
+      node: (element) => {
+        const made = elementNode(element, level, walk)
+        if (made === null) return false
+        flush()
+        out.push(made)
+        return true
+      },
+      owns: (owner) => walk.owns.get(owner) ?? []
+    }).contents(parent)
     flush()
     return out
   }
@@ -5200,13 +5297,13 @@ export function engine(render: (root: SnapNode) => string) {
     // An aria-owns cycle reads as no text
     walk.texts.set(element, false)
     const holds = showsText(cssContent(element, "::before")) || showsText(cssContent(element, "::after")) ||
-      flatChildNodes(element).some((child) => textIn(child, true, walk, false)) ||
+      renderedChildNodes(element).some((child) => textIn(child, true, walk, false)) ||
       (walk.owns.get(element) ?? []).some((owned) => !hiddenFromAccessibility(owned) && textIn(owned, true, walk, true))
     walk.texts.set(element, holds)
     return holds
   }
 
-  /** Whether a node adds text to its parent's in the snapshot, read as `childrenOf` reads it. */
+  /** Whether a node adds text to its parent's in the snapshot: only rendered children count, as in `childrenOf`. */
   const textIn = (node: Node, textShown: boolean, walk: Walk, owned: boolean): boolean => {
     if (dom.nodeType(node) === 3) return textShown && showsText(dom.textContent(node))
     if (!(node instanceof Element) || SKIPPED.has(dom.localName(node)) || drawn(node)) return false
@@ -5214,7 +5311,7 @@ export function engine(render: (root: SnapNode) => string) {
     const present = presence(node)
     if (present === "absent" || present === "inert") return false
     if (present === "hidden") {
-      return flatChildNodes(node).some((child) => textIn(child, false, walk, false)) ||
+      return renderedChildNodes(node).some((child) => textIn(child, false, walk, false)) ||
         (walk.owns.get(node) ?? []).some((child) => !hiddenFromAccessibility(child) && textIn(child, true, walk, true))
     }
     return !isNode(node, walk) && holdsText(node, walk)
@@ -5949,6 +6046,8 @@ export function engine(render: (root: SnapNode) => string) {
       const message = validationMessageOf(element)
       if (message === null) return
       rawText.clear()
+      shownText.clear()
+      shownTextOf.clear()
       roleCache.clear()
       nameCache.clear()
       hiddenNameCache.clear()
