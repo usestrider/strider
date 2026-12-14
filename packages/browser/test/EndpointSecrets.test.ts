@@ -23,6 +23,7 @@ import * as Diagnostics from "../src/Diagnostics.ts"
 import * as Firefox from "../src/firefox/Firefox.ts"
 import * as Attach from "../src/internal/cli/attach.ts"
 import * as Connect from "../src/internal/connect.ts"
+import * as EndpointSource from "../src/internal/endpointSource.ts"
 import * as ProxyHttpClient from "../src/internal/proxyHttpClient.ts"
 import * as Redaction from "../src/internal/redaction.ts"
 import * as Envelope from "../src/internal/webkitEnvelope.ts"
@@ -533,4 +534,130 @@ describe("Transport.webSocket", () => {
         shows((yield* transport.closed).message, preset)
       }))
   }
+})
+
+/** A credential can be in an endpoint's path, which neither preset hides, so one from a variable isn't shown at all. */
+describe("an endpoint that came from a variable", () => {
+  const at = (scheme: string, host = "127.7.7.7:1") => `${scheme}://${host}/PATH-SECRET?token=${token}`
+  const assertNamed = (shown: string) => {
+    for (const part of ["127.7.7.7", "PATH-SECRET", token]) assert.notInclude(shown, part)
+    assert.include(shown, "the endpoint in REMOTE_BROWSER")
+  }
+  const fromVariable = Effect.provideService(EndpointSource.Variable, "REMOTE_BROWSER")
+
+  for (const preset of ["strict", "local"] as const) {
+    for (const [name, connect] of sockets) {
+      it.effect(`is named by ${name}'s refused WebSocket under "${preset}"`, () =>
+        Effect.gen(function*() {
+          const { shown, urls } = yield* failing(connect(at("ws")), preset).pipe(fromVariable)
+          assert.deepStrictEqual(urls, [at("ws")])
+          assertNamed(shown)
+        }))
+    }
+    for (const [name, connect] of lookups) {
+      it.live(`is named by ${name}'s failed request under "${preset}"`, () =>
+        Effect.gen(function*() {
+          const { shown } = yield* failing(connect(at("http")), preset).pipe(fromVariable)
+          assertNamed(shown)
+        }))
+    }
+    for (const [name, connect] of [...sockets, ["WebKit.layerAttach", WebKit.layerAttach] as const]) {
+      it.effect(`is named by ${name} when it doesn't parse or has another scheme under "${preset}"`, () =>
+        Effect.gen(function*() {
+          for (const endpoint of [at("ws", "127.7.7.7:port"), `${token}://127.7.7.7/PATH-SECRET`]) {
+            const { shown } = yield* failing(connect(endpoint), preset).pipe(fromVariable)
+            assertNamed(shown)
+            assert.notInclude(shown, token.toLowerCase())
+          }
+        }))
+    }
+    it.live(`is named by the CLI's failed probe under "${preset}", with the error's code or the status`, () =>
+      Effect.gen(function*() {
+        const probe = (fetch: typeof globalThis.fetch) =>
+          Attach.detect(at("http")).pipe(
+            fromVariable,
+            Effect.provide(FetchHttpClient.layer),
+            Effect.provideService(FetchHttpClient.Fetch, fetch),
+            Diagnostics.withPreset(preset),
+            Effect.flip
+          )
+        const refused = yield* probe((input) =>
+          Promise.reject(
+            new TypeError(`fetch failed for ${String(input)}`, {
+              cause: Object.assign(new Error(`connect ${String(input)}`), { code: "ECONNREFUSED" })
+            })
+          )
+        )
+        assertNamed(refused.message)
+        assert.include(refused.message, "(ECONNREFUSED)")
+        const missing = yield* probe(() => Promise.resolve(new Response("", { status: 404 })))
+        assertNamed(missing.message)
+        assert.include(missing.message, "status 404")
+        const unreadable = yield* probe((input) =>
+          Promise.reject(Object.defineProperty(new Error(String(input)), "cause", {
+            get: () => {
+              throw new Error(String(input))
+            }
+          }))
+        )
+        assertNamed(unreadable.message)
+      }))
+  }
+
+  it.effect("isn't in what a lost WebSocket, a failed send, or a server's close reason says", () =>
+    Effect.gen(function*() {
+      const url = at("ws")
+      const opened = Effect.fnUntraced(function*() {
+        const listeners: Array<{ readonly type: string; readonly run: (event: Socket.WebSocketEvent) => void }> = []
+        const transport = yield* Transport.webSocket(url).pipe(
+          Effect.provideService(Socket.WebSocketConstructor, () => ({
+            readyState: 1,
+            addEventListener: (type, run) => void listeners.push({ type, run }),
+            removeEventListener: () => {},
+            close: () => {},
+            send: () => {
+              throw Object.assign(new Error(`Can't send to ${url}`), { code: "EPIPE" })
+            }
+          })),
+          fromVariable
+        )
+        const emit = (type: string, event: object) => {
+          for (const each of listeners) if (each.type === type) each.run(event as Socket.WebSocketEvent)
+        }
+        return { emit, transport }
+      })
+      const errored = yield* opened()
+      errored.emit("error", { message: `${url} went away` })
+      const closed = yield* opened()
+      closed.emit("close", { code: 1008, reason: `${url} expired` })
+      const sent = yield* opened()
+      const failure = yield* Effect.flip(sent.transport.send("{}"))
+      const lost = [errored, closed, sent].map(({ transport }) => transport.closed)
+      const messages = [failure.message, ...(yield* Effect.all(lost)).map((reason) => reason.message)]
+      for (const message of messages) {
+        for (const part of ["127.7.7.7", "PATH-SECRET", token]) assert.notInclude(message, part)
+      }
+      assert.include(messages[0], "(EPIPE)")
+      assert.include(messages[2], "code 1008")
+    }))
+
+  it.live("is named when stock WebKit's list stops answering", () =>
+    Effect.gen(function*() {
+      let requests = 0
+      const reason = yield* Effect.gen(function*() {
+        const transport = yield* Connect.webkitInspector(at("http"), undefined)
+        yield* transport.send(WebKitWire.encode(1, Envelope.enable.method, undefined, undefined))
+        return yield* transport.closed
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(FetchHttpClient.layer),
+        Effect.provideService(FetchHttpClient.Fetch, (input) =>
+          ++requests <= 2
+            ? Promise.resolve(new Response(""))
+            : Promise.reject(new TypeError(`No answer from ${String(input)}`))),
+        Effect.provideService(Socket.WebSocketConstructor, refusing([])),
+        fromVariable
+      )
+      assertNamed(reason.message)
+    }))
 })

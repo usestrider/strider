@@ -459,6 +459,7 @@ describe("strider start's launch flags", () => {
         assert.strictEqual(browser.backend, backend)
         if (browser._tag === "Attach") {
           assert.strictEqual(browser.endpoint, endpoint === "ws://browser.example" ? `${endpoint}/session` : endpoint)
+          assert.strictEqual(browser.variable, "REMOTE_BROWSER")
         }
         const { endpointVariable, text } = ExportTest.render({
           name: "shop",

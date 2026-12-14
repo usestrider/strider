@@ -210,10 +210,60 @@ describe("session files", () => {
       assert.notStrictEqual(result.status, 0)
       assert.include(result.stderr, "Cannot detect attachment backend")
       assert.notInclude(result.stderr, "private-route")
+      assert.notInclude(result.stderr, "127.0.0.1")
+      assert.include(result.stderr, "the endpoint in REMOTE_BROWSER")
     } finally {
       fs.rmSync(temporary, { recursive: true, force: true })
     }
   })
+
+  it(
+    "keeps the WebSocket a variable-sourced endpoint resolved to out of a failed connection's diagnostic",
+    async () => {
+      const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "strider-files-"))
+      const asked: Array<string | undefined> = []
+      const server = http.createServer((request, response) => {
+        asked.push(request.url)
+        const { port } = server.address() as net.AddressInfo
+        response.end(JSON.stringify({
+          Browser: "Chrome/155",
+          "Protocol-Version": "1.3",
+          webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/private-id`
+        }))
+      })
+      server.on("upgrade", (request, socket) => {
+        asked.push(request.url)
+        socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
+      })
+      try {
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+        const { port } = server.address() as net.AddressInfo
+        const { XDG_RUNTIME_DIR: _, ...inherited } = process.env
+        const child = spawn(process.execPath, [bin, "start", "--name", "remote", "--attach-env", "REMOTE_BROWSER"], {
+          stdio: ["ignore", "ignore", "pipe"],
+          timeout: 20_000,
+          env: {
+            ...inherited,
+            NO_COLOR: "1",
+            no_proxy: "127.0.0.1",
+            XDG_RUNTIME_DIR: temporary,
+            XDG_STATE_HOME: temporary,
+            REMOTE_BROWSER: `http://127.0.0.1:${port}/private-route`
+          }
+        })
+        let stderr = ""
+        child.stderr.on("data", (data) => void (stderr += String(data)))
+        await new Promise((resolve) => child.once("close", resolve))
+        assert.deepStrictEqual(asked, ["/private-route/json/version", "/devtools/browser/private-id"])
+        assert.include(stderr, "the endpoint in REMOTE_BROWSER")
+        for (const part of ["private-route", "private-id", "127.0.0.1", String(port)]) assert.notInclude(stderr, part)
+      } finally {
+        server.close()
+        fs.rmSync(temporary, { recursive: true, force: true })
+      }
+    },
+    30_000
+  )
 
   const credentials = ["user-secret", "password-secret", "query-secret", "fragment-secret"]
   const attachCases = [
@@ -253,7 +303,8 @@ describe("session files", () => {
         assert.notInclude(command, part)
         assert.notInclude(daemon, part)
       }
-      for (const part of credentials) assert.notInclude(stderr, part)
+      for (const part of [...credentials, "127.0.0.1", String(port)]) assert.notInclude(stderr, part)
+      assert.include(stderr, "the endpoint in REMOTE_BROWSER")
     },
     30_000
   )

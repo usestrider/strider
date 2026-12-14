@@ -8,4 +8,6 @@ Add `--attach-env VARIABLE` to `strider start` and `strider mcp --start`. It att
 strider mcp --start --attach-env REMOTE_BROWSER
 ```
 
-A variable that is unset or empty fails with `InvalidInput`, and so does `--attach-env` with another browser flag, `--attach`, `--browser-arg`, or `--headed`. `strider export test` never writes an endpoint that came from a variable into the test, which reads it from `BROWSER_WS_ENDPOINT`.
+A variable that is unset or empty fails with `InvalidInput`, and so does `--attach-env` with another browser flag, `--attach`, `--browser-arg`, or `--headed`. `strider export test` never writes an endpoint that came from a variable into the test, which reads it from `BROWSER_WS_ENDPOINT`, or from `BROWSER_WS_ENDPOINT_2` and so on when one of the session's secrets is read from that variable.
+
+What the session prints shows no part of that endpoint, its path included: the ready line and a failed connection name the variable, as `the endpoint in REMOTE_BROWSER`, with an error's code or a response's status where there is one.

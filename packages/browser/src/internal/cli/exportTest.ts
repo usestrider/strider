@@ -152,8 +152,8 @@ export type Browser =
     readonly endpoint: string
     /** The endpoint as `--attach` gave it, when the session connects to another: a BiDi one it added `/session` to. */
     readonly supplied?: string | undefined
-    /** `true` when `--attach-env` named a variable that held the endpoint, so no file may hold any of it. */
-    readonly fromVariable?: true | undefined
+    /** The variable that held the endpoint, when `--attach-env` named one: nothing written or printed may hold it. */
+    readonly variable?: string | undefined
   }
 
 const quote = (text: string) => JSON.stringify(text)
@@ -730,7 +730,7 @@ export const render = (options: {
     : { module: "bidi", name: "Bidi" }
   const attachedTo = options.browser._tag === "Attach" ? options.browser : undefined
   const endpointVariable = attachedTo === undefined ||
-      (attachedTo.fromVariable !== true && isPublic(attachedTo.supplied ?? attachedTo.endpoint))
+      (attachedTo.variable === undefined && isPublic(attachedTo.supplied ?? attachedTo.endpoint))
     ? undefined
     : endpointVariableOf(options.secrets)
   if (endpointVariable !== undefined) used.add("Config").add("Redacted")

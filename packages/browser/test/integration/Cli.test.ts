@@ -2586,6 +2586,8 @@ describe("strider", () => {
           const log = path.join(env.XDG_RUNTIME_DIR, "strider", "private", "daemon.log")
           assert.notInclude(fs.readFileSync(log, "utf8"), socket.pathname)
           assert.notInclude(started.out + started.err, socket.pathname)
+          assert.include(started.out, "attached to the endpoint in REMOTE_BROWSER")
+          assert.notInclude(started.out + started.err, socket.host)
         } finally {
           yield* run("-s", "private", "stop")
         }

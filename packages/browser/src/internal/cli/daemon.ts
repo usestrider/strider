@@ -60,6 +60,7 @@ import type * as SocketConnector from "../../protocol/SocketConnector.ts"
 import * as StorageState from "../../StorageState.ts"
 import type * as UserContext from "../../UserContext.ts"
 import * as WebKit from "../../webkit/WebKit.ts"
+import * as EndpointSource from "../endpointSource.ts"
 import * as EndpointUrl from "../endpointUrl.ts"
 import * as Handles from "../handles.ts"
 import * as OperationImpl from "../operation.ts"
@@ -1548,29 +1549,25 @@ const endpointIn = (variable: string) =>
 
 /**
  * The browser of an endpoint, its backend read from the endpoint: HTTP is detected with a request, and a WebSocket is
- * Chromium's when its path says so, and WebDriver BiDi's otherwise.
+ * Chromium's when its path says so, and WebDriver BiDi's otherwise. The browser keeps the variable the endpoint came
+ * from, if it came from one, which is named wherever the endpoint would be shown.
  */
-const attachedTo = (
-  endpoint: string
-): Effect.Effect<
-  {
-    readonly browser: Extract<ExportTest.Browser, { readonly _tag: "Attach" }>
-    readonly connectionEndpoint: string | undefined
-  },
-  CommandFailed
-> =>
-  /^https?:/.test(endpoint)
-    ? Attach.detect(endpoint).pipe(
+const attachedTo = Effect.fnUntraced(function*(endpoint: string, variable?: string) {
+  const source = variable === undefined ? {} : { variable }
+  if (/^https?:/.test(endpoint)) {
+    const { browser, connectionEndpoint } = yield* Attach.detect(endpoint).pipe(
       Effect.provide(ProxyHttpClient.layer),
       Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+      Effect.provideService(EndpointSource.Variable, variable),
       Effect.mapError((error) => new CommandFailed({ error: "InvalidInput", message: error.message }))
     )
-    : Effect.succeed({
-      browser: /\/devtools\//.test(endpoint)
-        ? { _tag: "Attach", backend: "chromium", endpoint }
-        : { _tag: "Attach", backend: "bidi", ...bidiEndpoint(endpoint) },
-      connectionEndpoint: undefined
-    })
+    return { browser: { ...browser, ...source }, connectionEndpoint }
+  }
+  const browser = /\/devtools\//.test(endpoint)
+    ? { _tag: "Attach", backend: "chromium", endpoint, ...source } as const
+    : { _tag: "Attach", backend: "bidi", ...bidiEndpoint(endpoint), ...source } as const
+  return { browser, connectionEndpoint: undefined }
+})
 
 /** The browser a start names: exactly one. */
 export const browserOf = Effect.fnUntraced(function*(flags: {
@@ -1627,8 +1624,7 @@ export const browserOf = Effect.fnUntraced(function*(flags: {
     )
   }
   if (named._tag === "Attach") return yield* attachedTo(named.endpoint)
-  const { browser, connectionEndpoint } = yield* attachedTo(yield* endpointIn(named.variable))
-  return { browser: { ...browser, fromVariable: true } as const, connectionEndpoint }
+  return yield* attachedTo(yield* endpointIn(named.variable), named.variable)
 })
 
 const layerOf = (
@@ -1925,6 +1921,7 @@ const serve = Effect.fnUntraced(
     const ledger = yield* Layer.buildWithScope(Ledger.layer(Session.ledgerRoot(process.env, os.homedir())), scope)
     const services = yield* Layer.buildWithScope(layerOf(browser, userDataDir, connectionEndpoint), scope).pipe(
       Effect.provideContext(ledger),
+      Effect.provideService(EndpointSource.Variable, browser._tag === "Attach" ? browser.variable : undefined),
       Effect.mapError(failedWith)
     )
     const instance = Context.get(services, Browser.Browser)
@@ -2033,7 +2030,11 @@ const serve = Effect.fnUntraced(
     }).pipe(Effect.forkScoped)
     const where = browser._tag === "Launch"
       ? `at ${browser.executablePath}`
-      : `attached to ${Redaction.endpoint(browser.endpoint, yield* Diagnostics.CurrentPreset)}`
+      : `attached to ${
+        browser.variable === undefined
+          ? Redaction.endpoint(browser.endpoint, yield* Diagnostics.CurrentPreset)
+          : EndpointSource.named(browser.variable)
+      }`
     const launched = launchSpec(browser)
     yield* ready(
       yield* Announce,

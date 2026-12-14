@@ -313,7 +313,8 @@ mail at https://mail.example.com/inbox, controlled until strider release -p mail
 `--attach-env` takes the name of an environment variable that holds the endpoint. Use it for an endpoint with a
 username, a password, or a token, such as a [hosted browser's](/docs/pages/attaching#a-hosted-browser): other users of
 the machine can read a command's arguments while it runs, and [`strider mcp --start`](#mcp) runs for as long as it
-serves. With the endpoint in `REMOTE_BROWSER`:
+serves. What the session prints names the variable, and shows no part of the endpoint. With the endpoint in
+`REMOTE_BROWSER`:
 
 ```sh
 strider start --name hosted --attach-env REMOTE_BROWSER
