@@ -228,6 +228,9 @@ export const capabilities = (
       entry("cookies", "supported"),
       entry("permissions", "supported"),
       entry("permissions.anyOrigin", "supported"),
+      entry("permissions.localNetwork", "supported", [
+        "local-network-access grants local-network and loopback-network too, which Chromium checks a request to a private or loopback address against"
+      ]),
       entry("interception.responseBody", "supported"),
       entry("interception.responseFulfill", "supported"),
       entry("interception.fulfillCharset", "supported"),
@@ -384,9 +387,10 @@ export const connect: (
         for (const target of state.targets.values()) target.proxyAuth?.clear()
       })
     )
-    const failConnect = (error: Protocol.ProtocolError) =>
-      Launch.fail(new Browser.ConnectionFailed({ stage: "handshake", hint: error.message }), "connect")
-    const version = yield* BrowserCdp.getVersion().pipe(Protocol.on(root), Effect.catch(failConnect))
+    const version = yield* BrowserCdp.getVersion().pipe(
+      Protocol.on(root),
+      Effect.catch((error) => Launch.handshakeFailed(error))
+    )
     const info = new Browser.Info({
       product: version.product,
       version: version.product.split("/")[1] ?? version.product,
@@ -428,7 +432,7 @@ export const connect: (
         { type: "shared_worker" },
         { exclude: true }
       ]
-    }).pipe(Protocol.on(root), Effect.catch(failConnect))
+    }).pipe(Protocol.on(root), Effect.catch((error) => Launch.handshakeFailed(error)))
     // Targets that existed before are attached by now; from here on, new pages were created
     yield* root.drainObserved
     state.attachedAtConnect = false
@@ -506,6 +510,7 @@ export const connect: (
       setCookies: (context, list) => Storage.setCookies(state, context, list),
       deleteCookies: (context, list) => Storage.setCookies(state, context, Adapter.expired(list)),
       clearCookies: (context) => Storage.clearCookies(state, context),
+      permissionNames: Storage.permissionNames,
       grantPermissions: (context, origin, permissions, setting) =>
         Storage.grantPermissions(state, context, origin, permissions, setting),
       resetPermissions: (context) => Storage.resetPermissions(state, context),

@@ -238,7 +238,14 @@ export const connect = (
         page.document = ids.document()
         page.url = url
         yield* emit(
-          { _tag: "NavigationStarted", navigation, navigable: page.id, url: Urls.reported(url), initiatedAs },
+          {
+            _tag: "NavigationStarted",
+            navigation,
+            navigable: page.id,
+            url: Urls.reported(url),
+            initiatedAs,
+            sameDocument: false
+          },
           {
             _tag: "DocumentCommitted",
             document: page.document,
@@ -497,6 +504,7 @@ export const connect = (
           )
         }),
       clearCookies: (context) => Effect.sync(() => void cookies.delete(context)),
+      permissionNames: (name) => [name],
       grantPermissions: () => Effect.void,
       resetPermissions: () => Effect.void,
       responseBody: () => Effect.succeed(new Uint8Array()),

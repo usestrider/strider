@@ -20,6 +20,7 @@ import { declarations } from "./declarations.ts"
 import { events } from "./events.ts"
 import { interaction } from "./interaction.ts"
 import { modules } from "./modules.ts"
+import { pendingNavigation } from "./pendingNavigation.ts"
 import { recordings } from "./recordings.ts"
 import { repeatedHeaders } from "./repeatedHeaders.ts"
 import { requestBodies } from "./requestBodies.ts"
@@ -92,3 +93,4 @@ serviceWorkers("Chromium", backend)
 serviceWorkerBlocking("Chromium", backend)
 baseUrl("Chromium", backend)
 childFrames("Chromium", backend)
+pendingNavigation("Chromium", backend)
