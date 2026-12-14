@@ -9,7 +9,8 @@
  *   prefixes its refs the same way. `ref(id)` is a locator pinned to
  *   the node, through the iframes on its way; it never rebinds, and fails with `StaleRef` once the node, its
  *   document or the engine's table is gone.
- * - **The tree** is narrowed by `depth` in the engine, and by `interactiveOnly` here, once the frames are in.
+ * - **The tree** is narrowed by `depth` in the engine, and by `interactiveOnly` here, once the frames are in;
+ *   with `frames: false` no frame is read, and each iframe stays a node with no children.
  * - **`text`** is the tree as indented YAML (`Engine.renderText`).
  */
 import * as Context from "effect/Context"
@@ -81,6 +82,7 @@ export const take = (
   Effect.gen(function*() {
     const interactivity = (options?.sources ?? "aria+interactivity") === "aria+interactivity"
     const depth = options?.depth ?? null
+    const frames = options?.frames ?? true
     const provenance = yield* NameProvenance
     const answer = yield* Runtime.sendRouted(
       owner.runtime,
@@ -131,7 +133,7 @@ export const take = (
         }]
         if (ref !== null) table.set(ref, own)
         let children: ReadonlyArray<Engine.SnapNode>
-        if (node.frame && node.ref !== null && (depth === null || level < depth)) {
+        if (frames && node.frame && node.ref !== null && (depth === null || level < depth)) {
           children = yield* frameTree(own, level)
         } else {
           children = yield* Effect.forEach(

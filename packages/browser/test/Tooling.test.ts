@@ -16,7 +16,7 @@ import {
   LaunchProfile,
   NetworkResponse,
   Operation as PublicOperation,
-  Page,
+  type Page,
   PageNavigation,
   Popup,
   Reason,
@@ -36,13 +36,16 @@ import * as Tracer from "effect/Tracer"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import { inspect } from "node:util"
 import * as Chromium from "../src/internal/chromiumLauncher.ts"
 import * as ExportTest from "../src/internal/cli/exportTest.ts"
 import * as CliSession from "../src/internal/cli/session.ts"
 import * as Fake from "../src/internal/fake.ts"
 import * as Firefox from "../src/internal/firefoxLauncher.ts"
+import * as Handles from "../src/internal/handles.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as Recorders from "../src/internal/recorders.ts"
+import * as Redaction from "../src/internal/redaction.ts"
 import * as Spans from "../src/internal/spans.ts"
 import * as ToolkitImpl from "../src/internal/toolkit.ts"
 
@@ -90,14 +93,22 @@ describe("LaunchProfile", () => {
       "--disable-features=CDPScreenshotNewSurface",
       "--enable-features=Final"
     ] as const
-    const args = Chromium.argsFor({ profile: "automation", args: [...caller] }, "/tmp/profile", "pipe")
+    const args = Chromium.argsFor(
+      { startupWindow: true, profile: "automation", args: [...caller] },
+      "/tmp/profile",
+      "pipe"
+    )
     const index = args.indexOf(caller[0])
     assert.deepStrictEqual(args.slice(index, index + caller.length), [...caller])
     assert.isBelow(args.indexOf("--enable-features=CDPScreenshotNewSurface"), index)
   })
 
   it("launches with a profile value's own arguments, in place of its name's", () => {
-    const args = Chromium.argsFor({ profile: "automation", profileArgs: ["--custom"] }, "/tmp/profile", "pipe")
+    const args = Chromium.argsFor(
+      { startupWindow: true, profile: "automation", profileArgs: ["--custom"] },
+      "/tmp/profile",
+      "pipe"
+    )
     assert.strictEqual(args[0], "--custom")
     assert.notInclude(args, LaunchProfile.automation.args[0])
     assert.notInclude(args, "--enable-features=CDPScreenshotNewSurface")
@@ -113,6 +124,102 @@ describe("Diagnostics presets", () => {
       "https://shop.example.com/cart?token=REDACTED&id=REDACTED"
     )
     assert.strictEqual(Spans.redactUrl("not a url", "strict"), "REDACTED")
+  })
+
+  it("shows an endpoint with no // after its scheme only locally", () => {
+    const endpoint = "user:secret@host/?token=abc"
+    assert.strictEqual(Redaction.attribute("browser.endpoint", endpoint, "local"), endpoint)
+    assert.strictEqual(Redaction.attribute("browser.endpoint", endpoint, "strict"), "REDACTED")
+    assert.strictEqual(
+      Redaction.attribute("browser.endpoint", "ws://user:secret@host/p?token=abc", "strict"),
+      "ws://host/p?token=REDACTED"
+    )
+    assert.strictEqual(Redaction.attribute("url.full", "about:blank", "strict"), "about:blank")
+  })
+
+  it("shows an error whole only locally, and otherwise a redacted copy of all it holds", () => {
+    const url = "http://user:secret@a.example/?token=abc"
+    const inner = Object.assign(new Error(`refused ${url}`), { code: "ECONNREFUSED", port: 80, url })
+    const outer = new AggregateError([inner, url], "fetch failed", { cause: inner })
+    inner.cause = outer
+    assert.strictEqual(Redaction.error(outer, "local"), outer)
+
+    const copy = Redaction.error(outer, "strict") as AggregateError
+    const cause = copy.cause as typeof inner
+    assert.instanceOf(copy, Error)
+    assert.strictEqual(copy.name, "AggregateError")
+    assert.strictEqual(copy.message, "fetch failed")
+    assert.strictEqual(cause.message, "refused http://a.example/?token=REDACTED")
+    assert.deepStrictEqual([cause.code, cause.port, cause.url], [
+      "ECONNREFUSED",
+      80,
+      "http://a.example/?token=REDACTED"
+    ])
+    assert.strictEqual(copy.errors[0], cause)
+    assert.strictEqual(copy.errors[1], "http://a.example/?token=REDACTED")
+    assert.strictEqual(cause.cause, copy, "the cycle ends at the copy")
+    assert.notInclude(inspect(copy, { depth: null, showHidden: true }), "secret")
+    assert.strictEqual(inner.url, url, "the original is unchanged")
+  })
+
+  describe("an error that can't all be read", () => {
+    const url = "http://user:secret@a.example/?token=secret"
+    const unreadable = (): never => {
+      throw new Error(`Can't read ${url}`)
+    }
+    const strict = (error: unknown) => {
+      const copy = Redaction.error(error, "strict") as Error & Record<string, unknown>
+      assert.instanceOf(copy, Error)
+      assert.notInclude(inspect(copy, { depth: null, showHidden: true }), "secret")
+      return copy
+    }
+
+    it("keeps the rest when its message throws", () => {
+      const error = Object.assign(new TypeError("x", { cause: new Error(`refused ${url}`) }), { code: "ECONNREFUSED" })
+      const copy = strict(Object.defineProperty(error, "message", { get: unreadable }))
+      assert.strictEqual(copy.message, "[Unreadable]")
+      assert.deepStrictEqual([copy.name, copy.code], ["TypeError", "ECONNREFUSED"])
+      assert.strictEqual((copy.cause as Error).message, "refused http://a.example/?token=REDACTED")
+    })
+
+    it("keeps the rest when a field, a string's conversion, or an item throws", () => {
+      const tried = Object.defineProperty(["a", "b"], 0, { get: unreadable })
+      const error = Object.assign(new Error("fetch failed"), {
+        code: "ECONNREFUSED",
+        tried,
+        name: { toString: unreadable }
+      })
+      const copy = strict(Object.defineProperty(error, "address", { enumerable: true, get: unreadable }))
+      assert.deepStrictEqual([copy.message, copy.name, copy.code], ["fetch failed", "[Unreadable]", "ECONNREFUSED"])
+      assert.deepStrictEqual([copy.address, copy.tried], ["[Unreadable]", ["[Unreadable]", "b"]])
+    })
+
+    it("shows a fixed text for a Proxy whose traps throw", () => {
+      const proxy = new Proxy(new Error(url), {
+        get: unreadable,
+        getOwnPropertyDescriptor: unreadable,
+        getPrototypeOf: unreadable,
+        has: unreadable,
+        ownKeys: unreadable
+      })
+      assert.strictEqual(strict(proxy).message, "[Unreadable]")
+      const copy = strict(new Error("fetch failed", { cause: proxy }))
+      assert.deepStrictEqual([copy.message, copy.cause], ["fetch failed", "[Unreadable]"])
+      const revoked = Proxy.revocable([], {})
+      revoked.revoke()
+      assert.strictEqual(strict(new Error("fetch failed", { cause: revoked.proxy })).cause, "[Unreadable]")
+    })
+  })
+
+  it("shows the URLs inside a text the same way, up to the text's own punctuation", () => {
+    const text =
+      "Can't open 'WSS://user:secret@a.example/it's?token=x'y)z', then (GET http://b.example/?token=abc). Done"
+    assert.strictEqual(Redaction.text(text, "local"), text)
+    assert.strictEqual(
+      Redaction.text(text, "strict"),
+      "Can't open 'wss://a.example/it's?token=REDACTED', then (GET http://b.example/?token=REDACTED). Done"
+    )
+    assert.strictEqual(Redaction.text("no https://host:port/?token=abc", "strict"), "no REDACTED")
   })
 
   it.effect("is strict unless set", () =>
@@ -342,6 +449,27 @@ describe("Recordings", () => {
       const file: string = log.entries[0].response.content._file
       assert.match(file, /^bodies\/cart\/[^/]+$/)
       assert.isTrue(fs.existsSync(path.join(root, file)))
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("validates the HAR before writing attached body files", () =>
+    Effect.gen(function*() {
+      const root = directory()
+      const out = path.join(root, "cart.har")
+      const resources = path.join(root, "bodies")
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        // Invalid adapter metadata makes the generated log fail its schema.
+        const info = Handles.target(page).behind.runtime.model.adapter.info
+        Object.defineProperty(info, "version", { value: undefined, configurable: true })
+        const har = yield* Har.record(page, { content: "attach", resourcesDir: resources })
+        yield* TestClock.adjust("20 millis")
+        yield* har.entries.waitFor((count) => count === 1)
+        const error = yield* Effect.flip(har.exportHar(out))
+        assert.strictEqual(error.reason._tag, "WriteFailed")
+        assert.include(error.message, "The HAR couldn't be encoded")
+        assert.isFalse(fs.existsSync(resources), "schema failure must precede body-file writes")
+        assert.isFalse(fs.existsSync(out))
+      })).pipe(Effect.provide(Browser.layerTest("--resp(cart)--")))
     }).pipe(Effect.provide(NodeServices.layer)))
 
   it.effect("refuses resourcesDir that is a symlink outside the HAR directory", () =>

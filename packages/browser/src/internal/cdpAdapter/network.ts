@@ -15,6 +15,7 @@ import * as NetworkRequest from "../../NetworkRequest.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as HeaderFields from "../headerFields.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Sizes from "../requestSizes.ts"
 import * as Timing from "../requestTiming.ts"
@@ -29,6 +30,7 @@ import {
   type ExtraInfo,
   type FrameEntry,
   frameOf,
+  type NavigationEntry,
   pendingAttributionOf,
   placementOf,
   type RequestEntry,
@@ -61,19 +63,28 @@ const sentBody = (state: State, target: TargetEntry, request: Network.Request) =
   }
 }
 
+/** The reason phrase of a raw HTTP/1 status line, as `HTTP/1.1 304 Not Modified`. */
+const reasonPhrase = (headersText: string | undefined) =>
+  headersText === undefined ? undefined : /^HTTP\/\S+ \d{3} ?([^\r\n]*)/.exec(headersText)?.[1]
+
 /** Reports headers the network sent or received for a hop; the current hop's received ones go with its response. */
 const deliver = (
   state: State,
   request: RequestEntry,
   hop: NetworkRequest.HopId,
-  { headers, phase, statusCode }: ExtraInfo
+  { headers, headersText, phase, statusCode, statusText }: ExtraInfo
 ) => {
+  // The record has a key per case a name was sent in, its repeats joined with a newline, and the keys sorted: over
+  // HTTP/1 the text, which has the same fields, gives their order
+  const fields = HeaderFields.ordered(HeaderFields.fieldsOf(headers), headersText)
   // A 304 says only here that the response is the cache's, revalidated
   if (statusCode === 304 && hop === request.hop) request.network = false
-  state.buffer.emit({ _tag: "HopHeaders", hop, phase, headers: Kit.headersOf(headers) })
+  state.buffer.emit({ _tag: "HopHeaders", hop, phase, fields })
   if (hop !== request.hop) return
   if (phase === "response") {
-    request.received = headers
+    request.received = fields
+    // A reloaded document's response event gives the cached 200 its revalidation answered; this, the server's 304
+    if (statusCode !== undefined) request.receivedStatus = { code: statusCode, text: statusText ?? "" }
     release(state, request)
   } else request.sentReported = true
 }
@@ -110,7 +121,7 @@ const noExtraInfo = (state: State, request: RequestEntry) => {
     _tag: "HopHeaders",
     hop: request.hop,
     phase: "request",
-    headers: Kit.headersOf(request.requestHeaders)
+    fields: HeaderFields.fieldsOf(request.requestHeaders)
   })
 }
 
@@ -184,17 +195,41 @@ const dropCarried = (state: State, networkId: string) => {
   state.buffer.later(carryIntercepts(state, carried.target).pipe(Effect.ignore))
 }
 
+/**
+ * A request's proxy-authentication records end with it: those of the target it ends on, and of the targets its
+ * current hop was sent and paused on, which a handover to another session leaves behind.
+ */
+const dropProxyAuth = (target: TargetEntry, request: RequestEntry | undefined, requestId: string) => {
+  for (const holder of new Set([target, request?.attribution.target, request?.attribution.pausedOn])) {
+    for (const [id, auth] of holder?.proxyAuth ?? []) {
+      if (auth.networkId === requestId) holder!.proxyAuth!.delete(id)
+    }
+  }
+}
+
+/** A finished request's document no longer waits to commit: its body streams read it whole (`settled`). */
+const endCommitWait = (state: State, request: RequestEntry) => {
+  if (request.resourceType === "document") state.commits.delete(request.requestId)
+}
+
+/**
+ * Whether a navigation's document request failed after the site answered it with an error status and an empty body,
+ * which Chromium fails `net::ERR_HTTP_RESPONSE_CODE_FAILURE` and shows as an error page that is that response's
+ * document. A proxy that refuses the request's credentials answers 407 and fails it with the same error, but its
+ * answer is the proxy's, not the site's, so that navigation fails.
+ */
+export const emptyErrorStatus = (navigation: NavigationEntry) =>
+  navigation.failed === "net::ERR_HTTP_RESPONSE_CODE_FAILURE" && navigation.responded && navigation.status !== 407
+
 /** Ends a request as failed, as the browser's `Network.loadingFailed` reports it; a request already ended stays so. */
 const fail = (state: State, target: TargetEntry, requestId: string, errorText: string, canceled: boolean) => {
   dropCarried(state, requestId)
   dropPending(state, requestKey(target, requestId))
   state.credentialsAttempted.get(credentialsScope(target))?.delete(requestId)
   state.answeredLocally.delete(requestKey(target, requestId))
-  for (const [id, auth] of target.proxyAuth ?? []) {
-    if (auth.networkId === requestId) target.proxyAuth!.delete(id)
-  }
   const routed = state.routeFailed.delete(requestKey(target, requestId))
   const request = state.requests.get(requestKey(target, requestId))
+  dropProxyAuth(target, request, requestId)
   if (request === undefined || Deferred.isDoneUnsafe(request.finished)) return
   request.frame?.page.context.requestTiming?.delete(request.hop)
   request.frame?.page.context.requestSizes?.delete(request.hop)
@@ -213,11 +248,14 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
     _tag: "RequestFailed",
     hop: request.hop,
     error: errorText,
+    // Chromium's sizes count a response's headers only as its load finishes, and never a request's
+    ...Sizes.noHeaders,
     canceled,
     at: Adapter.now()
   })
   Deferred.doneUnsafe(request.finished, Effect.fail(errorText))
-  state.retire(requestKey(target, requestId))
+  endCommitWait(state, request)
+  state.retire(requestKey(request.target, requestId))
   const navigation = request.navigation
   if (navigation === undefined || navigation.ended || request.requestId !== navigation.loaderId) return
   navigation.failed = errorText
@@ -227,7 +265,9 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
       status: navigation.status,
       response: Option.fromUndefinedOr(navigation.documentHop)
     }, "cdp:Network.loadingFailed")
-  } else if (errorText !== "net::ERR_ABORTED" || routed) {
+  } else if (
+    (errorText !== "net::ERR_ABORTED" || routed) && !emptyErrorStatus(navigation)
+  ) {
     // An error page may still commit under this loader; it is reported as the document it created
     navigation.frame.failed.set(navigation.loaderId, navigation)
     endNavigation(
@@ -238,7 +278,22 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
     )
   }
   // An abort stays pending until a download, a new navigation, an error page or the frame's
-  // `Page.frameStoppedLoading` says what it was
+  // `Page.frameStoppedLoading` says what it was. So does the site's error status with no body, whose response
+  // was received: Chromium commits an error page for it under this loader, and the navigation commits that page as
+  // the response's document, as it would have committed the body
+}
+
+/**
+ * Ends the unfinished document request of a frame that is removed, as aborted. Chromium may report the aborted
+ * load only on a session the request moved from, or not at all once the frame's target has detached.
+ */
+export const endRemovedDocument = (state: State, frame: FrameEntry) => {
+  for (const request of Array.from(state.requests.values())) {
+    if (request.frame !== frame || request.resourceType !== "document" || Deferred.isDoneUnsafe(request.finished)) {
+      continue
+    }
+    fail(state, request.target, request.requestId, "net::ERR_ABORTED", true)
+  }
 }
 
 /**
@@ -288,6 +343,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         withdrawHop(state, request.attribution)
         request.servedFromCache = false
         request.received = undefined
+        request.receivedStatus = undefined
         request.requestHeaders = params.request.headers
         request.sentReported = false
         request.redirects++
@@ -317,6 +373,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           attribution: pending?.attribution ?? { target, fulfilled: false },
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
           received: undefined,
+          receivedStatus: undefined,
           held: undefined,
           requestHeaders: params.request.headers,
           sentReported: false,
@@ -358,7 +415,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           hop: request.hop,
           method: Kit.methodOf(params.request.method),
           url: Urls.reported(params.request.url),
-          headers: Kit.headersOf(params.request.headers),
+          ...HeaderFields.of(HeaderFields.fieldsOf(params.request.headers)),
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
           initiator: requestInitiator(state, target, request, undefined),
           cause: request.cause,
@@ -380,7 +437,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       rawHeaders(state, requestKey(target, params.requestId), {
         phase: "response",
         headers: params.headers,
-        statusCode: params.statusCode
+        headersText: params.headersText,
+        statusCode: params.statusCode,
+        statusText: reasonPhrase(params.headersText)
       })
     })
     .on(Network.requestServedFromCache, (params, { state, target }) => {
@@ -394,6 +453,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const request = state.requests.get(requestKey(target, params.requestId))
       if (request === undefined) return
       request.network = servedBy(request, params.response) === "network" && params.response.status !== 304
+      request.framing = Sizes.cdpFraming(params.response)
       if (request.navigation !== undefined && request.requestId === request.navigation.loaderId) {
         request.navigation.responded = true
       }
@@ -405,7 +465,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // too and get none, so only the network's waits; one that gets none was sent with the request event's
       // headers, if it was sent at all
       if (params.hasExtraInfo === true && servedBy(request, params.response) === "network") {
-        request.held = { response: params.response, after: [] }
+        request.held = { response: params.response, after: [], place: undefined }
+        state.held.add(request)
         return expectExtraInfo(state, request, ["request", "response"])
       }
       noExtraInfo(state, request)
@@ -428,42 +489,53 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           : undefined
       }
     })
+    .on(Network.policyUpdated, (_params, { received, target }) => {
+      if (target !== undefined) target.policyUpdated = received
+    })
     .on(Network.loadingFinished, (params, { state, target }) => {
       if (target === undefined) return
       dropCarried(state, params.requestId)
       dropPending(state, requestKey(target, params.requestId))
       state.credentialsAttempted.get(credentialsScope(target))?.delete(params.requestId)
       state.answeredLocally.delete(requestKey(target, params.requestId))
-      for (const [id, auth] of target.proxyAuth ?? []) {
-        if (auth.networkId === params.requestId) target.proxyAuth!.delete(id)
-      }
       const request = state.requests.get(requestKey(target, params.requestId))
+      dropProxyAuth(target, request, params.requestId)
       // A request the next commit already ended stays failed
       if (request === undefined || Deferred.isDoneUnsafe(request.finished)) return
       const sizes = request.frame?.page.context.requestSizes?.get(request.hop)
-      // A still-held response lacks final raw-header evidence (including a possible 304).
-      const counted = request.network && request.held === undefined
-      if (sizes !== undefined && counted) {
-        state.buffer.emit({
-          _tag: "HopSizes",
-          hop: request.hop,
-          sizes: Sizes.cdp(params.encodedDataLength, sizes.decoded)
-        })
-      }
       request.frame?.page.context.requestTiming?.get(request.hop)?.finish(params.timestamp)
       request.frame?.page.context.requestTiming?.delete(request.hop)
       request.frame?.page.context.requestSizes?.delete(request.hop)
-      const finished: Adapter.Fact = {
-        _tag: "RequestFinished",
-        hop: request.hop,
-        ...(counted ? Sizes.transferred(Sizes.cdp(params.encodedDataLength, undefined)) : Sizes.unknown),
-        at: Adapter.now()
+      // Counted only for a response the network sent, which a held response's `ExtraInfo` still has to say: a 304
+      // is the cache's. So a load that finishes before it, as an image's or a small response's can, is reported
+      // as the response is, with its bytes counted then
+      const at = Adapter.now()
+      const finish = () => {
+        const counted = request.network
+        if (sizes !== undefined && counted) {
+          state.buffer.emit({
+            _tag: "HopSizes",
+            hop: request.hop,
+            sizes: Sizes.cdp(params.encodedDataLength, request.framing, sizes.decoded)
+          })
+        }
+        state.buffer.emit({
+          _tag: "RequestFinished",
+          hop: request.hop,
+          ...(counted
+            ? Sizes.transferred(Sizes.cdp(params.encodedDataLength, request.framing, sizes?.decoded))
+            : Sizes.unknown),
+          at
+        })
       }
-      // An image's `ExtraInfo` can come after its load finished
-      if (request.held !== undefined) request.held.after.push(finished)
-      else state.buffer.emit(finished)
+      if (request.held !== undefined) request.held.after.push(finish)
+      else finish()
+      // A document's commit waits for its response no longer than its load: an `ExtraInfo` that hasn't come by
+      // then may never come, and every fact after the commit waits with it
+      if (request.held?.place !== undefined) release(state, request)
       Deferred.doneUnsafe(request.finished, Effect.void)
-      state.retire(requestKey(target, params.requestId))
+      endCommitWait(state, request)
+      state.retire(requestKey(request.target, params.requestId))
     })
     .on(Network.loadingFailed, (params, { state, target }) => {
       if (target === undefined) return
@@ -557,6 +629,54 @@ const bodyStreamed = (state: State, request: RequestEntry) => {
 }
 
 /**
+ * Moves a frame's unfinished document request to the session that owns the frame now, as the frame moves between
+ * processes. Chromium starts an out-of-process frame's document request, and reports its response, on its parent's
+ * session; once the frame's target attaches, the rest of its events (`Network.dataReceived`,
+ * `Network.loadingFinished`, `Network.loadingFailed`) come on the frame's session, which alone has its body. A frame
+ * that rejoins its parent's process does the reverse: its target detaches, and the parent's session ends the
+ * request. Reads go to the session it moved to; the one it left still finds it by its old key until it ends
+ * (`RequestTable`), since Chromium can report its end there, as a load the frame's removal aborted. The frame's
+ * other requests stay where they are: they are its parent's, or an earlier document's.
+ */
+export const handOver = (state: State, frame: FrameEntry) => {
+  const to = frame.owner
+  for (const request of Array.from(state.requests.values())) {
+    if (
+      request.frame !== frame || request.target === to || request.resourceType !== "document" ||
+      Deferred.isDoneUnsafe(request.finished)
+    ) continue
+    state.requests.move(request, to)
+  }
+}
+
+/**
+ * Waits until a frame's document request can't move to another session (`handOver`): once its document commits,
+ * on the session that owns the frame then, or once it ends. Until then, the session it is on stops answering for
+ * it as Chromium hands it over, and the one it goes to answers only once it has committed the document. Every
+ * subframe's document waits, in its parent's process or not: whether it moves is known only once it commits, and
+ * nothing is lost by waiting, since `Network.streamResourceContent` returns what was buffered before it. A page's
+ * own document doesn't move. The wait ends at the commit (`commit`), or as the request ends, whatever its readers do.
+ */
+const settled = (state: State, request: RequestEntry) =>
+  Effect.suspend(() => {
+    if (
+      request.resourceType !== "document" || request.frame?.parent === undefined ||
+      state.documentsByLoader.has(request.requestId) || Deferred.isDoneUnsafe(request.finished)
+    ) return Effect.void
+    let committed = state.commits.get(request.requestId)
+    if (committed === undefined) {
+      committed = Deferred.makeUnsafe<void>()
+      state.commits.set(request.requestId, committed)
+    }
+    // The commit or the request's end removes the wait, whichever comes first, so it never outlives the request
+    // whatever its readers do, and readers of the same request share it
+    return Deferred.await(committed).pipe(
+      Effect.raceFirst(Effect.exit(Deferred.await(request.finished))),
+      Effect.asVoid
+    )
+  })
+
+/**
  * A hop's body as Chromium receives it: what it has buffered, then each `Network.dataReceived` chunk, until the
  * request finishes loading. A request that has already finished is read whole (`Network.getResponseBody`).
  */
@@ -571,6 +691,7 @@ export const responseBodyChunks = (
         Kit.unsupported("body.redirect", "A redirect's body isn't kept; only the last hop's is")
       )
     }
+    yield* settled(state, request)
     if (Deferred.isDoneUnsafe(request.finished)) return Stream.fromEffect(responseBody(state, hop))
     const session = request.target.session
     const queue = yield* Queue.unbounded<Uint8Array, Adapter.AdapterError | Cause.Done>()

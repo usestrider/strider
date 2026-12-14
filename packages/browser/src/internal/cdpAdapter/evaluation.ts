@@ -28,6 +28,7 @@ import * as Groups from "../objectGroups.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
+import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
 import {
   closingOf,
@@ -170,8 +171,13 @@ const toRemoteValue = (
   }
 }
 
-/** Whether native CDP would lose data inside this value. Top-level undefined has a native argument form. */
+/**
+ * Whether native CDP would lose data inside this value, or can't carry it, as a handle nested in it. Top-level
+ * undefined has a native argument form.
+ */
 const requiresDecoder = (value: Adapter.RemoteValue, nested = false): boolean => {
+  // A handle nested in the value crosses beside it, for the decoder to put in place
+  if ("handle" in value && value.handle !== undefined) return true
   switch (value.type) {
     case "undefined":
       return nested
@@ -230,10 +236,13 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, { 
   const frame = frameOf(state, auxData.frameId)
   const document = frame?.document
   if (frame === undefined || document === undefined) return
+  // Another connection's world is its own, not this one's
+  const name = auxData.isDefault === true ? undefined : WorldNames.logical(state.worlds, context.name)
+  if (auxData.isDefault !== true && name === undefined) return
   const realm = addRealm(state, {
     ...base,
     frame,
-    world: auxData.isDefault === true ? { _tag: "Main" } : { _tag: "Isolated", name: context.name }
+    world: name === undefined ? { _tag: "Main" } : { _tag: "Isolated", name }
   })
   // During a traversal, Chromium creates a restored document's realm before its commit
   if (realm.world._tag === "Main" && [...frame.navigations.values()].some((pending) => pending.traversal)) {
@@ -284,9 +293,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // Chromium destroys a closing page's realms before its session ends, and they end with the page
       if (realm !== undefined) removeRealm(state, realm, realmEnd(state, realm))
     })
+    // A worker's realm goes too: a service worker started again on its session clears it before its new one
     .on(Runtime.executionContextsCleared, (_params, { state, target }) => {
       for (const realm of Array.from(state.realms.values())) {
-        if (realm.target === target && realm.frame !== undefined) {
+        if (realm.target === target) {
           removeRealm(state, realm, realmEnd(state, realm))
         }
       }
@@ -449,7 +459,10 @@ export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.Docu
   if (existing !== undefined) return existing.id
   const frame = document.frame
   const { executionContextId } = yield* Kit.protocol(
-    Page.createIsolatedWorld({ frameId: frame.frameId as Page.FrameId, worldName: world.name }).pipe(
+    Page.createIsolatedWorld({
+      frameId: frame.frameId as Page.FrameId,
+      worldName: WorldNames.wire(state.worlds, world.name)
+    }).pipe(
       Protocol.on(frame.owner.session)
     )
   )
@@ -520,15 +533,23 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       }
       // Decide from values, never callback source: ordinary engine requests are strings (or have no arguments).
       const reconstruct = call.arguments.some((local) => local._tag === "Value" && requiresDecoder(local.value))
+      const handle = (handle: Adapter.HandleId): Runtime.CallArgument | undefined => {
+        const entry = state.handles.get(handle)
+        return entry === undefined ? undefined : { objectId: entry.objectId as Runtime.RemoteObjectId }
+      }
+      // The handles nested in values, passed after the arguments
+      const references: Array<Runtime.CallArgument> = []
       const reply = yield* Effect.forEach(call.arguments, (local) =>
         Kit.argument<Runtime.CallArgument>(local, {
           ids: state.ids,
           realm: id,
-          value: (value) => reconstruct ? { value } : value.type === "undefined" ? {} : { value: Kit.plain(value) },
-          handle: (handle) => {
-            const entry = state.handles.get(handle)
-            return entry === undefined ? undefined : { objectId: entry.objectId as Runtime.RemoteObjectId }
+          value: (value) => {
+            if (!reconstruct) return value.type === "undefined" ? {} : { value: Kit.plain(value) }
+            const decoded = Kit.withReferences(value, references.length)
+            for (const nested of decoded.handles) references.push(handle(nested) ?? {})
+            return { value: decoded.value }
           },
+          handle,
           node: (node) => {
             const objectId = nodes.get(node.binding)
             return objectId === undefined ? undefined : { objectId: objectId as Runtime.RemoteObjectId }
@@ -541,7 +562,8 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
               arguments: reconstruct ?
                 [
                   { value: call.arguments.map((argument) => argument._tag === "Value" ? "v" : "h") },
-                  ...args
+                  ...args,
+                  ...references
                 ] :
                 args,
               awaitPromise: call.awaitPromise,
