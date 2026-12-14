@@ -2363,6 +2363,71 @@ export const contents = (
         timeout
       )
 
+      it.effect("keeps an evaluation stack when a source map URL ends in a hash", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const evaluate = yield* evaluator(page)
+          const fn = new Function(
+            "return function own() {\n  throw new Error(\"boom\")\n  /*# sourceMappingURL=app.map# sourceURL=ignored.js */\n}"
+          )() as () => never
+          const reason = (reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError).reason
+          assert.deepStrictEqual(
+            reason._tag === "EvaluationThrown" ? reason.exception.stack : undefined,
+            Option.some(
+              evaluationStackPositions[name] ? "Error: boom\n    at own (<anonymous>:2:9)" : "Error: boom\n    at own"
+            )
+          )
+        }).pipe(Effect.scoped), timeout)
+
+      it.effect("keeps an explicit source URL that matches the default evaluation name", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const evaluate = yield* evaluator(page)
+          const fn = new Function(
+            "return function own() {\n  throw new Error(\"boom\")\n  //# sourceURL=__strider_evaluation__\n}"
+          )() as () => never
+          const reason = (reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError).reason
+          assert.deepStrictEqual(
+            reason._tag === "EvaluationThrown" ? reason.exception.stack : undefined,
+            Option.some(
+              evaluationStackPositions[name]
+                ? "Error: boom\n    at own (__strider_evaluation__:2:9)"
+                : "Error: boom\n    at own"
+            )
+          )
+        }).pipe(Effect.scoped), timeout)
+
+      it.effect("keeps the last page frame in a truncated stack when the evaluation shares its URL", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const url = "https://example.com/shared.js"
+          // The browser call falls outside the captured stack. The last frame is the page's anonymous
+          // recursive call on line four, where Firefox also puts the call of a three-line declaration.
+          const html = `<script>
+function register(f) { window.start = () => f(f, 256) }
+register(function (self, n) {
+  if (n) return self(self, n - 1)
+  throw new Error("boom")
+})
+//# sourceURL=${url}
+</script>`
+          yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
+          const stack = Effect.fnUntraced(function*(sourceUrl: string) {
+            const fn = new Function(`return () => {\n  start()\n  /*# sourceURL=${sourceUrl} */}`)() as () => never
+            const reason =
+              (reasonOf(yield* Effect.exit(page.evaluateInMainWorld(fn))) as unknown as Page.PageError).reason
+            if (reason._tag !== "EvaluationThrown") {
+              assert.fail("expected an error thrown by the page")
+            }
+            return Option.getOrThrow(reason.exception.stack).split("\n").length
+          })
+          const distinct = yield* stack("https://example.com/evaluation.js")
+          const shared = yield* stack(url)
+          assert.isAbove(distinct, 1)
+          assert.strictEqual(shared, distinct)
+        }).pipe(Effect.scoped), timeout)
+
       it.effect("preserves a user run frame, an async frame, and a last-line frame", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -2749,11 +2814,15 @@ export const contents = (
               42
             )
             assert.strictEqual(String(number), `JSHandle(${number.realm} 42)`)
-            const text = yield* page.evaluateHandleInMainWorld(() => "hi")
+            const text = yield* page.evaluateHandleInMainWorld(() =>
+              "hi"
+            )
             assert.strictEqual(String(text), `JSHandle(${text.realm} "hi")`)
             const array = yield* page.evaluateHandleInMainWorld(() => [1, 2, 3])
             assert.strictEqual(String(array), `JSHandle(${array.realm} array)`)
-            const node = yield* page.evaluateHandleInMainWorld(() => document.querySelector("p"))
+            const node = yield* page.evaluateHandleInMainWorld(() =>
+              document.querySelector("p")
+            )
             assert.strictEqual(String(node), `JSHandle(${node.realm} node <p>)`)
             assert.strictEqual(String(secret), `JSHandle(${secret.realm} object)`)
             if (yield* isolatedRefused(page.locator("#x").evaluateHandle((element) => element))) return
