@@ -62,21 +62,22 @@ export const runScenarios = async (
         times[library].push(ms)
         return ms
       })
-    }
-    for (let i = 0; !remote && i < runs; i++) {
-      const order = i % 2 === 0 ? libraries : [...libraries].reverse()
-      for (const library of order) {
-        attempts[library]++
-        const started = performance.now()
-        const result = await outcomeOf(run[library]!, scenario.expected)
-        const ms = performance.now() - started
-        const sample = { library, repetition: i + 1, ms, outcome: result }
-        samples.push(sample)
-        onAttempt(scenario.name, sample)
-        if (result._tag === "Read") times[library].push(ms)
-        else {
-          failures.push({ library, repetition: i + 1, error: result.error })
-          log(`${scenario.name}, ${library}, timed repetition ${i + 1}: failed: ${result.error}`)
+    } else {
+      for (let i = 0; i < runs; i++) {
+        const order = i % 2 === 0 ? libraries : [...libraries].reverse()
+        for (const library of order) {
+          attempts[library]++
+          const started = performance.now()
+          const result = await outcomeOf(run[library]!, scenario.expected)
+          const ms = performance.now() - started
+          const sample = { library, repetition: i + 1, ms, outcome: result }
+          samples.push(sample)
+          onAttempt(scenario.name, sample)
+          if (result._tag === "Read") times[library].push(ms)
+          else {
+            failures.push({ library, repetition: i + 1, error: result.error })
+            log(`${scenario.name}, ${library}, timed repetition ${i + 1}: failed: ${result.error}`)
+          }
         }
       }
     }

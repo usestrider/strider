@@ -182,6 +182,54 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
         )
       }
 
+      it.effect(
+        "clears a single file input through a chooser given no files, and cancels keeping it",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("fileChooser"))) return
+            const url = yield* fixture(`<input type="file" id="file" aria-label="File"><button>Choose</button>
+<button>Inspect</button><p id="out">none</p><p id="selected">none</p><script>
+  const input = document.getElementById("file")
+  const events = []
+  const [choose, inspect] = document.querySelectorAll("button")
+  choose.onclick = () => input.click()
+  inspect.onclick = () => {
+    document.getElementById("selected").textContent = [...input.files].map((file) => file.name).join("|")
+  }
+  for (const type of ["input", "change"]) {
+    input.addEventListener(type, () => {
+      events.push(type)
+      document.getElementById("out").textContent = input.files.length + ":" + events.join(",")
+    })
+  }
+</script>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const out = page.locator("#out")
+              const decide = Effect.fnUntraced(function*(
+                handler: (
+                  chooser: FileChooser.Pending
+                ) => Effect.Effect<FileChooser.Decision, FileChooser.FileChooserError>
+              ) {
+                const registration = yield* FileChooser.handle(page, handler)
+                yield* page.getByRole("button", { name: "Choose" }).click()
+                yield* registration.handled.waitFor((count) => count === 1)
+                yield* registration.remove
+              })
+              yield* page.getByLabel("File").setInputFiles(made[0]!)
+              yield* out.pipe(Expect.toHaveText("1:input,change"))
+              // Canceling leaves the input's file, with no input or change
+              yield* decide((chooser) => chooser.cancel)
+              yield* page.getByRole("button", { name: "Inspect" }).click()
+              yield* page.locator("#selected").pipe(Expect.toHaveText("a.txt"))
+              yield* decide(FileChooser.choose([]))
+              yield* out.pipe(Expect.toHaveText("0:input,change,input,change"))
+            }))
+          }),
+        timeout
+      )
+
       it.effect("replaces and clears browser-host paths and made files in either order", () =>
         Effect.gen(function*() {
           const url = yield* fixture(files)
@@ -389,10 +437,83 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             const page = yield* SharedContext.newPage
             yield* page.goto(url, { waitUntil: "load" })
             yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+            if (!(yield* supports("fileChooser.detachedInput"))) {
+              // The files are refused, so the chooser is canceled and reported
+              const resolution = yield* AutoResolution.next(page, { subject: "FileChooser" })
+              yield* page.getByRole("button", { name: "Choose" }).click()
+              assert.strictEqual((yield* resolution).decision, "cancel")
+              assert.strictEqual(yield* page.locator("#out").readText, "none")
+              return
+            }
             yield* page.getByRole("button", { name: "Choose" }).click()
             yield* page.locator("#out").pipe(Expect.toHaveText("tooling.ts:1"))
           }))
         }), timeout)
+
+      it.effect("gives files to a chooser an input inside a shadow root opens", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("fileChooser"))) return
+          const url = yield* fixture(`<div id="host"></div><p id="out">none</p><script>
+            const root = document.getElementById("host").attachShadow({ mode: "open" })
+            root.innerHTML = '<input type="file" aria-label="File">'
+            root.querySelector("input").onchange = (event) => {
+              document.getElementById("out").textContent = event.target.files[0].name
+            }
+          </script>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+            yield* page.getByLabel("File").click()
+            yield* page.locator("#out").pipe(Expect.toHaveText("tooling.ts"))
+          }))
+        }), timeout)
+
+      it.effect("gives files to a chooser an input in a cross-site frame opens", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("fileChooser"))) return
+          const { crossSite } = yield* site
+          const inner = `<input type="file" aria-label="File"><p id="out">none</p><script>
+            document.querySelector("input").onchange = (event) => {
+              document.getElementById("out").textContent = event.target.files[0].name
+            }
+          </script>`
+          const url = yield* fixture(`<iframe src="${crossSite}/fixture?html=${encodeURIComponent(inner)}"></iframe>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+            yield* page.anyFrame.getByLabel("File").click()
+            yield* page.anyFrame.locator("#out").pipe(Expect.toHaveText("tooling.ts"))
+          }))
+        }), timeout)
+
+      it.effect(
+        "gives files to a chooser showPicker opens, past a cancel the page dispatches",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("fileChooser"))) return
+            // The page's own cancel on another input names no chooser
+            const url = yield* fixture(`<input type="file" id="a"><input type="file" id="b">
+            <button>Fake</button><button>Pick</button><p id="out">none</p><script>
+            const [fake, pick] = document.querySelectorAll("button")
+            fake.onclick = () => document.getElementById("a").dispatchEvent(new Event("cancel", { bubbles: true }))
+            pick.onclick = () => document.getElementById("b").showPicker()
+            for (const input of document.querySelectorAll("input")) {
+              input.onchange = () => { document.getElementById("out").textContent = input.id + ":" + input.files[0].name }
+            }
+          </script>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+              yield* page.getByRole("button", { name: "Fake" }).click()
+              yield* page.getByRole("button", { name: "Pick" }).click()
+              yield* page.locator("#out").pipe(Expect.toHaveText("b:tooling.ts"))
+            }))
+          }),
+        timeout
+      )
 
       it.effect("verifies contents across upload chunk boundaries", () =>
         Effect.scoped(Effect.gen(function*() {
@@ -645,7 +766,7 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               // A page prompts before unloading only after the user has interacted with it
               yield* page.getByRole("button", { name: "Edit" }).click()
               if (!(yield* supports("close.runBeforeUnload"))) {

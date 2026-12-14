@@ -13,7 +13,7 @@ import {
   NetworkRequest,
   NetworkResponse,
   Operation,
-  Page,
+  type Page,
   PageNavigation,
   Popup,
   Route,

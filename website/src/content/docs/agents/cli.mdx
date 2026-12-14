@@ -175,7 +175,7 @@ describe("shop", () => {
   layer(browser, { excludeTestServices: true })((it) => {
     it.effect("shop", () =>
       Effect.scoped(Effect.gen(function*() {
-        const context = yield* Browser.newContext({ focus: "emulated" })
+        const context = yield* Browser.newContext()
         const main = yield* context.newPage
         yield* main.goto("https://shop.example.com", { waitUntil: "domContentLoaded" })
         yield* main.getByRole("button", { name: "Add to cart", exact: true }).click()
@@ -270,11 +270,16 @@ Otherwise, stop sending it commands and wait for its configured `--idle` timeout
 an explicit value at startup takes precedence, and further commands reset its idle timer.
 
 For manual termination, treat the old session's `lock` as a lead, not proof of process identity. Independently
-verify that its `pid` still belongs to your account's Strider daemon for that session: inspect its owner,
-command line, and session arguments, and compare its process start time with the lock's `startedAt` (Unix epoch
-milliseconds). A stale PID may now identify another process; neither a matching process name nor a live PID
-alone is enough. If identity is uncertain, use the old CLI or wait instead. Only after verifying identity,
-request termination of that daemon with your OS process tools (for example, SIGTERM) and wait for it to exit.
+verify that its `pid` still belongs to your account's Strider daemon: inspect its owner and command line, and
+compare its process start time with the lock's `startedAt` (Unix epoch milliseconds). A stale PID may now
+identify another process; neither a matching process name nor a live PID alone is enough.
+
+Then verify that the daemon is that session's. One started by 0.19.0 or earlier shows its session's arguments on
+its command line: check the name there. A later one shows only `__daemon` and a socket's path, and its PID and
+start time identify the process, not the session: rely on the lock being in that session's own private directory,
+or on other evidence that links the process to the session. If either is uncertain, use the old CLI or wait
+instead. Only after verifying both, request termination of that daemon with your OS process tools (for example,
+SIGTERM) and wait for it to exit.
 
 After the daemon and the browser it launched have exited, inspect and remove only identified leftovers you
 own in the old session directory, then restart the session with the new CLI. Do not remove a live profile,
@@ -318,6 +323,16 @@ strider -s mine -p mail state save "$HOME/.local/state/strider/mail.state"
 
 ```
 saved 14 cookies and 1 origin for mail.example.com to /home/ada/.local/state/strider/mail.state, readable by you alone
+```
+
+[`export test`](#exporting-a-test) writes the endpoint into the test only when it's just an origin and a path. One with
+a username, a password, a `?`, or a `#` may hold a credential, such as a
+[hosted browser's](/docs/pages/attaching#a-hosted-browser) token, so the test reads it from a variable, which the
+command names. A token in the path isn't recognized, so check for one before you commit the test:
+
+```
+wrote 4 steps to /home/ada/shop/mail.test.ts
+  set BROWSER_WS_ENDPOINT to the attached browser's endpoint, which may hold a credential
 ```
 
 Stopping an attached session leaves the browser and its tabs running. An HTTP endpoint is looked up through the

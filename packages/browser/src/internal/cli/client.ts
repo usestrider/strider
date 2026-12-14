@@ -157,9 +157,13 @@ const tail = (text: string): string => {
  * answers once it serves, or why it couldn't start. `say` prints the spec: on standard output, unless that is
  * someone else's, as `strider mcp`'s is.
  *
- * The daemon answers over a socket this process listens on for the start alone, whose path is its first argument,
+ * The arguments go to the daemon's standard input, written once and closed, never its command line: they can hold a
+ * credential, as `--attach`'s endpoint does, and other users can read a process's command line for as long as it
+ * runs. Nor its environment, which the processes it starts would inherit.
+ *
+ * The daemon answers over a socket this process listens on for the start alone, whose path is its only argument,
  * not over a pipe: a pipe it kept open would keep this process waiting for as long as the session runs. It has no
- * standard input or output of its own, but its standard error goes to a file beside the socket until it has started,
+ * standard output of its own, but its standard error goes to a file beside the socket until it has started,
  * so a daemon that dies before it answers, such as at import time, before it has a log, has its last words shown.
  */
 export const start = Effect.fnUntraced(function*(
@@ -199,16 +203,22 @@ export const start = Effect.fnUntraced(function*(
     ).pipe(Effect.forkScoped)
     const errors = startup + "/stderr.log"
     yield* Effect.addFinalizer(() => fs.remove(errors).pipe(Effect.ignore))
-    const daemonArgs = [...process.execArgv, bin, "__daemon", path, ...argv]
+    const daemonArgs = [...process.execArgv, bin, "__daemon", path]
     // The shell opens the file for the daemon's standard error and becomes it; the daemon needs no code for this,
-    // and fails before any of it runs just as well
+    // and fails before any of it runs just as well. Standard input passes through the shell untouched
     const [command, commandArgs] = process.platform === "win32"
       ? [process.execPath, daemonArgs] as const
       : ["sh", ["-c", "log=$1; shift; exec \"$@\" 2>>\"$log\"", "sh", errors, process.execPath, ...daemonArgs]] as const
     const daemon = yield* ChildProcess.make(
       command,
       commandArgs,
-      { detached: true, cwd: process.cwd(), stdin: "ignore", stdout: "ignore", stderr: "ignore" }
+      {
+        detached: true,
+        cwd: process.cwd(),
+        stdin: Stream.make(Schema.encodeSync(Protocol.StartArgumentsJson)(argv)).pipe(Stream.encodeText),
+        stdout: "ignore",
+        stderr: "ignore"
+      }
     )
     const answer = yield* Effect.raceFirst(
       Effect.map(Deferred.await(said), Option.some),

@@ -44,7 +44,7 @@ import * as InternalOperation from "../../../src/internal/operation.ts"
 import * as Reason from "../../../src/Reason.ts"
 import { site } from "../adapter/harness.ts"
 import { type LinkGeometry, wrappedLinkHtml, wrappedLinks } from "../wrappedLinks.ts"
-import { fullySupports, pointerQuantization, supports } from "./capabilities.ts"
+import { fullySupports, listboxOptionsVisible, pointerQuantization, supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
 
@@ -475,6 +475,33 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "dispatchEvent passes a handle in its initialization as itself",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<button id="target">Target</button>${out}`)
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // The handle and the listener that compares it live in the realm the event is constructed in
+            const listen = () => {
+              const value = {}
+              document.addEventListener("sample", (event) => {
+                document.querySelector("#out")!.textContent = String((event as CustomEvent).detail === value)
+              })
+              return value
+            }
+            const handle = (yield* supports("isolatedWorlds"))
+              ? yield* page.evaluateHandle(listen)
+              : yield* page.evaluateHandleInMainWorld(listen)
+            yield* page.locator("#target").dispatchEvent("sample", {
+              eventClass: "CustomEvent",
+              init: { detail: handle }
+            })
+            assert.strictEqual(yield* page.locator("#out").readText, "true")
+          })),
+        timeout
+      )
+
+      it.effect(
         "dispatchEvent uses a frame's constructors and explicit event flags",
         () =>
           Effect.scoped(Effect.gen(function*() {
@@ -764,8 +791,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               events.textContent = ""
               return { hasFocus, events: recorded }
             })
+            assert.isTrue(native.hasFocus)
             assert.include(native.events, "focusout:a;")
-            if (native.hasFocus) assert.include(native.events, "blur:a;")
+            assert.include(native.events, "blur:a;")
             yield* page.locator("#a").focus()
             yield* page.locator("#a").blur({ trial: true })
             yield* page.locator("#b").blur()
@@ -814,6 +842,28 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect("counts a shadow host whose tree holds focus as focused", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<div id="host"></div><input id="outside"><script>
+            document.querySelector('#host').attachShadow({ mode: 'open' }).innerHTML = '<input id="inner">';
+          </script>`
+          )
+          const page = yield* newPage
+          yield* page.goto(url, { waitUntil: "load" })
+          yield* page.locator("#inner").focus()
+          // The document's active element is retargeted to the host; :focus follows it where the window has focus.
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => document.activeElement?.id), "host")
+          yield* page.locator("#inner").pipe(Expect.toBeFocused)
+          yield* page.locator("#host").pipe(Expect.toBeFocused)
+          const error = yield* page.locator("#outside").pipe(
+            Expect.toBeFocused,
+            Deadline.within("1 second"),
+            Effect.flip
+          )
+          assert(Expect.isExpectationFailed(error), String(error))
+        })), timeout)
+
       it.effect(
         "keeps blur in its owning context and uses the backend's engine world",
         () =>
@@ -830,7 +880,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const context = yield* Browser.newContext()
             const page = yield* context.newPage
             const other = yield* newPage
-            yield* other.goto(url)
+            yield* other.goto(url, { waitUntil: "load" })
             yield* other.locator("#field").focus()
             yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#field").focus()
@@ -928,6 +978,86 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
         }
       }
+
+      it.effect("focuses a zero-height element, and waits for it with visible opted in", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() => `<!doctype html><div id="target" tabindex="0"></div><input id="other">`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            const target = page.locator("#target")
+            yield* target.focus().pipe(Deadline.within("1 second"))
+            assert.isTrue(
+              yield* page.evaluateInMainWorld(() => document.activeElement === document.getElementById("target"))
+            )
+            yield* page.locator("#other").focus()
+            const error = yield* target.focus({ checks: { visible: true } }).pipe(
+              Deadline.within("1 second"),
+              Effect.flip
+            )
+            assert(Deadline.isTimeout(error), String(error))
+            assert.include(String(error.hint.pipe(Option.getOrUndefined)), "isn't visible")
+          }))
+        }), timeout)
+
+      for (const style of ["visibility:hidden", "height:0"] as const) {
+        it.effect(`scrolls an element with ${style} into view`, () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><div style="height:3000px"></div><div id="target" style="${style}">Target</div><div style="height:3000px"></div>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#target").scrollIntoView().pipe(Deadline.within("1 second"))
+              assert.isAbove(yield* page.evaluateInMainWorld(() => globalThis.scrollY), 0)
+            }))
+          }), timeout)
+      }
+
+      for (
+        const [label, html] of [
+          ["display:none", `<div id="target" style="display:none">Target</div>`],
+          [
+            "display:contents under display:none",
+            `<div style="display:none"><div id="target" style="display:contents"><p>Target</p></div></div>`
+          ]
+        ] as const
+      ) {
+        it.effect(`waits to scroll an element with no box: ${label}`, () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<!doctype html><div style="height:3000px"></div>${html}`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const error = yield* page.locator("#target").scrollIntoView().pipe(
+                Deadline.within("1 second"),
+                Effect.flip
+              )
+              assert(Deadline.isTimeout(error), String(error))
+              assert.include(String(error.hint.pipe(Option.getOrUndefined)), "isn't visible")
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => globalThis.scrollY), 0)
+            }))
+          }), timeout)
+      }
+
+      // A display: contents element has no box of its own, but its rendered content does, so the scroll doesn't wait.
+      // Whether the page then scrolls to that content isn't this case's rule.
+      it.effect(
+        "lets a display:contents element with rendered content through the scroll's box guard",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><div style="height:3000px"></div><div id="target" style="display:contents"><p>Target</p></div>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#target").scrollIntoView().pipe(Deadline.within("1 second"))
+            }))
+          }),
+        timeout
+      )
 
       for (
         const [layout, html] of [
@@ -1088,6 +1218,20 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           assert.strictEqual(yield* page.getByRole("button").count, 1)
           assert.strictEqual(yield* page.getByRole("button", { disabled: true }).count, 1)
         })), timeout)
+
+      it.effect(
+        "applies aria-disabled only to an element whose role supports it",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<span aria-disabled="true"><h1>Heading</h1></span>`)
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            assert.strictEqual(yield* page.locator("h1").isEnabled, true)
+            assert.strictEqual(yield* page.getByRole("heading", { disabled: true }).count, 0)
+            assert.strictEqual(yield* page.getByRole("heading", { disabled: false }).count, 1)
+          })),
+        timeout
+      )
 
       it.effect(
         "does not infer a new pointer cursor on content inheriting it from a slot",
@@ -1368,7 +1512,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 )
               } else if (mode === "drag target") {
                 assert(target instanceof LocatorImpl)
-                const point = yield* target.pointOf(undefined).pipe(Operation.named("test.dragTarget"))
+                const point = yield* target.pointOf(undefined, undefined, {}).pipe(Operation.named("test.dragTarget"))
                 assert(Option.isSome(point))
                 const expected = yield* page.evaluateInMainWorld(() => {
                   const rect = document.querySelector("iframe")!.contentDocument!.querySelector("#go")!
@@ -2477,13 +2621,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               value: yield* page.locator("#field").readValue,
               events: yield* page.locator("#events").readText
             }
-            // Stock WebKit doesn't focus a range here, so its handler never runs and the fill stands.
-            assert.deepStrictEqual(
-              state,
-              state.events.startsWith("focus;")
-                ? { refused: true, value: "10", events: "focus;" }
-                : { refused: false, value: "42", events: "input;change;" }
-            )
+            assert.deepStrictEqual(state, { refused: true, value: "10", events: "focus;" })
           }))
         }), timeout)
 
@@ -2515,16 +2653,6 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                     )
                     const events = yield* page.locator("#events").readText
                     const value = yield* page.locator("#field").readValue
-                    // Stock WebKit can leave date inputs unfocused. This branch covers only that path.
-                    if (name === "WebKit" && !events.startsWith("focus;")) {
-                      assert.deepStrictEqual({ result: result._tag, value, events }, {
-                        result: "Success",
-                        value: "2020-03-03",
-                        events: "input;change;"
-                      })
-                      return
-                    }
-                    assert.isTrue(events.startsWith("focus;"), "the focus handler ran")
                     if (restores) {
                       assert.deepStrictEqual({
                         result: result._tag,
@@ -2604,6 +2732,109 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           assert.include(error.message, "iframe#frame doesn't receive pointer events")
         })), timeout)
 
+      for (const event of ["mousedown", "click"] as const) {
+        it.effect(`clicks a target in an iframe its ${event} removes`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.addEventListener("${event}",()=>frameElement.remove())</script>'></iframe>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(Deadline.within("1 second"))
+            assert.strictEqual(yield* page.locator("iframe").count, 0)
+          })), timeout)
+      }
+
+      it.effect(
+        "does not move the mouse after a completed click removes its iframe",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.onclick=()=>{parent.document.body.dataset.moves="0";frameElement.remove()}</script>'></iframe><script>document.addEventListener("mousemove",()=>{if(document.body.dataset.moves!==undefined)document.body.dataset.moves=String(Number(document.body.dataset.moves)+1)})</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(Deadline.within("1 second"))
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.dataset.moves), "0")
+          })),
+        timeout
+      )
+
+      it.effect("clicks a target whose ancestor iframe is removed", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const inner =
+            `<div id="go" style="height:40px">Go</div><script>go.onmousedown=()=>parent.frameElement.remove()</script>`
+          const outer = `<iframe srcdoc="${inner.replaceAll("\"", "&quot;")}"></iframe>`
+          const { url } = yield* fixture(() =>
+            `<iframe srcdoc="${outer.replaceAll("&", "&amp;").replaceAll("\"", "&quot;")}"></iframe>`
+          )
+          const page = yield* newPage
+          yield* page.goto(url, { waitUntil: "load" })
+          const outerFrame = page.frame(page.locator("iframe"))
+          yield* outerFrame.frame(outerFrame.locator("iframe")).locator("#go").click().pipe(
+            Deadline.within("1 second")
+          )
+          assert.strictEqual(yield* page.locator("iframe").count, 0)
+        })), timeout)
+
+      it.effect(
+        "keeps an earlier held key after a click removes its iframe",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.onclick=()=>frameElement.remove()</script>'></iframe><input id="text" onkeydown="this.dataset.shift=String(event.shiftKey)">`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.keyboard.hold("Shift")
+            yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(Deadline.within("1 second"))
+            yield* page.locator("#text").focus()
+            yield* page.keyboard.press("a")
+            assert.strictEqual(yield* page.locator("#text").readValue, "A")
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => document.querySelector("#text")!.getAttribute("data-shift")),
+              "true"
+            )
+          })),
+        timeout
+      )
+
+      it.effect("taps a target whose touchstart removes its iframe", () =>
+        Effect.scoped(Effect.gen(function*() {
+          if (!(yield* supports("input.touch"))) return
+          const { url } = yield* fixture(() =>
+            `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.addEventListener("touchstart",()=>frameElement.remove())</script>'></iframe>`
+          )
+          const page = yield* newPage
+          yield* page.goto(url, { waitUntil: "load" })
+          yield* page.frame(page.locator("iframe")).locator("#go").tap().pipe(Deadline.within("1 second"))
+          assert.strictEqual(yield* page.locator("iframe").count, 0)
+        })), timeout)
+
+      it.effect(
+        "clicks normally after a click whose mousedown removes its iframe",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.addEventListener("mousedown",()=>frameElement.remove())</script>'></iframe><button id="b" style="display:block;width:100px;height:40px">Next</button><script>window.events=[];for(const type of ["mousedown","mouseup","click"])document.addEventListener(type,e=>events.push(e.type+" "+e.target.id+" "+e.buttons),true)</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(Deadline.within("1 second"))
+            yield* page.locator("#b").click().pipe(Deadline.within("1 second"))
+            const events = yield* page.evaluateInMainWorld(() =>
+              (globalThis as unknown as { events: Array<string> }).events
+            )
+            // Nothing of the first click's button stays down: the next click's press is a press of the left button
+            assert.deepStrictEqual(events.filter((event) => event.includes(" b ")), [
+              "mousedown b 1",
+              "mouseup b 0",
+              "click b 0"
+            ])
+          })),
+        timeout
+      )
+
       it.effect(
         "clicks a pointer-events none target through its pointer-events auto descendant",
         () =>
@@ -2667,6 +2898,27 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "hovers a disabled button and a span inside one without waiting for enabled",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // Browsers may not deliver mouse events to a disabled control, so the hover is read from its wrapper
+            const { url } = yield* fixture(() =>
+              `<div id="a"><button disabled>Plain</button></div>` +
+              `<div id="b"><button disabled><span>Inner</span></button></div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            // The browser updates :hover after the move, so the expectations wait for it
+            yield* page.getByRole("button", { name: "Plain" }).hover().pipe(Deadline.within("1 second"))
+            yield* page.locator("#a:hover").pipe(Expect.toBeVisible, Deadline.within("1 second"))
+            yield* page.getByText("Inner").hover().pipe(Deadline.within("1 second"))
+            yield* page.locator("#b:hover").pipe(Expect.toBeVisible, Deadline.within("1 second"))
+            yield* page.locator("#a:hover").pipe(Expect.toHaveCount(0), Deadline.within("1 second"))
+          })),
+        timeout
+      )
+
+      it.effect(
         "refuses a pointer-events none element outside any button or link",
         () =>
           Effect.scoped(Effect.gen(function*() {
@@ -2706,7 +2958,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               `<span id="host"><span id="inner" style="pointer-events:none">Click target</span></span><output id="out"></output><script>host.attachShadow({mode:'open'}).innerHTML='<a href="#"><slot></slot></a>';host.shadowRoot.querySelector('a').onclick=()=>out.textContent='clicked'</script>`
             )
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#inner").click().pipe(Deadline.within("1 second"))
             assert.strictEqual(yield* page.locator("#out").readText, "clicked")
           })),
@@ -2717,8 +2969,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         "rechecks a modal created by a fill focus callback before writing",
         () =>
           Effect.scoped(Effect.gen(function*() {
+            // On focus, not focusin: WebKit fires no focusin for a date input's focus() in a page that has focus
             const { url } = yield* fixture(() =>
-              `<input id="field" type="date" value="2020-03-02" onfocusin="if (!document.querySelector('dialog')) { const d = document.createElement('dialog'); d.textContent = 'Stop'; document.body.append(d); d.showModal(); }">`
+              `<input id="field" type="date" value="2020-03-02" onfocus="if (!document.querySelector('dialog')) { const d = document.createElement('dialog'); d.textContent = 'Stop'; document.body.append(d); d.showModal(); }">`
             )
             const page = yield* newPage
             yield* page.goto(url)
@@ -2803,7 +3056,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             `<div id="app" inert><button id="go">Pay</button></div><div id="host"></div><script>host.attachShadow({mode:'open'}).innerHTML='<div id="picker" role="dialog" aria-modal="true">Pick one</div>'</script>`
           )
           const page = yield* newPage
-          yield* page.goto(url)
+          yield* page.goto(url, { waitUntil: "load" })
           const error = yield* page.locator("#go").click().pipe(Deadline.within("1 second"), Effect.flip)
           assert(Deadline.isTimeout(error), String(error))
           assert.include(error.message, "a modal dialog, div#picker \"Pick one\", is open")
@@ -2817,7 +3070,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               `<div id="app" inert><button id="go">Pay</button></div><div id="host"><div role="dialog" aria-modal="true">Pick one</div></div><script>host.attachShadow({mode:'open'}).innerHTML='<div inert><slot></slot></div>'</script>`
             )
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             const error = yield* page.locator("#go").click().pipe(Deadline.within("1 second"), Effect.flip)
             assert(Deadline.isTimeout(error), String(error))
             assert.notInclude(error.message, "modal dialog")
@@ -2964,16 +3217,6 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               value: yield* page.locator("#field").readValue,
               events: yield* page.locator("#events").readText
             }
-            // Stock WebKit leaves this input unfocused, so the read-only transition is unexercised.
-            if (name === "WebKit" && !state.events.startsWith("focus;")) {
-              assert.deepStrictEqual(state, {
-                result: "Success",
-                timeout: false,
-                value: "new",
-                events: "input;"
-              })
-              return
-            }
             assert.deepStrictEqual(state, { result: "Failure", timeout: true, value: "old", events: "focus;" })
           }))
         }), timeout)
@@ -2999,11 +3242,6 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   result: result._tag,
                   value: yield* page.locator("#field").readValue,
                   events: yield* page.locator("#events").readText
-                }
-                // This asserts WebKit's unchanged typing path, not a post-focus transition.
-                if (name === "WebKit" && !state.events.startsWith("focus;")) {
-                  assert.deepStrictEqual(state, { result: "Success", value: "new", events: "input;" })
-                  return
                 }
                 if (mode === "blocked") {
                   assert.deepStrictEqual(state, { result: "Failure", value: "old", events: "focus;" })
@@ -3063,12 +3301,6 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                     value: kind === "type checkbox" ? yield* field.readValue : yield* field.readText,
                     events: yield* page.locator("#events").readText
                   }
-                  // Stock WebKit may leave the target unfocused; then the transition is unexercised.
-                  if (name === "WebKit" && !state.events.startsWith("focus;")) {
-                    assert.strictEqual(result._tag, "Success")
-                    assert.deepStrictEqual(state, { notEditable: false, value: "new", events: "input;" })
-                    return
-                  }
                   assert.strictEqual(result._tag, editable ? "Failure" : "Success")
                   assert.deepStrictEqual(
                     state,
@@ -3098,12 +3330,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 value: yield* page.locator("#field").readValue,
                 events: yield* page.locator("#events").readText
               }
-              // As with range, stock WebKit may leave this input unfocused; then its type stays date.
               assert.deepStrictEqual(
                 state,
-                state.events.startsWith("focus;")
-                  ? { refused: true, value: yield* page.locator("#before").readText, events: "focus;" }
-                  : { refused: false, value: "2020-03-03", events: "input;change;" }
+                { refused: true, value: yield* page.locator("#before").readText, events: "focus;" }
               )
             }))
           }), timeout)
@@ -3129,15 +3358,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   value: yield* page.locator("#field").readValue,
                   events: yield* page.locator("#events").readText
                 }
-                assert.deepStrictEqual(
-                  state,
-                  state.events.startsWith("focus;")
-                    ? { refused: true, value: "7", events: "focus;" }
-                    : { refused: false, value, events: "input;change;" }
-                )
-                if (state.events.startsWith("focus;")) {
-                  assert.strictEqual(yield* page.locator("#before").readText, "7")
-                }
+                assert.deepStrictEqual(state, { refused: true, value: "7", events: "focus;" })
+                assert.strictEqual(yield* page.locator("#before").readText, "7")
               }))
             }),
           timeout
@@ -3340,7 +3562,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#other").fill("other")
               yield* page.locator("#target").fill("new")
               assert.deepStrictEqual({
@@ -3386,7 +3608,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 ? "target.style.display = \"none\"; setTimeout(() => target.style.display = \"\", 100)"
                 : change.startsWith("readonly")
                 ? "target.setAttribute(\"aria-readonly\", \"true\")"
-                : "target.setAttribute(\"aria-disabled\", \"true\")"
+                : "target.setAttribute(\"role\", \"textbox\"); target.setAttribute(\"aria-disabled\", \"true\")"
               const { url } = yield* fixture(() =>
                 `<input id="other"><p id="target">old</p><script>
               document.designMode = "on";
@@ -3594,7 +3816,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           </script>`
             )
             const page = yield* newPage
-            yield* page.goto(fixtureUrl(origin, `<input id="other" value="safe"><iframe src="${child}"></iframe>`))
+            yield* page.goto(fixtureUrl(origin, `<input id="other" value="safe"><iframe src="${child}"></iframe>`), {
+              waitUntil: "load"
+            })
             const target = page.frame(page.locator("iframe")).locator("#target")
             const exit = yield* target.fill("new").pipe(Deadline.within("2 seconds"), Effect.exit)
             assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.dataset.beforeInput), "seen")
@@ -3612,7 +3836,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const child = fixtureUrl(crossSite, `<p id="target">old</p><script>document.designMode="on";</script>`)
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`))
+              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`), {
+                waitUntil: "load"
+              })
               yield* page.activate
               const target = page.frame(page.locator("iframe")).locator("#target")
               assert(target instanceof LocatorImpl)
@@ -3662,7 +3888,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const child = fixtureUrl(origin, `<p id="target">old</p><script>document.designMode="on";</script>`)
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`))
+              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`), {
+                waitUntil: "load"
+              })
               const target = page.frame(page.locator("iframe")).locator("#target")
               assert(target instanceof LocatorImpl)
               const adapter = target.owner.runtime.model.adapter
@@ -3744,7 +3972,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const child = fixtureUrl(origin, `<p id="target">old</p><script>document.designMode="on";</script>`)
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`))
+              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`), {
+                waitUntil: "load"
+              })
               const target = page.frame(page.locator("iframe")).locator("#target")
               assert(target instanceof LocatorImpl)
               const adapter = target.owner.runtime.model.adapter
@@ -3807,7 +4037,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`))
+              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`), {
+                waitUntil: "load"
+              })
               yield* page.activate
               const frame = page.frame(page.locator("iframe"))
               const target = frame.locator("#target")
@@ -3902,7 +4134,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.activate
             const frame = page.frame(page.locator("iframe"))
             const result = yield* frame.locator("#target").fill("new").pipe(Deadline.within("2 seconds"), Effect.result)
@@ -3952,7 +4184,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.activate
               yield* page.locator("#other").click()
               yield* page.locator("#other").fill("other")
@@ -4009,7 +4241,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#parent").fill("parent")
             const frame = page.frame(page.locator("iframe"))
             yield* frame.locator("#target").fill("new")
@@ -4195,121 +4427,101 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }), timeout)
       }
 
-      // Optional checkability must be established before dispatching input. Check and uncheck read it the same way
+      // Option and treeitem are checkable with no aria-checked: check clicks, then requires aria-checked="true"
       for (const kind of ["option", "treeitem", "native option"] as const) {
-        for (
-          const state of [
-            "absent",
-            "undefined",
-            "empty",
-            "UNDEFINED",
-            "Undefined",
-            " ",
-            "\t\n",
-            " true ",
-            " false ",
-            " mixed ",
-            " undefined ",
-            "yes",
-            "bogus"
-          ] as const
-        ) {
-          for (const operation of ["read", "check"] as const) {
-            it.effect(
-              `rejects ${kind} checked ${operation} before input when aria-checked is ${state}`,
-              () =>
-                Effect.gen(function*() {
-                  const attribute = state === "absent"
-                    ? ""
-                    : state === "empty"
-                    ? "aria-checked=\"\""
-                    : `aria-checked="${state}"`
-                  const { url } = yield* fixture(() =>
-                    `${
-                      kind === "native option"
-                        ? `<select id="selection" size="2"><option value="a" selected>First</option><option id="target" value="b" ${attribute}>Second</option></select>`
-                        : `<div id="target" role="${kind}" aria-selected="true" ${attribute}>Item</div>`
-                    }<script>document.body.dataset.events = '0';
-                  for (const type of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'input', 'change', 'focusin', 'keydown']) {
-                    document.addEventListener(type, () => { document.body.dataset.events = String(Number(document.body.dataset.events) + 1) }, true)
-                  }</script>`
-                  )
-                  yield* Effect.scoped(Effect.gen(function*() {
-                    const page = yield* newPage
-                    yield* page.goto(url, { waitUntil: "load" })
-                    const target = page.locator("#target")
-                    if (operation === "read") {
-                      for (const checked of [true, false]) {
-                        assert.strictEqual(
-                          yield* page.getByRole(kind === "native option" ? "option" : kind, { checked }).count,
-                          0
-                        )
-                      }
-                      const snapshot = yield* page.snapshot()
-                      assert.isFalse([...snapshot.refs.values()].some((node) => node.states.has("checked")))
-                    }
-                    const failure = yield* (operation === "read" ? target.isChecked : target.check()).pipe(
-                      Effect.match({
-                        onFailure: (error) => error,
-                        onSuccess: () => undefined
-                      })
-                    )
-                    assert.deepStrictEqual(yield* page.locator("body").readAttribute("data-events"), Option.some("0"))
-                    if (kind === "native option") {
-                      assert.strictEqual(yield* page.locator("#selection").readValue, "a")
-                    }
-                    assert(Locator.isLocatorError(failure) && failure.reason._tag === "WrongElement", String(failure))
-                  }))
-                }),
-              timeout
-            )
-          }
-        }
+        it.effect(
+          `clicks ${kind} for check and fails StateUnchanged when only its selection changes`,
+          () =>
+            Effect.gen(function*() {
+              const { url } = yield* fixture(() =>
+                `${
+                  kind === "native option"
+                    ? `<select id="selection" size="2"><option value="a" selected>First</option><option id="target" value="b">Second</option></select>`
+                    : `<div id="target" role="${kind}" aria-selected="false" onclick="this.setAttribute('aria-selected', 'true')">Item</div>`
+                }<script>document.body.dataset.events = '0';
+                  document.addEventListener('click', () => { document.body.dataset.events = String(Number(document.body.dataset.events) + 1) }, true)</script>`
+              )
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* newPage
+                yield* page.goto(url, { waitUntil: "load" })
+                const target = page.locator("#target")
+                assert.isFalse(yield* target.isChecked)
+                yield* target.pipe(Expect.toBeChecked({ checked: false }), Deadline.within("1 second"))
+                // Already unchecked, so uncheck sends no input
+                yield* target.uncheck()
+                assert.deepStrictEqual(yield* page.locator("body").readAttribute("data-events"), Option.some("0"))
+                const native = kind === "native option"
+                if (native) assert.strictEqual(yield* page.locator("#selection").readValue, "a")
+                // An option in a listbox select has no box of its own in stock WebKit, so check can't reach its click
+                if (native && !listboxOptionsVisible[name]) return
+                const failure = yield* target.check().pipe(Deadline.within("1 second"), Effect.flip)
+                assert(Locator.isLocatorError(failure) && failure.reason._tag === "StateUnchanged", String(failure))
+                assert.deepStrictEqual(yield* page.locator("body").readAttribute("data-events"), Option.some("1"))
+                // The click selects a native option before check finds it still unchecked
+                if (native) assert.strictEqual(yield* page.locator("#selection").readValue, "b")
+              }))
+            }),
+          timeout
+        )
       }
 
-      for (const role of ["checkbox", "radio", "switch", "menuitemcheckbox", "menuitemradio"] as const) {
-        it.effect(`preserves ${role} checked defaults and actions`, () =>
-          Effect.gen(function*() {
-            const { url } = yield* fixture(() =>
-              `<div id="target" role="${role}" onclick="this.setAttribute('aria-checked', this.getAttribute('aria-checked') === 'true' ? 'false' : 'true')">Item</div><div id="undefined" role="${role}" aria-checked="undefined">Undefined</div>`
-            )
-            yield* Effect.scoped(Effect.gen(function*() {
-              const page = yield* newPage
-              yield* page.goto(url, { waitUntil: "load" })
-              const target = page.locator("#target")
-              assert.isFalse(yield* target.isChecked)
-              assert.isFalse(yield* page.locator("#undefined").isChecked)
-              for (
-                const token of [
-                  "",
-                  "undefined",
-                  "UNDEFINED",
-                  "Undefined",
-                  " ",
-                  "\t\n",
-                  " true ",
-                  " false ",
-                  " mixed ",
-                  " undefined ",
-                  "yes",
-                  "bogus"
-                ]
-              ) {
-                yield* page.evaluateInMainWorld(
-                  (token) => document.getElementById("undefined")!.setAttribute("aria-checked", token),
-                  token
-                )
-                assert.isFalse(yield* page.locator("#undefined").isChecked, token)
-                assert.strictEqual(yield* page.getByRole(role, { name: "Undefined", checked: false }).count, 1, token)
-                const snapshot = yield* page.snapshot()
-                assert.isFalse([...snapshot.refs.values()].some((node) => node.states.has("checked")), token)
-              }
-              yield* target.check()
-              assert.isTrue(yield* target.isChecked)
-              yield* target.uncheck()
-              assert.isFalse(yield* target.isChecked)
-            }))
-          }), timeout)
+      for (
+        const role of [
+          "checkbox",
+          "radio",
+          "switch",
+          "menuitemcheckbox",
+          "menuitemradio",
+          "option",
+          "treeitem"
+        ] as const
+      ) {
+        it.effect(
+          `reads ${role} without a valid aria-checked as unchecked, and checks it`,
+          () =>
+            Effect.gen(function*() {
+              const { url } = yield* fixture(() =>
+                `<div id="target" role="${role}" onclick="this.setAttribute('aria-checked', this.getAttribute('aria-checked') === 'true' ? 'false' : 'true')">Item</div><div id="undefined" role="${role}" aria-checked="undefined">Undefined</div>`
+              )
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* newPage
+                yield* page.goto(url, { waitUntil: "load" })
+                const target = page.locator("#target")
+                assert.isFalse(yield* target.isChecked)
+                assert.isFalse(yield* page.locator("#undefined").isChecked)
+                for (
+                  const token of [
+                    "",
+                    "undefined",
+                    "UNDEFINED",
+                    "Undefined",
+                    " ",
+                    "\t\n",
+                    " true ",
+                    " false ",
+                    " mixed ",
+                    " undefined ",
+                    "yes",
+                    "bogus"
+                  ]
+                ) {
+                  yield* page.evaluateInMainWorld(
+                    (token) => document.getElementById("undefined")!.setAttribute("aria-checked", token),
+                    token
+                  )
+                  assert.isFalse(yield* page.locator("#undefined").isChecked, token)
+                  assert.strictEqual(yield* page.getByRole(role, { name: "Undefined", checked: false }).count, 1, token)
+                  const snapshot = yield* page.snapshot()
+                  assert.isFalse([...snapshot.refs.values()].some((node) => node.states.has("checked")), token)
+                }
+                yield* target.check()
+                assert.isTrue(yield* target.isChecked)
+                yield* target.uncheck()
+                assert.isFalse(yield* target.isChecked)
+              }))
+            }),
+          timeout
+        )
       }
 
       it.effect(
@@ -4771,11 +4983,19 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             assert.strictEqual(yield* page.locator("#out").readText, "nothing yet")
             assert.deepStrictEqual(yield* page.locator("#s").selectOption({ label: "Bee" }), ["b"])
             yield* page.getByText("chose b").pipe(Expect.toBeVisible)
-            // A select without multiple keeps the matching option that comes last in the document
-            assert.deepStrictEqual(yield* page.locator("#s").selectOption([{ value: "b" }, { index: 0 }]), ["b"])
+            // A select without multiple keeps the matching option that comes first in the document
+            assert.deepStrictEqual(yield* page.locator("#s").selectOption([{ value: "b" }, { index: 0 }]), ["a"])
+            assert.strictEqual(yield* page.locator("#s").readValue, "a")
             // An option that arrives later is waited for
             assert.deepStrictEqual(yield* page.locator("#s").selectOption({ value: "l" }), ["l"])
             assert.strictEqual(yield* page.locator("#s").readValue, "l")
+            // No choices leave a select without multiple with nothing selected, not its first option
+            assert.deepStrictEqual(yield* page.locator("#s").selectOption([]), [])
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => (document.getElementById("s") as HTMLSelectElement).selectedIndex),
+              -1
+            )
+            assert.strictEqual(yield* page.locator("#s").readValue, "")
             // A multiple select gives every value chosen, in document order, and no choices deselect all
             assert.deepStrictEqual(
               yield* page.locator("#m").selectOption([{ value: "z" }, { label: "Ex" }]),
@@ -4887,7 +5107,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               const result = yield* page.locator("#d").setInputFiles(FileInput.local(folder)).pipe(Effect.exit)
               const name = path.basename(folder)
               assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [
@@ -4986,6 +5206,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               // Exercise the production watch with overlapping waits, independently of the locator input permit.
               // Completion still comes from Chromium's native events, not synthetic events or timers.
               yield* page.evaluate((source) => {
+                // oxlint-disable-next-line eslint/no-eval -- installs the helper script under test in the page
                 globalThis.eval(source)
                 const watch = Reflect.get(globalThis, "__striderFolderWatch") as (input: Element) => Promise<void>
                 const root = document.getElementById("host")!.shadowRoot!
@@ -5054,6 +5275,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               yield* page.goto(url, { waitUntil: "load" })
               // The input's own root is open; its closed ancestor hides it from the window's event path.
               yield* page.evaluate((source) => {
+                // oxlint-disable-next-line eslint/no-eval -- installs the helper script under test in the page
                 globalThis.eval(source)
                 const outer = document.getElementById("host")!.attachShadow({ mode: "closed" })
                 const host = outer.appendChild(document.createElement("div"))
@@ -5214,7 +5436,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 )
                 yield* Effect.scoped(Effect.gen(function*() {
                   const page = yield* newPage
-                  yield* page.goto(url)
+                  yield* page.goto(url, { waitUntil: "load" })
                   const result = yield* page.locator(selector).uncheck({ trial }).pipe(Effect.exit)
                   assert.strictEqual(yield* page.locator("#radio").isChecked, checked)
                   assert.strictEqual(yield* page.locator("#clicks").readText, "0")
@@ -5529,7 +5751,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             for (const role of roles) {
               const target = page.locator(`#${role}`)
               for (const action of [target.check(), target.uncheck()]) {
@@ -5595,7 +5817,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#target").check()
               assert.strictEqual(yield* page.locator("#box").isChecked, true)
             }))
@@ -5828,7 +6050,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   }</fieldset>`
                   : control
               }
-              <label for="box"><span id="go" ${mode === "target" ? "aria-disabled=\"true\"" : ""} ${
+              <label for="box"><span id="go" ${mode === "target" ? "role=\"group\" aria-disabled=\"true\"" : ""} ${
                 mode === "own"
                   ? `role="checkbox" aria-checked="false" onclick="this.setAttribute('aria-checked', 'true')"`
                   : ""
@@ -6097,7 +6319,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             for (const id of ["missing", "text", "plain"]) {
               const label = page.locator(`#${id}`)
               for (const action of [label.check(), label.uncheck()]) {
@@ -6244,6 +6466,70 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      it.effect(
+        "clicks with exactly the modifiers given while a modifier is held, then carries it again",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="m" onclick="${say("'shift ' + event.shiftKey")}">Modified</button>${out}`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.keyboard.hold("Shift")
+              // An empty list lifts the held Shift for the click, on every backend
+              yield* page.locator("#m").click({ modifiers: [] })
+              yield* page.getByText("shift false").pipe(Expect.toBeVisible)
+              const plain = page.locator("#m").click()
+              if (!(yield* supports("input.pointerModifiers"))) {
+                const error = yield* Effect.flip(plain)
+                assert(Locator.isLocatorError(error) && error.reason._tag === "Unsupported", String(error))
+                assert.strictEqual(error.reason.capability, "input.pointerModifiers")
+              } else {
+                yield* plain
+                yield* page.getByText("shift true").pipe(Expect.toBeVisible)
+              }
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "taps with one identifier for a first touch, 0 where the backend names it",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="t">Touch</button>${out}<script>const seen = []; const record = (event) => { const touch = event.type === 'touchstart' ? event.touches[0] : event.changedTouches[0]; seen.push({ type: event.type, identifier: touch.identifier }); ${
+                say("JSON.stringify(seen)")
+              } }; document.getElementById('t').addEventListener('touchstart', record); document.getElementById('t').addEventListener('touchend', record)</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const tapped = page.locator("#t").tap()
+              if (!(yield* supports("input.touch"))) {
+                const error = yield* Effect.flip(tapped)
+                assert(Locator.isLocatorError(error) && error.reason._tag === "Unsupported", String(error))
+                assert.strictEqual(error.reason.capability, "input.touch")
+                return
+              }
+              yield* tapped
+              yield* page.locator("#out").pipe(Expect.toContainText("touchend"))
+              const seen: ReadonlyArray<{ type: string; identifier: number }> = JSON
+                .parse(yield* page.locator("#out").readText)
+              // Over CDP the tap names its point's id, which Chromium reports as the identifier, so it names 0, as a
+              // first touch is numbered; WebDriver BiDi's pointer actions name no id, so Firefox numbers the touch itself
+              // and only the start and end agreeing is Strider's to keep.
+              const identifier = name === "Chromium" ? 0 : seen[0]?.identifier
+              assert.deepStrictEqual(seen.map(({ identifier, type }) => ({ type, identifier })), [
+                { type: "touchstart", identifier },
+                { type: "touchend", identifier }
+              ])
+            }))
+          }),
+        timeout
+      )
+
       it.effect("selects a paragraph with a triple click", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() =>
@@ -6266,7 +6552,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             const back = page.locator("#b").click({ button: "back" })
             if (!(yield* supports("input.sideButtons"))) {
               const error = yield* Effect.flip(back)
@@ -6292,7 +6578,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.mouse.move({ x: 0, y: 0 })
             yield* page.locator("#b").click({ position: { x: 20, y: 20 }, steps: 4 })
             const events = yield* page.evaluateInMainWorld(() =>
@@ -6307,6 +6593,36 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             ])
           }))
         }), timeout)
+
+      // A mouse has no pressure sensor, so its pointer events report 0.5 while a button is held and 0 otherwise
+      it.effect(
+        "reports a mouse's pointer pressure: 0.5 while a button is held, 0 otherwise",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<script>window.events = [];for (const type of ['pointerdown', 'pointermove', 'pointerup']) addEventListener(type, (event) => events.push(type + ' ' + event.buttons + ' ' + event.pressure))</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.mouse.move({ x: 10, y: 10 })
+              yield* Effect.scoped(Effect.gen(function*() {
+                yield* page.mouse.hold("left")
+                yield* page.mouse.move({ x: 20, y: 20 })
+              }))
+              const events = yield* page.evaluateInMainWorld(() =>
+                (globalThis as unknown as { events: Array<string> }).events
+              )
+              assert.deepStrictEqual(events, [
+                "pointermove 0 0",
+                "pointerdown 1 0.5",
+                "pointermove 1 0.5",
+                "pointerup 0 0"
+              ])
+            }))
+          }),
+        timeout
+      )
 
       it.effect("drags with pointer events, and with HTML drag where the backend can", () =>
         Effect.gen(function*() {
@@ -6901,12 +7217,27 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
              <input id="inert" inert><input id="hidden" hidden>
              <div id="inertEdit" contenteditable inert>edit</div><div id="hiddenEdit" contenteditable hidden>edit</div>
              <select id="select"></select><input id="checkbox" type="checkbox"><div id="role" role="textbox"></div>
+             <input id="readonlyColor" type="color" readonly><input id="readonlyRange" type="range" readonly>
+             <input id="readonlyText" readonly><input id="readonlyDate" type="date" readonly>
              <p class="two">a</p><p class="two">b</p>`
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
             yield* page.goto(url, { waitUntil: "load" })
-            for (const id of ["text", "date", "inherited", "case", "inert", "hidden", "readonlyAncestor"]) {
+            // The readonly attribute applies only to text-like, date and time, and number inputs.
+            for (
+              const id of [
+                "text",
+                "date",
+                "inherited",
+                "case",
+                "inert",
+                "hidden",
+                "readonlyAncestor",
+                "readonlyColor",
+                "readonlyRange"
+              ]
+            ) {
               assert.isTrue(yield* page.locator(`#${id}`).isEditable, id)
             }
             // The engine follows the native property: WebKit can suppress editability here.
@@ -6914,7 +7245,20 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               const native = yield* page.evaluateInMainWorld((id) => document.getElementById(id)!.isContentEditable, id)
               assert.strictEqual(yield* page.locator(`#${id}`).isEditable, native, id)
             }
-            for (const id of ["readonly", "disabled", "off", "aria", "ariaDisabled", "select", "checkbox", "role"]) {
+            for (
+              const id of [
+                "readonly",
+                "readonlyText",
+                "readonlyDate",
+                "disabled",
+                "off",
+                "aria",
+                "ariaDisabled",
+                "select",
+                "checkbox",
+                "role"
+              ]
+            ) {
               assert.isFalse(yield* page.locator(`#${id}`).isEditable, id)
             }
             for (const [selector, tag] of [["#absent", "NoMatch"], [".two", "StrictViolation"]] as const) {
@@ -6927,6 +7271,37 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             assert.isFalse(yield* page.locator("#text").isEditable)
           }))
         }), timeout)
+
+      it.effect(
+        "fills a readonly color or range input, and refuses a readonly text or date input",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="color" type="color" value="#000000" readonly>
+             <input id="range" type="range" value="10" readonly>
+             <input id="text" value="old" readonly><input id="date" type="date" value="2020-01-01" readonly>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#color").fill("#ff0000").pipe(Deadline.within("1 second"))
+              assert.strictEqual(yield* page.locator("#color").readValue, "#ff0000")
+              yield* page.locator("#range").fill("42").pipe(Deadline.within("1 second"))
+              assert.strictEqual(yield* page.locator("#range").readValue, "42")
+              yield* page.locator("#color").pipe(Expect.toBeEditable)
+              for (const [id, value, old] of [["text", "new", "old"], ["date", "2021-02-03", "2020-01-01"]] as const) {
+                const error = yield* page.locator(`#${id}`).fill(value).pipe(Deadline.within("1 second"), Effect.flip)
+                assert(Deadline.isTimeout(error), String(error))
+                assert(
+                  error.history.some((entry) => (entry.value as { _tag: string })._tag === "ReadOnly"),
+                  id
+                )
+                assert.strictEqual(yield* page.locator(`#${id}`).readValue, old)
+              }
+            }))
+          }),
+        timeout
+      )
 
       it.effect("reads one match at once: text, value, html, attributes, states", () =>
         Effect.gen(function*() {
@@ -7296,7 +7671,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               yield* page.locator("#summary-hint").pipe(Expect.toHaveAccessibleDescription("Summary hint"))
               // A summary without a role describes itself by its content only when aria-label or aria-labelledby named it.
               yield* page.locator("#plain-summary").pipe(Expect.toHaveAccessibleDescription(""))
-              yield* page.locator("#titled-summary").pipe(Expect.toHaveAccessibleDescription("Shipping", { not: true }))
+              // A summary named by its content is described by its title.
+              yield* page.locator("#titled-summary").pipe(Expect.toHaveAccessibleName("Shipping"))
+              yield* page.locator("#titled-summary").pipe(Expect.toHaveAccessibleDescription("Show shipping"))
               yield* page.locator("#labelled-summary").pipe(Expect.toHaveAccessibleDescription("Shipping"))
               yield* page.getByRole("button", { name: "Only title" }).pipe(Expect.toHaveAccessibleDescription(""))
               yield* page.locator("#prohibited").pipe(Expect.toHaveAccessibleDescription("Paragraph hint"))
@@ -7475,9 +7852,10 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         "expects no accessible name where the element's role prohibits naming",
         () =>
           Effect.gen(function*() {
-            // Roles such as generic, paragraph and code cannot be named, so their author label is not their name.
+            // Roles such as an explicit generic, paragraph and code cannot be named, so their author label is not
+            // their name.
             const { url } = yield* fixture(() =>
-              `<div id="generic" aria-label="Region">Text</div><p id="paragraph" aria-labelledby="reference">Text</p><code id="code" title="Snippet">x</code><span id="reference" aria-label="Reference override">Reference text</span><p id="override" role="button" aria-label="Allowed">Ignored</p><button id="content"><strong>Confirm</strong><code>code</code></button><button id="referenced" aria-labelledby="reference">Ignored</button><label for="native"><span>Native label</span></label><input id="native">`
+              `<div id="generic" role="generic" aria-label="Region">Text</div><p id="paragraph" aria-labelledby="reference">Text</p><code id="code" title="Snippet">x</code><span id="reference" aria-label="Reference override">Reference text</span><p id="override" role="button" aria-label="Allowed">Ignored</p><button id="content"><strong>Confirm</strong><code>code</code></button><button id="referenced" aria-labelledby="reference">Ignored</button><label for="native"><span>Native label</span></label><input id="native">`
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
@@ -7996,6 +8374,39 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         })), timeout)
 
       it.effect(
+        "tests a regular expression against the text as written, and a string against it collapsed",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<p id="poem">Line one\n  line   two</p><label for="field">First   name</label>` +
+              `<input id="field" placeholder="Your   name"><pre id="code">a   b</pre>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const one = Expect.toHaveCount(1)
+            // Queries and filters: a pattern sees line breaks and repeated spaces, a string matches across them
+            yield* page.getByText(/one\n {2}line {3}two/).pipe(one)
+            yield* page.getByText("one line two").pipe(one)
+            yield* page.locator("p").filter({ hasText: /line {3}two/ }).pipe(one)
+            yield* page.locator("p").filter({ hasNotText: /line two/ }).pipe(one)
+            yield* page.getByLabel(/First {3}name/).pipe(one)
+            yield* page.getByLabel("First name").pipe(one)
+            yield* page.getByPlaceholder(/Your {3}name/).pipe(one)
+            yield* page.getByPlaceholder("Your name", { exact: true }).pipe(one)
+            // Expectations, on the text content and on the rendered text
+            const poem = page.locator("#poem")
+            yield* poem.pipe(Expect.toHaveText(/^Line one\n {2}line {3}two$/))
+            yield* poem.pipe(Expect.toContainText(/line {3}two/))
+            yield* poem.pipe(Expect.toHaveText("Line one line two"))
+            yield* poem.pipe(Expect.toContainText(["one line"]))
+            const code = page.locator("#code")
+            yield* code.pipe(Expect.toHaveText(/^a {3}b$/, { useInnerText: true }))
+            yield* code.pipe(Expect.toHaveText("a b", { useInnerText: true }))
+          })),
+        timeout
+      )
+
+      it.effect(
         "expects text, attributes and URLs ignoring case, rendered text, and contained lists",
         () =>
           Effect.gen(function*() {
@@ -8141,7 +8552,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             Effect.scoped(Effect.gen(function*() {
               const { url } = yield* fixture(() => `<input id="field">${logsEvents}`)
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#field").focus()
               yield* page.keyboard.insertText("héllo 嗨")
               assert.strictEqual(yield* page.locator("#field").readValue, "héllo 嗨")
@@ -8159,7 +8570,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               `<input id="field"><script>document.addEventListener("beforeinput",e=>e.preventDefault())</script>`
             )
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#field").focus()
             yield* page.keyboard.insertText("x")
             assert.strictEqual(yield* page.locator("#field").readValue, "")
@@ -8171,7 +8582,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               `<input id="field"><script>document.addEventListener("keydown",e=>e.preventDefault())</script>`
             )
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#field").focus()
             yield* page.keyboard.insertText("嗨")
             yield* page.keyboard.insertText("a")
@@ -8186,7 +8597,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 `<div id="editor" contenteditable></div><script>document.getElementById("editor").addEventListener("beforeinput",e=>{e.preventDefault();if(e.inputType==="insertText")e.target.textContent=e.data})</script>`
               )
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#editor").fill("Playwright")
               assert.strictEqual(yield* page.locator("#editor").readText, "Playwright")
             })),
@@ -8204,7 +8615,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 fixtureUrl(
                   origin,
                   `<iframe src="${fixtureUrl(where === "same-site" ? origin : crossSite, inner)}"></iframe>`
-                )
+                ),
+                { waitUntil: "load" }
               )
               const frame = page.frame(page.locator("iframe"))
               yield* frame.locator("#field").click()
@@ -8230,7 +8642,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             </script>`
               )
               const page = yield* newPage
-              yield* page.goto(fixtureUrl(origin, `<input id="other" value="safe"><iframe src="${child}"></iframe>`))
+              yield* page.goto(fixtureUrl(origin, `<input id="other" value="safe"><iframe src="${child}"></iframe>`), {
+                waitUntil: "load"
+              })
               yield* page.frame(page.locator("iframe")).locator("#field").click()
               yield* page.keyboard.insertText("x").pipe(Deadline.within("2 seconds"), Effect.exit)
               assert.strictEqual(yield* page.locator("#other").readValue, "safe")
@@ -8314,7 +8728,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 `<input id="field"><script>document.execCommand=function(){document.getElementById("field").value="replaced";return true}</script>`
               )
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#field").focus()
               yield* page.keyboard.insertText("x")
               assert.strictEqual(yield* page.locator("#field").readValue, "x")

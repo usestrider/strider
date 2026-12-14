@@ -88,6 +88,8 @@ const pointerChecks: CheckSet = {
   stable: true,
   receivesPointer: true
 }
+// Hover activates nothing, so a disabled element is hovered like any other
+const hoverChecks: CheckSet = { ...pointerChecks, enabled: false }
 const editChecks: CheckSet = {
   rendered: false,
   visible: true,
@@ -98,10 +100,10 @@ const editChecks: CheckSet = {
   stable: false,
   receivesPointer: false
 }
-const focusChecks: CheckSet = { ...editChecks, enabled: false, editable: false }
+const focusChecks: CheckSet = { ...editChecks, visible: false, enabled: false, editable: false }
 const scrollChecks: CheckSet = { ...focusChecks, notInert: false, stable: true }
 const selectChecks: CheckSet = { ...editChecks, editable: false, notInert: false }
-const noChecks: CheckSet = { ...focusChecks, visible: false, notInert: false }
+const noChecks: CheckSet = { ...focusChecks, notInert: false }
 
 const checksFor = (defaults: CheckSet, checks: Locator.Checks | undefined): Engine.Checks => ({
   rendered: checks?.rendered ?? defaults.rendered,
@@ -124,7 +126,7 @@ const sentInput =
 
 /** What a `NotReady` reason says, as a timeout's hint, suggesting focus emulation only where the backend has it. */
 
-const explain = (reason: Engine.NotReady, frames: number, emulatesFocus: boolean): string => {
+export const explain = (reason: Engine.NotReady, frames: number, emulatesFocus: boolean): string => {
   switch (reason._tag) {
     case "NoMatch":
       return "Nothing matched the locator"
@@ -142,9 +144,9 @@ const explain = (reason: Engine.NotReady, frames: number, emulatesFocus: boolean
     case "NotStable":
       return `The element kept moving: its box changed within ${frames} frames`
     case "NoRenderingOpportunity":
-      return "The page rendered no frame: a page in the background, such as the opener of a popup on Chromium, may render none; page.activate brings it to the front" +
+      return "The page rendered no frame: a page in the background under system focus, such as the opener of a popup on Chromium, may render none; page.activate brings it to the front" +
         (emulatesFocus
-          ? ", and a context made with newContext({ focus: \"emulated\" }) keeps every page rendering"
+          ? ", and a context with emulated focus, Chromium's default, keeps every page rendering: newContext({ focus: \"emulated\" }) asks for it"
           : "")
     case "Covered":
       return `Another element covers the element's action point: ${reason.by}`
@@ -559,7 +561,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const answer = yield* Runtime.sendRouted(runtime, page, request(this.steps), id, record.budget.at).pipe(
         Effect.mapError(failed)
       )
-      let steps = yield* named(answer.response)
+      const inner = yield* named(answer.response)
+      const prefixes: Array<ReadonlyArray<Engine.Step>> = []
       // Each iframe on the way, named in the document it is in, innermost first: each document is asked in its own
       // realm, so a cross-origin frame's iframe is named by its parent
       for (const hop of [...answer.routed.hops].reverse()) {
@@ -567,8 +570,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           Effect.mapError(failed)
         )
         const iframe = yield* named(Option.getOrElse(response, (): Engine.Response => ({ _tag: "NoMatch" })))
-        steps = [...iframe, { _tag: "Frame" }, ...steps]
+        prefixes.push([...iframe, { _tag: "Frame" }])
       }
+      const steps: Array<Engine.Step> = []
+      for (let i = prefixes.length - 1; i >= 0; i--) {
+        steps.push(...prefixes[i]!)
+      }
+      steps.push(...inner)
       return new LocatorImpl(this.owner, steps)
     }).pipe(Operation.named(operation, {
       attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
@@ -949,7 +957,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           point,
           options?.button ?? "left",
           options?.clickCount ?? 1,
-          options?.modifiers ?? [],
+          options?.modifiers,
           options?.steps ?? 1
         ),
       { button: options?.button }
@@ -960,19 +968,19 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       "Locator.dblclick",
       options,
       (state, point) =>
-        Input.click(state, point, options?.button ?? "left", 2, options?.modifiers ?? [], options?.steps ?? 1),
+        Input.click(state, point, options?.button ?? "left", 2, options?.modifiers, options?.steps ?? 1),
       { button: options?.button }
     )
   }
   tap(options?: Locator.PointerOptions) {
-    return this.pointer("Locator.tap", options, (state, point) => Input.tap(state, point, options?.modifiers ?? []))
+    return this.pointer("Locator.tap", options, (state, point) => Input.tap(state, point, options?.modifiers))
   }
   hover(options?: Locator.PointerOptions) {
     return this.pointer(
       "Locator.hover",
       options,
-      (state, point) => Input.move(state, point, 1, options?.modifiers ?? []),
-      { guard: false }
+      (state, point) => Input.move(state, point, 1, options?.modifiers),
+      { guard: false, checks: hoverChecks }
     )
   }
   check(options?: Locator.PointerOptions) {
@@ -1015,7 +1023,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return Effect.suspend(() => {
       const layout = Devices.layoutOf(this.owner.runtime, this.owner.page)
       if (Keys.strokes(key, layout) === undefined) return Effect.fail(this.unknownKey("Locator.press", key))
-      const wanted = options?.modifiers ?? []
+      const wanted = options?.modifiers
       return Effect.flatMap(Devices.keyRefusal(this.owner), (refused) =>
         this.act(
           "Locator.press",
@@ -1263,9 +1271,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return this.pointer(
       "Locator.dragTo",
       options,
-      (state, point, targetPoint) => Input.drag(state, point, targetPoint!, steps, options?.modifiers ?? []),
+      (state, point, targetPoint) => Input.drag(state, point, targetPoint!, steps, options?.modifiers),
       {
-        target: Effect.suspend(() => to.pointOf(options?.targetPosition, options?.checks?.rendered)),
+        target: (attempt) => to.pointOf(options?.targetPosition, options?.checks?.rendered, attempt),
         draggable: (record, io) =>
           html === "native"
             // An HTML drag is a capability: Firefox never drops one, and stock WebKit's
@@ -1714,8 +1722,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return other
   }
 
-  /** A drag target's point, with visibility/viewport checks and without pointer coverage or stability checks. */
-  pointOf(position: Mouse.Point | undefined, rendered?: boolean | undefined) {
+  /**
+   * A drag target's point, with visibility/viewport checks and without pointer coverage or stability checks, as a
+   * check of the drag's `attempt`.
+   */
+  pointOf(position: Mouse.Point | undefined, rendered: boolean | undefined, attempt: object) {
     return Effect.gen({ self: this }, function*() {
       yield* Access.check(this.owner.grant)
       // A drag's target, found inside the drag: its record, and its deadline
@@ -1738,7 +1749,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         },
         id,
         record.budget.at,
-        true
+        true,
+        attempt
       ).pipe(Effect.mapError((failure) => this.sendFailure("Locator.dragTo", failure, record)))
       if ("_tag" in answer) return Option.none()
       const response = answer.response
@@ -1774,7 +1786,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       yield* this.pointer(
         operation,
         options,
-        (state, point) => Input.click(state, point, "left", 1, options?.modifiers ?? []),
+        (state, point) => Input.click(state, point, "left", 1, options?.modifiers),
         { checked: true }
       )
       if (options?.trial === true) return
@@ -1845,8 +1857,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     ) => ReadonlyArray<Adapter.InputEvent>,
     extra: {
       readonly guard?: boolean
+      /** The action's default checks, which `options.checks` overrides. */
+      readonly checks?: CheckSet
       readonly checked?: boolean
-      readonly target?: Effect.Effect<
+      /** The drag's destination point, checked in the action's attempt. */
+      readonly target?: (attempt: object) => Effect.Effect<
         Option.Option<{ readonly x: number; readonly y: number; readonly frame?: Target.NavigableId }>,
         unknown
       >
@@ -1872,7 +1887,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return this.act(
       operation,
       options,
-      pointerChecks,
+      extra.checks ?? pointerChecks,
       { _tag: "Point", position, guard, checked: extra.checked },
       (ready, io, record) =>
         Effect.gen({ self: this }, function*() {
@@ -1881,7 +1896,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           if (ready.draggable && extra.draggable !== undefined && (yield* extra.draggable(record, io)) === "done") {
             return "done" as const
           }
-          if (Input.anyModifier(state, options?.modifiers ?? [])) {
+          if (Input.anyModifier(state, options?.modifiers)) {
             yield* this.requires(operation, "input.pointerModifiers", record.id)
           }
           if (extra.button === "back" || extra.button === "forward") {
@@ -1889,7 +1904,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           }
           let target: { readonly x: number; readonly y: number; readonly frame?: Target.NavigableId } | undefined
           if (extra.target !== undefined) {
-            const point = yield* extra.target.pipe(Effect.catch((failure) =>
+            const point = yield* extra.target(io.attempt).pipe(Effect.catch((failure) =>
               Deadline.isTimeout(failure) || Target.isTargetGone(failure) ||
                 Locator.isLocatorError(failure) && failure.reason._tag === "LocatorHandlerFailed" ?
                 Effect.fail(failure) :
@@ -1905,9 +1920,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           }
           const events = gesture(state, ready.point!, target)
           yield* io.send(events, target === undefined ? [] : [target.frame ?? this.owner.page.id])
-          const last = events.filter((event): event is Extract<Adapter.InputEvent, { _tag: "Mouse" }> =>
+          const last = events.findLast((event): event is Extract<Adapter.InputEvent, { _tag: "Mouse" }> =>
             event._tag === "Mouse"
-          ).at(-1)
+          )
           if (last !== undefined) {
             state.position = { x: last.x, y: last.y }
           }
@@ -2135,6 +2150,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         ) => Effect.Effect<void, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
         /** Removes the guard the round armed: what stopped the gesture, if anything did. */
         readonly disarm: Effect.Effect<Option.Option<string>>
+        /** The attempt this input belongs to, which any further check of the action's shares. */
+        readonly attempt: object
         /**
          * Says what the input `perform` sends from here may have done, the hint of the action's timeout while it may
          * have reached the page, and returns that timeout, for `perform`'s own waits at the deadline to fail with.
@@ -2172,6 +2189,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const inRound = Engine.appliesInRound(action)
       // Where the cycle of scroll alignments for a covered target stands, carried from round to round
       let alignment = 0
+      // The attempt the rounds belong to: one ends when its last check isn't ready, and the next runs the page's
+      // `noWaitAfter` locator handlers again
+      let attempt = {}
       const round = (cap: number, apply: boolean, stability?: string, final = false, sample = false) =>
         Effect.suspend(() => {
           return owner.page.execution.action(
@@ -2190,7 +2210,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             },
             id,
             budget.at,
-            final
+            final,
+            attempt
           )
         }).pipe(
           Effect.tap((answer) =>
@@ -2348,11 +2369,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                   if (Deadline.isTimeout(error) || (error.reason._tag !== "Gone" && error.unsent !== true)) {
                     Input.uncertain(owner.page.inputState, `${operation}: ${error.message}`, events)
                   }
-                })
+                }).pipe(Effect.andThen(Devices.restoring(owner, events)))
               ),
               // Cut short, by a deadline or a dialog, it may still have pressed something
               Effect.onInterrupt(() =>
-                Effect.sync(() => Input.uncertain(owner.page.inputState, `${operation}: interrupted`, events))
+                Effect.sync(() => Input.uncertain(owner.page.inputState, `${operation}: interrupted`, events)).pipe(
+                  Effect.andThen(Devices.restoring(owner, events))
+                )
               ),
               Effect.mapError((error) => Runtime.fromAdapter(error, id, owner.runtime.backend)),
               Effect.raceFirst(Runtime.promptBlocked(owner.page, true)),
@@ -2431,6 +2454,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             const done = yield* perform(again.value.response, {
               send: send(again.value),
               disarm,
+              attempt,
               unconfirmed: (said) => {
                 unconfirmed = said
                 return () =>
@@ -2456,6 +2480,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           })
           const outcome = yield* record.bound(permitted, () => hint())
           if (outcome !== "again") return extra.result === undefined ? undefined as A : extra.result(outcome.done)
+          attempt = {}
         }
       })
       return yield* attempts.pipe(Effect.catchTag("Deadline", (failure) => Effect.fail(timedOut(failure.hint))))
