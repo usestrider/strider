@@ -501,6 +501,40 @@ describe("CdpAdapter headers of a document response", () => {
   const responses = (facts: ReadonlyArray<Adapter.Fact>) =>
     facts.flatMap((fact) => fact._tag === "ResponseReceived" ? [fact.response] : [])
 
+  it.effect("delivers a page crash before ending its session while another page awaits response headers", () =>
+    Effect.gen(function*() {
+      const fixture = yield* pendingDocument()
+      const second = { ...session, key: "S2" as Protocol.SessionKey }
+      const deliveredAtEnd: Array<boolean> = []
+      const crashDelivered = () =>
+        fixture.facts.some((fact) => fact._tag === "NavigableRemoved" && fact.reason._tag === "PageCrashed")
+      const state: State.State = {
+        ...fixture.state,
+        control: {
+          ...control,
+          session: () => second,
+          end: (ended) => {
+            if (ended === second) deliveredAtEnd.push(crashDelivered())
+          }
+        }
+      }
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      handlers.apply("Target.attachedToTarget", {
+        sessionId: second.key,
+        waitingForDebugger: false,
+        targetInfo: { targetId: "T2", type: "page", title: "", url: "about:blank", attached: true }
+      }, { state, target: undefined, received: 0 })
+      fixture.commit()
+      yield* state.buffer.flush
+      handlers.apply("Inspector.targetCrashed", {}, { state, target: state.targets.get(second)!, received: 0 })
+      yield* state.buffer.flush
+      fixture.apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "L1" })
+      fixture.apply("Network.responseReceivedExtraInfo", { ...received(200, {}), requestId: "L1" })
+      yield* state.buffer.flush
+      assert.isTrue(crashDelivered())
+      assert.deepStrictEqual(deliveredAtEnd, [true])
+    }).pipe(Effect.scoped))
+
   // Chromium can send a document response's ExtraInfo, with its `Set-Cookie`, after the document commits: seen on
   // macOS Chrome for Testing 155, where `responseReceivedExtraInfo` came 11 ms after `Page.frameNavigated`
   it.effect("gives a document its Set-Cookie when the ExtraInfo comes after the commit", () =>
