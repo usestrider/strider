@@ -3536,6 +3536,62 @@ export const engine = (backend: Backend) =>
             assert.strictEqual(count(yield* buttons("Outside")), 1)
           }), timeout)
 
+        it.effect("a slot exposes its boxless fallback to role queries and owners only while unassigned", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<div id="host"></div>`,
+              `() => {
+                document.querySelector('#host').attachShadow({ mode: 'open' }).innerHTML =
+                  '<div role="group" aria-owns="fallback"></div><slot><span id="fallback" role="button" style="display:contents">Fallback</span></slot>'
+              }`
+            )
+            const fallback = (includeHidden = false) =>
+              send({ op: "count", steps: [role("button", text("Fallback", true), includeHidden)] })
+            assert.strictEqual(count(yield* fallback()), 1)
+            yield* call(`() => { document.querySelector('#host').textContent = 'Assigned' }`, [])
+            assert.strictEqual(count(yield* fallback(true)), 1)
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const visible = yield* send({ op: "visible", steps: [{ _tag: "Css", selector: "#fallback" }] })
+            assert(visible._tag === "Visible")
+            assert.deepStrictEqual(
+              {
+                matched: count(yield* fallback()),
+                inSnapshot: JSON.stringify(snapshot.root).includes("Fallback"),
+                visible: visible.visible
+              },
+              { matched: 0, inSnapshot: false, visible: false }
+            )
+          }), timeout)
+
+        it.effect("a host exposes a boxless light child to role queries and owners only while slotted", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<div role="group" aria-owns="light"></div><div id="host">
+<span role="button" id="light" slot="action" style="display:contents">Action</span></div>`,
+              `() => { document.querySelector('#host').attachShadow({ mode: 'open' }).innerHTML = '<slot name="action"></slot>' }`
+            )
+            const action = (includeHidden = false) =>
+              send({ op: "count", steps: [role("button", text("Action", true), includeHidden)] })
+            assert.strictEqual(count(yield* action()), 1)
+            yield* call(`() => { document.querySelector('#light').slot = 'missing' }`, [])
+            assert.strictEqual(count(yield* action(true)), 1)
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const visible = yield* send({ op: "visible", steps: [{ _tag: "Css", selector: "#light" }] })
+            assert(visible._tag === "Visible")
+            assert.deepStrictEqual(
+              {
+                matched: count(yield* action()),
+                inSnapshot: JSON.stringify(snapshot.root).includes("Action"),
+                visible: visible.visible
+              },
+              { matched: 0, inSnapshot: false, visible: false }
+            )
+          }), timeout)
+
         it.effect("a textarea's initial text is its value, not a child of its textbox", () =>
           Effect.gen(function*() {
             const { send } = yield* open(backend, `<textarea>Initial</textarea>`)
