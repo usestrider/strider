@@ -3464,7 +3464,8 @@ export function engine(render: (root: SnapNode) => string) {
    * Which ancestors scroll the point, which way, and by how much, is measured on each axis, not read from their
    * styles: an ancestor counts only when its scroll offset moves the point, and the move gives its scale, negative in
    * a mirrored scroller. An ancestor that can't bring the point closer is put back. The point is placed in the part of
-   * each scroller the viewport and the parent frames leave in view, or in all of it when none is. Without an
+   * each scroller the viewport and the parent frames leave in view, or in all of it when none is, decided on each
+   * axis alone, since a transform can mirror one axis and not the other. Without an
    * alignment, only a scroller the point lies outside is scrolled, to put it at the centre; with one, every scroller
    * puts it at that edge or the centre. Without an alignment, a point the browser already paints the element at
    * is left where it is, and no ancestor is tried. Answers whether a scroller brought the point closer.
@@ -3475,8 +3476,11 @@ export function engine(render: (root: SnapNode) => string) {
     inherited?: Clip,
     alignment?: typeof coverAlignments[number]
   ): boolean => {
+    type Interval = { readonly low: number; readonly high: number }
     let scrolled = false
     const bounds = viewportBounds(inherited)
+    const across: Interval = { low: bounds.left, high: bounds.right }
+    const down: Interval = { low: bounds.top, high: bounds.bottom }
     // A point already exposed, inside the viewport and the parent frames' clip with the element in the paint stack
     // there, needs no scroll: nothing is tried, so no ancestor sees a scroll event
     if (alignment === undefined) {
@@ -3490,17 +3494,16 @@ export function engine(render: (root: SnapNode) => string) {
       if (point >= low && point < high && alignment === undefined) return 0
       return point - (alignment === "start" ? low : alignment === "end" ? high - 1 : (low + high) / 2)
     }
-    // Moves the point into a scroller's region along one axis, with the scale first estimated from its box. A mirrored
-    // scroller's borders and scrollbar are drawn on the other side, so it has a region of its own; the viewport, which
-    // no transform mirrors, has none.
-    const shift = (scroller: Element, axis: "x" | "y", scale: number, upright: Clip, mirrored: Clip | null) => {
+    // Moves the point into a scroller's interval along one axis, with the scale first estimated from its box. An axis
+    // that is mirrored draws the scroller's borders and scrollbar on its other side, so it has an interval of its own;
+    // the viewport, which no transform mirrors, has none.
+    const shift = (scroller: Element, axis: "x" | "y", scale: number, upright: Interval, mirrored: Interval | null) => {
       const read = () => positionPoint(element, position)[axis]
       const before = read()
       const scrollOffset = () => axis === "x" ? dom.scrollLeft(scroller) : dom.scrollTop(scroller)
       const scrollBy = (by: number) =>
         dom.scrollBy(scroller, { left: axis === "x" ? by : 0, top: axis === "y" ? by : 0, behavior: "instant" })
-      const distance = (region: Clip) =>
-        axis === "x" ? offset(before, region.left, region.right) : offset(before, region.top, region.bottom)
+      const distance = (interval: Interval) => offset(before, interval.low, interval.high)
       const start = scrollOffset()
       const estimate = distance(upright) || (mirrored === null ? 0 : distance(mirrored))
       if (estimate === 0) return
@@ -3537,30 +3540,34 @@ export function engine(render: (root: SnapNode) => string) {
       const height = ancestor instanceof HTMLElement ? dom.offsetHeight(ancestor) : 0
       const scaleX = width > 0 && rect.width > 0 ? rect.width / width : 1
       const scaleY = height > 0 && rect.height > 0 ? rect.height / height : 1
-      const region = (mirrored: boolean): Clip => {
-        const startX = dom.clientLeft(ancestor) * scaleX
-        const startY = dom.clientTop(ancestor) * scaleY
-        const clientWidth = dom.clientWidth(ancestor) * scaleX
-        const clientHeight = dom.clientHeight(ancestor) * scaleY
-        const left = mirrored ? rect.right - startX - clientWidth : rect.left + startX
-        const top = mirrored ? rect.bottom - startY - clientHeight : rect.top + startY
-        const box = { left, top, right: left + clientWidth, bottom: top + clientHeight }
-        const shown = {
-          left: Math.max(box.left, bounds.left),
-          top: Math.max(box.top, bounds.top),
-          right: Math.min(box.right, bounds.right),
-          bottom: Math.min(box.bottom, bounds.bottom)
-        }
-        return shown.right > shown.left && shown.bottom > shown.top ? shown : box
+      // The part of an axis's client interval in view, or all of it when none is
+      const shown = (low: number, size: number, view: Interval): Interval => {
+        const high = low + size
+        const visible = { low: Math.max(low, view.low), high: Math.min(high, view.high) }
+        return visible.high > visible.low ? visible : { low, high }
       }
-      const upright = region(false)
-      const mirrored = region(true)
-      shift(ancestor, "x", scaleX, upright, mirrored)
-      shift(ancestor, "y", scaleY, upright, mirrored)
+      const startX = dom.clientLeft(ancestor) * scaleX
+      const startY = dom.clientTop(ancestor) * scaleY
+      const sizeX = dom.clientWidth(ancestor) * scaleX
+      const sizeY = dom.clientHeight(ancestor) * scaleY
+      shift(
+        ancestor,
+        "x",
+        scaleX,
+        shown(rect.left + startX, sizeX, across),
+        shown(rect.right - startX - sizeX, sizeX, across)
+      )
+      shift(
+        ancestor,
+        "y",
+        scaleY,
+        shown(rect.top + startY, sizeY, down),
+        shown(rect.bottom - startY - sizeY, sizeY, down)
+      )
     }
     if (viewport !== null) {
-      shift(viewport, "x", 1, bounds, null)
-      shift(viewport, "y", 1, bounds, null)
+      shift(viewport, "x", 1, across, null)
+      shift(viewport, "y", 1, down, null)
     }
     return scrolled
   }
