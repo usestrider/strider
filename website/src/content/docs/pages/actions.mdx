@@ -199,6 +199,19 @@ An action's `visible` check requires CSS visibility, content visibility, and a n
 
 Two checks scroll, and both only while the viewport check is enabled. The viewport check scrolls a target wholly clipped by a scrollable container, including containers around a frame in its parent page; clipping by a container that cannot scroll doesn't trigger it. The pointer check scrolls a target that is in view but covered, as by a fixed header the page was scrolled under: it scrolls the target instantly to the next of `end`, `center`, and `start`, on both axes, and checks again, going round the three until the point is clear or the deadline passes. A cover no alignment escapes, such as a full-page overlay or a container that clips the target without scrolling, still fails with `Covered`, after scrolling the page or an outer container while the action waits. Turning off the pointer check keeps the viewport check's scrolling and stops the pointer check's; turning off the viewport check stops both.
 
+With an explicit `position`, both checks scroll the point rather than the whole target. On a canvas larger than the viewport and partly in view, a click at a point still out of view scrolls that point to the centre of the visible part of the page, and of each scrollable container that moves it:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const clickFarCorner = Effect.fn("clickFarCorner")(function*(page: Page.Page) {
+  yield* page.locator("canvas").click({ position: { x: 1900, y: 1910 } })
+})
+```
+
+A point already in view scrolls nothing. Otherwise the action finds the containers that move the point by scrolling each one, and puts back any that brings it no closer, so a container's `scroll` listeners can run even when it ends where it started.
+
 - "Stable": stopped moving. "In the viewport": scrolled there. "Receives the pointer": nothing outside the element that must receive the pointer covers the point.
   "Not inert": not under an `inert` attribute, nor outside the topmost open modal dialog, the one last in the
   document. That dialog and its content aren't inert even when an ancestor has `inert`.
