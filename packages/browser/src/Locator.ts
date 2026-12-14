@@ -1916,8 +1916,6 @@ export interface Locator extends ReadonlyLocator {
    * An element with no size, such as an empty `tabindex` element, is focused too; pass `checks: { visible: true }`
    * to wait until it can be seen.
    *
-   * **Details**
-   *
    * The step that focuses it runs as a user gesture, since a browser may refuse focus from a script without one, as
    * stock WebKit does in a cross-origin frame; the page sees user activation from that step, which may outlast it.
    *
@@ -2036,8 +2034,8 @@ export interface Locator extends ReadonlyLocator {
    * - On Firefox and stock WebKit, which insert with the page's editing command, a fill fails with
    *   `BackendFailure` (`method: "insertText"`) when that command reports that it inserted nothing. A canceled
    *   `beforeinput` isn't a failure. The check has limits: Chromium's command reports nothing, and stock WebKit's
-   *   can report an insertion into an element that took none, as a read-only one, so there such a fill succeeds
-   *   with the element unchanged.
+   *   can report an insertion into an element that took none, as one a `beforeinput` handler made uneditable, so
+   *   there such a fill succeeds with the element unchanged.
    * - An input whose value isn't typed (`date`, `time`, `color`, `range`, and their kin) has it set from that
    *   world, with `input` then `change` dispatched. Equivalent browser serialization is accepted, such as
    *   lowercase color hex or omitted zero seconds. A malformed value, or a range value changed by clamping
@@ -2084,11 +2082,12 @@ export interface Locator extends ReadonlyLocator {
    * (`"ControlRight"`, `"Numpad1"`, `"KeyW"`), as `Keyboard.Key` describes; anything else fails with `InvalidInput`. `modifiers` are exactly the press's, replacing the modifiers held for it, though a character its layout types with Shift, such as `"A"`, still gets Shift; Shift turns `"a"` into `"A"`.
    *
    * The step that focuses it runs as a user gesture, which the page sees as user activation that may outlast it.
-   * The focus must then be on the element, inside it, or on the editing host or design-mode document it edits in,
-   * and, for an element in a frame, each document above it must have the focus on the frame that leads to it. When it
-   * isn't, as for an element with `visibility: hidden`, an inert one, or a disabled one whose check was turned off, or
-   * one whose focus handler moved the focus elsewhere, it fails with `WrongElement` and sends no key, so no other
-   * field gets it.
+   * When another element then has the focus, as when this one can't take it or its focus handler moved it, the action
+   * fails with `WrongElement` and sends no key, so no other field gets it. The focus may be on the element, inside it,
+   * or on the editing host or design-mode document it edits in. When no element has it, the keys are sent too, and
+   * reach the page's `body`, so `press("Escape")` works on a plain `<div>`. For an element in a frame, the same holds
+   * in each document above it, where the frame that leads to the element may have the focus. To send keys to whichever
+   * element has the focus, use `page.keyboard`.
    *
    * **Example** (Submitting a search with Enter)
    *
@@ -2115,11 +2114,12 @@ export interface Locator extends ReadonlyLocator {
    * errors.
    *
    * The step that focuses it runs as a user gesture, which the page sees as user activation that may outlast it.
-   * The focus must then be on the element, inside it, or on the editing host or design-mode document it edits in,
-   * and, for an element in a frame, each document above it must have the focus on the frame that leads to it. When it
-   * isn't, as for an element with `visibility: hidden`, an inert one, or a disabled one whose check was turned off, or
-   * one whose focus handler moved the focus elsewhere, it fails with `WrongElement` and sends no key, so no other
-   * field gets it.
+   * When another element then has the focus, as when this one can't take it or its focus handler moved it, the action
+   * fails with `WrongElement` and sends no key, so no other field gets it. The focus may be on the element, inside it,
+   * or on the editing host or design-mode document it edits in. When no element has it, the keys are sent too, and
+   * reach the page's `body`, so `press("Escape")` works on a plain `<div>`. For an element in a frame, the same holds
+   * in each document above it, where the frame that leads to the element may have the focus. To send keys to whichever
+   * element has the focus, use `page.keyboard`.
    *
    * **Example** (Typing into an autocomplete)
    *

@@ -2129,11 +2129,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   /**
    * Whether each document on the way to a frame's element has the focus on the iframe that leads to the next, outermost
    * first: `false` when an iframe moved, so the action routes again, and `WrongElement` when another element has the
-   * focus, since input would reach it instead. One round per frame.
+   * focus, since input would reach it instead. With `orNothing`, a document where no element in particular has the
+   * focus passes too. One round per frame.
    */
   private framesFocused(
     operation: string,
     routed: Runtime.Routed,
+    orNothing: boolean,
     record: Operation.Record,
     id: Diagnostics.OperationId
   ) {
@@ -2142,7 +2144,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         const answer = yield* Runtime.sendToDocument(this.owner.runtime, this.owner.page, hop.document, {
           op: "frameFocus",
           steps: hop.steps,
-          identity: hop.identity
+          identity: hop.identity,
+          orNothing
         }, id).pipe(
           Effect.mapError((failure) =>
             failure._tag === "Deadline" ? failure : this.sendFailure(operation, failure, record)
@@ -2506,14 +2509,20 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             // A trial stops at the last check, holding the permit as the action would
             if (options?.trial === true) return { done: again.value.response }
             // Input sent to the focused element starts at the page's top document: each document on the way to the
-            // element's must have the focus on the iframe that leads there
+            // element's must have the focus on the iframe that leads there, or, for keys, on nothing in particular
             const response = again.value.response
             if (
               again.value.routed.hops.length > 0 &&
               ((action._tag === "Focus" && action.recipient === true) ||
                 (action._tag === "Fill" && response._tag === "Ready" && response.fill !== "set"))
             ) {
-              const focused = yield* this.framesFocused(operation, again.value.routed, record, id)
+              const focused = yield* this.framesFocused(
+                operation,
+                again.value.routed,
+                action._tag === "Focus",
+                record,
+                id
+              )
               if (!focused) return "again" as const
             }
             unconfirmed = sentInput

@@ -171,7 +171,7 @@ export type Action =
     readonly guard: boolean
     readonly checked?: boolean | undefined
   }
-  /** With `recipient`, the focus must then be on the element, as input sent to the focused element needs. */
+  /** With `recipient`, it refuses when another element then has the focus, as keys sent to the page would reach that. */
   | { readonly _tag: "Focus"; readonly recipient?: boolean }
   | { readonly _tag: "SelectText" }
   | { readonly _tag: "Blur" }
@@ -510,9 +510,15 @@ export type Request =
   }
   /**
    * Whether an iframe on the way to an input action's element holds the focus: this document's focused element,
-   * through open shadow roots, must be the iframe, or input sent to the page stops short of the frame.
+   * through open shadow roots, must be the iframe, or input sent to the page stops short of the frame. With
+   * `orNothing`, no element in particular having the focus passes too, as it does for keys.
    */
-  | { readonly op: "frameFocus"; readonly steps: ReadonlyArray<Step>; readonly identity: string }
+  | {
+    readonly op: "frameFocus"
+    readonly steps: ReadonlyArray<Step>
+    readonly identity: string
+    readonly orNothing: boolean
+  }
   /**
    * The accessibility tree of the document, or of the one match's subtree, with inferred
    * interactivity when asked, down to `depth` levels below the root.
@@ -772,7 +778,7 @@ export const Response = Schema.Union([
   }),
   /**
    * A `frameFocus`'s answer: whether the steps still find the iframe with the identity given, and who has this
-   * document's focus instead of it, or `null` when the iframe has it.
+   * document's focus instead of it, or `null` when the iframe has it, or nothing does and that passes.
    */
   Schema.TaggedStruct("FrameFocus", { held: Schema.Boolean, active: Schema.NullOr(Schema.String) }),
   Schema.TaggedStruct("Snapshot", { root: SnapNode, generation: Schema.Number }),
@@ -3308,6 +3314,15 @@ export function engine(render: (root: SnapNode) => string) {
     ) {
       return "no element, since an invisible, inert, or disabled element can't keep the focus"
     }
+    return focusElsewhere(element)
+  }
+  /** Whether no element in particular has the document's focus, so its keys go to the body or the root element. */
+  const nothingFocused = (): boolean => {
+    const active = deepActive()
+    return active === null || active === dom.body(document) || active === dom.documentElement(document)
+  }
+  /** `focusMiss` by where the focus is now alone, whatever the element's state. */
+  const focusElsewhere = (element: Element): string | null => {
     const active = deepActive()
     if (active === null) return "nothing"
     if (flatContains(element, active)) return null
@@ -4273,7 +4288,8 @@ export function engine(render: (root: SnapNode) => string) {
       }
       case "Focus": {
         if (element instanceof HTMLElement || element instanceof SVGElement) focus(element)
-        const miss = action.recipient === true ? focusMiss(element) : null
+        // Keys need no focused element: with none, they reach the body, as a shortcut's listener expects
+        const miss = action.recipient === true && !nothingFocused() ? focusElsewhere(element) : null
         return miss === null ? answer : focusMissed(element, miss)
       }
       case "Scroll":
@@ -5878,7 +5894,11 @@ export function engine(render: (root: SnapNode) => string) {
     return {
       _tag: "FrameFocus",
       held,
-      active: held && active === iframe ? null : active === null ? "nothing" : describe(active)
+      active: (held && active === iframe) || (request.orNothing && nothingFocused())
+        ? null
+        : active === null
+        ? "nothing"
+        : describe(active)
     }
   }
 

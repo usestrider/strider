@@ -6,10 +6,21 @@ On stock WebKit, `fill`, `clear`, `focus`, `press`, `pressSequentially`, and `se
 cross-origin frame: the step that focuses it runs as a user gesture, which WebKit requires there, and the page sees
 user activation from it.
 
-`fill`, `clear`, `press`, and `pressSequentially` now fail with `WrongElement`, sending nothing, when the element
-doesn't keep the focus, as an element with `visibility: hidden`, an inert one, or a disabled one whose check was
-turned off, or when a frame above it doesn't have the focus on the frame that leads to it, as when a focus handler
-moved the focus out of the element's frame, instead of sending the input to whichever element has the focus. On Firefox and stock WebKit, a `fill` also fails with `BackendFailure`
-(`method: "insertText"`) when the page's editing command reports that it inserted nothing. Chromium's command
-reports nothing, and stock WebKit's can report an insertion into an element that took none, so there such a fill
-still succeeds unchanged.
+Some calls that succeeded before, sending their input to whichever element had the focus, now fail with `WrongElement`
+and send nothing:
+
+- `press` and `pressSequentially` on an element that can't take the focus, or whose focus handler moves it, while
+  another element has it. With no element focused, the keys are still sent and reach the page's `body`, so
+  `press("Escape")` on a plain `<div>` works as before.
+- `fill` and `clear` on an element that can't keep the focus with its checks turned off, as one with
+  `visibility: hidden`, an inert one, or a disabled one, or whose focus handler moves the focus elsewhere.
+
+The same holds in each document above an element in a frame, as when a focus handler moves the focus out of the frame.
+
+To migrate, act on the element that takes the focus, or focus it first. To send keys to whichever element has the
+focus, use `page.keyboard.press` or `page.keyboard.pressSequentially`.
+
+On Firefox and stock WebKit, a `fill` also fails with `BackendFailure` (`method: "insertText"`) when the page's editing
+command reports that it inserted nothing. Chromium's command reports nothing, and stock WebKit's can report an
+insertion into an element that took none, such as one a `beforeinput` handler made uneditable, so there such
+a fill still succeeds unchanged.
