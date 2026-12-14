@@ -847,10 +847,13 @@ export class Encode extends Schema.Error<Encode>("@usestrider/browser/protocol/P
  * **Gotchas**
  *
  * On Chromium, a crashed page or out-of-process frame keeps its session attached and answers nothing sent on it.
- * For the sessions it manages, Strider's Chromium backend ends that session as `crashed` once the browser reports
- * the crash, so commands still waiting on it, and any sent to it after, fail at once with this reason rather than
- * waiting out their deadline. A connection opened with `CdpConnection.make` doesn't end a crashed session by
- * itself: its commands wait out their deadlines.
+ * For the sessions it manages, Strider's Chromium backend ends that session as `crashed` after the browser reports
+ * the crash. Commands still waiting on it then fail with this reason, and any sent after that fail at once. A
+ * crashed frame's session ends as soon as the report is handled. A crashed page's ends once Strider has reported the
+ * page as crashed, which waits for what the browser sent earlier: while another page's response is still waiting for
+ * its headers, a command on the crashed page can stay pending until that response is released or the command reaches
+ * its own deadline. If the browser detaches the session before then, `why` is `detached`. A connection opened with
+ * `CdpConnection.make` doesn't end a crashed session by itself: its commands wait out their deadlines.
  *
  * **Example** (Telling a crashed renderer from a closed target)
  *
