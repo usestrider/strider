@@ -3923,6 +3923,264 @@ document.getElementById("list").attachShadow({ mode: "open" }).innerHTML = '<ul>
             assert.strictEqual(invalid._tag, "InvalidSelector")
           }), timeout)
 
+        it.effect("keeps a CSS URL token in a forgiving pseudo-class from changing attribute boundaries", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div><p data-a=\"b c\"></p></div>")
+            const selector = ":is(div, url(])) > [data-a~=b]"
+            const native = yield* call("(selector) => document.querySelectorAll(selector).length", [string(selector)])
+            assert.deepStrictEqual(native, { _tag: "Value", value: { type: "number", value: 1 } })
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })), 1)
+          }), timeout)
+
+        it.effect("preserves CSS scope after a URL token in a forgiving pseudo-class", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div><p></p></div>")
+            const selector = ":is(div, url(])):scope > p"
+            const native = yield* call("(selector) => document.querySelectorAll(selector).length", [string(selector)])
+            assert.deepStrictEqual(native, { _tag: "Value", value: { type: "number", value: 0 } })
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })), 0)
+          }), timeout)
+
+        it.effect("keeps CSS block contents inside a forgiving pseudo-class", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div><p></p><p></p></div>")
+            const selector = ":is(div, {) > p"
+            // Some browsers reject this syntax; those that accept it consume the unclosed block through EOF.
+            const native = yield* call(
+              `(selector) => {
+              try { return document.querySelectorAll(selector).length }
+              catch { return -1 }
+            }`,
+              [string(selector)]
+            )
+            assert(native._tag === "Value" && native.value.type === "number")
+            const actual = yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })
+            if (native.value.value === -1) {
+              assert.strictEqual(actual._tag, "InvalidSelector")
+            } else assert.strictEqual(count(actual), native.value.value)
+          }), timeout)
+
+        it.effect("ends a CSS bad string at a newline inside a forgiving pseudo-class", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div id="host"></div>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<p></p>'</script>`
+            )
+            const selector = ":is(div, \"\n) > p"
+            const native = yield* call(
+              `(selector) => {
+              const box = document.createElement('section');
+              box.innerHTML = '<div><p></p></div>';
+              try { return box.querySelectorAll(selector).length }
+              catch { return -1 }
+            }`,
+              [string(selector)]
+            )
+            assert(native._tag === "Value" && native.value.type === "number")
+            const actual = yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })
+            if (native.value.value === -1) {
+              assert.strictEqual(actual._tag, "InvalidSelector")
+            } else {
+              assert.strictEqual(native.value.value, 1)
+              assert.strictEqual(count(actual), 1)
+            }
+          }), timeout)
+
+        it.effect("reads a CSS nesting selector outside a style rule as the scope", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div><p></p></div>")
+            const selector = "& > p, :is(&) > div > p"
+            const native = yield* call("(selector) => document.querySelectorAll(selector).length", [string(selector)])
+            assert.deepStrictEqual(native, { _tag: "Value", value: { type: "number", value: 0 } })
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })), 0)
+          }), timeout)
+
+        it.effect("crosses an open shadow boundary with a CSS combinator, from the host to its shadow tree", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<section><host-tag id="host"></host-tag></section>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<p class="child">Inside</p>'</script>`
+            )
+            const css = (selector: string) =>
+              send({ op: "count", steps: [{ _tag: "Css", selector }] }).pipe(Effect.map(count))
+            assert.strictEqual(yield* css(".child"), 1)
+            // The host is the parent of its shadow tree's top-level elements, and an ancestor of all of it.
+            assert.strictEqual(yield* css("host-tag > .child"), 1)
+            assert.strictEqual(yield* css("section .child"), 1)
+          }), timeout)
+
+        it.effect(
+          "walks CSS combinators over open shadow trees, keeping siblings and pseudo-class arguments in one tree",
+          () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(
+                backend,
+                `<section><span class="before"></span><outer-host id="outer"></outer-host><closed-host id="closed"></closed-host></section>
+<script>
+document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
+  '<i class="first"></i><div class="mid"><inner-host id="inner"></inner-host></div>'
+document.getElementById("outer").shadowRoot.getElementById("inner").attachShadow({ mode: "open" }).innerHTML =
+  '<p class="deep">Deep</p>'
+document.getElementById("closed").attachShadow({ mode: "closed" }).innerHTML = '<p class="deep">Closed</p>'
+</script>`
+              )
+              const css = (selector: string) =>
+                send({ op: "count", steps: [{ _tag: "Css", selector }] })
+              // A descendant combinator crosses each open boundary on the way up, through a nested root
+              assert.strictEqual(count(yield* css("section .deep")), 1)
+              assert.strictEqual(count(yield* css(".mid .deep")), 1)
+              assert.strictEqual(count(yield* css("section > outer-host .mid > inner-host > .deep")), 1)
+              // Siblings stay in their tree: the host's light siblings aren't its shadow tree's
+              assert.strictEqual(count(yield* css(".first + .mid")), 1)
+              assert.strictEqual(count(yield* css(".before + .first")), 0)
+              assert.strictEqual(count(yield* css(".before ~ .mid")), 0)
+              // A combinator inside a pseudo-class's argument keeps its native meaning, within one tree
+              assert.strictEqual(count(yield* css(":is(outer-host > .mid)")), 0)
+              assert.strictEqual(count(yield* css("outer-host:has(> .mid)")), 0)
+              // A closed root is never searched
+              assert.strictEqual(count(yield* css("closed-host > .deep")), 0)
+              const invalid = yield* css("section > p[")
+              assert.strictEqual(invalid._tag, "InvalidSelector")
+            }),
+          timeout
+        )
+
+        it.effect("matches CSS compounds under a shadow host scope", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<section><host-tag id="host"></host-tag></section>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<div class="a"><p data-label="x > y, (z)" class="b"></p></div>'</script>`
+            )
+            for (
+              const selector of [
+                ".a > .b",
+                "host-tag > .a > .b",
+                "section .b",
+                ":is(.a, :not(div)) > [data-label=\"x > y, (z)\"]"
+              ]
+            ) {
+              assert.strictEqual(
+                count(
+                  yield* send({
+                    op: "count",
+                    steps: [
+                      { _tag: "Css", selector: "host-tag" },
+                      { _tag: "Css", selector }
+                    ]
+                  })
+                ),
+                1,
+                selector
+              )
+            }
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [
+                    { _tag: "Css", selector: ".a" },
+                    { _tag: "Css", selector: ":scope > .b" }
+                  ]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("preserves a CSS scope name separated from its colon by a comment", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<section><p></p><div><p></p></div></section>")
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [
+                    { _tag: "Css", selector: "section" },
+                    { _tag: "Css", selector: ":/**/scope > p" }
+                  ]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("consumes a CRLF ending a CSS hex escape as one newline", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<div class=\"abc\"></div>")
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [
+                    { _tag: "Css", selector: ".a\\62\r\nc" }
+                  ]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("keeps CSS comments inside compounds", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<div class=\"target\"></div>")
+            assert.strictEqual(
+              count(yield* send({ op: "count", steps: [{ _tag: "Css", selector: "div/**/.target" }] })),
+              1
+            )
+          }), timeout)
+
+        it.effect("keeps non-ASCII whitespace in CSS identifiers", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<div class=\"a\u00a0b\"></div>")
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector: ".a\u00a0b" }] })), 1)
+          }), timeout)
+
+        it.effect("preserves escaped CSS scope in a chained selector", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<section><p></p><div><p></p></div></section>")
+            const steps: ReadonlyArray<Engine.Step> = [
+              { _tag: "Css", selector: "section" },
+              { _tag: "Css", selector: ":sc\\6f pe > p" }
+            ]
+            assert.strictEqual(count(yield* send({ op: "count", steps })), 1)
+          }), timeout)
+
+        it.effect("does not treat CSS attribute text as the scope pseudo-class", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<host-tag id="host" data-label=":scope"></host-tag>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<p class="child"></p>'</script>`
+            )
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [
+                    { _tag: "Css", selector: "host-tag[data-label=\":scope\"] > .child" }
+                  ]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("rejects malformed CSS after an empty scope", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<p></p>")
+            const result = yield* send({
+              op: "count",
+              steps: [
+                { _tag: "Css", selector: ".missing" },
+                { _tag: "Css", selector: "section > p[" }
+              ]
+            })
+            assert.strictEqual(result._tag, "InvalidSelector")
+          }), timeout)
+
         it.effect("matches test ids exactly as written, by string or by pattern", () =>
           Effect.gen(function*() {
             const { send } = yield* open(

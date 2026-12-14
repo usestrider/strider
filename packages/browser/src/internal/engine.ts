@@ -2722,6 +2722,262 @@ export function engine(render: (root: SnapNode) => string) {
    */
   let xpathProbe: Element | undefined
 
+  /** A compound of a complex selector, with the combinator that joins it to the compound on its left. */
+  interface CssPart {
+    readonly combinator: " " | ">" | "+" | "~" | null
+    readonly compound: string
+  }
+
+  /** A member of a selector list: its text, its compounds, and whether it names `:scope` anywhere, as itself or `&`. */
+  interface CssMember {
+    readonly text: string
+    readonly parts: ReadonlyArray<CssPart>
+    readonly scope: boolean
+  }
+
+  /**
+   * CSS whitespace once the input is preprocessed, the only characters that separate compounds: a no-break space is
+   * part of an identifier.
+   */
+  const CSS_SPACE = /^[ \t\n]$/
+  /** What follows a backslash in an escape: up to six hex digits and the one whitespace that ends them. */
+  const CSS_HEX_ESCAPE = /^([0-9a-fA-F]{1,6})[ \t\n]?/
+  /** A character of an identifier, unescaped: ASCII letters, digits, `-`, `_`, and anything past ASCII. */
+  const CSS_NAME = /^[\w\u0080-￿-]$/
+  /** A character an identifier starts with, unescaped, unless it starts with a `-`. */
+  const CSS_NAME_START = /^[A-Za-z_\u0080-￿]$/
+  /** A number, from where the search starts: its sign, its digits and its exponent. */
+  const CSS_NUMBER = /[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?/y
+  /** What follows `url(` when it is a function, whose argument is a string, rather than a URL token. */
+  const CSS_URL_STRING = /[ \t\n]*["']/y
+
+  /**
+   * A token of CSS Syntax, as far as a selector's structure needs: where it ends, and its value. An identifier's
+   * value is its name, escapes decoded; that of a function, `(`, `[` or `{`, which opens a block, is what closes it;
+   * a delimiter's is its character; and any other token, such as a string, a URL, a hash or a number, has none.
+   */
+  interface CssToken {
+    readonly kind: "comment" | "space" | "identifier" | "open" | "delimiter" | "other"
+    readonly value: string
+    readonly end: number
+  }
+
+  /** The token of `selector`, preprocessed input, that starts at `index`. */
+  const cssToken = (selector: string, index: number): CssToken => {
+    const char = selector[index]!
+    const at = (pattern: RegExp, position: number): RegExpExecArray | null => {
+      pattern.lastIndex = position
+      return pattern.exec(selector)
+    }
+    /** Whether an escape starts at `position`: a backslash before a newline escapes nothing. */
+    const escapes = (position: number): boolean => selector[position] === "\\" && selector[position + 1] !== "\n"
+    /** The escape at `position`: where it ends, and the character it stands for, U+FFFD at the end of the input. */
+    const escape = (position: number): { readonly end: number; readonly char: string } => {
+      const hex = CSS_HEX_ESCAPE.exec(selector.slice(position + 1, position + 8))
+      if (hex === null) {
+        return { end: Math.min(position + 2, selector.length), char: selector[position + 1] ?? "�" }
+      }
+      const code = parseInt(hex[1]!, 16)
+      return {
+        end: position + 1 + hex[0].length,
+        char: code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)
+          ? "�"
+          : String.fromCodePoint(code)
+      }
+    }
+    /** Whether an identifier starts at `position`. */
+    const named = (position: number): boolean => {
+      const first = selector[position] ?? ""
+      if (first !== "-") return CSS_NAME_START.test(first) || escapes(position)
+      const second = selector[position + 1] ?? ""
+      return second === "-" || CSS_NAME_START.test(second) || escapes(position + 1)
+    }
+    /** The name at `position`, which is empty when no character of one is there. */
+    const name = (position: number): { readonly end: number; readonly value: string } => {
+      let end = position
+      let value = ""
+      while (end < selector.length) {
+        if (escapes(end)) {
+          const escaped = escape(end)
+          value += escaped.char
+          end = escaped.end
+        } else if (CSS_NAME.test(selector[end]!)) value += selector[end++]!
+        else break
+      }
+      return { end, value }
+    }
+
+    if (char === "/" && selector[index + 1] === "*") {
+      const close = selector.indexOf("*/", index + 2)
+      return { kind: "comment", value: "", end: close < 0 ? selector.length : close + 2 }
+    }
+    if (CSS_SPACE.test(char)) return { kind: "space", value: "", end: index + 1 }
+    if (char === "\"" || char === "'") {
+      // A newline ends a bad string and isn't part of it; one after a backslash continues the string
+      let end = index + 1
+      while (end < selector.length && selector[end] !== char && selector[end] !== "\n") {
+        end = selector[end] !== "\\" ? end + 1 : escapes(end) ? escape(end).end : end + 2
+      }
+      return { kind: "other", value: "", end: selector[end] === char ? end + 1 : end }
+    }
+    if (char === "#" || (char === "@" && named(index + 1))) {
+      const { end } = name(index + 1)
+      return { kind: end === index + 1 ? "delimiter" : "other", value: end === index + 1 ? char : "", end }
+    }
+    const number = at(CSS_NUMBER, index)
+    if (number !== null) {
+      const end = index + number[0].length
+      return { kind: "other", value: "", end: named(end) ? name(end).end : end }
+    }
+    if (selector.startsWith("-->", index)) return { kind: "other", value: "", end: index + 3 }
+    if (named(index)) {
+      const { end, value } = name(index)
+      if (selector[end] !== "(") return { kind: "identifier", value, end }
+      if (value.toLowerCase() !== "url" || at(CSS_URL_STRING, end + 1) !== null) {
+        return { kind: "open", value: ")", end: end + 1 }
+      }
+      // A URL token, well formed or not, ends at its first `)` that isn't escaped
+      let close = end + 1
+      while (close < selector.length && selector[close] !== ")") close = escapes(close) ? escape(close).end : close + 1
+      return { kind: "other", value: "", end: Math.min(close + 1, selector.length) }
+    }
+    if (char === "(") return { kind: "open", value: ")", end: index + 1 }
+    if (char === "[") return { kind: "open", value: "]", end: index + 1 }
+    if (char === "{") return { kind: "open", value: "}", end: index + 1 }
+    return { kind: "delimiter", value: char, end: index + 1 }
+  }
+
+  /**
+   * A selector list that parses, split at its top-level commas, each member into its compounds: `a > b c` is `a`,
+   * `>` `b` and ` ` `c`. It is read as CSS Syntax reads it, by tokens: CR LF, CR and form feed are one newline, and
+   * NUL is U+FFFD. A function, `(`, `[` or `{` opens a block that only its own closer ends, or the end of the input,
+   * and what a block holds stays in its compound, as a combinator inside `:is()` or an attribute value does. A
+   * comment joins nothing. A member names `:scope` where one colon, then that identifier, with nothing but comments
+   * between them, stand outside `[]` and `{}`, which hold no selector, and where `&` does, which outside a style rule
+   * is `:scope`.
+   */
+  const splitSelector = (source: string): Array<CssMember> => {
+    const selector = source.replace(/\r\n?|\f/g, "\n").replace(/\0/g, "�")
+    const list: Array<CssMember> = []
+    /** What closes each block that is open, the innermost last. */
+    const closers: Array<string> = []
+    let parts: Array<CssPart> = []
+    let compound = ""
+    let combinator: CssPart["combinator"] = null
+    let colons = 0
+    let scope = false
+    let start = 0
+    const flush = () => {
+      if (compound === "") return
+      parts.push({ combinator: parts.length === 0 ? null : combinator ?? " ", compound })
+      compound = ""
+      combinator = null
+    }
+    const finish = (end: number) => {
+      flush()
+      list.push({ text: selector.slice(start, end), parts, scope })
+      parts = []
+      combinator = null
+      scope = false
+      start = end + 1
+    }
+    for (let index = 0; index < selector.length;) {
+      const { end, kind, value } = cssToken(selector, index)
+      const text = selector.slice(index, end)
+      if (kind === "comment") {
+        // A comment between compounds is dropped; one inside a compound stays there, where it separates nothing
+        if (compound !== "") compound += text
+        index = end
+        continue
+      }
+      if (
+        (kind === "identifier" && colons === 1 && value.toLowerCase() === "scope" ||
+          kind === "delimiter" && value === "&") && closers.every((closer) => closer === ")")
+      ) scope = true
+      colons = kind === "delimiter" && value === ":" ? colons + 1 : 0
+      if (kind === "open") {
+        closers.push(value)
+        compound += text
+      } else if (closers.length > 0) {
+        if (kind === "delimiter" && value === closers[closers.length - 1]) closers.pop()
+        compound += text
+      } else if (kind === "space") {
+        flush()
+        combinator ??= " "
+      } else if (kind === "delimiter" && value === ",") {
+        finish(index)
+      } else if (kind === "delimiter" && (value === ">" || value === "+" || value === "~")) {
+        flush()
+        combinator = value
+      } else {
+        compound += text
+      }
+      index = end
+    }
+    finish(selector.length)
+    return list
+  }
+
+  /**
+   * The test of a complex selector's compounds over the composed tree, for one query: `>` and the descendant
+   * combinator step from a shadow root's top-level element to its host, and `+` and `~` stay among the siblings
+   * of one tree. Each compound is tested natively, so what it holds keeps its meaning within one tree. It keeps
+   * each element's native match of each compound, and whether the compounds to the left of each one match from
+   * each element, so one query tests an element against a compound at most once and visits each element from a
+   * compound at most once, whatever the number of candidates.
+   */
+  const composedMatcher = (parts: ReadonlyArray<CssPart>): (element: Element) => boolean => {
+    const matched = parts.map(() => new Map<Element, boolean>())
+    const reached = parts.map(() => new Map<Element, boolean>())
+    const matches = (element: Element, index: number): boolean => {
+      const known = matched[index]!.get(element)
+      if (known !== undefined) return known
+      const result = dom.matches(element, parts[index]!.compound)
+      matched[index]!.set(element, result)
+      return result
+    }
+    /** Whether `other` matches compound `index` and the compounds to its left match from it. */
+    const test = (other: Element, index: number): boolean => matches(other, index) && from(other, index)
+    /** Whether the compounds to the left of `index` match from `current`, whether or not it matches `index`. */
+    const from = (current: Element, index: number): boolean => {
+      if (index === 0) return true
+      const memo = reached[index]!
+      const known = memo.get(current)
+      if (known !== undefined) return known
+      const combinator = parts[index]!.combinator
+      const next = combinator === "+" || combinator === "~" ? dom.previousElementSibling : composedParent
+      if (combinator === ">" || combinator === "+") {
+        const other = next(current)
+        const result = other !== null && test(other, index - 1)
+        memo.set(current, result)
+        return result
+      }
+      // The descendant and `~` combinators hold from an element when they hold from the next one up, or that one
+      // matches: walked iteratively until an element whose answer is known, which all the walked ones share
+      const walked: Array<Element> = []
+      let result = false
+      for (let other: Element | null = current; other !== null;) {
+        const known = memo.get(other)
+        if (known !== undefined) {
+          result = known
+          break
+        }
+        walked.push(other)
+        other = next(other)
+        if (other !== null && test(other, index - 1)) {
+          result = true
+          break
+        }
+      }
+      for (const element of walked) memo.set(element, result)
+      return result
+    }
+    return (element) => from(element, parts.length - 1)
+  }
+
+  /** The detached element a CSS selector is parsed against, so a malformed one fails before any root is searched. */
+  let selectorProbe: Element | undefined
+
   /** The candidates of one query under `scope`, in tree order. */
   const query = (scope: Document | Element, step: Step): Array<Element> => {
     if (step._tag === "XPath") {
@@ -2738,22 +2994,38 @@ export function engine(render: (root: SnapNode) => string) {
           const shadow = dom.shadowRoot(element)
           if (shadow !== null) roots.push(shadow)
         }
-        const found = new Set<Element>()
-        for (const root of roots) {
-          try {
-            const all = root instanceof Document
-              ? dom.documentQuerySelectorAll(root, step.selector)
+        const native = (root: Document | Element | ShadowRoot, selector: string): Array<Element> =>
+          Array.from(
+            root instanceof Document
+              ? dom.documentQuerySelectorAll(root, selector)
               : root instanceof Element
-              ? dom.querySelectorAll(root, step.selector)
-              : root.querySelectorAll(step.selector)
-            for (const element of Array.from(all)) found.add(element)
-          } catch (error) {
-            throw {
-              invalidSelector: true,
-              selector: step.selector,
-              message: error instanceof Error ? error.message : String(error)
-            } satisfies InvalidSelector
+              ? dom.querySelectorAll(root, selector)
+              : root.querySelectorAll(selector)
+          )
+        // A member with no combinator matches natively in each root. So does one that names `:scope`, the element
+        // a native query runs from, which a compound tested on its own can't say.
+        const members = splitSelector(step.selector)
+        const simple = members.filter((member) => member.parts.length === 1 || member.scope)
+          .map((member) => member.text).join(",")
+        const complex = members.filter((member) => member.parts.length > 1 && !member.scope)
+        const found = new Set<Element>()
+        try {
+          if (simple !== "") {
+            for (const root of roots) for (const element of native(root, simple)) found.add(element)
           }
+          for (const member of complex) {
+            const matches = composedMatcher(member.parts)
+            const last = member.parts[member.parts.length - 1]!.compound
+            for (const root of roots) {
+              for (const element of native(root, last)) if (!found.has(element) && matches(element)) found.add(element)
+            }
+          }
+        } catch (error) {
+          throw {
+            invalidSelector: true,
+            selector: step.selector,
+            message: error instanceof Error ? error.message : String(error)
+          } satisfies InvalidSelector
         }
         return under.filter((element) => found.has(element))
       }
@@ -2840,6 +3112,18 @@ export function engine(render: (root: SnapNode) => string) {
           }
           break
         }
+        case "Css":
+          // Parsed as written on every resolve, against a detached element, so an empty scope still fails
+          try {
+            dom.matches(selectorProbe ??= dom.createElement(document, "div"), step.selector)
+          } catch (error) {
+            throw {
+              invalidSelector: true,
+              selector: step.selector,
+              message: error instanceof Error ? error.message : String(error)
+            } satisfies InvalidSelector
+          }
+          break
         case "XPath":
           // Checked as written on every resolve, from a detached element, so an empty scope still fails and no
           // document is searched to do it. A valid expression stays valid with its leading step read from an element.
