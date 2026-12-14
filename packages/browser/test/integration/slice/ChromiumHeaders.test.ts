@@ -1,7 +1,7 @@
 /** Chromium's definitive sent headers, including a response held by a route handler and an emulated device's Client Hints. */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Deadline, Device, NetworkRequest, Route } from "@usestrider/browser"
+import { Browser, Deadline, Device, NetworkRequest, type Page, Route } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -13,6 +13,17 @@ import { site } from "../adapter/harness.ts"
 import { assertPinned, chromium } from "../browsers.ts"
 
 const backend = Chromium.layer({ executablePath: chromium.executable }).pipe(Layer.provide(NodeServices.layer))
+
+/** The Client Hints and language the page's browser sends with a navigation to `/hello`. */
+const sentHints = Effect.fnUntraced(function*(page: Page.Page, origin: string) {
+  const request = yield* NetworkRequest.next(page, { url: `${origin}/hello` })
+  yield* page.goto(`${origin}/hello`)
+  const sent = yield* NetworkRequest.headersSent(page, yield* request).pipe(Deadline.within("1 second"))
+  return {
+    hints: [sent["sec-ch-ua"], sent["sec-ch-ua-mobile"], sent["sec-ch-ua-platform"]],
+    language: sent["accept-language"]
+  }
+})
 
 describe("Chromium sent-header waiting", () => {
   layer(backend, { excludeTestServices: true, timeout: 60_000 })((it) => {
@@ -127,12 +138,7 @@ describe("Chromium sent-header waiting", () => {
         const { origin } = yield* site
         const context = yield* Browser.newContext()
         const page = yield* context.newPage
-        const headers = Effect.gen(function*() {
-          const request = yield* NetworkRequest.next(page, { url: `${origin}/hello` })
-          yield* page.goto(`${origin}/hello`)
-          const sent = yield* NetworkRequest.headersSent(page, yield* request).pipe(Deadline.within("1 second"))
-          return [sent["sec-ch-ua"], sent["sec-ch-ua-mobile"], sent["sec-ch-ua-platform"]]
-        })
+        const headers = sentHints(page, origin).pipe(Effect.map(({ hints }) => hints))
         const baseline = yield* headers
         assert.isDefined(baseline[0])
         const device = Device.descriptors["Pixel 7"]
@@ -150,12 +156,10 @@ describe("Chromium sent-header waiting", () => {
     it.effect("keeps the browser's own Client Hints under a locale alone", () =>
       Effect.scoped(Effect.gen(function*() {
         const { origin } = yield* site
+        const { hints } = yield* sentHints(yield* Browser.newPage(), origin)
+        assert.match(hints[0] ?? "", /"Chromium";v="\d+"/)
         const page = yield* Browser.newPage({ emulation: { locale: "de-DE" } })
-        const request = yield* NetworkRequest.next(page, { url: `${origin}/hello` })
-        yield* page.goto(`${origin}/hello`)
-        const sent = yield* NetworkRequest.headersSent(page, yield* request).pipe(Deadline.within("1 second"))
-        assert.match(sent["sec-ch-ua"] ?? "", /"Chromium";v="\d+"/)
-        assert.deepStrictEqual([sent["sec-ch-ua-platform"], sent["accept-language"]], ["\"Linux\"", "de-DE"])
+        assert.deepStrictEqual(yield* sentHints(page, origin), { hints, language: "de-DE" })
       })))
   })
 })

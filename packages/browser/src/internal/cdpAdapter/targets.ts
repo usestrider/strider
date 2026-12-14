@@ -34,11 +34,14 @@ import { configureDedicatedWorker, configureTarget, configureWorker, type Setup 
 import * as HostBridge from "./hostBridge.ts"
 import * as Input from "./input.ts"
 import { frameUrl, targetKind } from "./mapping.ts"
+import { handOver } from "./network.ts"
 import { releaseHeld } from "./responses.ts"
 import {
   closingReason,
   ContextEntry,
+  type ContextGate,
   credentialsScope,
+  type DispatchContext,
   dispatchContext,
   dropPending,
   type Event,
@@ -47,7 +50,8 @@ import {
   pageless,
   placement,
   type State,
-  type TargetEntry
+  type TargetEntry,
+  type WorkerGate
 } from "./state.ts"
 import { addFrame, commit, contextFor, endNavigation, endPage, newFrame, removeRealm } from "./tree.ts"
 
@@ -75,7 +79,7 @@ const newTarget = (
   frame: FrameEntry | undefined
 ): TargetEntry => {
   const target: TargetEntry = {
-    event: undefined as unknown as import("./state.ts").DispatchContext,
+    event: undefined as unknown as DispatchContext,
     kind,
     targetId: info.targetId,
     session,
@@ -177,7 +181,10 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       target.event.target = target
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
-      if (frame !== undefined) frame.owner = target
+      if (frame !== undefined) {
+        frame.owner = target
+        handOver(state, frame)
+      }
       state.control.sync(session, gate(state, target, target.page, params.waitingForDebugger, false))
       return
     }
@@ -240,6 +247,12 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   release(target)
   interceptsWritten(target)
   target.proxyAuth?.clear()
+  // An out-of-process frame that ended moved back into its parent's process, which now owns it and its document
+  const frame = target.kind === "iframe" ? target.frame : undefined
+  if (frame !== undefined && !frame.removed && frame.parent !== undefined) {
+    frame.owner = frame.parent.owner
+    handOver(state, frame)
+  }
   for (const [key, pending] of state.pendingAttribution) {
     if (pending.target === target) dropPending(state, key, true)
   }
@@ -285,12 +298,6 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
       if (page !== undefined && why !== undefined) {
         endPage(state, page, why, `cdp: the page's session ended (${reason.why})`)
       }
-      return
-    }
-    case "iframe": {
-      // The frame moved back into its parent's process, which now owns it
-      const frame = target.frame
-      if (frame !== undefined && !frame.removed && frame.parent !== undefined) frame.owner = frame.parent.owner
       return
     }
     default:
@@ -578,7 +585,7 @@ ContextEntry.prototype.workerGate = workerGate
 // capture script are part of the staged setup, so a page that opens with no URL, such as a popup, gets them with its
 // routes, headers and overrides before its one resume. Its first navigation is then intercepted like any other.
 // Bridge calls that arrived before their realm was known are delivered once the snapshot is installed.
-export const webSocketGate: import("./state.ts").ContextGate = Effect.fnUntraced(
+export const webSocketGate: ContextGate = Effect.fnUntraced(
   function*(state, target, page, waiting, adopted) {
     const synced = yield* gate(state, target, page, waiting, adopted)
     return {
@@ -591,7 +598,7 @@ export const webSocketGate: import("./state.ts").ContextGate = Effect.fnUntraced
   }
 )
 
-export const webSocketWorkerGate: import("./state.ts").WorkerGate = Effect.fnUntraced(
+export const webSocketWorkerGate: WorkerGate = Effect.fnUntraced(
   function*(state, target, waiting) {
     const bindings = yield* HostBridge.prepare(state, target, undefined, false)
     const results = yield* Effect.all([

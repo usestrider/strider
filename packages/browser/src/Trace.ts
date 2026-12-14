@@ -54,9 +54,10 @@ export type Options = CaptureOptions & (NetworkOptions | SnapshotOptions)
  */
 export interface CaptureOptions {
   /**
-   * A screenshot after each action, navigation, and page-associated expectation, whether it succeeds or fails.
-   * Each capture has a fixed one-second budget on the browser's clock, independent of the operation's deadline.
-   * The caller waits for capture; a failed or timed-out capture is omitted without changing the operation's result.
+   * Screenshots of each action before it, as it writes its input, and after it, of each navigation before and
+   * after it, and of each page-associated expectation after it, whether it succeeds or fails. Each capture has a
+   * fixed one-second budget on the browser's clock, independent of the operation's deadline. The caller waits for
+   * capture; a failed or timed-out capture is omitted without changing the operation's result.
    *
    * @default "off"
    */
@@ -85,11 +86,18 @@ export interface NetworkOptions {
    */
   readonly domSnapshots?: false | undefined
   /**
-   * Network entries: the requests a `Har` would record, with their bodies.
+   * Network entries: the requests a `Har` would record, with their bodies, but for the scripts' unless
+   * `includeScriptBodies` is set.
    *
    * @default false
    */
   readonly network?: boolean | undefined
+  /**
+   * Keeps the bodies of the scripts a page loads, such as a `<script src>`'s, in the network entries.
+   *
+   * @default false
+   */
+  readonly includeScriptBodies?: boolean | undefined
 }
 
 /**
@@ -101,14 +109,21 @@ export interface NetworkOptions {
  */
 export interface SnapshotOptions {
   /**
-   * DOM snapshots of every frame of the page before and after each action and navigation, which the trace
-   * viewer renders.
+   * DOM snapshots of every frame of the page before and after each action, navigation, and page screenshot, and as
+   * an action writes its input, which the trace viewer renders.
    */
   readonly domSnapshots: true
   /**
    * Network entries, so DOM snapshots render with their resources.
    */
   readonly network: true
+  /**
+   * Keeps the bodies of the scripts a page loads, such as a `<script src>`'s, in the network entries. DOM
+   * snapshots render without them, since the viewer never runs a snapshot's scripts.
+   *
+   * @default false
+   */
+  readonly includeScriptBodies?: boolean | undefined
 }
 
 /**
@@ -152,10 +167,12 @@ export interface Recording extends Declaration.Registration {
  * - Export includes the local files referenced by those locations, read at export time. Source contents and file
  *   paths are included unchanged under every diagnostics preset; review the archive before sharing it.
  * - Console messages and uncaught exceptions are always recorded.
- * - `screenshots: "perAction"` adds a screenshot after each action, navigation, and page-associated expectation,
- *   whether it succeeds or fails. Value expectations without a page do not capture screenshots. The caller waits
- *   for capture, with a fixed one-second budget on the browser's clock independent of the operation's deadline.
- *   A failed or timed-out capture is omitted without changing the operation's result.
+ * - `screenshots: "perAction"` adds screenshots of each action before it, as it writes its input, and after it,
+ *   of each navigation before and after it, and of each page-associated expectation after it, whether it succeeds
+ *   or fails. A navigation writes no input, so it has no screenshot in between. Value expectations without a page
+ *   do not capture screenshots. The caller waits for capture, with a fixed one-second budget on the browser's clock
+ *   independent of the operation's deadline. A failed or timed-out capture is omitted without changing the
+ *   operation's result.
  * - `screencast` adds frames: the page's video where `Capability.Video` is supported, native frames otherwise
  *   (`Capability.Screencast`), or polled screenshots.
  * - `network` adds the requests a `Har` would record, with their bodies, and each WebSocket's messages: as the
@@ -163,8 +180,12 @@ export interface Recording extends Declaration.Registration {
  *   `observeWebSockets` is in place, where the handshake's entry carries `_observedBy: "script"`. On Firefox and
  *   WebKit, a textual response body is the text the browser decoded, not always the bytes the server sent, as in
  *   a `Har` (`network.responseBody.textBytes`).
- * - `domSnapshots` adds a snapshot of each frame of the page before and after each action and navigation, which
- *   the viewer renders with the recorded network and the action's target highlighted.
+ * - The network leaves out the bodies of the scripts a page loads, such as a `<script src>`'s, which the viewer
+ *   never runs, unless `includeScriptBodies` is set; their entries stay, with their headers and sizes. JavaScript
+ *   fetched with `fetch` or `XMLHttpRequest` keeps its body. A `Har` recorded beside the trace keeps every body.
+ * - `domSnapshots` adds a snapshot of each frame of the page before and after each action, navigation, and
+ *   `Page.screenshot`, and as an action writes its input, which the viewer renders with the recorded network and
+ *   the action's target highlighted in the snapshots at its input and after it.
  * - Times come from Strider's clock, never Effect's, so a trace made under `TestClock` still has a timeline.
  * - The trace's header states the viewport, device scale factor, mobile flag, and user agent the context was
  *   created with (`UserContext.Options.emulation`), or its page's context was; a setting it wasn't created with is
@@ -183,6 +204,10 @@ export interface Recording extends Declaration.Registration {
  * - `domSnapshots` needs `network: true`, since a snapshot's images, fonts, and cross-origin styles come from the
  *   network recording. The types refuse one without the other; options that get past them, such as a cast, fail
  *   with `InvalidInput`.
+ * - The capture at an action's input runs before its input is sent, apart from its deadline, and can't be
+ *   interrupted, so it adds to the action's time: a lookup of its target within one second, its frames' snapshots
+ *   within five seconds together, and its screenshot within one second, about seven seconds at most for each
+ *   recording that covers the action. Each capture that doesn't finish in its budget is left out.
  * - Snapshots are taken in an isolated world of Strider's, which the page can't see, and each one reads every
  *   stylesheet again. Stock WebKit has no isolated worlds, so there they run in the page's own.
  * - The viewer draws a snapshot's canvas from the action's screenshot, so canvases need
@@ -254,7 +279,8 @@ export const record = (
       ))
     }
     if (options?.network === true) {
-      yield* HarImpl.collect(runtime, found, ["response"], yield* NetworkResponse.BodyLimit, id).pipe(
+      const skip = options.includeScriptBodies === true ? undefined : TraceImpl.scriptResources
+      yield* HarImpl.collect(runtime, found, ["response"], yield* NetworkResponse.BodyLimit, id, skip).pipe(
         Effect.mapError((error) => Deadline.isTimeout(error) ? error : fail(error))
       )
     }
@@ -267,6 +293,7 @@ export const record = (
         screenshots: options?.screenshots ?? "off",
         screencast,
         network: options?.network === true,
+        scriptBodies: options?.includeScriptBodies === true,
         domSnapshots: options?.domSnapshots === true
       },
       scope

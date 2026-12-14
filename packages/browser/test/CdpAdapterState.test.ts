@@ -494,7 +494,8 @@ describe("CdpAdapter headers of a document response", () => {
       commit()
       apply("Page.frameDetached", { frameId: "C1", reason: "remove" })
       yield* state.buffer.flush
-      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+      // Its document request hadn't finished loading, so the removal ends it as aborted
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded", "RequestFailed"])
       assert.strictEqual(facts.at(-1)?._tag, "NavigableRemoved")
     }).pipe(Effect.scoped))
 
@@ -904,7 +905,7 @@ describe("CDP request attribution snapshots", () => {
           authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
         }, { state, target: parent, received: 0 })
         yield* state.buffer.flush
-        const published = facts.filter((fact) => fact._tag === "RequestSent").at(-1)!
+        const published = facts.findLast((fact) => fact._tag === "RequestSent")!
         assert(published._tag === "RequestSent")
         const auth = facts.flatMap((fact) =>
           fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" && fact.subject.phase === "auth"
@@ -1004,7 +1005,7 @@ describe("CDP request attribution snapshots", () => {
         authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
       }, { state, target: frame, received: 0 })
       yield* state.buffer.flush
-      const published = facts.filter((fact) => fact._tag === "RequestSent").at(-1)!
+      const published = facts.findLast((fact) => fact._tag === "RequestSent")!
       assert(published._tag === "RequestSent")
       const auth = facts.flatMap((fact) =>
         fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" && fact.subject.phase === "auth"
@@ -1834,7 +1835,7 @@ describe("CdpAdapter routed response source", () => {
         )
         handlers.apply("Network.responseReceived", landedAs({ hasExtraInfo: false, fromDiskCache: false }), event)
         yield* state.buffer.flush
-        const last = facts.filter((fact) => fact._tag === "ResponseReceived").at(-1)!
+        const last = facts.findLast((fact) => fact._tag === "ResponseReceived")!
         assert.strictEqual(last.response.servedBy, "network")
       }))
   }
@@ -3215,7 +3216,7 @@ it.effect("provides automatic credentials to a challenge that comes before the r
         entry._tag === "PausedRequest" && entry.phase === "auth"
       )!
       yield* Obligations.resolve(state, obligation.id, decision)
-      return calls.filter((command) => command.method === "Fetch.continueWithAuth").at(-1)
+      return calls.findLast((command) => command.method === "Fetch.continueWithAuth")
     })
     assert.deepStrictEqual(yield* answer(), {
       method: "Fetch.continueWithAuth",
@@ -3304,7 +3305,7 @@ it.effect("correlates parent-page Fetch authentication with its worker's Network
       password: "secret",
       once: true
     })
-    assert.deepStrictEqual(calls.filter((command) => command.method === "Fetch.continueWithAuth").at(-1), {
+    assert.deepStrictEqual(calls.findLast((command) => command.method === "Fetch.continueWithAuth"), {
       method: "Fetch.continueWithAuth",
       params: {
         requestId: "F1",
@@ -3358,7 +3359,7 @@ it.effect("provides automatic credentials to a parent-page challenge before its 
         entry._tag === "PausedRequest" && entry.phase === "auth"
       )!
       yield* Obligations.resolve(state, obligation.id, decision)
-      return calls.filter((command) => command.method === "Fetch.continueWithAuth").at(-1)
+      return calls.findLast((command) => command.method === "Fetch.continueWithAuth")
     })
     assert.deepStrictEqual(yield* answer(), {
       method: "Fetch.continueWithAuth",
@@ -3418,7 +3419,7 @@ it.effect("releases a worker credential attempt when its target ends while the p
         entry._tag === "PausedRequest" && entry.phase === "auth"
       )!
       yield* Obligations.resolve(state, obligation.id, decision)
-      return calls.filter((command) => command.method === "Fetch.continueWithAuth").at(-1)
+      return calls.findLast((command) => command.method === "Fetch.continueWithAuth")
     })
     assert.deepStrictEqual(yield* answer(), {
       method: "Fetch.continueWithAuth",
@@ -5012,6 +5013,173 @@ describe("CDP carried header lifetime", () => {
       Tree.endPage(state, page, new Target.PageClosed({ by: "command" }), "cdp:Target.detachedFromTarget")
       yield* state.buffer.flush
       assert.strictEqual(state.carried.size, 0)
+    }))
+})
+
+describe("CDP document handover authentication lifetime", () => {
+  it.effect("releases the parent's proxy record when the handed-over request finishes", () =>
+    Effect.gen(function*() {
+      const { state, page, target } = yield* withPage()
+      const frame = Tree.newFrame({
+        frameId: "F1",
+        id: state.ids.navigable(),
+        page,
+        parent: state.frames.get("T1")!,
+        owner: target
+      })
+      state.frames.set("F1", frame)
+      state.navigables.set(frame.id, frame)
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      handlers.apply("Network.requestWillBeSent", {
+        ...sent("http://localhost/child"),
+        type: "Document",
+        frameId: "F1"
+      }, { state, target, received: 0 })
+      target.proxyAuth = new Map([["fetch-id", { networkId: "R1", attempted: true }]])
+      const child: State.TargetEntry = {
+        ...target,
+        kind: "iframe",
+        targetId: "F1",
+        frame,
+        page,
+        session: { ...session, key: "child" } as ProtocolClient.Session,
+        proxyAuth: undefined
+      }
+      frame.owner = child
+      Network.handOver(state, frame)
+      handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 1, encodedDataLength: 10 }, {
+        state,
+        target: child,
+        received: 0
+      })
+      assert.strictEqual(target.proxyAuth.size, 0)
+    }))
+})
+
+describe("CDP document stream commit waits", () => {
+  const setup = Effect.fnUntraced(function*(child: boolean, crossSite = false) {
+    const commands: Array<string> = []
+    const wire = {
+      ...session,
+      send: (command: { method: string }) => {
+        commands.push(command.method)
+        return Effect.succeed(
+          command.method === "Network.getResponseBody"
+            ? { body: "body", base64Encoded: false }
+            : { bufferedData: btoa("body") }
+        )
+      }
+    } as unknown as ProtocolClient.Session
+    const { state, page, target } = yield* withPage(wire)
+    const frame = child
+      ? Tree.newFrame({
+        frameId: "F1",
+        id: state.ids.navigable(),
+        page,
+        parent: state.frames.get("T1")!,
+        owner: target
+      })
+      : state.frames.get("T1")!
+    state.frames.set(frame.frameId, frame)
+    state.navigables.set(frame.id, frame)
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    handlers.apply("Network.requestWillBeSent", {
+      ...sent(`${crossSite ? "http://localhost:8000" : origin}/document`),
+      type: "Document",
+      loaderId: "R1",
+      frameId: frame.frameId
+    }, { state, target, received: 0 })
+    const entry = [...state.requests.values()][0]!
+    const reading = yield* Network.responseBodyChunks(state, entry.hop).pipe(Stream.runHead, Effect.forkChild)
+    yield* TestClock.adjust("0 millis")
+    return { state, page, target, frame, handlers, reading, commands }
+  })
+
+  it.effect("does not wait for a commit for a page document", () =>
+    Effect.gen(function*() {
+      const { state, commands, reading } = yield* setup(false)
+      assert.deepStrictEqual(commands, ["Network.streamResourceContent"])
+      assert.strictEqual(state.commits.size, 0)
+      assert.isDefined(reading.pollUnsafe())
+    }))
+
+  // Whether a subframe's document request moves to another session is known only once it commits
+  it.effect("waits for the commit of a same-process iframe document", () =>
+    Effect.gen(function*() {
+      const { state, commands, reading } = yield* setup(true)
+      assert.deepStrictEqual(commands, [])
+      assert.strictEqual(state.commits.size, 1)
+      assert.isUndefined(reading.pollUnsafe())
+    }))
+
+  for (const terminal of ["aborted", "failure", "finished"] as const) {
+    it.effect(`ends a document commit wait on ${terminal}`, () =>
+      Effect.gen(function*() {
+        const { state, target, handlers, reading } = yield* setup(true, true)
+        assert.strictEqual(state.commits.size, 1)
+        if (terminal === "finished") {
+          handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 1, encodedDataLength: 4 }, {
+            state,
+            target,
+            received: 0
+          })
+        } else {
+          handlers.apply("Network.loadingFailed", {
+            requestId: "R1",
+            timestamp: 1,
+            type: "Document",
+            canceled: terminal !== "failure",
+            errorText: terminal === "failure" ? "net::ERR_CONNECTION_RESET" : "net::ERR_ABORTED"
+          }, { state, target, received: 0 })
+        }
+        yield* TestClock.adjust("0 millis")
+        assert.isDefined(reading.pollUnsafe())
+        assert.strictEqual(state.commits.size, 0)
+      }))
+  }
+
+  it.effect("ends a stream when removal aborts on the parent before the iframe target detaches", () =>
+    Effect.gen(function*() {
+      const { state, page, target, frame, handlers, reading } = yield* setup(true, true)
+      const child: State.TargetEntry = {
+        ...target,
+        kind: "iframe",
+        targetId: frame.frameId,
+        frame,
+        page,
+        session: { ...session, key: "iframe" } as ProtocolClient.Session
+      }
+      state.targets.set(child.session, child)
+      frame.owner = child
+      Network.handOver(state, frame)
+      // Chromium reports the aborted load on the parent before detaching the just-attached iframe target.
+      handlers.apply("Network.loadingFailed", {
+        requestId: "R1",
+        timestamp: 1,
+        type: "Document",
+        errorText: "net::ERR_ABORTED",
+        canceled: true
+      }, { state, target, received: 0 })
+      Targets.ended(state, child.session, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+      Tree.removeFrame(state, frame, new Target.FrameDetached({}), "cdp:Page.frameDetached")
+      yield* TestClock.adjust("0 millis")
+      assert.isDefined(reading.pollUnsafe(), "removing the frame must end the body stream")
+      assert.strictEqual(state.commits.size, 0)
+    }))
+
+  it.effect("releases a canceled reader's commit wait when the request later fails", () =>
+    Effect.gen(function*() {
+      const { state, target, handlers, reading } = yield* setup(true, true)
+      assert.strictEqual(state.commits.size, 1)
+      yield* Fiber.interrupt(reading)
+      handlers.apply("Network.loadingFailed", {
+        requestId: "R1",
+        timestamp: 1,
+        type: "Document",
+        errorText: "net::ERR_ABORTED",
+        canceled: true
+      }, { state, target, received: 0 })
+      assert.strictEqual(state.commits.size, 0)
     }))
 })
 

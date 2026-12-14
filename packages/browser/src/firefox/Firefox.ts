@@ -50,8 +50,11 @@ export interface LaunchOptions extends Browser.LaunchOptions {
    * Overriding a preference Strider sets turns off what it gives: `dom.testing.testutils.enabled: false` makes
    * `Page.collectGarbage` fail, `network.proxy.allow_hijacking_localhost: false` keeps loopback traffic off a
    * context's proxy, and, when headless, `ui.primaryPointerCapabilities` or `ui.allPointerCapabilities` change what
-   * pointer pages see. In a `userDataDir` you keep, Firefox saves them into the directory's `prefs.js`, so a later
-   * launch in that directory keeps them even without this option.
+   * pointer pages see.
+   *
+   * They last as long as the launch. In a `userDataDir` you keep, closing the browser gives each preference back the
+   * value it had before, or unsets it, unless it was changed to another value while Firefox ran. To keep a preference
+   * in that directory for every launch, set it in the directory's own `user.js`.
    *
    * **Example** (Refusing every connection through a proxy at a closed port)
    *

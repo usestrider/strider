@@ -12,7 +12,7 @@ import {
   BrowserWorker,
   ConsoleMessage,
   Deadline,
-  Declaration,
+  type Declaration,
   Download,
   Expect,
   FileChooser,
@@ -379,7 +379,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         }), timeout)
 
       it.effect(
-        "keeps a download in a caller-owned directory after its context closes, until it is deleted",
+        "keeps a download in a caller-owned directory, named from the working directory, after its context closes, until it is deleted",
         () =>
           Effect.gen(function*() {
             if (yield* refused("downloads", (page) => Download.next(page))) return
@@ -389,13 +389,15 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               (directory) => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true }))
             )
             const { file, written } = yield* Effect.scoped(Effect.gen(function*() {
-              const page = yield* Browser.newPage({ downloads: { directory } })
+              // Relative to the program's working directory, not the browser's
+              const page = yield* Browser.newPage({ downloads: { directory: path.relative(process.cwd(), directory) } })
               yield* page.goto(url)
               const download = yield* Download.next(page)
               yield* page.getByText("Export").click()
               const file = yield* download
               return { file, written: yield* file.path }
             }))
+            assert.strictEqual(path.dirname(written), directory)
             assert.isTrue(fs.existsSync(written))
             assert.strictEqual(yield* file.path, written)
             yield* file.delete
@@ -549,6 +551,35 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      it.effect(
+        "reports no file chooser for a picker no input element backs, and the page's picker is rejected",
+        () =>
+          Effect.gen(function*() {
+            // showOpenFilePicker is Chromium's alone of the three
+            if (name !== "Chromium") return
+            const { url } = yield* fixture(() =>
+              `${
+                button(
+                  "Pick",
+                  "const out = document.getElementById('out'); out.textContent = 'pending'; showOpenFilePicker().then(() => { out.textContent = 'settled: resolved' }, (error) => { out.textContent = 'settled: rejected ' + error.name + ': ' + error.message })"
+                )
+              }<p id="out">nothing yet</p>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+              const choosers = yield* FileChooser.next(page).pipe(Deadline.within("1 second"))
+              yield* page.getByRole("button", { name: "Pick" }).click()
+              const error = yield* Effect.flip(choosers)
+              assert(Deadline.isTimeout(error), String(error))
+              // Chromium rejects the picker itself while it intercepts choosers
+              yield* page.getByText("settled: rejected AbortError").pipe(Expect.toBeVisible)
+            }))
+          }),
+        timeout
+      )
+
       // ── PageNavigation and PageLifecycle on a context ──
 
       it.effect(
@@ -655,6 +686,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               const page = yield* SharedContext.newPage
               yield* page.goto(url)
               const logged = yield* ConsoleMessage.next(page, { text: "evaluated" })
+              // oxlint-disable-next-line eslint/no-eval -- tests console stack trace from in-page eval
               yield* page.evaluateInMainWorld(() => globalThis.eval("console.log('evaluated')"))
               const message = yield* logged
               const top = message.stackTrace[0]
@@ -827,6 +859,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               const collected = yield* messages.pipe(Stream.take(2), Stream.runCollect, Effect.forkScoped)
               const thrown = yield* UncaughtException.next(page, { message: "clearing before" })
               yield* page.evaluateInMainWorld(() =>
+                // oxlint-disable-next-line eslint/no-eval -- evaluates page-side console and exception trigger
                 globalThis.eval(
                   `console.log("clearing before"); setTimeout(() => { throw new Error("clearing before") })`
                 )
@@ -843,6 +876,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               assert.strictEqual(kept.entries.length, 1)
               const keptErrors = yield* UncaughtException.history(page.context, { message: "clearing before" })
               assert.strictEqual(keptErrors.entries.length, 1)
+              // oxlint-disable-next-line eslint/no-eval -- evaluates page-side console log after clearing
               yield* page.evaluateInMainWorld(() => globalThis.eval(`console.log("clearing after")`))
               const after = yield* ConsoleMessage.history(page)
               assert.deepStrictEqual(after.entries.map((message) => message.text), ["clearing after"])
@@ -898,6 +932,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             yield* page.goto(url)
             yield* logged
             yield* page.evaluateInMainWorld(() =>
+              // oxlint-disable-next-line eslint/no-eval -- evaluates page-side navigation and console log
               globalThis.eval(
                 `history.pushState(null, "", "#moved"); location.hash = "again"; console.log("same after")`
               )

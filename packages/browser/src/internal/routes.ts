@@ -360,8 +360,9 @@ const intercepted = (
 }
 
 /**
- * Registers a route for the caller's scope; removing it, or closing the scope, releases its intercept. With
- * `times`, it runs its handler for that many requests, then removes itself.
+ * Registers a route for the caller's scope. Removing it stops it matching new requests and releases its intercept
+ * once the handlers still running have decided; closing the scope releases it at once, interrupting them, and their
+ * requests fall through. With `times`, it runs its handler for that many requests, then removes itself.
  */
 export const register = <E, R, P extends Route.Phase>(
   owner: Owner,
@@ -412,13 +413,29 @@ export const register = <E, R, P extends Route.Phase>(
     const fibers = yield* FiberSet.make<Route.Decision<P>, E>().pipe(Scope.provide(scope))
     const hits = yield* SubscriptionRef.make(0)
     // Requests are decided concurrently, so a use is claimed before the handler runs: between yields, nothing else
-    // runs. The route removes itself once the last request it claimed is decided, not before, since closing its
-    // scope interrupts the handlers still running and releasing its intercept could let a request go on undecided.
+    // runs. A route that has run out of uses, or was removed, claims no more, and closes its scope once the last
+    // request it claimed is decided, not before, since closing it interrupts the handlers still running and
+    // releasing its intercept could let a request go on undecided.
     let left = times ?? Number.POSITIVE_INFINITY
     let deciding = 0
-    const settled = Effect.suspend(() =>
-      --deciding === 0 && left === 0 ? Operation.detached(Scope.close(scope, Exit.void)) : Effect.void
+    const close = Effect.suspend(() =>
+      deciding === 0 && left === 0 ? Operation.detached(Scope.close(scope, Exit.void)) : Effect.void
     )
+    // A request paused before the scope closed may still ask the route; it claims nothing then, and falls through.
+    // Added after the handlers' FiberSet, so it runs before they are interrupted, and a handler interrupted then can
+    // be told from one that interrupted itself.
+    let closed = false
+    yield* Scope.addFinalizer(
+      scope,
+      Effect.sync(() => {
+        left = 0
+        closed = true
+      })
+    )
+    const settled = Effect.suspend(() => {
+      deciding--
+      return close
+    })
     const route: Model.RouteEntry = {
       phase,
       matches,
@@ -427,7 +444,7 @@ export const register = <E, R, P extends Route.Phase>(
           if (left === 0) return Effect.succeed({ _tag: "Fallthrough" } as const)
           left--
           deciding++
-          return times === undefined ? decide(obligation, paused, changed) : decide(obligation, paused, changed).pipe(
+          return decide(obligation, paused, changed).pipe(
             Effect.map((answer): Model.RouteAnswer => ({ ...answer, settled })),
             Effect.onInterrupt(() => settled)
           )
@@ -454,6 +471,11 @@ export const register = <E, R, P extends Route.Phase>(
         if (Option.isNone(exit)) {
           yield* Fiber.interrupt(fiber)
           return yield* failed(`it took more than ${Duration.format(budget)}`)
+        }
+        // Interrupted by its route's scope closing while it ran: the routes below decide, as they would had it
+        // never matched. A handler that interrupted itself gets the default, as for any other failure.
+        if (closed && Exit.isFailure(exit.value) && Cause.hasInterruptsOnly(exit.value.cause)) {
+          return { _tag: "Fallthrough" } as const
         }
         if (Exit.isFailure(exit.value)) return yield* failed("it failed", exit.value.cause)
         const data = RouteDecision.data(exit.value.value)
@@ -484,7 +506,11 @@ export const register = <E, R, P extends Route.Phase>(
       Effect.onError(() => Scope.close(scope, Exit.void))
     )
     const registration: Route.Registration = {
-      remove: Scope.close(scope, Exit.void),
+      // A handler still running finishes within its budget, and may fall through to the routes below
+      remove: Effect.suspend(() => {
+        left = 0
+        return close
+      }),
       hits: Watchable.make({
         ref: hits,
         project: Option.some,

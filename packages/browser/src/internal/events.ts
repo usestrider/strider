@@ -458,7 +458,7 @@ export const next = <A, B, PE, PR, DE = never>(
           unfinished === "" ? waited : `${waited}; ${unfinished.charAt(0).toLowerCase()}${unfinished.slice(1)}`
         )
       }
-      const late = channel.entries.filter((entry) => entry.sequence < since && accepts(entry)).at(-1)
+      const late = channel.entries.findLast((entry) => entry.sequence < since && accepts(entry))
       if (late === undefined) return Option.some(waited)
       const before = `${Math.round((subscribed - late.at) / 1e6)} ms before ${kind.operation} subscribed`
       // The predicate never saw an event from before the wait, and running it at the deadline could take effects or

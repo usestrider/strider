@@ -26,9 +26,11 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
+import type * as RequestSizes from "../requestSizes.ts"
 import * as Retired from "../retired.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
+import type * as Input from "./input.ts"
 import * as SystemAccess from "./systemAccess.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -198,6 +200,8 @@ export interface RequestEntry {
    * followed by a hop that goes to the network, so a successor starts unfulfilled.
    */
   fulfilled: boolean
+  /** The current hop's header blocks, as its response's start counted them, for a hop that then fails. */
+  headerBytes: RequestSizes.HeaderBytes
   /**
    * Each hop's request body size, `null` where Firefox doesn't say: a request's data is its first body, which a
    * hop that sent none still answers with (QUIRKS.md, Q183).
@@ -300,9 +304,9 @@ export interface State extends Kit.Ending {
    * The context, and its origin and size, that a page's pointer input naming no frame went to when a button was
    * pressed, until every button is up; the mouse input between goes there too, while it lasts.
    */
-  readonly mouseCapture: Map<L1Target.NavigableId, import("./input.ts").PointerTarget>
+  readonly mouseCapture: Map<L1Target.NavigableId, Input.PointerTarget>
   /** The same for a touch, from its start until it ends or is canceled. */
-  readonly touchCapture: Map<L1Target.NavigableId, import("./input.ts").PointerTarget>
+  readonly touchCapture: Map<L1Target.NavigableId, Input.PointerTarget>
   /**
    * The context each page's last mouse event went to, until the page ends. The next one that goes to another first
    * moves the pointer out of each frame of another origin it leaves, and into each it enters (`crossFrames`).

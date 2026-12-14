@@ -291,7 +291,7 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
   const runFrames = (at: number) => {
     frameDriver = undefined
     const time = frameTime(at)
-    for (const id of [...frameQueue.keys()]) {
+    for (const id of Array.from(frameQueue.keys())) {
       const timer = frameQueue.get(id)
       // One an earlier frame canceled doesn't run
       if (timer === undefined) continue
@@ -364,7 +364,7 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
   const toRunning = () => {
     skew = ticks - realPerf()
     floor = ticks
-    for (const timer of [...timers.values()]) {
+    for (const timer of Array.from(timers.values())) {
       if (!timer.frame) continue
       timers.delete(timer.id)
       queueFrame(timer)

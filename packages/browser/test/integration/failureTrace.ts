@@ -97,6 +97,18 @@
  * holding or waiting for it. It captures once per launch,
  * never blocks the launch, and records nothing for one that answers; `scripts/integration-macos.md` states its bounds.
  *
+ * On Linux, `groupProbe.ts` adds `group-left` to a child's process connection when the process group it leads, as a
+ * browser the launcher spawns detached does, still has members 1 s after it exited: each member's pid, ppid, state,
+ * `comm`, command line, `wchan`, ids in each PID namespace, tracer, thread count and pending, blocked, ignored and
+ * caught signal masks, each of its threads' state, `wchan` and kernel stack (or that it is unreadable, as it is
+ * without root), and the same of a tracer outside the group, read from `/proc`; again at 6 s, after the launcher's
+ * first SIGTERM has had its five seconds, at 9 s, before its SIGKILL, and at 30 s, when it stops; and `group-empty`,
+ * with the time since the exit, once a recorded group empties. A group that empties within 1 s records nothing. It
+ * never signals the group, beyond signal 0 to check it exists, and nothing waits on it. The shared trace is written
+ * when the file's suite ends, not when a hook times out. But an event a shared connection records while a case's body
+ * runs goes to that case's trace, discarded when it passes, as a shared browser's group can empty after the next case
+ * has started; so the probe records a shared browser's in the shared trace, whatever runs then.
+ *
  * In macOS jobs the Chromium worker test and the deliberate-crash identity test (`ChromiumIdentity.test.ts`, crash
  * with direct page attachment), plus their files' shared scopes, keep their full ordinary bounded history, raw traffic
  * and late cleanup on a pass, independent of the 16 MiB passing quota below; `scripts/integration-macos.md` says when
