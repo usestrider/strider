@@ -95,6 +95,25 @@ describe("a capture's frame being replaced", () => {
       assert.deepStrictEqual((yield* entry.state.get).navigating, [])
     }))
 
+  it.effect("publishes a pending navigation's end as it forgets it when its frame is detached", () =>
+    Effect.gen(function*() {
+      const { entry, fold, start } = yield* setup()
+      yield* fold.sink({ _tag: "FrameAdded", frame, parent: page, page })
+      yield* start("pending", "crossDocument", frame)
+      assert.deepStrictEqual((yield* entry.state.get).navigating.map((each) => each.navigation), ["pending"])
+      yield* fold.sink({
+        _tag: "NavigableRemoved",
+        navigable: frame,
+        reason: new Target.FrameDetached({}),
+        evidence: "test"
+      })
+      assert.deepStrictEqual(
+        entry.events.navigation.entries.map(({ value }) => [value.navigation, value.frame, value.outcome]),
+        [["pending" as PageNavigation.Id, frame, { _tag: "FrameRemoved" }]]
+      )
+      assert.deepStrictEqual((yield* entry.state.get).navigating, [])
+    }))
+
   it.effect("forgets pending navigations when the page closes", () =>
     Effect.gen(function*() {
       const { entry, fold, start } = yield* setup()
