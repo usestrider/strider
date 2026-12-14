@@ -2490,6 +2490,22 @@ export const contents = (
         timeout
       )
 
+      it.effect("keeps the caller's frames when a source URL contains a null character", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const evaluate = yield* evaluator(page)
+          const fn = new Function(
+            "return function own() {\n  throw new Error(\"boom\")\n  //# sourceURL=app.js\u0000suffix\n}"
+          )() as () => never
+          const reason = (reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError).reason
+          assert.strictEqual(reason._tag, "EvaluationThrown")
+          if (reason._tag === "EvaluationThrown") {
+            const lines = Option.getOrThrow(reason.exception.stack).split("\n")
+            assert.include(lines[1], "at own")
+            assert.lengthOf(lines, 2)
+          }
+        }).pipe(Effect.scoped), timeout)
+
       it.effect("keeps an evaluation stack when a source map URL ends in a hash", () =>
         Effect.gen(function*() {
           const page = yield* SharedContext.newPage

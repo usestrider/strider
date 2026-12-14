@@ -58,12 +58,11 @@ export const beforeUnloadMessage: Readonly<Record<string, string>> = {
 }
 
 /**
- * The stack of an Error made where a thenable an evaluation returned rejects. Firefox reports where the awaiting
- * promise was rejected, which is the library's own code, and none of the function's frames.
+ * The stack of the Error created in the returned thenable, with its caller's frames.
  */
 export const thenableRejectionStack: Readonly<Record<"Chromium" | "Firefox" | "WebKit", Option.Option<string>>> = {
   Chromium: Option.some("Error: boom\n    at late (<anonymous>:3:28)\n    at Object.then (<anonymous>:2:37)"),
-  Firefox: Option.none(),
+  Firefox: Option.some("Error: boom\n    at late (<anonymous>:3:28)\n    at then (<anonymous>:2:37)"),
   WebKit: Option.some("Error: boom\n    at late\n    at then")
 }
 

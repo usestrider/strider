@@ -10,6 +10,7 @@ import {
   Browser,
   Capability,
   Condition,
+  ConsoleMessage,
   Deadline,
   Diagnostics,
   Dialog,
@@ -1401,6 +1402,26 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
           yield* page.getByRole("button", { name: "Login" }).click()
           yield* page.getByText("You logged into a secure area!").pipe(Expect.toBeVisible)
         }), timeout)
+
+      it.effect("keeps generated script names out of page stacks logged to a trace", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const trace = yield* Trace.record(page)
+          const logged = yield* ConsoleMessage.next(page)
+          const stack = yield* page.evaluateInMainWorld(() => {
+            const stack = new Error("diagnostic").stack ?? ""
+            console.log(stack)
+            return stack
+          })
+          const message = yield* logged
+          const out = path.join(directory(), "trace.zip")
+          yield* trace.exportTrace(out)
+          const archived = lines((yield* unzip(out)).get("trace.trace")).find((event) => event.type === "console")
+          assert.notMatch(JSON.stringify(message.stackTrace), /__strider_(?:evaluation|settle)_/)
+          assert.strictEqual(message.text, stack)
+          assert.strictEqual(archived?.text, stack)
+          assert.notMatch(stack, /__strider_(?:evaluation|settle)_/)
+        }).pipe(Effect.scoped), timeout)
 
       it.effect(
         "records a trace that nests in the program's spans, with screenshots, console, errors and network",
