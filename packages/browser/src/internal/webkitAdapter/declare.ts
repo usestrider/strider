@@ -23,9 +23,11 @@ import {
   pageHandleOf,
   processOfContext,
   resizeWindow,
-  scaleOfContext
+  scaleOfContext,
+  withFocusPermit
 } from "./automation.ts"
 import { overrideCapability } from "./capabilities.ts"
+import * as FileChooser from "./fileChooser.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { type ContextEntry, type PageEntry, placement, type State, type TargetEntry } from "./state.ts"
 import * as Viewport from "./viewport.ts"
@@ -140,7 +142,10 @@ const writeBootstrap = Effect.fnUntraced(function*(state: State, target: TargetE
   if (main?.hostBridges !== undefined) {
     yield* HostBridge.prepare(state, target, main.hostBridges)
   }
-  return yield* Page.setBootstrapScript(main === undefined ? {} : { source: main.source }).pipe(
+  // A launched browser's pages queue the inputs whose choosers it cancels, in every document, before any script of
+  // the page's runs
+  const source = (state.automation === undefined ? "" : FileChooser.source) + (main?.source ?? "")
+  return yield* Page.setBootstrapScript(source === "" ? {} : { source }).pipe(
     Protocol.on(target.session)
   )
 })
@@ -226,14 +231,17 @@ const applyFocus = Effect.fnUntraced(function*(state: State, scope: Adapter.Decl
   const handles = new Map<PageEntry, Automation.BrowsingContextHandle>()
   for (const page of pages) handles.set(page, yield* pageHandleOf(state, page))
   if (pages.length === 0) return
-  yield* state.focusPermit.withPermits(1)(Effect.gen(function*() {
-    for (const [page, handle] of handles) {
-      if (page.ended) continue
-      yield* activateWindow(handle, yield* processOfContext(state, page.context))
-      page.focusGiven = true
-    }
-    yield* confirmFocus(state, focusedPages(state))
-  }))
+  yield* withFocusPermit(
+    state,
+    Effect.gen(function*() {
+      for (const [page, handle] of handles) {
+        if (page.ended || page.closing !== undefined) continue
+        yield* activateWindow(handle, yield* processOfContext(state, page.context))
+        page.focusGiven = true
+      }
+      yield* confirmFocus(state, focusedPages(state))
+    })
+  )
 })
 
 const applyDeclaration = (
@@ -270,8 +278,10 @@ const applyDeclaration = (
         concurrency: "unbounded",
         discard: true
       })
-    // Refused as they're declared: stock WebKit reports no file chooser and no download, and pauses no challenge
+    // Documents loaded before their page's script was set queue nothing until it's run in them
     case "FileChooser":
+      return Effect.forEach(pagesInScope(state, scope), (page) => FileChooser.install(state, page), { discard: true })
+    // Refused as they're declared: stock WebKit reports no download, and pauses no challenge
     case "Downloads":
     case "Challenges":
     case "ConsoleArguments":
@@ -285,8 +295,8 @@ const applyDeclaration = (
 
 export const declare = Effect.fnUntraced(
   function*(state: State, scope: Adapter.DeclarationScope, declaration: Adapter.Declaration) {
-    if (declaration._tag === "FileChooser") {
-      return yield* Effect.fail(Kit.unsupported("fileChooser", "stock WebKit reports no file chooser"))
+    if (declaration._tag === "FileChooser" && state.automation === undefined) {
+      return yield* Effect.fail(Kit.unsupported("fileChooser", "stock WebKit's inspector reports no file chooser"))
     }
     if (declaration._tag === "Downloads") {
       return yield* Effect.fail(Kit.unsupported("downloads", "stock WebKit reports no downloads"))

@@ -9,8 +9,11 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
+import * as Redacted from "effect/Redacted"
 import * as References from "effect/References"
+import * as Result from "effect/Result"
 import * as Diagnostics from "../Diagnostics.ts"
+import type * as Url from "../Url.ts"
 import * as Adapter from "./adapter.ts"
 import type * as Fold from "./fold.ts"
 import * as Handoff from "./handoff.ts"
@@ -169,8 +172,8 @@ const decidePrompt = Effect.fnUntraced(function*(
 })
 
 /**
- * A file chooser, as a dialog is decided: the handler the fold chose, else cancel, reported as an `AutoResolution`,
- * in a context the library created. A chooser in another context is left as the browser has it.
+ * A file chooser, as a dialog is decided: the handler the fold chose, else, or if the backend refuses its decision,
+ * cancel, reported as an `AutoResolution`, in a context the library created. A chooser in another context is left as the browser has it.
  */
 const decideChooser = Effect.fnUntraced(function*(
   fold: Fold.Fold,
@@ -179,9 +182,17 @@ const decideChooser = Effect.fnUntraced(function*(
 ) {
   if (Option.isSome(handler)) {
     const decision = yield* handler.value.decide(chooser, obligation)
-    // A handler's files are set under its deadline, as part of its decision, which leaves nothing to send
     if (Option.isSome(decision)) {
-      return decision.value._tag === "SetFiles" ? undefined : yield* resolve(adapter, obligation, decision.value)
+      // A handler's files are set under its deadline, as part of its decision, which leaves nothing to send; a
+      // refusal there fails the handler, which reports it, and the chooser is canceled below
+      if (decision.value._tag === "SetFiles") return
+      const sent = yield* Effect.exit(adapter.resolve(obligation, decision.value))
+      const why = refused(sent)
+      if (Option.isNone(why)) return
+      // Not applied, so the chooser is canceled as for a handler that failed
+      yield* logUnhandled(
+        `FileChooser.handle: the handler's decision for the file chooser couldn't be applied, so canceling it decides: ${why.value}`
+      )
     }
   }
   if (Option.isNone(page) || Option.isNone(context) || !owned) return
@@ -205,6 +216,59 @@ const decideRequest = (
   return decideByRoutes(fold, adapter, request, settled).pipe(
     Effect.ensuring(Effect.suspend(() => Effect.all(settled, { discard: true })))
   )
+}
+
+/**
+ * Records on the request's hop what a decision the browser took sent, when it continued the request with changes,
+ * so what reads the request as sent, such as a HAR, sees them.
+ */
+const continued = (
+  fold: Fold.Fold,
+  adapter: Adapter.AdapterConnection,
+  paused: Model.PausedRequestEvent,
+  decision: Adapter.Decision
+) => {
+  if (paused.phase !== "request" || decision._tag !== "Continue" || Option.isNone(decision.overrides)) {
+    return Effect.void
+  }
+  const { body, headers, method, url } = decision.overrides.value
+  if (url === undefined && method === undefined && headers === undefined && body === undefined) return Effect.void
+  return fold.continued(paused.request.hop, {
+    url: (url ?? paused.request.url) as Url.Url,
+    method: (method ?? paused.request.method) as Model.ContinuedRequest["method"],
+    headers: Option.fromUndefinedOr(sentHeaders(adapter, paused.request.headers, headers, body)),
+    body: Option.fromUndefinedOr(body)
+  })
+}
+
+/**
+ * The headers a continue with changes sent: the route's set, or the request's own where only its body changed. A
+ * route's set has no `Content-Length`, which the adapter or the browser states: the new body's length where there is
+ * one, and the request's own otherwise. `Cookie` is the paused request's where the adapter sends that one again
+ * (`continueKeepsCookie`), and left out elsewhere, where only the browser's report says which one went.
+ */
+const sentHeaders = (
+  adapter: Adapter.AdapterConnection,
+  paused: Readonly<Record<string, unknown>>,
+  given: Readonly<Record<string, string>> | undefined,
+  body: Uint8Array | undefined
+): Readonly<Record<string, string>> | undefined => {
+  if (given === undefined && body === undefined) return undefined
+  const isLength = (name: string) => name.toLowerCase() === "content-length"
+  const own = Object.entries(paused).map(([name, value]): [string, string] => [
+    name,
+    Redacted.isRedacted(value) ? String(Redacted.value(value)) : String(value)
+  ])
+  const isCookie = (name: string) => name.toLowerCase() === "cookie"
+  const cookie = adapter.continueKeepsCookie ? own.filter(([name]) => isCookie(name)) : []
+  const length = body === undefined
+    ? own.filter(([name]) => isLength(name))
+    : [["content-length", String(body.length)] as const]
+  return Object.fromEntries([
+    ...(given === undefined ? own : Object.entries(given)).filter(([name]) => !isLength(name) && !isCookie(name)),
+    ...cookie,
+    ...length
+  ])
 }
 
 const decideByRoutes = Effect.fnUntraced(function*(
@@ -232,7 +296,7 @@ const decideByRoutes = Effect.fnUntraced(function*(
     }
     if (answer._tag === "Decided") {
       const sent = yield* Effect.exit(adapter.resolve(obligation, answer.decision))
-      if (Exit.isSuccess(sent)) return
+      if (Exit.isSuccess(sent)) return yield* continued(fold, adapter, paused, answer.decision)
       // A request that ended has nothing left to decide; one the backend refused a decision for still waits for
       // one, so it gets the default
       const why = refused(sent)
@@ -249,8 +313,13 @@ const decideByRoutes = Effect.fnUntraced(function*(
     at: Adapter.now()
   })
   if (changed !== undefined) {
-    const sent = yield* Effect.exit(adapter.resolve(obligation, changed.decision))
-    const why = refused(sent)
+    let why: Option.Option<string>
+    if (Result.isFailure(changed.decision)) why = Option.some(changed.decision.failure)
+    else {
+      const sent = yield* Effect.exit(adapter.resolve(obligation, changed.decision.success))
+      if (Exit.isSuccess(sent)) return yield* continued(fold, adapter, paused, changed.decision.success)
+      why = refused(sent)
+    }
     if (Option.isNone(why)) return
     yield* logUnhandled(
       `The changes routes made to ${shown} couldn't be applied, so it continues unchanged: ${why.value}`

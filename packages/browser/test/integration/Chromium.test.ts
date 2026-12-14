@@ -92,7 +92,7 @@ describe("Chromium over CDP", () => {
               })
               yield* Effect.scoped(Effect.gen(function*() {
                 const launcher = debugging === "pipe" ? ChromiumLauncher.launch : ChromiumLauncher.launchWithPort
-                const { transport } = yield* launcher({ executablePath: executable })
+                const { transport } = yield* launcher({ startupWindow: true, executablePath: executable })
                 const cdp = yield* CdpConnection.make(transport)
                 const { page } = yield* openPage(cdp)
                 const result = yield* Runtime.evaluate({
@@ -118,6 +118,7 @@ describe("Chromium over CDP", () => {
               const port = yield* freePort
               const launcher = debugging === "pipe" ? ChromiumLauncher.launch : ChromiumLauncher.launchWithPort
               const { transport } = yield* launcher({
+                startupWindow: false,
                 executablePath: executable,
                 args: [`--remote-debugging-port=${port}`]
               })
@@ -134,6 +135,7 @@ describe("Chromium over CDP", () => {
           Effect.gen(function*() {
             const port = yield* heldPort
             const error = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: false,
               executablePath: executable,
               args: [`--remote-debugging-port=${port}`]
             }).pipe(Effect.flip)
@@ -149,6 +151,7 @@ describe("Chromium over CDP", () => {
           Effect.gen(function*() {
             const port = yield* heldPort
             const error = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: false,
               executablePath: executable,
               args: ["--remote-debugging-port=0", `--remote-debugging-port=${port}`]
             }).pipe(Effect.flip)

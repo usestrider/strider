@@ -31,6 +31,6 @@ export const pairedInterval = (head: ReadonlyArray<number>, base: ReadonlyArray<
     [60, 2.001],
     [120, 1.98]
   ]
-  const t = table.filter(([df]) => df! <= logs.length - 1).at(-1)![1]!
+  const t = table.findLast(([df]) => df! <= logs.length - 1)![1]!
   return { ratio: Math.exp(mean), low: Math.exp(mean - t * se), high: Math.exp(mean + t * se), pairs: logs.length }
 }

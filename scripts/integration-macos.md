@@ -3,7 +3,6 @@
 CI runs it as the `integration-macos` job in `.github/workflows/integration.yml`, on GitHub's standard Apple Silicon
 `macos-15` runner ([runner image labels](https://github.com/actions/runner-images#available-images)). It runs independently
 of the Linux job, every night and on manual dispatch.
-No macOS browser execution has been validated on the Linux development machine.
 
 Run locally on Apple Silicon macOS with Node 24 and the repository's pinned pnpm:
 
@@ -58,9 +57,9 @@ Updating these pins requires downloading and hashing both archives and validatin
   these with `integration-macos.log` for 14 days, separately from Linux's artifact. Native crash evidence and two
   passing protocol scopes are retained as described below. Bash pipefail keeps test failures visible through `tee`.
 
-The real macOS run must verify mounting/copying the Firefox app, Gatekeeper behavior, native headed browser
-launches, TLS fixtures with Homebrew OpenSSL 3, and the full adapter/slice outcomes. Investigate failures with the
-retained traces; do not turn macOS findings into skips.
+Only a run on macOS exercises mounting and copying the Firefox app, Gatekeeper, native headed browser launches, and
+TLS fixtures with Homebrew OpenSSL 3, so check a change to any of them there. Investigate failures with the retained
+traces; do not turn macOS findings into skips.
 
 For a reviewed timing investigation, dispatch `gh workflow run integration.yml --ref <reviewed-branch> -f retain_diagnostics=true`.
 This selects only the macOS job, running `STRIDER_TRACE_RETAIN_PASSES=1 pnpm test:integration:macos --no-file-parallelism`.

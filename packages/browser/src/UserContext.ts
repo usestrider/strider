@@ -246,7 +246,8 @@ export interface UserContext extends ObservedUserContext {
    * (`storageState.opfs`), where the browser has none (stock WebKit), and for an origin that can't be a secure
    * context: one that isn't HTTPS or HTTP on a loopback host such as `localhost` or `127.0.0.1`, or, for a
    * partitioned origin, whose top-level origin isn't. A cookie with an empty name refuses before mutation, with
-   * `Unsupported` (`cookies.nameless`), where the browser can't set one (Firefox).
+   * `Unsupported` (`cookies.nameless`), where the browser can't set one (Firefox). A `SameSite=None` cookie that
+   * isn't `Secure`, which browsers refuse, refuses before mutation with `InvalidInput`, on every browser.
    * Existing-page sessionStorage, HTTP cache, and service-worker registrations are unchanged.
    *
    * **Gotchas**
@@ -278,8 +279,12 @@ export interface UserContext extends ObservedUserContext {
    *
    * **Details**
    *
-   * It reads the cookies, and the `localStorage`, IndexedDB, and private files (`opfs`) of every origin open in
-   * the context's pages and frames.
+   * It reads the cookies, and the `localStorage`, IndexedDB, and private files (`opfs`) of every origin the
+   * context has seen: those of its pages and frames, open or since closed or navigated away from, and those of the
+   * storage state it started from. An origin no page has open is read from a page Strider opens and closes before
+   * the export returns. An origin with nothing stored is left out. A context Strider didn't create, such as the
+   * browser's default, has its origins recorded from when it is controlled, starting with the documents it has open
+   * then, until the last control of it ends.
    * A file a worker holds open through a sync access handle is read as it stands.
    *
    * **Example** (Saving a login as JSON)
@@ -322,15 +327,26 @@ export interface UserContext extends ObservedUserContext {
    *
    * **Gotchas**
    *
+   * On Chromium, a route added while a dialog is open, on a page with no route yet, can miss the request the
+   * page's script starts as that dialog returns, such as a `fetch` right after `alert`. Requests that start later
+   * are routed.
+   *
    * On Chromium, the cache setting is confirmed before this returns, except on a page a navigation is under way
-   * in: there it is sent before this returns, and the new document has it from its commit. On Firefox, a
-   * dedicated worker's requests still use the cache, and a popup another context opens while this route is in
-   * force may send its first requests past the cache too, before it gets its own context's setting.
+   * in or a dialog is open on: there it is sent before this returns, and the page has it from the dialog's close,
+   * or shortly after the new document commits. A route added while a page is navigating may not keep that new
+   * document's earliest requests out of the HTTP cache, so one its first script sends can still be answered from
+   * the cache; add the route before navigating to be sure. On Firefox, a dedicated worker's requests still use the
+   * cache, and a popup another context opens while this route is in force may send its first requests past the
+   * cache too, before it gets its own context's setting.
    *
    * On Chromium the route also sees the requests of the context's service and shared workers, except a new
    * service worker's script load, which the browser makes before the worker starts. Firefox and stock WebKit
    * don't attach service or shared workers, so their requests pass every context route
    * (`network.serviceWorkers`).
+   *
+   * On stock WebKit, a route doesn't see a synchronous XHR: the request goes to the network unrouted. A route
+   * whose pattern matches the URL of a `<link rel=preload>` stops the preload from loading at all, and no
+   * request, response, or failure is reported for it.
    *
    * The phase defaults to `"request"`. Response-only handlers require `{ phase: "response" }`, and
    * authentication handlers require `{ phase: "auth" }`. When options may omit the phase, the handler must
@@ -375,6 +391,9 @@ export interface UserContext extends ObservedUserContext {
    *
    * **Details**
    *
+   * The handler returns its connection's decision, the `Decision` that `open`, `connectToServer` or `fail`
+   * produces, so a handler that decides nothing does not compile.
+   *
    * Requires explicit script consent. The shim also reaches loaded documents, but cannot capture existing sockets
    * or constructors saved before installation. A page's own routes (`Page.routeWebSocket`) come first; among the
    * context's, the newest matching registration wins. WebKit and attached Chromium require explicit bestEffort timing,
@@ -402,7 +421,7 @@ export interface UserContext extends ObservedUserContext {
    */
   routeWebSocket<E, R>(
     pattern: Url.Pattern | string,
-    handler: (connection: WebSocketRoute.Connection) => Effect.Effect<void, E, R>,
+    handler: (connection: WebSocketRoute.Connection) => Effect.Effect<WebSocketRoute.Decision, E, R>,
     options: WebSocketRoute.Options
   ): Effect.Effect<
     WebSocketRoute.Registration,
@@ -517,6 +536,15 @@ export interface UserContext extends ObservedUserContext {
   >
   /**
    * Overrides the given settings for every page while the registration lives.
+   *
+   * **Gotchas**
+   *
+   * - On Chromium, a shared or service worker's `navigator.userAgent` stays the browser's own under an emulated
+   *   `userAgent`, though its requests send the emulated one (`emulation.userAgent.sharedWorkers`).
+   * - On Firefox, a dedicated worker's requests send the browser's own `user-agent` header, though its
+   *   `navigator.userAgent` is emulated (`emulation.userAgent.dedicatedWorkerRequests`).
+   * - A dedicated worker that's already running keeps the `navigator.userAgent` it started with; its languages and
+   *   request headers follow a new or removed declaration.
    *
    * **Example** (Dark mode for every page)
    *
@@ -767,7 +795,9 @@ export interface Options {
    * `bypass` lists hostnames or IP addresses to connect to directly, without URLs, ports, wildcards, or CIDR.
    * A hostname matches that host; `.example.com` matches the subdomains of `example.com`, not `example.com`
    * itself. Launched stock WebKit refuses the leading-dot form, and also bypasses a hostname's subdomains. Loopback
-   * destinations (`localhost`, `127.0.0.1`, and `::1`) remain direct on every backend.
+   * destinations (`localhost`, `*.localhost`, `127.0.0.1`, and `::1`) and link-local ones, such as `169.254.0.0/16`,
+   * go through the proxy unless `bypass` lists them, except on an attached Firefox, which sends loopback directly
+   * unless its own profile sets `network.proxy.allow_hijacking_localhost`.
    * Credentials answer proxy challenges once per request; website authentication still uses auth routes.
    * Stock WebKit supports proxies only when launched, and refuses credentials with `Unsupported`.
    * A launch's `defaultContext` takes a proxy for the browser's default context; a context created without one then
@@ -812,12 +842,14 @@ export interface Options {
   } | undefined
 
   /**
-   * Retains visited origins and partitions so `setStorageState` can clear them after their pages close.
+   * Lets `setStorageState` replace the context's storage, clearing the origins and partitions it has visited,
+   * including those whose pages have closed.
    *
    * **Details**
    *
    * Enabled only when creating a context; reclaiming accepts false or omission and refuses true as invalid input.
-   * Contexts that omit this option collect no storage-replacement history.
+   * A context that omits it refuses `setStorageState`. Every context records the origins it visits, for
+   * `exportStorageState`, with or without it.
    *
    * @default false
    */
@@ -828,7 +860,8 @@ export interface Options {
    * **Gotchas**
    *
    * A cookie with an empty name fails the context with `Unsupported` (`cookies.nameless`) before it is created,
-   * where the browser can't set one (Firefox).
+   * where the browser can't set one (Firefox). A `SameSite=None` cookie that isn't `Secure`, which browsers refuse,
+   * fails it with `InvalidInput` before it is created, on every browser.
    *
    * @default empty storage
    */
@@ -842,10 +875,11 @@ export interface Options {
    */
   readonly dialogs?: "dismiss" | "accept" | "leaveOpen" | undefined
   /**
-   * `"emulated"` makes every page report focus, so many pages can run at once. On Chromium it also opens each
-   * page you create as a tab, not as a window of its own, and keeps focus emulated for the context's life, which
-   * makes creating a page and closing a context faster: use it for suites that don't depend on real focus.
-   * `"system"` keeps each page you create in a window of its own, so focus and visibility are the browser's.
+   * `"emulated"` makes every page report focus, so many pages can run at once, and a popup's opener keeps
+   * rendering. On Chromium it also opens each page you create as a tab, not as a window of its own, and keeps
+   * focus emulated for the context's life, which makes creating a page and closing a context faster. `"system"`
+   * keeps each page you create in a window of its own, so focus and visibility are the browser's: use it for
+   * suites that test real focus or visibility.
    * On a WebKit Strider launches, `"emulated"` gives each page of the context, and each popup it opens, the
    * system's focus. `Unsupported` on Firefox, and on a WebKit Strider attaches to (`emulation.focus`).
    *
@@ -857,7 +891,11 @@ export interface Options {
    * `Unsupported` (`emulation.focus`), and for a popup, every operation on it but closing it and answering its
    * dialogs does.
    *
-   * @default "system"
+   * The default applies to a context Strider creates. A context it takes over rather than creates, such as a
+   * launch's default context or one `UserContext.reclaim` returns, keeps the system's focus unless this names
+   * `"emulated"`.
+   *
+   * @default "emulated" on Chromium, "system" on Firefox and WebKit
    */
   readonly focus?: "system" | "emulated" | undefined
   /**
@@ -885,6 +923,37 @@ export interface Options {
    * @default false
    */
   readonly bypassCSP?: boolean | undefined
+  /**
+   * Cancels an HTTP authentication challenge that no route answers, so the page gets the server's response, its
+   * `401` page included, instead of the browser's own handling. `Unsupported` on WebKit, which can't pause a
+   * challenge (`network.challenges`).
+   *
+   * **Details**
+   *
+   * Headless, the browser's own handling answers nothing: on Chromium a navigation fails with
+   * `net::ERR_INVALID_AUTH_CREDENTIALS` and a `fetch` never settles; Firefox waits on a prompt. On Chromium,
+   * canceling means pausing every document the context loads, which keeps request interception on and makes
+   * every request a little slower, so it is off unless you ask for it. On Chromium a `fetch`'s or a subresource's
+   * challenge still waits.
+   *
+   * A reclaimed context keeps the setting it was claimed with, unless the reclaim sets it.
+   *
+   * **Example** (Getting the server's 401 page on Chromium)
+   *
+   * ```ts import.meta.vitest
+   * import { Browser } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const program = Effect.fn("program")(function*() {
+   *   const page = yield* Browser.newPage({ cancelChallenges: true })
+   *   const response = yield* page.goto("https://example.com/private")
+   *   return response
+   * })
+   * ```
+   *
+   * @default true on Firefox, false on Chromium
+   */
+  readonly cancelChallenges?: boolean | undefined
   /**
    * The keyboard layout that key presses and typing use on the context's pages: `press`, `pressSequentially`, and
    * `page.keyboard`. On Firefox a key event's `key` follows the layout, but its `code` is the one Firefox gives that
@@ -963,6 +1032,9 @@ export interface Options {
    *
    * **Details**
    *
+   * - A relative `directory` is resolved against the program's working directory, not the browser's. That needs
+   *   Effect's `Path` in the browser's layer, as `NodeServices.layer` provides; without it, a relative directory
+   *   fails with `InvalidInput`.
    * - A browser the program shares no file system with saves downloads where it can't read them: on such a
    *   browser, `Download.stream` and `saveAs` fail with `Unsupported`.
    * - A backend without the `downloads` capability, such as WebKit, has no downloads by default, and any value

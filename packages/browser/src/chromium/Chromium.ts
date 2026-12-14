@@ -22,7 +22,7 @@ import * as CdpAdapter from "../internal/cdpAdapter.ts"
 import * as ChromiumIdentity from "../internal/chromiumIdentity.ts"
 import * as ChromiumLauncher from "../internal/chromiumLauncher.ts"
 import * as Connect from "../internal/connect.ts"
-import * as LaunchOptions from "../internal/launchOptions.ts"
+import * as LaunchOptionsImpl from "../internal/launchOptions.ts"
 import * as ProxyHttpClient from "../internal/proxyHttpClient.ts"
 import * as CdpConnection from "../protocol/CdpConnection.ts"
 import * as Protocol from "../protocol/Protocol.ts"
@@ -30,11 +30,102 @@ import type * as Url from "../Url.ts"
 import type * as UserContext from "../UserContext.ts"
 
 /**
+ * Settings for launching Chromium, Chrome, or Edge: `Browser.LaunchOptions`, and whether the browser opens its
+ * startup window.
+ *
+ * **Example** (Launching headed Chrome with its startup window)
+ *
+ * ```ts import.meta.vitest
+ * import { NodeServices } from "@effect/platform-node"
+ * import { Chromium } from "@usestrider/browser/chromium"
+ * import { Layer } from "effect"
+ *
+ * const options: Chromium.LaunchOptions = {
+ *   executablePath: "/usr/bin/google-chrome",
+ *   headless: false,
+ *   args: ["--window-size=1440,900"],
+ *   startupWindow: true
+ * }
+ *
+ * const ChromeLive = Chromium.layer(options).pipe(Layer.provide(NodeServices.layer))
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export interface LaunchOptions extends Browser.LaunchOptions {
+  /**
+   * Open Chromium's startup window, with its first tab, at launch. With `false`, the launch passes
+   * `--no-startup-window` and the browser starts with no page: open one with `Browser.newPage`. With `true`, the
+   * default context starts with one page at `about:blank`, which `browser.defaultContext.pages` lists once Strider
+   * has attached to it; wait for it with `pages.waitFor`.
+   *
+   * **When to use**
+   *
+   * Use when a program works in the browser's first tab, or needs the default context's session cookies to last
+   * while no page of its own is open.
+   *
+   * **Gotchas**
+   *
+   * Without the startup window, the default context's session cookies, those with no expiry, are cleared when its
+   * last page closes while the browser runs. Keeping a page open, using a context of your own from
+   * `Browser.newContext`, or setting `startupWindow: true` keeps them. With `true`, an `args` entry of
+   * `--no-startup-window` fails the launch with `InvalidInput` before the browser starts; with `false`, the same
+   * entry changes nothing. The startup window costs about a tenth of a second of launch and first page.
+   *
+   * **Example** (Launching with no page, and opening one)
+   *
+   * ```ts import.meta.vitest
+   * import { NodeServices } from "@effect/platform-node"
+   * import { Browser } from "@usestrider/browser"
+   * import { Chromium } from "@usestrider/browser/chromium"
+   * import { Effect, Layer } from "effect"
+   *
+   * const ChromiumLive = Chromium.layer({
+   *   executablePath: "/usr/bin/chromium",
+   *   startupWindow: false
+   * }).pipe(Layer.provide(NodeServices.layer))
+   *
+   * const program = Effect.scoped(Effect.gen(function*() {
+   *   const page = yield* Browser.newPage()
+   *   yield* page.goto("https://example.com")
+   * })).pipe(Effect.provide(ChromiumLive))
+   * ```
+   *
+   * **Example** (Working in the browser's first tab)
+   *
+   * ```ts import.meta.vitest
+   * import { NodeServices } from "@effect/platform-node"
+   * import { Browser } from "@usestrider/browser"
+   * import { Chromium } from "@usestrider/browser/chromium"
+   * import { Effect, Layer } from "effect"
+   *
+   * const ChromiumLive = Chromium.layer({
+   *   executablePath: "/usr/bin/chromium",
+   *   startupWindow: true
+   * }).pipe(Layer.provide(NodeServices.layer))
+   *
+   * const program = Effect.scoped(Effect.gen(function*() {
+   *   const browser = yield* Browser.Browser
+   *   const context = yield* browser.defaultContext.control
+   *   const [first] = yield* context.pages.waitFor((pages) => pages.length > 0)
+   *   yield* first!.goto("https://example.com")
+   * })).pipe(Effect.provide(ChromiumLive))
+   * ```
+   *
+   * @default false
+   */
+  readonly startupWindow?: boolean | undefined
+}
+
+/**
  * Launches the Chromium, Chrome, or Edge executable at `executablePath` and provides it as `Browser`.
  *
  * **Details**
  *
- * The browser gets a temporary profile, created before it starts and deleted after it exits, unless
+ * The browser starts with no page unless `startupWindow` is `true`; open one with `Browser.newPage`. It gets a
+ * temporary profile, created before it starts and deleted after it exits, unless
  * `userDataDir` names one you own. Once `Chromium.layer` connects to the browser it launched, closing the
  * layer's scope asks that browser to close and waits up to five seconds for process exit. If it is still
  * running, Strider sends SIGTERM, then SIGKILL five seconds later if it has not exited. A hung browser can take
@@ -86,7 +177,7 @@ import type * as UserContext from "../UserContext.ts"
  * @since 0.1.0
  */
 export const layer = (
-  options: Browser.LaunchOptions
+  options: LaunchOptions
 ): Layer.Layer<
   Browser.Browser,
   Browser.BrowserError | UserContext.UserContextError | Deadline.Timeout,
@@ -94,11 +185,15 @@ export const layer = (
 > =>
   BrowserImpl.layerLaunched(
     "Chromium",
-    LaunchOptions.launchedDefaultContext(options),
+    LaunchOptionsImpl.launchedDefaultContext(options),
     ChromiumLauncher.refuseProxy,
     (sink, proxy) =>
       Effect.flatMap(
-        ChromiumLauncher.launch({ ...LaunchOptions.settings(options), proxy }),
+        ChromiumLauncher.launch({
+          ...LaunchOptionsImpl.settings(options),
+          proxy,
+          startupWindow: options.startupWindow ?? false
+        }),
         ({ launched, transport }) =>
           CdpAdapter.connect(transport, {
             sink,
@@ -139,12 +234,12 @@ export const layer = (
  * @since 0.1.0
  */
 export const layerConfig = (
-  options: Config.Wrap<Browser.LaunchOptions>
+  options: Config.Wrap<LaunchOptions>
 ): Layer.Layer<
   Browser.Browser,
   Browser.BrowserError | UserContext.UserContextError | Deadline.Timeout | Config.ConfigError,
   ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem
-> => LaunchOptions.fromConfig(options, layer)
+> => LaunchOptionsImpl.fromConfig(options, layer)
 
 /**
  * Connects to a running Chromium, Chrome, or Edge at `endpoint` and provides it as `Browser`.
@@ -152,9 +247,13 @@ export const layerConfig = (
  * **Details**
  *
  * `endpoint` is the browser's WebSocket (`ws://127.0.0.1:9222/devtools/browser/…`), or its HTTP endpoint
- * (`http://127.0.0.1:9222`), whose `/json/version` names the WebSocket. The pages that were open are observed:
- * `browser.pages` lists them, and `inspect` and `control` give access to one for a scope. `options.headers` go with
- * the handshake and the lookup. Pages and contexts that were already open stay open after the layer's scope closes.
+ * (`http://127.0.0.1:9222`), whose `/json/version` names the WebSocket. `json/version` is added to the endpoint's
+ * path, keeping its query, so a browser a gateway serves under a path (`https://gateway.example.com/browser?token=…`)
+ * is asked at `/browser/json/version?token=…`. The pages that were open are observed:
+ * `browser.pages` lists them, and `inspect` and `control` give access to one for a scope. The service and shared
+ * workers already running are listed in their context's `workers` once the layer is built: connecting waits until
+ * each has answered its setup, or has ended. `options.headers` go with the handshake and the lookup. Pages and
+ * contexts that were already open stay open after the layer's scope closes.
  * The connection needs a `WebSocketConstructor`, such as `NodeSocket.layerWebSocketConstructor` from
  * `@effect/platform-node`.
  *

@@ -1,17 +1,20 @@
 /**
  * The navigable tree as BiDi reports it: user contexts, navigables, documents, realms and navigations, added and
  * ended, with the facts each change makes. Firefox creates a new document's realm before `navigationCommitted`, so
- * a replacement main realm and its sandboxes are held for the next commit, which excludes the old realms.
+ * a replacement main realm and its sandboxes are held for the next commit, which excludes the old realms, unless
+ * nothing could commit another document, when it replaces the old realms in the same document (`evaluation.ts`).
  */
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import type * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
+import * as Script from "../../bidi-protocol/Script.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
 import * as L1Target from "../../Target.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
+import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache } from "./declare.ts"
@@ -144,6 +147,7 @@ export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.Cl
       cancelRestoration(realm.navigable!)
       realm.navigable!.pendingRealms.splice(pending, 1)
     }
+    for (const ended of state.realmEnds) ended(realm, reason)
   })
 
 export const endNavigation = (
@@ -230,6 +234,10 @@ export const removeNavigable = (
       if (realm.navigable === navigable) removeRealm(state, realm, reason)
     }
     if (navigable.parent !== undefined) return
+    const extra = Windows.pageEnded(state, navigable.bidi)
+    if (extra.length > 0) {
+      state.buffer.later(Effect.forEach(extra, (tab) => Windows.close(state, tab), { discard: true }))
+    }
     releaseReserved(state, navigable.id)
     state.endedPages.set(navigable.id, reason)
     for (const [id, obligation] of state.obligations) {
@@ -262,6 +270,7 @@ export const commit = (
     navigation,
     realms: new Set(),
     hadMainRealm: false,
+    interactive: false,
     complete: false
   }
   state.documents.set(document.id, document)
@@ -272,6 +281,8 @@ export const commit = (
     navigable: navigable.id,
     url: Urls.reported(url),
     origin,
+    // BiDi reports no frame's name
+    name: Option.none(),
     createdBy,
     replaced: Option.fromUndefinedOr(old?.id),
     evidence
@@ -354,6 +365,7 @@ export const startNavigation = (
       }
     }
   }
+  if (!sameDocument) navigable.crossDocumentStarts++
   navigable.navigations.set(bidi, navigation)
   state.navigations.set(bidi, navigation)
   state.buffer.emit({
@@ -427,6 +439,7 @@ export const addNavigable = (state: State, info: {
     past: new Map(),
     navigations: new Map(),
     earlyDocumentRequests: new Map(),
+    crossDocumentStarts: 0,
     removed: false
   }
   state.navigables.set(info.context, navigable)
@@ -455,7 +468,7 @@ export const addNavigable = (state: State, info: {
     parent.children.add(navigable)
     state.buffer.emit({ _tag: "FrameAdded", frame: navigable.id, parent: parent.id, page: navigable.page.id })
   }
-  commit(
+  const document = commit(
     state,
     navigable,
     info.url,
@@ -464,6 +477,7 @@ export const addNavigable = (state: State, info: {
     undefined,
     "bidi:browsingContext.contextCreated"
   )
+  state.buffer.later(askReadiness(state, document))
   // BiDi scopes declarations natively, so a new page is ready as it appears, but for Firefox's scripts-off
   // switch, which an observer sets outside BiDi: it is held, published and returned once the switch is confirmed off
   if (parent === undefined) {
@@ -475,6 +489,48 @@ export const addNavigable = (state: State, info: {
   return navigable
 }
 
+/**
+ * Asks a context's first document how far it has loaded. Firefox sends no navigation or load events for a
+ * top-level context's initial about:blank, as a popup's or a new tab's, and an adopted document that had loaded
+ * before we came sent its events then, so for those no event will say it is parsed or complete. A frame's initial
+ * about:blank, and an adopted document still loading, are asked too, and their own events may also report it. The
+ * answer applies only while that document is still current, opened no
+ * second time, and no cross-document navigation has started since it was asked: one that started may have
+ * replaced the document the answer read, and the next document's own events report its readiness. It is read in
+ * Strider's sandbox, which runs with the page's scripts off; a failure, such as a context that closed, reports
+ * nothing.
+ */
+const askReadiness = (state: State, document: DocumentEntry) => {
+  const navigable = document.navigable
+  const starts = navigable.crossDocumentStarts
+  const generation = document.generation
+  return state.send(Script.evaluate({
+    expression: "document.readyState",
+    target: { context: navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
+    awaitPromise: false,
+    resultOwnership: "none"
+  })).pipe(
+    Effect.flatMap((reply) =>
+      state.buffer.run(() => {
+        if (
+          navigable.removed || navigable.document !== document || document.generation !== generation ||
+          navigable.crossDocumentStarts !== starts
+        ) return
+        const readyState = reply.type === "success" && reply.result.type === "string" ? reply.result.value : undefined
+        if (readyState !== "interactive" && readyState !== "complete") return
+        if (!document.interactive && !document.complete) {
+          document.interactive = true
+          state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness: "interactive" })
+        }
+        if (readyState === "complete" && !document.complete) {
+          document.complete = true
+          state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness: "complete" })
+        }
+      })
+    )
+  )
+}
+
 /** Adds a context and the frames in it, as a rebuild from the tree finds them, returning the context's navigable. */
 export const addTree = (state: State, info: BrowsingContext.Info, adopted: boolean): NavigableEntry | undefined => {
   const navigable = addNavigable(state, info, adopted)
@@ -482,8 +538,16 @@ export const addTree = (state: State, info: BrowsingContext.Info, adopted: boole
   return navigable
 }
 
-/** Rebuilds from a fresh tree: contexts that are gone end, new ones are adopted. */
-export const reconcile = (state: State, tree: BrowsingContext.GetTreeResult) => {
+/**
+ * Rebuilds from a fresh tree: contexts that are gone end, new ones are adopted. Of `blanks`, the blank tabs whose
+ * creation had answered when the tree was asked for, those it doesn't list have closed, and their windows are no
+ * longer reused; a blank tab whose creation answered later may be missing from it, and stays.
+ */
+export const reconcile = (
+  state: State,
+  tree: BrowsingContext.GetTreeResult,
+  blanks: ReadonlySet<string> = Windows.of(state).blanks
+) => {
   const seen = new Set<string>()
   const visit = (info: BrowsingContext.Info) => {
     seen.add(info.context)
@@ -509,6 +573,10 @@ export const reconcile = (state: State, tree: BrowsingContext.GetTreeResult) => 
     visit(top)
   }
   for (const info of tree.contexts) visitTree(info)
+  // Before the pages that are gone end, so none of their windows is kept idle by a blank tab that closed with it
+  for (const blank of Array.from(blanks)) {
+    if (!seen.has(blank)) Windows.ended(state, blank)
+  }
   for (const navigable of Array.from(state.navigables.values())) {
     if (navigable.parent === undefined && !seen.has(navigable.bidi)) {
       removeNavigable(state, navigable, new L1Target.ModelUnavailable({}), "bidi:browsingContext.getTree")

@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import { spawn, spawnSync } from "node:child_process"
 import * as fs from "node:fs"
+import * as http from "node:http"
 import * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -126,6 +127,100 @@ describe("session files", () => {
       }
     }
   )
+
+  // Linux-only: the daemon's arguments are read from /proc/<pid>/cmdline, as any local user can.
+  it.skipIf(process.platform !== "linux").each([
+    {
+      command: "start",
+      args: ["start", "--name", "a", "--attach"],
+      endpoint: (port: number) => `http://127.0.0.1:${port}/?token=query-secret#fragment-secret`
+    },
+    {
+      command: "mcp --start",
+      args: ["mcp", "--start", "--name", "a", "--attach"],
+      // Only a WebSocket endpoint may have a username and password: fetch refuses a URL with them
+      endpoint: (port: number) =>
+        `ws://user-secret:password-secret@127.0.0.1:${port}/devtools/browser/a?token=query-secret`
+    }
+  ])(
+    "keeps an attached endpoint's credentials out of the session daemon's command line ($command)",
+    async ({ args, endpoint }) => {
+      const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "strider-files-"))
+      const daemons = () =>
+        fs.readdirSync("/proc").filter((pid) => /^\d+$/.test(pid)).flatMap((pid) => {
+          try {
+            const args = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")
+            return args.includes("__daemon") && args.some((arg) => arg.startsWith(temporary + "/")) ? [args] : []
+          } catch {
+            return [] // The process ended, or is another user's
+          }
+        })
+      // The daemon asks the endpoint what browser it is, so it is running, with its arguments, as this answers
+      const seen: Array<{ readonly url: string | undefined; readonly daemons: ReadonlyArray<ReadonlyArray<string>> }> =
+        []
+      const server = http.createServer((request, response) => {
+        seen.push({ url: request.url, daemons: daemons() })
+        response.writeHead(404).end()
+      })
+      server.on("upgrade", (request, socket) => {
+        seen.push({ url: request.url, daemons: daemons() })
+        socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
+      })
+      try {
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+        const { port } = server.address() as net.AddressInfo
+        const { XDG_RUNTIME_DIR: _, ...inherited } = process.env
+        const child = spawn(
+          process.execPath,
+          [bin, ...args, endpoint(port)],
+          {
+            stdio: "ignore",
+            timeout: 20_000,
+            env: { ...inherited, NO_COLOR: "1", XDG_RUNTIME_DIR: temporary, XDG_STATE_HOME: temporary }
+          }
+        )
+        await new Promise((resolve) => child.once("exit", resolve))
+        assert.lengthOf(seen, 1, "the daemon asks the endpoint once")
+        assert.include(seen[0]!.url, "token=query-secret", "the daemon still gets the whole endpoint")
+        assert.lengthOf(seen[0]!.daemons, 1, "the session's daemon is running")
+        const commandLine = seen[0]!.daemons[0]!.join(" ")
+        for (const part of ["user", "password", "query", "fragment"]) assert.notInclude(commandLine, `${part}-secret`)
+      } finally {
+        server.close()
+        fs.rmSync(temporary, { recursive: true, force: true })
+      }
+    },
+    30_000
+  )
+
+  it.each([
+    { input: "no", text: "" },
+    { input: "truncated", text: `["start","--attach","ws://127.0.0.1:1/?token=query-secret` },
+    { input: "mistyped", text: `{"attach":"ws://127.0.0.1:1/?token=query-secret"}` }
+  ])("answers that the start failed when the daemon gets $input arguments", async ({ text }) => {
+    const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "strider-files-"))
+    let answer = ""
+    const server = net.createServer((socket) => void socket.on("data", (data) => void (answer += String(data))))
+    try {
+      const ready = path.join(temporary, "ready.sock")
+      await new Promise<void>((resolve) => server.listen(ready, resolve))
+      const child = spawn(process.execPath, [bin, "__daemon", ready], {
+        stdio: ["pipe", "ignore", "ignore"],
+        timeout: 20_000
+      })
+      child.stdin.end(text)
+      const code = await new Promise((resolve) => child.once("exit", resolve))
+      assert.strictEqual(code, 0, "the daemon ends by itself")
+      assert.deepStrictEqual(JSON.parse(answer), {
+        _tag: "Failed",
+        text: "InvalidStart: the session's daemon didn't get start's arguments on its standard input",
+        code: 1
+      })
+    } finally {
+      server.close()
+      fs.rmSync(temporary, { recursive: true, force: true })
+    }
+  }, 30_000)
 
   it("rejects aliases beneath writable parents and aliases to unsafe ancestry", async () => {
     const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "strider-files-"))
