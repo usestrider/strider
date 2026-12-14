@@ -460,7 +460,7 @@ export const evaluate = Effect.fnUntraced(function*(
             returnByValue: true
           }).pipe(
             on,
-            // A read the page threw from, as from a \`stack\` getter, gave the thrown value, not the stack
+            // A read the page threw from, as from a `stack` getter, gave the thrown value, not the stack
             Effect.map((read) =>
               read.wasThrown !== true && typeof read.result.value === "string" ? read.result.value : undefined
             ),
