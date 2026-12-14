@@ -299,7 +299,12 @@ export const engine = (backend: Backend) =>
               }`
             )
             assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector: "p" }] })), 1)
-            // Only what needs a missing one fails, naming it
+            // The missing observer is still named if the page removes the error constructor after installation.
+            const removed = yield* call(
+              `() => { Object.defineProperty(globalThis, "TypeError", { value: undefined, configurable: true }) }`,
+              []
+            )
+            assert(removed._tag === "Value")
             const waited = yield* call(Engine.run, [string(JSON.stringify(
               {
                 op: "expect",

@@ -42,6 +42,17 @@ export const pageConstructors = <R>(it: ReturnType<typeof SharedContext.guard<R>
         yield* waitsForLater(page)
       }), timeout)
 
+    it.effect("counts an element when the page's own script removes Map as it loads", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* SharedContext.newPage
+        yield* page.goto(
+          fixtureUrl(origin, `<script>delete globalThis.Map</script><p>Seen</p>`),
+          { waitUntil: "load" }
+        )
+        assert.strictEqual(yield* page.locator("p").count.pipe(Deadline.within("5 seconds")), 1)
+      }), timeout)
+
     it.effect("waits when the page's own script removes MutationObserver as it loads", () =>
       Effect.gen(function*() {
         const { origin } = yield* site

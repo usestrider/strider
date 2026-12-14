@@ -334,6 +334,20 @@ describe("Stock WebKit, attached through its remote inspector", () => {
         }).pipe(Effect.provide(attach(endpoint)))
       }))
 
+    it.effect("counts a heading on a page that removed WeakMap before attachment", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const { endpoint } = yield* startMiniBrowser(fixtureUrl(
+          origin,
+          "<title>Heading</title><script>delete window.WeakMap</script><h1>Heading</h1>"
+        ))
+        yield* Effect.gen(function*() {
+          const browser = yield* Browser.Browser
+          const reader = yield* (yield* byTitle(browser, "Heading")).inspect
+          assert.strictEqual(yield* reader.locator("h1").count, 1)
+        }).pipe(Effect.scoped, Effect.provide(attach(endpoint)))
+      }))
+
     it.effect("queries a page whose policy forbids eval, and evaluates a function over the message limit", () =>
       Effect.gen(function*() {
         const { origin } = yield* site
