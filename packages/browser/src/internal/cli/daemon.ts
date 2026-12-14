@@ -1022,7 +1022,8 @@ ${expressionSource}
   )
 }
 
-const failedWith = (error: unknown) => new CommandFailed(ToolkitImpl.toFailure(error))
+const failedWith = (error: unknown) =>
+  error instanceof CommandFailed ? error : new CommandFailed(ToolkitImpl.toFailure(error))
 
 /** The request's working directory, against which paths are resolved. */
 class WorkingDirectory
@@ -1058,8 +1059,8 @@ const startVideo = Effect.fnUntraced(function*(daemon: Daemon, name: string, giv
   const path = Option.isSome(given)
     ? yield* resolvePath(given.value)
     : `${daemon.paths.artifacts}/${name}-${++daemon.shots}.webm`
+  const fs = yield* FileSystem.FileSystem
   if (Option.isSome(given)) {
-    const fs = yield* FileSystem.FileSystem
     const paths = yield* Path.Path
     yield* fs.makeDirectory(paths.dirname(path), { recursive: true }).pipe(Effect.mapError(failedWith))
   }
@@ -1067,7 +1068,16 @@ const startVideo = Effect.fnUntraced(function*(daemon: Daemon, name: string, giv
     name,
     page: found.page,
     path,
-    record: Effect.map(found.page.capability(Capability.Video, { path }), (recording) => recording.file)
+    record: Effect.map(found.page.capability(Capability.Video, { path }), (recording) =>
+      // Firefox writes nothing to the file of a page that closes while it's recorded, and answers with its path
+      Effect.tap(recording.file, (file) =>
+        Effect.flatMap(fs.stat(file), (info) =>
+          info.size > BigInt(0) ? Effect.void : Effect.fail(
+            new CommandFailed({
+              error: "VideoFailed",
+              message: `the browser left ${file} empty, as Firefox does when the page closes before video stop`
+            })
+          ))))
   }).pipe(
     Effect.mapError((error) => {
       const failure = ToolkitImpl.toFailure(error)

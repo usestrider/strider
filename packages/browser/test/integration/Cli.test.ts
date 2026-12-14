@@ -136,6 +136,26 @@ const mcpTools = (
     Effect.map((answers) => calls.map((_, index) => answers.find((answer) => answer.id === index + 2)))
   )
 
+type Run = (...args: ReadonlyArray<string>) => ReturnType<typeof strider>
+
+const popupPage = `data:text/html,<button onclick="window.open('about:blank')">Open</button>`
+
+/** Opens the popup a page's button opens, and names it: a window a script opened, which a script may close. */
+const openPopup = Effect.fnUntraced(function*(run: Run, page: string, name: string) {
+  const before = names(yield* run("pages"))
+  const opened = yield* run("-p", page, "click", "css=button")
+  assert.strictEqual(opened.code, 0, opened.err)
+  let popup: string | undefined
+  while (popup === undefined) popup = names(yield* run("pages")).find((each) => !before.includes(each))
+  assert.strictEqual((yield* run("-p", popup, "page", "name", name)).code, 0)
+})
+
+/** Closes a popup from its own script, and waits until the session knows. */
+const closePopup = Effect.fnUntraced(function*(run: Run, name: string) {
+  assert.strictEqual((yield* run("-p", name, "eval", "--main-world", "setTimeout(() => window.close(), 100)")).code, 0)
+  while (names(yield* run("pages")).includes(name)) yield* Effect.sleep("50 millis")
+})
+
 /** A finished WebM: an EBML header, then more than an empty recording would hold. */
 const assertWebM = (file: string) => {
   const bytes = fs.readFileSync(file)
@@ -1445,8 +1465,8 @@ describe("strider", () => {
         const run = (...args: ReadonlyArray<string>) => strider(env, "-s", "film", ...args)
         const left = path.join(directory, "new", "left.webm")
         try {
-          for (const name of ["main", "closing", "left"]) {
-            assert.strictEqual((yield* run("page", "new", "--name", name, `data:text/html,<p>${name}`)).code, 0)
+          for (const name of ["main", "left"]) {
+            assert.strictEqual((yield* run("page", "new", "--name", name, popupPage)).code, 0)
           }
           const idle = yield* run("-p", "main", "video", "stop")
           assert.strictEqual(idle.code, 15, idle.err)
@@ -1471,8 +1491,9 @@ describe("strider", () => {
 
           // A page that closes finishes its file, which video stop then names
           const closing = path.join(directory, "closing.webm")
+          yield* openPopup(run, "main", "closing")
           assert.strictEqual((yield* run("-p", "closing", "video", "start", "--path", closing)).code, 0)
-          yield* run("-p", "closing", "eval", "--main-world", "setTimeout(() => window.close(), 0)")
+          yield* closePopup(run, "closing")
           const closed = yield* run("-p", "closing", "video", "stop")
           assert.strictEqual(closed.code, 0, closed.err)
           assert.include(closed.out, closing)
@@ -1501,7 +1522,7 @@ describe("strider", () => {
         assert.strictEqual(started.code, 0, started.err)
         const run = (...args: ReadonlyArray<string>) => strider(env, "-s", name, ...args)
         yield* Effect.addFinalizer(() => run("stop"))
-        assert.strictEqual((yield* run("page", "new", "--name", "main", "data:text/html,<p>film")).code, 0)
+        assert.strictEqual((yield* run("page", "new", "--name", "main", popupPage)).code, 0)
         return { started, run }
       })
       yield* Effect.scoped(Effect.gen(function*() {
@@ -1534,6 +1555,13 @@ describe("strider", () => {
         const stopped = yield* native.run("-p", "main", "--json", "video", "stop")
         assert.strictEqual(stopped.code, 0, stopped.err)
         assertWebM(JSON.parse(stopped.out).files[0])
+        // It leaves the file of a page that closes first empty, which is no video
+        yield* openPopup(native.run, "main", "closing")
+        assert.strictEqual((yield* native.run("-p", "closing", "video", "start")).code, 0)
+        yield* closePopup(native.run, "closing")
+        const empty = yield* native.run("-p", "closing", "video", "stop")
+        assert.notStrictEqual(empty.code, 0, empty.out)
+        assert.include(empty.err, "empty")
       }))
     }), timeout)
 
