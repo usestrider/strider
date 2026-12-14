@@ -180,6 +180,16 @@ export const requestCausesInPart: Readonly<Record<string, "other" | "noColumn">>
 }
 
 /**
+ * Whether a backend reports a CORS preflight as a request of its own: stock WebKit sends the `OPTIONS` request but
+ * reports none, so its `requests.cause` is partial.
+ */
+export const preflightReported: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
+}
+
+/**
  * Where a frame's name in the frame tree comes from: Chromium reports the frame's `window.name` at each of its
  * navigations, starting from its element's `name`, or its `id` where it has none; stock WebKit reports the element's
  * `name`, or its `id`, and not a `window.name` set since; Firefox reports no frame's name.

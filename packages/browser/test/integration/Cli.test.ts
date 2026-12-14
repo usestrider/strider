@@ -2548,6 +2548,49 @@ describe("strider", () => {
         } finally {
           yield* run("-s", "remote", "stop")
         }
+        // One that may hold a credential is read from the variable the command names
+        const hosted = new URL(endpoint)
+        hosted.search = "?token=SECRET"
+        try {
+          const started = yield* run("start", "--name", "hosted", "--attach", hosted.href)
+          assert.strictEqual(started.code, 0, started.err)
+          const written = yield* run("-s", "hosted", "export", "test", file)
+          assert.strictEqual(written.code, 0, written.err)
+          assert.include(written.out, "set BROWSER_WS_ENDPOINT to the attached browser's endpoint")
+          assert.notInclude(started.out + started.err + written.out + written.err, "SECRET")
+          const text = fs.readFileSync(file, "utf8")
+          assert.include(text, `Config.Redacted("BROWSER_WS_ENDPOINT")`)
+          assert.notInclude(text, "SECRET")
+        } finally {
+          yield* run("-s", "hosted", "stop")
+        }
+        // A browser's WebSocket has its connection id in the path.
+        const discovery = yield* Effect.promise(async () => {
+          const response = await fetch(new URL("/json/version", endpoint))
+          return await response.json() as { webSocketDebuggerUrl: string }
+        })
+        const socket = new URL(discovery.webSocketDebuggerUrl)
+        try {
+          const started = yield* strider(
+            { ...env, REMOTE_BROWSER: socket.href },
+            "start",
+            "--name",
+            "private",
+            "--attach-env",
+            "REMOTE_BROWSER"
+          )
+          assert.strictEqual(started.code, 0, started.err)
+          const sessions = yield* run("sessions")
+          assert.strictEqual(sessions.code, 0, sessions.err)
+          assert.notInclude(sessions.out, socket.pathname)
+          const log = path.join(env.XDG_RUNTIME_DIR, "strider", "private", "daemon.log")
+          assert.notInclude(fs.readFileSync(log, "utf8"), socket.pathname)
+          assert.notInclude(started.out + started.err, socket.pathname)
+          assert.include(started.out, "attached to the endpoint in REMOTE_BROWSER")
+          assert.notInclude(started.out + started.err, socket.host)
+        } finally {
+          yield* run("-s", "private", "stop")
+        }
       }).pipe(Effect.provide(NodeServices.layer))
     ), timeout)
 

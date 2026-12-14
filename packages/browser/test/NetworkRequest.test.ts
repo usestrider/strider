@@ -4,6 +4,7 @@ import { NetworkRequest, NetworkResponse, type Page, Target, type Url, type User
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Headers from "effect/http/Headers"
+import * as Inspectable from "effect/Inspectable"
 import * as Option from "effect/Option"
 import * as Fold from "../src/internal/fold.ts"
 import * as Handles from "../src/internal/handles.ts"
@@ -164,6 +165,60 @@ describe("NetworkRequest.failure", () => {
       }
       assert.deepStrictEqual(entry.state.getUnsafe().routes, [])
       assert.deepStrictEqual(entry.contextEntry.state.getUnsafe().routes, [])
+    }))
+
+  it.effect("reads the request a route sent without waiting, its secrets redacted and its body left out", () =>
+    Effect.gen(function*() {
+      const { fold, page, request } = yield* setup()
+      assert.deepStrictEqual(yield* NetworkRequest.continued(page, request), Option.none())
+      const body = new TextEncoder().encode("secret-body")
+      yield* fold.continued(request.hop, {
+        url: "https://example.com/sent?token=secret-token" as Url.Url,
+        method: "POST",
+        headers: Option.some({ Authorization: "secret-credentials", "X-Changed": "yes" }),
+        body: Option.some(body)
+      })
+      const continued = Option.getOrThrow(yield* NetworkRequest.continued(page, request))
+      assert.strictEqual(continued.url, "https://example.com/sent?token=secret-token")
+      assert.strictEqual(continued.headers["x-changed"], "yes")
+      assert.deepStrictEqual(continued.body, Option.some(body))
+      // The bytes are the caller's own
+      Option.getOrThrow(continued.body).fill(0)
+      assert.deepStrictEqual(
+        Option.getOrThrow(yield* NetworkRequest.continued(page, request)).body,
+        Option.some(body)
+      )
+      const shown = JSON.stringify(Inspectable.toJson(continued))
+      assert.include(shown, "https://example.com/sent?token=REDACTED")
+      for (const secret of ["secret-token", "secret-credentials", "body"]) assert.notInclude(shown, secret)
+      // A copy of a request the index doesn't know
+      assert.deepStrictEqual(
+        yield* NetworkRequest.continued(
+          page,
+          new NetworkRequest.NetworkRequest({ ...request, hop: "unknown.0" as NetworkRequest.HopId })
+        ),
+        Option.none()
+      )
+    }))
+
+  it.effect("reads an early continuation once Chromium reports its request, without waiting before it", () =>
+    Effect.gen(function*() {
+      const { fold, page, sent } = yield* setup()
+      const request = sent("early")
+      yield* fold.sink({ _tag: "HopIssued", hop: request.hop })
+      assert.deepStrictEqual(yield* NetworkRequest.continued(page, request), Option.none())
+      yield* fold.continued(request.hop, {
+        url: "https://example.com/changed" as Url.Url,
+        method: "POST",
+        headers: Option.none(),
+        body: Option.some(new TextEncoder().encode("changed"))
+      })
+      assert.deepStrictEqual(yield* NetworkRequest.continued(page, request), Option.none())
+      yield* fold.sink({ _tag: "RequestSent", request })
+      const continued = Option.getOrThrow(yield* NetworkRequest.continued(page, request))
+      assert.strictEqual(continued.url, "https://example.com/changed")
+      assert.strictEqual(continued.method, "POST")
+      assert.strictEqual(new TextDecoder().decode(Option.getOrThrow(continued.body)), "changed")
     }))
 
   it.effect("refuses an evicted hop", () =>

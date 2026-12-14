@@ -34,6 +34,7 @@ import { configureDedicatedWorker, configureTarget, configureWorker, type Setup 
 import * as HostBridge from "./hostBridge.ts"
 import * as Input from "./input.ts"
 import { frameUrl, targetKind } from "./mapping.ts"
+import { handOver } from "./network.ts"
 import { releaseHeld } from "./responses.ts"
 import {
   closingReason,
@@ -180,7 +181,10 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       target.event.target = target
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
-      if (frame !== undefined) frame.owner = target
+      if (frame !== undefined) {
+        frame.owner = target
+        handOver(state, frame)
+      }
       state.control.sync(session, gate(state, target, target.page, params.waitingForDebugger, false))
       return
     }
@@ -243,8 +247,20 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   release(target)
   interceptsWritten(target)
   target.proxyAuth?.clear()
+  // An out-of-process frame that ended moved back into its parent's process, which now owns it and its document
+  const frame = target.kind === "iframe" ? target.frame : undefined
+  if (frame !== undefined && !frame.removed && frame.parent !== undefined) {
+    frame.owner = frame.parent.owner
+    handOver(state, frame)
+  }
   for (const [key, pending] of state.pendingAttribution) {
     if (pending.target === target) dropPending(state, key, true)
+  }
+  // A preflight still waiting for the request it precedes is never reported, nor are its events
+  for (const [key, waiting] of state.awaitingInitiator) {
+    if (waiting.target !== target) continue
+    state.awaitingInitiator.delete(key)
+    state.earlyHeaders.delete(key)
   }
   if (target.page === undefined) state.credentialsAttempted.delete(credentialsScope(target))
   else {
@@ -282,12 +298,6 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
       if (page !== undefined && why !== undefined) {
         endPage(state, page, why, `cdp: the page's session ended (${reason.why})`)
       }
-      return
-    }
-    case "iframe": {
-      // The frame moved back into its parent's process, which now owns it
-      const frame = target.frame
-      if (frame !== undefined && !frame.removed && frame.parent !== undefined) frame.owner = frame.parent.owner
       return
     }
     default:

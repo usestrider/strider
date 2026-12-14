@@ -104,6 +104,29 @@ export const headersSent = (
     return HeaderFields.headersOf(SentHeaders.of(hop, yield* hop.state.get))
   }).pipe(Operation.named("NetworkRequest.headersSent", { attributes: { "browser.hop.id": request.hop } }))
 
+/** The request as a route's changes sent it, once the browser took them. */
+export const continued = (
+  target: Page.ObservedPage | UserContext.ObservedUserContext,
+  request: NetworkRequest.NetworkRequest
+): Effect.Effect<Option.Option<NetworkRequest.Continued>> =>
+  Effect.gen(function*() {
+    const { runtime } = Handles.target(target as Page.Page | UserContext.UserContext).behind
+    const hop = runtime.model.hop(request.hop)
+    if (Option.isNone(hop)) return Option.none()
+    return Option.map((yield* hop.value.state.get).continued, ({ body, headers, method, url }) =>
+      new NetworkRequest.Continued({
+        url,
+        method,
+        headers: Option.match(headers, {
+          onNone: () =>
+            hop.value.request.headers,
+          onSome: (given) => HeaderFields.headersOf(HeaderFields.fieldsOf(given))
+        }),
+        // A copy, so a caller's change to it isn't what a HAR records
+        body: Option.map(body, (bytes) => bytes.slice())
+      }))
+  }).pipe(Operation.named("NetworkRequest.continued", { attributes: { "browser.hop.id": request.hop } }))
+
 export const history = plain.history
 
 type Target = Page.ObservedPage | UserContext.ObservedUserContext

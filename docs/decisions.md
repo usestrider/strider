@@ -865,8 +865,9 @@ Proxies removing the inspector identity are rejected rather than guessed. This d
 authenticity. An attached inspector uses scoped control of its existing default context, rather than
 creating a context the inspector cannot supply. Startup state and viewport defaults are rejected in this mode;
 existing tabs remain available for explicit control, and stopping releases control without closing them. The
-supplied endpoint stays in the spec and export; the discovered socket is connection state for this startup alone,
-since Chromium's browser socket identity changes when the browser restarts. Every exported attachment supplies
+session keeps the supplied endpoint, and an exported test connects to it too, reading it from a variable when it may
+hold a credential or came from a variable (`--attach-env`); the discovered socket is connection state for this startup alone, since Chromium's browser socket
+identity changes when the browser restarts. Every exported attachment supplies
 its required WebSocket constructor.
 
 Shared-context tabs are listed as held pages only while explicitly controlled. Digest subscriptions in this mode
@@ -929,7 +930,9 @@ In Chromium 155.0.8059.79 (revision `a49e2e3d4addfd84e765b52afe230bedb81096db`),
 
 A native immediate replacement capture rejected once in five bounded trials without the adapter. The metrics candidate returned expected replacement pixels in five native and five public-path diagnostic trials. That small sample supports the source reasoning, not a reliability or latency bound. A response carries neither document identity nor an activation lease; another navigation can intervene. The original full-run rejection's internal lifecycle state was not instrumented.
 
-Rejected: relying on `frameNavigated`, execution-context creation, or loading events as activation acknowledgments; tab focus, which is unrelated to the lifecycle check; waiting for the earlier screenshot, which remained unanswered through the bounded observation in four of five waiting trials; and transient-error retries or fixed delays. Successful replacements also occurred with an unanswered earlier capture. Keep the replacement-pixel regression and its immediate second call unchanged.
+Rejected: relying on `frameNavigated`, execution-context creation, or loading events as activation acknowledgments; tab focus, which is unrelated to the lifecycle check; waiting for a screenshot of the replaced document to be answered before capturing its replacement, since that capture remained unanswered through the bounded observation in four of five waiting trials; and transient-error retries or fixed delays. Successful replacements also occurred with an unanswered earlier capture. Keep the replacement-pixel regression and its immediate second call unchanged.
+
+A Chromium page has one native screenshot at a time. Chromium 155.0.8059.79 applies a `Page.captureScreenshot` clip to the whole page for the length of the capture: overlapping captures of one page with distinct in-viewport clips returned byte-identical images, the last clip's. Every capture, clipped or not, takes the page's permit before its layout-metrics read. Before dispatch, interruption or failure releases it. Once the command is sent, the permit belongs to that command, not to its caller, which can't take the command back: a connection-scoped fiber holds it until the command settles (its reply or error, the session's loss, or the protocol's command timeout) or the page's main document is replaced, whichever comes first, and then resets the `omitBackground` override. Replacement releases it because, as above, Chromium can leave a replaced document's capture unanswered and captures the replacement with it outstanding; the same document-replacement signal as the screenshot guard covers trace captures, which have no guard. Rejected: concurrent captures, where the last clip wins; a permit held only by the calling fiber, which an interrupted or timed-out caller released while its capture was still running, so the next one overlapped it; and holding the permit across document replacement, which would make an unanswered trace capture block screenshots of the replacement until its command timeout.
 
 Screencast acquisition uses the same small adapter helper for one `Page.getLayoutMetrics` read after subscribing to frames and before `Page.startScreencast`. It shares the existing acquisition deadline and may fail before start; renderer responsiveness and style/layout work consume that budget. A timeout remains conservatively `dispatchedUnconfirmed`, even if start was never sent. Interruption prevents a late metrics reply from starting acquisition. The subscription remains in the caller's scope and successful start registers the existing stop finalizer. Screenshot document guards, error precedence, observed-event draining, native reply receipt ordering, and sizing reuse remain specific to screenshots and unchanged.
 
@@ -1445,6 +1448,18 @@ replaces the whole profile and can't override what a launch writes after it. Str
 `dom.testing.testutils.enabled`, give way rather than refuse the launch: overriding one turns off what it gives, which
 the option's documentation names.
 
+## A Firefox launch takes back its preferences as it closes
+
+In a profile directory the caller keeps, the preferences a Firefox launch writes last as long as the launch, as
+Chromium's switches do. Firefox takes a `user.js` line for a preference the user set and saves it into `prefs.js` as it
+quits, so after it exits the launch gives each preference back the statement it had there, or removes it, and takes its
+blocks out of `user.js`. What the session itself saved stays: cookies, storage, history, and any preference that has
+another value than the launch wrote. The block in `user.js` records the statements it replaces, so when a program is
+killed first, or taking them back fails, the next launch in the directory takes them back. Leaving the preferences was
+rejected: a headless launch's pointer, or a proxy setting, would change what a later launch, or Firefox opened by hand,
+does there, and a value of the caller's that the launch overrode would be lost. Restoring both files byte for byte, as
+Puppeteer does, was rejected too: it would also undo the preferences the session changed.
+
 ## A launch's environment replaces the launching process's
 
 `env` is the browser process's whole environment, as in Playwright and Puppeteer, not variables merged over the
@@ -1874,6 +1889,16 @@ interrupting on removal, which cut the handler off mid-decision, so the request 
 network without asking the routes below, still in force; and continuing the request when its handler is interrupted
 by a scope closing, which skips those routes the same way.
 
+## A changed request is read beside the one the page made
+
+A `NetworkRequest` is published when the page sends it, before any route decides, and stays the request the page made.
+What a route's changes sent is recorded on the same hop once the browser has taken them, and
+`NetworkRequest.continued` reads it, so a test of a rewrite sees both what the page asked for and what went out. The
+read never waits, and gives `None` for a request that went on as the page made it, a refused change's included.
+Rejected: rewriting the request with the route's URL, method, and body, as Playwright's request object does, because
+that changes a value already delivered to subscribers and the history, and loses what the page asked for; and
+giving only the request the page made, because then nothing says what a route sent.
+
 ## Pay for what you use
 
 Optional browser features do work only when requested, within the owning context or operation. Contexts that
@@ -2266,8 +2291,8 @@ the profile, `stock` included; a launch with a window reports the machine's own 
 automation profile was rejected: a `stock` headless launch would still report no pointer, which no desktop browser
 does. A caller's own `--blink-settings`, or a profile's own pointer preferences, win, and Chromium's mobile touch
 emulation still overrides them. On Firefox they're user values, as a launch profile's are, so in a profile directory
-the caller keeps, Firefox saves them into `prefs.js` and a later launch there, headed too, keeps them. Writing them
-as default values with `pref()`, which Firefox doesn't save, was rejected: Firefox 158 ignores them there.
+the caller keeps, Firefox saves them into `prefs.js`, and the launch takes them back as it closes. Writing them as
+default values with `pref()`, which Firefox doesn't save, was rejected: Firefox 158 ignores them there.
 
 ## A route's cache setting on Chromium is confirmed except during a navigation
 

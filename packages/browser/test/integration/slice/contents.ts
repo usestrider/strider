@@ -2292,6 +2292,53 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("waits for a returned thenable that isn't a native promise", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<p>a</p>`), { waitUntil: "load" })
+            const evaluate = yield* evaluator(page)
+            assert.strictEqual(
+              yield* evaluate(() =>
+                ({
+                  // oxlint-disable-next-line unicorn/no-thenable -- tests awaiting a thenable
+                  then(resolve: (value: number) => void) {
+                    resolve(42)
+                  }
+                }) as unknown as Promise<number>
+              ),
+              42
+            )
+            // A page that replaces `Promise` with a thenable class of its own
+            yield* page.evaluateInMainWorld(() => {
+              const Native = window.Promise
+              class Thenable<T> {
+                _promise: Promise<T>
+                constructor(executor: (resolve: (value: T) => void, reject: (reason: unknown) => void) => void) {
+                  this._promise = new Native(executor)
+                }
+                // oxlint-disable-next-line unicorn/no-thenable -- tests awaiting a thenable
+                then<R>(onFulfilled: (value: T) => R, onRejected?: (reason: unknown) => R) {
+                  return this._promise.then(onFulfilled, onRejected)
+                }
+                static resolve<T>(value: T) {
+                  return new Thenable<T>((resolve) =>
+                    resolve(value)
+                  )
+                }
+              }
+              Reflect.set(window, "Promise", Thenable)
+            })
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                Promise.resolve(42)
+              ),
+              42
+            )
+          }))
+        }), timeout)
+
       it.effect("hands out handles the scope releases, which end with their realm", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -2463,15 +2510,11 @@ export const contents = (
               )
             }
             assert.strictEqual(
-              yield* properties.get("thenable")!.evaluate((value) =>
-                typeof (value as { then: unknown }).then
-              ),
+              yield* properties.get("thenable")!.evaluate((value) => typeof (value as { then: unknown }).then),
               "function"
             )
             assert.deepStrictEqual(
-              yield* page.evaluateInMainWorld(() =>
-                (Reflect.get(window, "__counts") as () => [number, number])()
-              ),
+              yield* page.evaluateInMainWorld(() => (Reflect.get(window, "__counts") as () => [number, number])()),
               [1, 0]
             )
             const primitive = yield* page.evaluateHandleInMainWorld(() => 7)
@@ -4188,6 +4231,46 @@ export const contents = (
             const other = yield* SharedContext.newPage
             yield* other.goto(url("black"), { waitUntil: "load" })
             assert.deepStrictEqual(yield* pixel(yield* page.screenshot()), [50, 80, 220, 255])
+          }))
+        }), timeout)
+
+      it.effect("captures concurrent clips of one page, each its own", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const colors = [[200, 40, 60], [30, 170, 90], [50, 80, 220]] as const
+            // Three boxes in the viewport, and three far below it
+            const boxes = (top: number) =>
+              colors.map(([r, g, b], index) =>
+                `<div style="position:absolute;top:${top}px;left:${
+                  index * 60
+                }px;width:50px;height:50px;background:rgb(${r},${g},${b})"></div>`
+              ).join("")
+            yield* page.goto(
+              fixtureUrl(origin, `<body style="margin:0;height:4000px">${boxes(0)}${boxes(3000)}</body>`),
+              { waitUntil: "load" }
+            )
+            const pixel = (png: Uint8Array) => {
+              const pixels = pngRegion(png, { x: 4, y: 4, width: 8, height: 8 })
+              for (const value of pixels) {
+                assert.deepStrictEqual(value, pixels[0])
+              }
+              return pixels[0]
+            }
+            for (const top of [0, 3000]) {
+              const shots = yield* Effect.all(
+                colors.map((_, index) =>
+                  page.screenshot({ area: { clip: cssRect({ x: index * 60, y: top, width: 50, height: 50 }) } })
+                ),
+                { concurrency: "unbounded" }
+              )
+              assert.deepStrictEqual(
+                shots.map(pixel),
+                colors.map((color) => [...color, 255]),
+                `clips at ${top}px`
+              )
+            }
           }))
         }), timeout)
 

@@ -1938,8 +1938,9 @@ export interface Locator extends ReadonlyLocator {
    * Waits for exactly one match without visibility, enabled, or inert checks by default. An unfocused element
    * is unchanged. Calls the element's native blur method through Strider's engine without sending keyboard
    * or pointer input. Uses an isolated world where the backend provides one; stock WebKit shares the page world.
-   * Events follow the browser's native behavior. In stock WebKitGTK's MiniBrowser, when the page doesn't
-   * have focus (`document.hasFocus()` is false), the element gets `focusout` but no `blur` event.
+   * Events follow the browser's native behavior. In stock WebKitGTK's MiniBrowser, a page you create starts
+   * with focus, but when it has lost it (`document.hasFocus()` is false), as to a later window where a window
+   * manager runs, the element gets `focusout` but no `blur` event.
    * Missing matches wait until the deadline; several matches fail with `StrictViolation`.
    *
    * **Example** (Leaving an email field)

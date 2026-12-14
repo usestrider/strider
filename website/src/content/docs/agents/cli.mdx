@@ -232,7 +232,7 @@ A session's browser runs until the session stops, so list what's running and sto
 | Command                                        | Does                                                                         |
 | ---------------------------------------------- | ---------------------------------------------------------------------------- |
 | [`strider browsers`](/docs/installation#a-browser) | lists the browsers on the machine, by path                               |
-| `strider start --name s --chromium <path>`     | starts a session; also `--firefox`, `--webkit`, or `--attach <endpoint>`     |
+| `strider start --name s --chromium <path>`     | starts a session; also `--firefox`, `--webkit`, `--attach <endpoint>`, or `--attach-env <VARIABLE>` |
 | `strider sessions`                             | lists sessions, with their pages and idle time: `shop  chromium · pages main · idle 0 s of 1 hour` |
 | `strider -s s stop`                            | waits for browser, directory, and ledger cleanup; `--keep` keeps the directory    |
 | `strider prune`                                | lists browsers and profile directories left by programs that were killed; `--yes` removes them |
@@ -248,7 +248,7 @@ or Firefox's window, and `--browser-arg` adds one argument of your own after the
 strider start --name french --chromium /usr/bin/chromium --browser-arg=--accept-lang=fr --headed
 ```
 
-Neither works with `--attach`: start that browser with its arguments yourself. An exported test launches with the same
+Neither works with `--attach` or `--attach-env`: start that browser with its arguments yourself. An exported test launches with the same
 `args` and `headless: false`.
 
 Session roots and session directories must belong to your Unix user, have no group or other permissions, and
@@ -270,11 +270,16 @@ Otherwise, stop sending it commands and wait for its configured `--idle` timeout
 an explicit value at startup takes precedence, and further commands reset its idle timer.
 
 For manual termination, treat the old session's `lock` as a lead, not proof of process identity. Independently
-verify that its `pid` still belongs to your account's Strider daemon for that session: inspect its owner,
-command line, and session arguments, and compare its process start time with the lock's `startedAt` (Unix epoch
-milliseconds). A stale PID may now identify another process; neither a matching process name nor a live PID
-alone is enough. If identity is uncertain, use the old CLI or wait instead. Only after verifying identity,
-request termination of that daemon with your OS process tools (for example, SIGTERM) and wait for it to exit.
+verify that its `pid` still belongs to your account's Strider daemon: inspect its owner and command line, and
+compare its process start time with the lock's `startedAt` (Unix epoch milliseconds). A stale PID may now
+identify another process; neither a matching process name nor a live PID alone is enough.
+
+Then verify that the daemon is that session's. One started by 0.19.0 or earlier shows its session's arguments on
+its command line: check the name there. A later one shows only `__daemon` and a socket's path, and its PID and
+start time identify the process, not the session: rely on the lock being in that session's own private directory,
+or on other evidence that links the process to the session. If either is uncertain, use the old CLI or wait
+instead. Only after verifying both, request termination of that daemon with your OS process tools (for example,
+SIGTERM) and wait for it to exit.
 
 After the daemon and the browser it launched have exited, inspect and remove only identified leftovers you
 own in the old session directory, then restart the session with the new CLI. Do not remove a live profile,
@@ -305,6 +310,20 @@ N1  https://mail.example.com/inbox · 2 ms
 mail at https://mail.example.com/inbox, controlled until strider release -p mail · 2 ms
 ```
 
+`--attach-env` takes the name of an environment variable that holds the endpoint. Use it for an endpoint with a
+username, a password, or a token, such as a [hosted browser's](/docs/pages/attaching#a-hosted-browser): other users of
+the machine can read a command's arguments while it runs, and [`strider mcp --start`](#mcp) runs for as long as it
+serves. With the endpoint in `REMOTE_BROWSER`:
+
+```sh
+strider start --name hosted --attach-env REMOTE_BROWSER
+```
+
+While it connects, the session prints no part of the endpoint: its messages name the variable, and leave out the
+browser's own text, which can quote the URL. Once it's connected, a command the browser rejects shows the browser's
+description, as in any session. The `browser.endpoint` attribute of a [span](/docs/errors#secrets-and-urls) keeps the
+endpoint as a redacted URL, with its path; only a tracer you install yourself sees it.
+
 `state save` takes only the held tabs' state from the browser: the cookies their hosts are sent, and the storage of
 tabs open on them. `--site` adds a domain and its subdomains, such as a sign-in provider's, and `--all` saves
 every login in the browser. With tabs in several contexts, `-p` names one:
@@ -320,9 +339,19 @@ strider -s mine -p mail state save "$HOME/.local/state/strider/mail.state"
 saved 14 cookies and 1 origin for mail.example.com to /home/ada/.local/state/strider/mail.state, readable by you alone
 ```
 
+[`export test`](#exporting-a-test) writes an `--attach` endpoint into the test only when it's just an origin and a
+path. One with a username, a password, a `?`, or a `#` may hold a credential, so the test reads it from a variable,
+which the command names. A token in the path isn't recognized, so check for one before you commit the test. An
+endpoint given with `--attach-env` is never written:
+
+```
+wrote 4 steps to /home/ada/shop/mail.test.ts
+  set BROWSER_WS_ENDPOINT to the attached browser's endpoint, which may hold a credential
+```
+
 Stopping an attached session leaves the browser and its tabs running. An HTTP endpoint is looked up through the
 environment's proxy (`HTTP_PROXY`, or `HTTPS_PROXY` for `https:`), unless `NO_PROXY` lists its host.
-`--attach` takes a Chromium's debugging
+Both flags take a Chromium's debugging
 endpoint or a WebDriver BiDi endpoint, such as Firefox's; it can't reach stock WebKit, which a program reaches with
 [`WebKit.layerAttach`](/docs/browsers/webkit#attaching).
 
@@ -522,3 +551,20 @@ event behavior; the MCP tool schemas describe their arguments. Add the server to
 With `-s`, the agent shares a session with your shell, so you can watch and act on its pages. With
 `["mcp", "--start", "--chromium", "/usr/bin/chromium"]`, the client gets a session of its own, ending
 with it.
+
+To attach that session to a running browser, give its endpoint in a variable with `--attach-env`, so its
+credentials stay out of the server's command line:
+
+```json
+{
+  "mcpServers": {
+    "strider": {
+      "command": "strider",
+      "args": ["mcp", "--start", "--attach-env", "REMOTE_BROWSER"],
+      "env": { "REMOTE_BROWSER": "wss://browsers.example.com/session?token=…" }
+    }
+  }
+}
+```
+
+This file then holds the token, so keep it private and out of version control.

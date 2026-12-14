@@ -34,6 +34,7 @@ import type * as Scope from "effect/Scope"
 import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
 import * as Diagnostics from "../Diagnostics.ts"
+import * as EndpointSource from "../internal/endpointSource.ts"
 import * as Link from "../internal/link.ts"
 import * as Redaction from "../internal/redaction.ts"
 
@@ -356,6 +357,7 @@ export const webSocket: (
   function*(url: string, options?: WebSocketOptions | undefined) {
     const construct = yield* Socket.WebSocketConstructor
     const preset = yield* Diagnostics.CurrentPreset
+    const hidden = (yield* EndpointSource.Variable) !== undefined
     const timeout = options?.openTimeout ?? "10 seconds"
     const headers = options?.headers === undefined ? undefined : Object.fromEntries(
       Object.entries(options.headers).map((
@@ -378,7 +380,9 @@ export const webSocket: (
       Effect.mapError((error) =>
         new TransportError({
           reason: new ConnectFailed({
-            description: Redaction.text(openFailure(error.reason, timeout), preset)
+            description: hidden
+              ? openFailureWithoutText(error.reason, timeout)
+              : Redaction.text(openFailure(error.reason, timeout), preset)
           })
         })
       )
@@ -413,14 +417,18 @@ export const webSocket: (
         })
       ),
       Effect.forever,
-      Effect.catch((error) => Effect.sync(() => link.lose(remote(lostWith(error.reason))))),
+      Effect.catch((error) =>
+        Effect.sync(() => link.lose(remote(hidden ? lostWithoutText(error.reason) : lostWith(error.reason))))
+      ),
       Effect.forkScoped
     )
 
     const sendFailed = (error: Socket.SocketError) =>
       Effect.suspend(() => {
         const cause = error.reason._tag === "SocketWriteError" ? error.reason.cause : error.reason
-        link.lose(remote(`Sending failed: ${describe(cause)}`))
+        link.lose(
+          remote(hidden ? `Sending failed${EndpointSource.detail(cause)}` : `Sending failed: ${describe(cause)}`)
+        )
         return Effect.fail(new TransportError({ reason: link.lost()! }))
       })
 
@@ -476,6 +484,20 @@ const lostWith = (reason: Socket.SocketErrorReason): string => {
     default:
       return reason.message
   }
+}
+
+/** `lostWith`, with only what can't quote the endpoint: the close's code, or the error's. */
+const lostWithoutText = (reason: Socket.SocketErrorReason): string =>
+  reason._tag === "SocketCloseError"
+    ? `The WebSocket closed with code ${reason.code}`
+    : `The WebSocket failed${EndpointSource.detail(reason)}`
+
+/** `openFailure`, with only what can't quote the endpoint. */
+const openFailureWithoutText = (reason: Socket.SocketErrorReason, timeout: Duration.Input): string => {
+  if (reason._tag === "SocketCloseError") return `${lostWithoutText(reason)} before opening`
+  return reason._tag === "SocketOpenError" && reason.kind === "Timeout"
+    ? openFailure(reason, timeout)
+    : `The connection failed${EndpointSource.detail(reason)}`
 }
 
 /**

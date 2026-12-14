@@ -7,6 +7,8 @@
  * Reads (`pages`, `tabs`, `snapshot`, `find`, `screenshot`, `history`) aren't repeated. What runs only in a session,
  * a segment and a tab taken with `control` until its `release`, is a marked placeholder, which `placeholders` lists.
  * A check of a text with a secret in it is left out, with a comment, since a failed check prints the text (Q248).
+ * An attached browser's endpoint that may hold a credential, or that came from a variable, is read from a variable,
+ * which `endpointVariable` names.
  *
  * A page the session came to know without a command that opened it is declared where a later statement names it,
  * as a reader would declare it: a popup with `Popup.next` from just before the command that opened it, or with the
@@ -143,7 +145,16 @@ export type Browser =
     /** `false` when the session showed the browser's window. */
     readonly headless?: false | undefined
   }
-  | { readonly _tag: "Attach"; readonly backend: "chromium" | "bidi" | "webkit"; readonly endpoint: string }
+  | {
+    readonly _tag: "Attach"
+    readonly backend: "chromium" | "bidi" | "webkit"
+    /** The endpoint the session connects to. */
+    readonly endpoint: string
+    /** The endpoint as `--attach` gave it, when the session connects to another: a BiDi one it added `/session` to. */
+    readonly supplied?: string | undefined
+    /** The variable that held the endpoint, when `--attach-env` named one: nothing written or printed may hold it. */
+    readonly variable?: string | undefined
+  }
 
 const quote = (text: string) => JSON.stringify(text)
 
@@ -296,7 +307,32 @@ const imports: Readonly<Record<string, string>> = {
   StorageState: "StorageState"
 }
 
-/** The test file, and what each of its placeholders stands for, which `export test` lists. */
+/**
+ * Whether the test file can hold an endpoint, given as `--attach` was: one that parses, with `//` right after its
+ * scheme, no username or password, and no `?` or `#` anywhere, even with nothing after it. Any other may hold a
+ * credential. The text itself is read for all but the username and password, since parsing adds a missing `//` and
+ * drops an empty query or fragment. A token in the path isn't recognized.
+ */
+const isPublic = (supplied: string): boolean => {
+  const url = URL.parse(supplied)
+  return url !== null && url.username === "" && url.password === "" &&
+    /^\s*[a-z][a-z\d+.-]*:\/\//i.test(supplied) && !/[?#]/.test(supplied)
+}
+
+/** The variable the test reads its browser's endpoint from: one that holds none of the session's secrets. */
+const endpointVariableOf = (secrets: Readonly<Record<string, string>>): string => {
+  const taken = new Set(Object.values(secrets))
+  const name = "BROWSER_WS_ENDPOINT"
+  if (!taken.has(name)) return name
+  let n = 2
+  while (taken.has(`${name}_${n}`)) n++
+  return `${name}_${n}`
+}
+
+/**
+ * The test file, what each of its placeholders stands for, and the variable it reads its browser's endpoint from when
+ * the file can't hold that, both of which `export test` lists.
+ */
 export const render = (options: {
   readonly name: string
   readonly browser: Browser
@@ -308,7 +344,11 @@ export const render = (options: {
   readonly userDataDir?: string | undefined
   readonly viewport?: { readonly width: number; readonly height: number } | undefined
   readonly steps: ReadonlyArray<Step>
-}): { readonly text: string; readonly placeholders: ReadonlyArray<string> } => {
+}): {
+  readonly text: string
+  readonly placeholders: ReadonlyArray<string>
+  readonly endpointVariable: string | undefined
+} => {
   const used = new Set<string>(["Browser"])
   const placeholders: Array<string> = []
   const contextOptions = [
@@ -688,6 +728,18 @@ export const render = (options: {
     : options.browser.backend === "webkit"
     ? { module: "webkit", name: "WebKit" }
     : { module: "bidi", name: "Bidi" }
+  const attachedTo = options.browser._tag === "Attach" ? options.browser : undefined
+  const endpointVariable = attachedTo === undefined ||
+      (attachedTo.variable === undefined && isPublic(attachedTo.supplied ?? attachedTo.endpoint))
+    ? undefined
+    : endpointVariableOf(options.secrets)
+  if (endpointVariable !== undefined) used.add("Config").add("Redacted")
+  // The session adds /session to a BiDi endpoint given without a path, which Bidi.layerConnect takes as it is
+  const endpointPath = attachedTo?.backend === "bidi" && URL.parse(attachedTo.endpoint)?.pathname === "/session"
+    ? ", with the path /session"
+    : ""
+  const connect = (endpoint: string) =>
+    `${layer.name}.${attachedTo?.backend === "webkit" ? "layerAttach" : "layerConnect"}(${endpoint})`
   const browserLayer = options.browser._tag === "Launch"
     ? `${layer.name}.layer({ ${
       [
@@ -696,9 +748,14 @@ export const render = (options: {
         ...(options.browser.headless === undefined ? [] : ["headless: false"])
       ].join(", ")
     } })`
-    : `${layer.name}.${options.browser.backend === "webkit" ? "layerAttach" : "layerConnect"}(${
-      quote(options.browser.endpoint)
-    })`
+    : endpointVariable === undefined
+    ? connect(quote(options.browser.endpoint))
+    : [
+      `Layer.unwrap(Effect.gen(function*() {`,
+      `  const endpoint = yield* Config.Redacted(${quote(endpointVariable)})`,
+      `  return ${connect("Redacted.value(endpoint)")}`,
+      `}))`
+    ].join("\n")
   const library = [...used].filter((each) => each !== "Config" && each !== "Redacted").map((each) =>
     imports[each] ?? each
   ).sort()
@@ -729,6 +786,9 @@ export const render = (options: {
       ? [`import { SocketConnector } from "@usestrider/browser/protocol"`]
       : []),
     ``,
+    ...(endpointVariable === undefined ? [] : [
+      `// Set ${endpointVariable} to the endpoint the session attached to${endpointPath}: it may hold a credential, so it isn't written here`
+    ]),
     launchesWebKit(options.browser)
       ? `const browser = ${browserLayer}.pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, SocketConnector.layer((endpoint) => NodeSocket.makeNet({ host: endpoint.host, port: endpoint.port })))))`
       : options.browser._tag === "Attach"
@@ -745,5 +805,5 @@ export const render = (options: {
     `})`,
     ``
   ]
-  return { text: lines.join("\n"), placeholders }
+  return { text: lines.join("\n"), placeholders, endpointVariable }
 }
