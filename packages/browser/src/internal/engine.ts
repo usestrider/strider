@@ -2644,23 +2644,126 @@ export function engine(render: (root: SnapNode) => string) {
   const CSS_HEX_ESCAPE = /^([0-9a-fA-F]{1,6})[ \t\n]?/
   /** A character of an identifier, unescaped: ASCII letters, digits, `-`, `_`, and anything past ASCII. */
   const CSS_NAME = /^[\w\u0080-￿-]$/
+  /** A character an identifier starts with, unescaped, unless it starts with a `-`. */
+  const CSS_NAME_START = /^[A-Za-z_\u0080-￿]$/
+  /** A number, from where the search starts: its sign, its digits and its exponent. */
+  const CSS_NUMBER = /[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?/y
+  /** What follows `url(` when it is a function, whose argument is a string, rather than a URL token. */
+  const CSS_URL_STRING = /[ \t\n]*["']/y
+
+  /**
+   * A token of CSS Syntax, as far as a selector's structure needs: where it ends, and its value. An identifier's
+   * value is its name, escapes decoded; that of a function, `(`, `[` or `{`, which opens a block, is what closes it;
+   * a delimiter's is its character; and any other token, such as a string, a URL, a hash or a number, has none.
+   */
+  interface CssToken {
+    readonly kind: "comment" | "space" | "identifier" | "open" | "delimiter" | "other"
+    readonly value: string
+    readonly end: number
+  }
+
+  /** The token of `selector`, preprocessed input, that starts at `index`. */
+  const cssToken = (selector: string, index: number): CssToken => {
+    const char = selector[index]!
+    const at = (pattern: RegExp, position: number): RegExpExecArray | null => {
+      pattern.lastIndex = position
+      return pattern.exec(selector)
+    }
+    /** Whether an escape starts at `position`: a backslash before a newline escapes nothing. */
+    const escapes = (position: number): boolean => selector[position] === "\\" && selector[position + 1] !== "\n"
+    /** The escape at `position`: where it ends, and the character it stands for, U+FFFD at the end of the input. */
+    const escape = (position: number): { readonly end: number; readonly char: string } => {
+      const hex = CSS_HEX_ESCAPE.exec(selector.slice(position + 1, position + 8))
+      if (hex === null) {
+        return { end: Math.min(position + 2, selector.length), char: selector[position + 1] ?? "�" }
+      }
+      const code = parseInt(hex[1]!, 16)
+      return {
+        end: position + 1 + hex[0].length,
+        char: code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)
+          ? "�"
+          : String.fromCodePoint(code)
+      }
+    }
+    /** Whether an identifier starts at `position`. */
+    const named = (position: number): boolean => {
+      const first = selector[position] ?? ""
+      if (first !== "-") return CSS_NAME_START.test(first) || escapes(position)
+      const second = selector[position + 1] ?? ""
+      return second === "-" || CSS_NAME_START.test(second) || escapes(position + 1)
+    }
+    /** The name at `position`, which is empty when no character of one is there. */
+    const name = (position: number): { readonly end: number; readonly value: string } => {
+      let end = position
+      let value = ""
+      while (end < selector.length) {
+        if (escapes(end)) {
+          const escaped = escape(end)
+          value += escaped.char
+          end = escaped.end
+        } else if (CSS_NAME.test(selector[end]!)) value += selector[end++]!
+        else break
+      }
+      return { end, value }
+    }
+
+    if (char === "/" && selector[index + 1] === "*") {
+      const close = selector.indexOf("*/", index + 2)
+      return { kind: "comment", value: "", end: close < 0 ? selector.length : close + 2 }
+    }
+    if (CSS_SPACE.test(char)) return { kind: "space", value: "", end: index + 1 }
+    if (char === "\"" || char === "'") {
+      // A newline ends a bad string and isn't part of it; one after a backslash continues the string
+      let end = index + 1
+      while (end < selector.length && selector[end] !== char && selector[end] !== "\n") {
+        end = selector[end] !== "\\" ? end + 1 : escapes(end) ? escape(end).end : end + 2
+      }
+      return { kind: "other", value: "", end: selector[end] === char ? end + 1 : end }
+    }
+    if (char === "#" || (char === "@" && named(index + 1))) {
+      const { end } = name(index + 1)
+      return { kind: end === index + 1 ? "delimiter" : "other", value: end === index + 1 ? char : "", end }
+    }
+    const number = at(CSS_NUMBER, index)
+    if (number !== null) {
+      const end = index + number[0].length
+      return { kind: "other", value: "", end: named(end) ? name(end).end : end }
+    }
+    if (selector.startsWith("-->", index)) return { kind: "other", value: "", end: index + 3 }
+    if (named(index)) {
+      const { end, value } = name(index)
+      if (selector[end] !== "(") return { kind: "identifier", value, end }
+      if (value.toLowerCase() !== "url" || at(CSS_URL_STRING, end + 1) !== null) {
+        return { kind: "open", value: ")", end: end + 1 }
+      }
+      // A URL token, well formed or not, ends at its first `)` that isn't escaped
+      let close = end + 1
+      while (close < selector.length && selector[close] !== ")") close = escapes(close) ? escape(close).end : close + 1
+      return { kind: "other", value: "", end: Math.min(close + 1, selector.length) }
+    }
+    if (char === "(") return { kind: "open", value: ")", end: index + 1 }
+    if (char === "[") return { kind: "open", value: "]", end: index + 1 }
+    if (char === "{") return { kind: "open", value: "}", end: index + 1 }
+    return { kind: "delimiter", value: char, end: index + 1 }
+  }
 
   /**
    * A selector list that parses, split at its top-level commas, each member into its compounds: `a > b c` is `a`,
-   * `>` `b` and ` ` `c`. Strings, escapes, comments, brackets and parentheses are read through, so a combinator
-   * inside `:is()`, `:has()`, `:not()`, `:where()` or an attribute value stays in its compound, and a comment
-   * joins nothing. The input is read as CSS Syntax reads it: CR LF, CR and form feed are one newline, and NUL is
-   * U+FFFD. A pseudo-class name is the identifier after its colon, comments between them dropped, read with its
-   * escapes decoded, outside strings and attribute selectors, to tell whether a member names `:scope`.
+   * `>` `b` and ` ` `c`. It is read as CSS Syntax reads it, by tokens: CR LF, CR and form feed are one newline, and
+   * NUL is U+FFFD. A function, `(`, `[` or `{` opens a block that only its own closer ends, or the end of the input,
+   * and what a block holds stays in its compound, as a combinator inside `:is()` or an attribute value does. A
+   * comment joins nothing. A member names `:scope` where one colon, then that identifier, with nothing but comments
+   * between them, stand outside `[]` and `{}`, which hold no selector.
    */
   const splitSelector = (source: string): Array<CssMember> => {
-    const selector = source.replace(/\r\n?|\f/g, "\n").replace(/\0/g, "\ufffd")
+    const selector = source.replace(/\r\n?|\f/g, "\n").replace(/\0/g, "�")
     const list: Array<CssMember> = []
+    /** What closes each block that is open, the innermost last. */
+    const closers: Array<string> = []
     let parts: Array<CssPart> = []
     let compound = ""
     let combinator: CssPart["combinator"] = null
-    let parens = 0
-    let brackets = 0
+    let colons = 0
     let scope = false
     let start = 0
     const flush = () => {
@@ -2677,92 +2780,38 @@ export function engine(render: (root: SnapNode) => string) {
       scope = false
       start = end + 1
     }
-    /** The end of the comment that starts at `index`, or of the input when it isn't closed. */
-    const commentEnd = (index: number): number => {
-      const close = selector.indexOf("*/", index + 2)
-      return close < 0 ? selector.length : close + 2
-    }
-    /**
-     * The escape at `index`, a backslash: its length and the character it stands for. A backslash before a newline
-     * escapes nothing, and one at the end stands for U+FFFD.
-     */
-    const escape = (index: number): { readonly length: number; readonly char: string | null } => {
-      const after = selector[index + 1]
-      if (after === undefined) return { length: 1, char: "\ufffd" }
-      if (after === "\n") return { length: 1, char: null }
-      const hex = CSS_HEX_ESCAPE.exec(selector.slice(index + 1))
-      if (hex === null) return { length: 2, char: after }
-      const code = parseInt(hex[1]!, 16)
-      return {
-        length: 1 + hex[0].length,
-        char: code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? "�" : String.fromCodePoint(code)
-      }
-    }
-    for (let index = 0; index < selector.length; index++) {
-      const char = selector[index]!
-      if (char === "\\") {
-        const { length } = escape(index)
-        compound += selector.slice(index, index + length)
-        index += length - 1
-      } else if (char === "\"" || char === "'") {
-        let end = index + 1
-        while (end < selector.length && selector[end] !== char) end += selector[end] === "\\" ? 2 : 1
-        compound += selector.slice(index, end + 1)
-        index = end
-      } else if (char === "/" && selector[index + 1] === "*") {
-        const end = commentEnd(index)
+    for (let index = 0; index < selector.length;) {
+      const { end, kind, value } = cssToken(selector, index)
+      const text = selector.slice(index, end)
+      if (kind === "comment") {
         // A comment between compounds is dropped; one inside a compound stays there, where it separates nothing
-        if (compound !== "") compound += selector.slice(index, end)
-        index = end - 1
-      } else if (char === ":" && brackets === 0) {
-        // A pseudo-class or pseudo-element: the identifier after its colons, which comments may separate from them
-        // as from any token, says with its escapes decoded whether it is `:scope`
-        let end = index + 1
-        let colons = 1
-        for (;;) {
-          if (selector[end] === ":") {
-            colons++
-            end++
-          } else if (selector.startsWith("/*", end)) end = commentEnd(end)
-          else break
-        }
-        let name = ""
-        while (end < selector.length) {
-          const next = selector[end]!
-          if (next === "\\") {
-            const decoded = escape(end)
-            if (decoded.char === null) break
-            name += decoded.char
-            end += decoded.length
-          } else if (CSS_NAME.test(next)) {
-            name += next
-            end++
-          } else break
-        }
-        if (colons === 1 && name.toLowerCase() === "scope") scope = true
-        compound += selector.slice(index, end)
-        index = end - 1
-      } else if (char === "(" || char === "[") {
-        if (char === "(") parens++
-        else brackets++
-        compound += char
-      } else if (char === ")" || char === "]") {
-        if (char === ")") parens--
-        else brackets--
-        compound += char
-      } else if (parens > 0 || brackets > 0) {
-        compound += char
-      } else if (char === ",") {
-        finish(index)
-      } else if (char === ">" || char === "+" || char === "~") {
-        flush()
-        combinator = char
-      } else if (CSS_SPACE.test(char)) {
+        if (compound !== "") compound += text
+        index = end
+        continue
+      }
+      if (
+        kind === "identifier" && colons === 1 && value.toLowerCase() === "scope" &&
+        closers.every((closer) => closer === ")")
+      ) scope = true
+      colons = kind === "delimiter" && value === ":" ? colons + 1 : 0
+      if (kind === "open") {
+        closers.push(value)
+        compound += text
+      } else if (closers.length > 0) {
+        if (kind === "delimiter" && value === closers[closers.length - 1]) closers.pop()
+        compound += text
+      } else if (kind === "space") {
         flush()
         combinator ??= " "
+      } else if (kind === "delimiter" && value === ",") {
+        finish(index)
+      } else if (kind === "delimiter" && (value === ">" || value === "+" || value === "~")) {
+        flush()
+        combinator = value
       } else {
-        compound += char
+        compound += text
       }
+      index = end
     }
     finish(selector.length)
     return list
