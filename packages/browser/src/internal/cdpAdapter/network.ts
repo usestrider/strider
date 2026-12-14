@@ -22,7 +22,7 @@ import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
 import { carryIntercepts } from "./declare.ts"
 import { postData, resourceTypes } from "./mapping.ts"
-import { emitResponse, release, servedBy } from "./responses.ts"
+import { emitResponse, mayMissExtraInfo, release, servedBy } from "./responses.ts"
 import {
   credentialsScope,
   dropPending,
@@ -99,18 +99,42 @@ const deliver = (
 const assign = (state: State, request: RequestEntry, extra: ExtraInfo) => {
   const owed = request.owed.findIndex((entry) => entry.phase === extra.phase)
   if (owed === -1) return void request.ahead.push(extra)
-  const { hop } = request.owed.splice(owed, 1)[0]!
+  const { hop, status } = request.owed.splice(owed, 1)[0]!
+  checkRedirect(state, request, status, extra)
   deliver(state, request, hop, extra)
 }
 
-/** The current hop gets `ExtraInfo`: what of it waits is its own, as hops come in order, and the rest is owed it. */
-const expectExtraInfo = (state: State, request: RequestEntry, phases: ReadonlyArray<ExtraInfo["phase"]>) => {
+/**
+ * A redirect given an `ExtraInfo` of another status may have been given the next hop's, whose own then never comes.
+ * A 304 can be the redirect's, revalidated, or the next hop's: nothing says which.
+ */
+const checkRedirect = (state: State, request: RequestEntry, status: number | undefined, extra: ExtraInfo) => {
+  if (extra.phase === "response" && status !== undefined && extra.statusCode !== status) {
+    mayMissExtraInfo(state, request)
+  }
+}
+
+/**
+ * The current hop gets `ExtraInfo`: what of it waits is its own, as hops come in order, and the rest is owed it.
+ * `status` is a redirect's.
+ */
+const expectExtraInfo = (
+  state: State,
+  request: RequestEntry,
+  phases: ReadonlyArray<ExtraInfo["phase"]>,
+  status?: number
+) => {
   const hop = request.hop
   for (const phase of phases) {
     if (phase === "request" ? request.sentReported : request.received !== undefined) continue
     const waiting = request.ahead.findIndex((extra) => extra.phase === phase)
-    if (waiting === -1) request.owed.push({ hop, phase })
-    else deliver(state, request, hop, request.ahead.splice(waiting, 1)[0]!)
+    if (waiting === -1) {
+      request.owed.push({ hop, phase, status })
+      continue
+    }
+    const extra = request.ahead.splice(waiting, 1)[0]!
+    checkRedirect(state, request, status, extra)
+    deliver(state, request, hop, extra)
   }
 }
 
@@ -359,8 +383,9 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       }
       if (request !== undefined && params.redirectResponse !== undefined) {
         // The redirect says whether `ExtraInfo` comes for the hop it ends
-        if (params.redirectHasExtraInfo === true) expectExtraInfo(state, request, ["request", "response"])
-        else noExtraInfo(state, request)
+        if (params.redirectHasExtraInfo === true) {
+          expectExtraInfo(state, request, ["request", "response"], params.redirectResponse.status)
+        } else noExtraInfo(state, request)
         request.frame?.page.context.requestTiming?.get(request.hop)?.response(params.redirectResponse.timing)
         request.frame?.page.context.requestTiming?.get(request.hop)?.finish(params.timestamp)
         request.frame?.page.context.requestTiming?.delete(request.hop)
@@ -592,9 +617,8 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       }
       if (request.held !== undefined) request.held.after.push(finish)
       else finish()
-      // A document's commit waits for its response no longer than its load: an `ExtraInfo` that hasn't come by
-      // then may never come, and every fact after the commit waits with it
-      if (request.held?.place !== undefined) release(state, request)
+      // A document's response still waits for an `ExtraInfo` that is sure to come, which can be after this
+      if (request.held?.place !== undefined && request.extraInfoUnsure === true) release(state, request)
       Deferred.doneUnsafe(request.finished, Effect.void)
       endCommitWait(state, request)
       state.retire(requestKey(request.target, params.requestId))
@@ -701,16 +725,15 @@ const bodyStreamed = (state: State, request: RequestEntry) => {
  * that rejoins its parent's process does the reverse: its target detaches, and the parent's session ends the
  * request. Reads go to the session it moved to; the one it left still finds it by its old key until it ends
  * (`RequestTable`), since Chromium can report its end there, as a load the frame's removal aborted. The frame's
- * other requests stay where they are: they are its parent's, or an earlier document's.
+ * other requests stay where they are: they are its parent's, or an earlier document's. `ExtraInfo` still to come for
+ * its document requests, finished or not, may be lost between the two sessions (`mayMissExtraInfo`).
  */
 export const handOver = (state: State, frame: FrameEntry) => {
   const to = frame.owner
   for (const request of Array.from(state.requests.values())) {
-    if (
-      request.frame !== frame || request.target === to || request.resourceType !== "document" ||
-      Deferred.isDoneUnsafe(request.finished)
-    ) continue
-    state.requests.move(request, to)
+    if (request.frame !== frame || request.target === to || request.resourceType !== "document") continue
+    mayMissExtraInfo(state, request)
+    if (!Deferred.isDoneUnsafe(request.finished)) state.requests.move(request, to)
   }
 }
 

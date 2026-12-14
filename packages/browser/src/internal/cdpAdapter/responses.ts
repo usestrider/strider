@@ -1,8 +1,8 @@
 /**
  * Responses, reported with the headers the network received: a response that says `ExtraInfo` will follow is held
- * until it does, with the facts after it (QUIRKS.md, Q158), and goes with the headers it has when its request, its
- * frame or its session ends first. A document's response comes before its navigation's commit and end, which wait
- * for it with every fact after them.
+ * until it does, with the facts after it (QUIRKS.md, Q158), and goes with the headers it has when its request fails,
+ * or its frame or its session ends, first. A document's response comes before its navigation's commit and end, which
+ * wait for it with every fact after them.
  */
 import * as Deferred from "effect/Deferred"
 import * as Option from "effect/Option"
@@ -86,8 +86,7 @@ export const release = (state: State, request: RequestEntry) => {
 
 /**
  * Reports, with the headers they have, the held responses whose wait `ends` says is over: their frame or session
- * has ended, so neither their `ExtraInfo` nor their request's end will come, and a document's would otherwise hold
- * every later fact.
+ * has ended, so their `ExtraInfo` won't come, and a document's would otherwise hold every later fact.
  */
 export const releaseHeld = (state: State, ends: (request: RequestEntry, frame: FrameEntry | undefined) => boolean) => {
   for (const request of state.held) {
@@ -96,21 +95,36 @@ export const releaseHeld = (state: State, ends: (request: RequestEntry, frame: F
 }
 
 /**
+ * Marks a request whose promised `ExtraInfo` may never come, though its response says it will follow: a document's
+ * response then waits for it no longer than its load, and goes now if that has finished, as every fact after the
+ * commit waits with it. Chromium sends every other document's, after `Network.loadingFinished` at times, as the
+ * two come from different processes. There are two such requests. One moved to another session (`handOver`):
+ * Chromium sends `ExtraInfo` to the session the frame has then, and drops it where that session hasn't enabled
+ * `Network` yet. The other followed a redirect that said it had `ExtraInfo` and got none of its own, as one served
+ * from a prefetch does, so it was given the next hop's, and the last hop's was spent.
+ */
+export const mayMissExtraInfo = (state: State, request: RequestEntry) => {
+  request.extraInfoUnsure = true
+  if (request.held?.place !== undefined && Deferred.isDoneUnsafe(request.finished)) release(state, request)
+}
+
+/**
  * A navigation's response comes before its end and its document's commit, as the model expects: a response still
  * waiting for its headers takes its place here, and the facts after it, the commit's first, wait until it is
- * reported, by its `ExtraInfo`, its request's failure or its load finishing, or the end of its frame, its session or
- * its page (`releaseHeld`) (QUIRKS.md, Q158). A request that already finished goes now with the headers it has, as
- * its load finishing would have sent it, and so does one whose navigation became a download (`now`), which the
- * frame no longer loads. A document that commits in a session other than its request's, as a frame moving out of
- * process does, has its `ExtraInfo` and its end reported in that session, which doesn't hold the request: nothing
- * would report the response, so it goes now too.
+ * reported, by its `ExtraInfo`, its request's failure or retirement, or the end of its frame, its session or its
+ * page (`releaseHeld`) (QUIRKS.md, Q158). Its load finishing doesn't end the wait, unless its `ExtraInfo` may never
+ * come (`mayMissExtraInfo`): then one that already finished goes now with the headers it has. So does one whose
+ * navigation became a download (`now`), which the frame no longer loads. A document that commits in a session other
+ * than its request's, as a frame moving out of process does, has its `ExtraInfo` and its end reported in that session,
+ * which doesn't hold the request: nothing would report the response, so it goes now too.
  */
 export const holdForDocument = (state: State, navigation: NavigationEntry | undefined, now = false) => {
   if (navigation?.documentHop === undefined) return
   const request = state.hops.get(navigation.documentHop)
   const held = request?.held
   if (request === undefined || held === undefined || held.place !== undefined) return
-  if (now || Deferred.isDoneUnsafe(request.finished) || request.target !== navigation.frame.owner) {
+  const gaveUp = request.extraInfoUnsure === true && Deferred.isDoneUnsafe(request.finished)
+  if (now || gaveUp || request.target !== navigation.frame.owner) {
     release(state, request)
   } else held.place = { frame: navigation.frame, fill: state.buffer.hold() }
 }
