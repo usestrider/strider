@@ -218,9 +218,10 @@ const introduced = / line \d+ > \w+$/
 
 /**
  * The name an evaluation's code is given with a `sourceURL` comment, unless it names itself with one. Without either,
- * Firefox names its frames by the document's URL, and gives no way to tell them from the document's own.
+ * Firefox names its frames by the document's URL, and gives no way to tell them from the document's own. It is random,
+ * so no code names itself so: a frame with this URL, in a stack or a console message, is of code named here.
  */
-const evaluationUrl = "__strider_evaluation__"
+const evaluationUrl = `__strider_evaluation_${crypto.randomUUID().replaceAll("-", "")}__`
 
 /** A frame's URL, or none for code that has no URL of its own: an evaluation's, or code run by `eval` or the like. */
 const ownUrl = <F extends { readonly url: string }>(frame: F): F =>
@@ -564,9 +565,14 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
   )
 })
 
+/** The most frames Firefox keeps of a stack, innermost first. */
+const stackLimit = 128
+
 /**
- * The frames of a thrown error, without the last one when it is Firefox's own call of the declaration: unnamed, in
- * the evaluation's code, which Firefox names `url`, on the line after the declaration's last.
+ * The frames of a thrown error, without the last one when it reads as Firefox's own call of the declaration: unnamed,
+ * in the code Firefox names `url`, on the line after the declaration's last. A frame of another script that shares
+ * that URL can read the same, so none is dropped from a stack as long as Firefox keeps, whose outermost frames,
+ * Firefox's call with them, may have been cut. One exactly that long that wasn't cut keeps Firefox's call.
  */
 const ownFrames = (
   call: Adapter.EvaluationCall,
@@ -576,7 +582,7 @@ const ownFrames = (
   const last = frames.at(-1)
   // JavaScript ends a line at LF, CR, U+2028 or U+2029, and at CRLF once
   const callLine = call.functionDeclaration.split(/\r\n|[\n\r\u2028\u2029]/).length
-  const own = last !== undefined && last.functionName === "" && last.url === url &&
+  const own = last !== undefined && frames.length < stackLimit && last.functionName === "" && last.url === url &&
     last.lineNumber === callLine
   return (own ? frames.slice(0, -1) : frames).map(ownUrl)
 }
