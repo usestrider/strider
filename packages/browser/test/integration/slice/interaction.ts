@@ -4282,6 +4282,22 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "delivers Escape to the body when the root element has focus",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<html tabindex="0" onkeydown="events.textContent = event.target.tagName"><body><div id="panel"></div><p id="events"></p></body></html>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("html").focus()
+            yield* page.locator("#panel").press("Escape")
+            assert.strictEqual(yield* page.locator("#events").readText, "BODY")
+          })),
+        timeout
+      )
+
+      it.effect(
         "does not press on an element that cannot take focus while another field has it",
         () =>
           Effect.scoped(Effect.gen(function*() {
