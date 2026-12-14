@@ -350,6 +350,7 @@ describe("strider start's launch flags", () => {
         firefox: Option.none(),
         webkit: Option.none(),
         attach: Option.some("ws://localhost:9222?token=t"),
+        attachEnv: Option.none(),
         browserArgs: [],
         headed: false
       })
@@ -380,7 +381,13 @@ describe("strider start's launch flags", () => {
 
   it.effect("launches with the arguments and window it was given, and adds nothing when none were", () =>
     Effect.gen(function*() {
-      const none = { chromium: Option.none(), firefox: Option.none(), webkit: Option.none(), attach: Option.none() }
+      const none = {
+        chromium: Option.none(),
+        firefox: Option.none(),
+        webkit: Option.none(),
+        attach: Option.none(),
+        attachEnv: Option.none()
+      }
       const { browser } = yield* Daemon.browserOf({
         ...none,
         firefox: Option.some("/bin/firefox"),
@@ -416,7 +423,8 @@ describe("strider start's launch flags", () => {
         chromium: Option.none(),
         firefox: Option.none(),
         webkit: Option.none(),
-        attach: Option.some("ws://127.0.0.1:9222/session")
+        attach: Option.some("ws://127.0.0.1:9222/session"),
+        attachEnv: Option.none()
       }
       for (const launch of [{ browserArgs: ["--lang=fr"], headed: false }, { browserArgs: [], headed: true }]) {
         const refused = yield* Effect.flip(Daemon.browserOf({ ...attach, ...launch }))
@@ -491,8 +499,9 @@ describe("strider start's launch flags", () => {
       for (const launch of ["--headed", "--browser-arg=--lang=fr"]) {
         assert.match(yield* refuse(...attach, launch), /--headed .*--attach-env/)
       }
-      assert.strictEqual(yield* refuse("--attach-env", "MISSING"), "--attach-env MISSING: MISSING isn't set")
-      assert.strictEqual(yield* refuse("--attach-env", "EMPTY"), "--attach-env EMPTY: EMPTY is empty")
+      for (const name of ["MISSING", "EMPTY"]) {
+        assert.strictEqual(yield* refuse("--attach-env", name), `--attach-env ${name}: ${name} isn't set, or is empty`)
+      }
       // The endpoint itself, given where its variable's name belongs, isn't repeated
       assert.include(yield* refuse("--attach-env", env.REMOTE_BROWSER), "takes the name of an environment variable")
     }))
