@@ -535,6 +535,23 @@ describe("CdpAdapter headers of a document response", () => {
       assert.deepStrictEqual(deliveredAtEnd, [true])
     }).pipe(Effect.scoped))
 
+  it.effect("ends a crashed out-of-process frame's session while its own document awaits response headers", () =>
+    Effect.gen(function*() {
+      const fixture = yield* pendingDocument(true)
+      const ends: Array<ProtocolClient.Session> = []
+      const state: State.State = {
+        ...fixture.state,
+        control: { ...control, end: (ended) => void ends.push(ended) }
+      }
+      fixture.commit()
+      yield* state.buffer.flush
+      Targets.register(Kit.handlers<State.Event>())
+        .apply("Inspector.targetCrashed", {}, { state, target: fixture.target, received: 0 })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      assert.deepStrictEqual(ends, [fixture.target.session])
+    }).pipe(Effect.scoped))
+
   // Chromium can send a document response's ExtraInfo, with its `Set-Cookie`, after the document commits: seen on
   // macOS Chrome for Testing 155, where `responseReceivedExtraInfo` came 11 ms after `Page.frameNavigated`
   it.effect("gives a document its Set-Cookie when the ExtraInfo comes after the commit", () =>

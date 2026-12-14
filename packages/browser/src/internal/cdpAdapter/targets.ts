@@ -636,19 +636,22 @@ export const installHostBridgeGates = Effect.fnUntraced(
  * A page's or an out-of-process frame's renderer crashed. Chromium keeps its session attached but answers nothing
  * sent on it, so the session ends, with the sessions under it (a page's workers and out-of-process frames): the
  * commands waiting on them fail at once, and so does any sent after, rather than each waiting out its deadline. A
- * page ends as crashed first, and its session once that end is delivered, so what waits on the page sees
- * `PageCrashed`. A crashed out-of-process frame leaves its page open; its realms go as when its session detaches.
+ * page ends as crashed first, and its session once that end is delivered, which another page's held response can
+ * delay, so what waits on the page sees `PageCrashed`. A crashed out-of-process frame leaves its page open; its realms
+ * go as when its session detaches. Its session ends without waiting for delivery: no end of the frame's own comes
+ * first, and a document response it holds is released only by that session's end (`ended`).
  *
  * Any other target's session is left alone: for a service worker the event means that it stopped, and the same
  * session carries its restart (`Inspector.targetReloadedAfterCrash`).
  */
 const crashed = (state: State, target: TargetEntry, evidence: string) => {
   if (target.kind !== "page" && target.kind !== "iframe") return
+  const session = target.session
+  const end = Effect.sync(() => state.control.end(session, "crashed"))
   if (target.kind === "page" && target.page !== undefined) {
     endPage(state, target.page, new L1Target.PageCrashed({}), evidence)
-  }
-  const session = target.session
-  state.buffer.later(Effect.sync(() => state.control.end(session, "crashed")))
+    state.buffer.afterDelivery(end)
+  } else state.buffer.later(end)
 }
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────

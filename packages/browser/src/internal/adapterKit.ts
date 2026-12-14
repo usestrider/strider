@@ -284,6 +284,11 @@ export interface FactBuffer {
    */
   readonly later: (effect: Effect.Effect<unknown, unknown>) => void
   /**
+   * As `later`, but started only once every fact emitted before it has been delivered, however many flushes a place
+   * `hold` took keeps them back: for a command that must not overtake those facts.
+   */
+  readonly afterDelivery: (effect: Effect.Effect<unknown, unknown>) => void
+  /**
    * Starts work now that outlives the operation starting it, such as a watch on a page, in the connection's scope:
    * its failure is ignored, and it ends with the connection. From the fold, use `later`.
    */
@@ -306,35 +311,45 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
   Effect.map(FiberSet.makeRuntime<never, unknown, unknown>(), (fork) => {
     // A place `hold` took: `facts` is undefined until it is filled
     interface Place {
-      facts: Array<Adapter.Fact | Place> | undefined
+      facts: Array<Entry> | undefined
     }
-    const out: Array<Adapter.Fact | Place> = []
+    // Where `afterDelivery` was called: its work starts once the facts before it are delivered
+    interface Mark {
+      readonly start: Effect.Effect<unknown, unknown>
+    }
+    type Entry = Adapter.Fact | Place | Mark
+    const out: Array<Entry> = []
     // Where facts go: `out`, or a place being filled
     let into = out
     let queued: Array<Effect.Effect<unknown, unknown>> = []
     const waiters = new Set<() => void>()
     let control: ProtocolClient.FoldControl | undefined
     const emit = (fact: Adapter.Fact): void => void into.push(fact)
-    const isPlace = (entry: Adapter.Fact | Place): entry is Place => !("_tag" in entry)
-    // The facts ready to deliver, in order, up to the first place not filled yet, which stays with what follows it
-    const ready = (): Array<Adapter.Fact> => {
+    // The facts ready to deliver, in order, and the work marked among them, up to the first place not filled yet,
+    // which stays with what follows it
+    const ready = () => {
+      const starts: Array<Effect.Effect<unknown, unknown>> = []
       let index = 0
       while (index < out.length) {
         const entry = out[index]!
-        if (!isPlace(entry)) index++
-        else if (entry.facts === undefined) break
+        if ("_tag" in entry) index++
+        else if ("start" in entry) {
+          starts.push(entry.start)
+          out.splice(index, 1)
+        } else if (entry.facts === undefined) break
         else out.splice(index, 1, ...entry.facts)
       }
-      return out.splice(0, index) as Array<Adapter.Fact>
+      return { facts: out.splice(0, index) as Array<Adapter.Fact>, starts }
     }
     const flush = Effect.suspend(() => {
-      const facts = ready()
+      const { facts, starts } = ready()
       return Effect.forEach(facts, sink, { discard: true }).pipe(
         Effect.andThen(Effect.sync(() => {
           for (const waiter of Array.from(waiters)) waiter()
           const list = queued
           queued = []
           for (const effect of list) fork(Effect.ignore(effect))
+          for (const effect of starts) fork(Effect.ignore(effect))
         }))
       )
     })
@@ -354,7 +369,7 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
         into.push(place)
         return (first) => {
           if (place.facts !== undefined) return
-          const facts: Array<Adapter.Fact | Place> = []
+          const facts: Array<Entry> = []
           const outer = into
           into = facts
           try {
@@ -366,6 +381,7 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
         }
       },
       later: (effect) => void queued.push(effect),
+      afterDelivery: (effect) => void into.push({ start: effect }),
       start: (effect) => void fork(Effect.ignore(effect)),
       waitFor: <A>(check: () => A | undefined) =>
         Effect.callback<A>((resume) => {

@@ -162,6 +162,25 @@ describe("AdapterKit", () => {
         assert.deepStrictEqual(facts, [before, first, after, inner, last])
       }))
 
+    it.effect("starts what waits for delivery once the facts before it are delivered, past an unfilled hold", () =>
+      Effect.gen(function*() {
+        const seen: Array<string> = []
+        const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void seen.push(fact._tag)))
+        const note = (name: string) => Effect.sync(() => void seen.push(name))
+        buffer.afterDelivery(note("unheld"))
+        const release = buffer.hold()
+        buffer.emit({ _tag: "PageReady", page: Kit.makeIds().navigable() })
+        buffer.afterDelivery(note("held"))
+        buffer.later(note("later"))
+        yield* buffer.flush
+        yield* Effect.yieldNow
+        assert.deepStrictEqual(seen, ["later", "unheld"])
+        release(() => {})
+        yield* buffer.flush
+        yield* Effect.yieldNow
+        assert.deepStrictEqual(seen, ["later", "unheld", "PageReady", "held"])
+      }).pipe(Effect.scoped))
+
     it.effect("wakes a wait after the flush that satisfies it, with what it found", () =>
       Effect.gen(function*() {
         const { buffer, facts } = yield* recording()
