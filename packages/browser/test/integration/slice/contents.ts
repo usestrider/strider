@@ -2143,6 +2143,26 @@ export const contents = (
               return value
             })
             assert.include(deep.hint, "nested deeper")
+            // What a thenable settles to is refused as any other result is
+            const settled = yield* refusal(() => ({
+              // oxlint-disable-next-line unicorn/no-thenable -- tests awaiting a thenable
+              then(resolve: (value: unknown) => void) {
+                resolve({ url: new URL("https://example.com/") })
+              }
+            }))
+            assert.strictEqual(settled.path, "result.url")
+            assert.include(settled.hint, "Built-in browser objects")
+            const settledDeep = yield* refusal(() => ({
+              // oxlint-disable-next-line unicorn/no-thenable -- tests awaiting a thenable
+              then(resolve: (value: unknown) => void) {
+                let value: unknown = { leaf: 1 }
+                for (let i = 0; i < 80; i++) {
+                  value = { value }
+                }
+                resolve(value)
+              }
+            }))
+            assert.include(settledDeep.hint, "nested deeper")
           }))
         }), timeout)
 
@@ -2616,16 +2636,16 @@ export const contents = (
               )
             }
             assert.strictEqual(
-              yield* properties.get("thenable")!.evaluate((value) => typeof (value as { then: unknown }).then),
+              yield* properties.get("thenable")!.evaluate((value) =>
+                typeof (value as { then: unknown }).then
+              ),
               "function"
             )
             assert.deepStrictEqual(
               yield* page.evaluateInMainWorld(() => (Reflect.get(window, "__counts") as () => [number, number])()),
               [1, 0]
             )
-            const primitive = yield* page.evaluateHandleInMainWorld(() =>
-              7
-            )
+            const primitive = yield* page.evaluateHandleInMainWorld(() => 7)
             assert.strictEqual((yield* primitive.properties).size, 0)
             yield* data.release
             const released = yield* Effect.exit(Effect.scoped(data.properties))
