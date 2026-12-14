@@ -167,6 +167,33 @@ const launchesWebKit = (browser: Browser) => browser._tag === "Launch" && browse
 
 const isRef = Schema.is(Tools.Ref)
 
+/** Whether a snapshot node is an iframe, whose children are its frame's tree. */
+const isFrame = (node: Snapshot.Node): boolean => node.role._tag === "Aria" && node.role.role === "iframe"
+
+/** A snapshot's iframe nodes, in the depth-first order the snapshot walks them, with or without refs inside. */
+const framesOf = (root: Snapshot.Node): ReadonlyArray<Snapshot.Node> => {
+  const frames: Array<Snapshot.Node> = []
+  const visit = (node: Snapshot.Node) => {
+    if (isFrame(node)) frames.push(node)
+    node.children.forEach(visit)
+  }
+  visit(root)
+  return frames
+}
+
+/** The refs of an iframe's own document: its frame's tree, without the trees of the frames inside it. */
+const ownRefs = (iframe: Snapshot.Node): ReadonlyArray<string> => {
+  const refs: Array<string> = []
+  const visit = (node: Snapshot.Node) => {
+    for (const child of node.children) {
+      if (child.ref._tag === "Some") refs.push(child.ref.value)
+      if (!isFrame(child)) visit(child)
+    }
+  }
+  visit(iframe)
+  return refs
+}
+
 /**
  * A target as a query on its page, such as `getByRole("button")`; a ref as its snapshot named it. The test puts the
  * page's variable before it, which a page renamed later changes. A framed unnamed or named password query waits for a matching
@@ -192,17 +219,42 @@ export const queryOf = (
     }
     if (node.role.evidence.includes("password")) {
       if (name === undefined && isRef(target)) return "locator(\"input[type=password]\")"
+      // A frame's ref prefix is the recording page's, which a replay page doesn't give again: the frame is found by
+      // its iframe's place among the snapshot's iframes, in the order the snapshot walks them
+      const frame = snapshot === undefined
+        ? -1
+        : framesOf(snapshot.root).findIndex((iframe) => ownRefs(iframe).includes(target))
       // Match computed names, or unnamed framed controls, without choosing a first match.
       return `pipe((page) => Effect.gen(function*() {
           let matches = page.locator(":not(*)")
           yield* Expect.that(page.snapshot().pipe(Effect.flatMap((snapshot) => Effect.gen(function*() {
             let found = false
-            let documentPrefix
-            for (const [ref, node] of snapshot.refs) {
+            let documentPrefix${
+        name === undefined
+          ? `
+            // The nodes of the document of the snapshot's iframe at the recorded place, without its frames' trees
+            const frames = []
+            const walk = [snapshot.root]
+            for (let node = walk.pop(); node !== undefined; node = walk.pop()) {
+              if (node.role._tag === "Aria" && node.role.role === "iframe") frames.push(node)
+              walk.push(...[...node.children].reverse())
+            }
+            const candidates = []
+            const inside = frames[${frame}] === undefined ? [] : [...frames[${frame}].children]
+            for (let node = inside.pop(); node !== undefined; node = inside.pop()) {
+              candidates.push(node)
+              if (!(node.role._tag === "Aria" && node.role.role === "iframe")) inside.push(...node.children)
+            }`
+          : `
+            const candidates = snapshot.refs.values()`
+      }
+            for (const node of candidates) {
+              if (node.ref._tag !== "Some") continue
+              const ref = node.ref.value
               if (node.role._tag === "Inferred" && node.role.evidence.includes("password") &&
                 ${
         name === undefined
-          ? `node.name._tag === "None" && ref.startsWith(${quote(target.slice(0, target.indexOf("e")) + "e")})`
+          ? `node.name._tag === "None"`
           : `node.name._tag !== "None" && node.name.value === ${quote(name)}`
       }) {
                 const prefix = ref.slice(0, ref.indexOf("e"))
@@ -219,7 +271,7 @@ export const queryOf = (
           }))), Condition.make(${
         quote(
           name === undefined
-            ? `an unnamed password control in recorded snapshot frame ${target.slice(0, target.indexOf("e"))}`
+            ? `an unnamed password control in the document of the snapshot's iframe ${frame + 1}`
             : "a password control with the recorded accessible name"
         )
       }, (found) => found))

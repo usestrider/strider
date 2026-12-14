@@ -719,6 +719,9 @@ describe("BidiAdapter state", () => {
         if (boundary !== "interrupted") yield* Fiber.join(fiber)
         if (overlapping !== undefined) yield* Fiber.join(overlapping)
         yield* state.buffer.flush
+        const starts = facts.filter((fact) => fact._tag === "NavigationStarted")
+        assert.lengthOf(starts, 1)
+        assert.isTrue(starts[0]!.sameDocument)
         const ends = facts.filter((fact) => fact._tag === "NavigationEnded")
         assert.lengthOf(ends, 1)
         const end = ends[0]!
@@ -997,6 +1000,8 @@ describe("BidiAdapter state", () => {
         )
         const ended = facts.filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === navigation.value)
         assert.lengthOf(started, 1, "the returned traversal must start")
+        assert(started[0]!._tag === "NavigationStarted")
+        assert.isFalse(started[0]!.sameDocument)
         assert.lengthOf(ended, 1, "the returned traversal must end")
         assert(ended[0]!._tag === "NavigationEnded")
         assert.deepStrictEqual(ended[0]!.outcome, {
@@ -1072,6 +1077,9 @@ describe("BidiAdapter state", () => {
           facts.filter((fact) => fact._tag === "NavigationStarted" && fact.navigation === navigation.value),
           1
         )
+        const started = facts.find((fact) => fact._tag === "NavigationStarted" && fact.navigation === navigation.value)
+        assert(started?._tag === "NavigationStarted")
+        assert.isFalse(started.sameDocument)
         assert.strictEqual(page.document!.url, url)
         assert.isTrue(sent.includes("script.evaluate"))
       }))
