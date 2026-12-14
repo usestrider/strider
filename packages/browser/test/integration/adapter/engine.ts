@@ -27,6 +27,12 @@ const timeout = 60_000
 
 const string = (value: string): Adapter.LocalValue => ({ _tag: "Value", value: { type: "string", value } })
 
+/**
+ * The engine's install where no script kept the document's constructors, so it takes the page's own. On launched stock
+ * WebKit the kept ones come first, and what a case puts in their place before the install would go unused.
+ */
+const installWithoutKept = Engine.install.replaceAll("@usestrider/browser/constructors", "engineTest/noConstructors")
+
 /** A page showing `html`, and a function that sends the engine a request in the world the library would use. */
 const open = Effect.fnUntraced(function*(
   _backend: Backend,
@@ -70,7 +76,7 @@ const open = Effect.fnUntraced(function*(
     const prepared = yield* call(beforeInstall, [])
     assert(prepared._tag === "Value", prepared._tag === "Exception" ? prepared.text : "")
   }
-  const installed = yield* call(Engine.install, [])
+  const installed = yield* call(beforeInstall === undefined ? Engine.install : installWithoutKept, [])
   assert(installed._tag === "Value", installed._tag === "Exception" ? installed.text : "")
   const send = Effect.fnUntraced(function*(request: Engine.Request) {
     const result = yield* call(Engine.run, [string(JSON.stringify(request))])
@@ -278,6 +284,34 @@ export const engine = (backend: Backend) =>
     ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor)))
     layer(fixture, { excludeTestServices: true })(
       (it) => {
+        it.effect("installs where the page has removed the constructors it takes", () =>
+          Effect.gen(function*() {
+            assert.notStrictEqual(installWithoutKept, Engine.install)
+            const { call, send } = yield* open(
+              backend,
+              "<p>Seen</p>",
+              // Not deleted: Firefox's sandbox has them from the window behind it, which a delete leaves there
+              `() => {
+                for (const name of [
+                  "CSSStyleSheet", "Event", "InputEvent", "IntersectionObserver", "MutationObserver", "WeakRef",
+                  "XMLSerializer"
+                ]) Object.defineProperty(globalThis, name, { value: undefined, configurable: true })
+              }`
+            )
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector: "p" }] })), 1)
+            // Only what needs a missing one fails, naming it
+            const waited = yield* call(Engine.run, [string(JSON.stringify(
+              {
+                op: "expect",
+                steps: [{ _tag: "Css", selector: "#absent" }],
+                expectation: { _tag: "Visible" },
+                cap: 100
+              } satisfies Engine.Request
+            ))])
+            assert(waited._tag === "Exception", JSON.stringify(waited))
+            assert.include(waited.text, "The page has no MutationObserver")
+          }), timeout)
+
         it.effect("stops Web Animations started by chained finish handlers during a capture", () =>
           Effect.gen(function*() {
             const { call, send } = yield* open(backend, "<div id=\"box\"></div>")

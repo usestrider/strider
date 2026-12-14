@@ -13,6 +13,11 @@
  * named images, forms, embeds, objects and iframes do the same. Members of a value already known not to be a form,
  * such as an input's `value` or a shadow root's `activeElement`, are read directly.
  *
+ * It takes every constructor it calls with `new`, such as `MutationObserver`, once as it loads, and its cooperative
+ * part gets them from it, so a page that deletes or replaces one afterward changes nothing. Where it shares the page's
+ * world, the page may do so before the engine is installed: there it takes first the ones a script kept as the
+ * document started, before any of the page's ran (`keepConstructors`), which launched stock WebKit runs.
+ *
  * - **The tree** is the document's elements and those of every open shadow root, in tree order, a shadow
  *   root's elements right after its host. Closed shadow roots are invisible to scripts, so to the engine too;
  *   iframes are entered only through `frame()`, whose steps L1 resolves with the engine of each document
@@ -804,8 +809,59 @@ export function renderText(root: SnapNode): string {
   return lines.join("\n")
 }
 
+/** Every constructor the engine and its cooperative part call with `new`. */
+const constructorNames = [
+  "CSSStyleSheet",
+  "Event",
+  "InputEvent",
+  "IntersectionObserver",
+  "Map",
+  "MutationObserver",
+  "Promise",
+  "RegExp",
+  "Set",
+  "WeakMap",
+  "WeakRef",
+  "XMLSerializer"
+] as const
+
+/**
+ * A script that keeps a document's own constructors for an engine that shares the page's world, under the registered
+ * symbol the engine reads them from. Run before any script of the page's, so one that deletes or replaces a
+ * constructor before the engine is installed changes nothing the engine uses. It runs once per window.
+ */
+export const keepConstructors =
+  `(() => { const key = Symbol.for("@usestrider/browser/constructors"); if (Object.hasOwn(globalThis, key)) return; ` +
+  `const kept = {}; for (const name of ${JSON.stringify(constructorNames)}) kept[name] = globalThis[name]; ` +
+  `Object.defineProperty(globalThis, key, { value: Object.freeze(kept) }) })();`
+
 /** The engine. Self-contained: its source is evaluated in the page, with `renderText`'s. */
 export function engine(render: (root: SnapNode) => string) {
+  // Constructors
+  // Each one the engine calls with `new`, taken once as the engine loads and shadowing the global of its name, so a
+  // page that deletes or replaces one afterward changes nothing here. Where the engine shares the page's world, the
+  // originals kept as the document started (`keepConstructors`) come first. One that's missing stops only what
+  // needs it, as it's called, never the install.
+  const keptConstructors = (globalThis as any)[Symbol.for("@usestrider/browser/constructors")] as
+    | Partial<typeof globalThis>
+    | undefined
+  const constructorOf = <K extends (typeof constructorNames)[number]>(name: K): (typeof globalThis)[K] =>
+    keptConstructors?.[name] ?? globalThis[name] ?? function() {
+      throw new TypeError(`The page has no ${name}`)
+    } as any
+  const CSSStyleSheet = constructorOf("CSSStyleSheet")
+  const Event = constructorOf("Event")
+  const InputEvent = constructorOf("InputEvent")
+  const IntersectionObserver = constructorOf("IntersectionObserver")
+  const Map = constructorOf("Map")
+  const MutationObserver = constructorOf("MutationObserver")
+  const Promise = constructorOf("Promise")
+  const RegExp = constructorOf("RegExp")
+  const Set = constructorOf("Set")
+  const WeakMap = constructorOf("WeakMap")
+  const WeakRef = constructorOf("WeakRef")
+  const XMLSerializer = constructorOf("XMLSerializer")
+
   // Time
   // The page's own timers and frames, never a page clock's (`clock.ts`): where the engine shares the page's world,
   // a clock installed first leaves the real ones under this symbol, and one installed later finds these taken
@@ -842,12 +898,11 @@ export function engine(render: (root: SnapNode) => string) {
       ...args: P[K] extends (...args: infer A) => any ? A : never
     ): P[K] extends (...args: Array<any>) => infer R ? R : never => call(member, receiver, args)
   }
-  // The viewport observer, its constructor and methods taken as the engine loads, as the DOM's members are, so a
-  // page that replaces or patches them afterward changes nothing the engine observes
-  const Observer = IntersectionObserver
+  // The viewport observer's methods, taken as the engine loads, as the DOM's members are, so a page that patches
+  // them afterward changes nothing the engine observes
   const intersections = {
     create: (callback: IntersectionObserverCallback, options?: IntersectionObserverInit) =>
-      new Observer(callback, options),
+      new IntersectionObserver(callback, options),
     observe: method(IntersectionObserver.prototype, "observe"),
     disconnect: method(IntersectionObserver.prototype, "disconnect")
   }
@@ -926,8 +981,8 @@ export function engine(render: (root: SnapNode) => string) {
     snapshotItem: method(XPathResult.prototype, "snapshotItem"),
     serializeToString: method(XMLSerializer.prototype, "serializeToString")
   }
-  /** The serializer the doctype is read with, made once as the engine loads. */
-  const xmlSerializer = new XMLSerializer()
+  /** The serializer the doctype is read with, made on first use, so a page without one still gets the engine. */
+  let xmlSerializer: XMLSerializer | undefined
   /** `document.evaluate`'s result type, read once, like the methods above, so a replaced `XPathResult` can't change it. */
   const ORDERED_NODE_SNAPSHOT_TYPE = XPathResult.ORDERED_NODE_SNAPSHOT_TYPE
   // The labelable elements, each with its own `labels` getter
@@ -1184,7 +1239,6 @@ export function engine(render: (root: SnapNode) => string) {
     HTMLElement,
     { readonly value: string; readonly priority: string; readonly attribute: boolean }
   >()
-  const StyleSheet = CSSStyleSheet
   const styleDom = {
     replaceSync: method(CSSStyleSheet.prototype, "replaceSync"),
     adopted: (root: DocumentOrShadowRoot) =>
@@ -1268,7 +1322,7 @@ export function engine(render: (root: SnapNode) => string) {
   }
   const style = (request: Extract<Request, { op: "style" }>): Response => {
     if (captureStyles.has(request.token)) return { _tag: "Styled" }
-    const sheet = new StyleSheet()
+    const sheet = new CSSStyleSheet()
     styleDom.replaceSync(sheet, request.css)
     const roots: Array<DocumentOrShadowRoot> = [document]
     for (const element of elementsUnder(document)) {
@@ -5499,7 +5553,7 @@ export function engine(render: (root: SnapNode) => string) {
     for (let node = dom.firstChild(document); node !== null; node = dom.nextSibling(node)) {
       value += dom.nodeType(node) === ELEMENT_NODE
         ? rootHtml(node as Element, includeShadow)
-        : dom.serializeToString(xmlSerializer, node)
+        : dom.serializeToString(xmlSerializer ??= new XMLSerializer(), node)
     }
     return { _tag: "Read", value }
   }
@@ -6103,7 +6157,10 @@ export function engine(render: (root: SnapNode) => string) {
     setTimer,
     clearTimer,
     onFrame,
-    cancelFrame
+    cancelFrame,
+    Map,
+    MutationObserver,
+    Promise
   })
   return { run, element, cooperativeHelpers }
 }
@@ -6195,7 +6252,7 @@ export const decodeCooperativeResponse = Schema.decodeUnknownEffect(Schema.fromJ
  * Each session owns its timers, frame callbacks, observer and references to action state.
  */
 function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooperativeHelpers"]>) {
-  const { now, setTimer, clearTimer, onFrame, cancelFrame } = helpers
+  const { now, setTimer, clearTimer, onFrame, cancelFrame, Map, MutationObserver, Promise } = helpers
   type ActionState = ReturnType<typeof helpers.createAction>
   interface Session {
     readonly document: string
