@@ -235,3 +235,34 @@ describe("FunctionSource.declaration", () => {
     assert.strictEqual(FunctionSource.declaration(Math.max), Math.max.toString())
   })
 })
+
+describe("FunctionSource.sourceUrl", () => {
+  for (
+    const [kind, source, url] of [
+      ["a line comment", "() => {\n//# sourceURL=a.js\n}", "a.js"],
+      ["a deprecated line comment", "() => {\n//@ sourceURL=a.js\n}", "a.js"],
+      ["a block comment", "() => { /*# sourceURL=a.js*/ }", "a.js"],
+      ["a block comment's later line", "() => { /**\n * //# sourceURL=a.js\n */ }", "a.js"],
+      ["the last of two comments", "() => {\n//# sourceURL=a.js\n//# sourceURL=b.js\n}", "b.js"],
+      ["a comment before a string", "() => {\n//# sourceURL=a.js\nreturn '//# sourceURL=b.js' }", "a.js"]
+    ] as const
+  ) {
+    it(`reads ${kind}`, () => assert.strictEqual(FunctionSource.sourceUrl(source), url))
+  }
+
+  for (
+    const [kind, source] of [
+      ["no comment", "() => 1"],
+      ["a string", "() => \"//# sourceURL=a.js\""],
+      ["a string that holds a block comment", "() => '/*# sourceURL=a.js */'"],
+      ["a template", "(code) => `${code}\n//# sourceURL=a.js\n`"],
+      ["a regular expression", "(code) => /\\/\\/# sourceURL=(.*)/.exec(code)"],
+      ["a regular expression's class", "(code) => /[//# sourceURL=a]/.exec(code)"],
+      ["a line comment's middle", "() => {\n// as //# sourceURL=a.js\n}"],
+      ["a comment with no URL", "() => { /*# sourceURL=*/ }"],
+      ["a source that doesn't parse", "() => {\n//# sourceURL=a.js\n"]
+    ] as const
+  ) {
+    it(`names nothing for ${kind}`, () => assert.isUndefined(FunctionSource.sourceUrl(source)))
+  }
+})

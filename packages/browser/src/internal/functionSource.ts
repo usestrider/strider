@@ -111,3 +111,29 @@ export const declaration = (fn: Function): string => {
   declarations.set(fn, found)
   return found
 }
+
+// A character no token holds, but a comment, a string, a template and a regular expression do
+const stray = "\u0001"
+
+/**
+ * The URL a declaration names itself with, by the last `sourceURL` comment Firefox reads in it, or `undefined` where
+ * it has none. Firefox reads one at the start of a line comment (`//# sourceURL=…`, or `//@`) and anywhere in a block
+ * comment. The same text inside a string, a template, a regular expression or another line comment names nothing, as in
+ * a function that writes a script, so the parser is asked which it is: a stray character before a line comment breaks
+ * the source, and one after a `*\/` breaks it only inside a block comment, once a `/` there is known to close nothing.
+ * A source the parser can't read, as where compiling code is refused, names nothing.
+ */
+export const sourceUrl = (source: string): string | undefined => {
+  let found: string | undefined
+  let checked = false
+  for (const match of source.matchAll(/[#@] sourceURL=(\S+)/g)) {
+    if (!checked && !isExpression(source)) return undefined
+    checked = true
+    const at = match.index
+    const breaks = (index: number, text: string) =>
+      !isExpression(`${source.slice(0, index)}${text}${source.slice(index)}`)
+    if (source.startsWith("//", at - 2) && breaks(at - 2, stray)) found = match[1]
+    else if (breaks(at, ` */${stray}`) && !breaks(at, ` /${stray}`)) found = match[1]!.split("*/")[0] || found
+  }
+  return found
+}

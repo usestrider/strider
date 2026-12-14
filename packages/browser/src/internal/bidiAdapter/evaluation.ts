@@ -17,6 +17,7 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as ConsolePreview from "../consolePreview.ts"
 import * as EpochTime from "../epochTime.ts"
+import * as FunctionSource from "../functionSource.ts"
 import * as Operation from "../operation.ts"
 import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
@@ -216,8 +217,8 @@ const regained = (navigable: NavigableEntry, realm: RealmEntry): boolean => {
 const introduced = / line \d+ > \w+$/
 
 /**
- * The name an evaluation's code is given with a `sourceURL` comment. Without one, Firefox names its frames by the
- * document's URL, and gives no way to tell them from the document's own.
+ * The name an evaluation's code is given with a `sourceURL` comment, unless it names itself with one. Without either,
+ * Firefox names its frames by the document's URL, and gives no way to tell them from the document's own.
  */
 const evaluationUrl = "__strider_evaluation__"
 
@@ -456,11 +457,15 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       // A shared id names a node in every realm of its document
       node: (node) => ({ sharedId: node.binding as Script.SharedId })
     }))
+  const named = FunctionSource.sourceUrl(call.functionDeclaration)
   // Firefox may never answer an awaited promise in a destroyed realm. End the call
   // through the model lifecycle; interrupting send preserves protocol late-reply cleanup.
   const reply = yield* state.send(Script.callFunction({
-    // Named, so its frames have the declaration's own lines and columns and can be told from the document's
-    functionDeclaration: `${call.functionDeclaration}\n/*# sourceURL=${evaluationUrl} */`,
+    // Named, so its frames have the declaration's own lines and columns and can be told from the document's. Firefox
+    // takes the last name, so a declaration with its own gets only the line that Firefox's call of it is told by
+    functionDeclaration: `${call.functionDeclaration}\n${
+      named === undefined ? `/*# sourceURL=${evaluationUrl} */` : ""
+    }`,
     awaitPromise: call.awaitPromise,
     target: { realm: realm.bidi },
     arguments: args,
@@ -496,7 +501,9 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       }))))
     }
     // A thrown value that isn't an Error has no stack, as in the page
-    const frames = details.exception.type === "error" ? ownFrames(call, details.stackTrace.callFrames) : []
+    const frames = details.exception.type === "error"
+      ? ownFrames(call, named ?? evaluationUrl, details.stackTrace.callFrames)
+      : []
     return {
       _tag: "Exception",
       text: details.text,
@@ -509,17 +516,18 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
 
 /**
  * The frames of a thrown error, without the last one when it is Firefox's own call of the declaration: unnamed, in
- * the evaluation's code, on the `sourceURL` comment's line, the one after the declaration's last.
+ * the evaluation's code, which Firefox names `url`, on the line after the declaration's last.
  */
 const ownFrames = (
   call: Adapter.EvaluationCall,
+  url: string,
   frames: ReadonlyArray<Script.StackFrame>
 ): ReadonlyArray<Script.StackFrame> => {
   const last = frames.at(-1)
   // JavaScript ends a line at LF, CR, U+2028 or U+2029, and at CRLF once
-  const commentLine = call.functionDeclaration.split(/\r\n|[\n\r\u2028\u2029]/).length
-  const own = last !== undefined && last.functionName === "" && last.url === evaluationUrl &&
-    last.lineNumber === commentLine
+  const callLine = call.functionDeclaration.split(/\r\n|[\n\r\u2028\u2029]/).length
+  const own = last !== undefined && last.functionName === "" && last.url === url &&
+    last.lineNumber === callLine
   return (own ? frames.slice(0, -1) : frames).map(ownUrl)
 }
 
