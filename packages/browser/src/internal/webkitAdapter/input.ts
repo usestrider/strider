@@ -216,7 +216,7 @@ export const dispatchInputLaunched = Effect.fnUntraced(
 // window mark (QUIRKS.md, Q228); page pairing remains separate (Q219)
 const mainFrameHandle = "" as Automation.FrameHandle
 /** The page's world of a frame's current document. */
-const pageWorldOf = (frame: FrameEntry) =>
+export const pageWorldOf = (frame: FrameEntry) =>
   [...(frame.document?.realms ?? [])].find((each) =>
     each.world._tag === "Main" && !each.ended && each.contextId !== undefined
   )
@@ -373,6 +373,18 @@ export const contentFrameLaunched = Effect.fnUntraced(function*(state: State, no
   if (Option.isNone(matched)) return Option.none<L1Target.NavigableId>()
   state.frameHandles.set(matched.value, child.value)
   return Option.some(matched.value.id)
+})
+
+/** Whether a node is in its document, where Automation can find it. */
+export const isConnectedLaunched = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {
+  const document = yield* documentOf(state, node.document)
+  const target = yield* targetOf(document.frame.page)
+  const { result } = yield* Runtime.callFunctionOn({
+    objectId: node.binding as Runtime.RemoteObjectId,
+    functionDeclaration: "function() { return this.isConnected }",
+    returnByValue: true
+  }).pipe(Protocol.on(target.session), Effect.mapError(Kit.protocolError))
+  return result.value === true
 })
 
 /**

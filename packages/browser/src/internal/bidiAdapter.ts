@@ -33,6 +33,7 @@ import * as L1Target from "../Target.ts"
 import * as Adapter from "./adapter.ts"
 import * as Kit from "./adapterKit.ts"
 import * as Capture from "./bidiAdapter/capture.ts"
+import * as CaptureGuard from "./bidiAdapter/captureGuard.ts"
 import * as Contexts from "./bidiAdapter/contexts.ts"
 import * as Declare from "./bidiAdapter/declare.ts"
 import * as Evaluation from "./bidiAdapter/evaluation.ts"
@@ -73,10 +74,10 @@ export const capabilities = (
       entry("network.sizes", "partial", [
         "context opt-in; native counts only; ambiguous cache and redirect evidence unavailable"
       ]),
-      entry("network.sizes.request", "unsupported", ["no proven native sent-byte counts"]),
+      entry("network.sizes.request", "partial", ["sent header bytes only; no proven native sent body counts"]),
       entry("browser.close", "supported"),
       entry("network.sizes.responseHeaders", "supported"),
-      entry("network.sizes.responseBody", "partial"),
+      entry("network.sizes.responseBody", "supported"),
       entry("network.sizes.encoded", "supported"),
       entry("network.sizes.decoded", "unsupported"),
       entry("network.bodyChunks", "unsupported", ["a streamed body is read whole once it has loaded"]),
@@ -96,7 +97,7 @@ export const capabilities = (
         "a loopback proxy per context, which forwards plain HTTP unchanged; needs a launched Firefox; not with proxy"
       ]),
       entry("userContexts.proxy", "supported", [
-        "http, socks5 and socks4 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback stays direct"
+        "http, socks5 and socks4 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback and link-local go through the proxy, except loopback on an attached Firefox whose profile doesn't set network.proxy.allow_hijacking_localhost"
       ]),
       entry("userContexts.proxy.socks4", "supported", ["names are resolved at the proxy (SOCKS4a)"]),
       entry("userContexts.proxy.https", "unsupported", ["BiDi proxy settings have no TLS connection to the proxy"]),
@@ -114,6 +115,11 @@ export const capabilities = (
       ]),
       entry("pauseOnStart.workers", "unsupported", ["preload scripts don't run in workers"]),
       entry("initScripts.workers", "unsupported", ["WebDriver BiDi's preload scripts run in documents only"]),
+      entry("initScripts.reusedWindow", "partial", [
+        "a same-origin iframe's or popup's first document keeps its initial `about:blank` window, and WebDriver " +
+        "BiDi runs preload scripts only in a new window, so a script runs once, in the blank document: what it put " +
+        "on `window` carries over, but the loaded document gets no run of its own"
+      ]),
       entry("network.serviceWorkers", "unsupported", ["service and shared workers aren't attached"]),
       entry("pauseOnStart.popups", "supported", [
         "nothing is paused: WebDriver BiDi applies the context's scripts and settings to each new popup itself"
@@ -176,9 +182,13 @@ export const capabilities = (
         "opaque partition reachability across surviving descendants and workers is not established; replacement conservatively refuses for the context lifetime"
       ]),
       entry("storageState.partitioned", "supported"),
+      entry("storageState.partitioned.crossSiteAncestor", "supported"),
       entry("popups.opener", "supported"),
       entry("network.responseBody.terminalRedirect", "unsupported", [
         "Firefox does not answer network.getData for a terminal response with status 301, 302, 303, 307, or 308 without a Location header"
+      ]),
+      entry("network.responseBody.textBytes", "unsupported", [
+        "Firefox sends a textual response's body as text, a body that is not valid UTF-8 as Latin-1 text, and can drop final bytes that look like an unfinished UTF-8 character"
       ]),
       entry("network.requestBody.redirects", "unsupported", ["redirected hops cannot be addressed independently"]),
       entry("network.requestBody.absence", "partial", ["zero body size conflates empty payload with absence"]),
@@ -203,6 +213,11 @@ export const capabilities = (
             "an attached session leaves file choosers to the browser, since a session's prompt settings are the whole browser's and dismissing would cancel the user's own"
           ]
       ),
+      ownership === "launched"
+        ? entry("fileChooser.detachedInput", "supported")
+        : entry("fileChooser.detachedInput", "unsupported", [
+          "an attached session leaves file choosers to the browser"
+        ]),
       entry("downloads", "supported"),
       entry("downloads.progress", "unsupported", ["WebDriver BiDi reports a download's start and end only"]),
       access.downloads._tag === "Present"
@@ -259,12 +274,16 @@ export const capabilities = (
       entry("cookies", "supported"),
       entry("permissions", "supported", ["granted per origin; reset sets the ones granted here back to prompt"]),
       entry("permissions.anyOrigin", "unsupported", ["WebDriver BiDi grants a permission to one origin"]),
+      entry("permissions.localNetwork", "unsupported", [
+        "Firefox has no local-network-access, local-network or loopback-network permission and refuses their names; it doesn't hold back a public page's requests to a loopback address"
+      ]),
       entry("interception.responseBody", "unsupported", [
         "Firefox's network.getData doesn't answer for a response paused as it starts until it's continued"
       ]),
       entry("interception.responseFulfill", "unsupported", [
         "Firefox refuses network.provideResponse's body and status there as an unsupported operation"
       ]),
+      entry("interception.fulfillCharset", "supported"),
       entry("interception.responseHeaders", "supported"),
       entry("interception.continueUrl", "partial", [Obligations.continueUrlLimit]),
       entry("interception.abortReason", "unsupported", ["WebDriver BiDi has one failure for every reason"]),
@@ -275,6 +294,12 @@ export const capabilities = (
       ]),
       entry("emulation.viewport.deviceScaleFactor", "supported"),
       entry("emulation.userAgent", "supported"),
+      entry("emulation.userAgent.sharedWorkers", "unsupported", ["service and shared workers aren't attached"]),
+      entry("emulation.userAgent.dedicatedWorkerRequests", "unsupported", [
+        "a dedicated worker's requests send the browser's own user-agent header; its navigator.userAgent is emulated " +
+        "as the worker starts"
+      ]),
+      entry("emulation.clientHints", "unsupported", ["Firefox doesn't implement user-agent client hints"]),
       entry("emulation.locale", "supported"),
       entry("emulation.timezone", "supported"),
       entry("emulation.geolocation", "supported"),
@@ -306,6 +331,7 @@ export const capabilities = (
       entry("emulation.touch", "unsupported", ["Firefox 158 answers unknown command to emulation.setTouchOverride"]),
       entry("emulation.focus", "unsupported", ["WebDriver BiDi has no focus emulation"]),
       entry("bypassCSP", "unsupported", ["Firefox doesn't implement browsingContext.setBypassCSP"]),
+      entry("screenshot.crossSiteFrames", "supported"),
       entry("screenshot.cssScale", "partial", [Capture.cssBelowOne]),
       entry("screenshot.clipScale", "unsupported", ["WebDriver BiDi captures a clip at its size"]),
       entry("screenshot.omitBackground", "unsupported", ["WebDriver BiDi has no background override"]),
@@ -375,18 +401,25 @@ Evaluation.register(handlers)
 Network.register(handlers)
 Obligations.register(handlers)
 
-/** A fresh tree of the browsing contexts, and how far the session's events had come when it was taken. */
+/**
+ * A fresh tree of the browsing contexts, how far the session's events had come when it was taken, and the blank tabs
+ * whose creation had answered when it was asked for, which it lists unless they have closed.
+ */
 const snapshot = (state: State.State) =>
-  Effect.map(
-    state.root().sendSequenced(BrowsingContext.getTree({})),
-    ({ received, result }) => ({ tree: result, received })
-  )
+  Effect.suspend(() => {
+    const blanks = new Set(Windows.of(state).blanks)
+    return Effect.map(
+      state.root().sendSequenced(BrowsingContext.getTree({})),
+      ({ received, result }) => ({ tree: result, received, blanks })
+    )
+  })
 
 const fold = (state: State.State): ProtocolClient.Fold => ({
   events: handlers.events,
   apply: (_session, method, params, received) =>
     Effect.suspend(() => {
       handlers.apply(method, params, { state, received })
+      CaptureGuard.observe(state, received)
       return state.buffer.flush
     }),
   lost: (session) =>
@@ -394,10 +427,11 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
       // Rebuild from a fresh tree: contexts that are gone end, new ones are adopted
       state.control.sync(
         session,
-        Effect.map(snapshot(state), ({ received, tree }) => ({
+        Effect.map(snapshot(state), ({ blanks, received, tree }) => ({
           through: received,
           apply: Effect.suspend(() => {
-            Tree.reconcile(state, tree)
+            Tree.reconcile(state, tree, blanks)
+            CaptureGuard.observe(state, received)
             return state.buffer.flush
           })
         }))
@@ -446,14 +480,11 @@ export const connect: (
     const on = Protocol.on(root)
 
     const failConnect = (error: Protocol.ProtocolError) =>
-      Launch.fail(
-        new Browser.ConnectionFailed({
-          stage: "handshake",
-          hint: error.message.includes("Maximum number of active sessions")
-            ? `${error.message}: Firefox allows one WebDriver BiDi session at a time, and another client holds it; a session ends with session.end, not when its connection closes, or with the browser`
-            : error.message
-        }),
-        "connect"
+      Launch.handshakeFailed(
+        error,
+        error.message.includes("Maximum number of active sessions")
+          ? ": Firefox allows one WebDriver BiDi session at a time, and another client holds it; a session ends with session.end, not when its connection closes, or with the browser"
+          : ""
       )
     let product = "WebDriver BiDi"
     let version = ""
@@ -510,7 +541,7 @@ export const connect: (
     }
     // An attached browser's contexts, empty ones too, are asked for alongside its tree: no event announces them, and
     // a launched browser's fresh profile has none
-    const [{ tree }, userContexts] = yield* Effect.all([
+    const [{ blanks, tree }, userContexts] = yield* Effect.all([
       snapshot(state),
       options.ownership === "launched"
         ? Effect.succeed(Option.none())
@@ -520,7 +551,7 @@ export const connect: (
       if (Option.isSome(userContexts)) {
         for (const { userContext } of userContexts.value.userContexts) Tree.contextFor(state, userContext)
       }
-      Tree.reconcile(state, tree)
+      Tree.reconcile(state, tree, blanks)
       state.adopting = false
     })
     if (options.ownership === "launched" && options.allowSystemAccess === true) {
@@ -550,6 +581,8 @@ export const connect: (
       info,
       capabilities: capabilitySet,
       pauseScope: "context",
+      continueKeepsCookie: true,
+      defaultFocus: "system",
       closing: Kit.closing(state),
       closeBrowser: () =>
         Kit.closeBrowser(
@@ -590,6 +623,7 @@ export const connect: (
       pausedRequestBody: (obligation) => Obligations.pausedRequestBody(state, obligation),
       pausedResponseBody: (obligation) => Obligations.pausedResponseBody(state, obligation),
       declare: (scope, declaration) => Declare.declare(state, scope, declaration),
+      captureGuard: { run: (page, effect) => CaptureGuard.guard(state, page, effect) },
       screenshot: (page, options) => Capture.screenshot(state, page, options),
       pdf: (page, options) => Capture.pdf(state, page, options),
       pdfStream: (page, options) => Capture.pdfStream(state, page, options),
@@ -620,6 +654,7 @@ export const connect: (
       setCookies: (context, list) => Storage.setCookies(state, context, list),
       deleteCookies: (context, list) => Storage.deleteCookies(state, context, list),
       clearCookies: (context) => Storage.clearCookies(state, context),
+      permissionNames: (name) => [name],
       grantPermissions: (context, origin, permissions, setting) =>
         Storage.grantPermissions(state, context, origin, permissions, setting),
       resetPermissions: (context) => Storage.resetPermissions(state, context),

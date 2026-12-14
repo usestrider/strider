@@ -1,7 +1,8 @@
 /**
  * Realms and evaluation on BiDi: the `script` domain's realms, what they log and throw (`log.entryAdded`), and
  * calls in them. Firefox creates a new document's main-world realm before the document commits: one created for
- * a context whose document already has one is held with its sandboxes for the next commit. Values cross in BiDi's own
+ * a context whose document already has one is held with its sandboxes for the next commit, unless nothing could
+ * commit another document, when it is the same document's window under a new id. Values cross in BiDi's own
  * serialization, which L1's `RemoteValue` follows.
  */
 import * as Effect from "effect/Effect"
@@ -18,12 +19,14 @@ import * as ConsolePreview from "../consolePreview.ts"
 import * as EpochTime from "../epochTime.ts"
 import * as Operation from "../operation.ts"
 import * as Urls from "../urls.ts"
+import * as WorldNames from "../worldNames.ts"
 import { confirmFrameRemoval } from "./contexts.ts"
 import {
   closingOf,
   documentOf,
   type Event,
   navigableById,
+  type NavigableEntry,
   navigableOf,
   placement,
   type RealmEntry,
@@ -111,8 +114,16 @@ export const toRemote = (
   }
 }
 
-/** A value as an argument, as `script.callFunction` takes one. */
-export const localValue = (value: Adapter.RemoteValue): Script.LocalValue => {
+/**
+ * A value as an argument, as `script.callFunction` takes one. A remote value nested in it that carries a handle is
+ * that handle's reference, as `reference` gives it.
+ */
+export const localValue = (
+  value: Adapter.RemoteValue,
+  reference: (handle: Adapter.HandleId) => Script.LocalValue
+): Script.LocalValue => {
+  if ("handle" in value && value.handle !== undefined) return reference(value.handle)
+  const nested = (item: Adapter.RemoteValue) => localValue(item, reference)
   switch (value.type) {
     case "undefined":
     case "null":
@@ -133,13 +144,13 @@ export const localValue = (value: Adapter.RemoteValue): Script.LocalValue => {
     case "set":
     case "nodelist":
     case "htmlcollection":
-      return { type: value.type === "set" ? "set" : "array", value: (value.value ?? []).map(localValue) }
+      return { type: value.type === "set" ? "set" : "array", value: (value.value ?? []).map(nested) }
     case "object":
     case "map":
       return {
         type: value.type,
         value: (value.value ?? []).map(([key, item]) =>
-          [typeof key === "string" ? key : localValue(key), localValue(item)] as const
+          [typeof key === "string" ? key : nested(key), nested(item)] as const
         )
       }
     case "node":
@@ -180,6 +191,27 @@ const frameOf = (state: State, realm: RealmEntry): Option.Option<L1Target.Naviga
     ? Option.none()
     : Option.some(realm.navigable.id)
 
+/**
+ * Whether a main realm created for a navigable whose document already has one is that document's window under a new
+ * id, rather than the next document's. After a link on a page written into its initial about:blank navigates to a
+ * download, Firefox reports a new main realm for the same document and window, with no navigation committed and the
+ * old realms never reported destroyed, though they no longer answer. Only a realm that arrives with nothing that could
+ * commit another document is taken as that: no navigation in flight or expected, no traversal or failed navigation
+ * that may still commit one, nothing held for the next document, and the old main realm's origin.
+ */
+const regained = (navigable: NavigableEntry, realm: RealmEntry): boolean => {
+  const document = navigable.document
+  if (document === undefined) return false
+  const main = Array.from(document.realms).find((current) => current.world._tag === "Main" && !current.ended)
+  return main !== undefined && main.origin === realm.origin &&
+    navigable.pendingRealms.length === 0 &&
+    navigable.restoring === undefined && !navigable.restorationAmbiguous &&
+    navigable.traversalCommands.size === 0 && navigable.navigationCommands.size === 0 &&
+    navigable.expected.list.length === 0 && navigable.pendingTerminals.length === 0 &&
+    navigable.failedNavigation === undefined &&
+    ![...navigable.navigations.values()].some((navigation) => !navigation.ended)
+}
+
 /** The suffix Firefox gives the URL of code run by `eval`, `Function`, or the like. */
 const introduced = / line \d+ > \w+$/
 
@@ -190,11 +222,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (params.type === "window") {
         const navigable = navigableOf(state, params.context)
         if (navigable === undefined) return
+        // Another connection's sandbox is its own, not this one's
+        const sandbox = params.sandbox === undefined ? undefined : WorldNames.logical(state.worlds, params.sandbox)
+        if (params.sandbox !== undefined && sandbox === undefined) return
         const realm: RealmEntry = {
           id: state.ids.realm(),
           bidi: params.realm,
           navigable,
-          world: params.sandbox === undefined ? { _tag: "Main" } : { _tag: "Isolated", name: params.sandbox },
+          world: sandbox === undefined ? { _tag: "Main" } : { _tag: "Isolated", name: sandbox },
           origin: params.origin,
           ended: false,
           pending: false,
@@ -203,13 +238,23 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.realms.set(realm.bidi, realm)
         state.realmsById.set(realm.id, realm)
         const document = navigable.document
+        if (
+          document !== undefined && realm.world._tag === "Main" && document.hadMainRealm && regained(navigable, realm)
+        ) {
+          // The same window under a new realm id: its document's realms, main and sandboxes, are gone
+          for (const current of Array.from(document.realms)) {
+            removeRealm(state, current, new L1Target.RealmDestroyed({}))
+          }
+          addWindowRealm(state, realm, document)
+          return
+        }
         // A replacement main realm and its sandboxes belong to the next document. A duplicate sandbox
         // also proves replacement of that world, even if it arrives before the main realm.
         if (
           document === undefined || (realm.world._tag === "Main" && document.hadMainRealm) ||
           navigable.pendingRealms.length > 0 ||
           (realm.world._tag === "Isolated" && Array.from(document.realms).some((current) =>
-            current.world._tag === "Isolated" && realm.world._tag === "Isolated" &&
+            !current.ended && current.world._tag === "Isolated" && realm.world._tag === "Isolated" &&
             current.world.name === realm.world.name
           ))
         ) {
@@ -374,7 +419,7 @@ export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.Docu
   // Evaluating in a sandbox creates its realm
   const result = yield* Kit.protocol(state.send(Script.evaluate({
     expression: "0",
-    target: { context: document.navigable.bidi, sandbox: world.name },
+    target: { context: document.navigable.bidi, sandbox: WorldNames.wire(state.worlds, world.name) },
     awaitPromise: false
   })))
   yield* state.root().drainObserved
@@ -387,67 +432,119 @@ export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.Docu
   return created.id
 })
 
+/**
+ * Settles what an awaited call returned, given as its `this`, as `await` would: a thenable is awaited, anything else
+ * is returned as it is, at once. Firefox's `awaitPromise` waits only for a native promise, so a call whose result
+ * might be a thenable is followed by this one. It reads `then` once and keeps it on `home`, an object of its own; a
+ * thenable is awaited through a fresh one whose `then` calls the kept function as `super.then`, which passes the
+ * method's `this`, the result. Only syntax calls it, so nothing the page can replace, such as
+ * `Function.prototype.call`, is involved. A result that isn't a thenable queues no job, so a page whose scripts are
+ * off still answers.
+ */
+const settle = `(() => {
+  const home = { __proto__: null }
+  return ({
+    __proto__: home,
+    settle() {
+      const then = this.then
+      if (typeof then !== "function") return this
+      home.then = then
+      return (async () => await { __proto__: null, then: (resolve, reject) => { super.then(resolve, reject) } })()
+    }
+  }).settle
+})()`
+
 export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.RealmId, call: Adapter.EvaluationCall) {
   const realm = yield* realmOf(state, id)
   const keep = call.result === "handle"
+  const reference = (handle: Adapter.HandleId): Script.RemoteReference | undefined => {
+    const entry = state.handles.get(handle)
+    return entry === undefined ? undefined : { handle: entry.handle }
+  }
   const args = yield* Effect.forEach(call.arguments, (local) =>
     Kit.argument<Script.LocalValue>(local, {
       ids: state.ids,
       realm: id,
-      value: localValue,
-      handle: (handle) => {
-        const entry = state.handles.get(handle)
-        return entry === undefined ? undefined : { handle: entry.handle }
-      },
+      value: (value) => localValue(value, (handle) => reference(handle) ?? { type: "undefined" }),
+      handle: reference,
       // A shared id names a node in every realm of its document
       node: (node) => ({ sharedId: node.binding as Script.SharedId })
     }))
+  const disown = (handle: Script.Handle, target: Script.Realm) =>
+    state.buffer.start(Operation.detached(state.send(Script.disown({ handles: [handle], target: { realm: target } }))))
   // Firefox may never answer an awaited promise in a destroyed realm. End the call
   // through the model lifecycle; interrupting send preserves protocol late-reply cleanup.
-  const reply = yield* state.send(Script.callFunction({
-    functionDeclaration: call.functionDeclaration,
-    awaitPromise: call.awaitPromise,
-    target: { realm: realm.bidi },
-    arguments: args,
-    resultOwnership: keep ? "root" : "none",
-    serializationOptions: { maxObjectDepth: keep ? 0 : 64, maxDomDepth: 0 },
-    userActivation: call.userActivation
-  })).pipe(
-    Effect.catch((error) => {
-      // callFunction targets this exact realm. Firefox can reject it before sending realmDestroyed, and the realm
-      // ends then, with its page's or the browser's reason while either closes
-      const missing = error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame"
-      return (missing
-        ? state.buffer.run(() =>
-          removeRealm(state, realm, closingOf(state, realm)() ?? new L1Target.RealmDestroyed({}))
+  const send = (
+    functionDeclaration: string,
+    args: ReadonlyArray<Script.LocalValue>,
+    owned: boolean,
+    serialized: boolean,
+    receiver?: Script.LocalValue
+  ) =>
+    state.send(Script.callFunction({
+      functionDeclaration,
+      awaitPromise: call.awaitPromise,
+      target: { realm: realm.bidi },
+      arguments: [...args],
+      ...(receiver === undefined ? {} : { this: receiver }),
+      resultOwnership: owned ? "root" : "none",
+      serializationOptions: { maxObjectDepth: serialized ? 64 : 0, maxDomDepth: 0 },
+      userActivation: call.userActivation
+    })).pipe(
+      Effect.catch((error) => {
+        // callFunction targets this exact realm. Firefox can reject it before sending realmDestroyed, and the realm
+        // ends then, with its page's or the browser's reason while either closes
+        const missing = error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame"
+        return (missing
+          ? state.buffer.run(() =>
+            removeRealm(state, realm, closingOf(state, realm)() ?? new L1Target.RealmDestroyed({}))
+          )
+          : Effect.void).pipe(
+            Effect.andThen(Effect.suspend(() => Effect.fail(Kit.realmFailure(realm, closingOf(state, realm))(error))))
+          )
+      }),
+      Effect.raceFirst(
+        state.buffer.waitFor(() => realm.ended ? true : undefined).pipe(
+          Effect.flatMap(() => Effect.fail(Kit.realmGone(realm, closingOf(state, realm))))
         )
-        : Effect.void).pipe(
-          Effect.andThen(Effect.suspend(() => Effect.fail(Kit.realmFailure(realm, closingOf(state, realm))(error))))
-        )
-    }),
-    Effect.raceFirst(
-      state.buffer.waitFor(() => realm.ended ? true : undefined).pipe(
-        Effect.flatMap(() => Effect.fail(Kit.realmGone(realm, closingOf(state, realm))))
       )
     )
-  )
-  if (reply.type === "exception") {
-    const details = reply.exceptionDetails
-    if (keep && "handle" in details.exception && details.exception.handle !== undefined) {
-      // The exception is returned by value: its root handle has no caller to release it.
-      state.buffer.start(Operation.detached(state.send(Script.disown({
-        handles: [details.exception.handle],
-        target: { realm: reply.realm }
-      }))))
+  const resultOf = (reply: Script.EvaluateResult, owned: boolean): Adapter.RemoteResult => {
+    if (reply.type === "exception") {
+      const details = reply.exceptionDetails
+      if (owned && "handle" in details.exception && details.exception.handle !== undefined) {
+        // The exception is returned by value: its root handle has no caller to release it.
+        disown(details.exception.handle, reply.realm)
+      }
+      return {
+        _tag: "Exception",
+        text: details.text,
+        exception: toRemote(state, details.exception, realm, false),
+        stack: Option.none()
+      }
     }
-    return {
-      _tag: "Exception",
-      text: details.text,
-      exception: toRemote(state, details.exception, realm, false),
-      stack: Option.none()
-    } satisfies Adapter.RemoteResult
+    if (owned && !keep && "handle" in reply.result && reply.result.handle !== undefined) {
+      disown(reply.result.handle, reply.realm)
+    }
+    return { _tag: "Value", value: toRemote(state, reply.result, realm, keep) }
   }
-  return { _tag: "Value", value: toRemote(state, reply.result, realm, keep) } satisfies Adapter.RemoteResult
+  if (!call.awaitPromise) {
+    return resultOf(yield* send(call.functionDeclaration, args, keep, !keep), keep)
+  }
+  // Firefox has awaited a native promise. What it returned may still be a thenable, which only an object or a
+  // function can be: that is read through a handle, and settled by a second call.
+  const reply = yield* send(call.functionDeclaration, args, true, false)
+  const first = reply.type === "success" ? reply.result : undefined
+  if (
+    first === undefined || first.type === "symbol" || !("handle" in first) || first.handle === undefined
+  ) {
+    return resultOf(reply, true)
+  }
+  const handle = first.handle
+  return yield* send(settle, [], keep, !keep, { handle }).pipe(
+    Effect.map((settled) => resultOf(settled, keep)),
+    Effect.ensuring(Effect.sync(() => disown(handle, reply.realm)))
+  )
 })
 
 /** A realm's handles go in one command (QUIRKS.md, Q132). */

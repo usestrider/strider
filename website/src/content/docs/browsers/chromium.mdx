@@ -35,8 +35,10 @@ const LikeAUser = Chromium.layer({
 
 - Arguments, in order: the launch profile's switches, `--headless` and a `--blink-settings` for a fine pointer with
   hover (unless [`headless: false`](/docs/installation#backends)), your `args`,
-  `--remote-debugging-pipe`, `--user-data-dir` with a temporary profile, `about:blank`. Strider talks over the pipe,
-  with no message size limit and no debugging port, which [the raw protocol](#the-raw-protocol) needs.
+  `--remote-debugging-pipe`, `--user-data-dir` with a temporary profile, and last `--no-startup-window`, so the
+  browser starts with no page. With [`startupWindow: true`](/docs/browsers/performance#chromiums-startup-window), the
+  last is `about:blank` instead, the startup window's first tab. Strider talks over the pipe, with no message size
+  limit and no debugging port, which [the raw protocol](#the-raw-protocol) needs.
 - Headless Chromium has no pointing device, so the `--blink-settings` makes a page match `(hover: hover)` and
   `(pointer: fine)`, as it does with a mouse. A `--blink-settings` in your `args` replaces it.
 - Don't put a URL in `args`: headless Chromium opens one page only.
@@ -72,17 +74,25 @@ are unchanged.
 This capture setting has been validated on Chromium 155.0.8059.79. Other Chrome and Edge builds remain unverified.
 Recheck capture, navigation, and minimized-window behavior when changing the browser version.
 
-## Pages as windows
+## Pages as tabs
 
-Chromium renders nothing for a page behind another in its window, so each page Strider opens gets its own window.
-A popup, though, goes in front of its opener, which stops rendering, and actions on the opener time out. Call
-[`activate`](/docs/api/browser/Page#Page.activate) on the opener before going back to it:
+A context Strider creates on Chromium emulates focus by default
+([`focus: "emulated"`](/docs/tools/testing#concurrent-pages)): every page behaves as if focused, so a flow can go back
+and forth between pages, or run several at once, and Chromium opens the pages you create as tabs, which are faster to
+create and close than windows. A popup's opener keeps rendering behind it, so actions on the opener just work.
+
+Pages can tell focus is emulated, so a test of real focus or visibility makes its context with `focus: "system"`.
+Chromium renders nothing for a page behind another in its window, so under system focus each page Strider opens gets
+its own window. A popup, though, still goes in front of its opener, which stops rendering, and actions on the opener
+time out. Call [`activate`](/docs/api/browser/Page#Page.activate) on the opener before going back to it:
 
 ```ts
-import { Expect, Page, Popup } from "@usestrider/browser"
+import { Browser, Expect, Popup } from "@usestrider/browser"
 import { Effect } from "effect"
 
-const signInWithPopup = Effect.fn("signInWithPopup")(function*(page: Page.Page) {
+const signInWithPopup = Effect.fn("signInWithPopup")(function*() {
+  const context = yield* Browser.newContext({ focus: "system" })
+  const page = yield* context.newPage
   yield* page.goto("https://app.example.com")
   const popups = yield* Popup.next(page)
   yield* page.getByRole("button", { name: "Sign in with Example" }).click()
@@ -90,14 +100,8 @@ const signInWithPopup = Effect.fn("signInWithPopup")(function*(page: Page.Page) 
   yield* popup.getByRole("button", { name: "Allow" }).click()
   yield* page.activate
   yield* page.getByText("Signed in").pipe(Expect.toBeVisible)
-})
+}, Effect.scoped)
 ```
-
-For a flow that goes back and forth between pages, or runs several at once, make the context with
-[`focus: "emulated"`](/docs/tools/testing#concurrent-pages) instead: every page then behaves as if focused. Pages
-can tell, so it isn't the default. It is also the fast option for suites that don't depend on focus: Chromium opens
-the pages you create as tabs, where the default opens a window per page, so a context with many pages is created and closed
-faster.
 
 ## Attaching
 
@@ -123,7 +127,9 @@ const SharedChrome = Layer.unwrap(Effect.gen(function*() {
 })).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
 ```
 
-- An HTTP endpoint is read for its WebSocket at `/json/version`. `headers` go with both requests.
+- An HTTP endpoint is read for its WebSocket at `/json/version`, added to the endpoint's path and keeping its
+  query, so `http://host/browser?token=…` is read at `/browser/json/version?token=…`. `headers` go with both
+  requests.
 - That lookup follows the environment's proxy: `HTTP_PROXY` for an `http:` endpoint, `HTTPS_PROXY` for an `https:`
   one through a `CONNECT` tunnel, and the lower-case names first. Hosts `NO_PROXY` lists are asked directly. The
   WebSocket itself is connected to directly.
@@ -165,9 +171,21 @@ include `Cookie`. Use [`NetworkRequest.headersSent`](/docs/events/network#sent-h
 **A navigated-away page's body is dropped,** unless a [HAR recording](/docs/tools/recordings#har-files) or a
 subscription with [`body`](/docs/events/network#decoding-bodies) collects it.
 
-**Only a document's challenge is answered without a route.** A navigation to a page behind HTTP authentication gets
-the server's `401` page, as on Firefox, but a `fetch`, an image, or a script behind it waits on Chromium's own prompt
-until it times out. An [`auth` route](/docs/events/routes#http-authentication) on its URL answers it.
+**A challenge no route answers fails the navigation.** A navigation to a page behind HTTP authentication fails with
+`net::ERR_INVALID_AUTH_CREDENTIALS`, and a `fetch`, an image, or a script behind it waits on Chromium's own prompt
+until it times out. An [`auth` route](/docs/events/routes#http-authentication) on its URL answers it. A context created
+with `cancelChallenges: true` gets the server's `401` page for a navigation instead, as on Firefox, at the cost of
+pausing every document it loads, which makes every request a little slower:
+
+```ts
+import { Browser } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const program = Effect.fn("program")(function*() {
+  const page = yield* Browser.newPage({ cancelChallenges: true })
+  return yield* page.goto("https://example.com/private")
+})
+```
 
 **[Routes](/docs/events/routes) see CORS preflights,** the `OPTIONS` requests, on Chromium only. A route that fakes a
 cross-origin API must let them through, and answer with the headers CORS needs:
@@ -198,7 +216,7 @@ deadline.
 
 **A failed navigation's document is Chromium's error page,** not a navigation of its own.
 
-**Native HTML drag and drop works.** [`html: "synthetic"`](/docs/pages/actions#dragging) works too, but Chromium ignores a script's `dropEffect`.
+**Native HTML drag and drop works,** except [between a page and a cross-site iframe](/docs/pages/actions#dragging), where only a one-move drag from the iframe onto the page drops, and the iframe fires no `dragleave` or `dragend`. [`html: "synthetic"`](/docs/pages/actions#dragging) works too, but Chromium ignores a script's `dropEffect`.
 
 **[Video](/docs/tools/video) takes a writer.** `Capability.Video` needs a
 [`VideoWriter`](/docs/api/browser/VideoWriter) on Chromium's layer, such as `VideoWriter.layerFfmpeg`; without

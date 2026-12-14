@@ -20,14 +20,16 @@ import type * as CommandLine from "effect/process/CommandLine"
 import * as Random from "effect/Random"
 import * as Redacted from "effect/Redacted"
 import * as Schedule from "effect/Schedule"
+import type * as Scope from "effect/Scope"
 import * as Sink from "effect/Sink"
 import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
 import { readFile } from "node:fs/promises"
+import { relative as relativePath } from "node:path"
 import { inspect } from "node:util"
 import { vi } from "vitest"
-import * as Adapter from "../src/internal/adapter.ts"
+import type * as Adapter from "../src/internal/adapter.ts"
 import * as BidiContexts from "../src/internal/bidiAdapter/contexts.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
@@ -285,7 +287,12 @@ describe("Chromium launcher", () => {
             return yield* result
           })
         }
-        yield* ChromiumLauncher.launchWithPort({ executablePath, userDataDir: directory, timeout: "1 second" }).pipe(
+        yield* ChromiumLauncher.launchWithPort({
+          startupWindow: true,
+          executablePath,
+          userDataDir: directory,
+          timeout: "1 second"
+        }).pipe(
           Effect.scoped,
           Effect.provideService(FileSystem.FileSystem, publishing),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -312,12 +319,14 @@ describe("Chromium launcher", () => {
           pathOrDescriptor: "/profile/DevToolsActivePort"
         })
         const failure = yield* ChromiumLauncher.launchWithPort({
+          startupWindow: true,
           executablePath: "/fake/chromium",
           userDataDir: "/profile"
         }).pipe(
           Effect.provideService(FileSystem.FileSystem, {
             ...fs,
             exists: () => Effect.succeed(true),
+            makeDirectory: () => Effect.void,
             readFileString: () => Effect.fail(error)
           }),
           Effect.provideService(
@@ -366,7 +375,9 @@ describe("Chromium launcher", () => {
 
     it.effect("fails with ExecutableNotFound for a path where nothing is, pointing to strider browsers", () =>
       Effect.gen(function*() {
-        const error = yield* ChromiumLauncher.launch({ executablePath: "/nowhere/chrome" }).pipe(Effect.flip)
+        const error = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: "/nowhere/chrome" }).pipe(
+          Effect.flip
+        )
         assert(error.reason._tag === "ExecutableNotFound")
         assert.deepStrictEqual(error.reason.searched, ["/nowhere/chrome"])
         assert.include(error.reason.hint, "strider browsers")
@@ -401,14 +412,31 @@ describe("Chromium launcher", () => {
 
     it.effect("passes the profile's arguments, then the caller's, then its own", () =>
       Effect.sync(() => {
-        const args = ChromiumLauncher.argsFor({ profile: "concurrent", args: ["--lang=de"] }, "/profile", "pipe")
+        const args = ChromiumLauncher.argsFor(
+          { startupWindow: true, profile: "concurrent", args: ["--lang=de"] },
+          "/profile",
+          "pipe"
+        )
         assert.include(args, "--disable-renderer-backgrounding")
         assert.isBelow(args.indexOf("--no-first-run"), args.indexOf("--lang=de"))
         assert.deepStrictEqual(args.slice(-3), ["--remote-debugging-pipe", "--user-data-dir=/profile", "about:blank"])
         assert.notInclude(
-          ChromiumLauncher.argsFor({ profile: "stock", headless: false }, "/p", "pipe"),
+          ChromiumLauncher.argsFor({ startupWindow: true, profile: "stock", headless: false }, "/p", "pipe"),
           "--no-first-run"
         )
+      }))
+
+    it.effect("opens the startup window only when asked, removing it with Chromium's own switch otherwise", () =>
+      Effect.sync(() => {
+        const windowless = ChromiumLauncher.argsFor({ startupWindow: false }, "/p", "pipe")
+        assert.strictEqual(windowless.at(-1), "--no-startup-window")
+        assert.notInclude(windowless, "about:blank")
+        // The caller's own copy of the switch is harmless beside the launch's
+        const twice = ChromiumLauncher.argsFor({ startupWindow: false, args: ["--no-startup-window"] }, "/p", "pipe")
+        assert.strictEqual(twice.at(-1), "--no-startup-window")
+        const windowed = ChromiumLauncher.argsFor({ startupWindow: true }, "/p", "pipe")
+        assert.strictEqual(windowed.at(-1), "about:blank")
+        assert.notInclude(windowed, "--no-startup-window")
       }))
 
     it.effect("states a fine pointer with hover when headless, before the caller's arguments, and not when headed", () =>
@@ -416,22 +444,29 @@ describe("Chromium launcher", () => {
         const [pointer] = ChromiumLauncher.headlessPointerArgs
         for (const profile of ["automation", "concurrent", "stock"] as const) {
           const args = ChromiumLauncher.argsFor(
-            { profile, args: ["--blink-settings=primaryHoverType=1"] },
+            { startupWindow: true, profile, args: ["--blink-settings=primaryHoverType=1"] },
             "/p",
             "pipe"
           )
           assert.strictEqual(args[args.indexOf("--headless") + 1], pointer, profile)
           assert.isBelow(args.indexOf(pointer!), args.indexOf("--blink-settings=primaryHoverType=1"), profile)
         }
-        assert.notInclude(ChromiumLauncher.argsFor({ headless: false }, "/p", "pipe"), pointer)
+        assert.notInclude(ChromiumLauncher.argsFor({ startupWindow: true, headless: false }, "/p", "pipe"), pointer)
       }))
 
     it.effect("hides infobars in the automation and concurrent profiles, not the stock one", () =>
       Effect.sync(() => {
         for (const profile of ["automation", "concurrent"] as const) {
-          assert.include(ChromiumLauncher.argsFor({ profile }, "/p", "pipe"), "--disable-infobars", profile)
+          assert.include(
+            ChromiumLauncher.argsFor({ startupWindow: true, profile }, "/p", "pipe"),
+            "--disable-infobars",
+            profile
+          )
         }
-        assert.notInclude(ChromiumLauncher.argsFor({ profile: "stock" }, "/p", "pipe"), "--disable-infobars")
+        assert.notInclude(
+          ChromiumLauncher.argsFor({ startupWindow: true, profile: "stock" }, "/p", "pipe"),
+          "--disable-infobars"
+        )
       }))
 
     it.effect("waits for the complete DevToolsActivePort endpoint before connecting", () =>
@@ -449,6 +484,7 @@ describe("Chromium launcher", () => {
         const partialWrites: FileSystem.FileSystem = {
           ...fs,
           exists: (path) => path === "/fake/chromium" ? Effect.succeed(true) : fs.exists(path),
+          makeDirectory: () => Effect.void,
           readFileString: (path, options) =>
             path === "/fake/profile/DevToolsActivePort"
               ? Effect.sync(() => {
@@ -474,6 +510,7 @@ describe("Chromium launcher", () => {
           }))
         )
         const result = yield* ChromiumLauncher.launchWithPort({
+          startupWindow: true,
           executablePath: "/fake/chromium",
           userDataDir: "/fake/profile",
           timeout: "5 seconds"
@@ -506,7 +543,8 @@ describe("Chromium launcher", () => {
         const noEndpoint: FileSystem.FileSystem = {
           ...fs,
           // Nothing is at /fake/profile, so DevToolsActivePort is never readable.
-          exists: (path) => path === "/fake/chromium" ? Effect.succeed(true) : fs.exists(path)
+          exists: (path) => path === "/fake/chromium" ? Effect.succeed(true) : fs.exists(path),
+          makeDirectory: () => Effect.void
         }
         const spawner = ChildProcessSpawner.make(() =>
           Effect.succeed(ChildProcessSpawner.makeHandle({
@@ -524,6 +562,7 @@ describe("Chromium launcher", () => {
           }))
         )
         const result = yield* ChromiumLauncher.launchWithPort({
+          startupWindow: true,
           executablePath: "/fake/chromium",
           userDataDir: "/fake/profile",
           timeout: "200 millis"
@@ -925,6 +964,7 @@ describe("Firefox launcher", () => {
                 Effect.provideService(FileSystem.FileSystem, {
                   ...fs,
                   exists: () => Effect.succeed(true),
+                  makeDirectory: () => Effect.void,
                   readFileString: () => Effect.succeed(""),
                   writeFileString: () => Effect.void
                 }),
@@ -1066,6 +1106,285 @@ describe("Firefox launcher", () => {
           assert.strictEqual(written(once), once)
           assert.strictEqual(FirefoxLauncher.profileUserJs(once, {}), mine)
         }))
+    }
+  )
+})
+
+describe("Firefox's launch in a profile directory the caller keeps", () => {
+  const read = (file: string) =>
+    Effect.flatMap(FileSystem.FileSystem, (fs) => fs.readFileString(file)).pipe(Effect.orElseSucceed(() => undefined))
+  const write = (file: string, text: string) =>
+    Effect.flatMap(FileSystem.FileSystem, (fs) => fs.writeFileString(file, text))
+
+  /**
+   * Launches a Firefox that runs `running` as it starts and `exiting` as it's stopped, which is when a real one writes
+   * `prefs.js`, and that reports no endpoint, so the launch fails; then closes the launch's scope.
+   */
+  const session = <E, R>(
+    profile: string,
+    settings: FirefoxLauncher.Settings,
+    { exiting, running }: {
+      readonly running?: Effect.Effect<void, E, R>
+      readonly exiting?: Effect.Effect<void, E, R>
+    }
+  ) => {
+    const stderr = Stream.empty
+    const spawner = ChildProcessSpawner.make(() =>
+      Effect.gen(function*() {
+        yield* Effect.addFinalizer(() => (exiting ?? Effect.void).pipe(Effect.orDie))
+        yield* (running ?? Effect.void).pipe(Effect.orDie)
+        return ChildProcessSpawner.makeHandle({
+          pid: ChildProcessSpawner.ProcessId(9000004),
+          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(3)),
+          isRunning: Effect.succeed(false),
+          kill: () => Effect.void,
+          stdin: Sink.drain,
+          stdout: Stream.empty,
+          stderr,
+          all: stderr,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+          unref: Effect.succeed(Effect.void)
+        })
+      }) as Effect.Effect<ChildProcessSpawner.ChildProcessHandle, never, Scope.Scope>
+    )
+    return FirefoxLauncher.launch({ executablePath: process.execPath, userDataDir: profile, ...settings }).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.scoped,
+      Effect.flip
+    )
+  }
+  const profileOf = Effect.flatMap(
+    FileSystem.FileSystem,
+    (fs) => fs.makeTempDirectoryScoped({ prefix: "strider-test-profile-" })
+  )
+  const header = "// Mozilla User Preferences\n\n"
+
+  layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
+    (it) => {
+      it.effect("reads the preferences a prefs.js sets, as Firefox does", () =>
+        Effect.sync(() => {
+          const text = [
+            `// user_pref("commented", 1);`,
+            `# user_pref("commented", 1);`,
+            `/* user_pref("commented", 1);`,
+            `*/ user_pref('single', 'it\\'s // "text"');`,
+            `user_pref( "spaced" /* here */ , -5 ) ;user_pref("same.line", true);`,
+            `user_pref("escaped", "\\x41\\u00e9\\n\\\\");`,
+            `user_pref("last", false)`
+          ].join("\n")
+          assert.deepStrictEqual(FirefoxLauncher.statements(text).map(({ name, value }) => [name, value]), [
+            ["single", `it's // "text"`],
+            ["spaced", -5],
+            ["same.line", true],
+            ["escaped", "Aé\n\\"],
+            ["last", false]
+          ])
+          const long = `it's \\\\ ${"a".repeat(16 * 1024 * 1024)}`
+          const [first, ...rest] = FirefoxLauncher.statements(`user_pref("long", "${long}");\nuser_pref("next", 1);`)
+          assert.isTrue(first!.value === long.replace("\\\\", "\\"))
+          assert.deepStrictEqual(rest.map(({ name }) => name), ["next"])
+          // Put back among others, a statement needs its semicolon
+          assert.strictEqual(FirefoxLauncher.statements(text).at(-1)!.text, `user_pref("last", false);`)
+        }))
+
+      it.effect("doesn't take back a default that a line of the caller's user.js sets", () =>
+        Effect.sync(() => {
+          const mine = `user_pref("a.default", 1);\n`
+          const overrides = FirefoxLauncher.overridesOf("", mine, { "a.profile": 2 }, { "a.default": 1 })
+          const saved = `user_pref("a.default", 1);\nuser_pref("a.profile", 2);\n`
+          assert.strictEqual(FirefoxLauncher.restoredPrefsJs(saved, overrides), mine)
+          const left = FirefoxLauncher.leftOverrides(
+            FirefoxLauncher.profileUserJs(mine, { "a.profile": 2 }, { "a.default": 1 })
+          )
+          assert.strictEqual(FirefoxLauncher.restoredPrefsJs(saved, left!), mine)
+          assert.isUndefined(FirefoxLauncher.leftOverrides(mine))
+        }))
+
+      it.effect("keeps the recorded values when a second launch in the folder fails while the first runs", () =>
+        Effect.gen(function*() {
+          const profile = yield* profileOf
+          const before = `user_pref("a.overridden", 1);\n`
+          yield* write(`${profile}/prefs.js`, before)
+          yield* session(profile, { prefs: { "a.overridden": 2 } }, {
+            running: session(profile, { prefs: { "a.overridden": 3 } }, {}).pipe(Effect.orDie, Effect.asVoid),
+            exiting: write(`${profile}/prefs.js`, `user_pref("a.overridden", 2);\n`)
+          })
+          assert.strictEqual(yield* read(`${profile}/prefs.js`), before)
+          assert.isUndefined(yield* read(`${profile}/user.js`))
+        }).pipe(Effect.scoped))
+
+      it.effect("keeps recovery records after a failed launch until the surviving Firefox exits", () =>
+        Effect.gen(function*() {
+          const profile = yield* profileOf
+          const before = `user_pref("a.overridden", 1);\n`
+          yield* write(`${profile}/prefs.js`, before)
+          let left = ""
+          yield* session(profile, { prefs: { "a.overridden": 2 } }, {
+            running: Effect.map(read(`${profile}/user.js`), (text) => {
+              left = text ?? ""
+            })
+          })
+          // The program dies while Firefox is still running, before Firefox saves its preferences.
+          yield* write(`${profile}/user.js`, left)
+          yield* session(profile, { prefs: { "a.overridden": 3 } }, {
+            exiting: write(`${profile}/prefs.js`, `user_pref("a.overridden", 3);\n`)
+          })
+          assert.strictEqual(yield* read(`${profile}/prefs.js`), before)
+          const afterFailedLaunch = yield* read(`${profile}/user.js`)
+          // The surviving Firefox now exits and saves the killed program's launch preferences.
+          yield* write(`${profile}/prefs.js`, `user_pref("a.overridden", 2);\n`)
+          yield* session(profile, {}, {})
+          assert.strictEqual(yield* read(`${profile}/prefs.js`), before)
+          assert.strictEqual(afterFailedLaunch, left)
+        }).pipe(Effect.scoped))
+
+      it.effect("closes when saved preferences contain a large block comment", () =>
+        Effect.gen(function*() {
+          const profile = yield* profileOf
+          const error = yield* session(profile, { prefs: { "a.overridden": 2 } }, {
+            exiting: write(
+              `${profile}/prefs.js`,
+              `/*${"a".repeat(16 * 1024 * 1024)}*/\nuser_pref("a.overridden", 2);\n`
+            )
+          })
+          assert.strictEqual(error.reason._tag, "ProcessExited")
+        }).pipe(Effect.scoped))
+
+      it.effect("takes back what it wrote once Firefox has exited, and keeps what the session changed", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const profile = yield* profileOf
+          const overridden = `user_pref('a.overridden', "caf\\xe9"); // mine`
+          yield* write(
+            `${profile}/prefs.js`,
+            `${header}${overridden}\nuser_pref("a.reset", "2.0");\nuser_pref("a.session", 1);\n`
+          )
+          yield* fs.chmod(`${profile}/prefs.js`, 0o600)
+          yield* session(profile, {
+            prefs: { "a.overridden": `a "quote"`, "a.reset": "-1.0", "a.session": 2, "a.unset": true }
+          }, {
+            running: Effect.gen(function*() {
+              assert.include(yield* read(`${profile}/user.js`), `user_pref("a.unset", true);`)
+            }),
+            // Firefox doesn't write a preference at its default, as `a.reset` is here
+            exiting: write(
+              `${profile}/prefs.js`,
+              `${header}user_pref("a.overridden", "a \\"quote\\"");\nuser_pref("a.session", 3);\n` +
+                `user_pref("a.unset", true);\nuser_pref("b.session", "new");\n` +
+                `user_pref("dom.testing.testutils.enabled", true);\nuser_pref("ui.allPointerCapabilities", 6);\n`
+            )
+          })
+          assert.strictEqual(
+            yield* read(`${profile}/prefs.js`),
+            `${header}user_pref('a.overridden', "caf\\xe9");\nuser_pref("a.session", 3);\n` +
+              `user_pref("b.session", "new");\nuser_pref("a.reset", "2.0");\n`
+          )
+          assert.strictEqual((yield* fs.stat(`${profile}/prefs.js`)).mode & 0o777, 0o600)
+          // No user.js of Strider's, and no temporary file
+          assert.deepStrictEqual(yield* fs.readDirectory(profile), ["prefs.js"])
+        }).pipe(Effect.scoped))
+
+      it.effect("gives back the caller's user.js, with the edits made while Firefox ran", () =>
+        Effect.gen(function*() {
+          const profile = yield* profileOf
+          const file = `${profile}/user.js`
+          const mine = `user_pref("a.mine", 1);\n\n`
+          yield* write(file, mine)
+          yield* session(profile, {}, {})
+          assert.strictEqual(yield* read(file), mine)
+          yield* session(profile, {}, {
+            running: Effect.flatMap(read(file), (text) => write(file, `${text}user_pref("a.added", 2);\n`))
+          })
+          assert.strictEqual(yield* read(file), `user_pref("a.mine", 1);\nuser_pref("a.added", 2);\n`)
+        }).pipe(Effect.scoped))
+
+      it.effect("takes back at the next launch what a killed program left", () =>
+        Effect.gen(function*() {
+          const profile = yield* profileOf
+          const before = `${header}user_pref("a.overridden", "one\\ntwo");\n`
+          yield* write(`${profile}/prefs.js`, before)
+          yield* write(`${profile}/user.js`, `user_pref("a.mine", 1);\n`)
+          const saved = `${header}user_pref("a.overridden", 5);\nuser_pref("a.unset", 6);\nuser_pref("b.session", 7);\n`
+          let left = ""
+          yield* session(profile, { prefs: { "a.overridden": 5, "a.unset": 6 } }, {
+            running: Effect.map(read(`${profile}/user.js`), (text) => {
+              left = text ?? ""
+            })
+          })
+          // What the folder holds when the program dies before it can take anything back
+          yield* write(`${profile}/prefs.js`, saved)
+          yield* write(`${profile}/user.js`, left)
+          const restored = `${before}user_pref("b.session", 7);\n`
+          yield* session(profile, { headless: false }, {
+            running: Effect.gen(function*() {
+              assert.strictEqual(yield* read(`${profile}/prefs.js`), restored)
+              assert.notInclude(yield* read(`${profile}/user.js`), "a.overridden")
+            })
+          })
+          assert.strictEqual(yield* read(`${profile}/prefs.js`), restored)
+          // The second launch reported no endpoint, so the folder may be in use, and the record stays
+          assert.strictEqual(yield* read(`${profile}/user.js`), left)
+        }).pipe(Effect.scoped))
+
+      it.effect("closes when it can't take them back, and leaves the next launch to", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const profile = yield* profileOf
+          yield* write(`${profile}/prefs.js`, `user_pref("a.overridden", 1);\n`)
+          const error = yield* session(profile, { prefs: { "a.overridden": 2 } }, {
+            exiting: Effect.gen(function*() {
+              yield* write(`${profile}/prefs.js`, `user_pref("a.overridden", 2);\n`)
+              yield* fs.chmod(profile, 0o500)
+            })
+          }).pipe(Effect.ensuring(fs.chmod(profile, 0o700).pipe(Effect.orDie)))
+          assert(error._tag === "BrowserError")
+          assert.strictEqual(error.reason._tag, "ProcessExited")
+          const left = yield* read(`${profile}/user.js`)
+          assert.include(left, `user_pref("a.overridden", 2);`)
+          yield* session(profile, {}, {})
+          assert.strictEqual(yield* read(`${profile}/prefs.js`), `user_pref("a.overridden", 1);\n`)
+          assert.strictEqual(yield* read(`${profile}/user.js`), left)
+        }).pipe(Effect.scoped))
+
+      it.effect("keeps the edits made outside its blocks when it puts back an earlier launch's", () =>
+        Effect.gen(function*() {
+          const profile = yield* profileOf
+          const file = `${profile}/user.js`
+          const mine = `user_pref("a.mine", 1);\n`
+          const left = FirefoxLauncher.profileUserJs(mine, { "a.profile": 2 }, { "a.default": 3 })
+          yield* write(file, left)
+          yield* session(profile, {}, {
+            running: Effect.flatMap(read(file), (text) => write(file, `${text}user_pref("a.added", 4);\n`))
+          })
+          assert.strictEqual(yield* read(file), `${left}user_pref("a.added", 4);\n`)
+        }).pipe(Effect.scoped))
+
+      it.effect("refuses a directory whose user.js or prefs.js can't be read", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          for (const name of ["user.js", "prefs.js"]) {
+            const profile = yield* profileOf
+            yield* write(`${profile}/${name}`, `user_pref("a.mine", 1);\n`)
+            yield* fs.chmod(`${profile}/${name}`, 0o200)
+            const error = yield* session(profile, {}, {})
+            assert(error.reason._tag === "ConnectionFailed", name)
+            assert.strictEqual(error.reason.stage, "refused")
+            assert.deepStrictEqual(yield* fs.readDirectory(profile), [name])
+          }
+        }).pipe(Effect.scoped))
+
+      it.effect("closes when taking them back dies, and leaves its block", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const profile = yield* profileOf
+          yield* write(`${profile}/prefs.js`, `user_pref("a.overridden", 1);\n`)
+          const error = yield* session(profile, { prefs: { "a.overridden": 2 } }, {
+            exiting: write(`${profile}/prefs.js`, `user_pref("a.overridden", 2);\n`)
+          }).pipe(Effect.provideService(FileSystem.FileSystem, { ...fs, rename: () => Effect.die("a defect") }))
+          assert.strictEqual(error.reason._tag, "ProcessExited")
+          assert.include(yield* read(`${profile}/user.js`), `user_pref("a.overridden", 2);`)
+        }).pipe(Effect.scoped))
     }
   )
 })
@@ -2379,6 +2698,7 @@ describe("Launch profile location and environment", () => {
           Effect.gen(function*() {
             const error = yield* Effect.scoped(launch({
               executablePath: "/nowhere/chrome",
+              startupWindow: false,
               args: [" --user-data-dir=/kept"]
             })).pipe(Effect.flip, Effect.provide(NodeSocket.layerWebSocketConstructor))
             assert.strictEqual(error.reason._tag, "InvalidInput")
@@ -2388,6 +2708,7 @@ describe("Launch profile location and environment", () => {
           Effect.gen(function*() {
             const error = yield* Effect.scoped(launch({
               executablePath: "/nowhere/chrome",
+              startupWindow: false,
               profileArgs: ["--user-data-dir=/kept"]
             })).pipe(Effect.flip, Effect.provide(NodeSocket.layerWebSocketConstructor))
             assert(error.reason._tag === "InvalidInput")
@@ -2399,6 +2720,7 @@ describe("Launch profile location and environment", () => {
         Effect.gen(function*() {
           const error = yield* Effect.scoped(ChromiumLauncher.launch({
             executablePath: "/nowhere/chrome",
+            startupWindow: false,
             args: ["--", "--user-data-dir=/kept"]
           })).pipe(Effect.flip)
           assert.strictEqual(error.reason._tag, "ExecutableNotFound")
@@ -2455,7 +2777,8 @@ describe("Launch profile location and environment", () => {
           ],
           accepted: [["--profile-directory=Default"], ["--user-data-dir-like"]],
           launch: (args: ReadonlyArray<string>) =>
-            Effect.scoped(ChromiumLauncher.launch({ executablePath: "/nowhere/chrome", args })).pipe(Effect.asVoid)
+            Effect.scoped(ChromiumLauncher.launch({ executablePath: "/nowhere/chrome", startupWindow: false, args }))
+              .pipe(Effect.asVoid)
         },
         {
           backend: "Firefox",
@@ -2528,7 +2851,11 @@ describe("Launch profile location and environment", () => {
           ]
         ) {
           // An executable that exists, so the profile is what fails
-          const error = yield* ChromiumLauncher.launch({ executablePath: process.execPath, ...options }).pipe(
+          const error = yield* ChromiumLauncher.launch({
+            startupWindow: true,
+            executablePath: process.execPath,
+            ...options
+          }).pipe(
             Effect.flip
           )
           assert(error.reason._tag === "InvalidInput")
@@ -2550,8 +2877,26 @@ describe("Launch profile location and environment", () => {
           return profile
         }))
         assert.isFalse(yield* fs.exists(profile))
-        // A userDataDir is the caller's, and used as it is
-        assert.strictEqual(yield* Launch.profileDirectory({ userDataDir: "/kept" }, "strider-chromium-"), "/kept")
+        // A userDataDir is the caller's: made with its parents if it's missing, and kept after the scope closes
+        const kept = `${directory}/one/kept`
+        assert.strictEqual(
+          yield* Effect.scoped(Launch.profileDirectory({ userDataDir: kept }, "strider-chromium-")),
+          kept
+        )
+        assert.isTrue(yield* fs.exists(kept))
+        // A relative one is taken from the working directory
+        const relative = `${relativePath(process.cwd(), directory)}/two/kept`
+        assert.strictEqual(
+          yield* Effect.scoped(Launch.profileDirectory({ userDataDir: relative }, "strider-chromium-")),
+          yield* fs.realPath(`${directory}/two/kept`)
+        )
+        // One that can't be made fails before anything starts
+        yield* fs.writeFileString(`${directory}/file`, "")
+        const error = yield* Effect.scoped(
+          Launch.profileDirectory({ userDataDir: `${directory}/file/kept` }, "strider-chromium-")
+        ).pipe(Effect.flip)
+        assert(error.reason._tag === "ConnectionFailed")
+        assert.include(error.reason.hint, "Couldn't create the profile directory")
       }))
 
     const printEnvironment = ["-e", "process.stderr.write(`env ${JSON.stringify(process.env)}\\n`)"]
@@ -2609,26 +2954,35 @@ describe("Launch proxies", () => {
 
   it.effect("gives Chromium the proxy and its bypass list before the caller's arguments, and nothing without one", () =>
     Effect.sync(() => {
+      // Chromium's implicit rules lifted, so loopback and link-local go through the proxy
+      const loopback = "<-loopback>"
       assert.deepStrictEqual(ChromiumLauncher.proxyArgs(http), [
         "--proxy-server=http://proxy.test:8080",
-        "--proxy-bypass-list=skip.test;.internal"
+        `--proxy-bypass-list=${loopback};skip.test;.internal`
       ])
       assert.deepStrictEqual(ChromiumLauncher.proxyArgs({ ...http, bypass: [] }), [
-        "--proxy-server=http://proxy.test:8080"
+        "--proxy-server=http://proxy.test:8080",
+        `--proxy-bypass-list=${loopback}`
       ])
-      const args = ChromiumLauncher.argsFor({ proxy: http, args: ["--proxy-server=direct://"] }, "/p", "pipe")
+      const args = ChromiumLauncher.argsFor(
+        { startupWindow: true, proxy: http, args: ["--proxy-server=direct://"] },
+        "/p",
+        "pipe"
+      )
       // The caller's own switch comes later, so it wins
       assert.isBelow(args.indexOf("--proxy-server=http://proxy.test:8080"), args.indexOf("--proxy-server=direct://"))
-      assert.isFalse(ChromiumLauncher.argsFor({}, "/p", "pipe").some((arg) => arg.startsWith("--proxy-")))
+      assert.isFalse(
+        ChromiumLauncher.argsFor({ startupWindow: true }, "/p", "pipe").some((arg) => arg.startsWith("--proxy-"))
+      )
     }))
 
-  it.effect("gives Firefox's session the proxy with loopback and the bypass list left direct", () =>
+  it.effect("gives Firefox's session the proxy with only the bypass list left direct", () =>
     Effect.sync(() => {
       assert.deepStrictEqual(BidiContexts.bidiProxy(http), {
         proxyType: "manual",
         httpProxy: "proxy.test:8080",
         sslProxy: "proxy.test:8080",
-        noProxy: ["localhost", "127.0.0.1", "::1", "skip.test", ".internal"]
+        noProxy: ["skip.test", ".internal"]
       })
       assert.deepInclude(BidiContexts.bidiProxy({ ...http, scheme: "socks4", bypass: [] }), {
         socksProxy: "proxy.test:8080",

@@ -97,6 +97,29 @@ const submitOnce = Effect.fn("submitOnce")(function*(page: Page.Page) {
 Strider never retries input that may have reached the page. It retries only a gesture it stopped before the page
 saw it, such as a click that would have hit a toast.
 
+A `Timeout` from an operation that loads a URL, such as `page.goto`, names that URL in its `url` field and its
+message: `Page.goto timed out while dispatchedUnconfirmed, navigating to "https://shop.example.com/cart?session=REDACTED"`.
+An operation that loads none has `url` as `None`. The URL is shown as the
+[diagnostics preset](/docs/errors#diagnostics) in force when the operation starts shows URLs: under the default,
+`"strict"`, without credentials or fragment and with each query value `REDACTED`; under `"local"`, whole.
+
+```ts
+import { Deadline, Diagnostics, Page } from "@usestrider/browser"
+import { Console, Effect, Option } from "effect"
+
+const openCart = Effect.fn("openCart")(function*(page: Page.Page) {
+  yield* page.goto("https://shop.example.com/cart?session=abc").pipe(
+    Deadline.within("5 seconds"),
+    Effect.tapErrorTag(
+      "Timeout",
+      (timeout) => Console.log(Option.getOrElse(timeout.url, () => "no URL"))
+    ),
+    // Shows https://shop.example.com/cart?session=abc, whole
+    Diagnostics.withPreset("local")
+  )
+})
+```
+
 ## Operations of your own
 
 `Operation.fn` makes a helper of yours one operation, as a click is: if it runs out of time, its caller gets one
