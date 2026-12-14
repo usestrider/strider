@@ -61,6 +61,16 @@ export const responseRouteInFlight: Readonly<Record<"Chromium" | "Firefox" | "We
 }
 
 /**
+ * Whether a request a route continues with changed headers sends the context's cookies as they are when it goes:
+ * Firefox attaches none of its store's to the headers given, so it sends the ones it chose when the request paused.
+ */
+export const continueSendsCurrentCookies: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: false,
+  WebKit: true
+}
+
+/**
  * Whether a page's second fetch of a cacheable URL, with no route in force, is answered from the HTTP cache: stock
  * WebKit's MiniBrowser sends it to the server again.
  */
@@ -159,6 +169,16 @@ export const requestCausesInPart: Readonly<Record<string, "other" | "noColumn">>
 }
 
 /**
+ * Whether a backend reports a CORS preflight as a request of its own: stock WebKit sends the `OPTIONS` request but
+ * reports none, so its `requests.cause` is partial.
+ */
+export const preflightReported: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
+}
+
+/**
  * Where a frame's name in the frame tree comes from: Chromium reports the frame's `window.name` at each of its
  * navigations, starting from its element's `name`, or its `id` where it has none; stock WebKit reports the element's
  * `name`, or its `id`, and not a `window.name` set since; Firefox reports no frame's name.
@@ -206,6 +226,16 @@ export const screenFollowsViewport: Readonly<Record<"Chromium" | "Firefox" | "We
  * open while the opener's script waits on it.
  */
 export const answersAlertInSameProcessPopup: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
+}
+
+/**
+ * Whether an option inside a listbox select (`size` above 1) is visible, so an action can click it: stock WebKit
+ * gives such an option no box of its own, so it is never visible there.
+ */
+export const listboxOptionsVisible: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
   Chromium: true,
   Firefox: true,
   WebKit: false

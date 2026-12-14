@@ -6,7 +6,18 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Dialog, Expect, Har, Locator, Page, Popup, Route, Target, UserContext } from "@usestrider/browser"
+import {
+  Browser,
+  Dialog,
+  Expect,
+  Har,
+  type Locator,
+  Page,
+  Popup,
+  Route,
+  Target,
+  type UserContext
+} from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Equal from "effect/Equal"
 import * as Exit from "effect/Exit"

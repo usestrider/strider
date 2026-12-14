@@ -15,9 +15,11 @@ import * as Browser from "../Browser.ts"
 import * as Diagnostics from "../Diagnostics.ts"
 import * as Ledger from "../Ledger.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
+import type * as Protocol from "../protocol/Protocol.ts"
 import * as Reason from "../Reason.ts"
 import { now } from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as EndpointSource from "./endpointSource.ts"
 import * as Operation from "./operation.ts"
 import * as Paths from "./paths.ts"
 import * as Spans from "./spans.ts"
@@ -59,6 +61,16 @@ export const fail = (reason: Browser.BrowserErrorReason, step: string) =>
 
 /** Fails a launch whose browser refused the connection. */
 export const refused = (hint: string) => fail(new Browser.ConnectionFailed({ stage: "refused", hint }), "connect")
+
+/**
+ * Fails a connection whose protocol handshake failed, with `advice` after why. For an endpoint that came from a
+ * variable, why is Strider's own words, since the browser's can quote the endpoint.
+ */
+export const handshakeFailed = (error: Protocol.ProtocolError, advice = "") =>
+  Effect.flatMap(EndpointSource.Variable, (variable) => {
+    const why = variable === undefined ? error.message : EndpointSource.handshakeFailure(variable, error)
+    return fail(new Browser.ConnectionFailed({ stage: "handshake", hint: `${why}${advice}` }), "connect")
+  })
 
 /** Fails a launch given what it can't take. */
 export const invalidInput = (

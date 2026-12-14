@@ -73,6 +73,10 @@ export const examples = {
     ["strider", "-s", "existing", "-p", "account", "release"],
     ["strider", "-s", "existing", "stop"]
   ],
+  "attachEnv": [
+    "# REMOTE_BROWSER is already set to the endpoint in the environment.",
+    ["strider", "start", "--name", "hosted", "--attach-env", "REMOTE_BROWSER"]
+  ],
   "launch": [
     [
       "strider",
@@ -126,9 +130,9 @@ A session keeps its browser, pages, and event waits alive between shell commands
 
 ${example(examples.start)}
 
-\`browsers\` lists installed browser paths; it does not install one. \`start\` takes an absolute executable path through \`--chromium\`, \`--firefox\`, or \`--webkit\`, or an endpoint through \`--attach\`. WebKit here is WebKitGTK's or WPE's MiniBrowser on Linux, not Safari.
+\`browsers\` lists installed browser paths; it does not install one. \`start\` takes an absolute executable path through \`--chromium\`, \`--firefox\`, or \`--webkit\`, an endpoint through \`--attach\`, or the name of an environment variable that holds one through \`--attach-env\`. WebKit here is WebKitGTK's or WPE's MiniBrowser on Linux, not Safari.
 
-A launched Chromium or Firefox runs headless; \`--headed\` shows its window, and WebKit always shows one. Each \`--browser-arg\` adds one argument to the browser's command line, in order. Join an argument that starts with \`-\` to the flag with \`=\`: given as the next word, it is read as a flag and refused. \`start\` refuses both flags with \`--attach\`, since that browser is already running.
+A launched Chromium or Firefox runs headless; \`--headed\` shows its window, and WebKit always shows one. Each \`--browser-arg\` adds one argument to the browser's command line, in order. Join an argument that starts with \`-\` to the flag with \`=\`: given as the next word, it is read as a flag and refused. \`start\` refuses both flags with \`--attach\` and \`--attach-env\`, since that browser is already running.
 
 ${example(examples.launch)}
 
@@ -192,6 +196,10 @@ A state file contains cookies, localStorage, and IndexedDB, not sessionStorage o
 ## Existing tabs and cleanup
 
 ${example(examples.attach)}
+
+Use \`--attach-env\` for an endpoint with a username, password, or token. Other users of the machine can read a command's arguments, and \`mcp --start\` keeps its own for as long as it serves:
+
+${example(examples.attachEnv)}
 
 \`tabs\` lists browser tabs outside the session's control. \`control ID --name NAME\` (or \`control --url PATTERN --name NAME\`) takes one; \`release\` ends that access and its routes and handlers while leaving the tab open.
 

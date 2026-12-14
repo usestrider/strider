@@ -37,6 +37,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const previous = request.finished
         request.finished = Deferred.makeUnsafe()
         request.terminalRedirect = false
+        request.headerBytes = Sizes.noHeaders
         request.fulfilled = false
         request.redirects = params.redirectCount
         request.hop = state.ids.hop(request.id, request.redirects)
@@ -76,6 +77,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           finished: Deferred.makeUnsafe(),
           terminalRedirect: false,
           fulfilled: false,
+          headerBytes: Sizes.noHeaders,
           bodySizes: []
         }
         request.bodySizes[params.redirectCount] = data.bodySize
@@ -124,12 +126,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         }
         return
       }
+      const started = Sizes.bidi(params.response, params.request.headersSize, false)
+      // Kept whether or not the context collects sizes, for a HAR's entry should the hop fail
+      request.headerBytes = request.fulfilled ? Sizes.noHeaders : Sizes.headerBytes(started)
       if (request.navigable?.context.requestSizes && !request.fulfilled) {
-        state.buffer.emit({
-          _tag: "HopSizes",
-          hop: state.ids.hop(request.id, params.redirectCount),
-          sizes: Sizes.bidi(params.response, false)
-        })
+        state.buffer.emit({ _tag: "HopSizes", hop: state.ids.hop(request.id, params.redirectCount), sizes: started })
       }
       if (request.navigable?.context.requestTiming) {
         state.buffer.emit({ _tag: "HopTiming", hop: request.hop, timing: Timing.bidi(params.request.timings, false) })
@@ -166,7 +167,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.buffer.emit({
           _tag: "HopSizes",
           hop: state.ids.hop(request.id, params.redirectCount),
-          sizes: Sizes.bidi(params.response, true)
+          sizes: Sizes.bidi(params.response, params.request.headersSize, true)
         })
       }
       if (request.navigable?.context.requestTiming) {
@@ -176,13 +177,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         _tag: "RequestFinished",
         hop: request.hop,
         // A response a route fulfilled has no transfer to count
-        ...(request.fulfilled ? Sizes.unknown : Sizes.transferred(Sizes.bidi(params.response, true))),
+        ...(request.fulfilled
+          ? Sizes.unknown
+          : Sizes.transferred(Sizes.bidi(params.response, params.request.headersSize, true))),
         at: Adapter.now()
       })
       // Completion belongs to this hop, including a terminal 3xx without a followed redirect.
       // A redirect the browser follows goes on with the same request, which still carries its header change
       if (!([301, 302, 303, 307, 308].includes(params.response.status) && !request.terminalRedirect)) {
         Carry.drop(state, params.request.request)
+        disownSkipped(state, request, resourceType(params.request))
       }
       Deferred.doneUnsafe(request.finished, Effect.void)
       state.retire(params.request.request)
@@ -198,6 +202,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         _tag: "RequestFailed",
         hop: request.hop,
         error: params.errorText,
+        ...request.headerBytes,
         canceled: params.errorText.includes("ABORTED"),
         at: Adapter.now()
       })
@@ -258,6 +263,19 @@ const hopOf = (state: State, hop: NetworkRequest.HopId): Effect.Effect<RequestEn
     hop,
     () => Kit.unsupported("body.notCollected", "Strider no longer keeps this request: it keeps the last ones finished")
   )
+
+// A collector keeps every body in its scope; Firefox frees one once no collector owns it, so a collection that leaves
+// out a resource type gives up its hold on each such response as it ends, and only another collection's keeps it
+const disownSkipped = (state: State, request: RequestEntry, type: NetworkRequest.ResourceType) => {
+  if (request.navigable === undefined) return
+  for (const id of state.registry.bodySkippers(placement(request.navigable), type)) {
+    const collector = state.collectors.get(id)
+    if (collector === undefined) continue
+    state.buffer.later(
+      state.send(Network.disownData({ dataType: "response", collector, request: request.bidi })).pipe(Effect.ignore)
+    )
+  }
+}
 
 const notCollected = (error: Parameters<typeof Kit.protocolError>[0]) =>
   error.reason._tag === "Rejected"

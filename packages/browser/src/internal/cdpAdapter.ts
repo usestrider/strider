@@ -100,7 +100,7 @@ export const capabilities = (
         "a loopback proxy per context for HTTPS and WebSocket over TLS; not with proxy or a reclaimable context"
       ]),
       entry("userContexts.proxy", "supported", [
-        "http, https and socks5 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback stays direct, link-local goes through the proxy"
+        "http, https and socks5 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback and link-local go through the proxy"
       ]),
       entry("userContexts.proxy.socks4", "unsupported", ["Chromium's SOCKS4 resolves names locally, not at the proxy"]),
       entry("userContexts.proxy.https", "supported", ["the proxy's certificate must be one the browser trusts"]),
@@ -169,6 +169,7 @@ export const capabilities = (
         "opaque partition reachability across surviving descendants and workers is not established; replacement conservatively refuses for the context lifetime"
       ]),
       entry("storageState.partitioned", "supported"),
+      entry("storageState.partitioned.crossSiteAncestor", "supported"),
       entry("popups.opener", "supported"),
       entry("network.responseBody.terminalRedirect", "supported"),
       entry("network.responseBody.textBytes", "supported"),
@@ -242,6 +243,7 @@ export const capabilities = (
         "a shared or service worker's navigator.userAgent is the browser's own; its requests send the emulated one"
       ]),
       entry("emulation.userAgent.dedicatedWorkerRequests", "supported"),
+      entry("emulation.clientHints", "supported"),
       entry("emulation.locale", "supported"),
       entry("emulation.timezone", "supported"),
       entry("emulation.geolocation", "supported"),
@@ -382,10 +384,10 @@ export const connect: (
         for (const target of state.targets.values()) target.proxyAuth?.clear()
       })
     )
-    const failConnect = (error: Protocol.ProtocolError) =>
-      Launch.fail(new Browser.ConnectionFailed({ stage: "handshake", hint: error.message }), "connect")
-    const version = yield* BrowserCdp.getVersion().pipe(Protocol.on(root), Effect.catch(failConnect))
-    state.defaultUserAgent = version.userAgent
+    const version = yield* BrowserCdp.getVersion().pipe(
+      Protocol.on(root),
+      Effect.catch((error) => Launch.handshakeFailed(error))
+    )
     const info = new Browser.Info({
       product: version.product,
       version: version.product.split("/")[1] ?? version.product,
@@ -427,7 +429,7 @@ export const connect: (
         { type: "shared_worker" },
         { exclude: true }
       ]
-    }).pipe(Protocol.on(root), Effect.catch(failConnect))
+    }).pipe(Protocol.on(root), Effect.catch((error) => Launch.handshakeFailed(error)))
     // Targets that existed before are attached by now; from here on, new pages were created
     yield* root.drainObserved
     state.attachedAtConnect = false
@@ -451,6 +453,8 @@ export const connect: (
       info,
       capabilities: capabilitySet,
       pauseScope: options.ownership === "launched" ? "browser" : "related",
+      continueKeepsCookie: false,
+      defaultFocus: "emulated",
       closing: Kit.closing(state),
       closeBrowser: () =>
         Kit.closeBrowser(

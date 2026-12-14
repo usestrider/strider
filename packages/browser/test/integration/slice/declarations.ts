@@ -19,6 +19,7 @@ import {
   Popup,
   Route,
   UncaughtException,
+  Url,
   UserContext
 } from "@usestrider/browser"
 import * as Cause from "effect/Cause"
@@ -43,6 +44,7 @@ import * as path from "node:path"
 import { site, tlsSite } from "../adapter/harness.ts"
 import {
   cachesFetches,
+  continueSendsCurrentCookies,
   fullySupports,
   responseRouteInFlight,
   screenFollowsViewport,
@@ -568,21 +570,22 @@ export const declarations = (
           }
         }), timeout)
 
-      it.effect("continues a paused request when its last route is removed", () =>
+      it.effect("continues a paused request when its last route's scope closes", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
           const page = yield* SharedContext.newPage
           const entered = yield* Deferred.make<void>()
           const interrupted = yield* Deferred.make<void>()
+          const routeScope = yield* Scope.make()
           const route = yield* page.route(`${origin}/json*`, () =>
             Deferred.succeed(entered, undefined).pipe(
               Effect.andThen(Effect.never),
               Effect.ensuring(Deferred.succeed(interrupted, undefined))
-            ))
+            )).pipe(Scope.provide(routeScope))
           const decided = yield* AutoResolution.next(page)
           const fetching = yield* run(page, origin, `return fetch('/json').then(r => r.json())`).pipe(Effect.forkChild)
           yield* Deferred.await(entered).pipe(Effect.timeout("10 seconds"))
-          yield* route.remove
+          yield* Scope.close(routeScope, Exit.void)
           yield* Deferred.await(interrupted).pipe(Effect.timeout("10 seconds"))
           assert.deepStrictEqual(yield* Fiber.join(fetching), { hello: "world" })
           assert.strictEqual((yield* decided).decision, "continue")
@@ -593,6 +596,107 @@ export const declarations = (
           assert.strictEqual(yield* route.hits, 1)
         }), timeout)
 
+      it.effect("continues by default when a route handler interrupts itself in an open scope", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const below = yield* page.route(`${origin}/json*`, () =>
+            Route.fulfill(json({ from: "below" })))
+          const upper = yield* page.route(`${origin}/json*`, () =>
+            Effect.interrupt)
+          const result = yield* run(page, origin, `return fetch('/json').then((r) => r.json())`)
+          assert.deepStrictEqual(result, { hello: "world" })
+          assert.strictEqual(yield* upper.hits, 1)
+          assert.strictEqual(yield* below.hits, 0)
+        }), timeout)
+
+      it.effect("removes a times route during a decision without interrupting it or claiming another request", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const release = yield* Deferred.make<void>()
+          const entered = yield* Deferred.make<void>()
+          const below = yield* page.route(`${origin}/json*`, () =>
+            Route.fulfill(json({ from: "below" })))
+          const upper = yield* page.route(`${origin}/json*`, () =>
+            Deferred.succeed(entered, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.andThen(Route.fulfill(json({ from: "upper" })))
+            ), { times: 2 })
+          const fetching = yield* run(page, origin, `return fetch('/json').then((r) => r.json())`).pipe(
+            Effect.forkChild
+          )
+          yield* Deferred.await(entered)
+          yield* upper.remove
+          yield* upper.remove
+          assert.deepStrictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              fetch("/json?next").then((r) =>
+                r.json()
+              )
+            ),
+            {
+              from: "below"
+            }
+          )
+          yield* Deferred.succeed(release, undefined)
+          assert.deepStrictEqual(yield* Fiber.join(fetching), { from: "upper" })
+          yield* upper.remove
+          assert.strictEqual(yield* upper.hits, 1)
+          assert.strictEqual(yield* below.hits, 1)
+        }), timeout)
+
+      it.effect("continues a removed route's request when its running handler exhausts its budget", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const entered = yield* Deferred.make<void>()
+          const route = yield* page.route(`${origin}/json*`, () =>
+            Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never))).pipe(
+              Deadline.withDefaultBudget("1 second")
+            )
+          const fetching = yield* run(page, origin, `return fetch('/json').then((r) => r.json())`).pipe(
+            Effect.forkChild
+          )
+          yield* Deferred.await(entered)
+          yield* route.remove
+          assert.deepStrictEqual(yield* Fiber.join(fetching).pipe(Effect.timeout("5 seconds")), { hello: "world" })
+          assert.deepStrictEqual(yield* run(page, origin, `return fetch('/json?next').then((r) => r.json())`), {
+            hello: "world"
+          })
+          assert.strictEqual(yield* route.hits, 1)
+        }), timeout)
+
+      // A handler still running when its route goes finishes, and its fallthrough reaches the routes below
+      for (const ends of ["remove", "close its scope"] as const) {
+        it.effect(`falls through to the route below when a running handler's route is removed: ${ends}`, () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const below = yield* page.route(`${origin}/api/**`, () =>
+                Route.fulfill(json({ from: "below" })))
+              const release = yield* Deferred.make<void>()
+              const upperScope = yield* Scope.make()
+              const upper = yield* page.route(`${origin}/api/**`, () =>
+                Effect.andThen(Deferred.await(release), Route.fallthrough)).pipe(Scope.provide(upperScope))
+              const { value: result, warnings } = yield* withWarnings(Effect.gen(function*() {
+                const fetching = yield* run(page, origin, `return fetch('/api/user').then((r) => r.json())`).pipe(
+                  Effect.forkChild
+                )
+                yield* upper.hits.waitFor((hits) =>
+                  hits >= 1
+                )
+                yield* ends === "remove" ? upper.remove : Scope.close(upperScope, Exit.void)
+                yield* Deferred.succeed(release, undefined)
+                return yield* Fiber.join(fetching)
+              }))
+              assert.deepStrictEqual(result, { from: "below" })
+              assert.strictEqual(yield* below.hits, 1)
+              assert.deepStrictEqual(warnings, [])
+            }))
+          }), timeout)
+      }
       for (const transition of ["install", "replace"] as const) {
         it.effect(
           `respects response interception capability after ${transition} while the server holds a response`,
@@ -870,6 +974,194 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("sends the browser's cookie when a continue sets Cookie", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext()
+            yield* context.cookies.set({ name: "original", value: "value", scope: { url: origin } })
+            const page = yield* context.newPage
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.continueWith(HttpClientRequest.setHeader("cookie", "overridden=value")))
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/echo').then((r) => r.json()).then((r) => r.headers.cookie ?? null)`
+            )
+            assert.strictEqual(result, "original=value")
+          }))
+        }), timeout)
+
+      it.effect("sends a cookie set while the route ran when a continue changes another header", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext()
+            yield* context.cookies.set({ name: "foo", value: "v1", scope: { url: origin } })
+            const page = yield* context.newPage
+            yield* page.route(`${origin}/echo*`, () =>
+              Effect.gen(function*() {
+                yield* page.context.cookies.set({ name: "foo", value: "v2", scope: { url: origin } })
+                return yield* Route.continueWith(HttpClientRequest.setHeader("x-other", "1"))
+              }))
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/echo').then((r) => r.json()).then((r) => [r.headers.cookie ?? null, r.headers['x-other'] ?? null])`
+            )
+            // Without it, the request sends the cookie it had when it paused
+            assert.deepStrictEqual(result, [continueSendsCurrentCookies[name] ? "foo=v2" : "foo=v1", "1"])
+            const { entries } = yield* NetworkRequest.history(page, { url: `${origin}/echo` })
+            const continued = Option.getOrThrow(yield* NetworkRequest.continued(page, entries[0]!))
+            const expectedCookie = continueSendsCurrentCookies[name] ? "foo=v2" : "foo=v1"
+            const sent = (yield* fullySupports("network.headersSent"))
+              ? (yield* NetworkRequest.headersSent(page, entries[0]!)).cookie
+              : expectedCookie
+            // A cookie the record includes must be the one the server received.
+            assert.deepStrictEqual(
+              { continued: continued.headers.cookie ?? expectedCookie, sent },
+              { continued: expectedCookie, sent: expectedCookie }
+            )
+          }))
+        }), timeout)
+
+      it.effect("keeps fetch credentials omitted when a continue changes another header", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext()
+            yield* context.cookies.set({ name: "secret", value: "1", scope: { url: origin } })
+            const page = yield* context.newPage
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.continueWith(HttpClientRequest.setHeader("x-other", "1")))
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/echo', { credentials: 'omit' }).then(r => r.json()).then(r => r.headers.cookie ?? null)`
+            )
+            assert.strictEqual(result, null)
+          }))
+        }), timeout)
+
+      it.effect("keeps Lax but excludes Strict cookies on a cross-site navigation with changed headers", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext()
+            yield* context.cookies.set({ name: "lax", value: "1", scope: { url: crossSite }, sameSite: "lax" })
+            yield* context.cookies.set({ name: "strict", value: "1", scope: { url: crossSite }, sameSite: "strict" })
+            const page = yield* context.newPage
+            yield* page.route(`${crossSite}/echo*`, () =>
+              Route.continueWith(HttpClientRequest.setHeader("x-other", "1")))
+            yield* page.goto(fixtureUrl(origin, `<a href="${crossSite}/echo">go</a>`))
+            yield* page.locator("a").click()
+            yield* Expect.that(
+              page.url,
+              Condition.make("at echo", (url) =>
+                url === `${crossSite}/echo`)
+            )
+            const result = yield* page.evaluateInMainWorld(() =>
+              JSON.parse(document.body.textContent!).headers.cookie
+            )
+            assert.strictEqual(result, "lax=1")
+          }))
+        }), timeout)
+
+      // Firefox permits non-Secure cookies in a storage partition.
+      if (name === "Firefox") {
+        it.effect("keeps distinct public-suffix sites separate when a continue changes another header", () =>
+          Effect.gen(function*() {
+            yield* Effect.scoped(Effect.gen(function*() {
+              const server = yield* Effect.acquireRelease(
+                Effect.promise(() =>
+                  new Promise<http.Server>((resolve) => {
+                    const server = http.createServer((request, response) => {
+                      const url = new URL(request.url!, "http://a.co.uk")
+                      if (url.pathname === "/echo") {
+                        response.writeHead(200, {
+                          "content-type": "application/json",
+                          "access-control-allow-origin": "http://a.co.uk",
+                          "access-control-allow-credentials": "true"
+                        })
+                        response.end(JSON.stringify(request.headers.cookie ?? null))
+                      } else {
+                        response.writeHead(200, { "content-type": "text/html" })
+                        response.end(url.searchParams.get("html") ?? "")
+                      }
+                    })
+                    server.listen(0, "127.0.0.1", () =>
+                      resolve(server))
+                  })
+                ),
+                (server) =>
+                  Effect.promise(() =>
+                    new Promise<void>((resolve) => {
+                      server.closeAllConnections()
+                      server.close(() =>
+                        resolve()
+                      )
+                    })
+                  )
+              )
+              const context = yield* Browser.newContext({
+                proxy: { server: `http://127.0.0.1:${(server.address() as net.AddressInfo).port}` }
+              })
+              yield* context.cookies.set({
+                name: "strict",
+                value: "1",
+                scope: { url: "http://b.co.uk" },
+                sameSite: "strict",
+                partitionKey: {
+                  _tag: "Partitioned",
+                  topLevelSite: Url.Site.make("http://a.co.uk"),
+                  crossSiteAncestor: Option.none()
+                }
+              })
+              const page = yield* context.newPage
+              yield* page.route("http://b.co.uk/echo", () =>
+                Route.continueWith(HttpClientRequest.setHeader("x-other", "1")))
+              const result = yield* run(
+                page,
+                "http://a.co.uk",
+                `return fetch('http://b.co.uk/echo', { credentials: 'include' }).then(r => r.json())`
+              )
+              assert.strictEqual(result, null)
+            }))
+          }), timeout)
+      }
+
+      it.effect("sends a cross-origin fetch's Origin when a continue removes it", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${crossSite}/echo*`, () =>
+              Route.continueWith(HttpClientRequest.removeHeader("origin")))
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('${crossSite}/echo').then((r) => r.json()).then((r) => r.headers.origin ?? null)`
+            )
+            assert.strictEqual(result, origin)
+          }))
+        }), timeout)
+
+      it.effect("doesn't send a Trailer header a continue sets", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.continueWith(HttpClientRequest.setHeader("trailer", "baz")))
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/echo').then((r) => r.json()).then((r) => r.headers.trailer ?? null)`
+            )
+            assert.strictEqual(result, null)
+          }))
+        }), timeout)
+
       it.effect("removes a body supplied by an earlier route before continuing", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -897,6 +1189,10 @@ export const declarations = (
               `return fetch('/echo', { method: 'POST', body: 'original' }).then((r) => r.json()).then((r) => r.body)`
             )
             assert.deepStrictEqual([bodies, result], [[""], ""])
+            const { entries } = yield* NetworkRequest.history(page, { url: `${origin}/echo` })
+            const continued = Option.getOrThrow(yield* NetworkRequest.continued(page, entries[0]!))
+            assert.deepStrictEqual(continued.body, Option.some(new Uint8Array(0)))
+            assert.strictEqual(continued.headers["content-length"], "0")
           }))
         }), timeout)
 
@@ -923,6 +1219,16 @@ export const declarations = (
             }
             assert.deepStrictEqual(seen, [`${origin}/echo?moved`])
             assert.strictEqual(yield* below.hits, 1)
+            const { entries } = yield* NetworkRequest.history(page, { url: `${origin}/json` })
+            const continued = yield* NetworkRequest.continued(page, entries[0]!)
+            if (yield* fullySupports("interception.continueUrl")) {
+              const changed = Option.getOrThrow(continued)
+              assert.deepStrictEqual([changed.url, changed.headers["x-first"], changed.headers["x-last"]], [
+                `${origin}/echo?moved`,
+                "1",
+                "1"
+              ])
+            } else assert.deepStrictEqual(continued, Option.none())
             // A backend that can't send a request to a new URL refuses the change, and the request continues as it was
             if (yield* fullySupports("interception.continueUrl")) {
               assert.deepStrictEqual([result.url, result.headers?.["x-first"], result.headers?.["x-last"]], [
@@ -946,6 +1252,90 @@ export const declarations = (
               Route.continueWith(HttpClientRequest.setUrl(`${origin}/echo-page?to`)))
             yield* page.goto(`${origin}/moved`)
             yield* Expect.toHaveText(page.locator("#echo"), `GET /echo-page?to ${new URL(origin).host} body=`)
+          }))
+        }), timeout)
+
+      // A navigation, since Firefox sends a fetch to no new URL
+      it.effect("reads the request a route's continue sent, beside the one the page made", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/moved*`, () =>
+              Route.continueWith((request) =>
+                request.pipe(
+                  HttpClientRequest.setUrl(`${origin}/echo-page?to`),
+                  HttpClientRequest.setMethod("POST"),
+                  HttpClientRequest.setHeader("x-changed", "yes"),
+                  HttpClientRequest.bodyText("changed=1", "application/x-www-form-urlencoded")
+                )
+              ))
+            yield* page.goto(`${origin}/moved`)
+            yield* Expect.toHaveText(
+              page.locator("#echo"),
+              `POST /echo-page?to ${new URL(origin).host} body=changed=1`
+            )
+            const { entries } = yield* NetworkRequest.history(page, { resourceType: "document" })
+            assert.deepStrictEqual(entries.map(({ method, url }) => [method, url]), [["GET", `${origin}/moved`]])
+            assert.isUndefined(entries[0]!.headers["x-changed"])
+            const continued = Option.getOrThrow(yield* NetworkRequest.continued(page, entries[0]!))
+            assert.deepStrictEqual([continued.method, continued.url], ["POST", `${origin}/echo-page?to`])
+            assert.deepStrictEqual(
+              ["x-changed", "content-type", "content-length"].map((name) =>
+                continued.headers[name]
+              ),
+              ["yes", "application/x-www-form-urlencoded", "9"]
+            )
+            assert.strictEqual(new TextDecoder().decode(Option.getOrThrow(continued.body)), "changed=1")
+          }))
+        }), timeout)
+
+      it.effect("reads a body a route cleared as empty, and nothing for a request no route changed", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/echo?cleared`, () =>
+              Route.continueWith(HttpClientRequest.setBody(HttpBody.empty)))
+            yield* page.route(`${origin}/echo?header`, () =>
+              Route.fallthroughWith(HttpClientRequest.setHeader("x-changed", "yes")))
+            yield* page.route(`${origin}/echo?same`, () =>
+              Route.continue)
+            // Refused on every backend, so the request goes on as the page made it
+            yield* page.route(`${origin}/echo?refused`, () =>
+              Route.continueWith(HttpClientRequest.setUrl("file:///tmp/foo")))
+            const cleared = yield* NetworkRequest.next(page, {
+              url: `${origin}/echo?cleared`,
+              body: (message) =>
+                message.text
+            })
+            const names = ["cleared", "header", "same", "refused", "unrouted"]
+            const bodies = yield* run(
+              page,
+              origin,
+              `const bodies = []
+              for (const name of ${JSON.stringify(names)}) {
+                const response = await fetch('/echo?' + name, { method: 'POST', body: 'original' })
+                bodies.push((await response.json()).body)
+              }
+              return bodies`
+            )
+            assert.deepStrictEqual(bodies, ["", "original", "original", "original", "original"])
+            // The subscription's body is the page's
+            assert.deepStrictEqual((yield* cleared).body, Option.some("original"))
+            const continued = yield* Effect.forEach(names, (name) =>
+              Effect.gen(function*() {
+                const { entries } = yield* NetworkRequest.history(page, { url: `${origin}/echo?${name}` })
+                assert.strictEqual(entries.length, 1)
+                return yield* NetworkRequest.continued(page, entries[0]!)
+              }))
+            const [clearedBody, header, ...unchanged] = continued
+            assert.deepStrictEqual(Option.getOrThrow(clearedBody!).body, Option.some(new Uint8Array(0)))
+            const { body, headers, method, url } = Option.getOrThrow(header!)
+            assert.deepStrictEqual([url, method, headers["x-changed"]], [`${origin}/echo?header`, "POST", "yes"])
+            // The route left the body alone
+            assert.deepStrictEqual(body, Option.none())
+            assert.deepStrictEqual(unchanged, [Option.none(), Option.none(), Option.none()])
           }))
         }), timeout)
 
@@ -1028,6 +1418,13 @@ export const declarations = (
             Route.continueWith(change))
           const result = (yield* run(page, origin, code)) as ReadonlyArray<unknown>
           assert.strictEqual(yield* routed.hits, 1)
+          const { entries } = yield* NetworkRequest.history(page, { url: `${origin}/redirect-to**` })
+          assert.isTrue(Option.isSome(yield* NetworkRequest.continued(page, entries[0]!)))
+          const final = yield* NetworkRequest.history(page, { url: "**/echo" })
+          const last = final.entries.find((request) =>
+            new URL(request.url).pathname === "/echo"
+          )!
+          assert.deepStrictEqual(yield* NetworkRequest.continued(page, last), Option.none())
           if (yield* fullySupports("interception.redirects")) {
             assert.deepStrictEqual(result, expected)
           } else {
@@ -1892,6 +2289,7 @@ export const declarations = (
               // The browser waits on its own answer, and the navigation never commits
               const waited = yield* Effect.flip(page.goto(`${origin}/auth`).pipe(Deadline.within("2 seconds")))
               assert(Deadline.isTimeout(waited), String(waited))
+              assert.include(waited.message, `navigating to "${origin}/auth"`)
               return
             }
             let target = page
@@ -2391,7 +2789,14 @@ export const declarations = (
             const page = yield* SharedContext.newPage
             const emulated = page.emulate(device)
             // A device's fields are declared in this order, and the first the backend can't apply is named
-            for (const capability of ["emulation.viewport.mobile", "emulation.userAgent", "emulation.touch"]) {
+            for (
+              const capability of [
+                "emulation.viewport.mobile",
+                "emulation.userAgent",
+                "emulation.touch",
+                "emulation.clientHints"
+              ]
+            ) {
               if (yield* supports(capability)) {
                 continue
               }
@@ -2409,6 +2814,37 @@ export const declarations = (
                 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
               ),
               [device.viewport.width, device.viewport.deviceScaleFactor, device.userAgent, 5]
+            )
+          }))
+        }), timeout)
+
+      it.effect("reports a user agent's client hints in navigator.userAgentData, or refuses them", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const emulated = page.emulate({
+              userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Strider/1.0",
+              clientHints: { platform: "Windows", platformVersion: "15.0.0", model: "", mobile: false }
+            })
+            for (const capability of ["emulation.userAgent", "emulation.clientHints"]) {
+              if (yield* supports(capability)) {
+                continue
+              }
+              const error = yield* Effect.flip(emulated)
+              assert(Declaration.isDeclarationError(error) && error.reason._tag === "Unsupported", String(error))
+              assert.strictEqual((error.reason as { capability: string }).capability, capability)
+              return
+            }
+            yield* emulated
+            assert.deepStrictEqual(
+              yield* run(
+                page,
+                origin,
+                "const data = navigator.userAgentData; return [data.platform, data.mobile, " +
+                  "(await data.getHighEntropyValues(['platformVersion'])).platformVersion]"
+              ),
+              ["Windows", false, "15.0.0"]
             )
           }))
         }), timeout)
@@ -2753,6 +3189,8 @@ export const declarations = (
             )
             assert(UserContext.isUserContextError(error), String(error))
             assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "emulation.focus" })
+            // An omitted focus is the backend's own default, system focus here, which it never refuses
+            yield* Effect.scoped(Browser.newContext().pipe(Deadline.within("1 second")))
             return
           }
           yield* Effect.scoped(Effect.gen(function*() {
@@ -2791,6 +3229,32 @@ export const declarations = (
                 [true, "focus", true]
               )
             }
+          }))
+        }), timeout)
+
+      it.effect("creates a page that starts with focus, so an element's focus() fires focus, with no activate", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext()
+            // The page is made while the context has another, and is the newest: a browser may focus only one window
+            yield* context.newPage
+            const page = yield* context.newPage
+            yield* page.goto(fixtureUrl(origin, `<input id="field">`), { waitUntil: "load" })
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() => {
+                const input = document.querySelector<HTMLInputElement>("#field")!
+                const events: Array<string> = []
+                for (const type of ["focus", "focusin"]) {
+                  input.addEventListener(type, () =>
+                    events.push(type))
+                }
+                const hasFocus = document.hasFocus()
+                input.focus()
+                return { hasFocus, events, matches: input.matches(":focus") }
+              }),
+              { hasFocus: true, events: ["focus", "focusin"], matches: true }
+            )
           }))
         }), timeout)
 

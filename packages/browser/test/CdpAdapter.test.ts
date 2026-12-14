@@ -8,6 +8,7 @@ import {
   NetworkRequest,
   Reason,
   Route,
+  Trace,
   VideoWriter
 } from "@usestrider/browser"
 import * as Context from "effect/Context"
@@ -699,16 +700,16 @@ describe("CDP combined locale and user-agent declarations", () => {
               const sessionId = timing === "new targets" ? `S${target}` : "S1"
               observed.push({
                 step,
-                params: commands.filter((command) =>
+                params: commands.findLast((command) =>
                   command.sessionId === sessionId && command.method === "Emulation.setUserAgentOverride"
-                ).at(-1)?.params
+                )?.params
               })
               expected.push({
                 step,
                 params: {
                   userAgent,
                   ...(locale === undefined ? {} : { acceptLanguage: locale }),
-                  ...(platform === undefined ? {} : { platform })
+                  ...(platform === undefined ? {} : { platform, userAgentMetadata: hints(platform) })
                 }
               })
             }
@@ -723,7 +724,8 @@ describe("CDP combined locale and user-agent declarations", () => {
           const ua = (value: string): Adapter.Override => ({
             _tag: "UserAgent",
             userAgent: `${value} UA`,
-            platform: Option.some(`${value} platform`)
+            platform: Option.some(`${value} platform`),
+            clientHints: Option.some(hints(`${value} platform`))
           })
           const browserScope: Adapter.DeclarationScope = { _tag: "Browser" }
           const contextScope: Adapter.DeclarationScope = { _tag: "UserContext", context: adapter.defaultContext }
@@ -732,7 +734,7 @@ describe("CDP combined locale and user-agent declarations", () => {
           const releaseFirst = yield* install(browserScope, first)
           yield* snapshot(
             "first kind",
-            order === "Locale first" ? "HeadlessChrome" : "Browser UA",
+            order === "Locale first" ? "" : "Browser UA",
             order === "Locale first" ? "en-GB" : undefined,
             order === "Locale first" ? undefined : "Browser platform"
           )
@@ -775,13 +777,13 @@ describe("CDP combined locale and user-agent declarations", () => {
           yield* releaseSecond
           yield* snapshot(
             "release second kind",
-            order === "Locale first" ? "HeadlessChrome" : "Browser UA",
+            order === "Locale first" ? "" : "Browser UA",
             order === "Locale first" ? "en-GB" : undefined,
             order === "Locale first" ? undefined : "Browser platform"
           )
           // A fresh target with no declarations needs no command; restoration is checked on the existing target.
           yield* releaseFirst
-          if (timing === "existing target") yield* snapshot("release last kind", "HeadlessChrome")
+          if (timing === "existing target") yield* snapshot("release last kind", "")
           assert.deepStrictEqual(observed, expected)
         }))
     }
@@ -877,7 +879,8 @@ describe("CDP complete intermediate locale and user-agent payloads", () => {
           const ua = (value: string): Adapter.Override => ({
             _tag: "UserAgent",
             userAgent: `${value} UA`,
-            platform: Option.some(`${value} platform`)
+            platform: Option.some(`${value} platform`),
+            clientHints: Option.none()
           })
           const browserScope: Adapter.DeclarationScope = { _tag: "Browser" }
           const first = order === "Locale first" ? locale("en-GB") : ua("Browser")
@@ -885,7 +888,7 @@ describe("CDP complete intermediate locale and user-agent payloads", () => {
           const releaseFirst = yield* install(browserScope, first)
           yield* snapshot(
             "first kind",
-            order === "Locale first" ? "HeadlessChrome" : "Browser UA",
+            order === "Locale first" ? "" : "Browser UA",
             order === "Locale first" ? "en-GB" : undefined,
             order === "Locale first" ? undefined : "Browser platform"
           )
@@ -894,7 +897,8 @@ describe("CDP complete intermediate locale and user-agent payloads", () => {
           const releaseReplacement = yield* install(browserScope, {
             _tag: "UserAgent",
             userAgent: "Replacement UA",
-            platform: Option.none()
+            platform: Option.none(),
+            clientHints: Option.none()
           })
           yield* snapshot("replace without platform", "Replacement UA", "en-GB")
           const releaseLocale = yield* install(browserScope, locale("fr-FR"))
@@ -906,7 +910,7 @@ describe("CDP complete intermediate locale and user-agent payloads", () => {
           yield* releaseSecond
           yield* snapshot(
             "release second kind",
-            order === "Locale first" ? "HeadlessChrome" : "Browser UA",
+            order === "Locale first" ? "" : "Browser UA",
             order === "Locale first" ? "en-GB" : undefined,
             order === "Locale first" ? undefined : "Browser platform"
           )
@@ -1023,7 +1027,7 @@ describe("CDP locale declaration release", () => {
             assert.deepStrictEqual(localeCommands.at(-1)?.params, remaining === undefined ? {} : { locale: remaining })
             const languageCommands = commands.filter((command) => command.method === "Emulation.setUserAgentOverride")
             assert.deepStrictEqual(languageCommands.at(-1)?.params, {
-              userAgent: "HeadlessChrome",
+              userAgent: "",
               ...(remaining === undefined ? {} : { acceptLanguage: remaining })
             })
             assert.strictEqual(languageCommands.at(-1)?.sessionId, "S1")
@@ -1128,8 +1132,8 @@ describe("CDP locale declaration release", () => {
           1
         )
         assert.deepStrictEqual(
-          commands.filter((command) => command.method === "Emulation.setUserAgentOverride").at(-1)?.params,
-          { userAgent: "HeadlessChrome" }
+          commands.findLast((command) => command.method === "Emulation.setUserAgentOverride")?.params,
+          { userAgent: "" }
         )
       })
     ))
@@ -1566,6 +1570,7 @@ describe("CDP adapter redirect headers", () => {
                       yield* SubscriptionRef.make({
                         response: Option.none(),
                         received: Option.none(),
+                        continued: Option.none(),
                         sent: Option.fromUndefinedOr(headers.findLast((fact) => fact.hop === request.hop)?.fields)
                       })
                     ),
@@ -1616,6 +1621,9 @@ const metrics = {
   },
   cssContentSize: { x: 0, y: 0, width: 900, height: 1800 }
 }
+/** Client hints named for the platform they describe. */
+const hints = (platform: string) => ({ platform, platformVersion: "1", architecture: "", model: "", mobile: false })
+
 const replyMetrics = (browser: Effect.Success<typeof makeBrowser>, command: Sent) =>
   browser.receive({ id: command.id, sessionId: command.sessionId, result: metrics })
 
@@ -2408,7 +2416,7 @@ for (const mode of ["live", "absent", "ended", "effect-disabled", "browser-disab
         yield* drain
         yield* page.activate
         assert.strictEqual(h.commands.at(-1)?.method, "Page.bringToFront")
-        assert.strictEqual(h.facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)?.url, "about:blank")
+        assert.strictEqual(h.facts.findLast((fact) => fact._tag === "DocumentCommitted")?.url, "about:blank")
         const malformedWarnings = warnings.filter((entry) => entry["browser.url.reported"] === "REDACTED")
         assert.strictEqual(malformedWarnings.length, 2)
         for (const warning of malformedWarnings) assert.strictEqual(warning["test.ingestion"], "captured")
@@ -2451,6 +2459,80 @@ const replyCapture = (browser: Effect.Success<typeof makeBrowser>, command: Sent
   browser.receive({ id: command.id, sessionId: command.sessionId, result: { data: "AA==" } })
 
 describe("Chromium capture document replacement", () => {
+  it.effect("returns capture invalidation only after its background is reset", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders()
+        const page = yield* h.page.control
+        const pending = yield* Effect.forkScoped(
+          page.screenshot({ caret: "initial", omitBackground: true }).pipe(Effect.flip)
+        )
+        yield* Queue.take(h.captures)
+        yield* h.browser.receive(replacementEvent())
+        yield* h.barrier
+        let reset = yield* Queue.take(h.preparation)
+        while (reset.method !== "Emulation.setDefaultBackgroundColorOverride") reset = yield* Queue.take(h.preparation)
+        yield* drain
+        assert.isUndefined(pending.pollUnsafe(), "invalidation returns after the background reset")
+        yield* h.browser.receive({ id: reset.id, sessionId: reset.sessionId, result: {} })
+        const error = yield* Fiber.join(pending)
+        assert.strictEqual(error._tag, "PageError")
+        if (error._tag === "PageError") assert.strictEqual(error.reason._tag, "CaptureInvalidated")
+      })
+    ).pipe(onTestClock))
+
+  it.effect("does not let an unanswered polled trace capture block replacement screenshots", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders()
+        const page = yield* h.page.control
+        yield* Trace.record(page, { screenshots: "off", screencast: { polled: "10 millis" } })
+        yield* TestClock.adjust("10 millis")
+        yield* Queue.take(h.captures)
+        // Chromium can leave the pre-navigation capture unanswered; deliver only the committed replacement.
+        yield* h.browser.receive(replacementEvent())
+        yield* h.barrier
+        const next = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
+        yield* drain
+        assert.strictEqual(yield* Queue.size(h.captures), 1, "replacement capture must not wait for the old document")
+        yield* replyCapture(h.browser, yield* Queue.take(h.captures))
+        assert.deepStrictEqual(Array.from(yield* Fiber.join(next)), [0])
+      })
+    ).pipe(onTestClock))
+
+  it.effect("returns an omitBackground screenshot only once its background is reset", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders()
+        const page = yield* h.page.control
+        const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial", omitBackground: true }))
+        yield* replyCapture(h.browser, yield* Queue.take(h.captures))
+        let reset = yield* Queue.take(h.preparation)
+        while (reset.method !== "Emulation.setDefaultBackgroundColorOverride") reset = yield* Queue.take(h.preparation)
+        yield* drain
+        assert.isUndefined(pending.pollUnsafe(), "the screenshot returns after its background reset")
+        yield* h.browser.receive({ id: reset.id, sessionId: reset.sessionId, result: {} })
+        assert.deepStrictEqual(Array.from(yield* Fiber.join(pending)), [0])
+      })
+    ).pipe(onTestClock))
+
+  it.effect("keeps an interrupted native capture exclusive until its reply", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders()
+        const page = yield* h.page.control
+        const first = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
+        const command = yield* Queue.take(h.captures)
+        yield* Fiber.interrupt(first)
+        const second = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
+        yield* drain
+        assert.strictEqual(yield* Queue.size(h.captures), 0, "the first native command has not replied")
+        yield* replyCapture(h.browser, command)
+        yield* replyCapture(h.browser, yield* Queue.take(h.captures))
+        assert.deepStrictEqual(Array.from(yield* Fiber.join(second)), [0])
+      })
+    ).pipe(onTestClock))
+
   for (const preparation of ["native", "layout", "element"] as const) {
     it.effect(`fails promptly during ${preparation} capture preparation or dispatch`, () =>
       Effect.gen(function*() {
@@ -3243,7 +3325,74 @@ describe("Chromium video writer lifetime", () => {
       })
     ).pipe(onTestClock))
 
-  it.effect("closes a recording that never received a frame without waiting for the finish budget", () =>
+  it.effect("writes a viewport still when a recording closes before the screencast sent a frame", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const written: Array<VideoWriter.Frame> = []
+        const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+          write: (frames, target) =>
+            frames.pipe(Stream.runForEach((frame) => Effect.sync(() => written.push(frame))), Effect.as(target.path))
+        }))
+        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+          _tag: "Downloads",
+          behavior: { _tag: "Allow", directory: "/tmp" }
+        })
+        const page = yield* h.page.control
+        const scope = yield* Scope.make()
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+          Scope.provide(scope)
+        )
+        yield* drain
+        // No Page.screencastFrame arrives before the scope closes, as for a static page that doesn't repaint.
+        const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
+        yield* drain
+        const still = yield* Queue.take(h.captures)
+        assert.deepStrictEqual(still.params, { format: "jpeg", quality: 90, fromSurface: true })
+        yield* h.browser.receive({ id: still.id, sessionId: still.sessionId, result: { data: "/9j/2Q==" } })
+        yield* drain
+        yield* Fiber.join(closing)
+        assert.match(yield* video.file, /^\/tmp\/strider-.*\.webm$/)
+        assert.isAbove(written.length, 0)
+        assert.strictEqual(written[0]!.at, 0)
+        assert.isTrue(written.every((frame) => frame.format === "jpeg"))
+      })
+    ).pipe(onTestClock))
+
+  it.effect("keeps the empty-recording error when the page closes during its first still", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const written: Array<VideoWriter.Frame> = []
+        const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+          write: (frames, target) =>
+            frames.pipe(Stream.runForEach((frame) => Effect.sync(() => written.push(frame))), Effect.as(target.path))
+        }))
+        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+          _tag: "Downloads",
+          behavior: { _tag: "Allow", directory: "/tmp" }
+        })
+        const page = yield* h.page.control
+        const scope = yield* Scope.make()
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+          Scope.provide(scope)
+        )
+        yield* drain
+        // No Page.screencastFrame arrives before the scope closes, as for a static page that doesn't repaint.
+        const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
+        yield* drain
+        yield* Queue.take(h.captures)
+        yield* h.browser.receive({
+          method: "Target.detachedFromTarget",
+          params: { sessionId: "S1", targetId: "76F3487A52CF4F79FE4AD28961E44D32" }
+        })
+        yield* drain
+        yield* Fiber.join(closing)
+        const error = yield* Effect.flip(video.file)
+        assert.match(error.message, /ended before receiving a frame; no writer was started/)
+        assert.strictEqual(written.length, 0)
+      })
+    ).pipe(onTestClock))
+
+  it.effect("fails a frameless recording whose still never answers once the finish budget passes", () =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
         let writes = 0
@@ -3260,19 +3409,16 @@ describe("Chromium video writer lifetime", () => {
           Scope.provide(scope)
         )
         yield* drain
-        // No Page.screencastFrame arrives before the scope closes, as when the page never paints.
         const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
         yield* drain
-        yield* TestClock.adjust("1 second")
+        yield* Queue.take(h.captures)
+        yield* TestClock.adjust("31 seconds")
         yield* drain
-        const closedPromptly = closing.pollUnsafe() !== undefined
-        yield* TestClock.adjust("30 seconds")
         yield* Fiber.join(closing)
-        assert(closedPromptly, "closing a frameless recording must not wait out the writer's finish budget")
         assert.strictEqual(writes, 0)
         const error = yield* Effect.flip(video.file)
         assert(Capability.isCapabilityError(error))
-        assert.notMatch(error.message, /did not finish within/)
+        assert.match(error.message, /before receiving a frame, and none arrived within 30s/)
       })
     ).pipe(onTestClock))
 
