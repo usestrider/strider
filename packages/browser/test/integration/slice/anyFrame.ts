@@ -275,6 +275,30 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
       )
 
       it.effect(
+        "presses on an unfocusable element in a frame unless an element outside the frame has focus",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            yield* page.goto(fixtureUrl(
+              origin,
+              `<body onkeydown="events.textContent += event.key + ';'"><input id="other" value="keep">${
+                frame(origin, `<div id="panel">panel</div>`)
+              }<p id="events"></p></body>`
+            ))
+            const panel = page.frame(page.locator("iframe")).locator("#panel")
+            yield* panel.press("Escape")
+            assert.strictEqual(yield* page.locator("#events").readText, "Escape;")
+            yield* page.locator("#other").focus()
+            const error = yield* panel.press("x").pipe(Effect.flip)
+            assert(Locator.isLocatorError(error) && error.reason._tag === "WrongElement", String(error))
+            assert.strictEqual(yield* page.locator("#other").readValue, "keep")
+            assert.strictEqual(yield* page.locator("#events").readText, "Escape;")
+          })),
+        timeout
+      )
+
+      it.effect(
         "fills an editable element in a cross-site frame without a preceding click",
         () =>
           Effect.scoped(Effect.gen(function*() {

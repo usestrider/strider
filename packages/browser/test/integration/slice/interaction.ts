@@ -4267,6 +4267,44 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "presses on an element that cannot take focus while nothing else has it",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<body onkeydown="events.textContent += event.key + ';'"><div id="panel">panel</div><p id="events"></p></body>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#panel").press("Escape")
+            yield* page.locator("#panel").pressSequentially("ab")
+            assert.strictEqual(yield* page.locator("#events").readText, "Escape;a;b;")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "does not press on an element that cannot take focus while another field has it",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<body onkeydown="events.textContent += event.key + ';'"><input id="other" value="keep"><div id="panel">panel</div><p id="events"></p></body>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#other").focus()
+            const error = yield* page.locator("#panel").press("Escape").pipe(Effect.flip)
+            assert(isFocusMiss(error), String(error))
+            const typed = yield* page.locator("#panel").pressSequentially("ab").pipe(Effect.flip)
+            assert(isFocusMiss(typed), String(typed))
+            assert.deepStrictEqual({
+              other: yield* page.locator("#other").readValue,
+              events: yield* page.locator("#events").readText
+            }, { other: "keep", events: "" })
+          })),
+        timeout
+      )
+
+      it.effect(
         "fill fails when the element stops taking text before the text is inserted",
         (context) =>
           Effect.scoped(Effect.gen(function*() {
