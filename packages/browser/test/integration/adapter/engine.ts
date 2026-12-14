@@ -3923,6 +3923,19 @@ document.getElementById("list").attachShadow({ mode: "open" }).innerHTML = '<ul>
             assert.strictEqual(invalid._tag, "InvalidSelector")
           }), timeout)
 
+        it.effect("crosses a shadow boundary after a CSS comment-open token followed by a URL token", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div id="host"><p></p></div>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<p></p>'</script>`
+            )
+            const selector = ":is(div, <!--url([)) > p"
+            const native = yield* call("(selector) => document.querySelectorAll(selector).length", [string(selector)])
+            assert.deepStrictEqual(native, { _tag: "Value", value: { type: "number", value: 1 } })
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })), 2)
+          }), timeout)
+
         it.effect("keeps a CSS URL token in a forgiving pseudo-class from changing attribute boundaries", () =>
           Effect.gen(function*() {
             const { call, send } = yield* open(backend, "<div><p data-a=\"b c\"></p></div>")
