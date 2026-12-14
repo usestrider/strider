@@ -823,61 +823,73 @@ describe("strider", () => {
       ), timeout)
   }
 
-  it.live("starts a stock WebKit session, drives and records a page, refuses download waits, and stops", () =>
-    Effect.scoped(
-      Effect.gen(function*() {
-        yield* useXvfb()
-        const served = yield* site
-        const env = environment()
-        const run = (...args: ReadonlyArray<string>) => strider(env, ...args)
-        const session = (...args: ReadonlyArray<string>) => run("-s", "webkit", ...args)
-        const removed = yield* Deferred.make<void>()
-        const directory = path.join(env.XDG_RUNTIME_DIR, "strider", "webkit")
-        try {
-          const started = yield* run("start", "--name", "webkit", "--webkit", webkitgtk.executable, "--ffmpeg", process.env["STRIDER_FFMPEG"]!)
-          assert.strictEqual(started.code, 0, started.err)
-          yield* Effect.acquireRelease(
-            Effect.sync(() =>
-              fs.watch(path.dirname(directory), () => {
-                if (!fs.existsSync(directory)) Deferred.doneUnsafe(removed, Exit.void)
-              })
-            ),
-            (watcher) => Effect.sync(() => watcher.close())
-          )
-          assert.include(started.out, "focus system")
-          const url = `${served.origin}/fixture?html=${
-            encodeURIComponent(`<button onclick="this.textContent = 'Done'">Go</button>`)
-          }`
-          const opened = yield* session("page", "new", "--name", "home", url)
-          assert.strictEqual(opened.code, 0, opened.err)
-          const isolated = yield* session("-p", "home", "--json", "eval", "1")
-          assert.notStrictEqual(isolated.code, 0)
-          assert.strictEqual(JSON.parse(isolated.err).reason, "Unsupported")
-          const evaluated = yield* session("-p", "home", "--json", "eval", "--main-world", "Promise.resolve(42)")
-          assert.strictEqual(evaluated.code, 0, evaluated.err)
-          assert.strictEqual(JSON.parse(evaluated.out).value, 42)
-          const recording = yield* session("-p", "home", "video", "start")
-          assert.strictEqual(recording.code, 0, recording.err)
-          const clicked = yield* session("-p", "home", "click", "role=button[name=\"Go\"]")
-          assert.strictEqual(clicked.code, 0, clicked.err)
-          const recorded = yield* session("-p", "home", "--json", "video", "stop")
-          assert.strictEqual(recorded.code, 0, recorded.err)
-          assertWebM(JSON.parse(recorded.out).files[0])
-          const checked = yield* session("-p", "home", "expect", "css=button", "visible", "--text", "Done")
-          assert.strictEqual(checked.code, 0, checked.err)
-          const download = yield* session("-p", "home", "next", "download")
-          assert.notStrictEqual(download.code, 0, download.out)
-          assert.include(download.err, "SubscriptionError")
-          assert.include(download.err, "downloads is unsupported")
-        } finally {
-          yield* session("stop")
-        }
-        // Stop acknowledges the request before the daemon finishes releasing its resources.
-        yield* Deferred.await(removed).pipe(Effect.timeout("10 seconds"))
-        assert.isFalse(fs.existsSync(directory))
-        assert.strictEqual((yield* session("pages")).code, 20)
-      }).pipe(Effect.provide(NodeServices.layer))
-    ), timeout)
+  it.live(
+    "starts a stock WebKit session, drives and records a page, refuses download waits, and stops",
+    () =>
+      Effect.scoped(
+        Effect.gen(function*() {
+          yield* useXvfb()
+          const served = yield* site
+          const env = environment()
+          const run = (...args: ReadonlyArray<string>) => strider(env, ...args)
+          const session = (...args: ReadonlyArray<string>) => run("-s", "webkit", ...args)
+          const removed = yield* Deferred.make<void>()
+          const directory = path.join(env.XDG_RUNTIME_DIR, "strider", "webkit")
+          try {
+            const started = yield* run(
+              "start",
+              "--name",
+              "webkit",
+              "--webkit",
+              webkitgtk.executable,
+              "--ffmpeg",
+              process.env["STRIDER_FFMPEG"]!
+            )
+            assert.strictEqual(started.code, 0, started.err)
+            yield* Effect.acquireRelease(
+              Effect.sync(() =>
+                fs.watch(path.dirname(directory), () => {
+                  if (!fs.existsSync(directory)) Deferred.doneUnsafe(removed, Exit.void)
+                })
+              ),
+              (watcher) => Effect.sync(() => watcher.close())
+            )
+            assert.include(started.out, "focus system")
+            const url = `${served.origin}/fixture?html=${
+              encodeURIComponent(`<button onclick="this.textContent = 'Done'">Go</button>`)
+            }`
+            const opened = yield* session("page", "new", "--name", "home", url)
+            assert.strictEqual(opened.code, 0, opened.err)
+            const isolated = yield* session("-p", "home", "--json", "eval", "1")
+            assert.notStrictEqual(isolated.code, 0)
+            assert.strictEqual(JSON.parse(isolated.err).reason, "Unsupported")
+            const evaluated = yield* session("-p", "home", "--json", "eval", "--main-world", "Promise.resolve(42)")
+            assert.strictEqual(evaluated.code, 0, evaluated.err)
+            assert.strictEqual(JSON.parse(evaluated.out).value, 42)
+            const recording = yield* session("-p", "home", "video", "start")
+            assert.strictEqual(recording.code, 0, recording.err)
+            const clicked = yield* session("-p", "home", "click", "role=button[name=\"Go\"]")
+            assert.strictEqual(clicked.code, 0, clicked.err)
+            const recorded = yield* session("-p", "home", "--json", "video", "stop")
+            assert.strictEqual(recorded.code, 0, recorded.err)
+            assertWebM(JSON.parse(recorded.out).files[0])
+            const checked = yield* session("-p", "home", "expect", "css=button", "visible", "--text", "Done")
+            assert.strictEqual(checked.code, 0, checked.err)
+            const download = yield* session("-p", "home", "next", "download")
+            assert.notStrictEqual(download.code, 0, download.out)
+            assert.include(download.err, "SubscriptionError")
+            assert.include(download.err, "downloads is unsupported")
+          } finally {
+            yield* session("stop")
+          }
+          // Stop acknowledges the request before the daemon finishes releasing its resources.
+          yield* Deferred.await(removed).pipe(Effect.timeout("10 seconds"))
+          assert.isFalse(fs.existsSync(directory))
+          assert.strictEqual((yield* session("pages")).code, 20)
+        }).pipe(Effect.provide(NodeServices.layer))
+      ),
+    timeout
+  )
   for (const idle of ["15 minutes", "90.125 seconds", "Infinity"]) {
     it.live(`accepts the idle duration printed by start and sessions (${idle})`, () =>
       Effect.gen(function*() {

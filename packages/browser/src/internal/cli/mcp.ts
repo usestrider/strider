@@ -92,6 +92,8 @@ const startArgs = (name: string, given: Flags, pid: number): ReadonlyArray<strin
     ...(given.headed ? ["--headed"] : []),
     ...option("idle", given.idle),
     ...option("capture", given.capture),
+    ...option("ffmpeg", given.ffmpeg),
+    ...(given.allowVideo ? ["--allow-video"] : []),
     ...Object.entries(given.secret).flatMap(([secret, variable]) => ["--secret", `${secret}=${variable}`]),
     // The session ends with this process unless it is kept
     ...option("owner-pid", Option.orElse(given.ownerPid, () => given.keep ? Option.none() : Option.some(pid)))
