@@ -3464,6 +3464,33 @@ export const engine = (backend: Backend) =>
             assert.include(JSON.stringify(opened.root), `"Hidden text"`)
           }), timeout)
 
+        it.effect("an owner gets display contents text inside details only while the details is open", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<div aria-owns="extra"></div><details><summary>More</summary><span role="presentation" id="extra" style="display:contents">Extra</span></details>`
+            )
+            const capture = Effect.fnUntraced(function*(interactivity: boolean) {
+              const result = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
+              assert(result._tag === "Snapshot")
+              return result.root.children
+            })
+            const closed = yield* capture(true)
+            const closedAria = yield* capture(false)
+            yield* call(`() => { document.querySelector('details').open = true }`, [])
+            const opened = yield* capture(true)
+            assert.deepStrictEqual(opened[0]?.role, { _tag: "Aria", role: "generic" })
+            assert.include(JSON.stringify(opened[0]), "\"Extra\"")
+            assert.deepStrictEqual(
+              [closed, closedAria].map((children) =>
+                children.map((child) =>
+                  child.role
+                )
+              ),
+              [[{ _tag: "Aria", role: "group" }], [{ _tag: "Aria", role: "group" }]]
+            )
+          }), timeout)
+
         it.effect("a textarea's initial text is its value, not a child of its textbox", () =>
           Effect.gen(function*() {
             const { send } = yield* open(backend, `<textarea>Initial</textarea>`)
