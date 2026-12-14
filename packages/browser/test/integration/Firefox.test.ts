@@ -14,6 +14,7 @@ import * as BrowsingContext from "@usestrider/browser/bidi-protocol/BrowsingCont
 import * as Script from "@usestrider/browser/bidi-protocol/Script"
 import * as Session from "@usestrider/browser/bidi-protocol/Session"
 import * as Storage from "@usestrider/browser/bidi-protocol/Storage"
+import { Firefox } from "@usestrider/browser/firefox"
 import { BidiConnection, Protocol } from "@usestrider/browser/protocol"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -30,6 +31,7 @@ import * as BrowserImpl from "../../src/internal/browser.ts"
 import * as FirefoxLauncher from "../../src/internal/firefoxLauncher.ts"
 import * as ProtocolClient from "../../src/internal/protocolClient.ts"
 import { assertPinned, firefox } from "./browsers.ts"
+import { freePort, heldPort, listening } from "./ports.ts"
 import { fixtures, record } from "./record.ts"
 import { useXvfb } from "./stockWebKit.ts"
 
@@ -126,6 +128,39 @@ describe("Firefox over WebDriver BiDi", () => {
           }),
         timeout
       )
+
+      it.effect("listens on the debugging port the caller's args set", () =>
+        Effect.gen(function*() {
+          const port = yield* freePort
+          yield* Layer.build(
+            Firefox.layer({ executablePath: executable, args: [`--remote-debugging-port=${port}`] })
+          )
+          assert.isTrue(yield* listening(port), `nothing listens on ${port}`)
+        }), timeout)
+
+      it.effect(
+        "fails naming the debugging port the caller's args set when another process listens there",
+        () =>
+          Effect.gen(function*() {
+            const port = yield* heldPort
+            const error = yield* Layer.build(
+              Firefox.layer({ executablePath: executable, args: [`--remote-debugging-port=${port}`] })
+            ).pipe(Effect.flip)
+            assert(error._tag === "BrowserError" && error.reason._tag === "ProcessExited", String(error))
+            assert.include(error.reason.hint, `port ${port}`)
+          }),
+        timeout
+      )
+
+      it.effect("names the busy debugging port when its argument has a leading plus", () =>
+        Effect.gen(function*() {
+          const port = yield* heldPort
+          const error = yield* Layer.build(
+            Firefox.layer({ executablePath: executable, args: [`--remote-debugging-port=+${port}`] })
+          ).pipe(Effect.flip)
+          assert(error._tag === "BrowserError" && error.reason._tag === "ProcessExited", String(error))
+          assert.include(error.reason.hint, `port ${port}`)
+        }), timeout)
 
       it.effect("keeps the preferences a profile directory of the caller's sets", () =>
         Effect.gen(function*() {

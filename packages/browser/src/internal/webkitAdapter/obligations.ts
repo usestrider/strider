@@ -100,6 +100,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         )
       }
       const request = state.requests.get(requestKey(session, params.requestId))
+      if (request !== undefined) {
+        // A route can change its headers, and its response won't say which were sent
+        request.pausedHop = request.hop
+        request.routedHeaders = undefined
+      }
       state.pausedRequests.set(target, (state.pausedRequests.get(target) ?? 0) + 1)
       const obligation = state.ids.obligation()
       state.obligations.set(obligation, {
@@ -265,6 +270,12 @@ export const resolve = Effect.fnUntraced(function*(
         }
       })()
       yield* Kit.protocol(send)
+      if (decision._tag === "Continue" && obligation.phase === "request") {
+        // What WebKit accepted, kept only once it has: a refused continue leaves nothing to report
+        const headers = Option.getOrUndefined(decision.overrides)?.headers
+        const entry = state.requests.get(requestKey(obligation.target.session, obligation.requestId))
+        if (entry !== undefined && headers !== undefined) entry.routedHeaders = headers as Network.Headers
+      }
       state.pausedRequests.set(obligation.target, Math.max(0, (state.pausedRequests.get(obligation.target) ?? 1) - 1))
       state.obligations.delete(id)
       yield* state.buffer.run(() =>

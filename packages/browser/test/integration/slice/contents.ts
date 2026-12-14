@@ -3808,6 +3808,104 @@ export const contents = (
         timeout
       )
 
+      it.effect("keeps a frame's refs when an earlier frame is removed", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(
+              origin,
+              `<iframe id="one" title="One" src="${
+                fixtureUrl(origin, counter("One"))
+              }"></iframe><iframe id="two" title="Two" src="${fixtureUrl(origin, counter("Two"))}"></iframe>`
+            ))
+            yield* page.frame(page.locator("#one")).getByRole("heading").pipe(Expect.toHaveText("One"))
+            yield* page.frame(page.locator("#two")).getByRole("heading").pipe(Expect.toHaveText("Two"))
+            const addInTwo =
+              /- iframe "Two" \[ref=e\d+\]:\n {4}- heading "Two" \[level=1\] \[ref=\w+\]\n {4}- button "Add" \[ref=(\w+)\]/
+            const before = yield* page.snapshot()
+            const kept = addInTwo.exec(before.text)?.[1]
+            assert.isDefined(kept, before.text)
+            yield* page.evaluateInMainWorld(() => document.getElementById("one")!.remove())
+            yield* page.locator("#one").pipe(Expect.toHaveCount(0))
+            const after = yield* page.snapshot()
+            assert.strictEqual(addInTwo.exec(after.text)?.[1], kept, after.text)
+            yield* after.ref(Snapshot.RefId.make(kept!)).click()
+            yield* page.frame(page.locator("#two")).locator("#count").pipe(Expect.toHaveText("1"))
+          }))
+        }), timeout)
+
+      it.effect("a locator snapshot inside a frame keeps the page snapshot's ref", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(
+              origin,
+              `<iframe id="one" src="${fixtureUrl(origin, counter("One"))}"></iframe>`
+            ))
+            const frame = page.frame(page.locator("#one"))
+            yield* frame.getByRole("heading").pipe(Expect.toHaveText("One"))
+            const whole = yield* page.snapshot()
+            const kept = [...whole.refs].find(([, node]) => node.role.role === "button")![0]
+            const part = yield* frame.getByRole("button").snapshot()
+            assert.strictEqual(Option.getOrThrow(part.root.ref), kept, part.text)
+            yield* part.ref(kept).click()
+            yield* frame.locator("#count").pipe(Expect.toHaveText("1"))
+          }))
+        }), timeout)
+
+      it.effect("a frame owner's snapshot keeps page and child refs in their documents", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(
+              origin,
+              `<iframe id="one" src="${fixtureUrl(origin, counter("One"))}"></iframe>`
+            ))
+            const frame = page.frame(page.locator("#one"))
+            yield* frame.getByRole("heading").pipe(Expect.toHaveText("One"))
+            const whole = yield* page.snapshot()
+            const part = yield* frame.owner.snapshot()
+            const iframe = [...whole.refs].find(([, node]) => node.role.role === "iframe")![0]
+            const button = [...whole.refs].find(([, node]) => node.role.role === "button")![0]
+            assert.strictEqual(Option.getOrThrow(part.root.ref), iframe, part.text)
+            assert.isTrue(part.refs.has(button), part.text)
+            assert.strictEqual(yield* part.ref(button).readText, "Add")
+          }))
+        }), timeout)
+
+      it.effect("a frame's ref from before it navigated fails with StaleRef", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const second = fixtureUrl(origin, counter("Two"))
+            yield* page.goto(
+              fixtureUrl(origin, `<iframe id="one" title="One" src="${fixtureUrl(origin, counter("One"))}"></iframe>`)
+            )
+            const frame = page.frame(page.locator("#one"))
+            yield* frame.getByRole("heading").pipe(Expect.toHaveText("One"))
+            const addInFrame =
+              /- iframe "One" \[ref=e\d+\]:\n {4}- heading "\w+" \[level=1\] \[ref=\w+\]\n {4}- button "Add" \[ref=(\w+)\]/
+            const before = yield* page.snapshot()
+            const kept = addInFrame.exec(before.text)?.[1]
+            assert.isDefined(kept, before.text)
+            yield* page.evaluateInMainWorld((url) => {
+              ;(document.getElementById("one") as HTMLIFrameElement).src = url
+            }, second)
+            yield* frame.getByRole("heading").pipe(Expect.toHaveText("Two"))
+            const after = yield* page.snapshot()
+            const now = addInFrame.exec(after.text)?.[1]
+            assert.isDefined(now, after.text)
+            assert.notStrictEqual(now, kept, after.text)
+            const stale = yield* Effect.flip(after.ref(Snapshot.RefId.make(kept!)).click())
+            assert.strictEqual(Locator.isLocatorError(stale) ? stale.reason._tag : stale._tag, "StaleRef")
+            yield* frame.locator("#count").pipe(Expect.toHaveText("0"))
+          }))
+        }), timeout)
+
       it.effect("matches structure with toMatchAria, waiting in the page (call site 16)", () =>
         Effect.gen(function*() {
           const { origin } = yield* site

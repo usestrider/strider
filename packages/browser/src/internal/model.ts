@@ -433,6 +433,11 @@ export interface PageState {
   /** Its dedicated workers. */
   readonly workers: ReadonlyArray<WorkerEntry>
   /**
+   * The navigations to a new document under way in the page's frames, its main frame's included, from their start
+   * to their end. A browser may answer nothing evaluated in a frame's document until such a navigation commits.
+   */
+  readonly navigating: ReadonlyArray<{ readonly navigation: PageNavigation.Id; readonly frame: Target.NavigableId }>
+  /**
    * The scope that releases the page, when the library owns it (CONCEPTS.md §3): its creator's, or for a popup,
    * its opener's; a transfer moves it.
    */
@@ -465,6 +470,8 @@ export interface PageEntry {
    * gesture holding `input`, the one state the fold doesn't write (CONCEPTS.md §5).
    */
   readonly inputState: Input.State
+  /** The numbers its snapshots prefix a frame document's refs with (`FrameRefs`). */
+  readonly frameRefs: FrameRefs
   /** Where its main frame last committed a new document, among the events the fold publishes. */
   readonly navigated: Events.Navigated
   readonly events: PageEvents
@@ -479,6 +486,18 @@ export interface PageEntry {
    * so a crashed opener stays readable.
    */
   opener: PageEntry | undefined
+}
+
+/**
+ * The numbers a page's snapshots prefix a frame document's refs with (`f2e3`): one for each document and engine
+ * table, given the first time a snapshot reaches it, kept while the document lives, and never given again in the
+ * page, so a ref names the same element in every snapshot and a navigated frame's old refs name nothing.
+ */
+export interface FrameRefs {
+  /** By `${document} ${generation}`. */
+  readonly numbers: Map<string, { readonly document: Target.DocumentId; readonly number: number }>
+  /** The last number given. */
+  last: number
 }
 
 /** A context's settings, from the options it was created with (`UserContext.Options`). */
