@@ -199,6 +199,11 @@ export interface PageEntry {
    */
   closeRequested: L1Target.PageClosed | undefined
   ended: boolean
+  /**
+   * One screenshot of the page at a time, since Chromium applies a capture's clip to the whole page: taken before its
+   * layout metrics, and once sent, held until the capture settles or the page's main document is replaced.
+   */
+  captureLock?: Semaphore.Semaphore | undefined
 }
 
 export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
@@ -319,15 +324,35 @@ export const dropPending = (state: State, key: string, targetClosed = false) => 
   state.pendingAttribution.delete(key)
 }
 
+/** A CORS preflight waiting for the request it precedes (`State.awaitingInitiator`). */
+export interface AwaitingInitiator {
+  readonly target: TargetEntry
+  /** The `Network` id of the request it precedes. */
+  readonly initiator: string
+  /** Its events that came meanwhile, its request event first, to apply in their order once that request comes. */
+  readonly events: Array<() => void>
+}
+
 export interface RequestEntry {
   readonly id: NetworkRequest.Id
-  readonly target: TargetEntry
+  /**
+   * The target whose session answers for the request's body: the one that sent it or, for a frame's document
+   * request, the target that owns the frame now (`handOver`): the out-of-process frame's own once it attaches, and
+   * the parent's again if it rejoins the parent's process. Events of the request on a session it moved from still
+   * find it until it ends (`RequestTable`).
+   */
+  target: TargetEntry
   readonly requestId: string
   redirects: number
   hop: NetworkRequest.HopId
   url: string
   readonly frame: FrameEntry | undefined
   readonly navigation: NavigationEntry | undefined
+  /**
+   * The dedicated worker that sent it, when its events come on its page's session instead: Chromium reports a
+   * worker's CORS preflight there.
+   */
+  readonly worker?: TargetEntry | undefined
   /** How its latest hop started, from its `Network.requestWillBeSent`, which a paused hop's snapshot reads. */
   cause?: Option.Option<NetworkRequest.Cause> | undefined
   /** Completes when the last hop finishes loading, or fails with the browser's error text. */
@@ -509,7 +534,7 @@ export interface State extends Kit.Ending {
   readonly realmsByContext: Map<string, RealmEntry>
   readonly realmsByUnique: Map<string, RealmEntry>
   readonly navigations: Map<string, NavigationEntry>
-  readonly requests: Map<string, RequestEntry>
+  readonly requests: RequestTable
   readonly hops: Map<NetworkRequest.HopId, RequestEntry>
   /** The requests whose response is held (`RequestEntry.held`), which `releaseHeld` reports when its wait ends. */
   readonly held: Set<RequestEntry>
@@ -517,8 +542,15 @@ export interface State extends Kit.Ending {
   readonly retire: (key: string) => void
   /** A Fetch pause preceding its Network request shares this hop record until the request arrives or ends. */
   readonly pendingAttribution: Map<string, Attribution>
+  /**
+   * CORS preflights whose request event came before that of the request they precede, by the preflight's request
+   * key, each until that request comes or the preflight's target ends.
+   */
+  readonly awaitingInitiator: Map<string, AwaitingInitiator>
   /** How many bodies each session is streaming, whose `Network.dataReceived` events are kept for them. */
   readonly streaming: Map<ProtocolClient.Session, number>
+  /** Commits a frame's document body stream waits for, by loader id, until the document commits or its request ends. */
+  readonly commits: Map<string, Deferred.Deferred<void>>
   /**
    * The pages whose response bodies a collection streams, and the contexts whose service and shared workers' it
    * does, whose `Network.dataReceived` events are counted (`streamOwner`).
@@ -600,7 +632,7 @@ export const make = (options: {
   readonly root: () => ProtocolClient.Session
   readonly release: (state: State, request: RequestEntry) => void
 }): State => {
-  const requests = new Map<string, RequestEntry>()
+  const requests = new RequestTable()
   const hops = new Map<NetworkRequest.HopId, RequestEntry>()
   const state: State = {
     handlers: options.handlers,
@@ -641,7 +673,9 @@ export const make = (options: {
       for (let hop = 0; hop <= request.redirects; hop++) hops.delete(state.ids.hop(request.id, hop))
     }),
     pendingAttribution: new Map(),
+    awaitingInitiator: new Map(),
     streaming: new Map(),
+    commits: new Map(),
     bodyStreams: new Set(),
     credentialsAttempted: new Map(),
     earlyHeaders: new Map(),
@@ -699,6 +733,57 @@ export const contextKey = (target: TargetEntry, contextId: number) => `${target.
 export const requestKey = (target: TargetEntry, requestId: string) => `${target.session.key ?? ""}|${requestId}`
 
 /**
+ * The adapter's requests by key (`requestKey`). A request moved to another session (`move`) keeps the keys it had
+ * as aliases, so an event of its on a session it left still finds it: Chromium can report a frame's document
+ * request on the parent's session after handing it to the frame's own, as a load the frame's removal aborted. An
+ * alias answers while the request is in the table under its key, and goes with it. Iterating the table visits each
+ * request once, under its key.
+ */
+export class RequestTable extends Map<string, RequestEntry> {
+  readonly #aliases = new Map<string, RequestEntry>()
+
+  override get(key: string): RequestEntry | undefined {
+    const own = super.get(key)
+    if (own !== undefined) return own
+    const aliased = this.#aliases.get(key)
+    if (aliased === undefined) return undefined
+    if (super.get(requestKey(aliased.target, aliased.requestId)) === aliased) return aliased
+    this.#aliases.delete(key)
+    return undefined
+  }
+
+  override has(key: string): boolean {
+    return this.get(key) !== undefined
+  }
+
+  /** Forgets a request by its key or an alias, with every alias it has. */
+  override delete(key: string): boolean {
+    const request = this.get(key)
+    if (request === undefined) return false
+    super.delete(requestKey(request.target, request.requestId))
+    for (const [alias, each] of this.#aliases) {
+      if (each === request) this.#aliases.delete(alias)
+    }
+    return true
+  }
+
+  override clear(): void {
+    super.clear()
+    this.#aliases.clear()
+  }
+
+  /** Moves a request to `target`'s session; the key it had stays an alias of it. */
+  move(request: RequestEntry, target: TargetEntry): void {
+    const from = requestKey(request.target, request.requestId)
+    super.delete(from)
+    request.target = target
+    super.set(requestKey(target, request.requestId), request)
+    this.#aliases.delete(requestKey(target, request.requestId))
+    this.#aliases.set(from, request)
+  }
+}
+
+/**
  * What a request's `Network` id is unique within for credentials: its page, whose own and whose dedicated
  * workers' requests share ids, or the target itself when it has none.
  */
@@ -721,6 +806,7 @@ export const requestInitiator = (
   request:
     | {
       readonly target?: TargetEntry | undefined
+      readonly worker?: TargetEntry | undefined
       readonly frame: FrameEntry | undefined
       readonly navigation: NavigationEntry | undefined
     }
@@ -730,7 +816,7 @@ export const requestInitiator = (
   if (request?.frame !== undefined) {
     return { _tag: "Document", navigable: request.frame.id, navigation: Option.fromUndefinedOr(request.navigation?.id) }
   }
-  const sentOn = request?.target ?? target
+  const sentOn = request?.worker ?? request?.target ?? target
   if (sentOn.realm !== undefined) {
     return {
       _tag: "Worker",
@@ -746,8 +832,9 @@ export const requestInitiator = (
 /**
  * The request a pause on `target` names by its `Network` id: the target's own; or, for a pause on a page's or
  * frame's session, one of its page's dedicated workers'. Chromium pauses a dedicated worker's request on its
- * page's session, under the worker's `Network` id. A pause on a worker resolves only on that worker. The first
- * worker found to have the id answers.
+ * page's session, under the worker's `Network` id, and reports a worker's CORS preflight there too, naming the
+ * worker's request it precedes. A pause on a worker resolves only on that worker. The first worker found to have
+ * the id answers.
  */
 export const requestOfPause = (state: State, target: TargetEntry, networkId: string): RequestEntry | undefined => {
   const own = state.requests.get(requestKey(target, networkId))

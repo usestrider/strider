@@ -504,6 +504,7 @@ export const connect = (
           )
         }),
       clearCookies: (context) => Effect.sync(() => void cookies.delete(context)),
+      permissionNames: (name) => [name],
       grantPermissions: () => Effect.void,
       resetPermissions: () => Effect.void,
       responseBody: () => Effect.succeed(new Uint8Array()),
