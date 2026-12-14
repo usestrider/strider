@@ -46,7 +46,6 @@ import * as NetworkRequest from "../NetworkRequest.ts"
 import type * as PageNavigation from "../PageNavigation.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import * as Target from "../Target.ts"
-import type * as Url from "../Url.ts"
 import * as Adapter from "./adapter.ts"
 import * as BrowserOwnedHeaders from "./browserOwnedHeaders.ts"
 import type * as ConsoleFormat from "./consoleFormat.ts"
@@ -723,7 +722,8 @@ export const stackFrames = (
 /** A frame of a stack to write as V8 does: one with no line or column, as stock WebKit gives some, writes none. */
 export interface V8Frame {
   readonly functionName: string
-  readonly url: Option.Option<Url.Url>
+  /** As the browser gives it, since a script's `sourceURL` may be any name, such as `app.js`. */
+  readonly url: Option.Option<string>
   readonly line?: number | undefined
   readonly column?: number | undefined
 }

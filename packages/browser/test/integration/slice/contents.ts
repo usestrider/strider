@@ -52,7 +52,8 @@ import {
   frameNameSource,
   fullySupports,
   status,
-  supports
+  supports,
+  thenableRejectionStack
 } from "./capabilities.ts"
 import { consoleCalls } from "./consoleCalls.ts"
 import { garbage } from "./garbage.ts"
@@ -2397,6 +2398,20 @@ export const contents = (
           )
         }).pipe(Effect.scoped), timeout)
 
+      it.effect("gives no frame of the library's in the stack of an Error a returned thenable rejects with", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const evaluate = yield* evaluator(page)
+          const fn = new Function(
+            "return function own() {\n  return { then(_, reject) { reject(late()) } }\n  function late() { return new Error(\"boom\") }\n}"
+          )() as () => never
+          const reason = (reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError).reason
+          assert.deepStrictEqual(
+            reason._tag === "EvaluationThrown" ? reason.exception.stack : undefined,
+            thenableRejectionStack[name]
+          )
+        }).pipe(Effect.scoped), timeout)
+
       it.effect("keeps the last page frame in a truncated stack when the evaluation shares its URL", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -2861,11 +2876,15 @@ register(function (self, n) {
               42
             )
             assert.strictEqual(String(number), `JSHandle(${number.realm} 42)`)
-            const text = yield* page.evaluateHandleInMainWorld(() => "hi")
+            const text = yield* page.evaluateHandleInMainWorld(() =>
+              "hi"
+            )
             assert.strictEqual(String(text), `JSHandle(${text.realm} "hi")`)
             const array = yield* page.evaluateHandleInMainWorld(() => [1, 2, 3])
             assert.strictEqual(String(array), `JSHandle(${array.realm} array)`)
-            const node = yield* page.evaluateHandleInMainWorld(() => document.querySelector("p"))
+            const node = yield* page.evaluateHandleInMainWorld(() =>
+              document.querySelector("p")
+            )
             assert.strictEqual(String(node), `JSHandle(${node.realm} node <p>)`)
             assert.strictEqual(String(secret), `JSHandle(${secret.realm} object)`)
             if (yield* isolatedRefused(page.locator("#x").evaluateHandle((element) => element))) return

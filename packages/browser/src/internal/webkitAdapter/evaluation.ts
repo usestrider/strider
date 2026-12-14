@@ -20,7 +20,6 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Groups from "../objectGroups.ts"
 import * as Operation from "../operation.ts"
-import * as Urls from "../urls.ts"
 import * as Utility from "../webkitUtility.ts"
 import {
   anchorGroup,
@@ -363,7 +362,12 @@ const ownFrames = (stack: string): ReadonlyArray<Kit.V8Frame> => {
     const place = /^(.*):(\d+):(\d+)$/.exec(at < 0 ? "" : line.slice(at + 1))
     return place === null
       ? { functionName, url: Option.none() }
-      : { functionName, url: Urls.reportedOption(place[1]!), line: Number(place[2]), column: Number(place[3]) }
+      : {
+        functionName,
+        url: place[1] === "" ? Option.none() : Option.some(place[1]!),
+        line: Number(place[2]),
+        column: Number(place[3])
+      }
   })
 }
 

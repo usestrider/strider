@@ -227,6 +227,13 @@ const evaluationUrl = `__strider_evaluation_${crypto.randomUUID().replaceAll("-"
 const ownUrl = <F extends { readonly url: string }>(frame: F): F =>
   frame.url === evaluationUrl || introduced.test(frame.url) ? { ...frame, url: "" } : frame
 
+/** The name `settle`'s code is given with a `sourceURL` comment, so its frames can be left out. */
+const settleUrl = `__strider_settle_${crypto.randomUUID().replaceAll("-", "")}__`
+
+/** A stack's frames without those of `settle`, the library's own code, each with its own URL. */
+const reportedFrames = (frames: ReadonlyArray<Script.StackFrame>): Array<Script.StackFrame> =>
+  frames.filter((frame) => frame.url !== settleUrl).map(ownUrl)
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Script.realmCreated, (params, { state }) => {
@@ -333,7 +340,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // BiDi's frames name no script. Firefox names code run by `eval` or `Function` by the script that ran it
       // (`https://example.com/ line 1 > eval`), which is not the code's own URL, and an evaluation's code by the
       // name Strider gave it
-      const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames.map(ownUrl), 0)
+      const stackTrace = Kit.stackFrames(reportedFrames(params.stackTrace?.callFrames ?? []), 0)
       const location = Kit.topLocation(stackTrace)
       const origin: L1Target.EventOrigin = navigable !== undefined
         ? { _tag: "Page", page: navigable.page.id }
@@ -377,7 +384,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const colon = primitive ? -1 : text.indexOf(": ")
         const name = colon > 0 ? text.slice(0, colon) : "Error"
         const message = primitive ? text.slice(uncaughtValue.length) : colon > 0 ? text.slice(colon + 2) : text
-        const frames = (params.stackTrace?.callFrames ?? []).map(ownUrl)
+        const frames = reportedFrames(params.stackTrace?.callFrames ?? [])
         const fact: Adapter.Fact = {
           _tag: "UncaughtException",
           realm: Option.fromUndefinedOr(realm?.id),
@@ -462,7 +469,8 @@ const settle = `(() => {
       return (async () => await { __proto__: null, then: (resolve, reject) => { super.then(resolve, reject) } })()
     }
   }).settle
-})()`
+})()
+/*# sourceURL=${settleUrl} */`
 
 export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.RealmId, call: Adapter.EvaluationCall) {
   const realm = yield* realmOf(state, id)
@@ -538,7 +546,7 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
         _tag: "Exception",
         text: details.text,
         exception: toRemote(state, details.exception, realm, false),
-        stack: frames.length === 0 ? Option.none() : Option.some(Kit.v8Stack(details.text, Kit.stackFrames(frames, 0)))
+        stack: frames.length === 0 ? Option.none() : Option.some(Kit.v8Stack(details.text, frames))
       }
     }
     if (owned && !keep && "handle" in reply.result && reply.result.handle !== undefined) {
@@ -578,13 +586,18 @@ const ownFrames = (
   call: Adapter.EvaluationCall,
   url: string,
   frames: ReadonlyArray<Script.StackFrame>
-): ReadonlyArray<Script.StackFrame> => {
+): ReadonlyArray<Kit.V8Frame> => {
   const last = frames.at(-1)
   // JavaScript ends a line at LF, CR, U+2028 or U+2029, and at CRLF once
   const callLine = call.functionDeclaration.split(/\r\n|[\n\r\u2028\u2029]/).length
   const own = last !== undefined && frames.length < stackLimit && last.functionName === "" && last.url === url &&
     last.lineNumber === callLine
-  return (own ? frames.slice(0, -1) : frames).map(ownUrl)
+  return reportedFrames(own ? frames.slice(0, -1) : frames).map((frame) => ({
+    functionName: frame.functionName,
+    url: frame.url === "" ? Option.none() : Option.some(frame.url),
+    line: frame.lineNumber + 1,
+    column: frame.columnNumber + 1
+  }))
 }
 
 /** A realm's handles go in one command (QUIRKS.md, Q132). */

@@ -5,6 +5,7 @@
 import { assert } from "@effect/vitest"
 import { Browser, type ConsoleMessage } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
+import * as Option from "effect/Option"
 
 /** A capability's status in the browser's table; a name the table lacks fails the test. */
 export const status = Effect.fnUntraced(function*(name: string) {
@@ -43,6 +44,16 @@ export const beforeUnloadMessage: Readonly<Record<string, string>> = {
   Chromium: "",
   "Chromium attached": "",
   Firefox: "This page is asking you to confirm that you want to leave — information you’ve entered may not be saved."
+}
+
+/**
+ * The stack of an Error made where a thenable an evaluation returned rejects. Firefox reports where the awaiting
+ * promise was rejected, which is the library's own code, and none of the function's frames.
+ */
+export const thenableRejectionStack: Readonly<Record<"Chromium" | "Firefox" | "WebKit", Option.Option<string>>> = {
+  Chromium: Option.some("Error: boom\n    at late (<anonymous>:3:28)\n    at Object.then (<anonymous>:2:37)"),
+  Firefox: Option.none(),
+  WebKit: Option.some("Error: boom\n    at late\n    at then")
 }
 
 /**
