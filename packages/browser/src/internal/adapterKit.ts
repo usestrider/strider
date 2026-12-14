@@ -41,6 +41,7 @@ import * as FiberSet from "effect/FiberSet"
 import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
+import * as Semaphore from "effect/Semaphore"
 import * as ConsoleMessage from "../ConsoleMessage.ts"
 import * as NetworkRequest from "../NetworkRequest.ts"
 import type * as PageNavigation from "../PageNavigation.ts"
@@ -298,7 +299,11 @@ export interface FactBuffer {
    * value.
    */
   readonly waitFor: <A>(check: () => A | undefined) => Effect.Effect<A>
-  /** Delivers the facts so far, wakes what they satisfy, and starts what `later` queued. */
+  /**
+   * Delivers the facts so far, wakes what they satisfy, and starts what `later` queued. Flushes deliver one at a
+   * time: one that overlaps another waits for it, so it returns once the facts the other took are delivered too.
+   * The sink must never flush.
+   */
   readonly flush: Effect.Effect<void>
   /** Runs `facts` in the worker after every event received so far, then flushes (`FoldControl.run`). */
   readonly run: (facts: () => void) => Effect.Effect<void>
@@ -341,18 +346,23 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
       }
       return { facts: out.splice(0, index) as Array<Adapter.Fact>, starts }
     }
-    const flush = Effect.suspend(() => {
+    // One flush delivers at a time, so a flush that overlaps another, as one an operation runs beside the worker's
+    // does, takes nothing and starts nothing until the facts before it are applied. What a flush wakes can flush in
+    // turn, so it wakes it once the next may deliver.
+    const delivering = Semaphore.makeUnsafe(1)
+    const deliver = delivering.withPermit(Effect.suspend(() => {
       const { facts, starts } = ready()
-      return Effect.forEach(facts, sink, { discard: true }).pipe(
-        Effect.andThen(Effect.sync(() => {
-          for (const waiter of Array.from(waiters)) waiter()
-          const list = queued
-          queued = []
-          for (const effect of list) fork(Effect.ignore(effect))
-          for (const effect of starts) fork(Effect.ignore(effect))
-        }))
-      )
-    })
+      return Effect.as(Effect.forEach(facts, sink, { discard: true }), starts)
+    }))
+    // Facts a flush took are in no other, so it delivers them all, and starts what waits on them, even if its caller
+    // is interrupted
+    const flush = Effect.uninterruptible(Effect.map(deliver, (starts) => {
+      for (const waiter of Array.from(waiters)) waiter()
+      const list = queued
+      queued = []
+      for (const effect of list) fork(Effect.ignore(effect))
+      for (const effect of starts) fork(Effect.ignore(effect))
+    }))
     return {
       emit,
       emitFrom: (realm, fact) => {
