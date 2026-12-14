@@ -36,7 +36,7 @@ and stock WebKit, and every member the API declares is built. One declared befor
     Chrome for Testing and Firefox builds in `test/integration/browsers.macos.json`, verifies their SHA-256 hashes,
     and runs their adapter and slice suites with exact version checks. Install Homebrew `openssl@3` first.
     `STRIDER_INTEGRATION_JOB=firefox` runs Firefox's files alone, and `chromium` all the others
-    (`vitest.integration.macos.config.ts`); unset, both browsers' run.
+    (`vitest.integration.macos.config.ts`); unset or empty, both browsers' run.
     WebKitGTK, Xvfb, Linux host settings and the other integration suites remain Linux-only. macOS traffic
     recording is refused; its fonts and display come from the host, not Nix.
     `scripts/integration-macos.md` describes the entry point and its CI job.

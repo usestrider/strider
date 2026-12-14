@@ -14,8 +14,8 @@ pnpm test:integration:macos --no-file-parallelism
 
 ## Jobs
 
-`STRIDER_INTEGRATION_JOB` selects one browser's files (`vitest.integration.macos.config.ts`). Unset, both browsers'
-files run, as above; any value but these two is refused, including Linux's `webkit` and `other`.
+`STRIDER_INTEGRATION_JOB` selects one browser's files (`vitest.integration.macos.config.ts`). Unset or
+empty, both browsers' files run, as above; any other value but these two is refused, including Linux's `webkit` and `other`.
 
 ```sh
 STRIDER_INTEGRATION_JOB=firefox pnpm test:integration:macos --no-file-parallelism
@@ -134,7 +134,7 @@ isolated browser's renderer list and its header time falls within that interval 
 match the header's one-second precision). `verification.state` is `verified`, `missing` or `not-observed`;
 `nativeReports` separately states whether any native files were retained. A successful suite with unverified
 capture fails the collector step after writing metadata, except with `STRIDER_INTEGRATION_JOB=firefox`, which doesn't
-run that case and so stays `not-observed`; `job` names the selection (`all` when unset). An already failing suite
+run that case and so stays `not-observed`; `job` names the selection (`all` when unset or empty). An already failing suite
 keeps its result and the
 explicit verification status. No extra crash, browser retry, polling or delay is introduced.
 

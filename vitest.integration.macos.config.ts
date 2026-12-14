@@ -5,7 +5,7 @@
  * `STRIDER_INTEGRATION_JOB` runs the files of one browser's job: `firefox`, the files whose names start with the
  * browser's, or `chromium`, every other file. Two of those name no browser: `AttachedUploads.slice.test.ts`, which
  * drives Chromium, and `StallProbe.test.ts`, which tests the probe of Chromium's launches and drives no browser.
- * Unset, both browsers' files run.
+ * Unset or empty, both browsers' files run.
  */
 import * as path from "node:path"
 import { defineConfig, type ViteUserConfig } from "vitest/config"
