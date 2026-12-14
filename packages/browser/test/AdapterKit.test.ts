@@ -232,6 +232,27 @@ describe("AdapterKit", () => {
         assert.deepStrictEqual(seen, ["PageReady", "PageInitializationFailed", "afterDelivery"])
       }).pipe(Effect.scoped))
 
+    it.effect("honors a caller's deadline while its flush waits for another delivery", () =>
+      Effect.gen(function*() {
+        const entered = yield* Deferred.make<void>()
+        const resume = yield* Deferred.make<void>()
+        const buffer = yield* Kit.makeFactBuffer(() =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(resume)))
+        )
+        buffer.emit({ _tag: "PageReady", page: Kit.makeIds().navigable() })
+        const first = yield* Effect.forkChild(buffer.flush)
+        yield* Deferred.await(entered)
+        const waiting = yield* Effect.forkChild(buffer.flush.pipe(Effect.timeoutOption("1 second")), {
+          startImmediately: true
+        })
+        yield* TestClock.adjust("1 second")
+        const atDeadline = waiting.pollUnsafe()
+        yield* Deferred.succeed(resume, undefined)
+        yield* Fiber.join(first)
+        yield* Fiber.join(waiting)
+        assert.deepStrictEqual(atDeadline, Exit.succeed(Option.none()))
+      }))
+
     it.effect("wakes a wait after the flush that satisfies it, with what it found", () =>
       Effect.gen(function*() {
         const { buffer, facts } = yield* recording()
