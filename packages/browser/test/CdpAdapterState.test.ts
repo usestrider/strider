@@ -356,7 +356,8 @@ describe("CdpAdapter headers of a document response", () => {
   // A document response awaiting ExtraInfo, with its commit left to the caller.
   const pendingDocument = Effect.fnUntraced(function*(
     child = false,
-    headers: Record<string, string> = { "content-type": "text/html" }
+    headers: Record<string, string> = { "content-type": "text/html" },
+    beforeResponse?: (state: State.State, target: State.TargetEntry) => void
   ) {
     const { facts, page, state, target: parentTarget } = yield* withPage()
     const frameId = child ? "C1" : "T1"
@@ -388,6 +389,7 @@ describe("CdpAdapter headers of a document response", () => {
       initiator: { type: "other" },
       type: "Document"
     })
+    beforeResponse?.(state, target)
     apply("Network.responseReceived", {
       ...landed,
       frameId,
@@ -565,6 +567,17 @@ describe("CdpAdapter headers of a document response", () => {
       }).pipe(Effect.scoped))
   }
 
+  it.effect("finishes a document whose session lost events before its response was held", () =>
+    Effect.gen(function*() {
+      const { apply, commit, facts, state } = yield* pendingDocument(true, undefined, (state, target) => {
+        Targets.lost(state, target.session)
+      })
+      commit()
+      apply("Network.loadingFinished", finished)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), reported)
+    }).pipe(Effect.scoped))
+
   // Chromium sends a frame's ExtraInfo to the session the frame has then, and drops it when that session hasn't
   // enabled `Network` yet
   for (const first of ["commit", "load"] as const) {
@@ -586,33 +599,50 @@ describe("CdpAdapter headers of a document response", () => {
       }).pipe(Effect.scoped))
   }
 
+  const redirectedDocument = Effect.fnUntraced(function*() {
+    const { facts, state, target } = yield* withPage()
+    const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
+    const apply = (method: string, params: unknown) => handlers.apply(method, params, { state, target, received: 0 })
+    const document = { requestId: "L1", documentURL: url, initiator: { type: "other" }, type: "Document" }
+    apply("Page.frameStartedNavigating", {
+      frameId: "T1",
+      url,
+      loaderId: "L1",
+      navigationType: "differentDocument"
+    })
+    apply("Network.requestWillBeSent", { ...sent(`${origin}/redirect`), ...document })
+    const redirect = () => apply("Network.requestWillBeSent", { ...sent(url, { location: "/cookie" }), ...document })
+    const respond = (status = 200) =>
+      apply("Network.responseReceived", {
+        ...landed,
+        requestId: "L1",
+        type: "Document",
+        response: { ...landed.response, url, status, statusText: status === 200 ? "OK" : "Found" }
+      })
+    const commit = () =>
+      Tree.commit(
+        state,
+        state.frames.get("T1")!,
+        { loaderId: "L1", url, origin },
+        () => ({ _tag: "InitialBlank" }),
+        state.navigations.get("L1"),
+        "test commit"
+      )
+    const extraResponse = (status: number, headers: Record<string, string>) =>
+      apply("Network.responseReceivedExtraInfo", { ...received(status, headers), requestId: "L1" })
+    const finish = () => apply("Network.loadingFinished", finished)
+    return { apply, commit, extraResponse, facts, finish, redirect, respond, state }
+  })
+
   // Chromium says a redirect it serves from a prefetch has ExtraInfo, which came for the prefetch's own request. When
   // the next hop isn't served from it, as once that site's cookies changed, the hop's own is the first to come
   for (const first of ["ExtraInfo", "load"] as const) {
     it.effect(`reports a document response after a prefetched redirect at its load's end, the ${first} first`, () =>
       Effect.gen(function*() {
-        const { facts, state, target } = yield* withPage()
-        const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
-        const apply = (method: string, params: unknown) =>
-          handlers.apply(method, params, { state, target, received: 0 })
-        const document = { requestId: "L1", documentURL: url, initiator: { type: "other" }, type: "Document" }
-        apply("Page.frameStartedNavigating", {
-          frameId: "T1",
-          url,
-          loaderId: "L1",
-          navigationType: "differentDocument"
-        })
-        apply("Network.requestWillBeSent", { ...sent(`${origin}/redirect`), ...document })
-        apply("Network.requestWillBeSent", { ...sent(url, { location: "/cookie" }), ...document })
-        apply("Network.responseReceived", { ...landed, requestId: "L1", type: "Document" })
-        Tree.commit(
-          state,
-          state.frames.get("T1")!,
-          { loaderId: "L1", url, origin },
-          () => ({ _tag: "InitialBlank" }),
-          state.navigations.get("L1"),
-          "test commit"
-        )
+        const { apply, commit, facts, redirect, respond, state } = yield* redirectedDocument()
+        redirect()
+        respond()
+        commit()
         const extra = () => {
           apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "L1" })
           apply("Network.responseReceivedExtraInfo", { ...received(200, {}), requestId: "L1" })
@@ -626,6 +656,33 @@ describe("CdpAdapter headers of a document response", () => {
         assert.strictEqual(state.held.size, 0)
       }).pipe(Effect.scoped))
   }
+
+  it.effect("reports a terminal 302 with no Location after a prefetched 302 redirect", () =>
+    Effect.gen(function*() {
+      const { commit, extraResponse, facts, finish, redirect, respond, state } = yield* redirectedDocument()
+      redirect()
+      extraResponse(302, { "content-type": "text/html", "set-cookie": "final=yes" })
+      respond(302)
+      commit()
+      finish()
+      state.buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true })
+      yield* state.buffer.flush
+      assert.include(tags(facts), "DocumentCommitted")
+      assert.strictEqual(facts.at(-1)?._tag, "UserContextAdded")
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps a document's late Set-Cookie after a response pause changed its redirect status", () =>
+    Effect.gen(function*() {
+      const { commit, extraResponse, facts, finish, redirect, respond, state } = yield* redirectedDocument()
+      extraResponse(304, { etag: "\"redirect\"" })
+      redirect()
+      respond()
+      commit()
+      finish()
+      extraResponse(200, { "set-cookie": "final=yes" })
+      yield* state.buffer.flush
+      assert.strictEqual(responses(facts).at(-1)?.headers["set-cookie"], "final=yes")
+    }).pipe(Effect.scoped))
 
   it.effect("releases a held document response when its iframe session ends", () =>
     Effect.gen(function*() {
