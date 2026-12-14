@@ -190,6 +190,31 @@ describe("session files", () => {
       fs.rmSync(temporary, { recursive: true, force: true })
     }
   }
+  it("keeps a variable-sourced endpoint's path out of a failed HTTP probe's diagnostic", () => {
+    const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "strider-files-"))
+    try {
+      const result = strider(
+        {
+          XDG_RUNTIME_DIR: temporary,
+          XDG_STATE_HOME: temporary,
+          no_proxy: "127.0.0.1",
+          REMOTE_BROWSER: "http://127.0.0.1:1/private-route"
+        },
+        "start",
+        "--name",
+        "remote",
+        "--attach-env",
+        "REMOTE_BROWSER"
+      )
+      assert.isUndefined(result.error)
+      assert.notStrictEqual(result.status, 0)
+      assert.include(result.stderr, "Cannot detect attachment backend")
+      assert.notInclude(result.stderr, "private-route")
+    } finally {
+      fs.rmSync(temporary, { recursive: true, force: true })
+    }
+  })
+
   const credentials = ["user-secret", "password-secret", "query-secret", "fragment-secret"]
   const attachCases = [
     {
