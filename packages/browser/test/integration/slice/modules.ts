@@ -705,7 +705,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           const child = fixtureUrl(origin, `<script>console.log("from the frame")</script>`)
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             const logged = yield* ConsoleMessage.next(page, { text: "from the frame" })
             yield* page.evaluateInMainWorld((src: string) =>
               new Promise<void>((resolve) => {
