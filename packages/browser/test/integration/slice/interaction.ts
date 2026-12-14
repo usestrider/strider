@@ -58,13 +58,12 @@ const fixture = Effect.fnUntraced(function*(html: (origin: string) => string) {
 })
 
 /**
- * Whether a fill into a target that can't take text fails as inserting nothing: where Strider dispatches the
- * `beforeinput` and then runs the editing command, which answers so (Firefox). CDP's command answers nothing, and
- * stock WebKit's editing command answers that it inserted into such a target.
+ * Whether a fill into a target that takes no text by the time of the insertion fails as inserting nothing: where
+ * Strider runs the page's editing command, which answers so (Firefox and stock WebKit). CDP's command answers nothing.
  */
 const failsUninserted = (locator: Locator.Locator) => {
   assert(locator instanceof LocatorImpl)
-  return locator.owner.runtime.model.adapter.textInsertion === "beforeInputAndEditingCommand"
+  return locator.owner.runtime.model.adapter.textInsertion !== "native"
 }
 
 /** The failure of an input action whose target didn't keep the focus, before anything was sent. */
@@ -3341,8 +3340,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   }
                   if (!editable && kind === "contenteditable off") {
                     // The element is no longer focusable: Chromium has moved the focus off it before the check,
-                    // and Firefox only at its next rendering update, after which its editing command answers
-                    // that it inserted nothing
+                    // and Firefox and stock WebKit haven't, whose editing command then answers that it inserted
+                    // nothing
                     assert(
                       result._tag === "Failure" &&
                         (failsUninserted(field) ? isUninserted(result.failure) : isFocusMiss(result.failure)),
