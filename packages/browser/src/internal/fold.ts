@@ -108,7 +108,7 @@ export interface Fold {
   readonly configure: (context: Model.ContextEntry, settings: Model.ContextSettings) => Effect.Effect<void>
   readonly observeStorageSources: (
     context: Model.ContextEntry,
-    observe: (origins: ReadonlyArray<string>, cookieOnly?: boolean) => void
+    observe: (origins: ReadonlyArray<string>, cookieOnly?: boolean, page?: Model.PageEntry) => void
   ) => Effect.Effect<void, never, Scope.Scope>
   readonly navigation: (id: PageNavigation.Id) => Effect.Effect<Model.NavigationEntry>
   readonly forget: (id: PageNavigation.Id) => Effect.Effect<void>
@@ -127,6 +127,11 @@ export interface Fold {
   readonly stayed: (page: Model.PageEntry) => Effect.Effect<void>
   /** The page's open prompt, which nothing will decide: operations on the page fail with `PromptBlocking`. */
   readonly undecided: (page: Model.PageEntry, prompt: Model.PromptEvent) => Effect.Effect<void>
+  /**
+   * Records on a hop the request as a route's changes sent it, once the browser took them; on a hop whose request
+   * event hasn't come yet, the hop the event makes.
+   */
+  readonly continued: (hop: NetworkRequest.HopId, request: Model.ContinuedRequest) => Effect.Effect<void>
   /** Publishes a decision a policy or the default made, on the page's and the context's channels. */
   readonly autoResolved: (owner: Model.Owner, event: Model.AutoResolutionEvent) => Effect.Effect<void>
   /** Publishes a handler's decision for a dialog, which the browser applied, on the page's channel. */
@@ -234,7 +239,12 @@ export const make = Effect.fnUntraced(function*(options: {
   // A page's navigations and its frames', from their start to their end: where they went, for the event
   const started = NetworkIndex.bounded<
     PageNavigation.Id,
-    { readonly page: Model.PageEntry; readonly frame: Target.NavigableId; readonly url: Url.Url }
+    {
+      readonly navigation: PageNavigation.Id
+      readonly page: Model.PageEntry
+      readonly frame: Target.NavigableId
+      readonly url: Url.Url
+    }
   >(maxNavigations)
   const navigationHops = new Set<NetworkRequest.HopId>()
   const responses = NetworkIndex.bounded<NetworkRequest.HopId, NetworkResponse.NetworkResponse>(maxResponses)
@@ -243,9 +253,13 @@ export const make = Effect.fnUntraced(function*(options: {
     if (Option.isSome(hop.context)) hop.context.value.sizes?.delete(hop.request.hop)
     Deferred.doneUnsafe(hop.sentKnown, Effect.void)
   })
+  // The requests routes changed before their request event came, which the event's hop takes, bounded as the hops are
+  const continuedEarly = new Map<NetworkRequest.HopId, Model.ContinuedRequest>()
   // Hops the adapter named before their request event, until the event comes or the adapter withdraws them
   const issued = new Map<NetworkRequest.HopId, Deferred.Deferred<Model.IssuedHop>>()
   const settleIssued = (hop: NetworkRequest.HopId, settled: Model.IssuedHop) => {
+    // Its request event has made its hop, which took any early record, or won't come
+    continuedEarly.delete(hop)
     const waiting = issued.get(hop)
     if (waiting === undefined) return
     issued.delete(hop)
@@ -349,7 +363,11 @@ export const make = Effect.fnUntraced(function*(options: {
       return Deferred.succeed(entry.ended, reason)
     })
 
-  /** Removes a frame and the frames inside it, and ends their documents. */
+  /**
+   * Removes a frame and the frames inside it, and ends their documents and their open navigations: a browser can
+   * report a removed frame's navigation as failed after the removal, or never, so each ends here, once, with the
+   * frame's removal.
+   */
   const removeFrame = Effect.fnUntraced(function*(page: Model.PageEntry, id: Target.NavigableId) {
     const list = (yield* page.state.get).frames
     const gone = new Set([id])
@@ -376,6 +394,22 @@ export const make = Effect.fnUntraced(function*(options: {
     }
     for (const frame of list) {
       if (gone.has(frame.id)) publishLifecycle(page, { _tag: "FrameRemoved", page: page.id, frame: frame.id })
+    }
+    for (const start of started.values()) {
+      if (start.page !== page || !gone.has(start.frame)) continue
+      started.delete(start.navigation)
+      publish(
+        ownerOfPage(Option.some(page)),
+        {
+          navigation: start.navigation,
+          page: page.id,
+          frame: start.frame,
+          url: start.url,
+          outcome: { _tag: "FrameRemoved" }
+        },
+        (events) => events.navigation,
+        (events) => events.navigation
+      )
     }
     yield* update(page.state, (state) => ({ ...state, frames: state.frames.filter((frame) => !gone.has(frame.id)) }))
     for (const document of Array.from(documents.values())) {
@@ -424,7 +458,7 @@ export const make = Effect.fnUntraced(function*(options: {
       if (url !== null) {
         if (url.protocol === "ws:") url.protocol = "http:"
         else if (url.protocol === "wss:") url.protocol = "https:"
-        if (url.protocol === "http:" || url.protocol === "https:") listener.observe([url.origin], true)
+        if (url.protocol === "http:" || url.protocol === "https:") listener.observe([url.origin], true, page)
       }
     }
     const connection: Model.ConnectionEntry = {
@@ -701,6 +735,15 @@ export const make = Effect.fnUntraced(function*(options: {
       : nobody
   }
 
+  /**
+   * Where a kept hop's events belong now: its initiator's owner, or for an unattributed request, the context its
+   * request event named, which nothing later changes.
+   */
+  const ownerOfHop = (hop: Model.HopEntry): Model.Owner =>
+    hop.request.initiator._tag === "Unattributed"
+      ? { page: Option.none(), context: hop.context }
+      : ownerOfRequest(hop.request)
+
   // ── Facts ──
 
   const fold = (fact: Adapter.Fact): Effect.Effect<void> =>
@@ -830,7 +873,8 @@ export const make = Effect.fnUntraced(function*(options: {
             id: fact.frame,
             parent: fact.parent,
             document: Option.none(),
-            url: Urls.reported("about:blank")
+            url: Urls.reported("about:blank"),
+            name: Option.none()
           }
           publishLifecycle(page.value, {
             _tag: "FrameAdded",
@@ -857,7 +901,12 @@ export const make = Effect.fnUntraced(function*(options: {
           // A page's navigations are its events, and its frames' too, each naming its navigable
           const page = pageOf(fact.navigable)
           if (Option.isSome(page)) {
-            started.set(fact.navigation, { page: page.value, frame: fact.navigable, url: fact.url })
+            started.set(fact.navigation, {
+              navigation: fact.navigation,
+              page: page.value,
+              frame: fact.navigable,
+              url: fact.url
+            })
           }
           return
         }
@@ -888,7 +937,7 @@ export const make = Effect.fnUntraced(function*(options: {
                 ...state,
                 frames: state.frames.map((frame) =>
                   frame.id === fact.navigable
-                    ? { ...frame, document: Option.some(fact.document), url: fact.url }
+                    ? { ...frame, document: Option.some(fact.document), url: fact.url, name: fact.name }
                     : frame
                 )
               }
@@ -1048,12 +1097,14 @@ export const make = Effect.fnUntraced(function*(options: {
           if (initiator._tag === "Document" && Option.isSome(initiator.navigation)) {
             navigationHops.add(fact.request.hop)
           }
-          const owner = ownerOfRequest(fact.request)
+          const owner = fact.request.initiator._tag === "Unattributed" && fact.context !== undefined
+            ? { page: Option.none(), context: Option.fromNullishOr(contexts.get(fact.context)) }
+            : ownerOfRequest(fact.request)
           if (Option.isSome(owner.context)) {
             const listener = owner.context.value.storageSources
             if (listener !== undefined) {
               const url = URL.parse(fact.request.url)
-              if (url !== null) listener.observe([url.origin], true)
+              if (url !== null) listener.observe([url.origin], true, Option.getOrUndefined(owner.page))
             }
           }
           hops.keep(fact.request.hop, {
@@ -1061,13 +1112,15 @@ export const make = Effect.fnUntraced(function*(options: {
             state: yield* cell<Model.HopState>({
               response: Option.none(),
               sent: Option.none(),
-              received: Option.none()
+              received: Option.none(),
+              continued: Option.fromUndefinedOr(continuedEarly.get(fact.request.hop))
             }),
             sentKnown: Deferred.makeUnsafe<void>(),
             end: Deferred.makeUnsafe<Model.HopEnd>(),
             page: owner.page,
             context: owner.context
           })
+          continuedEarly.delete(fact.request.hop)
           publish(owner, fact.request, (events) => events.request, (events) => events.request)
           const kept = hops.get(fact.request.hop)
           if (Option.isSome(kept)) settleIssued(fact.request.hop, { _tag: "Reported", hop: kept.value })
@@ -1090,7 +1143,7 @@ export const make = Effect.fnUntraced(function*(options: {
           const found = hops.get(fact.hop)
           if (Option.isSome(found) && Option.isSome(found.value.context)) {
             const context = found.value.context.value
-            const current = ownerOfRequest(found.value.request)
+            const current = ownerOfHop(found.value)
             if (
               Option.getOrUndefined(current.context) !== context ||
               Option.getOrUndefined(current.page) !== Option.getOrUndefined(found.value.page)
@@ -1108,7 +1161,7 @@ export const make = Effect.fnUntraced(function*(options: {
           const found = hops.get(fact.hop)
           if (Option.isSome(found) && Option.isSome(found.value.context)) {
             const context = found.value.context.value
-            const current = ownerOfRequest(found.value.request)
+            const current = ownerOfHop(found.value)
             if (
               Option.getOrUndefined(current.context) !== context ||
               Option.getOrUndefined(current.page) !== Option.getOrUndefined(found.value.page)
@@ -1139,10 +1192,10 @@ export const make = Effect.fnUntraced(function*(options: {
           const hop = hops.get(fact.hop)
           if (Option.isNone(hop)) return
           if (fact.phase === "request") {
-            yield* update(hop.value.state, (state) => ({ ...state, sent: Option.some(fact.headers) }))
+            yield* update(hop.value.state, (state) => ({ ...state, sent: Option.some(fact.fields) }))
             Deferred.doneUnsafe(hop.value.sentKnown, Effect.void)
           } else {
-            yield* update(hop.value.state, (state) => ({ ...state, received: Option.some(fact.headers) }))
+            yield* update(hop.value.state, (state) => ({ ...state, received: Option.some(fact.fields) }))
           }
           return
         }
@@ -1151,6 +1204,8 @@ export const make = Effect.fnUntraced(function*(options: {
             _tag: "Finished",
             transferBytes: fact.transferBytes,
             bodyBytes: fact.bodyBytes,
+            requestHeadersBytes: fact.requestHeadersBytes,
+            responseHeadersBytes: fact.responseHeadersBytes,
             at: fact.at,
             httpVersion: Option.fromUndefinedOr(fact.httpVersion),
             serverAddress: Option.fromUndefinedOr(fact.serverAddress),
@@ -1159,7 +1214,14 @@ export const make = Effect.fnUntraced(function*(options: {
           return
         }
         case "RequestFailed": {
-          endHop(fact.hop, { _tag: "Failed", error: fact.error, canceled: fact.canceled, at: fact.at })
+          endHop(fact.hop, {
+            _tag: "Failed",
+            error: fact.error,
+            requestHeadersBytes: fact.requestHeadersBytes,
+            responseHeadersBytes: fact.responseHeadersBytes,
+            canceled: fact.canceled,
+            at: fact.at
+          })
           return
         }
         case "ConsoleMessage": {
@@ -1359,6 +1421,8 @@ export const make = Effect.fnUntraced(function*(options: {
         Effect.succeed({
           _tag: "Failed",
           error: "connection lost",
+          requestHeadersBytes: Option.none(),
+          responseHeadersBytes: Option.none(),
           connectionLost: true,
           canceled: false,
           at: Adapter.now()
@@ -1392,20 +1456,23 @@ export const make = Effect.fnUntraced(function*(options: {
       chain.unshift(origin)
       current = parent
     }
-    listener.observe(chain)
+    listener.observe(chain, false, page)
   }
 
   const self: Fold = {
     sink: (fact) => apply(fold(fact)),
-    observeStorageSources: (context, observe) =>
-      scoped(
+    observeStorageSources: (context, observe) => {
+      const observer: Model.StorageSourceObserver = { observe, origins: new Map() }
+      return scoped(
         Effect.sync(() => {
-          context.storageSources = { observe, origins: new Map() }
+          context.storageSources = observer
         }),
+        // One that replaced it stays
         Effect.sync(() => {
-          delete context.storageSources
+          if (context.storageSources === observer) delete context.storageSources
         })
-      ),
+      )
+    },
     obligations,
     pages: pageList,
     contexts: contextList,
@@ -1445,6 +1512,16 @@ export const make = Effect.fnUntraced(function*(options: {
         Option.isSome(open.prompt) && open.prompt.value.id === prompt.prompt
           ? { ...open, undecided: Option.some({ kind: prompt.kind, text: prompt.message }) }
           : open)),
+    continued: (hop, request) =>
+      apply(Effect.gen(function*() {
+        const found = hops.get(hop)
+        if (Option.isSome(found)) {
+          return yield* update(found.value.state, (state) => ({ ...state, continued: Option.some(request) }))
+        }
+        if (!issued.has(hop)) return
+        continuedEarly.set(hop, request)
+        if (continuedEarly.size > maxHops) continuedEarly.delete(continuedEarly.keys().next().value!)
+      })),
     autoResolved: (owner, event) =>
       apply(
         Effect.sync(() => publish(owner, event, (events) => events.autoResolution, (events) => events.autoResolution))

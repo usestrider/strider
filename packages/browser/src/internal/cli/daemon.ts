@@ -35,7 +35,7 @@ import * as Predicate from "effect/Predicate"
 import * as ChildProcess from "effect/process/ChildProcess"
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Queue from "effect/Queue"
-import * as Redacted from "effect/Redacted"
+import type * as Redacted from "effect/Redacted"
 import * as Result from "effect/Result"
 import * as RpcSerialization from "effect/rpc/RpcSerialization"
 import * as RpcServer from "effect/rpc/RpcServer"
@@ -50,6 +50,7 @@ import * as Chromium from "../../chromium/Chromium.ts"
 import * as CurrentSession from "../../cli/CurrentSession.ts"
 import * as Segment from "../../cli/Segment.ts"
 import type * as Deadline from "../../Deadline.ts"
+import * as Diagnostics from "../../Diagnostics.ts"
 import * as Firefox from "../../firefox/Firefox.ts"
 import * as Ledger from "../../Ledger.ts"
 import * as Operation from "../../Operation.ts"
@@ -58,9 +59,11 @@ import type * as SocketConnector from "../../protocol/SocketConnector.ts"
 import * as StorageState from "../../StorageState.ts"
 import type * as UserContext from "../../UserContext.ts"
 import * as WebKit from "../../webkit/WebKit.ts"
+import * as EndpointUrl from "../endpointUrl.ts"
 import * as Handles from "../handles.ts"
 import * as OperationImpl from "../operation.ts"
 import * as ProxyHttpClient from "../proxyHttpClient.ts"
+import * as Redaction from "../redaction.ts"
 import * as Secrets from "../secrets.ts"
 import * as Serialization from "../serialization.ts"
 import * as StorageStates from "../storageState.ts"
@@ -876,7 +879,7 @@ ${expressionSource}
             }
             yield* writeStateFile(savedState, snapshot)
           }
-          const { placeholders, text } = ExportTest.render({
+          const { endpointVariable, placeholders, text } = ExportTest.render({
             name: getDaemon().name,
             browser: getDaemon().browser,
             viewport: getDaemon().viewport,
@@ -891,6 +894,11 @@ ${expressionSource}
           const commands = getDaemon().recorder.steps.filter((step) => step._tag !== "Popup" && step._tag !== "Listed")
           yield* Console.log(`wrote ${commands.length} steps to ${resolved}`)
           for (const placeholder of placeholders) yield* Console.log(`  a placeholder for ${placeholder}`)
+          if (endpointVariable !== undefined) {
+            yield* Console.log(
+              `  set ${endpointVariable} to the attached browser's endpoint, which may hold a credential`
+            )
+          }
         })).pipe(Command.withDescription("Write the recorded session as a TypeScript test"))
     ])
   )
@@ -1152,7 +1160,10 @@ const exportState = Effect.fnUntraced(function*(
       ? daemon.context.exportStorageState
       : Effect.flatMap(
         source.control,
-        (controlled) => StorageStates.exportState(Handles.target(controlled).behind.runtime, controlled.id, hosts)
+        (controlled) => {
+          const { entry, runtime } = Handles.context(controlled)
+          return StorageStates.exportState(runtime, controlled, entry, { hosts })
+        }
       )
   ).pipe(Effect.mapError(ToolkitImpl.toFailure))
   const empty = state.cookies.length === 0 && state.origins.length === 0
@@ -1499,12 +1510,13 @@ const protocolTelling = (written: (request: Request) => void, disconnected: (cli
 /**
  * A WebDriver BiDi endpoint as the session connects to it: Firefox's remote agent answers at `/session`, which an
  * endpoint with no path leaves out, so it's added, as `Firefox.layerConnect` adds it; any other is taken as given.
+ * One it's added to comes with the endpoint supplied, from which `export test` decides whether the file can hold it.
  */
-const bidiEndpoint = (endpoint: string): string => {
+const bidiEndpoint = (endpoint: string): { readonly endpoint: string; readonly supplied?: string } => {
   const url = URL.parse(endpoint)
   return url !== null && /^wss?:$/.test(url.protocol) && (url.pathname === "" || url.pathname === "/")
-    ? new URL("/session", url).href
-    : endpoint
+    ? { endpoint: EndpointUrl.under(url, "session").href, supplied: endpoint }
+    : { endpoint }
 }
 
 /** What a launched session adds to its browser's command line and window: only what the flags gave. */
@@ -1548,7 +1560,7 @@ export const browserOf = (flags: {
     ...Option.toArray(Option.map(flags.attach, (endpoint) =>
       /^https?:|\/devtools\//.test(endpoint)
         ? { _tag: "Attach", backend: "chromium", endpoint } as const
-        : { _tag: "Attach", backend: "bidi", endpoint: bidiEndpoint(endpoint) } as const))
+        : { _tag: "Attach", backend: "bidi", ...bidiEndpoint(endpoint) } as const))
   ]
   if (given.length !== 1) {
     return Effect.fail(
@@ -1606,7 +1618,8 @@ const layerOf = (
   }
   switch (browser.backend) {
     case "chromium":
-      return Chromium.layer(options)
+      // The session keeps Chromium's first tab, which `tabs` lists, unless its arguments remove the window
+      return Chromium.layer({ ...options, startupWindow: browser.args?.includes("--no-startup-window") !== true })
     case "firefox":
       return Firefox.layer(options)
     case "webkit":
@@ -1827,7 +1840,7 @@ interface Prepared {
   readonly retain: (keep: boolean) => void
   readonly viewport: Viewport | undefined
   readonly browser: ExportTest.Browser
-  /** The probed socket for this startup only; the spec and exports keep the supplied endpoint. */
+  /** The probed socket for this startup only; a replay connects to the endpoint `browser` holds. */
   readonly connectionEndpoint: string | undefined
   readonly idle: Duration.Duration
   readonly paths: ReturnType<typeof Session.paths>
@@ -1863,9 +1876,10 @@ const serve = Effect.fnUntraced(
       Effect.mapError(failedWith)
     )
     const instance = Context.get(services, Browser.Browser)
-    // Every page of the session keeps rendering while another is in front, as a person's would: focus is
-    // emulated where the backend can, and Firefox opens new pages as windows (QUIRKS.md, Q19 and Q71)
-    const focus = ExportTest.focusFor(browser)
+    // The context takes the backend's own focus, as the exported test's does: emulated on Chromium, which opens its
+    // pages as tabs that keep rendering behind one another; the system's on Firefox, which opens them as windows,
+    // and on stock WebKit, whose emulation holds only where no window manager takes focus (QUIRKS.md, Q19 and Q71)
+    const focus = browser.backend === "chromium" ? "emulated" : "system"
     const capabilities = yield* instance.capabilities
     const reportsDownloads = capabilities.entries.every((entry) =>
       entry.name !== "downloads" || entry.status !== "unsupported"
@@ -1882,7 +1896,6 @@ const serve = Effect.fnUntraced(
     }
     const context = yield* (inspector ? instance.defaultContext.control : instance.newContext({
       ...Option.match(initial, { onNone: () => ({}), onSome: (storageState) => ({ storageState }) }),
-      focus,
       ...(viewport === undefined ? {} : { emulation: { viewport } }),
       // The session's own directory, which strider stop --keep keeps
       downloads: reportsDownloads ? { directory: paths.downloads } : undefined
@@ -1966,7 +1979,9 @@ const serve = Effect.fnUntraced(
         }
       }
     }).pipe(Effect.forkScoped)
-    const where = browser._tag === "Launch" ? `at ${browser.executablePath}` : `attached to ${browser.endpoint}`
+    const where = browser._tag === "Launch"
+      ? `at ${browser.executablePath}`
+      : `attached to ${Redaction.endpoint(browser.endpoint, yield* Diagnostics.CurrentPreset)}`
     const launched = launchSpec(browser)
     yield* ready(
       yield* Announce,

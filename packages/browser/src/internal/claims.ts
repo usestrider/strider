@@ -11,6 +11,7 @@ import * as PageClaim from "../experimental/Page.ts"
 import * as ContextClaim from "../experimental/UserContext.ts"
 import type * as Page from "../Page.ts"
 import * as Reason from "../Reason.ts"
+import type * as Target from "../Target.ts"
 import type * as UserContext from "../UserContext.ts"
 import * as Access from "./access.ts"
 import type * as Adapter from "./adapter.ts"
@@ -266,7 +267,7 @@ export const reclaimContext = Operation.fn("UserContext.reclaim")(
 
 const observe = Effect.fnUntraced(function*(
   claims: NonNullable<ReturnType<typeof Hooks.get>["runtime"]["model"]["adapter"]["claims"]>,
-  id: import("../Target.ts").NavigableId,
+  id: Target.NavigableId,
   operation: string,
   backend: string,
   milliseconds = 1000

@@ -175,7 +175,7 @@ describe("shop", () => {
   layer(browser, { excludeTestServices: true })((it) => {
     it.effect("shop", () =>
       Effect.scoped(Effect.gen(function*() {
-        const context = yield* Browser.newContext({ focus: "emulated" })
+        const context = yield* Browser.newContext()
         const main = yield* context.newPage
         yield* main.goto("https://shop.example.com", { waitUntil: "domContentLoaded" })
         yield* main.getByRole("button", { name: "Add to cart", exact: true }).click()
@@ -318,6 +318,16 @@ strider -s mine -p mail state save "$HOME/.local/state/strider/mail.state"
 
 ```
 saved 14 cookies and 1 origin for mail.example.com to /home/ada/.local/state/strider/mail.state, readable by you alone
+```
+
+[`export test`](#exporting-a-test) writes the endpoint into the test only when it's just an origin and a path. One with
+a username, a password, a `?`, or a `#` may hold a credential, such as a
+[hosted browser's](/docs/pages/attaching#a-hosted-browser) token, so the test reads it from a variable, which the
+command names. A token in the path isn't recognized, so check for one before you commit the test:
+
+```
+wrote 4 steps to /home/ada/shop/mail.test.ts
+  set BROWSER_WS_ENDPOINT to the attached browser's endpoint, which may hold a credential
 ```
 
 Stopping an attached session leaves the browser and its tabs running. An HTTP endpoint is looked up through the

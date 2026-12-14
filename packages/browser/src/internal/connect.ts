@@ -8,6 +8,9 @@
  * - **Stock WebKit** takes its inspector server's HTTP endpoint, whose list names a WebSocket per page.
  *
  * The headers go with the WebSocket handshake, and with Chromium's and WebKit's HTTP requests.
+ *
+ * An endpoint's userinfo and query can carry the credential that lets a program in, so errors show it, and any URL in
+ * the message of the error beneath them, as the diagnostics preset shows a URL.
  */
 import * as Effect from "effect/Effect"
 import * as HttpClient from "effect/http/HttpClient"
@@ -19,26 +22,41 @@ import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import type * as Socket from "effect/socket/Socket"
 import * as Browser from "../Browser.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as Transport from "../protocol/Transport.ts"
 import * as Reason from "../Reason.ts"
+import * as EndpointUrl from "./endpointUrl.ts"
 import * as Launch from "./launch.ts"
+import * as Redaction from "./redaction.ts"
 import * as Spans from "./spans.ts"
 import * as WebKitStockTransport from "./webkitStockTransport.ts"
 
 const invalid = (expected: string, hint: string) =>
   Launch.fail(new Reason.InvalidInput({ input: "endpoint", expected, hint }), "check the endpoint")
 
-const refused = (hint: string) => Launch.fail(new Browser.ConnectionFailed({ stage: "refused", hint }), "connect")
+/** The connection failed, with the URLs its hint names as the preset shows them. */
+const refused = (hint: string) =>
+  Effect.flatMap(
+    Diagnostics.CurrentPreset,
+    (preset) =>
+      Launch.fail(new Browser.ConnectionFailed({ stage: "refused", hint: Redaction.text(hint, preset) }), "connect")
+  )
 
-/** The endpoint, parsed, with its scheme one of `schemes`. */
+/**
+ * The endpoint, parsed, with its scheme one of `schemes`. Under `"strict"` an error repeats nothing of one that
+ * doesn't parse, and names a scheme only when `//` follows it: what's before the colon in `user:password@host` isn't
+ * one.
+ */
 const parse = (endpoint: string, schemes: ReadonlyArray<string>, expected: string) =>
-  Effect.suspend(() => {
+  Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
     const parsed = HttpUrl.fromString(endpoint)
-    if (Result.isFailure(parsed)) return invalid(expected, `${JSON.stringify(endpoint)} doesn't parse`)
+    if (Result.isFailure(parsed)) {
+      return invalid(expected, `${preset === "local" ? JSON.stringify(endpoint) : "the endpoint"} doesn't parse`)
+    }
     const url = parsed.success
-    return schemes.includes(url.protocol)
-      ? Effect.succeed(url)
-      : invalid(expected, `${url.protocol} isn't one of ${schemes.join(", ")}`)
+    if (schemes.includes(url.protocol)) return Effect.succeed(url)
+    const scheme = preset === "local" || Redaction.hasAuthority(url) ? url.protocol : "the scheme"
+    return invalid(expected, `${scheme} isn't one of ${schemes.join(", ")}`)
   })
 
 const plainHeaders = (headers: Browser.ConnectOptions["headers"]) =>
@@ -65,7 +83,8 @@ export const chromiumWebSocket = (
       "a Chromium browser's WebSocket URL (ws://…/devtools/browser/…) or its HTTP endpoint (http://host:port)"
     )
     if (url.protocol === "ws:" || url.protocol === "wss:") return url.href
-    const version = new URL("/json/version", url)
+    const version = EndpointUrl.under(url, "json/version")
+    const preset = yield* Diagnostics.CurrentPreset
     const answer = yield* Effect.flatMap(
       HttpClient.HttpClient,
       (client) =>
@@ -74,6 +93,7 @@ export const chromiumWebSocket = (
         )
     ).pipe(
       Effect.flatMap((response) => response.json),
+      EndpointUrl.requesting(preset),
       Effect.flatMap(Schema.decodeUnknownEffect(Version)),
       Effect.catch((error) => refused(`${version.href} named no browser WebSocket: ${error.message}`))
     )
@@ -84,7 +104,7 @@ export const chromiumWebSocket = (
 export const firefoxWebSocket = (endpoint: string) =>
   Effect.map(
     parse(endpoint, ["ws:", "wss:"], "Firefox's remote agent WebSocket, such as ws://127.0.0.1:9222"),
-    (url) => url.pathname === "/" || url.pathname === "" ? new URL("/session", url).href : url.href
+    (url) => url.pathname === "/" || url.pathname === "" ? EndpointUrl.under(url, "session").href : url.href
   )
 
 /** A BiDi endpoint, as given. */
