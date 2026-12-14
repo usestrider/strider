@@ -2110,6 +2110,132 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("refuses a built-in browser object by name, and a value too deep as too deep", () =>
+        Effect.gen(function*() {
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const evaluate = yield* evaluator(page)
+            const refusal = Effect.fnUntraced(function*(fn: () => unknown) {
+              const failure = reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError
+              assert.strictEqual(failure.reason._tag, "NotSerializable")
+              return failure.reason as { readonly path: string; readonly hint: string }
+            })
+            const url = yield* refusal(() => ({ url: new URL("https://example.com/") as unknown }))
+            assert.strictEqual(url.path, "result.url")
+            assert.include(url.hint, "Built-in browser objects")
+            const params = yield* refusal(() =>
+              new URLSearchParams("x=1") as unknown
+            )
+            assert.strictEqual(params.path, "result")
+            assert.include(params.hint, "Built-in browser objects")
+            const measure = yield* refusal(() => {
+              performance.mark("start")
+              performance.measure("measure", "start")
+              return performance.getEntriesByType("measure") as unknown
+            })
+            assert.strictEqual(measure.path, "result[0]")
+            assert.include(measure.hint, "Built-in browser objects")
+            const deep = yield* refusal(() => {
+              let value: unknown = { leaf: 1 }
+              for (let i = 0; i < 80; i++) {
+                value = { value }
+              }
+              return value
+            })
+            assert.include(deep.hint, "nested deeper")
+            // What a thenable settles to is refused as any other result is
+            const settled = yield* refusal(() => ({
+              // oxlint-disable-next-line unicorn/no-thenable -- tests awaiting a thenable
+              then(resolve: (value: unknown) => void) {
+                resolve({ url: new URL("https://example.com/") })
+              }
+            }))
+            assert.strictEqual(settled.path, "result.url")
+            assert.include(settled.hint, "Built-in browser objects")
+            const settledDeep = yield* refusal(() => ({
+              // oxlint-disable-next-line unicorn/no-thenable -- tests awaiting a thenable
+              then(resolve: (value: unknown) => void) {
+                let value: unknown = { leaf: 1 }
+                for (let i = 0; i < 80; i++) {
+                  value = { value }
+                }
+                resolve(value)
+              }
+            }))
+            assert.include(settledDeep.hint, "nested deeper")
+          }))
+        }), timeout)
+
+      it.effect("serializes a user event class as its data", () =>
+        Effect.gen(function*() {
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const plain = yield* page.evaluateInMainWorld(() => {
+              class UserEvents {
+                readonly count = 1
+                addEventListener() {}
+                removeEventListener() {}
+                dispatchEvent() {
+                  return true
+                }
+              }
+              return new UserEvents() as unknown
+            })
+            assert.deepStrictEqual(plain, { count: 1 })
+            const records = yield* page.evaluateInMainWorld(() => {
+              class Surface {
+                width = 640
+                height = 480
+                close() {}
+              }
+              return {
+                surface: new Surface(),
+                timing: {
+                  name: "render",
+                  entryType: "custom",
+                  startTime: 1,
+                  duration: 2,
+                  toJSON() {
+                    return {
+                      name: this.name,
+                      entryType: this.entryType,
+                      startTime: this.startTime,
+                      duration: this.duration
+                    }
+                  }
+                },
+                rect: {
+                  x: 0,
+                  y: 0,
+                  width: 10,
+                  height: 20,
+                  top: 0,
+                  right: 10,
+                  bottom: 20,
+                  left: 0,
+                  toJSON() {
+                    return {
+                      x: this.x,
+                      y: this.y,
+                      width: this.width,
+                      height: this.height,
+                      top: this.top,
+                      right: this.right,
+                      bottom: this.bottom,
+                      left: this.left
+                    }
+                  }
+                }
+              } as unknown
+            })
+            assert.deepStrictEqual(records, {
+              surface: { width: 640, height: 480 },
+              timing: { name: "render", entryType: "custom", startTime: 1, duration: 2 },
+              rect: { x: 0, y: 0, width: 10, height: 20, top: 0, right: 10, bottom: 20, left: 0 }
+            })
+          }))
+        }), timeout)
+
       it.effect("a handle inside an object argument crosses as itself", () =>
         Effect.gen(function*() {
           yield* Effect.scoped(Effect.gen(function*() {
@@ -2510,7 +2636,9 @@ export const contents = (
               )
             }
             assert.strictEqual(
-              yield* properties.get("thenable")!.evaluate((value) => typeof (value as { then: unknown }).then),
+              yield* properties.get("thenable")!.evaluate((value) =>
+                typeof (value as { then: unknown }).then
+              ),
               "function"
             )
             assert.deepStrictEqual(
@@ -2573,7 +2701,13 @@ export const contents = (
             const node = yield* page.evaluateHandleInMainWorld(() => document.querySelector("p"))
             assert.strictEqual(String(node), `JSHandle(${node.realm} node <p>)`)
             assert.strictEqual(String(secret), `JSHandle(${secret.realm} object)`)
-            if (yield* isolatedRefused(page.locator("#x").evaluateHandle((element) => element))) return
+            if (
+              yield* isolatedRefused(
+                page.locator("#x").evaluateHandle((element) => element)
+              )
+            ) {
+              return
+            }
             const handle = yield* page.locator("#x").evaluateHandle(
               (element, suffix: string) => ({ id: element.id + suffix, element }),
               "!"

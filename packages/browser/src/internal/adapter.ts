@@ -536,6 +536,7 @@ export type RemoteValue =
       | "typedarray"
       | "arraybuffer"
       | "window"
+      | "platformobject"
     readonly handle?: HandleId | undefined
   }
 
