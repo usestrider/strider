@@ -2302,6 +2302,7 @@ export const contents = (
             assert.strictEqual(
               yield* evaluate(() =>
                 ({
+                  // oxlint-disable-next-line unicorn/no-thenable -- tests awaiting a thenable
                   then(resolve: (value: number) => void) {
                     resolve(42)
                   }
@@ -2317,6 +2318,7 @@ export const contents = (
                 constructor(executor: (resolve: (value: T) => void, reject: (reason: unknown) => void) => void) {
                   this._promise = new Native(executor)
                 }
+                // oxlint-disable-next-line unicorn/no-thenable -- tests awaiting a thenable
                 then<R>(onFulfilled: (value: T) => R, onRejected?: (reason: unknown) => R) {
                   return this._promise.then(onFulfilled, onRejected)
                 }
@@ -2508,15 +2510,11 @@ export const contents = (
               )
             }
             assert.strictEqual(
-              yield* properties.get("thenable")!.evaluate((value) =>
-                typeof (value as { then: unknown }).then
-              ),
+              yield* properties.get("thenable")!.evaluate((value) => typeof (value as { then: unknown }).then),
               "function"
             )
             assert.deepStrictEqual(
-              yield* page.evaluateInMainWorld(() =>
-                (Reflect.get(window, "__counts") as () => [number, number])()
-              ),
+              yield* page.evaluateInMainWorld(() => (Reflect.get(window, "__counts") as () => [number, number])()),
               [1, 0]
             )
             const primitive = yield* page.evaluateHandleInMainWorld(() => 7)
