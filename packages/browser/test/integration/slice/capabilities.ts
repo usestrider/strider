@@ -36,6 +36,17 @@ export const consoleMethodReads: Readonly<
 }
 
 /**
+ * Whether a backend reports a request the browser blocks itself before sending it, such as a script the page's
+ * content security policy forbids or an HTTPS page's script over plain HTTP: Chromium reports it as failed, with the
+ * block's reason, while Firefox and stock WebKit send no network event for it, only a console message.
+ */
+export const reportsBlockedRequests: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: false,
+  WebKit: false
+}
+
+/**
  * The message each backend that names a dialog's kind reports for a `beforeunload` prompt, which is the browser's own
  * text and not the page's: Chromium reports none, and Firefox a fixed one.
  */

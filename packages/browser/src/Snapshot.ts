@@ -466,9 +466,14 @@ export interface Options {
    *
    * **Details**
    *
-   * By default the tree of the document in each visible iframe is read and placed under the iframe, with refs
-   * prefixed by the frame's place in the snapshot (`f1e3`). With `false`, no frame is read: each iframe is a node
-   * with its own ref and no children, so a snapshot of the page doesn't change when an embedded page does.
+   * By default the tree of the document in each visible iframe is read and placed under the iframe. Its refs start
+   * with `f` and a number (`f1e3`), which the page gives the iframe's document the first time a snapshot includes
+   * it. The document keeps its number in later snapshots, even when other iframes are added or removed, and the
+   * page never gives that number to another document: when the iframe navigates, its new document gets a new one.
+   * If Strider has to rebuild a document's refs, which makes the old ones stale, that document gets a new number too.
+   *
+   * With `false`, no frame is read: each iframe is a node with its own ref and no children, so a snapshot of the
+   * page doesn't change when an embedded page does.
    *
    * **Example** (The page without its iframes' content)
    *

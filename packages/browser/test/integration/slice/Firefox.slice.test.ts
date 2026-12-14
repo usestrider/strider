@@ -21,6 +21,7 @@ import { declarations } from "./declarations.ts"
 import { events } from "./events.ts"
 import { interaction } from "./interaction.ts"
 import { modules } from "./modules.ts"
+import { pendingNavigation } from "./pendingNavigation.ts"
 import { recordings } from "./recordings.ts"
 import { recycling } from "./recycledBrowser.ts"
 import { repeatedHeaders } from "./repeatedHeaders.ts"
@@ -98,3 +99,4 @@ serviceWorkers("Firefox", backend)
 serviceWorkerBlocking("Firefox", backend)
 baseUrl("Firefox", backend)
 childFrames("Firefox", backend)
+pendingNavigation("Firefox", backend)

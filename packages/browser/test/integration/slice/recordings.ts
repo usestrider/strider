@@ -19,7 +19,8 @@ import {
   NetworkRequestEnd,
   NetworkResponse,
   Operation,
-  type Page,
+  Page,
+  PageNavigation,
   Route,
   Trace
 } from "@usestrider/browser"
@@ -40,8 +41,9 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
 import { site } from "../adapter/harness.ts"
-import { fullySupports, keepsCutOffDocumentBody, status, supports } from "./capabilities.ts"
+import { fullySupports, keepsCutOffDocumentBody, reportsBlockedRequests, status, supports } from "./capabilities.ts"
 import { navigationFailure } from "./navigationFailure.ts"
+import { serve } from "./responseSecurity.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -154,6 +156,45 @@ interface HarEntry {
   readonly _incomplete?: boolean
 }
 
+/**
+ * Adds a script from `url` to the page, which the browser blocks before sending its request, and checks how the request
+ * ends: where the backend reports blocked requests, as failed, with `reason` on Chromium and some error text elsewhere;
+ * where it doesn't, the requests the page reported up to an unblocked `sentinel` it fetches after the script's `error`
+ * event don't include it.
+ */
+const blockedScript = Effect.fnUntraced(
+  function*(name: string, page: Page.Page, url: string, sentinel: string, reason: string) {
+    const ended = yield* NetworkRequestEnd.next(page, { url })
+    const requests = yield* NetworkRequest.stream(page)
+    const reported = yield* requests.pipe(
+      Stream.map((request) => request.url),
+      Stream.takeUntil((reported) => reported === sentinel),
+      Stream.runCollect,
+      Effect.forkChild
+    )
+    const outcome = yield* page.evaluateInMainWorld((src) =>
+      new Promise<string>((resolve) => {
+        const script = document.createElement("script")
+        script.src = src
+        script.onerror = () => resolve("error")
+        script.onload = () => resolve("load")
+        document.head.append(script)
+      }), url)
+    assert.strictEqual(outcome, "error")
+    yield* page.evaluateInMainWorld((sentinel) => void fetch(sentinel).catch(() => {}), sentinel)
+    const urls = Array.from(yield* Fiber.join(reported))
+    if (!reportsBlockedRequests[name as keyof typeof reportsBlockedRequests]) {
+      assert.notInclude(urls, url, `${url} isn't reported`)
+      return
+    }
+    assert.include(urls, url)
+    const end = yield* ended
+    assert(end._tag === "Failed", end._tag)
+    assert.isAbove(end.failure.errorText.length, 0)
+    if (name === "Chromium") assert.strictEqual(end.failure.errorText, reason)
+  }
+)
+
 export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} recordings`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
@@ -205,6 +246,55 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
           const failed = yield* blocked
           assert.strictEqual(failed._tag, "Failed")
           if (failed._tag === "Failed") assert.isAbove(failed.failure.errorText.length, 0)
+        })))
+
+      it.effect("reports a script the page's content security policy blocks as failed, with its reason", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const { origin } = yield* site
+          yield* page.goto(`${origin}/csp`)
+          yield* blockedScript(
+            name,
+            page,
+            `http://localhost:${new URL(origin).port}/script?js=1`,
+            `${origin}/json?after=blocked`,
+            "csp"
+          )
+        })))
+
+      if (name === "Chromium") {
+        it.effect("reports a CSP-blocked frame navigation with its reason", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const { origin } = yield* site
+            yield* page.goto(`${origin}/strict-csp`)
+            const url = `${origin}/child?blocked-navigation`
+            const navigation = yield* PageNavigation.next(page, { url, frames: "all" })
+            yield* page.evaluateInMainWorld((src) => {
+              const frame = document.createElement("iframe")
+              frame.src = src
+              document.body.append(frame)
+            }, url)
+            const error = yield* navigation.pipe(Effect.flip)
+            assert(Page.isPageError(error), String(error))
+            assert.deepInclude(error.reason, { _tag: "NavigationFailed", netError: "net::ERR_BLOCKED_BY_CSP" })
+          })))
+      }
+
+      it.effect("reports an HTTPS page's script over plain HTTP as failed, with its reason", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const served = yield* serve(true)
+          const context = yield* Browser.newContext({ acceptInsecureCerts: true })
+          const page = yield* context.newPage
+          yield* page.goto(`${served.origin}/`)
+          // Not loopback, which browsers count as secure; the block comes before the name would resolve
+          yield* blockedScript(
+            name,
+            page,
+            "http://mixed-content.invalid/script.js",
+            `${served.origin}/?after=blocked`,
+            "mixed-content"
+          )
         })))
 
       it.effect("reports request ends to a context subscription from a page opened after it", () =>
