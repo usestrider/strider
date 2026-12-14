@@ -572,14 +572,15 @@ export const toHttpClientRequest = (request: NetworkRequest): HttpClientRequest.
  * - A request's `headers` are the ones its event gives, which on Chromium and WebKit leave out what the network
  *   adds, such as `Cookie`. On Chromium this can wait for response or redirect information even after the extra
  *   headers arrive, so they cannot be confused with another redirect hop's headers. On WebKit it waits for the
- *   response. On Firefox, whose request event leaves out `Priority`, it waits for the response or the failure. The
- *   operation's deadline bounds the wait.
+ *   response, or, for a request a route paused, until its body has loaded. On Firefox, whose request event leaves
+ *   out `Priority`, it waits for the response or the failure. The operation's deadline bounds the wait.
  * - If the request finishes, fails, is canceled, is evicted from retention, or loses its frame, worker, context, page,
  *   or browser connection before its sent headers are known, this
  *   returns the available sent headers. If none were reported, it returns the headers a route sent where one changed
  *   the request, and the request event's otherwise. Those can omit network additions such as `Cookie`.
  * - Where a route changed the request's headers or body and the browser took the change, they are the headers the
  *   route set, with the new body's `Content-Length`, and with those the browser adds as it sends, such as `Cookie`.
+ *   On WebKit, a routed request that redirects or fails leaves out what the network adds, such as `Host`.
  * - `target` is the page or context the request was seen on.
  * - Strider keeps the last 1000 redirect hops; for an older request, this gives its event's headers.
  * - On Chromium, a route handler can get its request before the browser has reported the request itself; this
@@ -592,7 +593,8 @@ export const toHttpClientRequest = (request: NetworkRequest): HttpClientRequest.
  * On Chromium, awaiting this before letting the same response proceed also waits until the deadline. Continue
  * the route first, then inspect sent headers outside its handler, or read `request.headers` immediately if its possible omissions are acceptable.
  *
- * WebKit never reports `Cookie` among the headers sent (`network.headersSent` is partial there).
+ * On WebKit, the headers sent include `Cookie` only for a request a route continued that finishes. Other requests,
+ * and a routed request that redirects or fails, leave it out (`network.headersSent` is partial there).
  *
  * **Example** (Checking that a request sent cookies)
  *

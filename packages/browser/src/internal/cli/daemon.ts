@@ -35,13 +35,14 @@ import * as Predicate from "effect/Predicate"
 import * as ChildProcess from "effect/process/ChildProcess"
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Queue from "effect/Queue"
-import type * as Redacted from "effect/Redacted"
+import * as Redacted from "effect/Redacted"
 import * as Result from "effect/Result"
 import * as RpcSerialization from "effect/rpc/RpcSerialization"
 import * as RpcServer from "effect/rpc/RpcServer"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import type * as Socket from "effect/socket/Socket"
+import * as Stdio from "effect/Stdio"
 import * as Stream from "effect/Stream"
 import * as CapturePolicy from "../../ai/CapturePolicy.ts"
 import * as Bidi from "../../bidi/Bidi.ts"
@@ -59,6 +60,7 @@ import type * as SocketConnector from "../../protocol/SocketConnector.ts"
 import * as StorageState from "../../StorageState.ts"
 import type * as UserContext from "../../UserContext.ts"
 import * as WebKit from "../../webkit/WebKit.ts"
+import * as EndpointSource from "../endpointSource.ts"
 import * as EndpointUrl from "../endpointUrl.ts"
 import * as Handles from "../handles.ts"
 import * as OperationImpl from "../operation.ts"
@@ -1506,7 +1508,6 @@ const protocolTelling = (written: (request: Request) => void, disconnected: (cli
 
 // ── Starting ──
 
-/** The browser a start names: exactly one. */
 /**
  * A WebDriver BiDi endpoint as the session connects to it: Firefox's remote agent answers at `/session`, which an
  * endpoint with no path leaves out, so it's added, as `Firefox.layerConnect` adds it; any other is taken as given.
@@ -1528,14 +1529,56 @@ const launchOf = (flags: {
   ...(flags.headed ? { headless: false } as const : {})
 })
 
-export const browserOf = (flags: {
+/**
+ * The endpoint `--attach-env` names, from the environment the command ran in, where an empty variable counts as unset.
+ * The failure names the variable, unless it couldn't be a variable's name: that may be the endpoint itself, given in
+ * its place.
+ */
+const endpointIn = (variable: string) =>
+  Config.Redacted(variable).pipe(
+    Effect.map(Redacted.value),
+    Effect.mapError(() =>
+      new CommandFailed({
+        error: "InvalidInput",
+        message: /^[a-z_]\w*$/i.test(variable)
+          ? `--attach-env ${variable}: ${variable} isn't set, or is empty`
+          : "--attach-env takes the name of an environment variable that holds the endpoint, and no variable has the name it was given; --attach takes the endpoint itself"
+      })
+    )
+  )
+
+/**
+ * The browser of an endpoint, its backend read from the endpoint: HTTP is detected with a request, and a WebSocket is
+ * Chromium's when its path says so, and WebDriver BiDi's otherwise. The browser keeps the variable the endpoint came
+ * from, if it came from one, which is named wherever the endpoint would be shown.
+ */
+const attachedTo = Effect.fnUntraced(function*(endpoint: string, variable?: string) {
+  const source = variable === undefined ? {} : { variable }
+  if (/^https?:/.test(endpoint)) {
+    const { browser, connectionEndpoint } = yield* Attach.detect(endpoint).pipe(
+      Effect.provide(ProxyHttpClient.layer),
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+      Effect.provideService(EndpointSource.Variable, variable),
+      Effect.mapError((error) => new CommandFailed({ error: "InvalidInput", message: error.message }))
+    )
+    return { browser: { ...browser, ...source }, connectionEndpoint }
+  }
+  const browser = /\/devtools\//.test(endpoint)
+    ? { _tag: "Attach", backend: "chromium", endpoint, ...source } as const
+    : { _tag: "Attach", backend: "bidi", ...bidiEndpoint(endpoint), ...source } as const
+  return { browser, connectionEndpoint: undefined }
+})
+
+/** The browser a start names: exactly one. */
+export const browserOf = Effect.fnUntraced(function*(flags: {
   readonly chromium: Option.Option<string>
   readonly firefox: Option.Option<string>
   readonly webkit: Option.Option<string>
   readonly attach: Option.Option<string>
+  readonly attachEnv: Option.Option<string>
   readonly browserArgs: ReadonlyArray<string>
   readonly headed: boolean
-}): Effect.Effect<Pick<Prepared, "browser" | "connectionEndpoint">, CommandFailed> => {
+}) {
   const launch = launchOf(flags)
   const given = [
     ...Option.toArray(
@@ -1556,40 +1599,33 @@ export const browserOf = (flags: {
         (path) => ({ _tag: "Launch", backend: "webkit", executablePath: path, ...launch }) as const
       )
     ),
-    // HTTP is detected below; WebSocket classification preserves the existing BiDi handling.
-    ...Option.toArray(Option.map(flags.attach, (endpoint) =>
-      /^https?:|\/devtools\//.test(endpoint)
-        ? { _tag: "Attach", backend: "chromium", endpoint } as const
-        : { _tag: "Attach", backend: "bidi", ...bidiEndpoint(endpoint) } as const))
+    ...Option.toArray(Option.map(flags.attach, (endpoint) => ({ _tag: "Attach", endpoint }) as const)),
+    ...Option.toArray(Option.map(flags.attachEnv, (variable) => ({ _tag: "AttachEnv", variable }) as const))
   ]
   if (given.length !== 1) {
-    return Effect.fail(
+    return yield* Effect.fail(
       new CommandFailed({
         error: "InvalidInput",
         message:
-          "A session names its browser: exactly one of --chromium, --firefox, or --webkit with an absolute path, or --attach with an endpoint; strider browsers lists the paths"
+          "A session names its browser: exactly one of --chromium, --firefox, or --webkit with an absolute path, --attach with an endpoint, or --attach-env with the variable that holds one; strider browsers lists the paths"
       })
     )
   }
-  const browser = given[0]!
-  if (browser._tag === "Attach" && (flags.browserArgs.length > 0 || flags.headed)) {
+  const named = given[0]!
+  if (named._tag === "Launch") return { browser: named, connectionEndpoint: undefined }
+  if (flags.browserArgs.length > 0 || flags.headed) {
     // An attached browser is already running, with the command line and window it was started with
-    return Effect.fail(
+    return yield* Effect.fail(
       new CommandFailed({
         error: "InvalidInput",
         message:
-          "--browser-arg and --headed set how a session launches its browser; --attach connects to one already running, so start that browser with them instead"
+          "--browser-arg and --headed set how a session launches its browser; --attach and --attach-env connect to one already running, so start that browser with them instead"
       })
     )
   }
-  return browser._tag === "Attach" && /^https?:/.test(browser.endpoint)
-    ? Attach.detect(browser.endpoint).pipe(
-      Effect.provide(ProxyHttpClient.layer),
-      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
-      Effect.mapError((error) => new CommandFailed({ error: "InvalidInput", message: error.message }))
-    )
-    : Effect.succeed({ browser, connectionEndpoint: undefined })
-}
+  if (named._tag === "Attach") return yield* attachedTo(named.endpoint)
+  return yield* attachedTo(yield* endpointIn(named.variable), named.variable)
+})
 
 const layerOf = (
   browser: ExportTest.Browser,
@@ -1665,21 +1701,33 @@ const captures = ["local", "strict"] as const
 export const startFlags = {
   name: Flag.String("name").pipe(Flag.withDescription("The session's name: lowercase letters, digits, and dashes")),
   chromium: Flag.String("chromium").pipe(
-    Flag.withDescription("Launch Chromium from this executable path; choose exactly one browser or --attach"),
+    Flag.withDescription(
+      "Launch Chromium from this executable path; choose exactly one browser, --attach, or --attach-env"
+    ),
     Flag.optional
   ),
   firefox: Flag.String("firefox").pipe(
-    Flag.withDescription("Launch Firefox from this executable path; choose exactly one browser or --attach"),
+    Flag.withDescription(
+      "Launch Firefox from this executable path; choose exactly one browser, --attach, or --attach-env"
+    ),
     Flag.optional
   ),
   webkit: Flag.String("webkit").pipe(
     Flag.withDescription(
-      "Launch stock WebKit from this MiniBrowser executable path; choose exactly one browser or --attach"
+      "Launch stock WebKit from this MiniBrowser executable path; choose exactly one browser, --attach, or --attach-env"
     ),
     Flag.optional
   ),
   attach: Flag.String("attach").pipe(
-    Flag.withDescription("Attach to the browser at this endpoint instead of launching one"),
+    Flag.withDescription(
+      "Attach to the browser at this endpoint instead of launching one; other users can read it in this command's arguments, so give one with credentials through --attach-env"
+    ),
+    Flag.optional
+  ),
+  attachEnv: Flag.String("attach-env").pipe(
+    Flag.withDescription(
+      "Attach to the browser at the endpoint this environment variable holds, which keeps its credentials off the command line; give the variable's name"
+    ),
     Flag.optional
   ),
   userDataDir: Flag.String("user-data-dir").pipe(
@@ -1873,6 +1921,7 @@ const serve = Effect.fnUntraced(
     const ledger = yield* Layer.buildWithScope(Ledger.layer(Session.ledgerRoot(process.env, os.homedir())), scope)
     const services = yield* Layer.buildWithScope(layerOf(browser, userDataDir, connectionEndpoint), scope).pipe(
       Effect.provideContext(ledger),
+      Effect.provideService(EndpointSource.Variable, browser._tag === "Attach" ? browser.variable : undefined),
       Effect.mapError(failedWith)
     )
     const instance = Context.get(services, Browser.Browser)
@@ -1981,7 +2030,11 @@ const serve = Effect.fnUntraced(
     }).pipe(Effect.forkScoped)
     const where = browser._tag === "Launch"
       ? `at ${browser.executablePath}`
-      : `attached to ${Redaction.endpoint(browser.endpoint, yield* Diagnostics.CurrentPreset)}`
+      : `attached to ${
+        browser.variable === undefined
+          ? Redaction.endpoint(browser.endpoint, yield* Diagnostics.CurrentPreset)
+          : EndpointSource.named(browser.variable)
+      }`
     const launched = launchSpec(browser)
     yield* ready(
       yield* Announce,
@@ -2047,16 +2100,31 @@ const ready = (path: string, text: string) => announce(path, { _tag: "Ready", te
 /** Where the client that started the daemon listens for what became of the start. */
 class Announce extends Context.Service<Announce, string>()("@usestrider/browser/cli/Announce") {}
 
+/** `strider start`'s arguments, which the client writes to standard input and closes. */
+const startArguments = Effect.flatMap(Stdio.Stdio, (stdio) => stdio.stdin.pipe(Stream.decodeText(), Stream.mkString))
+  .pipe(
+    Effect.flatMap(Schema.decodeEffect(Protocol.StartArgumentsJson)),
+    // The error would show what was read, which can hold a credential
+    Effect.mapError(() =>
+      new CommandFailed({
+        error: "InvalidStart",
+        message: "the session's daemon didn't get start's arguments on its standard input"
+      })
+    )
+  )
+
 /**
  * The daemon: `strider start`'s flags, the session they describe, and its end. `announceTo` is the socket the
- * client that started it listens on.
+ * client that started it listens on. The flags come on standard input, since a command line shows to other users;
+ * when they are missing or malformed, the client hears that the start failed.
  */
-export const daemon = (announceTo: string, argv: ReadonlyArray<string>) => {
+export const daemon = (announceTo: string) => {
   const lines: Array<string> = []
-  return Effect.flatMap(
-    Session.version,
-    (version) => Command.runWith(Command.make("strider").pipe(Command.withSubcommands([start])), { version })(argv)
-  ).pipe(
+  return Effect.gen(function*() {
+    const version = yield* Session.version
+    const argv = yield* startArguments
+    yield* Command.runWith(Command.make("strider").pipe(Command.withSubcommands([start])), { version })(argv)
+  }).pipe(
     Effect.provideService(Console.Console, capture((line) => void lines.push(line.text))),
     Effect.provideService(Announce, announceTo),
     Effect.exit,

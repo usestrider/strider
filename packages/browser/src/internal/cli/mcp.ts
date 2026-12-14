@@ -81,6 +81,8 @@ const startArgs = (name: string, given: Flags, pid: number): ReadonlyArray<strin
     ...option("firefox", given.firefox),
     ...option("webkit", given.webkit),
     ...option("attach", given.attach),
+    // The variable's name: the daemon reads the endpoint from the environment it shares with this process
+    ...option("attach-env", given.attachEnv),
     ...option("user-data-dir", given.userDataDir),
     ...option("state", given.state),
     ...option("fork", given.fork),

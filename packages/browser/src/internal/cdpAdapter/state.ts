@@ -324,6 +324,15 @@ export const dropPending = (state: State, key: string, targetClosed = false) => 
   state.pendingAttribution.delete(key)
 }
 
+/** A CORS preflight waiting for the request it precedes (`State.awaitingInitiator`). */
+export interface AwaitingInitiator {
+  readonly target: TargetEntry
+  /** The `Network` id of the request it precedes. */
+  readonly initiator: string
+  /** Its events that came meanwhile, its request event first, to apply in their order once that request comes. */
+  readonly events: Array<() => void>
+}
+
 export interface RequestEntry {
   readonly id: NetworkRequest.Id
   /**
@@ -339,6 +348,11 @@ export interface RequestEntry {
   url: string
   readonly frame: FrameEntry | undefined
   readonly navigation: NavigationEntry | undefined
+  /**
+   * The dedicated worker that sent it, when its events come on its page's session instead: Chromium reports a
+   * worker's CORS preflight there.
+   */
+  readonly worker?: TargetEntry | undefined
   /** How its latest hop started, from its `Network.requestWillBeSent`, which a paused hop's snapshot reads. */
   cause?: Option.Option<NetworkRequest.Cause> | undefined
   /** Completes when the last hop finishes loading, or fails with the browser's error text. */
@@ -528,6 +542,11 @@ export interface State extends Kit.Ending {
   readonly retire: (key: string) => void
   /** A Fetch pause preceding its Network request shares this hop record until the request arrives or ends. */
   readonly pendingAttribution: Map<string, Attribution>
+  /**
+   * CORS preflights whose request event came before that of the request they precede, by the preflight's request
+   * key, each until that request comes or the preflight's target ends.
+   */
+  readonly awaitingInitiator: Map<string, AwaitingInitiator>
   /** How many bodies each session is streaming, whose `Network.dataReceived` events are kept for them. */
   readonly streaming: Map<ProtocolClient.Session, number>
   /** Commits a frame's document body stream waits for, by loader id, until the document commits or its request ends. */
@@ -654,6 +673,7 @@ export const make = (options: {
       for (let hop = 0; hop <= request.redirects; hop++) hops.delete(state.ids.hop(request.id, hop))
     }),
     pendingAttribution: new Map(),
+    awaitingInitiator: new Map(),
     streaming: new Map(),
     commits: new Map(),
     bodyStreams: new Set(),
@@ -786,6 +806,7 @@ export const requestInitiator = (
   request:
     | {
       readonly target?: TargetEntry | undefined
+      readonly worker?: TargetEntry | undefined
       readonly frame: FrameEntry | undefined
       readonly navigation: NavigationEntry | undefined
     }
@@ -795,7 +816,7 @@ export const requestInitiator = (
   if (request?.frame !== undefined) {
     return { _tag: "Document", navigable: request.frame.id, navigation: Option.fromUndefinedOr(request.navigation?.id) }
   }
-  const sentOn = request?.target ?? target
+  const sentOn = request?.worker ?? request?.target ?? target
   if (sentOn.realm !== undefined) {
     return {
       _tag: "Worker",
@@ -811,8 +832,9 @@ export const requestInitiator = (
 /**
  * The request a pause on `target` names by its `Network` id: the target's own; or, for a pause on a page's or
  * frame's session, one of its page's dedicated workers'. Chromium pauses a dedicated worker's request on its
- * page's session, under the worker's `Network` id. A pause on a worker resolves only on that worker. The first
- * worker found to have the id answers.
+ * page's session, under the worker's `Network` id, and reports a worker's CORS preflight there too, naming the
+ * worker's request it precedes. A pause on a worker resolves only on that worker. The first worker found to have
+ * the id answers.
  */
 export const requestOfPause = (state: State, target: TargetEntry, networkId: string): RequestEntry | undefined => {
   const own = state.requests.get(requestKey(target, networkId))
