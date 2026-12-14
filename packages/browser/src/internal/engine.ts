@@ -2829,6 +2829,7 @@ export function engine(render: (root: SnapNode) => string) {
       const end = index + number[0].length
       return { kind: "other", value: "", end: named(end) ? name(end).end : end }
     }
+    if (selector.startsWith("<!--", index)) return { kind: "other", value: "", end: index + 4 }
     if (selector.startsWith("-->", index)) return { kind: "other", value: "", end: index + 3 }
     if (named(index)) {
       const { end, value } = name(index)
