@@ -48,6 +48,7 @@ import { animations } from "./animations.ts"
 import {
   consoleMethodReads,
   crossSiteFrameNamedById,
+  evaluationStackPositions,
   frameNameSource,
   fullySupports,
   status,
@@ -2232,6 +2233,189 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect(
+        "fails with a thrown Error's stack, written as V8 writes it, and with no stack for a thrown string",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, `<p>hi</p>`), { waitUntil: "load" })
+              const evaluate = yield* evaluator(page)
+              const exceptionOf = (exit: Exit.Exit<unknown, unknown>) => {
+                const reason = (reasonOf(exit) as unknown as Page.PageError).reason
+                assert.strictEqual(reason._tag, "EvaluationThrown")
+                return reason._tag === "EvaluationThrown" ? reason.exception : undefined
+              }
+              // Built from fixed text, so its lines and columns are the same whatever compiles this file
+              const chain = new Function(
+                "return function outer() {\n" +
+                  "  return middle()\n" +
+                  "  function middle() { return inner() }\n" +
+                  "  function inner() { throw new Error(\"boom\") }\n" +
+                  "}"
+              )() as () => never
+              // Stock WebKit names the evaluated code's functions, with no lines or columns
+              const stack = (evaluationStackPositions[name]
+                ? [
+                  "Error: boom",
+                  "    at inner (<anonymous>:4:28)",
+                  "    at middle (<anonymous>:3:30)",
+                  "    at outer (<anonymous>:2:10)"
+                ]
+                : ["Error: boom", "    at inner", "    at middle", "    at outer"]).join("\n")
+              const text = exceptionOf(
+                yield* Effect.exit(evaluate(() => {
+                  throw "boom"
+                }))
+              )
+              assert.strictEqual(text?.message, "boom")
+              assert.deepStrictEqual(text?.stack, Option.none())
+              const thrown = exceptionOf(yield* Effect.exit(evaluate(chain)))
+              const handle = yield* page.evaluateHandleInMainWorld(() => ({}))
+              const throughHandle = exceptionOf(yield* Effect.exit(handle.evaluate(chain)))
+              assert.deepStrictEqual(
+                { evaluate: thrown?.stack, handle: throughHandle?.stack },
+                { evaluate: Option.some(stack), handle: Option.some(stack) }
+              )
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "writes a thrown Error's stack as V8 does for an unnamed function and a call into the page's script",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const url = fixtureUrl(
+                origin,
+                `<script>\nfunction pageThrows() {\n  throw new Error("page")\n}\n</script>`
+              )
+              yield* page.goto(url, { waitUntil: "load" })
+              const stackOf = (exit: Exit.Exit<unknown, unknown>) => {
+                const reason = (reasonOf(exit) as unknown as Page.PageError).reason
+                return reason._tag === "EvaluationThrown" ? reason.exception.stack : undefined
+              }
+              // Built from fixed text, so its lines and columns are the same whatever compiles this file
+              const arrow = new Function("return () => { throw new Error(\"top\") }")() as () => never
+              const callsPage = new Function("return () => pageThrows()")() as () => never
+              const evaluate = yield* evaluator(page)
+              assert.deepStrictEqual(
+                {
+                  arrow: stackOf(yield* Effect.exit(evaluate(arrow))),
+                  page: stackOf(yield* Effect.exit(page.evaluateInMainWorld(callsPage)))
+                },
+                // Stock WebKit gives the page's script its own column and its URL without the query, and the
+                // evaluated code no position
+                evaluationStackPositions[name]
+                  ? {
+                    arrow: Option.some("Error: top\n    at <anonymous>:1:16"),
+                    page: Option.some(`Error: page\n    at pageThrows (${url}:3:9)\n    at <anonymous>:1:8`)
+                  }
+                  : {
+                    arrow: Option.some("Error: top\n    at <anonymous>"),
+                    page: Option.some(`Error: page\n    at pageThrows (${origin}/fixture:3:18)\n    at <anonymous>`)
+                  }
+              )
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("preserves a user run frame, an async frame, and a last-line frame", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, "<p>hi</p>"), { waitUntil: "load" })
+            const evaluate = yield* evaluator(page)
+            const actual: Array<Option.Option<string> | undefined> = []
+            for (
+              const source of [
+                "function run() { throw new Error(\"boom\") }",
+                "async function later() { await Promise.resolve(); throw new Error(\"boom\") }",
+                "() => {\nthrow new Error(\"boom\") }"
+              ]
+            ) {
+              const fn = new Function("return " + source)() as () => never
+              const reason = (reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError).reason
+              actual.push(reason._tag === "EvaluationThrown" ? reason.exception.stack : undefined)
+            }
+            assert.deepStrictEqual(
+              actual,
+              evaluationStackPositions[name]
+                ? [
+                  Option.some("Error: boom\n    at run (<anonymous>:1:25)"),
+                  Option.some("Error: boom\n    at later (<anonymous>:1:58)"),
+                  Option.some("Error: boom\n    at <anonymous>:2:7")
+                ]
+                : [
+                  Option.some("Error: boom\n    at run"),
+                  Option.some("Error: boom\n    at later"),
+                  Option.some("Error: boom\n    at <anonymous>")
+                ]
+            )
+          }))
+        }), timeout)
+
+      it.effect("omits the browser call frame after a declaration with a carriage-return newline", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, "<p>hi</p>"), { waitUntil: "load" })
+            const evaluate = yield* evaluator(page)
+            // A bare CR is a JavaScript line terminator, just as LF is.
+            const fn = new Function("return () => {\rthrow new Error(\"boom\") }")() as () => never
+            const reason = (reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError).reason
+            assert.strictEqual(reason._tag, "EvaluationThrown")
+            if (reason._tag !== "EvaluationThrown") {
+              return
+            }
+            assert.deepStrictEqual(
+              reason.exception.stack,
+              Option.some(
+                evaluationStackPositions[name]
+                  ? "Error: boom\n    at <anonymous>:2:7"
+                  : "Error: boom\n    at <anonymous>"
+              )
+            )
+          }))
+        }), timeout)
+
+      it.effect("keeps no evaluation stack when reading the Error stack throws a string", () =>
+        Effect.gen(function*() {
+          if (evaluationStackPositions[name]) {
+            return
+          }
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, "<p>hi</p>"), { waitUntil: "load" })
+            const evaluate = yield* evaluator(page)
+            const reason = (reasonOf(
+              yield* Effect.exit(evaluate(() => {
+                const error = new Error("original")
+                Object.defineProperty(error, "stack", {
+                  get() {
+                    throw "stack getter failed"
+                  }
+                })
+                throw error
+              }))
+            ) as unknown as Page.PageError).reason
+            assert.strictEqual(reason._tag, "EvaluationThrown")
+            if (reason._tag !== "EvaluationThrown") {
+              return
+            }
+            assert.strictEqual(reason.exception.message, "original")
+            assert.deepStrictEqual(reason.exception.stack, Option.none())
+          }))
+        }), timeout)
+
       it.effect("evaluates a method shorthand and an async method", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -2474,7 +2658,9 @@ export const contents = (
               ),
               [1, 0]
             )
-            const primitive = yield* page.evaluateHandleInMainWorld(() => 7)
+            const primitive = yield* page.evaluateHandleInMainWorld(() =>
+              7
+            )
             assert.strictEqual((yield* primitive.properties).size, 0)
             yield* data.release
             const released = yield* Effect.exit(Effect.scoped(data.properties))
@@ -2521,7 +2707,9 @@ export const contents = (
             // Without isolated worlds the call itself is refused before its arguments are
             assert.strictEqual(crossed?.reason?._tag, worlds ? "NotSerializable" : "Unsupported")
             // The preview comes from the call that made the handle
-            const number = yield* page.evaluateHandleInMainWorld(() => 42)
+            const number = yield* page.evaluateHandleInMainWorld(() =>
+              42
+            )
             assert.strictEqual(String(number), `JSHandle(${number.realm} 42)`)
             const text = yield* page.evaluateHandleInMainWorld(() => "hi")
             assert.strictEqual(String(text), `JSHandle(${text.realm} "hi")`)

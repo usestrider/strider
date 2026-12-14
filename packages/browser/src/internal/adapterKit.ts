@@ -46,6 +46,7 @@ import * as NetworkRequest from "../NetworkRequest.ts"
 import type * as PageNavigation from "../PageNavigation.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import * as Target from "../Target.ts"
+import type * as Url from "../Url.ts"
 import * as Adapter from "./adapter.ts"
 import * as BrowserOwnedHeaders from "./browserOwnedHeaders.ts"
 import type * as ConsoleFormat from "./consoleFormat.ts"
@@ -717,6 +718,31 @@ export const stackFrames = (
     column: frame.columnNumber + 1 - base,
     scriptId: frame.scriptId === undefined || frame.scriptId === "" ? Option.none() : Option.some(frame.scriptId)
   }))
+
+/** A frame of a stack to write as V8 does: one with no line or column, as stock WebKit gives some, writes none. */
+export interface V8Frame {
+  readonly functionName: string
+  readonly url: Option.Option<Url.Url>
+  readonly line?: number | undefined
+  readonly column?: number | undefined
+}
+
+/**
+ * A stack as V8 writes `error.stack`: the error's `header` (`Error: boom`), then a line a frame, innermost first:
+ * `    at fn (url:line:column)`, or `    at url:line:column` for an unnamed function, with `<anonymous>` for a script
+ * with no URL. A frame with no position writes only its name, `    at fn`, or `    at <anonymous>` when unnamed.
+ */
+export const v8Stack = (header: string, frames: ReadonlyArray<V8Frame>): string =>
+  [
+    header,
+    ...frames.map((frame) => {
+      if (frame.line === undefined || frame.column === undefined) {
+        return `    at ${frame.functionName === "" ? "<anonymous>" : frame.functionName}`
+      }
+      const place = `${Option.getOrElse(frame.url, () => "<anonymous>")}:${frame.line}:${frame.column}`
+      return frame.functionName === "" ? `    at ${place}` : `    at ${frame.functionName} (${place})`
+    })
+  ].join("\n")
 
 /** An initiator as every wire sends one: its type, a parser's place in the document, and a script's stack. */
 export interface WireInitiator {

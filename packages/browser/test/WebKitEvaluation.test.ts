@@ -3,11 +3,17 @@ import * as Cache from "effect/Cache"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import { TestClock } from "effect/testing"
 import { runInNewContext } from "node:vm"
+import * as Deadline from "../src/Deadline.ts"
+import * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
+import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
+import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Engine from "../src/internal/engine.ts"
+import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Evaluation from "../src/internal/webkitAdapter/evaluation.ts"
 import type * as State from "../src/internal/webkitAdapter/state.ts"
@@ -233,6 +239,61 @@ describe("WebKit evaluation retirement", () => {
       assert.strictEqual(f.interrupted(), 0)
       assert.strictEqual(f.calls(), 0)
     }).pipe(Effect.scoped, Effect.timeout("1 second")))
+})
+
+describe("WebKit evaluation stack reads", () => {
+  for (const end of ["deadline", "interruption"] as const) {
+    it.effect(`preserves ${end} while reading a thrown Error's stack`, () =>
+      Effect.gen(function*() {
+        const f = yield* fixture()
+        const browser = yield* makeBrowser
+        const clock = yield* Effect.service(Clock.Clock)
+        const client = yield* ProtocolClient.make(browser.transport, WebKitWire.wire, { replyClock: clock })
+        Object.assign(f.realm, { session: client.root })
+        const bounded = BoundedAdapter.make({
+          evaluate: (id, call) => Evaluation.evaluate(f.state, id, call)
+        } as Adapter.AdapterConnection)
+        const operationClock = BrowserClock.fromClock(clock)
+        const fiber = yield* Effect.forkChild(Effect.result(
+          bounded.evaluate(f.id, {
+            functionDeclaration: "() => { throw new Error(\"original\") }",
+            arguments: [],
+            result: "value",
+            awaitPromise: true,
+            userActivation: false
+          }).pipe(
+            Operation.named("Page.evaluate"),
+            Deadline.within("100 millis"),
+            // Let the protocol timer win at the shared deadline. Both timers use the same monotonic time.
+            Effect.provideService(BrowserClock.CurrentClock, { now: operationClock.now, sleep: () => Effect.never })
+          )
+        ))
+        const evaluation = yield* browser.next
+        yield* browser.receive({
+          id: evaluation.id,
+          result: {
+            wasThrown: true,
+            result: { type: "object", subtype: "error", objectId: "thrown-error", description: "Error: original" }
+          }
+        })
+        const read = yield* browser.next
+        assert.strictEqual(read.method, "Runtime.callFunctionOn")
+        assert.strictEqual(read.params?.objectId, "thrown-error")
+        if (end === "interruption") {
+          yield* Fiber.interrupt(fiber)
+          const exit = yield* Fiber.await(fiber)
+          assert.isTrue(Exit.hasInterrupts(exit))
+        } else {
+          yield* TestClock.adjust("100 millis")
+          const result = yield* Fiber.join(fiber)
+          assert.strictEqual(result._tag, "Failure", "the stack-read deadline must not become an Exception result")
+          if (result._tag === "Failure") {
+            assert.isTrue(Deadline.isTimeout(result.failure))
+            if (Deadline.isTimeout(result.failure)) assert.strictEqual(result.failure.operation, "Page.evaluate")
+          }
+        }
+      }).pipe(Effect.scoped))
+  }
 })
 
 /**
