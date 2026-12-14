@@ -879,7 +879,7 @@ ${expressionSource}
             }
             yield* writeStateFile(savedState, snapshot)
           }
-          const { placeholders, text } = ExportTest.render({
+          const { endpointVariable, placeholders, text } = ExportTest.render({
             name: getDaemon().name,
             browser: getDaemon().browser,
             viewport: getDaemon().viewport,
@@ -894,6 +894,11 @@ ${expressionSource}
           const commands = getDaemon().recorder.steps.filter((step) => step._tag !== "Popup" && step._tag !== "Listed")
           yield* Console.log(`wrote ${commands.length} steps to ${resolved}`)
           for (const placeholder of placeholders) yield* Console.log(`  a placeholder for ${placeholder}`)
+          if (endpointVariable !== undefined) {
+            yield* Console.log(
+              `  set ${endpointVariable} to the attached browser's endpoint, which may hold a credential`
+            )
+          }
         })).pipe(Command.withDescription("Write the recorded session as a TypeScript test"))
     ])
   )
@@ -1505,12 +1510,13 @@ const protocolTelling = (written: (request: Request) => void, disconnected: (cli
 /**
  * A WebDriver BiDi endpoint as the session connects to it: Firefox's remote agent answers at `/session`, which an
  * endpoint with no path leaves out, so it's added, as `Firefox.layerConnect` adds it; any other is taken as given.
+ * One it's added to comes with the endpoint supplied, from which `export test` decides whether the file can hold it.
  */
-const bidiEndpoint = (endpoint: string): string => {
+const bidiEndpoint = (endpoint: string): { readonly endpoint: string; readonly supplied?: string } => {
   const url = URL.parse(endpoint)
   return url !== null && /^wss?:$/.test(url.protocol) && (url.pathname === "" || url.pathname === "/")
-    ? EndpointUrl.under(url, "session").href
-    : endpoint
+    ? { endpoint: EndpointUrl.under(url, "session").href, supplied: endpoint }
+    : { endpoint }
 }
 
 /** What a launched session adds to its browser's command line and window: only what the flags gave. */
@@ -1554,7 +1560,7 @@ export const browserOf = (flags: {
     ...Option.toArray(Option.map(flags.attach, (endpoint) =>
       /^https?:|\/devtools\//.test(endpoint)
         ? { _tag: "Attach", backend: "chromium", endpoint } as const
-        : { _tag: "Attach", backend: "bidi", endpoint: bidiEndpoint(endpoint) } as const))
+        : { _tag: "Attach", backend: "bidi", ...bidiEndpoint(endpoint) } as const))
   ]
   if (given.length !== 1) {
     return Effect.fail(
@@ -1834,7 +1840,7 @@ interface Prepared {
   readonly retain: (keep: boolean) => void
   readonly viewport: Viewport | undefined
   readonly browser: ExportTest.Browser
-  /** The probed socket for this startup only; the spec and exports keep the supplied endpoint. */
+  /** The probed socket for this startup only; a replay connects to the endpoint `browser` holds. */
   readonly connectionEndpoint: string | undefined
   readonly idle: Duration.Duration
   readonly paths: ReturnType<typeof Session.paths>
