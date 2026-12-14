@@ -15,7 +15,7 @@ import * as Effect from "effect/Effect"
 import * as Result from "effect/Result"
 import * as Schema from "effect/Schema"
 import * as Protocol from "../protocol/Protocol.ts"
-import * as Transport from "../protocol/Transport.ts"
+import type * as Transport from "../protocol/Transport.ts"
 import * as Link from "./link.ts"
 import { parseRecord } from "./protocolClient.ts"
 

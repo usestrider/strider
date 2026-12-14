@@ -16,6 +16,8 @@
  *   handler couldn't wait for (`later`). An operation that learns something from a reply reports it with `run`,
  *   in order with the events. A realm reported ahead of its document is held (`Pending`): what it logs
  *   meanwhile is held with it, and reported after it is announced; one that ends unannounced is never reported.
+ *   A fact that must come before ones already due, such as a response its headers delay, takes its place with
+ *   `hold`, and the facts after that place wait for it.
  * - **Fire and forget** (`later`, `start`). Commands the fold can't wait for, and work an operation leaves running,
  *   run in fibers of a `FiberSet` in the connection's scope, so they end with the connection rather than outliving
  *   it. Never `Effect.forkDetach`.
@@ -45,6 +47,7 @@ import type * as PageNavigation from "../PageNavigation.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import * as Target from "../Target.ts"
 import * as Adapter from "./adapter.ts"
+import * as BrowserOwnedHeaders from "./browserOwnedHeaders.ts"
 import type * as ConsoleFormat from "./consoleFormat.ts"
 import * as ConsolePreview from "./consolePreview.ts"
 import type * as ProtocolClient from "./protocolClient.ts"
@@ -271,6 +274,11 @@ export interface FactBuffer {
   /** Reports a pending realm with its `RealmAdded`, then what it held. */
   readonly announce: (realm: Pending, added: Adapter.Fact) => void
   /**
+   * Takes a place among the facts, and holds there every fact emitted after it, until the returned function runs:
+   * what that emits goes in the place taken, before what was held. Facts emitted before it are delivered as usual.
+   */
+  readonly hold: () => (first: () => void) => void
+  /**
    * A command the fold can't wait for, started after the flush that follows, in the connection's scope: its
    * failure is ignored, and it ends with the connection.
    */
@@ -296,14 +304,31 @@ export interface FactBuffer {
 /** A fact buffer delivering to a sink, whose `later` fibers live in the scope. */
 export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, never, Scope.Scope> =>
   Effect.map(FiberSet.makeRuntime<never, unknown, unknown>(), (fork) => {
-    let out: Array<Adapter.Fact> = []
+    // A place `hold` took: `facts` is undefined until it is filled
+    interface Place {
+      facts: Array<Adapter.Fact | Place> | undefined
+    }
+    const out: Array<Adapter.Fact | Place> = []
+    // Where facts go: `out`, or a place being filled
+    let into = out
     let queued: Array<Effect.Effect<unknown, unknown>> = []
     const waiters = new Set<() => void>()
     let control: ProtocolClient.FoldControl | undefined
-    const emit = (fact: Adapter.Fact): void => void out.push(fact)
+    const emit = (fact: Adapter.Fact): void => void into.push(fact)
+    const isPlace = (entry: Adapter.Fact | Place): entry is Place => !("_tag" in entry)
+    // The facts ready to deliver, in order, up to the first place not filled yet, which stays with what follows it
+    const ready = (): Array<Adapter.Fact> => {
+      let index = 0
+      while (index < out.length) {
+        const entry = out[index]!
+        if (!isPlace(entry)) index++
+        else if (entry.facts === undefined) break
+        else out.splice(index, 1, ...entry.facts)
+      }
+      return out.splice(0, index) as Array<Adapter.Fact>
+    }
     const flush = Effect.suspend(() => {
-      const facts = out
-      out = []
+      const facts = ready()
       return Effect.forEach(facts, sink, { discard: true }).pipe(
         Effect.andThen(Effect.sync(() => {
           for (const waiter of Array.from(waiters)) waiter()
@@ -323,6 +348,22 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
         realm.pending = false
         emit(added)
         for (const fact of realm.held.splice(0)) emit(fact)
+      },
+      hold: () => {
+        const place: Place = { facts: undefined }
+        into.push(place)
+        return (first) => {
+          if (place.facts !== undefined) return
+          const facts: Array<Adapter.Fact | Place> = []
+          const outer = into
+          into = facts
+          try {
+            first()
+          } finally {
+            into = outer
+          }
+          place.facts = facts
+        }
       },
       later: (effect) => void queued.push(effect),
       start: (effect) => void fork(Effect.ignore(effect)),
@@ -599,17 +640,17 @@ const own = (headers: Readonly<Record<string, string>>, name: string) => Object.
 const lowered = (headers: Readonly<Record<string, string>>): Record<string, string> =>
   Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]))
 
-// The length belongs to each hop's own body, which the browser sets
-const withoutLength = (headers: Record<string, string>) =>
-  Object.fromEntries(Object.entries(headers).filter(([name]) => name !== "content-length"))
+// A route can't change the browser's own headers, such as each hop's own body's length or its cookies
+const withoutBrowserOwned = (headers: Record<string, string>) =>
+  Object.fromEntries(Object.entries(headers).filter(([name, value]) => !BrowserOwnedHeaders.owned(name, value)))
 
 /** The change from `paused` to `sent`, or `undefined` when there is none. */
 export const headerChange = (
   sent: Readonly<Record<string, string>>,
   paused: Readonly<Record<string, string>>
 ): HeaderChange | undefined => {
-  const after = withoutLength(lowered(sent))
-  const before = withoutLength(lowered(paused))
+  const after = withoutBrowserOwned(lowered(sent))
+  const before = withoutBrowserOwned(lowered(paused))
   const set = Object.fromEntries(
     Object.entries(after).filter(([name, value]) => !own(before, name) || before[name] !== value)
   )
@@ -811,10 +852,51 @@ export const plain = (value: Adapter.RemoteValue): unknown => {
   }
 }
 
+/** Whether a remote value stands for a handle, as one nested in an argument's value does. */
+const referenceOf = (value: Adapter.RemoteValue): Adapter.HandleId | undefined =>
+  "handle" in value ? value.handle : undefined
+
 /**
- * An evaluation's argument, as the protocol takes it: a value, a handle the connection holds, or a node by its
- * binding. A handle it doesn't hold any more, or a node its realm can't resolve, fails as `Gone`; one another
- * connection minted, `Foreign`. Nothing is sent with an empty reference.
+ * A value for the argument decoder (`evaluationArgument.ts`), and the handles nested in it: each becomes
+ * `{ type: "handle", index }`, its index among every argument's handles, counted from `start`, which the call
+ * passes after the arguments.
+ */
+export const withReferences = (
+  value: Adapter.RemoteValue,
+  start = 0
+): { readonly value: unknown; readonly handles: ReadonlyArray<Adapter.HandleId> } => {
+  const handles: Array<Adapter.HandleId> = []
+  const walk = (value: Adapter.RemoteValue): unknown => {
+    const handle = referenceOf(value)
+    if (handle !== undefined) {
+      handles.push(handle)
+      return { type: "handle", index: start + handles.length - 1 }
+    }
+    switch (value.type) {
+      case "array":
+      case "set":
+      case "nodelist":
+      case "htmlcollection":
+        return value.value === undefined ? value : { ...value, value: value.value.map(walk) }
+      case "object":
+      case "map":
+        return value.value === undefined
+          ? value
+          : {
+            ...value,
+            value: value.value.map(([key, item]) => [typeof key === "string" ? key : walk(key), walk(item)])
+          }
+      default:
+        return value
+    }
+  }
+  return { value: walk(value), handles }
+}
+
+/**
+ * An evaluation's argument, as the protocol takes it: a value, with any handles nested in it, a handle the
+ * connection holds, or a node by its binding. A handle it doesn't hold any more, nested or not, or a node its realm
+ * can't resolve, fails as `Gone`; one another connection minted, `Foreign`. Nothing is sent with an empty reference.
  */
 export const argument = <A>(
   local: Adapter.LocalValue,
@@ -829,15 +911,29 @@ export const argument = <A>(
 ): Effect.Effect<A, Adapter.AdapterError> =>
   Effect.suspend(() => {
     switch (local._tag) {
-      case "Value":
-        return Effect.succeed(options.value(local.value))
+      case "Value": {
+        // A handle nested in the value must be one the connection holds, as an argument's must
+        const unheld = withReferences(local.value).handles.find((handle) => options.handle(handle) === undefined)
+        return unheld === undefined
+          ? Effect.succeed(options.value(local.value))
+          : Effect.fail(
+            missing(
+              options.ids,
+              unheld,
+              () => gone({ _tag: "Realm", id: options.realm }, new Target.RealmDestroyed({}))
+            )
+          )
+      }
       case "Handle": {
         const resolved = options.handle(local.handle)
         return resolved !== undefined
           ? Effect.succeed(resolved)
           : Effect.fail(
-            missing(options.ids, local.handle, () =>
-              gone({ _tag: "Realm", id: options.realm }, new Target.RealmDestroyed({})))
+            missing(
+              options.ids,
+              local.handle,
+              () => gone({ _tag: "Realm", id: options.realm }, new Target.RealmDestroyed({}))
+            )
           )
       }
       case "Node": {
@@ -848,8 +944,7 @@ export const argument = <A>(
             missing(
               options.ids,
               local.node.document,
-              () =>
-                gone({ _tag: "Document", id: local.node.document }, new Target.DocumentReplaced({}))
+              () => gone({ _tag: "Document", id: local.node.document }, new Target.DocumentReplaced({}))
             )
           )
       }

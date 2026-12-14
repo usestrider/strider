@@ -35,6 +35,7 @@ import * as Capture from "./webkitAdapter/capture.ts"
 import * as Console from "./webkitAdapter/console.ts"
 import * as Declare from "./webkitAdapter/declare.ts"
 import * as Evaluation from "./webkitAdapter/evaluation.ts"
+import * as FileChooser from "./webkitAdapter/fileChooser.ts"
 import * as Input from "./webkitAdapter/input.ts"
 import * as Navigation from "./webkitAdapter/navigation.ts"
 import * as Network from "./webkitAdapter/network.ts"
@@ -165,9 +166,7 @@ export const connect: (
     // Pages that existed before are announced before the reply, and adopted
     yield* Envelope.enable().pipe(
       Protocol.on(root),
-      Effect.catch((error) =>
-        Launch.fail(new Browser.ConnectionFailed({ stage: "handshake", hint: error.message }), "connect")
-      )
+      Effect.catch((error) => Launch.handshakeFailed(error))
     )
     yield* root.drainObserved
     state.attachedAtConnect = false
@@ -177,6 +176,8 @@ export const connect: (
       info,
       capabilities,
       pauseScope: "browser",
+      continueKeepsCookie: false,
+      defaultFocus: "system",
       closing: Kit.closing(state),
       // Only the load events again (QUIRKS.md, Q11)
       reportsDocumentOpen: false,
@@ -229,8 +230,8 @@ export const connect: (
       setCookies: (context, list) => Storage.setCookiesAttached(state, context, list),
       deleteCookies: (context, list) => Storage.setCookiesAttached(state, context, Adapter.expired(list)),
       clearCookies: (context) => Storage.clearCookiesAttached(state, context),
-      grantPermissions: refuse("permissions", "stock WebKit's inspector has no Emulation domain"),
-      resetPermissions: refuse("permissions", "stock WebKit's inspector has no Emulation domain"),
+      grantPermissions: refuse("permissions", Capabilities.noPermissions),
+      resetPermissions: refuse("permissions", Capabilities.noPermissions),
       responseBody: (hop) => Network.responseBody(state, hop),
       releaseNodes: (nodes) => Evaluation.releaseNodes(state, nodes),
       geometry: Effect.fnUntraced(function*(node, kind) {
@@ -251,6 +252,8 @@ export const connect: (
       closeBrowser: refuse("browser.close", noClose)
     } satisfies Adapter.AdapterConnection
     if (options.automation === undefined) return attached
+    state.scope = yield* Effect.scope
+    yield* FileChooser.watch(state, options.automation.first)
     return {
       ...attached,
       ownership: "launched",

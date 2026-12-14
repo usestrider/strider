@@ -16,7 +16,7 @@ import * as Expect from "../../../src/Expect.ts"
 import type * as Adapter from "../../../src/internal/adapter.ts"
 import * as BrowserImpl from "../../../src/internal/browser.ts"
 import * as Engine from "../../../src/internal/engine.ts"
-import { LocatorImpl } from "../../../src/internal/locator.ts"
+import type { LocatorImpl } from "../../../src/internal/locator.ts"
 import * as Operation from "../../../src/internal/operation.ts"
 import * as Runtime from "../../../src/internal/runtime.ts"
 import { type LinkGeometry, linkGeometry, wrappedLinkHtml, wrappedLinks } from "../wrappedLinks.ts"
@@ -1653,6 +1653,41 @@ export const engine = (backend: Backend) =>
             }), timeout)
         }
 
+        it.effect("keeps a node's sole text child at the depth limit, and no mixed children", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<ul><li>Sole <b>text</b></li><li>Mixed <button>Go</button></li></ul>`
+            )
+            const shape = (node: Engine.SnapNode): unknown => ({
+              role: node.role.role,
+              ...(node.name._tag === "None" ? {} : { name: node.name.value }),
+              children: node.children.map(shape)
+            })
+            const list = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "ul" }],
+              interactivity: false,
+              depth: 1
+            })
+            assert(list._tag === "Snapshot")
+            assert.deepStrictEqual(shape(list.root), {
+              role: "list",
+              children: [
+                { role: "listitem", children: [{ role: "text", name: "Sole text", children: [] }] },
+                { role: "listitem", children: [] }
+              ]
+            })
+            // The document's root at depth 0 is cut the same way
+            const mixed = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: 0 })
+            assert(mixed._tag === "Snapshot")
+            assert.deepStrictEqual(mixed.root.children, [])
+            yield* call(`() => { document.body.innerHTML = "Only <i>text</i>" }`, [])
+            const sole = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: 0 })
+            assert(sole._tag === "Snapshot")
+            assert.deepStrictEqual(sole.root.children.map(shape), [{ role: "text", name: "Only text", children: [] }])
+          }), timeout)
+
         it.effect("uses native option selection before aria-selected in snapshots as in role filters", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
@@ -2152,6 +2187,8 @@ export const engine = (backend: Backend) =>
               ),
               [
                 { _tag: "Inferred", role: "editable", evidence: ["password"] },
+                // The label holds text of its own, so it is a generic node over the input
+                { _tag: "Aria", role: "generic" },
                 { _tag: "Inferred", role: "editable", evidence: ["password"] }
               ]
             )
@@ -2163,7 +2200,7 @@ export const engine = (backend: Backend) =>
             const rendered = Engine.renderText(response.root)
             assert.notInclude(rendered, "private-unlabeled")
             assert.notInclude(rendered, "private-labeled")
-            assert.strictEqual(nodes.length, 2, rendered)
+            assert.strictEqual(nodes.length, 3, rendered)
             assert.isTrue(
               nodes.some((node) =>
                 node.name._tag === "Accessible" && node.name.value === "Account password"
@@ -2514,6 +2551,226 @@ export const engine = (backend: Backend) =>
             assert.strictEqual(response.reason._tag, "NoRenderingOpportunity")
           }), timeout)
 
+        const measure = (stable: number): Extract<Engine.Request, { op: "act" }> => ({
+          op: "act",
+          steps: [{ _tag: "Css", selector: "#go" }],
+          checks: {
+            ...all,
+            rendered: false,
+            enabled: false,
+            notInert: false,
+            inViewport: false,
+            receivesPointer: false,
+            stable
+          },
+          cap: 1000,
+          action: { _tag: "Measure" },
+          apply: false
+        })
+
+        it.effect("measures a still element on a timer when its document renders no frame", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button id="go" style="position:absolute;left:10px;top:20px;width:30px;height:40px">Go</button>`,
+              "() => { globalThis.requestAnimationFrame = () => 0 }"
+            )
+            const response = yield* send(measure(2))
+            assert(response._tag === "Ready", JSON.stringify(response))
+            assert.deepInclude(response.box?.rect, { x: 10, y: 20, width: 30, height: 40 })
+          }), timeout)
+
+        it.effect("doesn't measure an element a timer keeps moving when its document renders no frame", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button id="go" style="position:absolute;left:10px;top:20px">Go</button>`,
+              `() => {
+                globalThis.requestAnimationFrame = () => 0
+                let left = 10
+                setInterval(() => { document.getElementById("go").style.left = (left += 1) + "px" }, 30)
+              }`
+            )
+            const response = yield* send(measure(2))
+            assert(response._tag === "NotReady", JSON.stringify(response))
+            assert.deepStrictEqual(response.reason, { _tag: "NotStable" })
+          }), timeout)
+
+        it.effect("doesn't shorten a measure's timer interval at a round boundary", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              `<button id="go">Go</button>`,
+              `() => {
+                (${controlledCooperativeClock})()
+                globalThis[Symbol.for("@usestrider/browser/clock/real")].requestAnimationFrame = () => 0
+              }`
+            )
+            const result = yield* call(
+              `async (json) => {
+                const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+                let response
+                engine.run(json).then(value => { response = JSON.parse(value) })
+                const advance = async (ms) => {
+                  globalThis.engineTestAdvance(ms)
+                  for (let i = 0; i < 20; i++) await Promise.resolve()
+                }
+                await advance(100)
+                await advance(50)
+                const early = response?._tag ?? "Pending"
+                // A sample at 200 ms would observe this movement; one at 150 ms misses it.
+                document.getElementById("go").style.marginLeft = "10px"
+                await advance(50)
+                return early
+              }`,
+              [string(JSON.stringify({ ...measure(2), cap: 150 }))]
+            )
+            assert(result._tag === "Value" && result.value.type === "string")
+            assert.notStrictEqual(result.value.value, "Ready", "two 100 ms intervals have not elapsed")
+          }), timeout)
+
+        it.effect("keeps independent measure samples when captures alternate rounds", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              `<button id="go">Go</button>`,
+              `() => {
+                (${controlledCooperativeClock})()
+                globalThis[Symbol.for("@usestrider/browser/clock/real")].requestAnimationFrame = () => 0
+              }`
+            )
+            const result = yield* call(
+              `async (json) => {
+                const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+                const request = JSON.parse(json)
+                const ready = new Set()
+                const samples = {}
+                for (let round = 0; round < 4; round++) {
+                  for (const capture of ["first", "second"]) {
+                    if (ready.has(capture)) continue
+                    let response
+                    engine.run(JSON.stringify({ ...request, samples: samples[capture] })).then(value => {
+                      response = JSON.parse(value)
+                    })
+                    for (let sample = 0; sample < 10; sample++) {
+                      globalThis.engineTestAdvance(100)
+                      for (let i = 0; i < 20; i++) await Promise.resolve()
+                    }
+                    samples[capture] = response?.samples
+                    if (response?._tag === "Ready") ready.add(capture)
+                  }
+                }
+                return ready.size
+              }`,
+              [string(JSON.stringify(measure(20)))]
+            )
+            assert(result._tag === "Value" && result.value.type === "number")
+            assert.strictEqual(result.value.value, 2, "both captures must accumulate their own stable samples")
+          }), timeout)
+
+        it.effect("keeps active capture samples when more than 32 captures overlap", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              `<button id="go">Go</button>`,
+              `() => {
+                (${controlledCooperativeClock})()
+                globalThis[Symbol.for("@usestrider/browser/clock/real")].requestAnimationFrame = () => 0
+              }`
+            )
+            const result = yield* call(
+              `async (json) => {
+                const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+                const request = JSON.parse(json)
+                const ready = new Set()
+                const samples = []
+                for (let round = 0; round < 4; round++) {
+                  const pending = []
+                  for (let capture = 0; capture < 33; capture++) {
+                    if (ready.has(capture)) continue
+                    pending.push(engine.run(JSON.stringify({ ...request, samples: samples[capture] })).then(value => {
+                      const response = JSON.parse(value)
+                      samples[capture] = response.samples
+                      if (response._tag === "Ready") ready.add(capture)
+                    }))
+                  }
+                  for (let sample = 0; sample < 10; sample++) {
+                    globalThis.engineTestAdvance(100)
+                    for (let i = 0; i < 20; i++) await Promise.resolve()
+                  }
+                  await Promise.all(pending)
+                }
+                return ready.size
+              }`,
+              [string(JSON.stringify(measure(20)))]
+            )
+            assert(result._tag === "Value" && result.value.type === "number")
+            assert.strictEqual(result.value.value, 33, "active captures must retain their progress")
+          }), timeout)
+
+        // Two buttons with one box, so only which element the samples are of can tell them apart. A round runs 150 ms,
+        // time for two samples: one that goes on from another's two reads its third and answers Ready, and one that
+        // starts afresh answers NotReady with its own two.
+        const measurable = Effect.gen(function*() {
+          const { call } = yield* open(
+            backend,
+            ["go", "other"].map((id) =>
+              `<button id="${id}" style="position:absolute;left:10px;top:20px;width:30px;height:40px">Go</button>`
+            ).join(""),
+            `() => {
+              (${controlledCooperativeClock})()
+              globalThis[Symbol.for("@usestrider/browser/clock/real")].requestAnimationFrame = () => 0
+            }`
+          )
+          return Effect.fnUntraced(function*(selector: string, samples?: Engine.MeasureSamples) {
+            const result = yield* call(
+              `async (json) => {
+                const pending = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})].run(json)
+                for (const ms of [100, 50]) {
+                  globalThis.engineTestAdvance(ms)
+                  for (let i = 0; i < 20; i++) await Promise.resolve()
+                }
+                return await pending
+              }`,
+              [string(JSON.stringify({
+                ...measure(2),
+                steps: [{ _tag: "Css", selector }],
+                cap: 150,
+                ...(samples === undefined ? {} : { samples })
+              }))]
+            )
+            assert(result._tag === "Value" && result.value.type === "string")
+            return yield* Engine.decodeResponse(result.value.value)
+          })
+        })
+
+        it.effect("starts a measure afresh when its samples are of another element", () =>
+          Effect.gen(function*() {
+            const round = yield* measurable
+            const first = yield* round("#go")
+            assert(first._tag === "NotReady" && first.samples !== undefined, JSON.stringify(first))
+            assert.strictEqual((yield* round("#go", first.samples))._tag, "Ready")
+            const other = yield* round("#other", first.samples)
+            assert(other._tag === "NotReady", JSON.stringify(other))
+            assert.strictEqual(other.samples?.still, 2)
+            assert.notStrictEqual(other.samples?.element, first.samples.element)
+          }), timeout)
+
+        it.effect("starts a measure afresh when its samples are from another document's engine", () =>
+          Effect.gen(function*() {
+            // The first page closes before the second opens: raw engine cases have one page at a time
+            const before = yield* Effect.scoped(Effect.flatMap(measurable, (round) =>
+              round("#go")))
+            assert(before._tag === "NotReady" && before.samples !== undefined, JSON.stringify(before))
+            const round = yield* measurable
+            // This engine has sampled an element of its own, the first it named, as the other's was
+            const own = yield* round("#go")
+            assert(own._tag === "NotReady" && own.samples !== undefined, JSON.stringify(own))
+            const after = yield* round("#go", before.samples)
+            assert(after._tag === "NotReady", JSON.stringify(after))
+            assert.strictEqual(after.samples?.still, 2)
+          }), timeout)
+
         it.effect("filters role queries by native and ARIA states", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
@@ -2594,7 +2851,7 @@ export const engine = (backend: Backend) =>
             yield* check("checkbox", true, 1)
             yield* check("checkbox", false, 3)
             yield* check("option", true, 0)
-            yield* check("option", false, 0)
+            yield* check("option", false, 4)
             yield* check("treeitem", false, 0)
             const read = yield* send({
               op: "read",
@@ -3020,6 +3277,28 @@ export const engine = (backend: Backend) =>
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Go"])
           }), timeout)
 
+        it.effect("an implicit generic role takes an author's name, and an explicit one doesn't", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<span id="label">Labelled</span><a data-t aria-label="Label"></a><a data-t title="Title"></a><a data-t aria-labelledby="label"></a>
+<div data-t role="associationlist" aria-label="Unknown"></div><div data-t role="generic" aria-label="Explicit"></div><div data-t>text</div>
+<div data-t role="none" aria-label="Conflict"></div><div data-t role="none" aria-roledescription="thing"></div>`
+            )
+            const response = yield* send(marked)
+            assert(response._tag === "Roles", JSON.stringify(response))
+            assert.deepStrictEqual(response.roles.map((each) => [each.role, each.name]), [
+              ["generic", "Label"],
+              ["generic", "Title"],
+              ["generic", "Labelled"],
+              ["generic", "Unknown"],
+              ["generic", ""],
+              ["generic", ""],
+              ["generic", "Conflict"],
+              ["generic", ""]
+            ])
+          }), timeout)
+
         it.effect("an element that lists itself in aria-labelledby gives its own label there", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
@@ -3037,6 +3316,80 @@ export const engine = (backend: Backend) =>
               `<span id="for&nbsp;save">Label</span><button data-t id="save" aria-labelledby="for&nbsp;save\n\tsave">More</button>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Label More"])
+          }), timeout)
+
+        it.effect("an image input is named by its label, then alt, value and title, then Submit", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<label for="flag">States</label><input data-t id="flag" type="image" alt="Flag">
+<input data-t type="image" alt="Go" value="Send" title="Tip">
+<input data-t type="image" value="Send" title="Tip">
+<input data-t type="image" title="Tip">
+<input data-t type="image">
+<input data-t type="submit" title="Tip">`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["States", "Go", "Send", "Tip", "Submit", "Submit"])
+          }), timeout)
+
+        it.effect("button-like inputs use their associated label before their value or default", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<label for="send">Send form</label><input data-t id="send" type="submit" value="Go">
+<label for="clear">Clear form</label><input data-t id="clear" type="reset">
+<label for="run">Run action</label><input data-t id="run" type="button" value="Go">`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Send form", "Clear form", "Run action"])
+          }), timeout)
+
+        it.effect("an image input ignores placeholder when falling back to its default name", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<input data-t type="image" placeholder="Wrong">`)
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Submit"])
+          }), timeout)
+
+        it.effect("button-like inputs with an explicit blank value are named by it, not a default or title", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<input data-t type="submit" value=" " title="Send form">
+<input data-t type="reset" value="" title="Clear form">
+<input data-t type="image" value="" title="Search">`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["", "", ""])
+          }), timeout)
+
+        it.effect("a summary is named by its content, then its title", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<details><summary data-t title="Show shipping">Shipping</summary>Free</details>
+<details><summary data-t title="Show returns"></summary>Free</details>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Shipping", "Show returns"])
+          }), timeout)
+
+        it.effect("a table's caption, even empty, precedes its summary; an empty figcaption is skipped", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<table data-t summary="Totals" title="Tip"><caption>Sales</caption><tr><td>1</td></tr></table>
+<table data-t summary="Totals" title="Tip"><caption></caption><tr><td>1</td></tr></table>
+<table data-t summary="Totals" title="Tip"><tr><td>1</td></tr></table>
+<figure data-t title="Tip"><figcaption></figcaption>Chart</figure>
+<figure data-t title="Tip">Chart</figure>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Sales", "", "Totals", "Tip", "Tip"])
+          }), timeout)
+
+        it.effect("an SVG element is named by its title child, and an SVG link by xlink:title", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<svg><g data-t><title>Chart</title><circle r="1"></circle></g><a data-t href="#" xlink:title="Home"><text>x</text></a></svg>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Chart", "Home"])
           }), timeout)
 
         it.effect("names from content follow aria-owns after the children", () =>

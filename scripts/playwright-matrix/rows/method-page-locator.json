@@ -26,7 +26,7 @@
   "valueCoverage": [
     {
       "value": "XPath and Playwright selector DSL",
-      "status": "missing",
+      "status": "different",
       "gap": "method-page-locator-value-xpath-and-playwright-selector-dsl"
     }
   ]

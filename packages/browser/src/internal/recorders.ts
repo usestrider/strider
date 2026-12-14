@@ -110,14 +110,56 @@ export interface Started {
   readonly subject: Option.Option<Subject>
 }
 
+/** What a recording does around an operation it has begun to record. */
+export interface Began {
+  /** Runs before the operation, once every covering recording has begun it. */
+  readonly before: Effect.Effect<void>
+  /**
+   * Runs once, as the operation, or a step of it, is about to apply its input (`Operation.applyingInput`), once its
+   * target is found and ready: the moment an action acts.
+   */
+  readonly atInput?: Effect.Effect<void> | undefined
+  /** Runs as the operation ends, before the caller sees its result. */
+  readonly end: (exit: Exit.Exit<unknown, unknown>) => Effect.Effect<void>
+}
+
+/** A recorded operation's input hooks, not yet run. */
+interface InputHook {
+  fired: boolean
+  readonly run: Effect.Effect<void>
+}
+
+/** The input hooks of the recorded operations the current one runs in. */
+const InputHooks: Context.Reference<ReadonlyArray<InputHook>> = Context.Reference<ReadonlyArray<InputHook>>(
+  "@usestrider/browser/internal/recorders/InputHooks",
+  { defaultValue: () => [] }
+)
+
+/**
+ * Runs the input hooks of the recorded operations the current one runs in that haven't run yet, through `apart`,
+ * which runs them apart from the operation. They run uninterruptibly: a capture cut off midway would leave the page's
+ * numbering of captures ahead of the recording's.
+ */
+export const atInput = (apart: (self: Effect.Effect<void>) => Effect.Effect<void>): Effect.Effect<void> =>
+  Effect.flatMap(InputHooks, (hooks) => {
+    const pending = hooks.filter((hook) => !hook.fired)
+    if (pending.length === 0) return Effect.void
+    for (const hook of pending) hook.fired = true
+    return Effect.forEach(pending, (hook) => hook.run, { discard: true }).pipe(
+      Effect.provideService(InputHooks, []),
+      apart,
+      Effect.uninterruptible
+    )
+  })
+
 /** A live recording. */
 export interface Recorder {
   readonly covers: (attributes: Readonly<Record<string, unknown>>) => boolean
   /**
-   * The operation is about to begin, which waits for what this does first; what it returns runs as the operation
-   * ends, before the caller sees its result.
+   * The operation is about to begin. This runs synchronously, for every covering recording, before any of them does
+   * work that waits, so each recording holds the operation from the same moment.
    */
-  readonly begin: (started: Started) => Effect.Effect<(exit: Exit.Exit<unknown, unknown>) => Effect.Effect<void>>
+  readonly begin: (started: Started) => Began
 }
 
 const recorders = new Set<Recorder>()
@@ -144,12 +186,17 @@ export const observe = <A, E, R>(
       const span = yield* Effect.option(Effect.currentParentSpan)
       const subject = yield* CurrentSubject
       const locationsOf = locations(yield* References.CurrentStackFrame, name)
-      const ends = yield* Effect.forEach(
-        covering,
-        (recorder) => recorder.begin({ name, attributes, span, own, subject, ...locationsOf })
+      const started: Started = { name, attributes, span, own, subject, ...locationsOf }
+      // Every recording holds the operation before any of them waits on the browser for its own work
+      const began = covering.map((recorder) => recorder.begin(started))
+      for (const { before } of began) yield* before
+      const inputs = began.flatMap(({ atInput }): Array<InputHook> =>
+        atInput === undefined ? [] : [{ fired: false, run: atInput }]
       )
-      const exit = yield* Effect.exit(self)
-      for (const end of ends) yield* end(exit)
+      const exit = yield* Effect.exit(
+        inputs.length === 0 ? self : Effect.updateService(self, InputHooks, (hooks) => [...hooks, ...inputs])
+      )
+      for (const { end } of began) yield* end(exit)
       return yield* exit
     })
   })
