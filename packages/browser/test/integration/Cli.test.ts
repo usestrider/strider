@@ -652,11 +652,12 @@ describe("strider", () => {
                   assert.notInclude(result.out, "private-labeled")
                   assert.notInclude(result.out, "private-explicit")
                 }
+                // The label holds its text, so its generic node is the nearest ref for that text, beside the field it names
                 for (
                   const [query, extra, expected] of [
                     ["password", ["--exact"], 2],
                     ["Password", ["--exact"], 0],
-                    ["Account password", ["--exact"], 1],
+                    ["Account password", ["--exact"], 2],
                     ["password", ["--role", "textbox"], 0],
                     ["password", ["--role", "editable"], 2],
                     ["private-unlabeled", [], 0],
@@ -671,7 +672,7 @@ describe("strider", () => {
                 const matches = JSON.parse(found.out).outcome.value as ReadonlyArray<unknown>
                 assert.strictEqual(
                   matches.length,
-                  2,
+                  3,
                   JSON.stringify({ snapshot: snapshot.out, all: all.out, found: found.out, labeled: labeled.out })
                 )
               } finally {
@@ -1294,7 +1295,7 @@ describe("strider", () => {
         assert.strictEqual((yield* run("-s", "shop", "export", "test", test)).code, 0)
         const exported = fs.readFileSync(test, "utf8")
         // The test's context is made as the session's was, with every page rendering
-        assert.include(exported, `const context = yield* Browser.newContext({ focus: "emulated" })`)
+        assert.include(exported, `const context = yield* Browser.newContext()`)
         assert.include(exported, `const shop = yield* context.newPage`)
         assert.include(exported, `shop.getByRole("button", { name: "Sign in", exact: true }).click()`)
         assert.include(exported, `.fill(yield* Config.Redacted("SECRET_PW"))`)
@@ -1701,7 +1702,7 @@ describe("strider", () => {
             assert.strictEqual((yield* run("-s", "second", "export", "test", test)).code, 0)
             assert.include(
               fs.readFileSync(test, "utf8"),
-              `// The session started from session first's state (start --fork), which no file holds: this test's context starts empty\n        const context = yield* Browser.newContext({ focus: "emulated" })\n`
+              `// The session started from session first's state (start --fork), which no file holds: this test's context starts empty\n        const context = yield* Browser.newContext()\n`
             )
             const repo = path.join(env.XDG_RUNTIME_DIR, "export-repo")
             fs.mkdirSync(repo)
@@ -2335,9 +2336,14 @@ describe("strider", () => {
           const before = yield* inspectorTargetIds(endpoint, backend)
           assert.isNotEmpty(before, "the external browser has tabs before attachment")
           try {
-            const started = yield* run("start", "--name", "remote", "--attach", endpoint)
+            // A hosted endpoint's query carries its token, which the session connects with and its ready line hides
+            const given = backend === "Chromium" ? new URL("/?token=TOKEN-SECRET", endpoint).href : endpoint
+            const started = yield* run("start", "--name", "remote", "--attach", given)
             assert.strictEqual(started.code, 0, started.err)
+            assert.include(started.out, `attached to ${new URL("/", endpoint).href}`)
+            assert.notInclude(started.out, "TOKEN-SECRET")
             const sessions = yield* run("sessions")
+            assert.notInclude(sessions.out, "TOKEN-SECRET")
             assert.include(sessions.out, `attached ${backend === "Chromium" ? "chromium" : "webkit"}`)
             const tabs = yield* run("-s", "remote", "tabs")
             assert.strictEqual(tabs.code, 0, tabs.err)
@@ -2541,6 +2547,49 @@ describe("strider", () => {
           assert.include(fs.readFileSync(file, "utf8"), `Chromium.layerConnect(${JSON.stringify(endpoint)})`)
         } finally {
           yield* run("-s", "remote", "stop")
+        }
+        // One that may hold a credential is read from the variable the command names
+        const hosted = new URL(endpoint)
+        hosted.search = "?token=SECRET"
+        try {
+          const started = yield* run("start", "--name", "hosted", "--attach", hosted.href)
+          assert.strictEqual(started.code, 0, started.err)
+          const written = yield* run("-s", "hosted", "export", "test", file)
+          assert.strictEqual(written.code, 0, written.err)
+          assert.include(written.out, "set BROWSER_WS_ENDPOINT to the attached browser's endpoint")
+          assert.notInclude(started.out + started.err + written.out + written.err, "SECRET")
+          const text = fs.readFileSync(file, "utf8")
+          assert.include(text, `Config.Redacted("BROWSER_WS_ENDPOINT")`)
+          assert.notInclude(text, "SECRET")
+        } finally {
+          yield* run("-s", "hosted", "stop")
+        }
+        // A browser's WebSocket has its connection id in the path.
+        const discovery = yield* Effect.promise(async () => {
+          const response = await fetch(new URL("/json/version", endpoint))
+          return await response.json() as { webSocketDebuggerUrl: string }
+        })
+        const socket = new URL(discovery.webSocketDebuggerUrl)
+        try {
+          const started = yield* strider(
+            { ...env, REMOTE_BROWSER: socket.href },
+            "start",
+            "--name",
+            "private",
+            "--attach-env",
+            "REMOTE_BROWSER"
+          )
+          assert.strictEqual(started.code, 0, started.err)
+          const sessions = yield* run("sessions")
+          assert.strictEqual(sessions.code, 0, sessions.err)
+          assert.notInclude(sessions.out, socket.pathname)
+          const log = path.join(env.XDG_RUNTIME_DIR, "strider", "private", "daemon.log")
+          assert.notInclude(fs.readFileSync(log, "utf8"), socket.pathname)
+          assert.notInclude(started.out + started.err, socket.pathname)
+          assert.include(started.out, "attached to the endpoint in REMOTE_BROWSER")
+          assert.notInclude(started.out + started.err, socket.host)
+        } finally {
+          yield* run("-s", "private", "stop")
         }
       }).pipe(Effect.provide(NodeServices.layer))
     ), timeout)

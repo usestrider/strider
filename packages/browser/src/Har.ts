@@ -221,6 +221,10 @@ export interface Recording extends Declaration.Registration {
  *   unless `include` names their class.
  * - A response's body, where it is embedded, is `text` when its MIME type is textual and its bytes are valid UTF-8,
  *   and base64 otherwise. A `mimeType` is the `Content-Type` as sent, with parameters such as its charset.
+ * - An entry's request is the one sent: where a route changed its URL, method, headers or body with
+ *   `Route.continueWith` or `Route.fallthroughWith`, the entry has the changes, with the headers the browser adds
+ *   as it sends, such as `Cookie`. A change the browser refused leaves the request as the page made it: Firefox
+ *   sends a new URL only for a navigation.
  * - On Firefox and WebKit, a textual response body, embedded or attached, is the text the browser decoded, so bytes
  *   that aren't valid text in its encoding aren't recorded exactly, and an embedded one is written as `text`
  *   (`NetworkResponse.CapturedResponse`, `network.responseBody.textBytes`).
@@ -230,10 +234,11 @@ export interface Recording extends Declaration.Registration {
  *   request's `bodySize` is its body's bytes, 0 for one that sent none, and -1 for every request with
  *   `detail: "minimal"`.
  * - A response's `bodySize` is its body's bytes as transferred, `_transferSize` the whole response's, headers
- *   included, and `content.compression` the bytes decoding saved, each counted as `NetworkRequest.sizes` counts
- *   them. Each is -1, or left out, where the browser doesn't report it, as Chromium reports no body count, and for
- *   a response from a cache, a service worker or a route, or one a 304 revalidated. With `detail: "minimal"`, both
- *   `bodySize`s are -1, and `_transferSize` and `content.compression` are left out.
+ *   included, `content.compression` the bytes decoding saved, and each `headersSize` the request's or response's
+ *   header block, each counted as `NetworkRequest.sizes` counts them. Each is -1, or left out, where the browser
+ *   doesn't report it, as Chromium reports no request header count, and for a response from a cache, a service
+ *   worker or a route, or one a 304 revalidated. With `detail: "minimal"`, both `bodySize`s and both
+ *   `headersSize`s are -1, and `_transferSize` and `content.compression` are left out.
  * - An entry's `serverIPAddress` and `_serverPort` are the address of the server that answered, and
  *   `_securityDetails` an HTTPS response's TLS `protocol`, `subjectName`, `issuer`, `validFrom`, and `validTo`, in
  *   seconds since the epoch. What the browser doesn't report is left out: Firefox reports none of them, and

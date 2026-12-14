@@ -20,7 +20,7 @@
  * sessions the lifecycle attaches and ends.
  */
 import * as Cause from "effect/Cause"
-import * as Clock from "effect/Clock"
+import type * as Clock from "effect/Clock"
 import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
@@ -37,6 +37,7 @@ import * as Protocol from "../protocol/Protocol.ts"
 import * as Transport from "../protocol/Transport.ts"
 import { ConnectionLost } from "../protocol/Transport.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as EndpointSource from "./endpointSource.ts"
 import * as Ingestion from "./ingestion.ts"
 import { type Subscriber, SubscriberBuffer } from "./subscriberBuffer.ts"
 import * as Tracing from "./tracing.ts"
@@ -471,6 +472,10 @@ export const make: (
   const replyClock = options?.replyClock
   const replyBrowserClock = replyClock === undefined ? BrowserClock.live : BrowserClock.fromClock(replyClock)
   const validation = yield* Protocol.CurrentValidation
+  const variable = yield* EndpointSource.Variable
+  // Why the connection was lost, followed by the text that says more, which can quote the endpoint: left out when that
+  // came from a variable
+  const because = (what: string, text: string) => variable === undefined ? `${what}: ${text}` : what
   const pending = new Map<number, Pending>()
   const sessions = new Map<Protocol.SessionKey, SessionState>()
   // The sessions the fold hasn't heard the end of, by key, oldest first, with the receive sequence of the message
@@ -864,7 +869,7 @@ export const make: (
       loseConnection(
         new ConnectionLost({
           initiator: "remote",
-          description: `The browser sent a malformed message: ${decoded.failure}`
+          description: because("The browser sent a malformed message", decoded.failure)
         })
       )
       return
@@ -915,7 +920,10 @@ export const make: (
       Effect.andThen(
         Effect.sync(() =>
           loseConnection(
-            new ConnectionLost({ initiator: "local", description: `The event fold failed: ${Cause.pretty(cause)}` })
+            new ConnectionLost({
+              initiator: "local",
+              description: because("The event fold failed", Cause.pretty(cause))
+            })
           )
         ),
         ingestion.finishAll
@@ -938,7 +946,7 @@ export const make: (
                 : new ConnectionLost({ initiator: "remote", description: error.reason.description })
               : new ConnectionLost({
                 initiator: "local",
-                description: `The reader failed: ${error instanceof Error ? error.message : String(error)}`
+                description: because("The reader failed", error instanceof Error ? error.message : String(error))
               })
           )
         }),

@@ -330,6 +330,8 @@ export const connect = (
                   hop,
                   transferBytes: Option.none(),
                   bodyBytes: Option.none(),
+                  requestHeadersBytes: Option.none(),
+                  responseHeadersBytes: Option.none(),
                   at: Adapter.now()
                 }
               )
@@ -375,6 +377,8 @@ export const connect = (
       info: describe.info,
       capabilities: yield* SubscriptionRef.make(describe.capabilities),
       pauseScope: "browser",
+      continueKeepsCookie: false,
+      defaultFocus: "system",
       closing: () => Effect.void,
       reportsDocumentOpen: false,
       writesJpeg: false,

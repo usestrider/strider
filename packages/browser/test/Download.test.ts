@@ -1,7 +1,7 @@
 /** Download file lifetime at the boundary between selecting a file and opening its stream. */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, it } from "@effect/vitest"
-import { Download, Url } from "@usestrider/browser"
+import { Download, type Url } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"

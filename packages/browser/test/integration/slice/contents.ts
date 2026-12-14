@@ -1070,6 +1070,7 @@ export const contents = (
           const paragraph = page.locator("#p")
           assert.strictEqual(yield* paragraph.readInnerText, "One\nTwo")
           yield* page.evaluateInMainWorld(() => {
+            // oxlint-disable-next-line typescript/no-extraneous-class -- replaces window.HTMLElement with a dummy class
             Object.defineProperty(window, "HTMLElement", { value: class {}, configurable: true })
           })
           assert.strictEqual(yield* paragraph.readInnerText, "One\nTwo")
@@ -2291,6 +2292,53 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("waits for a returned thenable that isn't a native promise", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<p>a</p>`), { waitUntil: "load" })
+            const evaluate = yield* evaluator(page)
+            assert.strictEqual(
+              yield* evaluate(() =>
+                ({
+                  // oxlint-disable-next-line unicorn/no-thenable -- tests awaiting a thenable
+                  then(resolve: (value: number) => void) {
+                    resolve(42)
+                  }
+                }) as unknown as Promise<number>
+              ),
+              42
+            )
+            // A page that replaces `Promise` with a thenable class of its own
+            yield* page.evaluateInMainWorld(() => {
+              const Native = window.Promise
+              class Thenable<T> {
+                _promise: Promise<T>
+                constructor(executor: (resolve: (value: T) => void, reject: (reason: unknown) => void) => void) {
+                  this._promise = new Native(executor)
+                }
+                // oxlint-disable-next-line unicorn/no-thenable -- tests awaiting a thenable
+                then<R>(onFulfilled: (value: T) => R, onRejected?: (reason: unknown) => R) {
+                  return this._promise.then(onFulfilled, onRejected)
+                }
+                static resolve<T>(value: T) {
+                  return new Thenable<T>((resolve) =>
+                    resolve(value)
+                  )
+                }
+              }
+              Reflect.set(window, "Promise", Thenable)
+            })
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                Promise.resolve(42)
+              ),
+              42
+            )
+          }))
+        }), timeout)
+
       it.effect("hands out handles the scope releases, which end with their realm", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -2423,6 +2471,7 @@ export const contents = (
                 resolved: Promise.resolve(42),
                 pending: new Promise(() => {}),
                 thenable: {
+                  // oxlint-disable-next-line unicorn/no-thenable -- tests serialization of a thenable object
                   then: () =>
                     void thens++
                 }
@@ -2461,15 +2510,11 @@ export const contents = (
               )
             }
             assert.strictEqual(
-              yield* properties.get("thenable")!.evaluate((value) =>
-                typeof (value as { then: unknown }).then
-              ),
+              yield* properties.get("thenable")!.evaluate((value) => typeof (value as { then: unknown }).then),
               "function"
             )
             assert.deepStrictEqual(
-              yield* page.evaluateInMainWorld(() =>
-                (Reflect.get(window, "__counts") as () => [number, number])()
-              ),
+              yield* page.evaluateInMainWorld(() => (Reflect.get(window, "__counts") as () => [number, number])()),
               [1, 0]
             )
             const primitive = yield* page.evaluateHandleInMainWorld(() => 7)
@@ -3727,30 +3772,41 @@ export const contents = (
           }))
         }), timeout)
 
-      it.effect("stitches a frame's tree under its iframe, with refs that act in it", () =>
-        Effect.gen(function*() {
-          const { crossSite, origin } = yield* site
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* SharedContext.newPage
-            yield* page.goto(fixtureUrl(
-              origin,
-              `<h1>Outer</h1><iframe id="cross" title="Payment" src="${
-                fixtureUrl(crossSite, counter("Inner"))
-              }"></iframe>`
-            ))
-            yield* page.frame(page.locator("#cross")).getByRole("heading").pipe(Expect.toHaveText("Inner"))
-            const snapshot = yield* page.snapshot()
-            assert.match(
-              snapshot.text,
-              /- iframe "Payment" \[ref=e\d+\]:\n {4}- heading "Inner" \[level=1\] \[ref=f1e\d+\]\n {4}- button "Add" \[ref=f1e\d+\]/
-            )
-            const add = [...snapshot.refs].find(([ref, node]) =>
-              ref.startsWith("f1") && node.role.role === "button"
-            )!
-            yield* snapshot.ref(add[0]).click()
-            yield* page.frame(page.locator("#cross")).locator("#count").pipe(Expect.toHaveText("1"))
-          }))
-        }), timeout)
+      it.effect(
+        "stitches a frame's tree under its iframe, with refs that act in it, and stops at it with frames off",
+        () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(
+                origin,
+                `<h1>Outer</h1><iframe id="cross" title="Payment" src="${
+                  fixtureUrl(crossSite, counter("Inner"))
+                }"></iframe>`
+              ))
+              yield* page.frame(page.locator("#cross")).getByRole("heading").pipe(Expect.toHaveText("Inner"))
+              const snapshot = yield* page.snapshot()
+              assert.match(
+                snapshot.text,
+                /- iframe "Payment" \[ref=e\d+\]:\n {4}- heading "Inner" \[level=1\] \[ref=f1e\d+\]\n {4}- button "Add" \[ref=f1e\d+\]/
+              )
+              const add = [...snapshot.refs].find(([ref, node]) =>
+                ref.startsWith("f1") && node.role.role === "button"
+              )!
+              yield* snapshot.ref(add[0]).click()
+              yield* page.frame(page.locator("#cross")).locator("#count").pipe(Expect.toHaveText("1"))
+              // With frames off, the snapshot stops at the iframe: it keeps its ref and has no children
+              const single = yield* page.snapshot({ frames: false })
+              assert.match(single.text, /- iframe "Payment" (\[focused\] )?\[ref=e\d+\]$/m)
+              assert.notInclude(single.text, "Inner")
+              assert.isFalse([...single.refs.keys()].some((ref) =>
+                ref.startsWith("f")
+              ))
+            }))
+          }),
+        timeout
+      )
 
       it.effect("matches structure with toMatchAria, waiting in the page (call site 16)", () =>
         Effect.gen(function*() {
@@ -3854,8 +3910,7 @@ export const contents = (
             const page = yield* SharedContext.newPage
             yield* page.goto(fixtureUrl(origin, todos), { waitUntil: "load" })
             yield* page.evaluateInMainWorld(() => {
-              setTimeout(() =>
-                document.querySelector("h1")!.remove(), 300)
+              setTimeout(() => document.querySelector("h1")!.remove(), 300)
             })
             yield* page.pipe(Expect.toMatchAria(
               AriaPattern.anywhere(AriaPattern.including(AriaPattern.node("heading", "todos", AriaPattern.unchecked))),
@@ -4016,6 +4071,52 @@ export const contents = (
           )
         }), timeout)
 
+      it.effect("snapshots keep a roleless element with a name or its own text as a generic node", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.setContent(
+            "<main><div title=\"Element title\">Element content</div>" +
+              "<section><div>First block</div><div>Second block</div></section>" +
+              "<p>a <span>b</span> c</p>" +
+              "<div><div><button>Go</button></div></div></main>"
+          )
+          const snapshot = yield* page.getByRole("main").snapshot()
+          assert.strictEqual(
+            snapshot.text.replace(/ \[ref=e\d+\]/g, ""),
+            [
+              "- main:",
+              "  - generic \"Element title\":",
+              "    - text: \"Element content\"",
+              "  - generic:",
+              "    - text: \"First block\"",
+              "  - generic:",
+              "    - text: \"Second block\"",
+              "  - paragraph:",
+              "    - text: \"a b c\"",
+              "  - button \"Go\""
+            ].join("\n")
+          )
+          assert.match(snapshot.text, /- generic "Element title" \[ref=e\d+\]:/)
+          // At the depth limit a kept generic node keeps its sole text child, as any other node does
+          const limited = yield* page.getByRole("main").snapshot({ depth: 1 })
+          assert.strictEqual(limited.text, snapshot.text)
+          // The accessibility tree alone keeps giving a roleless element's children to its parent
+          const aria = yield* page.getByRole("main").snapshot({ sources: "aria" })
+          assert.notInclude(aria.text, "generic")
+          assert.match(aria.text, /^- main \[ref=e\d+\]:\n {2}- text: "Element content/)
+        }), timeout)
+
+      it.effect("snapshots flatten a named inline element whose only child is text", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.setContent("<p>a <span title=\"Tip\">b</span> c</p>")
+          const snapshot = yield* page.getByRole("paragraph").snapshot()
+          assert.strictEqual(
+            snapshot.text.replace(/ \[ref=e\d+\]/g, ""),
+            "- paragraph:\n  - text: \"a b c\""
+          )
+        }), timeout)
+
       it.effect("snapshots reject aria-owns of a DOM ancestor after the owner is reparented", () =>
         Effect.gen(function*() {
           const page = yield* SharedContext.newPage
@@ -4133,6 +4234,46 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("captures concurrent clips of one page, each its own", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const colors = [[200, 40, 60], [30, 170, 90], [50, 80, 220]] as const
+            // Three boxes in the viewport, and three far below it
+            const boxes = (top: number) =>
+              colors.map(([r, g, b], index) =>
+                `<div style="position:absolute;top:${top}px;left:${
+                  index * 60
+                }px;width:50px;height:50px;background:rgb(${r},${g},${b})"></div>`
+              ).join("")
+            yield* page.goto(
+              fixtureUrl(origin, `<body style="margin:0;height:4000px">${boxes(0)}${boxes(3000)}</body>`),
+              { waitUntil: "load" }
+            )
+            const pixel = (png: Uint8Array) => {
+              const pixels = pngRegion(png, { x: 4, y: 4, width: 8, height: 8 })
+              for (const value of pixels) {
+                assert.deepStrictEqual(value, pixels[0])
+              }
+              return pixels[0]
+            }
+            for (const top of [0, 3000]) {
+              const shots = yield* Effect.all(
+                colors.map((_, index) =>
+                  page.screenshot({ area: { clip: cssRect({ x: index * 60, y: top, width: 50, height: 50 }) } })
+                ),
+                { concurrency: "unbounded" }
+              )
+              assert.deepStrictEqual(
+                shots.map(pixel),
+                colors.map((color) => [...color, 255]),
+                `clips at ${top}px`
+              )
+            }
+          }))
+        }), timeout)
+
       it.effect("captures the viewport, a clip, an element and the full page, in device pixels", () =>
         Effect.gen(function*() {
           const { crossSite, origin } = yield* site
@@ -4167,10 +4308,19 @@ export const contents = (
             assert.deepStrictEqual(box, { width: 120 * ratio, height: 80 * ratio })
             const frame = page.frame(page.locator("#frame"))
             yield* frame.locator("#inner").pipe(Expect.toBeVisible)
+            // The iframe is below the fold, where Chromium and Firefox render no frames for it, and the capture
+            // waits for its element to hold still without scrolling it into view
+            const inside = yield* frame.resolve
+            const scrolls = Effect.all([
+              page.evaluateInMainWorld(() => [scrollX, scrollY]),
+              inside.evaluateInMainWorld(() => [scrollX, scrollY])
+            ])
+            const before = yield* scrolls
             const inner = pngSize(
               yield* page.screenshot({ area: { element: frame.locator("#inner") } })
             )
             assert.deepStrictEqual(inner, { width: 50 * ratio, height: 40 * ratio })
+            assert.deepStrictEqual(yield* scrolls, before)
             const full = pngSize(yield* page.screenshot({ area: "fullPage" }))
             assert.strictEqual(full.height, (1500 + 80 + 200 + 1000) * ratio + (full.height % ratio))
             // Every backend writes JPEG: stock WebKit re-encodes its PNG with its own encoder, as it does WebP
@@ -4189,11 +4339,92 @@ export const contents = (
                 capability: "screenshot.format"
               })
             }
-            const missing = reasonOf(
-              yield* Effect.exit(page.screenshot({ area: { element: page.locator("#none") } }))
+            // An element that isn't there isn't visible yet, so the capture waits for it until its deadline
+            const waited = reasonOf(
+              yield* Effect.exit(
+                page.screenshot({ area: { element: page.locator("#none") } }).pipe(Deadline.within("1 second"))
+              )
             )
-            // A capture never waits: an element that isn't there is the locator's NoMatch (QUIRKS.md, Q126)
+            assert(Deadline.isTimeout(waited), String(waited))
+            // With its checks off, it doesn't wait: an element that isn't there is the locator's NoMatch
+            const missing = reasonOf(
+              yield* Effect.exit(
+                page.screenshot({ area: { element: page.locator("#none") }, checks: { visible: false, stable: false } })
+              )
+            )
             assert.strictEqual((missing as unknown as Page.PageError).reason._tag, "NoMatch")
+          }))
+        }), timeout)
+
+      it.effect("waits for an element to be shown and to hold still before capturing it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><body style="margin:0"><div id="grow" style="display:none;width:10px;height:20px;background:red"></div></body>`
+              ),
+              { waitUntil: "load" }
+            )
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            // Shown after the capture starts, then widened from 10px to 120px by a transition
+            const grow = (delay: number, duration: number) =>
+              page.evaluateInMainWorld(([delay, duration]) => {
+                const element = document.querySelector<HTMLElement>("#grow")!
+                element.style.transition = "none"
+                element.style.display = "none"
+                element.style.width = "10px"
+                setTimeout(() => {
+                  element.style.display = "block"
+                  element.getBoundingClientRect()
+                  element.style.transition = `width ${duration}ms linear`
+                  element.style.width = "120px"
+                }, delay)
+              }, [delay, duration] as const)
+            const element = page.locator("#grow")
+            yield* grow(200, 400)
+            assert.deepStrictEqual(pngSize(yield* page.screenshot({ area: { element } })), {
+              width: 120 * ratio,
+              height: 20 * ratio
+            })
+            // With its checks off, the element is captured as it is, mid-transition
+            yield* grow(0, 3000)
+            yield* element.pipe(Expect.toBeVisible)
+            const now = pngSize(
+              yield* page.screenshot({ area: { element }, checks: { visible: false, stable: false } })
+            )
+            assert.isBelow(now.width, 120 * ratio)
+            assert.strictEqual(now.height, 20 * ratio)
+          }))
+        }), timeout)
+
+      it.effect("waits for a capture element's own box when its contents are visible", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><div id="contents" style="display:contents"><button>Visible</button></div>`
+              ),
+              { waitUntil: "load" }
+            )
+            const error = reasonOf(
+              yield* Effect.exit(
+                page.screenshot({ area: { element: page.locator("#contents") } }).pipe(Deadline.within("1 second"))
+              )
+            )
+            assert(Deadline.isTimeout(error), String(error))
+            assert.match(
+              Option.getOrElse(error.hint, () =>
+                ""),
+              /isn't visible/
+            )
           }))
         }), timeout)
 
@@ -4298,8 +4529,18 @@ export const contents = (
               ),
               { waitUntil: "load" }
             )
+            // An element with no height isn't visible, so by default the capture waits for it until its deadline
+            const waited = reasonOf(
+              yield* Effect.exit(
+                page.screenshot({ area: { element: page.locator("#flat") } }).pipe(Deadline.within("1 second"))
+              )
+            )
+            assert(Deadline.isTimeout(waited), String(waited))
+            assert.match(waited.message, /isn't visible/)
             for (const selector of ["#flat", "#fractional"]) {
-              const exit = yield* Effect.exit(page.screenshot({ area: { element: page.locator(selector) } }))
+              const exit = yield* Effect.exit(
+                page.screenshot({ area: { element: page.locator(selector) }, checks: { visible: false } })
+              )
               assert(Exit.isFailure(exit), `a capture of ${selector}, with no height, succeeded`)
               const error = reasonOf(exit)
               assert.strictEqual(error?._tag, "PageError", String(exit))
@@ -4319,7 +4560,9 @@ export const contents = (
             )
             const element = page.locator("#thin")
             for (const beyondViewport of [false, true]) {
-              const exit = yield* Effect.exit(page.screenshot({ area: { element }, beyondViewport }))
+              const exit = yield* Effect.exit(
+                page.screenshot({ area: { element }, beyondViewport, checks: { visible: false } })
+              )
               assert(Exit.isFailure(exit), "a capture of a zero-width element succeeded")
               const error = reasonOf(exit)
               if (!Page.isPageError(error) || error.reason._tag !== "InvalidInput") {
@@ -4973,6 +5216,7 @@ export const contents = (
             yield* page.locator("#seen").count
             yield* page.evaluateInMainWorld(() => {
               Object.defineProperty(globalThis, "IntersectionObserver", {
+                // oxlint-disable-next-line typescript/no-extraneous-class -- replaces IntersectionObserver with a throwing constructor
                 value: class {
                   constructor() {
                     throw new Error("page observer replacement")

@@ -11,7 +11,7 @@ import * as Stream from "effect/Stream"
 import type * as AriaPattern from "../AriaPattern.ts"
 import type * as Condition from "../Condition.ts"
 import * as Deadline from "../Deadline.ts"
-import * as Diagnostics from "../Diagnostics.ts"
+import type * as Diagnostics from "../Diagnostics.ts"
 import * as Expect from "../Expect.ts"
 import * as Locator from "../Locator.ts"
 import type * as Page from "../Page.ts"
@@ -1140,7 +1140,8 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
         let busy = false
         const servicing = Effect.gen(function*() {
           yield* signals(0)
-          while (!done) {
+          for (;;) {
+            if (done) return undefined
             if (record.left() <= 0) return yield* Effect.never
             yield* signals(Runtime.roundCap(record.left()))
             if (done) return undefined
@@ -1150,7 +1151,6 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
             if (outcome._tag === "HandlerFailed") return outcome.reason
             if (outcome._tag === "Expired") return "expired" as const
           }
-          return undefined
         })
         // Servicing lives exactly as long as the check, the join of a running handler included: on every exit no
         // handler starts after it, and one mid-run finishes, before the expectation releases its watches

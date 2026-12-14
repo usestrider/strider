@@ -46,8 +46,8 @@ type FrameSnapshot = {
 ```
 
 - **Finding a snapshot.** The viewer asks for `callId` and `phase`, and a `frameId` for a frame, else the main
-  frame's (`snapshotStorage.ts:59-61`, `snapshotServer.ts:70`). A capture before and after an action is two
-  events per frame, `phase: "before"` and `"after"`, with the action's `callId`.
+  frame's (`snapshotStorage.ts:59-61`, `snapshotServer.ts:70`). A capture before an action, at its input, and
+  after it is three events per frame, `phase: "before"`, `"action"`, and `"after"`, with the action's `callId`.
 - **`resourceOverrides`.** A stylesheet the snapshot needs by URL, whose text the network copy doesn't have
   (rules changed through the CSSOM): `file` names a blob in the trace's `resources/` (its SHA-1 and an
   extension, `snapshotter.ts:150-159`), and `ref` says "the same as N snapshots ago".

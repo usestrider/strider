@@ -26,7 +26,7 @@
  * @since 0.1.0
  */
 import * as Clock from "effect/Clock"
-import * as Context from "effect/Context"
+import type * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Predicate from "effect/Predicate"
@@ -441,9 +441,8 @@ export interface LaunchOptions {
    * `Firefox.LaunchOptions`' `prefs` overrides both. On Chromium, a context that emulates a mobile device with touch
    * matches `(hover: none)` and `(pointer: coarse)` instead.
    *
-   * In a `userDataDir` you keep, Firefox saves the preferences a launch writes, these two pointer preferences
-   * included, into the directory's `prefs.js`, so a later launch in that directory keeps them, a launch with a
-   * window too.
+   * In a `userDataDir` you keep, the two pointer preferences last as long as the launch: closing the browser takes them
+   * back, so a later launch with a window reports the machine's own devices.
    *
    * @default true, except on WebKit, which opens a window
    */
@@ -496,9 +495,11 @@ export interface LaunchOptions {
    *
    * **Gotchas**
    *
-   * Firefox saves the preferences a launch writes, from its launch profile and, when headless, the pointer
-   * preferences `ui.primaryPointerCapabilities` and `ui.allPointerCapabilities`, into this directory's `prefs.js`. A
-   * later launch in the same directory keeps them, even one that doesn't write them, such as a launch with a window.
+   * On Firefox, closing the browser takes back the preferences the launch wrote to this directory, in `user.js` and
+   * `prefs.js`: each gets the value it had before, or is unset. A preference changed to another value while Firefox ran
+   * stays, as do cookies, storage, and history. If the program is killed first, or taking them back fails, which
+   * doesn't fail the close, the next launch in the directory takes them back. A launch reads both files first, so it
+   * fails with `ConnectionFailed`, at the stage `refused`, when one is there and can't be read.
    *
    * **Example** (Keeping a profile in a directory beside the program)
    *

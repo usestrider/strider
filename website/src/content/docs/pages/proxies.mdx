@@ -74,8 +74,10 @@ const staging = Effect.fn("staging")(function*() {
 
 Entries contain no URL scheme, port, wildcard, or CIDR range. A hostname matches that host, and
 `.example.com` matches the subdomains of `example.com` but not `example.com` itself. Launched WebKit refuses the
-leading-dot form, and its hostname entries also match their subdomains. `localhost`, `127.0.0.1`, and `::1` always stay direct, so browser control
-connections also avoid the proxy.
+leading-dot form, and its hostname entries also match their subdomains. Local destinations (`localhost`,
+`*.localhost`, `127.0.0.1`, and `::1`) go through the proxy too, so list them to reach a local server directly. A
+Firefox you connect to rather than launch sends them directly unless its own profile sets
+`network.proxy.allow_hijacking_localhost`.
 
 ## Proxy credentials
 

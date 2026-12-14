@@ -122,7 +122,7 @@ export const instrument = (source: string, id: string) => {
       "onFrame(() => { observation.callback = now(); if (observation.winner === null) { observation.winner = \"callback\"; observation.endVisibility = document.visibilityState ?? null };\n        clearTimer(timer)",
       1
     )
-    replace("await nextFrame(left)", "await nextFrame(left, (request as any).__rendering)", 1)
+    replace("await nextFrame(wait)", "await nextFrame(wait, (request as any).__rendering)", 1)
     replace(
       "return JSON.stringify(await act(request))",
       "return JSON.stringify({ ...await act(request), __rendering: (request as any).__rendering })",

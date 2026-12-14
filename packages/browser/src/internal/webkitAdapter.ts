@@ -166,9 +166,7 @@ export const connect: (
     // Pages that existed before are announced before the reply, and adopted
     yield* Envelope.enable().pipe(
       Protocol.on(root),
-      Effect.catch((error) =>
-        Launch.fail(new Browser.ConnectionFailed({ stage: "handshake", hint: error.message }), "connect")
-      )
+      Effect.catch((error) => Launch.handshakeFailed(error))
     )
     yield* root.drainObserved
     state.attachedAtConnect = false
@@ -178,6 +176,8 @@ export const connect: (
       info,
       capabilities,
       pauseScope: "browser",
+      continueKeepsCookie: false,
+      defaultFocus: "system",
       closing: Kit.closing(state),
       // Only the load events again (QUIRKS.md, Q11)
       reportsDocumentOpen: false,

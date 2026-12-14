@@ -3,10 +3,18 @@
  * and the page's input is known again once it gets through.
  */
 import { assert, describe, it } from "@effect/vitest"
+import { Browser, Deadline, Reason } from "@usestrider/browser"
+import * as Clock from "effect/Clock"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
-import type * as Adapter from "../src/internal/adapter.ts"
+import { TestClock } from "effect/testing"
+import * as Adapter from "../src/internal/adapter.ts"
+import * as BrowserImpl from "../src/internal/browser.ts"
+import * as BrowserClock from "../src/internal/browserClock.ts"
+import * as Fake from "../src/internal/fake.ts"
+import * as Handles from "../src/internal/handles.ts"
 import * as Input from "../src/internal/input.ts"
 import * as Keys from "../src/internal/keys.ts"
 import * as Operation from "../src/internal/operation.ts"
@@ -24,7 +32,7 @@ const release: ReadonlyArray<Adapter.InputEvent> = [{
 
 const broken = (): Input.State => {
   const state = Input.make()
-  state.broken = Option.some({ description: "mouse.up: the page didn't answer", release })
+  state.broken = Option.some({ description: "mouse.up: the page didn't answer", release: Input.owing(release) })
   return state
 }
 
@@ -152,9 +160,7 @@ describe("Input.click", () => {
 describe("Input.uncertain", () => {
   const releases = (state: Input.State) =>
     Option.isSome(state.broken)
-      ? state.broken.value.release.map((event) =>
-        event._tag === "Mouse" || event._tag === "Key" ? event.type : event._tag
-      )
+      ? state.broken.value.release.map((event) => event.type)
       : []
 
   it("releases the button a double click pressed, once, and leaves the observed state alone", () => {
@@ -195,7 +201,7 @@ describe("uncertain modifier releases", () => {
     const events = Input.type(state, "A", "us")!
     Input.uncertain(state, "Keyboard.press", events)
     const expected = events.filter((event) => event._tag === "Key" && event.type === "up")
-    assert.deepStrictEqual(Option.getOrThrow(state.broken).release, expected)
+    assert.deepStrictEqual(Input.owedEvents(state, Option.getOrThrow(state.broken).release), expected)
   })
 })
 
@@ -216,7 +222,7 @@ describe("Input handover settlement", () => {
       }
       assert.deepStrictEqual(Option.getOrThrow(state.broken), {
         description: "mouse.up: the page didn't answer",
-        release
+        release: Input.owing(release)
       })
     })
   }
@@ -310,7 +316,9 @@ describe("Input key events", () => {
   it("records a modifier keyup without its own flag and leaves an existing hold alone", () => {
     const state = Input.make()
     Input.uncertain(state, "Keyboard.press", Input.type(state, "Meta", "us")!)
-    assert.deepStrictEqual(keys(Option.getOrThrow(state.broken).release), ["up:Meta:false:false"])
+    assert.deepStrictEqual(keys(Input.owedEvents(state, Option.getOrThrow(state.broken).release)), [
+      "up:Meta:false:false"
+    ])
     const held = Input.make()
     held.keys.push(Keys.definition("Meta")!)
     Input.uncertain(held, "Keyboard.press", Input.type(held, "Meta", "us")!)
@@ -343,3 +351,407 @@ describe("Input key events", () => {
     ])
   })
 })
+
+describe("modifiers given to a gesture while modifiers are held", () => {
+  const shiftLeft = () => Keys.definition("Shift")!
+  const held = (...definitions: ReadonlyArray<Keys.Definition>) => {
+    const state = Input.make()
+    state.keys.push(...definitions)
+    return state
+  }
+  const flags = (modifiers: Adapter.Modifiers) =>
+    (["alt", "control", "meta", "shift"] as const).filter((name) => modifiers[name]).join("+")
+  const shown = (events: ReadonlyArray<Adapter.InputEvent> | undefined) =>
+    (events ?? []).map((event) =>
+      event._tag === "Key"
+        ? `${event.type}:${event.code}:${flags(event.modifiers)}`
+        : event._tag === "Mouse"
+        ? `mouse.${event.type}:${flags(event.modifiers)}`
+        : event._tag
+    )
+
+  it("carries what is held when the gesture names no modifiers", () => {
+    const state = held(shiftLeft())
+    assert.deepStrictEqual(shown(Input.click(state, { x: 1, y: 2 }, "left", 1)), [
+      "mouse.move:shift",
+      "mouse.down:shift",
+      "mouse.up:shift"
+    ])
+    assert.isTrue(Input.anyModifier(state))
+  })
+
+  it("lifts a held modifier for a gesture with an empty list, and presses it again after", () => {
+    const state = held(shiftLeft())
+    assert.deepStrictEqual(shown(Input.click(state, { x: 1, y: 2 }, "left", 1, [])), [
+      "up:ShiftLeft:",
+      "mouse.move:",
+      "mouse.down:",
+      "mouse.up:",
+      "down:ShiftLeft:shift"
+    ])
+    assert.isFalse(Input.anyModifier(state, []))
+    // The state is the caller's: building the gesture changes nothing in it
+    assert.deepStrictEqual(state.keys, [shiftLeft()])
+  })
+
+  it("replaces a held modifier with the ones given, restoring the held one last", () => {
+    const state = held(shiftLeft())
+    assert.deepStrictEqual(shown(Input.click(state, { x: 1, y: 2 }, "left", 1, ["Control"])), [
+      "up:ShiftLeft:",
+      "down:ControlLeft:control",
+      "mouse.move:control",
+      "mouse.down:control",
+      "mouse.up:control",
+      "up:ControlLeft:",
+      "down:ShiftLeft:shift"
+    ])
+  })
+
+  it("keeps a held modifier the list names, without sending its key", () => {
+    const state = held(shiftLeft())
+    assert.deepStrictEqual(shown(Input.click(state, { x: 1, y: 2 }, "left", 1, ["Shift"])), [
+      "mouse.move:shift",
+      "mouse.down:shift",
+      "mouse.up:shift"
+    ])
+  })
+
+  it("lifts and restores a modifier by the side held", () => {
+    const state = held(Keys.definition("ShiftRight")!)
+    assert.deepStrictEqual(shown(Input.click(state, { x: 1, y: 2 }, "left", 1, [])), [
+      "up:ShiftRight:",
+      "mouse.move:",
+      "mouse.down:",
+      "mouse.up:",
+      "down:ShiftRight:shift"
+    ])
+  })
+
+  it("leaves a held key that isn't a modifier alone", () => {
+    const state = held(Keys.definition("a", "us")!, shiftLeft())
+    assert.deepStrictEqual(shown(Input.click(state, { x: 1, y: 2 }, "left", 1, [])), [
+      "up:ShiftLeft:",
+      "mouse.move:",
+      "mouse.down:",
+      "mouse.up:",
+      "down:ShiftLeft:shift"
+    ])
+  })
+
+  it("types the unshifted character for a press with an empty list while Shift is held", () => {
+    const state = held(shiftLeft())
+    const events = Input.type(state, "a", "us", [])!
+    assert.deepStrictEqual(shown(events), ["up:ShiftLeft:", "down:KeyA:", "up:KeyA:", "down:ShiftLeft:shift"])
+    const typed = events.find((event) => event._tag === "Key" && event.type === "down" && event.code === "KeyA")
+    assert.deepStrictEqual(typed?._tag === "Key" ? typed.text : undefined, Option.some("a"))
+  })
+
+  it("keeps the other held modifiers for a character its layout shifts, when the press names none", () => {
+    const state = held(Keys.definition("Control")!)
+    assert.deepStrictEqual(shown(Input.type(state, "A", "us")), [
+      "down:ShiftLeft:control+shift",
+      "down:KeyA:control+shift",
+      "up:KeyA:control+shift",
+      "up:ShiftLeft:control"
+    ])
+  })
+
+  it("does not repeat a modifier key that the gesture just lifted", () => {
+    const state = held(shiftLeft())
+    for (const events of [Input.type(state, "Shift", "us", [])!, Input.press(state, shiftLeft(), [])]) {
+      const pressed = events.find((event) => event._tag === "Key" && event.type === "down")
+      assert.strictEqual(pressed?._tag === "Key" ? pressed.autoRepeat : undefined, false)
+    }
+  })
+
+  it("keeps a character's layout Shift while replacing the caller's held modifiers", () => {
+    const state = held(Keys.definition("Control")!)
+    const events = Input.type(state, "A", "us", [])!
+    assert.deepStrictEqual(shown(events), [
+      "up:ControlLeft:",
+      "down:ShiftLeft:shift",
+      "down:KeyA:shift",
+      "up:KeyA:shift",
+      "up:ShiftLeft:",
+      "down:ControlLeft:control"
+    ])
+    const typed = events.find((event) => event._tag === "Key" && event.code === "KeyA" && event.type === "down")
+    assert.deepStrictEqual(typed?._tag === "Key" ? typed.text : undefined, Option.some("A"))
+  })
+
+  it("lifts and restores held modifiers for a hover, a drag and a tap", () => {
+    const state = held(shiftLeft())
+    for (
+      const events of [
+        Input.move(state, { x: 3, y: 4 }, 1, []),
+        Input.drag(state, { x: 1, y: 2 }, { x: 5, y: 6 }, 1, []),
+        Input.tap(state, { x: 1, y: 2 }, [])
+      ]
+    ) {
+      const shownEvents = shown(events)
+      assert.strictEqual(shownEvents[0], "up:ShiftLeft:")
+      assert.strictEqual(shownEvents.at(-1), "down:ShiftLeft:shift")
+      assert.isTrue(
+        events.every((event) => event._tag === "Key" || ("modifiers" in event && !event.modifiers.shift))
+      )
+    }
+  })
+
+  it("records pressing a lifted modifier again when the gesture fails, after releasing what it pressed", () => {
+    const state = held(shiftLeft())
+    Input.uncertain(state, "Mouse.click", Input.click(state, { x: 1, y: 2 }, "left", 1, ["Control"]))
+    assert.deepStrictEqual(shown(Input.owedEvents(state, Option.getOrThrow(state.broken).release)), [
+      "mouse.up:control",
+      "up:ControlLeft:",
+      "down:ShiftLeft:shift"
+    ])
+    // A gesture's own release of a held key isn't a lift: nothing presses it again
+    const plain = held(Keys.definition("Meta")!)
+    Input.uncertain(plain, "Keyboard.press", Input.type(plain, "Meta", "us")!)
+    assert.isTrue(Option.isNone(plain.broken))
+  })
+
+  it.effect("presses the lifted modifier again before the next gesture, or leaves the state unknown", () =>
+    Effect.gen(function*() {
+      const state = held(shiftLeft())
+      Input.uncertain(state, "Mouse.click", Input.click(state, { x: 1, y: 2 }, "left", 1, []))
+      const failing = yield* Input.recover(state, () => Effect.fail("refused"))
+      assert.isTrue(Option.isSome(failing))
+      const sent: Array<ReadonlyArray<Adapter.InputEvent>> = []
+      const unknown = yield* Input.recover(state, (events) => Effect.sync(() => void sent.push(events)))
+      assert.isTrue(Option.isNone(unknown))
+      assert.deepStrictEqual(sent.map(shown), [["mouse.up:", "down:ShiftLeft:shift"]])
+    }))
+
+  it("forgets pressing a held key again once that key is released", () => {
+    const state = held(shiftLeft())
+    Input.uncertain(state, "Mouse.click", Input.click(state, { x: 1, y: 2 }, "left", 1, []))
+    const [shift] = state.keys.splice(0, 1)
+    Input.released(state, shift!)
+    assert.deepStrictEqual(shown(Input.owedEvents(state, Option.getOrThrow(state.broken).release)), ["mouse.up:"])
+  })
+})
+
+describe("restoring held modifiers after a partial dispatch", () => {
+  for (const failure of ["rejected", "timeout", "release"] as const) {
+    const failedRelease = failure === "release"
+    it.effect(
+      failedRelease
+        ? "preserves a pending modifier restore when another held key's release fails"
+        : `starts restoring a lifted modifier after ${failure} without waiting for another gesture`,
+      () =>
+        Effect.gen(function*() {
+          const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+          const reached = yield* Deferred.make<void>()
+          const physicalKeys = new Set<string>()
+          let failGesture = false
+          let refuseRestore = false
+          let refuseRelease = false
+          const rejected = () =>
+            Effect.fail(
+              new Adapter.AdapterError({
+                reason: new Reason.BackendFailure({ kind: "Rejected", method: "input", hint: "test rejection" })
+              })
+            )
+          const layer = BrowserImpl.layer((sink) =>
+            Fake.connect([], {
+              info: new Browser.Info(Fake.info),
+              capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+            })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+              ...adapter,
+              dispatchInput: Effect.fnUntraced(function*(_page, events) {
+                for (const event of events) {
+                  if (event._tag === "Mouse" && failGesture) {
+                    failGesture = false
+                    if (failure === "timeout") {
+                      yield* Deferred.succeed(reached, undefined)
+                      return yield* Effect.never
+                    }
+                    return yield* rejected()
+                  }
+                  if (event._tag !== "Key") continue
+                  if (event.code === "ShiftLeft" && event.type === "down" && refuseRestore) {
+                    return yield* rejected()
+                  }
+                  if (event.code === "KeyX" && event.type === "up" && refuseRelease) {
+                    refuseRelease = false
+                    return yield* rejected()
+                  }
+                  if (event.type === "down") physicalKeys.add(event.code)
+                  else physicalKeys.delete(event.code)
+                }
+              })
+            })))
+          )
+          yield* Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const other = yield* page.keyboard.hold("x")
+            yield* page.keyboard.hold("Shift")
+            failGesture = true
+            refuseRestore = failedRelease
+            const click = page.mouse.click({ x: 1, y: 2 }, { modifiers: [] }).pipe(
+              Deadline.within("1 second"),
+              Effect.result
+            )
+            const pending = yield* click.pipe(Effect.forkScoped)
+            if (failure === "timeout") {
+              yield* Deferred.await(reached)
+              yield* TestClock.adjust("1 second")
+            }
+            const result = yield* Fiber.join(pending)
+            assert.strictEqual(result._tag, "Failure")
+            if (failure === "timeout" && result._tag === "Failure") assert.isTrue(Deadline.isTimeout(result.failure))
+            const state = Handles.page(page).entry.inputState
+            // A detached cleanup is allowed, but it must already have been started by the failed gesture.
+            for (const cleanup of state.cleanups) yield* Deferred.await(cleanup.done)
+            if (failedRelease) {
+              refuseRelease = true
+              yield* other.release
+              refuseRestore = false
+              yield* page.keyboard.press("b")
+            }
+            assert.isTrue(physicalKeys.has("ShiftLeft"), "the scoped Shift must be restored on the page")
+          }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+        }).pipe(Effect.scoped)
+    )
+  }
+})
+
+describe("a held release during detached restoration", () => {
+  for (const interruptRelease of [false, true]) {
+    it.effect(
+      interruptRelease
+        ? "still releases the scoped key after its explicit release is interrupted waiting for restoration"
+        : "bounds the next gesture while detached restoration has not answered",
+      () =>
+        Effect.gen(function*() {
+          const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+          const restoring = yield* Deferred.make<void>()
+          const answered = yield* Deferred.make<void>()
+          let shiftDown = false
+          let failed = false
+          const layer = BrowserImpl.layer((sink) =>
+            Fake.connect([], {
+              info: new Browser.Info(Fake.info),
+              capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+            })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+              ...adapter,
+              dispatchInput: Effect.fnUntraced(function*(_page, events) {
+                if (
+                  failed &&
+                  events.some((event) => event._tag === "Key" && event.type === "down" && event.code === "ShiftLeft")
+                ) {
+                  yield* Deferred.succeed(restoring, undefined)
+                  yield* Deferred.await(answered)
+                }
+                for (const event of events) {
+                  if (!failed && event._tag === "Mouse") {
+                    failed = true
+                    return yield* Effect.fail(
+                      new Adapter.AdapterError({
+                        reason: new Reason.BackendFailure({ kind: "Rejected", method: "input", hint: "test rejection" })
+                      })
+                    )
+                  }
+                  if (event._tag === "Key" && event.code === "ShiftLeft") shiftDown = event.type === "down"
+                }
+              })
+            })))
+          )
+          yield* Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            yield* Effect.scoped(Effect.gen(function*() {
+              const held = yield* page.keyboard.hold("Shift")
+              const clicked = yield* page.mouse.click({ x: 1, y: 2 }, { modifiers: [] }).pipe(Effect.result)
+              assert.strictEqual(clicked._tag, "Failure")
+              yield* Deferred.await(restoring)
+              // Always unblock the detached task, including when an assertion fails.
+              yield* Effect.gen(function*() {
+                if (interruptRelease) {
+                  const releasing = yield* held.release.pipe(Effect.forkScoped)
+                  // TestClock waits for the fibers to suspend; release is waiting for the restore's answer.
+                  yield* TestClock.adjust("1 millis")
+                  yield* Fiber.interrupt(releasing)
+                } else {
+                  const next = yield* page.keyboard.press("a").pipe(
+                    Deadline.within("1 second"),
+                    Effect.result,
+                    Effect.forkScoped
+                  )
+                  yield* TestClock.adjust("1 second")
+                  const result = yield* Fiber.join(next)
+                  assert(result._tag === "Failure" && Deadline.isTimeout(result.failure))
+                }
+              }).pipe(Effect.ensuring(Deferred.succeed(answered, undefined)))
+              yield* Input.settle(Handles.page(page).entry.inputState)
+            }))
+            assert.isFalse(shiftDown, "scope close must release Shift even after an interrupted explicit release")
+            assert.strictEqual(Handles.page(page).entry.inputState.keys.length, 0)
+          }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+        }).pipe(Effect.scoped)
+    )
+  }
+})
+
+it("does not restore a released modifier through another pending key's flags", () => {
+  const state = Input.make()
+  const shift = Keys.definition("Shift")!
+  const control = Keys.definition("Control")!
+  state.keys.push(shift, control)
+  Input.uncertain(state, "failed click", Input.click(state, { x: 1, y: 2 }, "left", 1, []))
+  state.keys.splice(state.keys.indexOf(shift), 1)
+  Input.released(state, shift)
+  const remaining = Option.getOrThrow(state.broken).release
+  assert.isTrue(
+    remaining.some((event) => event._tag === "Key" && event.type === "down" && event.code === "ControlLeft")
+  )
+  // What is owed is built into events when sent, from the keys held then
+  assert.isTrue(Input.owedEvents(state, remaining).every((event) => !("modifiers" in event) || !event.modifiers.shift))
+})
+
+it.effect("restores a lifted modifier without repeat or stale flags when the same key has two holds", () =>
+  Effect.gen(function*() {
+    const state = Input.make()
+    state.keys.push(Keys.definition("Shift")!, Keys.definition("Shift")!)
+    const events = Input.click(state, { x: 1, y: 2 }, "left", 1, [])
+    // Both acquisitions share one physical key: the gesture lifts it once before the mouse input fails.
+    assert.strictEqual(events.filter((event) => event._tag === "Key" && event.type === "up").length, 1)
+    Input.uncertain(state, "failed plain click during two Shift holds", events)
+    const sent: Array<ReadonlyArray<Adapter.InputEvent>> = []
+    yield* Input.restore(state, events, (owed) => Effect.sync(() => void sent.push(owed)))
+    yield* Input.settle(state)
+    assert.deepStrictEqual(
+      sent.flat().map((event) =>
+        event._tag === "Key"
+          ? { type: event.type, shift: event.modifiers.shift, repeat: event.autoRepeat }
+          : event._tag === "Mouse"
+          ? { type: event.type, shift: event.modifiers.shift }
+          : { type: event._tag }
+      ),
+      [
+        { type: "up", shift: false },
+        { type: "down", shift: true, repeat: false }
+      ]
+    )
+    assert.strictEqual(state.keys.length, 2)
+  }))
+
+for (const remainingCode of ["ShiftRight", "ShiftLeft"] as const) {
+  it.effect(`keeps ${remainingCode} held when retrying another hold's failed release`, () =>
+    Effect.gen(function*() {
+      const state = Input.make()
+      const released = Keys.definition("ShiftLeft")!
+      const remaining = Keys.definition(remainingCode)!
+      state.keys.push(released, remaining)
+      const attempted = Input.keyUp(state, released)
+      assert(attempted._tag === "Key" && attempted.modifiers.shift)
+      // A held release forgets only its own acquisition before sending the keyup.
+      state.keys.splice(0, 1)
+      Input.owe(state, "failed ShiftLeft release", Input.owing([attempted]))
+      const sent: Array<ReadonlyArray<Adapter.InputEvent>> = []
+      const unknown = yield* Input.recover(state, (events) => Effect.sync(() => void sent.push(events)))
+      assert.isTrue(Option.isNone(unknown))
+      assert.deepStrictEqual(sent, [[attempted]])
+      assert.deepStrictEqual(state.keys, [remaining])
+    }))
+}

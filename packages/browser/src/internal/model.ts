@@ -42,6 +42,7 @@ import * as Kit from "./adapterKit.ts"
 import * as BoundedAdapter from "./boundedAdapter.ts"
 import * as ConsoleArguments from "./consoleArguments.ts"
 import type * as Events from "./events.ts"
+import type * as Execution from "./execution.ts"
 import * as Fold from "./fold.ts"
 import type * as Input from "./input.ts"
 import * as Obligations from "./obligations.ts"
@@ -217,6 +218,10 @@ export type HopEnd =
     readonly transferBytes: Option.Option<number>
     /** The response body's own length, content-coded, without transfer framing, where the backend reports it. */
     readonly bodyBytes: Option.Option<number>
+    /** The request's header block as sent, in bytes, where the backend reports it. */
+    readonly requestHeadersBytes: Option.Option<number>
+    /** The response's header block as received, in bytes, where the backend reports it. */
+    readonly responseHeadersBytes: Option.Option<number>
     readonly at: MonotonicInstant.MonotonicInstant
     /** The protocol, where the backend says it only now (WebKit). */
     readonly httpVersion: Option.Option<string>
@@ -228,6 +233,10 @@ export type HopEnd =
   | {
     readonly _tag: "Failed"
     readonly error: string
+    /** The request's header block as sent, in bytes, where the backend reported it before the hop failed. */
+    readonly requestHeadersBytes: Option.Option<number>
+    /** The response's header block as received, in bytes, where the backend reported it before the hop failed. */
+    readonly responseHeadersBytes: Option.Option<number>
     /** Set only by connection teardown, never inferred from protocol error text. */
     readonly connectionLost?: true
     /** Canceled by a navigation or the page, which isn't a failure of the network (CLI.md, the digest). */
@@ -244,6 +253,21 @@ export interface HopState {
   readonly sent: Option.Option<ReadonlyArray<NetworkRequest.HeaderField>>
   /** The headers as the network received them, likewise. */
   readonly received: Option.Option<ReadonlyArray<NetworkRequest.HeaderField>>
+  /** The request as a route's changes sent it, once the browser took them (`ContinuedRequest`). */
+  readonly continued: Option.Option<ContinuedRequest>
+}
+
+/**
+ * A request as a route's changes sent it: what continuing it told the browser to send, set once the browser took
+ * the changes. A change the backend refused, so the request went on unchanged, leaves none.
+ */
+export interface ContinuedRequest {
+  readonly url: Url.Url
+  readonly method: NetworkRequest.NetworkRequest["method"]
+  /** The whole set of headers it was given, when a change set them. */
+  readonly headers: Option.Option<Readonly<Record<string, string>>>
+  /** The body it was given, when a change set one: empty when a change cleared it. */
+  readonly body: Option.Option<Uint8Array>
 }
 
 /** One redirect hop of a request, kept until it ends and then while there is room (`maxHops`). */
@@ -427,7 +451,7 @@ export interface PageState {
 }
 
 export interface PageEntry {
-  execution: import("./execution.ts").Dispatch
+  execution: Execution.Dispatch
   readonly id: Target.NavigableId
   /** Fixed: a page never changes context. */
   readonly context: UserContext.Id
@@ -500,7 +524,8 @@ export interface ContextState {
 }
 
 export interface StorageSourceObserver {
-  readonly observe: (origins: ReadonlyArray<string>, cookieOnly?: boolean) => void
+  /** Called with the page whose document or request reached the origins, where one did. */
+  readonly observe: (origins: ReadonlyArray<string>, cookieOnly?: boolean, page?: PageEntry) => void
   readonly origins: Map<Target.NavigableId, string>
 }
 
@@ -626,7 +651,7 @@ export interface Model {
   /** Observes storage sources only within the requesting context's scope. */
   readonly observeStorageSources: (
     context: ContextEntry,
-    observe: (origins: ReadonlyArray<string>, cookieOnly?: boolean) => void
+    observe: StorageSourceObserver["observe"]
   ) => Effect.Effect<void, never, Scope.Scope>
   /** The navigation's entry, created by whichever comes first: its first fact, or the caller waiting for it. */
   readonly navigation: (id: PageNavigation.Id) => Effect.Effect<NavigationEntry>

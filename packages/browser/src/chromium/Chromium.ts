@@ -22,6 +22,7 @@ import * as CdpAdapter from "../internal/cdpAdapter.ts"
 import * as ChromiumIdentity from "../internal/chromiumIdentity.ts"
 import * as ChromiumLauncher from "../internal/chromiumLauncher.ts"
 import * as Connect from "../internal/connect.ts"
+import * as EndpointSource from "../internal/endpointSource.ts"
 import * as LaunchOptionsImpl from "../internal/launchOptions.ts"
 import * as ProxyHttpClient from "../internal/proxyHttpClient.ts"
 import * as CdpConnection from "../protocol/CdpConnection.ts"
@@ -302,9 +303,12 @@ export const layerConnect = (
       const url = yield* Connect.chromiumWebSocket(endpoint, options).pipe(Effect.provide(ProxyHttpClient.layer))
       const transport = yield* Connect.webSocket(url, options)
       const sockets = yield* Socket.WebSocketConstructor
+      // A claim connects later, from an operation that doesn't know where the endpoint came from
+      const variable = yield* EndpointSource.Variable
       const claimClient = Connect.webSocket(url, options).pipe(
         Effect.flatMap(CdpConnection.make),
         Effect.provideService(Socket.WebSocketConstructor, sockets),
+        Effect.provideService(EndpointSource.Variable, variable),
         Effect.mapError((error) =>
           Adapter.protocolError(
             new Protocol.ProtocolError({

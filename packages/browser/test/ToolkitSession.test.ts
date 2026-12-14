@@ -3,7 +3,7 @@
  * and the digest calls a page by the name it has as each line is noted.
  */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Declaration, Dialog, Snapshot, Target } from "@usestrider/browser"
+import { Browser, type Declaration, Dialog, Snapshot, Target } from "@usestrider/browser"
 import { CapturePolicy } from "@usestrider/browser/ai"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"

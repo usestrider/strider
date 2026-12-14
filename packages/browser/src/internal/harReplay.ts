@@ -157,7 +157,9 @@ const withoutDelimiters = (bytes: Uint8Array, boundary: Uint8Array): Uint8Array 
   while (at + delimiter.length <= bytes.length) {
     const starts = at === 0 || (bytes[at - 2] === 0x0d && bytes[at - 1] === 0x0a)
     let offset = 0
-    while (starts && offset < delimiter.length && bytes[at + offset] === delimiter[offset]) offset++
+    if (starts) {
+      while (offset < delimiter.length && bytes[at + offset] === delimiter[offset]) offset++
+    }
     if (starts && offset === delimiter.length) {
       kept.set(bytes.subarray(from, at), length)
       length += at - from

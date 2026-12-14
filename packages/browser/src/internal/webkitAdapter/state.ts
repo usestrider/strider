@@ -30,6 +30,8 @@ import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as Groups from "../objectGroups.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
+import type * as RequestSizes from "../requestSizes.ts"
+import type * as RequestTiming from "../requestTiming.ts"
 import * as Retired from "../retired.ts"
 import type * as WebKitAutomation from "../webkitAutomation.ts"
 import * as WebKitWire from "../webkitWire.ts"
@@ -37,8 +39,8 @@ import * as WebKitWire from "../webkitWire.ts"
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
 export interface ContextEntry {
-  readonly requestSizes?: Map<string, import("../requestSizes.ts").Collector> | undefined
-  readonly requestTiming?: Map<string, import("../requestTiming.ts").Collector> | undefined
+  readonly requestSizes?: Map<string, RequestSizes.Collector> | undefined
+  readonly requestTiming?: Map<string, RequestTiming.Collector> | undefined
   readonly id: UserContext.Id
   /** WebKit's id; the default context's too, once a page in it reports it. */
   browserContextId: string | undefined
@@ -299,9 +301,11 @@ export interface State extends Kit.Ending {
   readonly pairedHandles: Set<string>
   readonly pairing: Semaphore.Semaphore
   /**
-   * Held while a page is given emulated focus and the browser's other emulated pages are checked, so that one page's
-   * activation never falls between another's activation and its check. One per launched browser, since every
+   * Held while a page is given emulated focus and the browser's other emulated pages are checked, and while a page
+   * created under the system's focus is given it, which nothing checks, so that one page's activation never falls
+   * between another's activation and its check. One per launched browser, since every
    * context's process puts its windows on the same display, whose window manager moves focus across all of them.
+   * Taken only through `withFocusPermit`, which waits for it no longer than the operation's deadline.
    */
   readonly focusPermit: Semaphore.Semaphore
   /** The window's size less the viewport's, measured once per process: its toolbar. */
