@@ -2628,7 +2628,7 @@ export function engine(render: (root: SnapNode) => string) {
     readonly compound: string
   }
 
-  /** A member of a selector list: its text, its compounds, and whether it names `:scope` anywhere. */
+  /** A member of a selector list: its text, its compounds, and whether it names `:scope` anywhere, as itself or `&`. */
   interface CssMember {
     readonly text: string
     readonly parts: ReadonlyArray<CssPart>
@@ -2753,7 +2753,8 @@ export function engine(render: (root: SnapNode) => string) {
    * NUL is U+FFFD. A function, `(`, `[` or `{` opens a block that only its own closer ends, or the end of the input,
    * and what a block holds stays in its compound, as a combinator inside `:is()` or an attribute value does. A
    * comment joins nothing. A member names `:scope` where one colon, then that identifier, with nothing but comments
-   * between them, stand outside `[]` and `{}`, which hold no selector.
+   * between them, stand outside `[]` and `{}`, which hold no selector, and where `&` does, which outside a style rule
+   * is `:scope`.
    */
   const splitSelector = (source: string): Array<CssMember> => {
     const selector = source.replace(/\r\n?|\f/g, "\n").replace(/\0/g, "�")
@@ -2790,8 +2791,8 @@ export function engine(render: (root: SnapNode) => string) {
         continue
       }
       if (
-        kind === "identifier" && colons === 1 && value.toLowerCase() === "scope" &&
-        closers.every((closer) => closer === ")")
+        (kind === "identifier" && colons === 1 && value.toLowerCase() === "scope" ||
+          kind === "delimiter" && value === "&") && closers.every((closer) => closer === ")")
       ) scope = true
       colons = kind === "delimiter" && value === ":" ? colons + 1 : 0
       if (kind === "open") {
