@@ -545,6 +545,46 @@ describe("an endpoint that came from a variable", () => {
   }
   const fromVariable = Effect.provideService(EndpointSource.Variable, "REMOTE_BROWSER")
 
+  for (
+    const [name, connect] of [
+      ["Chromium", Chromium.layerConnect],
+      ["BiDi", Bidi.layerConnect]
+    ] as const
+  ) {
+    it.effect(`keeps the variable's endpoint out of a rejected ${name} protocol handshake`, () =>
+      Effect.gen(function*() {
+        const methods: Array<string> = []
+        const constructor: Socket.WebSocketConstructor["Service"] = (url) => {
+          let receive: ((event: Socket.WebSocketEvent) => void) | undefined
+          return {
+            readyState: 1,
+            addEventListener: (type, listener) => {
+              if (type === "message") receive = listener
+            },
+            removeEventListener: () => {},
+            close: () => {},
+            send: (data) => {
+              const { id, method } = JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data))
+              methods.push(method)
+              const message = `Session unavailable at ${url}`
+              const reply = name === "BiDi"
+                ? { id, type: "error", error: "session not created", message }
+                : { id, error: { code: -32000, message } }
+              receive!({ data: JSON.stringify(reply) })
+            }
+          }
+        }
+        const error = yield* Layer.build(connect(at("ws"))).pipe(
+          Effect.scoped,
+          Effect.provideService(Socket.WebSocketConstructor, constructor),
+          fromVariable,
+          Effect.flip
+        )
+        assert.deepStrictEqual(methods, [name === "BiDi" ? "session.new" : "Browser.getVersion"])
+        assertNamed(error.message)
+      }))
+  }
+
   for (const preset of ["strict", "local"] as const) {
     for (const [name, connect] of sockets) {
       it.effect(`is named by ${name}'s refused WebSocket under "${preset}"`, () =>
