@@ -35,6 +35,8 @@ and stock WebKit, and every member the API declares is built. One declared befor
     On Apple Silicon macOS, `pnpm test:integration:macos --no-file-parallelism` downloads the separately pinned
     Chrome for Testing and Firefox builds in `test/integration/browsers.macos.json`, verifies their SHA-256 hashes,
     and runs their adapter and slice suites with exact version checks. Install Homebrew `openssl@3` first.
+    `STRIDER_INTEGRATION_JOB=firefox` runs Firefox's files alone, and `chromium` all the others
+    (`vitest.integration.macos.config.ts`); unset, both browsers' run.
     WebKitGTK, Xvfb, Linux host settings and the other integration suites remain Linux-only. macOS traffic
     recording is refused; its fonts and display come from the host, not Nix.
     `scripts/integration-macos.md` describes the entry point and its CI job.
@@ -87,7 +89,7 @@ and stock WebKit, and every member the API declares is built. One declared befor
   with the pinned Chromium's version in its user agents, so a Chromium roll reruns it. Each `source/` keeps its license beside it; a new source
   whose output is published adds its notice to `packages/browser/THIRD_PARTY_NOTICES.md`, and a roll updates it.
 - `.github/workflows/`: CI. `checks.yml` runs `pnpm all`, `pnpm build` and `pnpm pack-check` on every pull
-  request and every push to `main`, in the Nix environment's default shell; `integration.yml` runs the integration tests every night, and on demand for any branch, one run per branch at a time: a Linux job per browser and one for the other files, and one on macOS (optional on demand), keeping the log of a failed run; `docs.yml` deploys the site once a release publishes, from the commit it released, and on demand the latest release, a release tag or a `docs/*` branch (a docs hotfix: branch from the release tag, fix the guide there and on `main`, and the maintainer dispatches `docs.yml` with that branch as `ref`); `release.yml`, run by hand, publishes to npm
+  request and every push to `main`, in the Nix environment's default shell; `integration.yml` runs the integration tests every night, and on demand for any branch, one run per branch at a time: a Linux job per browser and one for the other files, and macOS (optional on demand), which `STRIDER_INTEGRATION_JOB` splits into a Chromium and a Firefox job, keeping the log of a failed run; `docs.yml` deploys the site once a release publishes, from the commit it released, and on demand the latest release, a release tag or a `docs/*` branch (a docs hotfix: branch from the release tag, fix the guide there and on `main`, and the maintainer dispatches `docs.yml` with that branch as `ref`); `release.yml`, run by hand, publishes to npm
   the versions on `main` that npm doesn't have yet; `delete-merged-branches.yml` deletes a branch three days after its pull request merges.
   `compat.yml` is only a stub that lets GitHub dispatch the compat harness, an experimental, non-gating port of
   upstream suites that lives on the `compat-upstream-ports` branch and never runs on a schedule: dispatch it with
@@ -132,8 +134,8 @@ Linux commands are serial: `pnpm test:integration` excludes the twelve large loc
 `pnpm test:integration:heavy` opts into all twelve (32/256/600 MiB on four backends), and
 `pnpm test:integration:full` runs the complete suite in one invocation. Nightly and dispatched Linux CI use the
 full command for each of the four `STRIDER_INTEGRATION_JOB` selections; unset the variable for a local full-suite
-run. Files run serially within each job and in local runs. macOS keeps its full selection. Timing directories identify
-both command group and job (`all` locally), and snapshots record both, so combined artifacts do not overwrite.
+run. Files run serially within each job and in local runs. macOS keeps its full selection,
+whole or split by browser. Timing directories identify both command group and job (`all` locally), and snapshots record both, so combined artifacts do not overwrite.
 The full report also splits measured case time/counts by group, while shared hooks/startup remain in the complete
 run totals. Moving cases out of the default command does not reduce the full nightly cost.
 

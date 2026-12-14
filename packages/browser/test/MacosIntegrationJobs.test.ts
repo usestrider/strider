@@ -12,7 +12,7 @@ import {
 const root = fileURLToPath(new URL("../", import.meta.url))
 
 const selected = (job?: MacosIntegrationJob) => {
-  const { exclude, include } = macosIntegrationConfig(job).test.projects[0].test
+  const { exclude, include } = macosIntegrationConfig(job).test.projects[0]!.test
   return globSync(include, { cwd: root, exclude }).sort()
 }
 

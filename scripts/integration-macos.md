@@ -1,8 +1,8 @@
 # macOS integration
 
-CI runs it as the `integration-macos` job in `.github/workflows/integration.yml`, on GitHub's standard Apple Silicon
-`macos-15` runner ([runner image labels](https://github.com/actions/runner-images#available-images)). It runs independently
-of the Linux job, every night and on manual dispatch.
+CI runs it in `.github/workflows/integration.yml`, on GitHub's standard Apple Silicon `macos-15` runner
+([runner image labels](https://github.com/actions/runner-images#available-images)), independently of the Linux jobs,
+every night and on manual dispatch. `STRIDER_INTEGRATION_JOB` splits it into a job per browser (Jobs, below).
 
 Run locally on Apple Silicon macOS with Node 24 and the repository's pinned pnpm:
 
@@ -11,6 +11,25 @@ brew install openssl@3
 pnpm install --frozen-lockfile
 pnpm test:integration:macos --no-file-parallelism
 ```
+
+## Jobs
+
+`STRIDER_INTEGRATION_JOB` selects one browser's files (`vitest.integration.macos.config.ts`). Unset, both browsers'
+files run, as above; any value but these two is refused, including Linux's `webkit` and `other`.
+
+```sh
+STRIDER_INTEGRATION_JOB=firefox pnpm test:integration:macos --no-file-parallelism
+```
+
+- `firefox` runs the files whose names start with `Firefox`.
+- `chromium` runs every other file: those whose names start with `Chromium`, and the two that name no browser.
+  `slice/AttachedUploads.slice.test.ts` attaches to Chromium, and `adapter/StallProbe.test.ts` tests the probe that
+  watches Chromium's launches, on shell children, with no browser.
+
+So every file runs in exactly one job, and a new one whose name starts with neither browser's runs in Chromium's:
+`packages/browser/test/MacosIntegrationJobs.test.ts` checks both. Each job installs both browsers.
+
+## Pinned builds
 
 The entry point downloads Chrome for Testing 155.0.8059.79 (`mac-arm64`) and Firefox 158.0 (Mozilla's universal
 macOS DMG), verifies their SHA-256 before extracting or mounting, and deletes the temporary installation after
@@ -62,7 +81,7 @@ TLS fixtures with Homebrew OpenSSL 3, so check a change to any of them there. In
 traces; do not turn macOS findings into skips.
 
 For a reviewed timing investigation, dispatch `gh workflow run integration.yml --ref <reviewed-branch> -f retain_diagnostics=true`.
-This selects only the macOS job, running `STRIDER_TRACE_RETAIN_PASSES=1 pnpm test:integration:macos --no-file-parallelism`.
+This selects only macOS, running `STRIDER_TRACE_RETAIN_PASSES=1 pnpm test:integration:macos --no-file-parallelism`.
 The uploader runs on success, failure or cancellation and retains the log, commit/OS/Node/browser-pin metadata and
 `.data/integration-failures/` for 14 days. Passing artifacts retain host/engine diagnostics, overflow/attribution markers, and one `firefox-page-create` record per
 `browsingContext.create` (whether it built a window, reused an idle one, or made a blank tab, and its outcome), rather
@@ -98,7 +117,8 @@ The live database remains Crashpad-managed: its default pruning target is 128 Mi
 A single report or reports written between pruning passes can exceed it. The database lives only on that runner;
 only the bounded copies are uploaded. Delayed reports and abrupt runner termination can still prevent capture.
 
-`integration-macos-log` retains the log, bounded failure traces, Firefox's crash reports for a failed test in
+The macOS artifact (`integration-macos-log`, followed by the job's name when there is a job per browser) retains the
+log, bounded failure traces, Firefox's crash reports for a failed test in
 the Firefox adapter files (`Firefox.adapter.test.ts`, `FirefoxSpecific.test.ts`, `FirefoxCrashReportsWritten.test.ts`)
 (`.data/integration-failures/*-firefox-crash/`: `.extra` annotations and minidumps up to 8 MiB each, as
 `packages/browser/test/integration/failureTrace.ts` says), `.data/macos-crash-reports/`, and investigation
@@ -113,7 +133,9 @@ observing `Inspector.targetCrashed`. The collector verifies an exception minidum
 isolated browser's renderer list and its header time falls within that interval (rounded down at the start to
 match the header's one-second precision). `verification.state` is `verified`, `missing` or `not-observed`;
 `nativeReports` separately states whether any native files were retained. A successful suite with unverified
-capture fails the collector step after writing metadata. An already failing suite keeps its result and the
+capture fails the collector step after writing metadata, except with `STRIDER_INTEGRATION_JOB=firefox`, which doesn't
+run that case and so stays `not-observed`; `job` names the selection (`all` when unset). An already failing suite
+keeps its result and the
 explicit verification status. No extra crash, browser retry, polling or delay is introduced.
 
 A stall probe (`test/integration/stallProbe.ts`) watches every child launched with `--remote-debugging-pipe`
