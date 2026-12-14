@@ -526,6 +526,23 @@ describe("CdpAdapter headers of a document response", () => {
     }
   }
 
+  // A reload's revalidation as macOS Chrome for Testing 155 sent it, the ExtraInfo 5 ms after the load's end
+  it.effect("reports a revalidated document's 304 when its ExtraInfo comes after its load's end", () =>
+    Effect.gen(function*() {
+      const { apply, commit, facts, state } = yield* pendingDocument()
+      commit()
+      apply("Network.loadingFinished", finished)
+      apply("Network.responseReceivedExtraInfo", {
+        ...received(304, {}),
+        headersText: "HTTP/1.1 304 Not Modified\r\n\r\n",
+        requestId: "L1"
+      })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), reported)
+      assert.strictEqual(responses(facts)[0]!.status, 304)
+      assert.strictEqual(responses(facts)[0]!.statusText, "Not Modified")
+    }).pipe(Effect.scoped))
+
   // The load's end doesn't end the wait, so whatever else ends has to
   const ends: ReadonlyArray<
     readonly [string, (fixture: Effect.Success<ReturnType<typeof pendingDocument>>) => void]
@@ -671,17 +688,24 @@ describe("CdpAdapter headers of a document response", () => {
       assert.strictEqual(facts.at(-1)?._tag, "UserContextAdded")
     }).pipe(Effect.scoped))
 
-  it.effect("keeps a document's late Set-Cookie after a response pause changed its redirect status", () =>
+  // Nothing says whether a redirected document's own ExtraInfo is still to come, so its load's end ends the wait
+  it.effect("reports a redirected document at its load's end with the headers it has, before its late ExtraInfo", () =>
     Effect.gen(function*() {
       const { commit, extraResponse, facts, finish, redirect, respond, state } = yield* redirectedDocument()
       extraResponse(304, { etag: "\"redirect\"" })
       redirect()
       respond()
       commit()
+      yield* state.buffer.flush
+      assert.notInclude(tags(facts), "DocumentCommitted")
       finish()
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts).slice(-3), ["ResponseReceived", "RequestFinished", "DocumentCommitted"])
+      assert.strictEqual(responses(facts).at(-1)!.status, 200)
+      assert.strictEqual(responses(facts).at(-1)!.headers["set-cookie"], undefined)
       extraResponse(200, { "set-cookie": "final=yes" })
       yield* state.buffer.flush
-      assert.strictEqual(responses(facts).at(-1)?.headers["set-cookie"], "final=yes")
+      assert.strictEqual(responses(facts).length, 2)
     }).pipe(Effect.scoped))
 
   it.effect("releases a held document response when its iframe session ends", () =>
