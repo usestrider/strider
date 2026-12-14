@@ -107,6 +107,49 @@ until the deadline, the timeout's history reports the focus preparation. Firefox
 filling one can insert text into the document body instead. This is a known browser limitation of
 [`fill`](/docs/api/browser/Locator#Locator.fill).
 
+The step that focuses the element in `fill`, `clear`, `focus`, `press`, `pressSequentially`, and `selectText` runs
+as a user gesture, since a browser may refuse focus from a script without one, as stock WebKit does in a
+cross-origin frame. The page sees user activation from that step, and it may outlast the step.
+
+Before `fill` or `clear` sends any text or key, the focus must be on the element, inside it, or on the editing host or
+design-mode document it edits in. For an element in a frame, each document above it must also have the focus on the
+frame that leads to it. When the focus is elsewhere, as for an element with `visibility: hidden`, an inert one, or a
+disabled one whose check was turned off, or when a focus handler moved the focus out of the element's frame, the
+action fails with `WrongElement` and sends nothing, so the input never reaches another field. A zero-size element
+keeps the focus, so it can still be filled with the `visible` check off:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const fillHidden = Effect.fn("fillHidden")(function*(page: Page.Page) {
+  // Fails with WrongElement: an input with visibility: hidden can't keep the focus
+  yield* page.locator("#hidden-code").fill("1234", { checks: { visible: false } })
+})
+```
+
+`press` and `pressSequentially` fail with `WrongElement`, sending nothing, only when another element has the focus. When
+nothing specific has it, as when the target is a plain `<div>`, which can't take it, the keys are sent and go where the
+browser sends them: usually the page's `body`, or the root element (`<html>`) when it has the focus. For an element in a
+frame, the same holds in each document above it, where the frame that leads to the element may have the focus. To send keys to whichever element has the focus, use the page's keyboard:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const closePanel = Effect.fn("closePanel")(function*(page: Page.Page) {
+  // Fails with WrongElement if another element, such as an input, has the focus
+  yield* page.locator("#panel").press("Escape")
+  // Sends the key to whichever element has the focus
+  yield* page.keyboard.press("Escape")
+})
+```
+
+On Firefox and stock WebKit, `fill` also fails with `BackendFailure` (`method: "insertText"`) when the page's
+editing command reports that it inserted nothing; a canceled `beforeinput` isn't a failure. Chromium's command
+reports nothing, and stock WebKit's can report an insertion into an element that took none, such as one a
+`beforeinput` handler made uneditable, so there such a fill succeeds with the element unchanged.
+
 An action sends its input at most once. If it fails after the input may have reached the page, the error's
 [`diagnostics.dispatch`](/docs/errors#diagnostics) says so.
 

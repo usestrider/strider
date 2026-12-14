@@ -171,7 +171,8 @@ export type Action =
     readonly guard: boolean
     readonly checked?: boolean | undefined
   }
-  | { readonly _tag: "Focus" }
+  /** With `recipient`, it refuses when another element then has the focus, as keys sent to the page would reach that. */
+  | { readonly _tag: "Focus"; readonly recipient?: boolean }
   | { readonly _tag: "SelectText" }
   | { readonly _tag: "Blur" }
   | { readonly _tag: "Scroll" }
@@ -187,6 +188,13 @@ export type Action =
 export const appliesInRound = (action: Action): boolean =>
   action._tag === "Focus" || action._tag === "Scroll" || action._tag === "Fill" ||
   action._tag === "Select" || action._tag === "SelectText" || action._tag === "Blur"
+
+/**
+ * Whether the action moves the focus in its applying round. That round runs as a user gesture, since a browser may
+ * refuse a script's focus without one, as stock WebKit does in a cross-origin frame.
+ */
+export const focusesInRound = (action: Action): boolean =>
+  action._tag === "Focus" || action._tag === "Fill" || action._tag === "SelectText"
 
 /** A one-shot read of the one match. */
 export type Read =
@@ -501,6 +509,17 @@ export type Request =
     readonly identity?: string
   }
   /**
+   * Whether an iframe on the way to an input action's element holds the focus: this document's focused element,
+   * through open shadow roots, must be the iframe, or input sent to the page stops short of the frame. With
+   * `orNothing`, no element in particular having the focus passes too, as it does for keys.
+   */
+  | {
+    readonly op: "frameFocus"
+    readonly steps: ReadonlyArray<Step>
+    readonly identity: string
+    readonly orNothing: boolean
+  }
+  /**
    * The accessibility tree of the document, or of the one match's subtree, with inferred
    * interactivity when asked, down to `depth` levels below the root.
    */
@@ -690,7 +709,11 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("InvalidColor", {}),
   /** A `style` adopted, or an `unstyle` removed. */
   Schema.TaggedStruct("Styled", {}),
-  Schema.TaggedStruct("Inserted", { inserted: Schema.Boolean }),
+  /**
+   * An `insert`'s outcome: `declined` when an armed fill guard or the page's cancelled `beforeinput` stopped it,
+   * and otherwise whether the editing command inserted the text.
+   */
+  Schema.TaggedStruct("Inserted", { inserted: Schema.Boolean, declined: Schema.Boolean }),
   /** The focused element is the `index`th of the document's frames, in the order a `"iframe, frame"` query finds them. */
   Schema.TaggedStruct("InFrame", { index: Schema.Number }),
   Schema.TaggedStruct("FillGuard", {
@@ -753,6 +776,11 @@ export const Response = Schema.Union([
     /** Given an identity, whether the iframe found has it: the same iframe, holding the same frame. */
     held: Schema.optionalKey(Schema.Boolean)
   }),
+  /**
+   * A `frameFocus`'s answer: whether the steps still find the iframe with the identity given, and who has this
+   * document's focus instead of it, or `null` when the iframe has it, or nothing does and that passes.
+   */
+  Schema.TaggedStruct("FrameFocus", { held: Schema.Boolean, active: Schema.NullOr(Schema.String) }),
   Schema.TaggedStruct("Snapshot", { root: SnapNode, generation: Schema.Number }),
   Schema.TaggedStruct("Explained", {
     /** Whether the steps match something now, so there is nothing to explain. */
@@ -919,6 +947,7 @@ export function engine(render: (root: SnapNode) => string) {
     activeElement: getter(Document.prototype, "activeElement"),
     documentElement: getter(Document.prototype, "documentElement"),
     scrollingElement: getter(Document.prototype, "scrollingElement"),
+    body: getter(Document.prototype, "body"),
     doctype: getter(Document.prototype, "doctype"),
     title: getter(Document.prototype, "title"),
     designMode: getter(Document.prototype, "designMode"),
@@ -3279,6 +3308,51 @@ export function engine(render: (root: SnapNode) => string) {
     }
     return active
   }
+  /**
+   * Who has the focus instead of the element, where input sent to the focused element would miss it, or `null` when
+   * it would reach it: the element, an element inside it, or the editing host or design-mode document it edits in.
+   */
+  const focusMiss = (element: Element): string | null => {
+    // An invisible, inert, or disabled element loses the focus at the browser's next rendering update, which may come
+    // before or after the input does. An element with no box, or a zero-size one, isn't among them: one with no box
+    // can't take the focus, which the comparison below finds, and a zero-size one keeps it and takes input
+    clearTreeCaches()
+    const visibility = getComputedStyle(element).visibility
+    if (
+      visibility === "hidden" || visibility === "collapse" || inertReason(element) !== null ||
+      element.matches(":disabled")
+    ) {
+      return "no element, since an invisible, inert, or disabled element can't keep the focus"
+    }
+    return focusElsewhere(element)
+  }
+  /** Whether no element in particular has the document's focus, so its keys go to the body or the root element. */
+  const nothingFocused = (): boolean => {
+    const active = deepActive()
+    return active === null || active === dom.body(document) || active === dom.documentElement(document)
+  }
+  /** `focusMiss` by where the focus is now alone, whatever the element's state. */
+  const focusElsewhere = (element: Element): string | null => {
+    const active = deepActive()
+    if (active === null) return "nothing"
+    if (flatContains(element, active)) return null
+    if (flatContains(active, element) && active instanceof HTMLElement && dom.isContentEditable(active)) return null
+    if (
+      dom.designMode(document) === "on" && (active === dom.body(document) || active === dom.documentElement(document))
+    ) {
+      return null
+    }
+    return describe(active)
+  }
+  const focusMissed = (element: Element, active: string): Response => ({
+    _tag: "Final",
+    final: {
+      _tag: "WrongElement",
+      expected: "the focus on the element",
+      element: active,
+      hint: `${describe(element)} didn't keep the focus, so input would reach ${active} instead; nothing was sent`
+    }
+  })
 
   const valueOf = (element: Element): string | null =>
     element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ||
@@ -3878,7 +3952,7 @@ export function engine(render: (root: SnapNode) => string) {
       guard.blocked ??= guard.check()
       return guard.blocked !== null
     }
-    if (blocked()) return { _tag: "Inserted", inserted: false }
+    if (blocked()) return { _tag: "Inserted", inserted: false, declined: true }
     if (active instanceof HTMLIFrameElement || active instanceof HTMLFrameElement) {
       return { _tag: "InFrame", index: resolve([{ _tag: "Css", selector: "iframe, frame" }]).indexOf(active) }
     }
@@ -3890,15 +3964,15 @@ export function engine(render: (root: SnapNode) => string) {
         cancelable: true,
         composed: true
       })
-      if (!dom.dispatchEvent(active, event)) return { _tag: "Inserted", inserted: false }
+      if (!dom.dispatchEvent(active, event)) return { _tag: "Inserted", inserted: false, declined: true }
       // Its handlers may have moved the focus or the selection
-      if (blocked()) return { _tag: "Inserted", inserted: false }
+      if (blocked()) return { _tag: "Inserted", inserted: false, declined: true }
     }
     if (guard !== null) {
       guard.accepted = true
       guard.inserting = true
     }
-    return { _tag: "Inserted", inserted: dom.execCommand(document, "insertText", false, text) }
+    return { _tag: "Inserted", inserted: dom.execCommand(document, "insertText", false, text), declined: false }
   }
 
   // Actions
@@ -4361,9 +4435,12 @@ export function engine(render: (root: SnapNode) => string) {
         }
         return answer
       }
-      case "Focus":
+      case "Focus": {
         if (element instanceof HTMLElement || element instanceof SVGElement) focus(element)
-        return answer
+        // Keys need no focused element: with none, they reach the body, as a shortcut's listener expects
+        const miss = action.recipient === true && !nothingFocused() ? focusElsewhere(element) : null
+        return miss === null ? answer : focusMissed(element, miss)
+      }
       case "Scroll":
         dom.scrollIntoView(element, { block: "center", inline: "center", behavior: "instant" })
         return answer
@@ -4394,7 +4471,10 @@ export function engine(render: (root: SnapNode) => string) {
               return { _tag: "Final", final: { _tag: "Refused", element: describe(element), value: action.value } }
             }
             selectContents(element)
-            return recheckFill() ?? { ...answer, fill: "type" }
+            const selected = recheckFill()
+            if (selected !== undefined) return selected
+            const miss = focusMiss(element)
+            return miss === null ? { ...answer, fill: "type" } : focusMissed(element, miss)
           }
           const candidate = fillCandidate(element, action.value)
           if (candidate === undefined) {
@@ -4410,7 +4490,11 @@ export function engine(render: (root: SnapNode) => string) {
         if (checks.editable && !editableKind(element)) {
           return { _tag: "Final", final: { _tag: "NotEditable", element: describe(element) } }
         }
-        return recheckFill() ?? {
+        const selected = recheckFill()
+        if (selected !== undefined) return selected
+        const miss = focusMiss(element)
+        if (miss !== null) return focusMissed(element, miss)
+        return {
           ...answer,
           fill: dom.designMode(document) === "on" &&
               !(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) ?
@@ -5951,6 +6035,22 @@ export function engine(render: (root: SnapNode) => string) {
     }
   }
 
+  const frameFocus = (request: Extract<Request, { op: "frameFocus" }>): Response => {
+    const found = resolve(request.steps)
+    const iframe = found.length === 1 ? found[0]! : null
+    const held = iframe !== null && frameIdentity(iframe) === request.identity
+    const active = deepActive()
+    return {
+      _tag: "FrameFocus",
+      held,
+      active: (held && active === iframe) || (request.orNothing && nothingFocused())
+        ? null
+        : active === null
+        ? "nothing"
+        : describe(active)
+    }
+  }
+
   // Invalid events do not bubble or cross shadow boundaries. Listen on each existing open root,
   // without probing validity or changing page behavior. Each call owns its listeners and deduplication.
   const validationObservers = new Map<string, () => Array<string>>()
@@ -6182,6 +6282,8 @@ export function engine(render: (root: SnapNode) => string) {
           return JSON.stringify({ _tag: "Title", title: dom.title(document) } satisfies Response)
         case "frame":
           return JSON.stringify(await frame(request))
+        case "frameFocus":
+          return JSON.stringify(frameFocus(request))
         case "snapshot":
           return JSON.stringify(snapshot(request))
         case "explain":

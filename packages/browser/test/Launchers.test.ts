@@ -454,6 +454,38 @@ describe("Chromium launcher", () => {
         assert.notInclude(ChromiumLauncher.argsFor({ startupWindow: true, headless: false }, "/p", "pipe"), pointer)
       }))
 
+    it.effect("leaves out its own debugging port when launching with a port and the caller's args set one", () =>
+      Effect.sync(() => {
+        for (const arg of ["--remote-debugging-port=9470", "-remote-debugging-port=9470"]) {
+          const args = ChromiumLauncher.argsFor({ startupWindow: false, args: [arg] }, "/p", "port")
+          assert.include(args, arg)
+          assert.notInclude(args, "--remote-debugging-port=0", arg)
+          assert.include(
+            ChromiumLauncher.argsFor({ startupWindow: false, args: [arg] }, "/p", "pipe"),
+            "--remote-debugging-pipe",
+            arg
+          )
+        }
+        assert.strictEqual(ChromiumLauncher.debuggingPort(["--lang=de", "-remote-debugging-port=9470"]), "9470")
+        assert.include(ChromiumLauncher.argsFor({ startupWindow: false }, "/p", "port"), "--remote-debugging-port=0")
+        assert.include(
+          ChromiumLauncher.argsFor(
+            { startupWindow: false, args: ["--remote-debugging-address=0.0.0.0"] },
+            "/p",
+            "port"
+          ),
+          "--remote-debugging-port=0"
+        )
+      }))
+
+    it.effect("reports the last debugging port switch, as Chromium reads it", () =>
+      Effect.sync(() => {
+        assert.strictEqual(
+          ChromiumLauncher.debuggingPort(["--remote-debugging-port=12345", "--remote-debugging-port=23456"]),
+          "23456"
+        )
+      }))
+
     it.effect("hides infobars in the automation and concurrent profiles, not the stock one", () =>
       Effect.sync(() => {
         for (const profile of ["automation", "concurrent"] as const) {
@@ -995,6 +1027,67 @@ describe("Firefox launcher", () => {
           )
           assert.strictEqual(FirefoxLauncher.userJs(FirefoxLauncher.profilePrefs.stock), "")
           assert.include(FirefoxLauncher.argsFor({}, "/p"), "--headless")
+        }))
+
+      it.effect("leaves out its own debugging port when the caller's args set one", () =>
+        Effect.sync(() => {
+          const forms = [
+            ["--remote-debugging-port=9470"],
+            ["-remote-debugging-port=9470"],
+            ["--remote-debugging-port", "9470"],
+            ["-remote-debugging-port", "9470"],
+            ["--remote-debugging-port"],
+            ["-remote-debugging-port"]
+          ]
+          for (const args of forms) {
+            const all = FirefoxLauncher.argsFor({ args }, "/p")
+            assert.notInclude(all, "--remote-debugging-port=0", args.join(" "))
+            assert.deepStrictEqual(all.slice(-args.length - 1, -1), args)
+          }
+          assert.deepStrictEqual(forms.map(FirefoxLauncher.debuggingPort), [
+            "9470",
+            "9470",
+            "9470",
+            "9470",
+            "9222",
+            "9222"
+          ])
+          assert.include(FirefoxLauncher.argsFor({}, "/p"), "--remote-debugging-port=0")
+          assert.include(
+            FirefoxLauncher.argsFor({ args: ["--remote-debugging-portal"] }, "/p"),
+            "--remote-debugging-port=0"
+          )
+        }))
+
+      it.effect("reports Firefox's default port for a non-numeric equals value", () =>
+        Effect.sync(() => {
+          assert.strictEqual(FirefoxLauncher.debuggingPort(["--remote-debugging-port=abc"]), "9222")
+          assert.strictEqual(FirefoxLauncher.debuggingPort(["--remote-debugging-port", "abc"]), "9222")
+          assert.strictEqual(FirefoxLauncher.debuggingPort(["--remote-debugging-port="]), "0")
+          assert.strictEqual(
+            FirefoxLauncher.debuggingPort(["--remote-debugging-port=12345", "--remote-debugging-port=23456"]),
+            "12345"
+          )
+        }))
+
+      it.effect("reports the numeric port Firefox reads beyond decimal digit strings", () =>
+        Effect.sync(() => {
+          assert.deepStrictEqual(
+            ["+12345", "1e4", "0x3039", " 12345 ", "12345.0"].map((value) =>
+              FirefoxLauncher.debuggingPort([`--remote-debugging-port=${value}`])
+            ),
+            ["12345", "10000", "12345", "12345", "12345"]
+          )
+        }))
+
+      it.effect("reports an ephemeral port for Firefox's separate empty value", () =>
+        Effect.sync(() => {
+          assert.strictEqual(FirefoxLauncher.debuggingPort(["--remote-debugging-port", ""]), "0")
+        }))
+
+      it.effect("reports Firefox's default port when an equals value starts with a minus", () =>
+        Effect.sync(() => {
+          assert.strictEqual(FirefoxLauncher.debuggingPort(["--remote-debugging-port=-0"]), "9222")
         }))
 
       it.effect("allows system access only when the launch asks for it", () =>
@@ -2687,6 +2780,159 @@ describe("Core dumps", () => {
 
 describe("Launch profile location and environment", () => {
   layer(NodeServices.layer, { excludeTestServices: true })((it) => {
+    describe("a profile switch in args", () => {
+      for (
+        const [transport, launch] of [
+          ["pipe", ChromiumLauncher.launch],
+          ["port", ChromiumLauncher.launchWithPort]
+        ] as const
+      ) {
+        it.effect(`on Chromium ${transport}, refuses a profile switch after trimming ASCII whitespace`, () =>
+          Effect.gen(function*() {
+            const error = yield* Effect.scoped(launch({
+              executablePath: "/nowhere/chrome",
+              startupWindow: false,
+              args: [" --user-data-dir=/kept"]
+            })).pipe(Effect.flip, Effect.provide(NodeSocket.layerWebSocketConstructor))
+            assert.strictEqual(error.reason._tag, "InvalidInput")
+          }))
+
+        it.effect(`on Chromium ${transport}, refuses a profile directory in custom profile arguments`, () =>
+          Effect.gen(function*() {
+            const error = yield* Effect.scoped(launch({
+              executablePath: "/nowhere/chrome",
+              startupWindow: false,
+              profileArgs: ["--user-data-dir=/kept"]
+            })).pipe(Effect.flip, Effect.provide(NodeSocket.layerWebSocketConstructor))
+            assert(error.reason._tag === "InvalidInput")
+            assert.strictEqual(error.reason.input, "profile")
+          }))
+      }
+
+      it.effect("on Chromium, does not treat an argument after -- as a profile switch", () =>
+        Effect.gen(function*() {
+          const error = yield* Effect.scoped(ChromiumLauncher.launch({
+            executablePath: "/nowhere/chrome",
+            startupWindow: false,
+            args: ["--", "--user-data-dir=/kept"]
+          })).pipe(Effect.flip)
+          assert.strictEqual(error.reason._tag, "ExecutableNotFound")
+        }))
+
+      it.effect("on WebKit, refuses a profile switch after -- consumed as an option value", () =>
+        Effect.gen(function*() {
+          const error = yield* Effect.scoped(WebKitAutomation.start({
+            executablePath: "/nowhere/MiniBrowser",
+            args: ["--user-agent", "--", "--profile-dir=/kept"]
+          })).pipe(
+            Effect.flip,
+            onPlatform("linux"),
+            Effect.provide(SocketConnector.layer(() => Effect.die(new Error("no socket in these tests"))))
+          )
+          assert(error.reason._tag === "InvalidInput")
+          assert.strictEqual(error.reason.input, "args")
+        }))
+
+      // Which options take the next argument as their value isn't read, so a value spelled as the switch is refused
+      for (
+        const [executablePath, args] of [
+          ["/nowhere/MiniBrowser", ["--cookies-file", "--profile-dir=kept"]],
+          ["/nowhere/MiniBrowser", ["-c", "--profile-dir"]],
+          ["/nowhere/MiniBrowser", ["--user-agent", "--profile-dir"]],
+          ["/nowhere/MiniBrowser", ["-pc", "--profile-dir"]],
+          ["/nowhere/MiniBrowser", ["--websettings-user-agent", "--profile-dir"]],
+          ["/nowhere/MiniBrowser", ["--gst-gst-debug", "--profile-dir"]],
+          ["/nowhere/wpe/MiniBrowser", ["--config-file", "--profile-dir"]]
+        ] as const
+      ) {
+        it.effect(`on WebKit, refuses ${args.join(" ")}: an argument spelled as a profile switch, even as a value`, () =>
+          Effect.gen(function*() {
+            const error = yield* Effect.scoped(WebKitAutomation.start({ executablePath, args })).pipe(
+              Effect.flip,
+              onPlatform("linux"),
+              Effect.provide(SocketConnector.layer(() => Effect.die(new Error("no socket in these tests"))))
+            )
+            assert(error.reason._tag === "InvalidInput")
+            assert.strictEqual(error.reason.input, "args")
+          }))
+      }
+
+      // Nothing is at these paths, so a launch that got past its arguments would fail with ExecutableNotFound
+      const launches = [
+        {
+          backend: "Chromium",
+          refused: [
+            ["--user-data-dir=/kept"],
+            ["--user-data-dir", "/kept"],
+            ["-user-data-dir=/kept"],
+            ["--lang=de", "-user-data-dir", "/kept"],
+            ["\t--user-data-dir=/kept\n"]
+          ],
+          accepted: [["--profile-directory=Default"], ["--user-data-dir-like"]],
+          launch: (args: ReadonlyArray<string>) =>
+            Effect.scoped(ChromiumLauncher.launch({ executablePath: "/nowhere/chrome", startupWindow: false, args }))
+              .pipe(Effect.asVoid)
+        },
+        {
+          backend: "Firefox",
+          refused: [
+            ["--profile", "/kept"],
+            ["-profile", "/kept"],
+            ["--profile=/kept"],
+            ["-Profile", "/kept"],
+            ["-P", "default"],
+            ["--P", "default"],
+            ["-p", "default"]
+          ],
+          accepted: [["--profiler"], ["-private-window"]],
+          launch: (args: ReadonlyArray<string>) =>
+            Effect.scoped(FirefoxLauncher.launch({ executablePath: "/nowhere/firefox", args })).pipe(
+              Effect.asVoid,
+              Effect.provide(NodeSocket.layerWebSocketConstructor)
+            )
+        },
+        {
+          backend: "WebKit",
+          refused: [
+            ["--profile-dir=/kept"],
+            ["--profile-dir", "/kept"],
+            ["--cookies-file=/cookies", "--profile-dir=/kept"],
+            // An option before -- may take it as its value, so what follows is checked
+            ["--", "--profile-dir=kept"]
+          ],
+          accepted: [
+            ["--private"],
+            ["--profile-directory"],
+            // A value joined to its option with = is one argument
+            ["--cookies-file=--profile-dir"]
+          ],
+          launch: (args: ReadonlyArray<string>) =>
+            Effect.scoped(WebKitAutomation.start({ executablePath: "/nowhere/MiniBrowser", args })).pipe(
+              Effect.asVoid,
+              onPlatform("linux"),
+              // Nothing here reaches a socket
+              Effect.provide(SocketConnector.layer(() => Effect.die(new Error("no socket in these tests"))))
+            )
+        }
+      ]
+      for (const { accepted, backend, launch, refused } of launches) {
+        it.effect(`on ${backend}, fails with InvalidInput naming userDataDir before starting`, () =>
+          Effect.gen(function*() {
+            for (const args of refused) {
+              const error = yield* launch(args).pipe(Effect.flip)
+              assert(error.reason._tag === "InvalidInput", args.join(" "))
+              assert.strictEqual(error.reason.input, "args")
+              assert.include(error.reason.hint, "userDataDir")
+              assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["check the arguments"])
+            }
+            for (const args of accepted) {
+              const error = yield* launch(args).pipe(Effect.flip)
+              assert.strictEqual(error.reason._tag, "ExecutableNotFound", args.join(" "))
+            }
+          }))
+      }
+    })
+
     it.effect("fails with InvalidInput before starting, for a relative temporaryDirectory or one beside userDataDir", () =>
       Effect.gen(function*() {
         const fs = yield* FileSystem.FileSystem

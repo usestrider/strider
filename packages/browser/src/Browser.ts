@@ -450,6 +450,54 @@ export interface LaunchOptions {
   /**
    * Extra command-line arguments, added after the profile's.
    *
+   * **Details**
+   *
+   * On Chromium and Firefox, a `--remote-debugging-port=N` here opens a debugging port at a known number, so
+   * another client can connect to the browser there. Firefox listens on it in place of the port it would otherwise
+   * pick for Strider; Chromium, which Strider drives over a pipe, opens it beside the pipe.
+   *
+   * **Gotchas**
+   *
+   * Firefox serves one WebDriver BiDi session at a time, and Strider holds it, so another client can connect to that
+   * port but can't start a session of its own while the browser is open.
+   *
+   * The launch manages the browser's profile, so an argument that names one fails with `InvalidInput` before the
+   * browser starts: `--user-data-dir` on Chromium, `-profile` or `-P` on Firefox, and `--profile-dir` on WebKit. A
+   * Chromium launch profile's `args` are checked the same way. Name a profile directory of your own with
+   * `userDataDir` instead.
+   *
+   * An argument spelled as one of those switches is refused even where the browser would read it as the value of
+   * the option before it, as in `["--cookies-file", "--profile-dir"]`. Join such a value to its option with `=`
+   * (`--cookies-file=--profile-dir`), which the browser reads as one argument. Only on Chromium does the check
+   * stop at `--`: an argument after it isn't checked there, and on Firefox and WebKit it still is.
+   *
+   * **Example** (Opening a debugging port at a known number)
+   *
+   * ```ts import.meta.vitest
+   * import { NodeServices } from "@effect/platform-node"
+   * import { Chromium } from "@usestrider/browser/chromium"
+   * import { Layer } from "effect"
+   *
+   * const ChromiumLive = Chromium.layer({
+   *   executablePath: "/usr/bin/chromium",
+   *   args: ["--remote-debugging-port=9222"]
+   * }).pipe(Layer.provide(NodeServices.layer))
+   * ```
+   *
+   * **Example** (Keeping a profile directory with `userDataDir`, not `--user-data-dir`)
+   *
+   * ```ts import.meta.vitest
+   * import { NodeServices } from "@effect/platform-node"
+   * import { Chromium } from "@usestrider/browser/chromium"
+   * import { Layer } from "effect"
+   *
+   * // Not args: ["--user-data-dir=/home/ada/profiles/shop"], which fails
+   * const ChromiumLive = Chromium.layer({
+   *   executablePath: "/usr/bin/chromium",
+   *   userDataDir: "/home/ada/profiles/shop"
+   * }).pipe(Layer.provide(NodeServices.layer))
+   * ```
+   *
    * @default none
    */
   readonly args?: ReadonlyArray<string> | undefined
@@ -500,6 +548,9 @@ export interface LaunchOptions {
    * stays, as do cookies, storage, and history. If the program is killed first, or taking them back fails, which
    * doesn't fail the close, the next launch in the directory takes them back. A launch reads both files first, so it
    * fails with `ConnectionFailed`, at the stage `refused`, when one is there and can't be read.
+   *
+   * This is the only way to name the profile directory: the launch manages the profile, so a switch in `args` that
+   * names one, such as Chromium's `--user-data-dir`, fails with `InvalidInput`.
    *
    * **Example** (Keeping a profile in a directory beside the program)
    *

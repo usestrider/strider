@@ -267,6 +267,7 @@ export const startNavigation = (
     documentHop: undefined,
     status: undefined,
     responded: false,
+    announced: false,
     failed: undefined,
     ended: false
   }
@@ -285,7 +286,8 @@ export const startNavigation = (
     navigation: navigation.id,
     navigable: frame.id,
     url: Urls.reported(url),
-    initiatedAs: type
+    initiatedAs: type,
+    sameDocument
   })
   return navigation
 }

@@ -274,6 +274,9 @@ export const capabilities = (
       entry("cookies", "supported"),
       entry("permissions", "supported", ["granted per origin; reset sets the ones granted here back to prompt"]),
       entry("permissions.anyOrigin", "unsupported", ["WebDriver BiDi grants a permission to one origin"]),
+      entry("permissions.localNetwork", "unsupported", [
+        "Firefox has no local-network-access, local-network or loopback-network permission and refuses their names; it doesn't hold back a public page's requests to a loopback address"
+      ]),
       entry("interception.responseBody", "unsupported", [
         "Firefox's network.getData doesn't answer for a response paused as it starts until it's continued"
       ]),
@@ -477,14 +480,11 @@ export const connect: (
     const on = Protocol.on(root)
 
     const failConnect = (error: Protocol.ProtocolError) =>
-      Launch.fail(
-        new Browser.ConnectionFailed({
-          stage: "handshake",
-          hint: error.message.includes("Maximum number of active sessions")
-            ? `${error.message}: Firefox allows one WebDriver BiDi session at a time, and another client holds it; a session ends with session.end, not when its connection closes, or with the browser`
-            : error.message
-        }),
-        "connect"
+      Launch.handshakeFailed(
+        error,
+        error.message.includes("Maximum number of active sessions")
+          ? ": Firefox allows one WebDriver BiDi session at a time, and another client holds it; a session ends with session.end, not when its connection closes, or with the browser"
+          : ""
       )
     let product = "WebDriver BiDi"
     let version = ""
@@ -654,6 +654,7 @@ export const connect: (
       setCookies: (context, list) => Storage.setCookies(state, context, list),
       deleteCookies: (context, list) => Storage.deleteCookies(state, context, list),
       clearCookies: (context) => Storage.clearCookies(state, context),
+      permissionNames: (name) => [name],
       grantPermissions: (context, origin, permissions, setting) =>
         Storage.grantPermissions(state, context, origin, permissions, setting),
       resetPermissions: (context) => Storage.resetPermissions(state, context),

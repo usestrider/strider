@@ -6,6 +6,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import * as Diagnostics from "../../Diagnostics.ts"
+import * as EndpointSource from "../endpointSource.ts"
 import * as EndpointUrl from "../endpointUrl.ts"
 import * as Redaction from "../redaction.ts"
 
@@ -19,7 +20,10 @@ const Discovery = Schema.Struct({
   webSocketDebuggerUrl: Schema.String
 })
 
-/** Detects a pinned-compatible inspector or validates Chromium discovery, without following redirects. */
+/**
+ * Detects a pinned-compatible inspector or validates Chromium discovery, without following redirects. A failure names
+ * the variable the endpoint came from, when it came from one, and shows none of the endpoint.
+ */
 export const detect = Effect.fnUntraced(
   function*(endpoint: string) {
     const url = URL.parse(endpoint)
@@ -74,9 +78,19 @@ export const detect = Effect.fnUntraced(
     orElse: () => Effect.fail(failure("HTTP attachment detection timed out after 5 seconds"))
   }),
   Effect.catch((error) =>
-    Effect.flatMap(Diagnostics.CurrentPreset, (preset) =>
-      Effect.fail(
-        failure(`Cannot detect attachment backend: ${Redaction.text(error.message, preset).slice(0, 512)}`)
-      ))
+    Effect.gen(function*() {
+      const preset = yield* Diagnostics.CurrentPreset
+      const variable = yield* EndpointSource.Variable
+      return yield* Effect.fail(
+        failure(
+          variable === undefined
+            ? `Cannot detect attachment backend: ${Redaction.text(error.message, preset).slice(0, 512)}`
+            // The probe's own failures hold nothing of the endpoint; the HTTP client's name the URL
+            : `Cannot detect attachment backend of ${EndpointSource.named(variable)}: ${
+              error instanceof DetectionError ? error.message : `the request failed${EndpointSource.detail(error)}`
+            }`
+        )
+      )
+    })
   )
 )
