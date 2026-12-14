@@ -16,6 +16,13 @@
  * wrapper with neither still gives its children to its parent. `snapshot({ sources: "aria" })` gives every such
  * element's children to its parent.
  *
+ * Text that sits together in a node, with `::before` and `::after` content, is one `text` node. Where an element
+ * gives its text to its parent, it is separated from its neighbours' as in an accessible name: an element with a box
+ * of its own that isn't `display: inline`, and `<br>`, adds a space on each side, and a `display: contents` element
+ * adds none of its own. Only rendered text is read: hidden elements add none, a closed `details` gives only its
+ * summary, and a textarea's text is its value, so its textbox has no children. A name a snapshot infers from an
+ * element's text, or from the element just before it, reads text the same way.
+ *
  * An element another names in `aria-owns` appears under its owner, after the owner's own children, and not where
  * it is in the document. When several elements name it, the first in the document owns it. An id names an element
  * in the owner's own document or shadow root. An element can't own itself or an element above it, by its parents,
