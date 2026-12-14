@@ -3491,6 +3491,51 @@ export const engine = (backend: Backend) =>
             )
           }), timeout)
 
+        it.effect("an owner gets nothing a closed details or a textarea doesn't render, with a box or without", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<div aria-owns="inside box nested second boxed-value value"></div>
+<details><summary>More <span id="inside" style="display:contents">Inside</span></summary><span id="box">Box</span>
+<div style="display:contents"><span id="nested" style="display:contents">Nested</span></div>
+<summary id="second" style="display:contents">Second</summary></details><textarea></textarea>`
+            )
+            yield* call(
+              `() => {
+                for (const [id, display] of [["boxed-value", "inline"], ["value", "contents"]]) {
+                  const span = document.createElement("span")
+                  span.id = id
+                  span.style.display = display
+                  span.textContent = "Value"
+                  document.querySelector("textarea").append(span)
+                }
+              }`,
+              []
+            )
+            for (const interactivity of [true, false]) {
+              const snapshot = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
+              assert(snapshot._tag === "Snapshot")
+              assert.include(JSON.stringify(snapshot.root.children[0]), `"Inside"`)
+              assert.notMatch(JSON.stringify(snapshot.root), /Box|Nested|Second|Value/)
+            }
+          }), timeout)
+
+        it.effect("a role query finds a display: contents element in a details only where it is rendered", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<details><summary>More <button style="display:contents">Inside</button></summary>
+<button style="display:contents">Outside</button></details>`
+            )
+            const buttons = (name: string, includeHidden = false) =>
+              send({ op: "count", steps: [role("button", text(name, true), includeHidden)] })
+            assert.strictEqual(count(yield* buttons("Inside")), 1)
+            assert.strictEqual(count(yield* buttons("Outside")), 0)
+            assert.strictEqual(count(yield* buttons("Outside", true)), 1)
+            yield* call(`() => { document.querySelector('details').open = true }`, [])
+            assert.strictEqual(count(yield* buttons("Outside")), 1)
+          }), timeout)
+
         it.effect("a textarea's initial text is its value, not a child of its textbox", () =>
           Effect.gen(function*() {
             const { send } = yield* open(backend, `<textarea>Initial</textarea>`)
