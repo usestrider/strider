@@ -2989,6 +2989,20 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("refuses an unknown permission whose name is inherited from Object.prototype", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const error = yield* Effect.flip(page.context.grant(["toString"], { origin }))
+            const refusal = (yield* supports("permissions")) ? "InvalidInput" : "Unsupported"
+            assert(Declaration.isDeclarationError(error) && error.reason._tag === refusal, String(error))
+            if (Declaration.isDeclarationError(error) && error.reason._tag === "InvalidInput") {
+              assert.include(error.reason.hint, "toString")
+            }
+          }))
+        }), timeout)
+
       it.effect("uses the latest permission declaration across explicit and every-origin settings", () =>
         Effect.gen(function*() {
           if (!(yield* supports("permissions.anyOrigin"))) {
@@ -3002,6 +3016,97 @@ export const declarations = (
             const denied = yield* page.context.deny(["notifications"])
             assert.strictEqual(yield* run(page, origin, query), "denied")
             yield* denied.remove
+            assert.strictEqual(yield* run(page, origin, query), "granted")
+          }))
+        }), timeout)
+
+      it.effect("lets a public page fetch a loopback address once local network access is granted", () =>
+        Effect.gen(function*() {
+          const publicOrigin = "https://public.example"
+          yield* Effect.scoped(Effect.gen(function*() {
+            if (!(yield* supports("permissions.localNetwork"))) {
+              const page = yield* SharedContext.newPage
+              const error = yield* Effect.flip(page.context.grant(["local-network-access"], { origin: publicOrigin }))
+              const refusal = (yield* supports("permissions")) ? "InvalidInput" : "Unsupported"
+              assert(Declaration.isDeclarationError(error) && error.reason._tag === refusal, String(error))
+              return
+            }
+            const server = yield* Effect.acquireRelease(
+              Effect.promise(() =>
+                new Promise<http.Server>((resolve, reject) => {
+                  const server = http.createServer((_request, response) => {
+                    response.writeHead(200, { "content-type": "text/plain", "access-control-allow-origin": "*" })
+                    response.end("local")
+                  })
+                  server.once("error", reject)
+                  server.listen(0, "127.0.0.1", () =>
+                    resolve(server))
+                })
+              ),
+              (server) =>
+                Effect.promise(() =>
+                  new Promise<void>((resolve) => {
+                    server.close(() =>
+                      resolve()
+                    )
+                    server.closeAllConnections()
+                  })
+                )
+            )
+            const loopback = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/local`
+            const page = yield* SharedContext.newPage
+            yield* page.route(
+              `${publicOrigin}/**`,
+              () =>
+                Route.fulfill(HttpServerResponse.html("<title>public</title>"))
+            )
+            yield* page.goto(`${publicOrigin}/`)
+            yield* page.context.grant(["local-network-access"], { origin: publicOrigin })
+            const fetched = yield* page.evaluateInMainWorld(
+              (url) =>
+                fetch(url).then((response) =>
+                  response.text(), (error: Error) =>
+                  `error: ${error.message}`),
+              loopback
+            )
+            assert.strictEqual(fetched, "local")
+          }))
+        }), timeout)
+
+      it.effect("lets an every-origin loopback denial override a local network grant for one origin", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("permissions.localNetwork")) || !(yield* supports("permissions.anyOrigin"))) {
+            return
+          }
+          const { origin } = yield* site
+          const query = "return navigator.permissions.query({ name: 'loopback-network' }).then((p) => p.state)"
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.context.grant(["local-network-access"], { origin })
+            assert.strictEqual(yield* run(page, origin, query), "granted")
+            const denied = yield* page.context.deny(["loopback-network"])
+            assert.strictEqual(yield* run(page, origin, query), "denied")
+            yield* denied.remove
+            assert.strictEqual(yield* run(page, origin, query), "granted")
+          }))
+        }), timeout)
+
+      it.effect("preserves the latest every-origin local network grant when permissions are replayed", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("permissions.localNetwork")) || !(yield* supports("permissions.anyOrigin"))) {
+            return
+          }
+          const { origin } = yield* site
+          const query = "return navigator.permissions.query({ name: 'loopback-network' }).then((p) => p.state)"
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.context.grant(["local-network-access"], { origin })
+            yield* page.context.deny(["loopback-network"], { origin })
+            yield* page.context.grant(["local-network-access"])
+            assert.strictEqual(yield* run(page, origin, query), "granted")
+            // Removing an empty declaration must leave every permission as it was.
+            const empty = yield* page.context.grant([])
+            yield* empty.remove
             assert.strictEqual(yield* run(page, origin, query), "granted")
           }))
         }), timeout)

@@ -7,7 +7,8 @@
  * Reads (`pages`, `tabs`, `snapshot`, `find`, `screenshot`, `history`) aren't repeated. What runs only in a session,
  * a segment and a tab taken with `control` until its `release`, is a marked placeholder, which `placeholders` lists.
  * A check of a text with a secret in it is left out, with a comment, since a failed check prints the text (Q248).
- * An attached browser's endpoint that may hold a credential is read from a variable, which `endpointVariable` names.
+ * An attached browser's endpoint that may hold a credential, or that came from a variable, is read from a variable,
+ * which `endpointVariable` names.
  *
  * A page the session came to know without a command that opened it is declared where a later statement names it,
  * as a reader would declare it: a popup with `Popup.next` from just before the command that opened it, or with the
@@ -151,6 +152,8 @@ export type Browser =
     readonly endpoint: string
     /** The endpoint as `--attach` gave it, when the session connects to another: a BiDi one it added `/session` to. */
     readonly supplied?: string | undefined
+    /** The variable that held the endpoint, when `--attach-env` named one: nothing written or printed may hold it. */
+    readonly variable?: string | undefined
   }
 
 const quote = (text: string) => JSON.stringify(text)
@@ -328,7 +331,7 @@ const endpointVariableOf = (secrets: Readonly<Record<string, string>>): string =
 
 /**
  * The test file, what each of its placeholders stands for, and the variable it reads its browser's endpoint from when
- * that may hold a credential, both of which `export test` lists.
+ * the file can't hold that, both of which `export test` lists.
  */
 export const render = (options: {
   readonly name: string
@@ -726,7 +729,8 @@ export const render = (options: {
     ? { module: "webkit", name: "WebKit" }
     : { module: "bidi", name: "Bidi" }
   const attachedTo = options.browser._tag === "Attach" ? options.browser : undefined
-  const endpointVariable = attachedTo === undefined || isPublic(attachedTo.supplied ?? attachedTo.endpoint)
+  const endpointVariable = attachedTo === undefined ||
+      (attachedTo.variable === undefined && isPublic(attachedTo.supplied ?? attachedTo.endpoint))
     ? undefined
     : endpointVariableOf(options.secrets)
   if (endpointVariable !== undefined) used.add("Config").add("Redacted")
