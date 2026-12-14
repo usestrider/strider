@@ -116,9 +116,9 @@ const proxy = (proxied: Array<string>, credentials: boolean) =>
 
 const title = (page: Page.Page) => page.evaluateInMainWorld(() => document.title)
 
-/** The title of `url` in `page`, or undefined if it didn't load. */
+/** The title of `url` in `page`, or undefined if it didn't load. A commit can precede the body the title is in. */
 const load = Effect.fnUntraced(function*(page: Page.Page, url: string) {
-  const loaded = yield* page.goto(url).pipe(Effect.exit)
+  const loaded = yield* page.goto(url, { waitUntil: "load" }).pipe(Effect.exit)
   return Exit.isFailure(loaded) ? undefined : yield* title(page)
 })
 
@@ -208,7 +208,7 @@ export const launchedDefaultContext = (
             }
           }
           if (yield* supports("popups.opener")) {
-            yield* opened.goto(`${site.origin}/`)
+            yield* opened.goto(`${site.origin}/`, { waitUntil: "load" })
             const popup = yield* Popup.next(opened)
             yield* opened.evaluateInMainWorld((url) => {
               const link = document.createElement("a")
