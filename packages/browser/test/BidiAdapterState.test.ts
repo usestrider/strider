@@ -424,6 +424,101 @@ describe("BidiAdapter state", () => {
       )
     }))
 
+  /** Announces a dedicated worker as Firefox does, naming the realm that started it. */
+  const startWorker = (handlers: Kit.Handlers<State.Event>, state: State.State, realm: string, owner: string) =>
+    handlers.apply("script.realmCreated", {
+      realm,
+      type: "dedicated-worker",
+      origin: `http://127.0.0.1/${realm}.js`,
+      owners: [owner]
+    }, { state })
+
+  for (
+    const [ending, reason] of [
+      ["realm is destroyed", new Target.RealmDestroyed({})],
+      ["page's context is destroyed", new Target.PageClosed({ by: "script" })]
+    ] as const
+  ) {
+    it.effect(`ends a realm's dedicated workers, and theirs, once when its ${ending}`, () =>
+      Effect.gen(function*() {
+        const { facts, page, realm, state } = yield* withPage()
+        const handlers = Contexts.register(Evaluation.register(Kit.handlers<State.Event>()))
+        startWorker(handlers, state, "outer", realm.bidi)
+        startWorker(handlers, state, "nested", "outer")
+        // Its owner is a realm the adapter never heard of
+        startWorker(handlers, state, "stranger", "unknown")
+        const [outer, nested, stranger] = ["outer", "nested", "stranger"].map((id) => state.realms.get(id)!)
+        if (ending === "realm is destroyed") {
+          handlers.apply("script.realmDestroyed", { realm: realm.bidi }, { state })
+        } else {
+          handlers.apply("browsingContext.contextDestroyed", {
+            context: page.bidi,
+            url: "about:blank",
+            userContext: "default",
+            originalOpener: null,
+            children: null
+          }, { state })
+        }
+        // Firefox can still report one's end after its owner's
+        handlers.apply("script.realmDestroyed", { realm: "nested" }, { state })
+        handlers.apply("script.realmDestroyed", { realm: "outer" }, { state })
+        yield* state.buffer.flush
+        assert.deepStrictEqual(
+          facts.flatMap((fact) => fact._tag === "RealmRemoved" ? [[fact.realm, fact.reason]] : []),
+          [[nested.id, reason], [outer.id, reason], [realm.id, reason]]
+        )
+        assert.isFalse(stranger.ended)
+        assert.deepStrictEqual([...state.realms.keys()], ["stranger"])
+        assert.strictEqual(state.workerPages.size, 0)
+      }))
+  }
+
+  it.effect("ends a dedicated worker whose owner ends before its document commits", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = Evaluation.register(Kit.handlers<State.Event>())
+      handlers.apply("script.realmCreated", {
+        realm: "next",
+        context: page.bidi,
+        type: "window",
+        origin: "http://next.example"
+      }, { state })
+      startWorker(handlers, state, "worker", "next")
+      const worker = state.realms.get("worker")!
+      handlers.apply("script.realmDestroyed", { realm: "next" }, { state })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.flatMap((fact) => fact._tag === "RealmRemoved" ? [fact.realm] : []),
+        [worker.id]
+      )
+      assert.isFalse(realm.ended)
+    }))
+
+  it.effect("keeps a window's dedicated workers when a download leaves it under a new realm", () =>
+    Effect.gen(function*() {
+      const { page, realm, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      startWorker(handlers, state, "worker", realm.bidi)
+      const worker = state.realms.get("worker")!
+      const navigation = { context: page.bidi, navigation: "N1", url: "http://127.0.0.1/download", timestamp: 1 }
+      handlers.apply("browsingContext.navigationStarted", navigation, { state })
+      handlers.apply("browsingContext.downloadWillBegin", {
+        ...navigation,
+        download: "D1",
+        suggestedFilename: "file.txt"
+      }, { state })
+      handlers.apply("script.realmCreated", {
+        realm: "same-window",
+        context: page.bidi,
+        type: "window",
+        origin: "null"
+      }, { state })
+      assert.isTrue(realm.ended)
+      assert.isFalse(worker.ended)
+      handlers.apply("script.realmDestroyed", { realm: "same-window" }, { state })
+      assert.isTrue(worker.ended)
+    }))
+
   it.effect("holds a main realm for the next document while a navigation is in flight", () =>
     Effect.gen(function*() {
       const { page, realm, state } = yield* withPage()
