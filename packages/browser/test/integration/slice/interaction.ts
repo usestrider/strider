@@ -7295,14 +7295,14 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
-        "stops a click whose element was covered when the input arrived, and clicks again",
+        "retries a covered click when the pointer move also changes the history entry",
         () =>
           Effect.gen(function*() {
             // The overlay appears when the pointer moves over the button, after the checks passed
             const { url } = yield* fixture(() =>
               `<div style="position:relative"><button id="b" onclick="window.clicks = (window.clicks ?? 0) + 1; ${
                 say("'clicked ' + window.clicks")
-              }" onmousemove="if (!window.covered) { window.covered = true; const o = document.getElementById('o'); o.style.display = 'block'; setTimeout(() => o.style.display = 'none', 300) }">Pay</button><div id="o" onclick="${
+              }" onmousemove="if (!window.covered) { window.covered = true; history.pushState(null, '', '#saving'); const o = document.getElementById('o'); o.style.display = 'block'; setTimeout(() => o.style.display = 'none', 300) }">Pay</button><div id="o" onclick="${
                 say("'overlay clicked'")
               }" style="display:none;position:absolute;inset:0;background:white">Saving</div></div>${out}`
             )
@@ -7310,6 +7310,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               const page = yield* newPage
               yield* page.goto(url)
               yield* page.locator("#b").click()
+              assert.strictEqual(yield* page.locator("#out").readText, "clicked 1")
               yield* page.getByText("clicked 1").pipe(Expect.toBeVisible)
             }))
           }),
