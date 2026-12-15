@@ -294,6 +294,38 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
           }))
         }), timeout)
 
+      it.effect("fails a guarded clear when clearing the selection closes its popup", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture((origin) =>
+            opener(
+              "Open",
+              fixtureUrl(
+                origin,
+                `<body>Before<script>
+                  document.designMode = "on"
+                  window.addEventListener("beforeinput", () => {
+                    getSelection().removeAllRanges()
+                    window.close()
+                  }, true)
+                </script></body>`
+              )
+            )
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const popup = yield* openPopup(page)
+            const result = yield* popup.locator("body").clear().pipe(Effect.result)
+            const reason = yield* popup.closed
+            assert.strictEqual(result._tag, "Failure")
+            if (result._tag === "Failure") {
+              assert(Target.isTargetGone(result.failure))
+              assert.deepStrictEqual(result.failure.target, { _tag: "Page", id: popup.id })
+              assert.deepStrictEqual(result.failure.reason, reason)
+            }
+          }))
+        }), timeout)
+
       it.effect("fails a click whose press closes its popup only as the popup's close", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture((origin) =>
