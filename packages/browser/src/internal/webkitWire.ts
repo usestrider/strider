@@ -13,7 +13,9 @@
  *   `Target.targetDestroyed` ends it, and so does `Target.didCommitProvisionalTarget` for the target it swaps
  *   out.
  * - **A worker** is reached through its target the same way, wrapped in `Worker.sendMessageToWorker` and
- *   `Worker.dispatchMessageFromWorker`, and announced by `Worker.workerCreated`.
+ *   `Worker.dispatchMessageFromWorker`, and announced by `Worker.workerCreated`. A worker that a worker starts is
+ *   announced on its starter's session, once that session has `Worker.enable`, and reached through it: one more
+ *   wrapping for each worker on its path.
  *
  * A wrapper is a command of its own, with an id. Each one takes the negated id of the command it carries:
  * WebKit accepts negative ids, and the wrapped command's reply still comes with the positive id. The wrapper's
@@ -26,11 +28,19 @@ import type * as Protocol from "../protocol/Protocol.ts"
 import { type ErrorMatcher, type Incoming, isRecord, parseRecord, type Wire } from "./protocolClient.ts"
 import * as Envelope from "./webkitEnvelope.ts"
 
-/** Where a session key routes: a page proxy, a target in it, or a worker in that target. */
+/**
+ * Where a session key routes: a page proxy, a target in it, or a worker in that target, through the workers that
+ * started it, outermost first.
+ */
 export type Route =
   | { readonly _tag: "PageProxy"; readonly pageProxyId: string }
   | { readonly _tag: "Target"; readonly pageProxyId: string; readonly targetId: string }
-  | { readonly _tag: "Worker"; readonly pageProxyId: string; readonly targetId: string; readonly workerId: string }
+  | {
+    readonly _tag: "Worker"
+    readonly pageProxyId: string
+    readonly targetId: string
+    readonly workerIds: readonly [string, ...Array<string>]
+  }
 
 /**
  * A session's key: the ids on its path, as a JSON array (`["5"]`, `["5","page-6"]`), so no id can be mistaken
@@ -42,28 +52,29 @@ export const key = (route: Route): Protocol.SessionKey =>
       ? [route.pageProxyId]
       : route._tag === "Target"
       ? [route.pageProxyId, route.targetId]
-      : [route.pageProxyId, route.targetId, route.workerId]
+      : [route.pageProxyId, route.targetId, ...route.workerIds]
   ) as Protocol.SessionKey
 
 export const pageProxyKey = (pageProxyId: string) => key({ _tag: "PageProxy", pageProxyId })
 export const targetKey = (pageProxyId: string, targetId: string) => key({ _tag: "Target", pageProxyId, targetId })
-export const workerKey = (pageProxyId: string, targetId: string, workerId: string) =>
-  key({ _tag: "Worker", pageProxyId, targetId, workerId })
+/** The key of a worker started in a target, or by the worker at `parent`. */
+export const workerKey = (parent: Route, workerId: string): Protocol.SessionKey | undefined =>
+  parent._tag === "Target"
+    ? key({ ...parent, _tag: "Worker", workerIds: [workerId] })
+    : parent._tag === "Worker"
+    ? key({ ...parent, workerIds: [...parent.workerIds, workerId] })
+    : undefined
 
 /** The route of a key this wire made. */
 export const route = (sessionKey: Protocol.SessionKey): Route => {
   const ids: unknown = JSON.parse(sessionKey)
   if (!Array.isArray(ids) || !ids.every(Predicate.isString)) throw new Error(`${sessionKey} isn't a WebKit session key`)
-  switch (ids.length) {
-    case 1:
-      return { _tag: "PageProxy", pageProxyId: ids[0]! }
-    case 2:
-      return { _tag: "Target", pageProxyId: ids[0]!, targetId: ids[1]! }
-    case 3:
-      return { _tag: "Worker", pageProxyId: ids[0]!, targetId: ids[1]!, workerId: ids[2]! }
-    default:
-      throw new Error(`${sessionKey} isn't a WebKit session key`)
-  }
+  const [pageProxyId, targetId, ...workerIds] = ids
+  if (pageProxyId === undefined) throw new Error(`${sessionKey} isn't a WebKit session key`)
+  if (targetId === undefined) return { _tag: "PageProxy", pageProxyId }
+  return workerIds.length === 0
+    ? { _tag: "Target", pageProxyId, targetId }
+    : { _tag: "Worker", pageProxyId, targetId, workerIds: workerIds as [string, ...Array<string>] }
 }
 
 const recorded =
@@ -122,7 +133,10 @@ export const encode = (id: number, method: string, params: unknown, sessionKey: 
   const to = route(sessionKey)
   let message = wrap(id, method, params)
   if (to._tag === "Worker") {
-    message = wrap(-id, "Worker.sendMessageToWorker", { workerId: to.workerId, message: JSON.stringify(message) })
+    // Innermost first: each worker's starter carries the message to it
+    for (const workerId of [...to.workerIds].reverse()) {
+      message = wrap(-id, "Worker.sendMessageToWorker", { workerId, message: JSON.stringify(message) })
+    }
   }
   if (to._tag !== "PageProxy") {
     message = wrap(-id, "Target.sendMessageToTarget", { targetId: to.targetId, message: JSON.stringify(message) })
@@ -157,12 +171,13 @@ const unwrap = (envelope: Record<string, unknown>, at: Route | undefined): Resul
       (inner) => unwrap(inner, { _tag: "Target", pageProxyId: at.pageProxyId, targetId })
     )
   }
-  if (at?._tag === "Target" && method === "Worker.dispatchMessageFromWorker" && isRecord(params)) {
+  if (at !== undefined && method === "Worker.dispatchMessageFromWorker" && isRecord(params)) {
     const { message, workerId } = params
     if (typeof workerId !== "string" || typeof message !== "string") {
       return Result.fail("Worker.dispatchMessageFromWorker without a worker or a message")
     }
-    return Result.flatMap(parseRecord(message), (inner) => unwrap(inner, { ...at, _tag: "Worker", workerId }))
+    const from = workerKey(at, workerId)
+    if (from !== undefined) return Result.flatMap(parseRecord(message), (inner) => unwrap(inner, route(from)))
   }
   return Result.succeed({ _tag: "Event", key: at === undefined ? undefined : key(at), method, params })
 }
@@ -210,16 +225,20 @@ export const wire: Wire = {
           sessions.ended(targetKey(at.pageProxyId, params.oldTargetId), "swapped")
         }
         return
-      case "Worker.workerCreated":
-        if (at?._tag === "Target" && typeof params.workerId === "string") {
-          sessions.attached(workerKey(at.pageProxyId, at.targetId, params.workerId), event.key)
-        }
+      case "Worker.workerCreated": {
+        const worker = at === undefined || typeof params.workerId !== "string"
+          ? undefined
+          : workerKey(at, params.workerId)
+        if (worker !== undefined) sessions.attached(worker, event.key)
         return
-      case "Worker.workerTerminated":
-        if (at?._tag === "Target" && typeof params.workerId === "string") {
-          sessions.ended(workerKey(at.pageProxyId, at.targetId, params.workerId), "targetDestroyed")
-        }
+      }
+      case "Worker.workerTerminated": {
+        const worker = at === undefined || typeof params.workerId !== "string"
+          ? undefined
+          : workerKey(at, params.workerId)
+        if (worker !== undefined) sessions.ended(worker, "targetDestroyed")
         return
+      }
     }
   },
   errors

@@ -217,7 +217,7 @@ const makeRuntime = () =>
     Chromium.layer({
       executablePath,
       headless: true,
-      profile: LaunchProfile[config.striderProfile],
+      profile: config.striderProfile === "automation" ? LaunchProfile.automation : LaunchProfile.concurrent,
       args: config.striderArgs
     }).pipe(
       Layer.provideMerge(NodeServices.layer)

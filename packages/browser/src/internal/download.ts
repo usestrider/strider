@@ -177,7 +177,12 @@ export const make = (runtime: Runtime.Runtime, entry: Model.DownloadEntry): Down
         yield* lock.withPermits(1)(Effect.suspend(() =>
           deleted
             ? Effect.fail(deletedFailure("Download.saveAs"))
-            : fs.copyFile(path, to).pipe(Effect.catch((error) => unreadable("Download.saveAs", error.message)))
+            : Option.match(runtime.path, {
+              // Without the program's Path, the parent can't be read by the host's rules, so none is created
+              onNone: () => fs.copyFile(path, to),
+              onSome: (paths) =>
+                Effect.andThen(fs.makeDirectory(paths.dirname(to), { recursive: true }), fs.copyFile(path, to))
+            }).pipe(Effect.catch((error) => unreadable("Download.saveAs", error.message)))
         ))
       }).pipe(
         Operation.named("Download.saveAs", { attributes: { "browser.download.id": entry.id, "browser.path": to } })

@@ -57,7 +57,10 @@ export class Current extends Context.Service<Current, Operation>()(Internal.Curr
  * @since 0.1.0
  */
 export interface Options {
-  /** Attributes for the operation's span. */
+  /**
+   * Attributes for the operation's span. A string `url.full` also names the URL the operation loads: its
+   * `Deadline.Timeout` carries it as `url` and in its message, shown as `Diagnostics.CurrentPreset` shows URLs.
+   */
   readonly attributes?: Readonly<Record<string, unknown>> | undefined
 }
 
