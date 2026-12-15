@@ -324,6 +324,21 @@ describe("BidiAdapter state", () => {
         assert.strictEqual(duration(bytes, yield* recorded(bytes)), 960)
       }))
 
+    it.effect("preserves an existing positive Duration from the muxer", () =>
+      Effect.gen(function*() {
+        const bytes = Uint8Array.from(frames)
+        new DataView(bytes.buffer).setFloat64(durationData, 900)
+        assert.strictEqual(duration(bytes, yield* recorded(bytes)), 900)
+      }))
+
+    it.effect("uses a BlockDuration that precedes its Block in the same group", () =>
+      Effect.gen(function*() {
+        const cluster = [0x1f, 0x43, 0xb6, 0x75, 0xff, 0xe7, 0x82, 0x03, 0xe8]
+        const group = [0xa0, 0x8a, 0x9b, 0x81, 0x0a, 0xa1, 0x85, 0x81, 0xff, 0xce, 0x00, 0x00]
+        const bytes = Uint8Array.from([...frames, ...cluster, ...group])
+        assert.strictEqual(duration(bytes, yield* recorded(bytes)), 960)
+      }))
+
     it.effect("counts up to the last complete frame of a file that ends within one", () =>
       Effect.gen(function*() {
         // The last whole frames are at 740 and 762 ms
