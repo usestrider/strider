@@ -4897,15 +4897,21 @@ export function engine(render: (root: SnapNode) => string) {
           }
         })
       }
+      // Registered before anything starts: a page without a Map throws here, with nothing to release
+      if (request.token !== undefined) {
+        const rounds = viewportRounds ?? new Map<string, () => void>()
+        rounds.set(request.token, finish)
+        viewportRounds = rounds
+      }
       const timer = setTimer(finish, Math.max(0, request.cap))
-      if (request.token !== undefined) (viewportRounds ??= new Map()).set(request.token, finish)
       sample()
     })
 
   /**
    * One round of an expectation: a check now, then again on each change the page makes (a mutation, an `input`,
-   * `change` or focus event, an animation frame) until it holds or the round's cap runs out. A first check that
-   * settles the round is answered as it is, without a promise, so it needs no `Promise` of the page's.
+   * `change` or focus event, an animation frame) until it holds or the round's cap runs out. An ordinary
+   * expectation its first check settles is answered without a promise, so it needs no `Promise` of the page's; a
+   * viewport expectation always makes one.
    */
   const expect = (request: Extract<Request, { op: "expect" }>): Response | Promise<Response> => {
     if (request.expectation._tag === "Viewport") {
@@ -4919,12 +4925,14 @@ export function engine(render: (root: SnapNode) => string) {
     return new Promise((resume, reject) => {
       let done = false
       let last = first
+      let frame: number | undefined
       // Each frame ends the round once its cap has passed: frames come on time where the cap timer may fire late
       const end = now() + request.cap
       const stop = () => {
         done = true
         observer.disconnect()
         for (const type of EVENTS) removeEventListener(type, recheck, true)
+        if (frame !== undefined) cancelFrame(frame)
         clearTimer(timer)
       }
       const finish = (changed: boolean) => {
@@ -4955,9 +4963,9 @@ export function engine(render: (root: SnapNode) => string) {
         recheck()
         if (done) return
         if (now() >= end) finish(true)
-        else onFrame(tick)
+        else frame = onFrame(tick)
       }
-      onFrame(tick)
+      frame = onFrame(tick)
       const timer = setTimer(() => finish(true), request.cap)
     })
   }
@@ -6627,7 +6635,7 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
       ? session.departed ? { _tag: "Departed" } : disposed
       : { _tag: "Done", response: session.terminal, retained: terminals.has(session.session) }
   // A cooperative wait only announces that another check is due. It never evaluates/asserts/applies DOM.
-  const wait = (session: Session, mutations: boolean): Promise<boolean> =>
+  const armWait = (session: Session, mutations: boolean): Promise<boolean> =>
     new Promise((resume) => {
       let done = false
       let frame: number | undefined
@@ -6654,6 +6662,15 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
         for (const type of events) addEventListener(type, changed, true)
       }
     })
+  /** Waits, or releases the session where the wait can't be made, as on a page that has no Promise. */
+  const wait = (session: Session, mutations: boolean): Promise<boolean> => {
+    try {
+      return armWait(session, mutations)
+    } catch (error) {
+      remove(session)
+      throw error
+    }
+  }
   // An expectation's cap-0 round samples once; an action's first round ends early only on recorded evidence.
   const singleSample = (request: CooperativeRequest): boolean => request.op !== "act" && request.cap <= 0
   const run = async (command: CooperativeCommand): Promise<CooperativeResponse> => {
