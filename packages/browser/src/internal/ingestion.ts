@@ -211,6 +211,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         }),
       session: (key) => options.session(key, handling ?? handled),
       received: options.received,
+      end: options.end,
       run: (effect) =>
         Effect.suspend(() => {
           if (options.lost() !== undefined) return Effect.void
