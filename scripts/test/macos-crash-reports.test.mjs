@@ -1,9 +1,11 @@
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import fs, { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises"
 import { syncBuiltinESMExports } from "node:module"
 import { tmpdir } from "node:os"
 import * as path from "node:path"
 import { test } from "node:test"
+import { fileURLToPath } from "node:url"
 import { collect } from "../macos-crash-reports.mjs"
 
 // A minimal minidump with the standard MiscInfo process-id stream and Exception stream.
@@ -151,4 +153,28 @@ test("keeps the total byte limit when native files grow between selection and op
       fs.open = originalOpen
       syncBuiltinESMExports()
     }
+  }))
+
+test("requires the deliberate crash of a passing suite, except in the Firefox job, which doesn't run it", () =>
+  fixture(async ({ output, database }) => {
+    const script = fileURLToPath(new URL("../macos-crash-reports.mjs", import.meta.url))
+    const finish = (env) => {
+      const { STRIDER_INTEGRATION_JOB: _, ...inherited } = process.env
+      return spawnSync(process.execPath, [script, "finish"], {
+        cwd: output,
+        env: {
+          ...inherited,
+          HOME: output,
+          STRIDER_MACOS_CRASH_DATABASE: database,
+          STRIDER_MACOS_SUITE_OUTCOME: "success",
+          ...env
+        }
+      }).status
+    }
+    assert.equal(finish({}), 1)
+    assert.equal(finish({ STRIDER_INTEGRATION_JOB: "chromium" }), 1)
+    assert.equal(finish({ STRIDER_INTEGRATION_JOB: "firefox" }), 0)
+    const result = await status(path.join(output, ".data/macos-crash-reports"))
+    assert.equal(result.job, "firefox")
+    assert.equal(result.verification.state, "not-observed")
   }))

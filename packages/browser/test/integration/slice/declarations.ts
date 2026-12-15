@@ -3229,10 +3229,10 @@ export const declarations = (
             yield* Effect.scoped(Effect.gen(function*() {
               const bypassing = yield* Browser.newContext({ bypassCSP: true })
               const page = yield* bypassing.newPage
-              yield* page.goto(`${origin}/csp?html=${encodeURIComponent(cspProbe)}`)
+              yield* page.goto(`${origin}/csp?html=${encodeURIComponent(cspProbe)}`, { waitUntil: "load" })
               assert.strictEqual(yield* cspOutcome(page), "ran,ran")
               // A cross-site navigation, and a cross-site iframe, each in a renderer of its own on Chromium
-              yield* page.goto(`${crossSite}/csp?html=${encodeURIComponent(cspProbe)}`)
+              yield* page.goto(`${crossSite}/csp?html=${encodeURIComponent(cspProbe)}`, { waitUntil: "load" })
               assert.strictEqual(yield* cspOutcome(page), "ran,ran")
               yield* page.goto(fixtureUrl(
                 origin,
@@ -3248,7 +3248,7 @@ export const declarations = (
               assert.strictEqual(yield* page.locator("#out").readText, "ran,ran")
               // A context in the same browser that doesn't ask keeps the policy
               const other = yield* Browser.newPage()
-              yield* other.goto(`${origin}/csp?html=${encodeURIComponent(cspProbe)}`)
+              yield* other.goto(`${origin}/csp?html=${encodeURIComponent(cspProbe)}`, { waitUntil: "load" })
               assert.strictEqual(yield* cspOutcome(other), "blocked,refused")
             }))
           }),

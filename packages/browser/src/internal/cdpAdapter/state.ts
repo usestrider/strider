@@ -400,6 +400,11 @@ export interface RequestEntry {
    */
   readonly owed: Array<{ readonly hop: NetworkRequest.HopId; readonly phase: ExtraInfo["phase"] }>
   /**
+   * The `ExtraInfo` its response says will follow may never come, so a document's response waits for it no longer
+   * than its load (`mayMissExtraInfo`).
+   */
+  extraInfoUnsure?: boolean | undefined
+  /**
    * Each hop's request body: whether it had one, and its bytes as the event carried them, kept where a body
    * collection covers the page (Q164).
    */
