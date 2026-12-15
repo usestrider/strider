@@ -229,6 +229,10 @@ const regained = (navigable: NavigableEntry, realm: RealmEntry): boolean => {
 /** The suffix Firefox gives the URL of code run by `eval`, `Function`, or the like. */
 const introduced = / line \d+ > \w+$/
 
+/** A frame's URL, or none for code run by `eval` or the like, which has no URL of its own. */
+const ownUrl = <F extends { readonly url: string }>(frame: F): F =>
+  introduced.test(frame.url) ? { ...frame, url: "" } : frame
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Script.realmCreated, (params, { state }) => {
@@ -333,11 +337,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const realm = state.realms.get(params.source.realm)
       const navigable = navigableOf(state, params.source.context)
       // BiDi's frames name no script. Firefox names code run by `eval` or `Function` by the script that ran it
-      // (`https://example.com/ line 1 > eval`), which is not the code's own URL
-      const stackTrace = Kit.stackFrames(
-        params.stackTrace?.callFrames.map((frame) => introduced.test(frame.url) ? { ...frame, url: "" } : frame),
-        0
-      )
+      // (`https://example.com/ line 1 > eval`), which is not the code's own URL, and an evaluation's code by the
+      // page's address
+      const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames.map(ownUrl), 0)
       const location = Kit.topLocation(stackTrace)
       const origin: L1Target.EventOrigin = navigable !== undefined
         ? { _tag: "Page", page: navigable.page.id }
@@ -381,7 +383,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const colon = primitive ? -1 : text.indexOf(": ")
         const name = colon > 0 ? text.slice(0, colon) : "Error"
         const message = primitive ? text.slice(uncaughtValue.length) : colon > 0 ? text.slice(colon + 2) : text
-        const frames = params.stackTrace?.callFrames ?? []
+        const frames = (params.stackTrace?.callFrames ?? []).map(ownUrl)
         const fact: Adapter.Fact = {
           _tag: "UncaughtException",
           realm: Option.fromUndefinedOr(realm?.id),
@@ -394,9 +396,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
               [
                 `${name}: ${message}`,
                 ...frames.map((frame) =>
-                  `    at ${frame.functionName === "" ? "<anonymous>" : frame.functionName} (${frame.url}:${
-                    frame.lineNumber + 1
-                  }:${frame.columnNumber + 1})`
+                  `    at ${frame.functionName === "" ? "<anonymous>" : frame.functionName} (${
+                    frame.url === "" ? "<anonymous>" : frame.url
+                  }:${frame.lineNumber + 1}:${frame.columnNumber + 1})`
                 )
               ].join("\n")
             ),
@@ -484,8 +486,8 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       // A shared id names a node in every realm of its document
       node: (node) => ({ sharedId: node.binding as Script.SharedId })
     }))
-  const disown = (handle: Script.Handle, target: Script.Realm) =>
-    state.buffer.start(Operation.detached(state.send(Script.disown({ handles: [handle], target: { realm: target } }))))
+  const disown = (handles: Array<Script.Handle>, target: Script.Realm) =>
+    state.buffer.start(Operation.detached(state.send(Script.disown({ handles, target: { realm: target } }))))
   // Firefox may never answer an awaited promise in a destroyed realm. End the call
   // through the model lifecycle; interrupting send preserves protocol late-reply cleanup.
   const send = (
@@ -524,28 +526,62 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       )
     )
   // `depth` is the one the reply was serialized with
-  const resultOf = (reply: Script.EvaluateResult, owned: boolean, depth: number): Adapter.RemoteResult => {
+  const resultOf = (
+    reply: Script.EvaluateResult,
+    owned: boolean,
+    depth: number,
+    stack: Option.Option<string>
+  ): Adapter.RemoteResult => {
     if (reply.type === "exception") {
       const details = reply.exceptionDetails
       if (owned && "handle" in details.exception && details.exception.handle !== undefined) {
         // The exception is returned by value: its root handle has no caller to release it.
-        disown(details.exception.handle, reply.realm)
+        disown([details.exception.handle], reply.realm)
       }
       return {
         _tag: "Exception",
         text: details.text,
         exception: toRemote(state, details.exception, realm, false, depth),
-        stack: Option.none()
+        stack
       }
     }
     if (owned && !keep && "handle" in reply.result && reply.result.handle !== undefined) {
-      disown(reply.result.handle, reply.realm)
+      disown([reply.result.handle], reply.realm)
     }
     return { _tag: "Value", value: toRemote(state, reply.result, realm, keep, depth) }
   }
+  // The reply's frames are where the value was thrown or a promise was rejected, not where an Error was made, so an
+  // Error's stack is its own `stack` property, read only on a throw. A value that isn't an Error has none. A read the
+  // browser refused, or the page threw from, leaves the stack out, not the error; one that got no reply, as when the
+  // operation's deadline passed, fails the evaluation
+  const stackOf = Effect.fnUntraced(function*(reply: Script.EvaluateResult) {
+    if (reply.type !== "exception") return Option.none<string>()
+    const { exception, stackTrace, text } = reply.exceptionDetails
+    if (exception.type !== "error" || exception.handle === undefined) return Option.none<string>()
+    const read = yield* state.send(Script.callFunction({
+      functionDeclaration: "function() { return this.stack }",
+      awaitPromise: false,
+      target: { realm: realm.bidi },
+      this: { handle: exception.handle },
+      resultOwnership: "none",
+      serializationOptions: { maxObjectDepth: 0, maxDomDepth: 0 }
+    })).pipe(
+      Effect.mapError(Kit.realmFailure(realm, closingOf(state, realm))),
+      Effect.catchIf(
+        (error) => !(error.reason._tag === "Protocol" && error.reason.error.reason._tag === "NoReply"),
+        () => Effect.succeed(undefined)
+      ),
+      Effect.onError(() => Effect.sync(() => disown([exception.handle!], reply.realm)))
+    )
+    const frames = read?.type === "success" && read.result.type === "string"
+      ? ownFrames(read.result.value, call.functionDeclaration, stackTrace.callFrames)
+      : []
+    return frames.length === 0 ? Option.none<string>() : Option.some(Kit.v8Stack(text, frames))
+  })
   const depth = keep ? 0 : valueDepth
   if (!call.awaitPromise) {
-    return resultOf(yield* send(call.functionDeclaration, args, keep, depth), keep, depth)
+    const reply = yield* send(call.functionDeclaration, args, keep, depth)
+    return resultOf(reply, keep, depth, keep ? yield* stackOf(reply) : Option.none())
   }
   // Firefox has awaited a native promise. What it returned may still be a thenable, which only an object or a
   // function can be: that is read through a handle, and settled by a second call.
@@ -554,14 +590,108 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
   if (
     first === undefined || first.type === "symbol" || !("handle" in first) || first.handle === undefined
   ) {
-    return resultOf(reply, true, 0)
+    return resultOf(reply, true, 0, yield* stackOf(reply))
   }
   const handle = first.handle
-  return yield* send(settle, [], keep, depth, { handle }).pipe(
-    Effect.map((settled) => resultOf(settled, keep, depth)),
-    Effect.ensuring(Effect.sync(() => disown(handle, reply.realm)))
-  )
+  // The second call's reply is owned for the Error it may hold; a value's handle goes with the first's, in one command
+  const handles = [handle]
+  return yield* Effect.gen(function*() {
+    const settled = yield* send(settle, [], true, depth, { handle })
+    if (settled.type === "success") {
+      if (!keep && "handle" in settled.result && settled.result.handle !== undefined) {
+        handles.push(settled.result.handle)
+        // `toRemote` knows a built-in browser object by its having no handle, as a value that isn't owned has none
+        const result = { ...settled.result, handle: undefined } as Script.RemoteValue
+        return resultOf({ ...settled, result }, keep, depth, Option.none())
+      }
+      return resultOf(settled, keep, depth, Option.none())
+    }
+    return resultOf(settled, true, depth, yield* stackOf(settled))
+  }).pipe(Effect.ensuring(Effect.sync(() => disown(handles, reply.realm))))
 })
+
+/** The most frames Firefox keeps of a stack, innermost first. */
+const stackLimit = 128
+
+/** The frames of `settle`'s own in the stack of an Error made in a thenable's `then`, before Firefox's call of it. */
+const settleFrames = ["then", "settle/<", "settle"]
+
+/** Where `settle` reads `then`: its only frame in the stack of an Error made in a `then` getter. */
+const settleRead = (() => {
+  const before = settle.slice(0, settle.indexOf("this.then")).split("\n")
+  return { line: before.length, column: before.at(-1)!.length + 1 }
+})()
+
+/**
+ * What Firefox puts before the name of a frame an asynchronous call resumed from, as `async*` after an `await`,
+ * `promise callback*`, `setTimeout handler*`, or a Web IDL callback's name, such as `FrameRequestCallback*`. Only those
+ * are taken off, since a method's own name may hold a `*`, and `withoutCause` says when one of those is a name's own.
+ */
+const asyncCause =
+  /^(?:async|promise callback|\w+ handler|VoidFunction|EventListener\.handleEvent|[A-Z]\w*(?:Callback|HandlerNonNull))\*/
+
+/**
+ * A line of Firefox's `error.stack` without its asynchronous cause. A method may be named as a cause is written, such as
+ * `async*file`, so two lines are kept whole: one in `named`, the exception's own frames, whose names never have a cause;
+ * and a first line that starts with `async*`, since a function resumed after an `await` is itself the innermost frame,
+ * above the caller the cause is written on. Another cause may come first, as where a promise calls native code that throws.
+ */
+const withoutCause = (line: string, index: number, named: ReadonlySet<string>): string =>
+  named.has(line) || (index === 0 && line.startsWith("async*")) ? line : line.replace(asyncCause, "")
+
+/**
+ * Whether `frame` is Firefox's own call of `declaration`. Firefox runs `(declaration).apply(…)`, so the call is an
+ * unnamed frame at `apply`: on the declaration's last line, two characters past its end, and one more on a first line,
+ * which the bracket opens. That is past the declaration's code, so no frame of its own is there.
+ */
+const isCallOf = (frame: Kit.V8Frame | undefined, declaration: string): boolean => {
+  // JavaScript ends a line at LF, CR, U+2028 or U+2029, and at CRLF once
+  const lines = declaration.split(/\r\n|[\n\r\u2028\u2029]/)
+  return frame !== undefined && frame.functionName === "" && frame.line === lines.length &&
+    frame.column === lines.at(-1)!.length + (lines.length === 1 ? 4 : 3)
+}
+
+/**
+ * The frames of Firefox's `error.stack`, one `fn@url:line:column` a line, an async caller's after its cause
+ * (`async*fn@…`), without Firefox's call of the declaration, or of `settle` with `settle`'s own frames. Those are
+ * outermost, so a stack as long as Firefox keeps may have lost them, and keeps every frame it has. `thrown` is the frames
+ * the exception came with, where it was thrown, which may not be where the Error was made.
+ */
+export const ownFrames = (
+  stack: string,
+  declaration: string,
+  thrown: ReadonlyArray<Script.StackFrame>
+): ReadonlyArray<Kit.V8Frame> => {
+  // The protocol counts lines and columns from 0, and `error.stack` from 1
+  const named = new Set(
+    thrown.map((frame) => `${frame.functionName}@${frame.url}:${frame.lineNumber + 1}:${frame.columnNumber + 1}`)
+  )
+  const frames = stack.split("\n").flatMap((line, index): Array<Kit.V8Frame> => {
+    const { functionName, place } = Kit.frameParts(withoutCause(line, index, named))
+    const found = /^(.*):(\d+):(\d+)$/.exec(place)
+    if (found === null) return []
+    const { url } = ownUrl({ url: found[1]! })
+    return [{
+      functionName,
+      url: url === "" ? Option.none() : Option.some(url),
+      line: Number(found[2]),
+      column: Number(found[3])
+    }]
+  })
+  if (frames.length >= stackLimit) return frames
+  const last = frames.at(-1)
+  if (isCallOf(last, settle)) {
+    const own = settleFrames.length + 1
+    if (settleFrames.every((name, index) => frames.at(index - own)?.functionName === name)) {
+      return frames.slice(0, -own)
+    }
+    const read = frames.at(-2)
+    if (read?.functionName === "settle" && read.line === settleRead.line && read.column === settleRead.column) {
+      return frames.slice(0, -2)
+    }
+  }
+  return isCallOf(last, declaration) ? frames.slice(0, -1) : frames
+}
 
 /** A realm's handles go in one command (QUIRKS.md, Q132). */
 export const releaseHandles = (state: State, list: ReadonlyArray<Adapter.HandleId>) =>

@@ -67,6 +67,7 @@ const control: ProtocolClient.FoldControl = {
   settled: () => Effect.void,
   session: () => undefined,
   received: () => undefined,
+  end: () => {},
   run: (effect) => effect
 }
 
@@ -122,6 +123,78 @@ const withPage = Effect.fnUntraced(function*(protocolSession = session, requestT
   state.frames.set("T1", main)
   state.navigables.set(page.id, main)
   return { state, page, target, facts }
+})
+
+describe("CDP crash session cleanup", () => {
+  it.effect("keeps PageCrashed when a child worker's session ends with its page", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      const worker: State.TargetEntry = {
+        ...target,
+        page,
+        kind: "worker",
+        ownerFrameId: "T1",
+        session: { ...session, key: "worker" as Protocol.SessionKey }
+      }
+      state.targets.set(worker.session, worker)
+      const realm = Tree.addRealm(state, {
+        uniqueId: "worker-realm",
+        contextId: 1,
+        target: worker,
+        frame: undefined,
+        world: { _tag: "Main" },
+        origin: "https://example.test"
+      })
+      const failure = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "crashed" }) })
+      const failed = Kit.realmFailure(realm, State.closingOf(state, realm))
+      state.endedPages.set(state.ids.navigable(), new Target.PageCrashed({}))
+      const unrelated = failed(failure)
+      assert(unrelated.reason._tag === "Gone")
+      assert.strictEqual(unrelated.reason.reason._tag, "RealmDestroyed")
+      // The page end is delivered before the client's recursive session end reaches its children.
+      Tree.endPage(state, page, new Target.PageCrashed({}), "cdp:Inspector.targetCrashed")
+      yield* state.buffer.flush
+      assert.isFalse(realm.ended)
+      const beforeRemoval = failed(failure)
+      assert(beforeRemoval.reason._tag === "Gone")
+      assert.strictEqual(beforeRemoval.reason.reason._tag, "PageCrashed")
+      Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "crashed" }))
+      yield* state.buffer.flush
+      const removed = facts.find((fact) => fact._tag === "RealmRemoved" && fact.realm === realm.id)
+      assert(removed?._tag === "RealmRemoved")
+      assert.strictEqual(removed.reason._tag, "PageCrashed")
+      const error = failed(failure)
+      assert(error.reason._tag === "Gone")
+      assert.strictEqual(error.reason.reason._tag, "PageCrashed")
+    }).pipe(Effect.scoped))
+
+  // Chromium sends a service worker's session this event when the worker stops, and restarts it on that session
+  for (
+    const [kind, ends] of [["page", true], ["iframe", true], ["service_worker", false]] as const
+  ) {
+    it.effect(`${ends ? "ends" : "keeps"} a ${kind} session on Inspector.targetCrashed`, () =>
+      Effect.gen(function*() {
+        const fixture = yield* withPage()
+        const ended: Array<readonly [string | undefined, string]> = []
+        const state: State.State = {
+          ...fixture.state,
+          control: { ...control, end: (session, why) => void ended.push([session.key, why]) }
+        }
+        const target: State.TargetEntry = kind === "page" ? fixture.target : {
+          ...fixture.target,
+          kind,
+          targetId: "T2",
+          page: kind === "iframe" ? fixture.page : undefined,
+          session: { ...session, key: "S2" as Protocol.SessionKey }
+        }
+        state.targets.set(target.session, target)
+        const handlers = Kit.handlers<State.Event>()
+        Targets.register(handlers)
+        handlers.apply("Inspector.targetCrashed", {}, { state, target, received: 0 })
+        yield* state.buffer.flush
+        assert.deepStrictEqual(ended, ends ? [[target.session.key, "crashed"]] : [])
+      }).pipe(Effect.scoped))
+  }
 })
 
 it.effect("refuses a status-only response change when the response pause has only a network error", () =>
@@ -513,6 +586,57 @@ describe("CdpAdapter headers of a document response", () => {
 
   const responses = (facts: ReadonlyArray<Adapter.Fact>) =>
     facts.flatMap((fact) => fact._tag === "ResponseReceived" ? [fact.response] : [])
+
+  it.effect("delivers a page crash before ending its session while another page awaits response headers", () =>
+    Effect.gen(function*() {
+      const fixture = yield* pendingDocument()
+      const second = { ...session, key: "S2" as Protocol.SessionKey }
+      const deliveredAtEnd: Array<boolean> = []
+      const crashDelivered = () =>
+        fixture.facts.some((fact) => fact._tag === "NavigableRemoved" && fact.reason._tag === "PageCrashed")
+      const state: State.State = {
+        ...fixture.state,
+        control: {
+          ...control,
+          session: () => second,
+          end: (ended) => {
+            if (ended === second) deliveredAtEnd.push(crashDelivered())
+          }
+        }
+      }
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      handlers.apply("Target.attachedToTarget", {
+        sessionId: second.key,
+        waitingForDebugger: false,
+        targetInfo: { targetId: "T2", type: "page", title: "", url: "about:blank", attached: true }
+      }, { state, target: undefined, received: 0 })
+      fixture.commit()
+      yield* state.buffer.flush
+      handlers.apply("Inspector.targetCrashed", {}, { state, target: state.targets.get(second)!, received: 0 })
+      yield* state.buffer.flush
+      fixture.apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "L1" })
+      fixture.apply("Network.responseReceivedExtraInfo", { ...received(200, {}), requestId: "L1" })
+      yield* state.buffer.flush
+      assert.isTrue(crashDelivered())
+      assert.deepStrictEqual(deliveredAtEnd, [true])
+    }).pipe(Effect.scoped))
+
+  it.effect("ends a crashed out-of-process frame's session while its own document awaits response headers", () =>
+    Effect.gen(function*() {
+      const fixture = yield* pendingDocument(true)
+      const ends: Array<ProtocolClient.Session> = []
+      const state: State.State = {
+        ...fixture.state,
+        control: { ...control, end: (ended) => void ends.push(ended) }
+      }
+      fixture.commit()
+      yield* state.buffer.flush
+      Targets.register(Kit.handlers<State.Event>())
+        .apply("Inspector.targetCrashed", {}, { state, target: fixture.target, received: 0 })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      assert.deepStrictEqual(ends, [fixture.target.session])
+    }).pipe(Effect.scoped))
 
   // Chromium can send a document response's ExtraInfo, with its `Set-Cookie`, after the document commits: seen on
   // macOS Chrome for Testing 155, where `responseReceivedExtraInfo` came 11 ms after `Page.frameNavigated`

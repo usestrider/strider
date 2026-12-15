@@ -984,6 +984,13 @@ export function engine(render: (root: SnapNode) => string) {
     scrollHeight: getter(Element.prototype, "scrollHeight"),
     clientWidth: getter(Element.prototype, "clientWidth"),
     clientHeight: getter(Element.prototype, "clientHeight"),
+    clientLeft: getter(Element.prototype, "clientLeft"),
+    clientTop: getter(Element.prototype, "clientTop"),
+    // The options overload, which `method` can't pick from the two, so the scroll is instant whatever CSS says
+    scrollBy: method(Element.prototype, "scrollBy") as unknown as (receiver: Element, options: ScrollToOptions) => void,
+    scrollTo: method(Element.prototype, "scrollTo") as unknown as (receiver: Element, options: ScrollToOptions) => void,
+    scrollLeft: getter(Element.prototype, "scrollLeft"),
+    scrollTop: getter(Element.prototype, "scrollTop"),
     shadowRoot: getter(Element.prototype, "shadowRoot"),
     attachShadow: method(Element.prototype, "attachShadow"),
     getHTML: method(Element.prototype, "getHTML"),
@@ -1010,10 +1017,13 @@ export function engine(render: (root: SnapNode) => string) {
     addEventListener: method(EventTarget.prototype, "addEventListener"),
     removeEventListener: method(EventTarget.prototype, "removeEventListener"),
     isContentEditable: getter(HTMLElement.prototype, "isContentEditable"),
+    offsetWidth: getter(HTMLElement.prototype, "offsetWidth"),
+    offsetHeight: getter(HTMLElement.prototype, "offsetHeight"),
     tabIndex: getter(HTMLElement.prototype, "tabIndex"),
     innerText: getter(HTMLElement.prototype, "innerText"),
     activeElement: getter(Document.prototype, "activeElement"),
     documentElement: getter(Document.prototype, "documentElement"),
+    scrollingElement: getter(Document.prototype, "scrollingElement"),
     body: getter(Document.prototype, "body"),
     doctype: getter(Document.prototype, "doctype"),
     title: getter(Document.prototype, "title"),
@@ -2751,6 +2761,15 @@ export function engine(render: (root: SnapNode) => string) {
   }
   const isInvalidSelector = (error: unknown): error is InvalidSelector =>
     typeof error === "object" && error !== null && "invalidSelector" in error
+  /**
+   * What a native call that refuses a CSS selector throws. Only those calls are caught for it, so a constructor the
+   * page lacks, which the query needs too, is never reported as an invalid selector.
+   */
+  const invalidCss = (selector: string, error: unknown): InvalidSelector => ({
+    invalidSelector: true,
+    selector,
+    message: error instanceof Error ? error.message : String(error)
+  })
 
   interface StaleMarker {
     readonly staleRef: true
@@ -2871,6 +2890,268 @@ export function engine(render: (root: SnapNode) => string) {
    */
   let xpathProbe: Element | undefined
 
+  /** A compound of a complex selector, with the combinator that joins it to the compound on its left. */
+  interface CssPart {
+    readonly combinator: " " | ">" | "+" | "~" | null
+    readonly compound: string
+  }
+
+  /** A member of a selector list: its text, its compounds, and whether it names `:scope` anywhere, as itself or `&`. */
+  interface CssMember {
+    readonly text: string
+    readonly parts: ReadonlyArray<CssPart>
+    readonly scope: boolean
+  }
+
+  /**
+   * CSS whitespace once the input is preprocessed, the only characters that separate compounds: a no-break space is
+   * part of an identifier.
+   */
+  const CSS_SPACE = /^[ \t\n]$/
+  /** What follows a backslash in an escape: up to six hex digits and the one whitespace that ends them. */
+  const CSS_HEX_ESCAPE = /^([0-9a-fA-F]{1,6})[ \t\n]?/
+  /** A character of an identifier, unescaped: ASCII letters, digits, `-`, `_`, and anything past ASCII. */
+  const CSS_NAME = /^[\w\u0080-￿-]$/
+  /** A character an identifier starts with, unescaped, unless it starts with a `-`. */
+  const CSS_NAME_START = /^[A-Za-z_\u0080-￿]$/
+  /** A number, from where the search starts: its sign, its digits and its exponent. */
+  const CSS_NUMBER = /[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?/y
+  /** What follows `url(` when it is a function, whose argument is a string, rather than a URL token. */
+  const CSS_URL_STRING = /[ \t\n]*["']/y
+
+  /**
+   * A token of CSS Syntax, as far as a selector's structure needs: where it ends, and its value. An identifier's
+   * value is its name, escapes decoded; that of a function, `(`, `[` or `{`, which opens a block, is what closes it;
+   * a delimiter's is its character; and any other token, such as a string, a URL, a hash or a number, has none.
+   */
+  interface CssToken {
+    readonly kind: "comment" | "space" | "identifier" | "open" | "delimiter" | "other"
+    readonly value: string
+    readonly end: number
+  }
+
+  /** The token of `selector`, preprocessed input, that starts at `index`. */
+  const cssToken = (selector: string, index: number): CssToken => {
+    const char = selector[index]!
+    const at = (pattern: RegExp, position: number): RegExpExecArray | null => {
+      pattern.lastIndex = position
+      return pattern.exec(selector)
+    }
+    /** Whether an escape starts at `position`: a backslash before a newline escapes nothing. */
+    const escapes = (position: number): boolean => selector[position] === "\\" && selector[position + 1] !== "\n"
+    /** The escape at `position`: where it ends, and the character it stands for, U+FFFD at the end of the input. */
+    const escape = (position: number): { readonly end: number; readonly char: string } => {
+      const hex = CSS_HEX_ESCAPE.exec(selector.slice(position + 1, position + 8))
+      if (hex === null) {
+        return { end: Math.min(position + 2, selector.length), char: selector[position + 1] ?? "�" }
+      }
+      const code = parseInt(hex[1]!, 16)
+      return {
+        end: position + 1 + hex[0].length,
+        char: code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)
+          ? "�"
+          : String.fromCodePoint(code)
+      }
+    }
+    /** Whether an identifier starts at `position`. */
+    const named = (position: number): boolean => {
+      const first = selector[position] ?? ""
+      if (first !== "-") return CSS_NAME_START.test(first) || escapes(position)
+      const second = selector[position + 1] ?? ""
+      return second === "-" || CSS_NAME_START.test(second) || escapes(position + 1)
+    }
+    /** The name at `position`, which is empty when no character of one is there. */
+    const name = (position: number): { readonly end: number; readonly value: string } => {
+      let end = position
+      let value = ""
+      while (end < selector.length) {
+        if (escapes(end)) {
+          const escaped = escape(end)
+          value += escaped.char
+          end = escaped.end
+        } else if (CSS_NAME.test(selector[end]!)) value += selector[end++]!
+        else break
+      }
+      return { end, value }
+    }
+
+    if (char === "/" && selector[index + 1] === "*") {
+      const close = selector.indexOf("*/", index + 2)
+      return { kind: "comment", value: "", end: close < 0 ? selector.length : close + 2 }
+    }
+    if (CSS_SPACE.test(char)) return { kind: "space", value: "", end: index + 1 }
+    if (char === "\"" || char === "'") {
+      // A newline ends a bad string and isn't part of it; one after a backslash continues the string
+      let end = index + 1
+      while (end < selector.length && selector[end] !== char && selector[end] !== "\n") {
+        end = selector[end] !== "\\" ? end + 1 : escapes(end) ? escape(end).end : end + 2
+      }
+      return { kind: "other", value: "", end: selector[end] === char ? end + 1 : end }
+    }
+    if (char === "#" || (char === "@" && named(index + 1))) {
+      const { end } = name(index + 1)
+      return { kind: end === index + 1 ? "delimiter" : "other", value: end === index + 1 ? char : "", end }
+    }
+    const number = at(CSS_NUMBER, index)
+    if (number !== null) {
+      const end = index + number[0].length
+      return { kind: "other", value: "", end: named(end) ? name(end).end : end }
+    }
+    if (selector.startsWith("<!--", index)) return { kind: "other", value: "", end: index + 4 }
+    if (selector.startsWith("-->", index)) return { kind: "other", value: "", end: index + 3 }
+    if (named(index)) {
+      const { end, value } = name(index)
+      if (selector[end] !== "(") return { kind: "identifier", value, end }
+      if (value.toLowerCase() !== "url" || at(CSS_URL_STRING, end + 1) !== null) {
+        return { kind: "open", value: ")", end: end + 1 }
+      }
+      // A URL token, well formed or not, ends at its first `)` that isn't escaped
+      let close = end + 1
+      while (close < selector.length && selector[close] !== ")") close = escapes(close) ? escape(close).end : close + 1
+      return { kind: "other", value: "", end: Math.min(close + 1, selector.length) }
+    }
+    if (char === "(") return { kind: "open", value: ")", end: index + 1 }
+    if (char === "[") return { kind: "open", value: "]", end: index + 1 }
+    if (char === "{") return { kind: "open", value: "}", end: index + 1 }
+    return { kind: "delimiter", value: char, end: index + 1 }
+  }
+
+  /**
+   * A selector list that parses, split at its top-level commas, each member into its compounds: `a > b c` is `a`,
+   * `>` `b` and ` ` `c`. It is read as CSS Syntax reads it, by tokens: CR LF, CR and form feed are one newline, and
+   * NUL is U+FFFD. A function, `(`, `[` or `{` opens a block that only its own closer ends, or the end of the input,
+   * and what a block holds stays in its compound, as a combinator inside `:is()` or an attribute value does. A
+   * comment joins nothing. A member names `:scope` where one colon, then that identifier, with nothing but comments
+   * between them, stand outside `[]` and `{}`, which hold no selector, and where `&` does, which outside a style rule
+   * is `:scope`.
+   */
+  const splitSelector = (source: string): Array<CssMember> => {
+    const selector = source.replace(/\r\n?|\f/g, "\n").replace(/\0/g, "�")
+    const list: Array<CssMember> = []
+    /** What closes each block that is open, the innermost last. */
+    const closers: Array<string> = []
+    let parts: Array<CssPart> = []
+    let compound = ""
+    let combinator: CssPart["combinator"] = null
+    let colons = 0
+    let scope = false
+    let start = 0
+    const flush = () => {
+      if (compound === "") return
+      parts.push({ combinator: parts.length === 0 ? null : combinator ?? " ", compound })
+      compound = ""
+      combinator = null
+    }
+    const finish = (end: number) => {
+      flush()
+      list.push({ text: selector.slice(start, end), parts, scope })
+      parts = []
+      combinator = null
+      scope = false
+      start = end + 1
+    }
+    for (let index = 0; index < selector.length;) {
+      const { end, kind, value } = cssToken(selector, index)
+      const text = selector.slice(index, end)
+      if (kind === "comment") {
+        // A comment between compounds is dropped; one inside a compound stays there, where it separates nothing
+        if (compound !== "") compound += text
+        index = end
+        continue
+      }
+      if (
+        (kind === "identifier" && colons === 1 && value.toLowerCase() === "scope" ||
+          kind === "delimiter" && value === "&") && closers.every((closer) => closer === ")")
+      ) scope = true
+      colons = kind === "delimiter" && value === ":" ? colons + 1 : 0
+      if (kind === "open") {
+        closers.push(value)
+        compound += text
+      } else if (closers.length > 0) {
+        if (kind === "delimiter" && value === closers[closers.length - 1]) closers.pop()
+        compound += text
+      } else if (kind === "space") {
+        flush()
+        combinator ??= " "
+      } else if (kind === "delimiter" && value === ",") {
+        finish(index)
+      } else if (kind === "delimiter" && (value === ">" || value === "+" || value === "~")) {
+        flush()
+        combinator = value
+      } else {
+        compound += text
+      }
+      index = end
+    }
+    finish(selector.length)
+    return list
+  }
+
+  /**
+   * The test of a complex selector's compounds over the composed tree, for one query: `>` and the descendant
+   * combinator step from a shadow root's top-level element to its host, and `+` and `~` stay among the siblings
+   * of one tree. Each compound is tested natively, so what it holds keeps its meaning within one tree. It keeps
+   * each element's native match of each compound, and whether the compounds to the left of each one match from
+   * each element, so one query tests an element against a compound at most once and visits each element from a
+   * compound at most once, whatever the number of candidates. `selector` is the whole one, which an error names.
+   */
+  const composedMatcher = (parts: ReadonlyArray<CssPart>, selector: string): (element: Element) => boolean => {
+    const matched = parts.map(() => new Map<Element, boolean>())
+    const reached = parts.map(() => new Map<Element, boolean>())
+    const matches = (element: Element, index: number): boolean => {
+      const known = matched[index]!.get(element)
+      if (known !== undefined) return known
+      let result: boolean
+      try {
+        result = dom.matches(element, parts[index]!.compound)
+      } catch (error) {
+        throw invalidCss(selector, error)
+      }
+      matched[index]!.set(element, result)
+      return result
+    }
+    /** Whether `other` matches compound `index` and the compounds to its left match from it. */
+    const test = (other: Element, index: number): boolean => matches(other, index) && from(other, index)
+    /** Whether the compounds to the left of `index` match from `current`, whether or not it matches `index`. */
+    const from = (current: Element, index: number): boolean => {
+      if (index === 0) return true
+      const memo = reached[index]!
+      const known = memo.get(current)
+      if (known !== undefined) return known
+      const combinator = parts[index]!.combinator
+      const next = combinator === "+" || combinator === "~" ? dom.previousElementSibling : composedParent
+      if (combinator === ">" || combinator === "+") {
+        const other = next(current)
+        const result = other !== null && test(other, index - 1)
+        memo.set(current, result)
+        return result
+      }
+      // The descendant and `~` combinators hold from an element when they hold from the next one up, or that one
+      // matches: walked iteratively until an element whose answer is known, which all the walked ones share
+      const walked: Array<Element> = []
+      let result = false
+      for (let other: Element | null = current; other !== null;) {
+        const known = memo.get(other)
+        if (known !== undefined) {
+          result = known
+          break
+        }
+        walked.push(other)
+        other = next(other)
+        if (other !== null && test(other, index - 1)) {
+          result = true
+          break
+        }
+      }
+      for (const element of walked) memo.set(element, result)
+      return result
+    }
+    return (element) => from(element, parts.length - 1)
+  }
+
+  /** The detached element a CSS selector is parsed against, so a malformed one fails before any root is searched. */
+  let selectorProbe: Element | undefined
+
   /** The candidates of one query under `scope`, in tree order. */
   const query = (scope: Document | Element, step: Step): Array<Element> => {
     if (step._tag === "XPath") {
@@ -2887,23 +3168,35 @@ export function engine(render: (root: SnapNode) => string) {
           const shadow = dom.shadowRoot(element)
           if (shadow !== null) roots.push(shadow)
         }
-        const found = new Set<Element>()
-        for (const root of roots) {
+        const native = (root: Document | Element | ShadowRoot, selector: string): Array<Element> => {
           let all: NodeListOf<Element>
           try {
             all = root instanceof Document
-              ? dom.documentQuerySelectorAll(root, step.selector)
+              ? dom.documentQuerySelectorAll(root, selector)
               : root instanceof Element
-              ? dom.querySelectorAll(root, step.selector)
-              : root.querySelectorAll(step.selector)
+              ? dom.querySelectorAll(root, selector)
+              : root.querySelectorAll(selector)
           } catch (error) {
-            throw {
-              invalidSelector: true,
-              selector: step.selector,
-              message: error instanceof Error ? error.message : String(error)
-            } satisfies InvalidSelector
+            throw invalidCss(step.selector, error)
           }
-          for (const element of Array.from(all)) found.add(element)
+          return Array.from(all)
+        }
+        // A member with no combinator matches natively in each root. So does one that names `:scope`, the element
+        // a native query runs from, which a compound tested on its own can't say.
+        const members = splitSelector(step.selector)
+        const simple = members.filter((member) => member.parts.length === 1 || member.scope)
+          .map((member) => member.text).join(",")
+        const complex = members.filter((member) => member.parts.length > 1 && !member.scope)
+        const found = new Set<Element>()
+        if (simple !== "") {
+          for (const root of roots) for (const element of native(root, simple)) found.add(element)
+        }
+        for (const member of complex) {
+          const matches = composedMatcher(member.parts, step.selector)
+          const last = member.parts[member.parts.length - 1]!.compound
+          for (const root of roots) {
+            for (const element of native(root, last)) if (!found.has(element) && matches(element)) found.add(element)
+          }
         }
         return under.filter((element) => found.has(element))
       }
@@ -2990,6 +3283,18 @@ export function engine(render: (root: SnapNode) => string) {
           }
           break
         }
+        case "Css":
+          // Parsed as written on every resolve, against a detached element, so an empty scope still fails
+          try {
+            dom.matches(selectorProbe ??= dom.createElement(document, "div"), step.selector)
+          } catch (error) {
+            throw {
+              invalidSelector: true,
+              selector: step.selector,
+              message: error instanceof Error ? error.message : String(error)
+            } satisfies InvalidSelector
+          }
+          break
         case "XPath":
           // Checked as written on every resolve, from a detached element, so an empty scope still fails and no
           // document is searched to do it. A valid expression stays valid with its leading step read from an element.
@@ -3537,19 +3842,23 @@ export function engine(render: (root: SnapNode) => string) {
   /** Paint-stack membership ignores overlays without mistaking their coverage for clipping. */
   const exposedFragment = (element: Element, clip?: Clip): boolean => {
     for (const rect of fragments(element, clip)) {
-      const x = fragmentCenter(rect.left, rect.right)
-      const y = fragmentCenter(rect.top, rect.bottom)
-      const roots: Array<Document | ShadowRoot> = [document]
-      const seen = new Set<Document | ShadowRoot>()
-      while (roots.length > 0) {
-        const root = roots.pop()!
-        if (seen.has(root)) continue
-        seen.add(root)
-        for (const hit of root instanceof Document ? dom.elementsFromPoint(root, x, y) : root.elementsFromPoint(x, y)) {
-          if (flatContains(element, hit)) return true
-          const shadow = dom.shadowRoot(hit)
-          if (shadow !== null) roots.push(shadow)
-        }
+      if (paintedAt(element, fragmentCenter(rect.left, rect.right), fragmentCenter(rect.top, rect.bottom))) return true
+    }
+    return false
+  }
+
+  /** Whether the browser's paint stack at a point, through open shadow roots, holds the element or a descendant. */
+  const paintedAt = (element: Element, x: number, y: number): boolean => {
+    const roots: Array<Document | ShadowRoot> = [document]
+    const seen = new Set<Document | ShadowRoot>()
+    while (roots.length > 0) {
+      const root = roots.pop()!
+      if (seen.has(root)) continue
+      seen.add(root)
+      for (const hit of root instanceof Document ? dom.elementsFromPoint(root, x, y) : root.elementsFromPoint(x, y)) {
+        if (flatContains(element, hit)) return true
+        const shadow = dom.shadowRoot(hit)
+        if (shadow !== null) roots.push(shadow)
       }
     }
     return false
@@ -3616,11 +3925,142 @@ export function engine(render: (root: SnapNode) => string) {
    * rendering update. `nearest` is left out: it doesn't move an element already in view.
    */
   const coverAlignments = ["end", "center", "start"] as const
-  // It leaves `scrolled`, which says the target was scrolled into view, and allows that scroll once a round
-  const scrollAside = (element: Element, state: { alignment: number }) => {
+  // It leaves `scrolled`, which says the target was scrolled into view, and allows that scroll once a round.
+  // With an explicit position, the point is aligned rather than the element.
+  const scrollAside = (
+    element: Element,
+    position: { readonly x: number; readonly y: number } | null,
+    inherited: Clip | undefined,
+    state: { alignment: number }
+  ) => {
     const alignment = coverAlignments[state.alignment % coverAlignments.length]!
-    dom.scrollIntoView(element, { block: alignment, inline: alignment, behavior: "instant" })
+    if (position === null) dom.scrollIntoView(element, { block: alignment, inline: alignment, behavior: "instant" })
+    else scrollToPoint(element, position, inherited, alignment)
     state.alignment = (state.alignment + 1) % coverAlignments.length
+  }
+
+  /** An explicit position's point: the element's padding-box origin plus the offset. */
+  const positionPoint = (element: Element, position: { readonly x: number; readonly y: number }) => {
+    const rect = dom.getBoundingClientRect(element)
+    const style = getComputedStyle(element)
+    return {
+      x: rect.left + parseFloat(style.borderLeftWidth) + position.x,
+      y: rect.top + parseFloat(style.borderTopWidth) + position.y
+    }
+  }
+
+  /**
+   * Scrolls an explicit position's point into view: in each ancestor with scrollable overflow, innermost first, then
+   * in the viewport. Aligning the element can't reach a point far inside an element larger than the scrollport.
+   * Which ancestors scroll the point, which way, and by how much, is measured on each axis, not read from their
+   * styles: an ancestor counts only when its scroll offset moves the point, and the move gives its scale, negative in
+   * a mirrored scroller. An ancestor that can't bring the point closer is put back. The point is placed in the part of
+   * each scroller the viewport and the parent frames leave in view, or in all of it when none is, decided on each
+   * axis alone, since a transform can mirror one axis and not the other. Without an
+   * alignment, only a scroller the point lies outside is scrolled, to put it at the centre; with one, every scroller
+   * puts it at that edge or the centre. Without an alignment, a point the browser already paints the element at
+   * is left where it is, and no ancestor is tried. Answers whether a scroller brought the point closer.
+   */
+  const scrollToPoint = (
+    element: Element,
+    position: { readonly x: number; readonly y: number },
+    inherited?: Clip,
+    alignment?: typeof coverAlignments[number]
+  ): boolean => {
+    type Interval = { readonly low: number; readonly high: number }
+    let scrolled = false
+    const bounds = viewportBounds(inherited)
+    const across: Interval = { low: bounds.left, high: bounds.right }
+    const down: Interval = { low: bounds.top, high: bounds.bottom }
+    // A point already exposed, inside the viewport and the parent frames' clip with the element in the paint stack
+    // there, needs no scroll: nothing is tried, so no ancestor sees a scroll event
+    if (alignment === undefined) {
+      const point = positionPoint(element, position)
+      if (
+        point.x >= bounds.left && point.x < bounds.right && point.y >= bounds.top && point.y < bounds.bottom &&
+        paintedAt(element, point.x, point.y)
+      ) return false
+    }
+    const offset = (point: number, low: number, high: number): number => {
+      if (point >= low && point < high && alignment === undefined) return 0
+      return point - (alignment === "start" ? low : alignment === "end" ? high - 1 : (low + high) / 2)
+    }
+    // Moves the point into a scroller's interval along one axis, with the scale first estimated from its box. An axis
+    // that is mirrored draws the scroller's borders and scrollbar on its other side, so it has an interval of its own;
+    // the viewport, which no transform mirrors, has none.
+    const shift = (scroller: Element, axis: "x" | "y", scale: number, upright: Interval, mirrored: Interval | null) => {
+      const read = () => positionPoint(element, position)[axis]
+      const before = read()
+      const scrollOffset = () => axis === "x" ? dom.scrollLeft(scroller) : dom.scrollTop(scroller)
+      const scrollBy = (by: number) =>
+        dom.scrollBy(scroller, { left: axis === "x" ? by : 0, top: axis === "y" ? by : 0, behavior: "instant" })
+      const distance = (interval: Interval) => offset(before, interval.low, interval.high)
+      const start = scrollOffset()
+      const estimate = distance(upright) || (mirrored === null ? 0 : distance(mirrored))
+      if (estimate === 0) return
+      // A scroller at its end has room only the other way, and a mirrored one moves the point the other way
+      scrollBy(estimate / scale)
+      if (mirrored !== null && scrollOffset() === start) scrollBy(-estimate / scale)
+      const by = scrollOffset() - start
+      if (by === 0) return
+      let moved = before - read()
+      let wanted = estimate
+      // Less than a hundredth of a pixel is the rounding of a transform, not a move
+      if (Math.abs(moved) >= 0.01) {
+        wanted = distance(mirrored !== null && moved / by < 0 ? mirrored : upright)
+        // The measured scale and direction correct what the estimate left
+        const rest = (wanted - moved) * by / moved
+        if (Math.abs(rest) >= 1) {
+          scrollBy(rest)
+          moved = before - read()
+        }
+      }
+      if (Math.abs(wanted) - Math.abs(wanted - moved) >= 0.01) scrolled = true
+      else dom.scrollTo(scroller, { [axis === "x" ? "left" : "top"]: start, behavior: "instant" })
+    }
+    const viewport = dom.scrollingElement(document)
+    for (let ancestor = flatParent(element); ancestor !== null; ancestor = flatParent(ancestor)) {
+      if (
+        ancestor === viewport ||
+        (dom.scrollWidth(ancestor) <= dom.clientWidth(ancestor) &&
+          dom.scrollHeight(ancestor) <= dom.clientHeight(ancestor))
+      ) continue
+      // The client box in viewport pixels, scaled as the browser draws the border box
+      const rect = dom.getBoundingClientRect(ancestor)
+      const width = ancestor instanceof HTMLElement ? dom.offsetWidth(ancestor) : 0
+      const height = ancestor instanceof HTMLElement ? dom.offsetHeight(ancestor) : 0
+      const scaleX = width > 0 && rect.width > 0 ? rect.width / width : 1
+      const scaleY = height > 0 && rect.height > 0 ? rect.height / height : 1
+      // The part of an axis's client interval in view, or all of it when none is
+      const shown = (low: number, size: number, view: Interval): Interval => {
+        const high = low + size
+        const visible = { low: Math.max(low, view.low), high: Math.min(high, view.high) }
+        return visible.high > visible.low ? visible : { low, high }
+      }
+      const startX = dom.clientLeft(ancestor) * scaleX
+      const startY = dom.clientTop(ancestor) * scaleY
+      const sizeX = dom.clientWidth(ancestor) * scaleX
+      const sizeY = dom.clientHeight(ancestor) * scaleY
+      shift(
+        ancestor,
+        "x",
+        scaleX,
+        shown(rect.left + startX, sizeX, across),
+        shown(rect.right - startX - sizeX, sizeX, across)
+      )
+      shift(
+        ancestor,
+        "y",
+        scaleY,
+        shown(rect.top + startY, sizeY, down),
+        shown(rect.bottom - startY - sizeY, sizeY, down)
+      )
+    }
+    if (viewport !== null) {
+      shift(viewport, "x", 1, across, null)
+      shift(viewport, "y", 1, down, null)
+    }
+    return scrolled
   }
 
   /** Keep integer-coordinate backends inside the fragment whenever it contains an integer point. */
@@ -3656,12 +4096,7 @@ export function engine(render: (root: SnapNode) => string) {
       }
       return points.length > 0 ? points : first === null ? [] : [first]
     }
-    const rect = dom.getBoundingClientRect(element)
-    const style = getComputedStyle(element)
-    return [{
-      x: rect.left + parseFloat(style.borderLeftWidth) + position.x,
-      y: rect.top + parseFloat(style.borderTopWidth) + position.y
-    }]
+    return [positionPoint(element, position)]
   }
 
   /**
@@ -4096,6 +4531,7 @@ export function engine(render: (root: SnapNode) => string) {
       let reason: NotReady | null = null
       // Computed once: its dialog search may walk the whole document
       let inert: NotReady | null = null
+      const position = action._tag === "Point" ? action.position : null
       if (element === undefined) reason = { _tag: "NoMatch" }
       else if (checks.visible && !rendered(element, false)) reason = { _tag: "NotVisible" }
       // A measure captures the element's own box, so one whose box is empty, as a display:contents element whose
@@ -4116,7 +4552,8 @@ export function engine(render: (root: SnapNode) => string) {
       else if (checks.inViewport && (visibleFragment(element, request.clip) === null || clipped)) {
         reason = { _tag: "OutsideViewport" }
         if (!state.scrolled) {
-          scrollToFragments(element, request.clip)
+          if (position === null) scrollToFragments(element, request.clip)
+          else scrollToPoint(element, position, request.clip)
           state.scrolled = true
         }
       } else if (checks.stable > 0) {
@@ -4128,7 +4565,14 @@ export function engine(render: (root: SnapNode) => string) {
           sameRect(evidence.rect, rect)
         if (!unchanged && state.still < checks.stable + 1) reason = { _tag: "NotStable" }
       }
-      const position = action._tag === "Point" ? action.position : null
+      // The element is in view, but an explicit position's point may not be: scroll the point itself
+      if (
+        reason === null && element !== undefined && position !== null && checks.inViewport &&
+        scrollToPoint(element, position, request.clip)
+      ) {
+        reason = { _tag: "OutsideViewport" }
+        state.scrolled = true
+      }
       const points = reason === null && element !== undefined && (action._tag === "Point" || checks.receivesPointer)
         ? actionPoints(element, position, request.clip, checks.receivesPointer)
         : []
@@ -4139,7 +4583,7 @@ export function engine(render: (root: SnapNode) => string) {
           const hit = hitTarget(point.x, point.y)
           if (hit === null || !flatContains(pointerRecipient(element), hit)) {
             reason = missed(element, hit)
-            if (reason._tag === "Covered" && checks.inViewport) scrollAside(element, state)
+            if (reason._tag === "Covered" && checks.inViewport) scrollAside(element, position, request.clip, state)
           }
         }
       }
