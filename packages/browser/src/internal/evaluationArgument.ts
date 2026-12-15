@@ -1,7 +1,10 @@
-/** The recursive by-value argument decoder, evaluated in the destination realm. */
+/**
+ * The recursive by-value argument decoder, evaluated in the destination realm. A `{ type: "handle", index }` in
+ * the value is the object at that index of `refs`, a handle passed beside the arguments (`AdapterKit.withReferences`).
+ */
 export const decoder = String.raw`((BigIntType, DateType, RegExpType, SetType, MapType) => {
   const defineProperty = Object.defineProperty
-  return function deserialize(value) {
+  return function deserialize(value, refs) {
     switch (value.type) {
       case "undefined": return undefined
       case "null": return null
@@ -15,20 +18,20 @@ export const decoder = String.raw`((BigIntType, DateType, RegExpType, SetType, M
       case "array": {
         const items = []
         const list = value.value || []
-        for (let i = 0; i < list.length; i++) items.push(deserialize(list[i]))
+        for (let i = 0; i < list.length; i++) items.push(deserialize(list[i], refs))
         return items
       }
       case "set": {
         const set = new SetType()
         const list = value.value || []
-        for (let i = 0; i < list.length; i++) set.add(deserialize(list[i]))
+        for (let i = 0; i < list.length; i++) set.add(deserialize(list[i], refs))
         return set
       }
       case "map": {
         const map = new MapType()
         const list = value.value || []
         for (let i = 0; i < list.length; i++) {
-          map.set(typeof list[i][0] === "string" ? list[i][0] : deserialize(list[i][0]), deserialize(list[i][1]))
+          map.set(typeof list[i][0] === "string" ? list[i][0] : deserialize(list[i][0], refs), deserialize(list[i][1], refs))
         }
         return map
       }
@@ -36,12 +39,13 @@ export const decoder = String.raw`((BigIntType, DateType, RegExpType, SetType, M
         const object = {}
         const list = value.value || []
         for (let i = 0; i < list.length; i++) {
-          defineProperty(object, typeof list[i][0] === "string" ? list[i][0] : String(deserialize(list[i][0])), {
-            value: deserialize(list[i][1]), enumerable: true, configurable: true, writable: true
+          defineProperty(object, typeof list[i][0] === "string" ? list[i][0] : String(deserialize(list[i][0], refs)), {
+            value: deserialize(list[i][1], refs), enumerable: true, configurable: true, writable: true
           })
         }
         return object
       }
+      case "handle": return refs[value.index]
       default:
         throw new TypeError("A " + value.type + " can't be passed by value; pass a handle")
     }
@@ -49,8 +53,9 @@ export const decoder = String.raw`((BigIntType, DateType, RegExpType, SetType, M
 })(BigInt, Date, RegExp, Set, Map)`
 
 /**
- * Reconstructs value arguments while leaving remote handles and nodes untouched. The callback is constructed
+ * Reconstructs value arguments while leaving remote handles and nodes untouched. The handles nested in values come
+ * after the arguments, one past the last kind. The callback is constructed
  * outside the wrapper's scope so its free names (including an arrow's arguments) resolve in the realm.
  */
 export const call = (fn: string): string =>
-  `((fn, decode) => function(kinds, ...args) { return Reflect.apply(fn, this, args.map((arg, i) => kinds[i] === "v" ? decode(arg) : arg)) })((${fn}), ${decoder})`
+  `((fn, decode) => function(kinds, ...args) { const refs = args.slice(kinds.length); return Reflect.apply(fn, this, args.slice(0, kinds.length).map((arg, i) => kinds[i] === "v" ? decode(arg, refs) : arg)) })((${fn}), ${decoder})`

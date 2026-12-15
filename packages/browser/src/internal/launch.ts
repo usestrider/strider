@@ -15,9 +15,11 @@ import * as Browser from "../Browser.ts"
 import * as Diagnostics from "../Diagnostics.ts"
 import * as Ledger from "../Ledger.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
+import type * as Protocol from "../protocol/Protocol.ts"
 import * as Reason from "../Reason.ts"
 import { now } from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as EndpointSource from "./endpointSource.ts"
 import * as Operation from "./operation.ts"
 import * as Paths from "./paths.ts"
 import * as Spans from "./spans.ts"
@@ -59,6 +61,16 @@ export const fail = (reason: Browser.BrowserErrorReason, step: string) =>
 
 /** Fails a launch whose browser refused the connection. */
 export const refused = (hint: string) => fail(new Browser.ConnectionFailed({ stage: "refused", hint }), "connect")
+
+/**
+ * Fails a connection whose protocol handshake failed, with `advice` after why. For an endpoint that came from a
+ * variable, why is Strider's own words, since the browser's can quote the endpoint.
+ */
+export const handshakeFailed = (error: Protocol.ProtocolError, advice = "") =>
+  Effect.flatMap(EndpointSource.Variable, (variable) => {
+    const why = variable === undefined ? error.message : EndpointSource.handshakeFailure(variable, error)
+    return fail(new Browser.ConnectionFailed({ stage: "handshake", hint: `${why}${advice}` }), "connect")
+  })
 
 /** Fails a launch given what it can't take. */
 export const invalidInput = (
@@ -120,6 +132,67 @@ export const executable = Effect.fnUntraced(function*(executablePath: string | u
   )
 })
 
+/**
+ * Switches a launch manages itself, which the caller's arguments can't also name: the browser would read only one
+ * copy, so the caller's would be dropped or the launch's own replaced without a word.
+ */
+export interface OwnedSwitches {
+  /** Each switch as the browser reads it, with its dashes, such as `--user-data-dir`. */
+  readonly switches: ReadonlyArray<string>
+  /** What the switches set, such as "the profile directory". */
+  readonly sets: string
+  /** The launch option that sets it instead. */
+  readonly option: string
+}
+
+/** How a browser reads its command line, as far as finding a switch in it needs. */
+export interface CommandLine {
+  /** Whether the browser reads a switch in any case, as Firefox does. */
+  readonly ignoreCase: boolean
+  /** Whether the browser trims ASCII whitespace from an argument before reading it, as Chromium does. */
+  readonly trims: boolean
+  /** Whether every `--` ends the switches, so each argument after it is an operand, never a switch. */
+  readonly terminator: boolean
+  readonly owned: ReadonlyArray<OwnedSwitches>
+}
+
+/** Arguments a launch passes, under the launch option they came from. */
+export interface Arguments {
+  readonly input: string
+  readonly args: ReadonlyArray<string> | undefined
+}
+
+const asciiWhitespace = /^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g
+
+/**
+ * Checks the arguments a launch takes from its caller before anything starts, in the order the launch passes them,
+ * refusing a switch the launch manages itself, whether alone, with its value as the next argument, or as
+ * `switch=value`. Every argument spelled as such a switch is refused, even where the browser would read it as the
+ * value of the option before it, such as a cookie file named `--profile-dir`: which options take the next argument
+ * as their value isn't read. Such a value passes joined to its option with `=` (`--cookies-file=--profile-dir`),
+ * which the browser reads as one argument. Every argument after a terminator is an operand and not checked.
+ */
+export const checkArgs = (inputs: ReadonlyArray<Arguments>, commandLine: CommandLine) => {
+  const same = (a: string, b: string) => commandLine.ignoreCase ? a.toLowerCase() === b.toLowerCase() : a === b
+  for (const { args, input } of inputs) {
+    for (const raw of args ?? []) {
+      const arg = commandLine.trims ? raw.replace(asciiWhitespace, "") : raw
+      if (commandLine.terminator && arg === "--") return Effect.void
+      const name = arg.split("=", 1)[0]!
+      for (const { option, sets, switches } of commandLine.owned) {
+        if (switches.some((owned) => same(owned, name))) {
+          return invalidInput({
+            input,
+            expected: `no ${switches.join(" or ")} switch: the launch manages ${sets}`,
+            hint: `${JSON.stringify(raw)} names ${sets}, which the launch manages; use the ${option} option instead`
+          }, "check the arguments")
+        }
+      }
+    }
+  }
+  return Effect.void
+}
+
 /** Where a launch's profile lives: a directory the caller keeps, or where its temporary one is made. */
 export interface ProfileLocation {
   readonly userDataDir?: string | undefined
@@ -152,13 +225,28 @@ export const checkProfileLocation = (location: ProfileLocation) => {
 }
 
 /**
- * A profile directory: the caller's, or a temporary one, made in `temporaryDirectory` or the system's temporary
- * directory, and deleted after the browser exits.
+ * A profile directory: the caller's, made with its parents if it's missing, a relative one as an absolute path from
+ * the working directory; or a temporary one, made in `temporaryDirectory` or the system's temporary directory, and
+ * deleted after the browser exits.
  */
 export const profileDirectory = Effect.fnUntraced(function*(location: ProfileLocation, prefix: string) {
   yield* checkProfileLocation(location)
   const fs = yield* FileSystem.FileSystem
-  if (location.userDataDir !== undefined) return location.userDataDir
+  const { userDataDir } = location
+  if (userDataDir !== undefined) {
+    return yield* fs.makeDirectory(userDataDir, { recursive: true }).pipe(
+      Effect.flatMap(() => isAbsolute(userDataDir) ? Effect.succeed(userDataDir) : fs.realPath(userDataDir)),
+      Effect.catch((error) =>
+        fail(
+          new Browser.ConnectionFailed({
+            stage: "refused",
+            hint: `Couldn't create the profile directory ${JSON.stringify(userDataDir)}: ${error.message}`
+          }),
+          "create the profile"
+        )
+      )
+    )
+  }
   // In the ledger while it exists: the finalizer that forgets it runs after the one that removes it
   const ledger = yield* Ledger.CurrentLedger
   let made: string | undefined
