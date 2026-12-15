@@ -990,10 +990,15 @@ ${expressionSource}
             ? !stopped.success
             : !(yield* fs.exists(path).pipe(Effect.orElseSucceed(() => false))))
           if (Exit.isFailure(exit)) {
-            const { message } = failedWith(Cause.squash(exit.cause))
-            // The library says where an unmoved recording stays, which is beside its path, deleted too
-            const why = deleted ? message.replace(/The recording stays at .*?: (?=it couldn't be moved)/, "") : message
-            failures.push(`the video of ${name} failed: ${why}`)
+            const error = Cause.squash(exit.cause)
+            // A finished recording that couldn't be moved to its path is worth naming only if the cleanup left it
+            const unmoved = Capability.isCapabilityError(error) && error.reason._tag === "BackendFailure" &&
+                error.reason.file !== undefined
+              ? { file: error.reason.file, hint: error.reason.hint }
+              : undefined
+            const gone = unmoved !== undefined &&
+              !(yield* fs.exists(unmoved.file).pipe(Effect.orElseSucceed(() => false)))
+            failures.push(`the video of ${name} failed: ${gone ? unmoved.hint : failedWith(error).message}`)
           } else if (deleted) {
             yield* Console.error(`the video of ${name} was deleted with the session's directory`)
           } else yield* Console.log(`recorded ${name}\n  ${path}`)
@@ -1067,20 +1072,26 @@ export const artifactName = (page: string, count: number, extension: string): st
  * of an exported test, which a video changes nothing in.
  */
 const startVideo = Effect.fnUntraced(function*(daemon: Daemon, name: string, given: Option.Option<string>) {
-  const lookup = Effect.flatMap(daemon.session.pages, (pages) => {
-    const found = pages.find((each) => each.name === name)
-    return found !== undefined ? Effect.succeed(found) : Effect.fail(
+  const pages = yield* daemon.session.pages
+  const found = pages.find((each) => each.name === name)
+  if (found === undefined) {
+    return yield* Effect.fail(
       new CommandFailed({
         error: "PageNotFound",
         message: `No page named ${name}; the pages are ${pages.map((each) => each.name).join(", ") || "none"}`
       })
     )
-  })
-  const found = yield* lookup
+  }
   // Read again once the recording is listed: a release before that found nothing to end, and one after ends it
   const held = Effect.flatMap(
     daemon.session.pages,
-    (pages) => pages.some((each) => each.page.id === found.page.id) ? Effect.void : lookup
+    (pages) =>
+      pages.some((each) => each.page.id === found.page.id) ? Effect.void : Effect.fail(
+        new CommandFailed({
+          error: "PageNotFound",
+          message: `The session gave up ${name} before its recording started`
+        })
+      )
   )
   if (!daemon.videoAllowed) {
     return yield* Effect.fail(
@@ -1115,11 +1126,13 @@ const startVideo = Effect.fnUntraced(function*(daemon: Daemon, name: string, giv
           ))))
   }).pipe(
     Effect.mapError((error) => {
-      const failure = ToolkitImpl.toFailure(error)
+      const failure = failedWith(error)
       const hint = failure.reason === "Unsupported" ? videoHint(daemon) : undefined
-      return new CommandFailed(
-        hint === undefined ? failure : { ...failure, message: `${failure.message}\n  hint: ${hint}` }
-      )
+      return hint === undefined ? failure : new CommandFailed({
+        error: failure.error,
+        reason: failure.reason,
+        message: `${failure.message}\n  hint: ${hint}`
+      })
     })
   )
   return path
