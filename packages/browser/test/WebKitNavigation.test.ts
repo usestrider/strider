@@ -3,9 +3,12 @@ import { assert, describe, it } from "@effect/vitest"
 import * as Effect from "effect/Effect"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
+import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Navigation from "../src/internal/webkitAdapter/navigation.ts"
 import * as State from "../src/internal/webkitAdapter/state.ts"
 import * as Tree from "../src/internal/webkitAdapter/tree.ts"
+import * as WebKitWire from "../src/internal/webkitWire.ts"
+import { makeBrowser } from "./utils/FakeBrowser.ts"
 
 describe("WebKit navigation of a page attached while it loads", () => {
   // Synthetic ordering, not captured WebKit traffic: a load whose document request was sent before the adapter
@@ -170,5 +173,73 @@ describe("WebKit navigation of a page attached while it loads", () => {
         fact._tag === "NavigationEnded" && fact.navigation === expected
       )
       assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Committed"])
+    }))
+})
+
+describe("WebKit worker sessions after document replacement", () => {
+  const workerKey = (workerId: string) =>
+    WebKitWire.workerKey(WebKitWire.route(WebKitWire.targetKey("5", "t")), workerId)!
+
+  it.effect("releases worker sessions when navigation reports no worker termination", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const client = yield* ProtocolClient.make(browser.transport, WebKitWire.wire)
+      const fromTarget = (message: unknown) =>
+        browser.receive({
+          pageProxyId: "5",
+          method: "Target.dispatchMessageFromTarget",
+          params: { targetId: "t", message: JSON.stringify(message) }
+        })
+      const navigated = (frame: Record<string, unknown>) =>
+        fromTarget({
+          method: "Page.frameNavigated",
+          params: {
+            frame: { loaderId: "L", url: "http://localhost/next", securityOrigin: "http://localhost", ...frame }
+          }
+        })
+      yield* browser.receive({ method: "Envelope.pageProxyCreated", params: { pageProxyId: "5" } })
+      yield* browser.receive({
+        pageProxyId: "5",
+        method: "Target.targetCreated",
+        params: { targetInfo: { targetId: "t", type: "page" } }
+      })
+      yield* browser.delivered
+      const target = client.session(WebKitWire.targetKey("5", "t"))!
+      // WebKitGTK 2.54.1 reports each worker's creation and the main frame's commit, but no worker termination
+      const retained: Array<number> = []
+      for (let generation = 1; generation <= 3; generation++) {
+        const workerId = `worker:${generation}`
+        yield* fromTarget({ method: "Worker.workerCreated", params: { workerId, url: "http://localhost/worker.js" } })
+        yield* browser.delivered
+        assert.isDefined(client.session(workerKey(workerId)))
+        // A child frame's document and a same-document navigation leave the worker running
+        yield* navigated({ id: "child", parentId: "main" })
+        yield* fromTarget({ method: "Page.navigatedWithinDocument", params: { frameId: "main", url: "#a" } })
+        yield* browser.delivered
+        assert.strictEqual(client.children(target).length, 1)
+        yield* navigated({ id: "main" })
+        yield* browser.delivered
+        retained.push(client.children(target).length)
+        assert.isUndefined(client.session(workerKey(workerId)))
+        // What the ended worker sends later is dropped
+        yield* fromTarget({
+          method: "Worker.dispatchMessageFromWorker",
+          params: {
+            workerId,
+            message: JSON.stringify({ method: "Console.messageAdded", params: { message: { text: "late" } } })
+          }
+        })
+        yield* fromTarget({ method: "Worker.workerTerminated", params: { workerId } })
+        yield* browser.delivered
+        assert.isUndefined(client.session(workerKey(workerId)))
+      }
+      assert.deepStrictEqual(retained, [0, 0, 0], "ended worker sessions must not accumulate under the page target")
+      // A worker the new document starts is attached as usual
+      yield* fromTarget({
+        method: "Worker.workerCreated",
+        params: { workerId: "worker:4", url: "http://localhost/w.js" }
+      })
+      yield* browser.delivered
+      assert.strictEqual(client.children(target).length, 1)
     }))
 })

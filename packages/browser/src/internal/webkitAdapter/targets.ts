@@ -280,7 +280,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       state.control.sync(session, workerGate(state, worker))
     })
     .on(Worker.workerTerminated, () => {
-      // The worker's session ends with it, and its end carries everything
+      // The worker's session ends with it, and its end carries everything. The wire also ends a target's worker
+      // sessions when its main frame commits a new document, which WebKit reports no worker's end for
     })
 
 // ── The gate ──────────────────────────────────────────────────────────────────────────────────────────────
