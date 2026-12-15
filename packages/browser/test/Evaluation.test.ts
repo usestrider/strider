@@ -153,6 +153,18 @@ describe("Evaluation argument reconstruction", () => {
     assert.deepStrictEqual(JSON.parse(await awaited).value, { type: "number", value: 7 })
   })
 
+  it("decodes a regular expression argument where the page has no RegExp, or replaced the one kept", () => {
+    const matches = (setup: string) =>
+      runInNewContext(`(() => {
+        ${setup}
+        const helper = ${Utility.source}
+        const pattern = { type: "regexp", value: { pattern: "^seen$", flags: "i" } }
+        return helper.run((pattern) => pattern.test("Seen"), ["v"], [pattern], "handle", false)
+      })()`)
+    assert.isTrue(matches("delete globalThis.RegExp"))
+    assert.isTrue(matches(`${Engine.keepConstructors} globalThis.RegExp = class { test() { return false } }`))
+  })
+
   it("takes the constructors kept as the document started over ones the page replaced", () => {
     const encoded = runInNewContext(`(() => {
       const original = Map;

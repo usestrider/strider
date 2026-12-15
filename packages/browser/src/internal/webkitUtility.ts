@@ -28,7 +28,8 @@
  *
  * The helper captures the intrinsics it uses when it is installed, so a page that later replaces
  * `JSON.stringify` or `Array.prototype` doesn't change what it returns; a page that replaced them before can.
- * `Map`, `Set` and `Promise` are the ones kept as the document started, where a launched browser kept them.
+ * `Map`, `Set`, `Promise`, `RegExp` and `TypeError` are the ones kept as the document started, where a launched
+ * browser kept them.
  * It lives in a closure, never on a global, so a page can't reach it.
  */
 
@@ -43,13 +44,16 @@ export const source = String.raw`(() => {
   const stringify = JSON.stringify
   const create = Object.create
   // The constructors kept as the document started come first (engine.ts, keepConstructors). A page that has no Map
-  // or Set still gets the helper, which then refuses only the values that need one.
+  // or Set still gets the helper, which then refuses only the values that need one. Promise and RegExp are read from
+  // the language's own syntax where the page has none.
   // Each shadows the global of its name, for the arguments' decoder too
   const kept = globalThis[Symbol.for("@usestrider/browser/constructors")]
   const constructorOf = (name) => kept?.[name] ?? globalThis[name]
   const Map = constructorOf("Map")
   const Set = constructorOf("Set")
   const Promise = constructorOf("Promise") ?? Object.getPrototypeOf((async () => {})()).constructor
+  const RegExp = constructorOf("RegExp") ?? /./.constructor
+  const TypeError = constructorOf("TypeError") ?? Error
   const resolve = Promise.resolve.bind(Promise)
   const then = Promise.prototype.then
   const apply = Reflect.apply
