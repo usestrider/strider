@@ -43,6 +43,7 @@ const control: ProtocolClient.FoldControl = {
   settled: () => Effect.void,
   session: () => undefined,
   received: () => undefined,
+  end: () => {},
   run: (effect) => effect
 }
 

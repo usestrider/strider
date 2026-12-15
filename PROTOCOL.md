@@ -50,7 +50,7 @@ type ProtocolError =
   | { _tag: "SessionEnded"; why: SessionEndReason; description?: string }   // description: the ConnectionLost's, when why is connectionLost
   | { _tag: "Unsupported"; method: string }
 type RejectReason = "NoSuchTarget" | "NoSuchFrame" | "NoSuchNode" | "NoSuchObject" | "InvalidArgument" | "Unrecognized"
-type SessionEndReason = "detached" | "targetDestroyed" | "connectionLost" | "swapped" | "modelUnavailable"
+type SessionEndReason = "detached" | "targetDestroyed" | "connectionLost" | "swapped" | "crashed" | "modelUnavailable"
 
 // ── Error matchers: one table per backend, data ───────────
 interface ErrorMatcher {
@@ -154,6 +154,11 @@ interface ErrorMatcher {
 
 - **The reader is synchronous and never waits on a consumer.** It parses the envelope, resolves the pending reply, applies the session lifecycle, and offers events to subscriber queues. Results are decoded by the caller and event parameters by each subscriber, in their own fibers, so a payload that doesn't match its codec fails one call or one subscription. Anything that stops the reader, a defect included, ends the connection.
 - **Sessions form a tree.** `attachedToTarget` registers a session under the session it arrived on, and it arrives before any message on the new session and before the `attachToTarget` reply (recorded). `detachedFromTarget` ends the session and its children. A session that ends fails its pending commands and its subscriptions with `SessionEnded`, and later sends fail at once without reaching the wire.
+- **The adapter ends a crashed page's or out-of-process frame's session.** When a renderer crashes, Chromium sends `Inspector.targetCrashed` on the session of the page or out-of-process frame that crashed (or `Target.targetCrashed`, with target discovery on), keeps the session attached, and answers nothing sent on it. The CDP adapter's fold then ends that session and its children itself, through `FoldControl.end`, with `SessionEnded{crashed}`, so commands pending when the session ends fail then, and later ones fail without being sent, instead of each waiting out its deadline. When that is depends on the target:
+  - A page's crash ends the page first, as `PageCrashed`, and its session once that end is delivered to the model. Facts are delivered in order, so another page's response, held for its headers, delays both: until it is released, a command on the crashed page's session stays pending, unless it reaches its own deadline first.
+  - A crashed out-of-process frame's session ends at the next flush, the one that ends the crash event's fold, whatever is held. Its page stays open.
+  - The first reason stands. A `detachedFromTarget` that comes after the adapter ended the session finds it already ended; one that comes while a page's end is still held back ends the session as `detached`, as the connection's loss ends it as `connectionLost`, and the adapter's own end then does nothing.
+  - Any other target's session is left alone: a service worker's gets `Inspector.targetCrashed` when the worker merely stops, and carries its restart.
 - **Interruption** removes the pending entry; a late reply finds none and is dropped.
 - **The error table** has six rows, recorded against Chromium 155, each citing its evidence:
 
@@ -486,7 +491,7 @@ Adapter responsibilities:
   ordinary destruction as a user-handler failure.
 - **The adapter kit** (`src/internal/adapterKit.ts`, 2026-10-30) holds what every adapter does alike, so an adapter keeps its state in one object its per-domain modules take, rather than one closure over every table:
   - ids that remember what the connection minted, as ranges of each kind's counter, and lookups that fail an ended one as `Gone` and another connection's as `Foreign`;
-  - a fact buffer: facts delivered at the fold's flush, in order, a realm reported ahead of its document held with what it logs until it is announced; waits on the model (a document's main realm) checked after every flush; and commands the fold can't wait for, run after the flush in a `FiberSet` in the connection's scope, so they end with it;
+  - a fact buffer: facts delivered at the fold's flush, in order, a realm reported ahead of its document held with what it logs until it is announced; waits on the model (a document's main realm) checked after every flush; and commands the fold can't wait for, run after the flush, or once every fact before them is delivered where a held place keeps some back, in a `FiberSet` in the connection's scope, so they end with it;
   - the navigations a command started, matched to the browser's by URL, oldest first, and one that never started reported in one step of the worker (Q233);
   - typed event handlers, which give the fold its events and their handlers from one table;
   - base64 that fails as an incompatible reply rather than giving empty bytes, an argument resolver that fails a handle or node it can't resolve as `Gone` rather than sending an empty reference, and a realm's failure that is `Gone` when its realm or session ended.

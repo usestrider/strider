@@ -13,6 +13,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Ref from "effect/Ref"
+import * as Scheduler from "effect/Scheduler"
 import * as Scope from "effect/Scope"
 import * as TestClock from "effect/testing/TestClock"
 import { vi } from "vitest"
@@ -34,6 +35,7 @@ const control = (before: () => void = () => {}): ProtocolClient.FoldControl => (
   settled: () => Effect.void,
   session: () => undefined,
   received: () => undefined,
+  end: () => {},
   run: (effect) =>
     Effect.suspend(() => {
       before()
@@ -159,6 +161,120 @@ describe("AdapterKit", () => {
         release(() => buffer.emit(fact()))
         yield* buffer.flush
         assert.deepStrictEqual(facts, [before, first, after, inner, last])
+      }))
+
+    it.effect("starts what waits for delivery once the facts before it are delivered, past an unfilled hold", () =>
+      Effect.gen(function*() {
+        const seen: Array<string> = []
+        const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void seen.push(fact._tag)))
+        const note = (name: string) => Effect.sync(() => void seen.push(name))
+        buffer.afterDelivery(note("unheld"))
+        const release = buffer.hold()
+        buffer.emit({ _tag: "PageReady", page: Kit.makeIds().navigable() })
+        buffer.afterDelivery(note("held"))
+        buffer.later(note("later"))
+        yield* buffer.flush
+        yield* Effect.yieldNow
+        assert.deepStrictEqual(seen, ["later", "unheld"])
+        release(() => {})
+        yield* buffer.flush
+        yield* Effect.yieldNow
+        assert.deepStrictEqual(seen, ["later", "unheld", "PageReady", "held"])
+      }).pipe(Effect.scoped))
+
+    it.effect("waits for facts still being delivered by an earlier flush", () =>
+      Effect.gen(function*() {
+        const entered = yield* Deferred.make<void>()
+        const resume = yield* Deferred.make<void>()
+        const seen: Array<string> = []
+        const buffer = yield* Kit.makeFactBuffer((fact) =>
+          Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Deferred.await(resume)),
+            Effect.andThen(Effect.sync(() => void seen.push(fact._tag)))
+          )
+        )
+        buffer.emit({ _tag: "PageReady", page: Kit.makeIds().navigable() })
+        const first = yield* Effect.forkChild(buffer.flush)
+        yield* Deferred.await(entered)
+        buffer.afterDelivery(Effect.sync(() => void seen.push("afterDelivery")))
+        const second = yield* Effect.forkChild(buffer.flush, { startImmediately: true })
+        yield* Effect.yieldNow
+        yield* Deferred.succeed(resume, undefined)
+        yield* Fiber.join(first)
+        yield* Fiber.join(second)
+        yield* Effect.yieldNow
+        assert.deepStrictEqual(seen, ["PageReady", "afterDelivery"])
+      }).pipe(Effect.scoped))
+
+    it.effect("delivers every fact it took when its flush is interrupted, before what waits on them", () =>
+      Effect.gen(function*() {
+        const entered = yield* Deferred.make<void>()
+        const resume = yield* Deferred.make<void>()
+        const seen: Array<string> = []
+        const buffer = yield* Kit.makeFactBuffer((fact) =>
+          Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Deferred.await(resume)),
+            Effect.andThen(Effect.sync(() => void seen.push(fact._tag)))
+          )
+        )
+        const page = Kit.makeIds().navigable()
+        buffer.emit({ _tag: "PageReady", page })
+        buffer.emit({ _tag: "PageInitializationFailed", page, description: "second" })
+        buffer.afterDelivery(Effect.sync(() => void seen.push("afterDelivery")))
+        const first = yield* Effect.forkChild(buffer.flush)
+        yield* Deferred.await(entered)
+        const interrupted = yield* Effect.forkChild(Fiber.interrupt(first), { startImmediately: true })
+        const second = yield* Effect.forkChild(buffer.flush, { startImmediately: true })
+        yield* Effect.yieldNow
+        yield* Deferred.succeed(resume, undefined)
+        yield* Fiber.join(interrupted)
+        yield* Fiber.join(second)
+        yield* Effect.yieldNow
+        assert.deepStrictEqual(seen, ["PageReady", "PageInitializationFailed", "afterDelivery"])
+      }).pipe(Effect.scoped))
+
+    it.effect("keeps the next flush usable when interrupted while acquiring the delivery permit", () =>
+      Effect.gen(function*() {
+        const seen: Array<string> = []
+        const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void seen.push(fact._tag)))
+        // Yield just after the semaphore takes the permit, before the flush enters its delivery.
+        const first = yield* Effect.forkChild(
+          buffer.flush.pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, 6)),
+          {
+            startImmediately: true
+          }
+        )
+        assert.isUndefined(first.pollUnsafe())
+        yield* Fiber.interrupt(first)
+
+        buffer.emit({ _tag: "PageReady", page: Kit.makeIds().navigable() })
+        const next = yield* Effect.forkChild(buffer.flush.pipe(Effect.timeoutOption("1 second")), {
+          startImmediately: true
+        })
+        yield* TestClock.adjust("1 second")
+        assert.deepStrictEqual(yield* Fiber.join(next), Option.some(undefined))
+        assert.deepStrictEqual(seen, ["PageReady"])
+      }))
+
+    it.effect("honors a caller's deadline while its flush waits for another delivery", () =>
+      Effect.gen(function*() {
+        const entered = yield* Deferred.make<void>()
+        const resume = yield* Deferred.make<void>()
+        const buffer = yield* Kit.makeFactBuffer(() =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(resume)))
+        )
+        buffer.emit({ _tag: "PageReady", page: Kit.makeIds().navigable() })
+        const first = yield* Effect.forkChild(buffer.flush)
+        yield* Deferred.await(entered)
+        const waiting = yield* Effect.forkChild(buffer.flush.pipe(Effect.timeoutOption("1 second")), {
+          startImmediately: true
+        })
+        yield* TestClock.adjust("1 second")
+        const atDeadline = waiting.pollUnsafe()
+        yield* Deferred.succeed(resume, undefined)
+        yield* Fiber.join(first)
+        yield* Fiber.join(waiting)
+        assert.deepStrictEqual(atDeadline, Exit.succeed(Option.none()))
       }))
 
     it.effect("wakes a wait after the flush that satisfies it, with what it found", () =>
