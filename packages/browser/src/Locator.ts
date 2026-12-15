@@ -2057,7 +2057,7 @@ export interface Locator extends ReadonlyLocator {
    *   the focus, so with the `visible` check off it is filled.
    * - On Firefox and stock WebKit, which insert with the page's editing command, a fill fails with
    *   `BackendFailure` (`method: "insertText"`) when that command reports that it inserted nothing. A canceled
-   *   `beforeinput` isn't a failure. The check has limits: Chromium's command reports nothing, and stock WebKit's
+   *   `beforeinput` isn't a failure while the page stays open. The check has limits: Chromium's command reports nothing, and stock WebKit's
    *   can report an insertion into an element that took none, as one a `beforeinput` handler made uneditable, so
    *   there such a fill succeeds with the element unchanged.
    * - An input whose value isn't typed (`date`, `time`, `color`, `range`, and their kin) has it set from that

@@ -1304,8 +1304,9 @@ export interface AdapterConnection {
    * the browser sent first (Firefox reports the realm's end before the answer), so a call that closed its own page
    * succeeds where the browser answers it. A call whose answer misses the command's deadline fails with that
    * `NoReply`, its page closed or not, since nothing said whether it ran. A call that returns a handle ends with its
-   * realm, and so does a call whose realm a navigation ended. On stock WebKit, so does one whose value holds nodes,
-   * which takes more commands in the realm to read.
+   * realm, and so does a call whose realm a navigation ended. On stock WebKit, an answer still to come is waited for
+   * only when a script closed the page, and a value that holds nodes, which go with the realm and take more commands
+   * in it to read, ends with the realm however the page closed.
    */
   readonly evaluate: (realm: Target.RealmId, call: EvaluationCall) => Effect.Effect<RemoteResult, AdapterError>
   /**

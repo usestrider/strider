@@ -146,7 +146,7 @@ const closePanel = Effect.fn("closePanel")(function*(page: Page.Page) {
 ```
 
 On Firefox and stock WebKit, `fill` also fails with `BackendFailure` (`method: "insertText"`) when the page's
-editing command reports that it inserted nothing; a canceled `beforeinput` isn't a failure. Chromium's command
+editing command reports that it inserted nothing; a canceled `beforeinput` isn't a failure while the page stays open. Chromium's command
 reports nothing, and stock WebKit's can report an insertion into an element that took none, such as one a
 `beforeinput` handler made uneditable, so there such a fill succeeds with the element unchanged.
 
