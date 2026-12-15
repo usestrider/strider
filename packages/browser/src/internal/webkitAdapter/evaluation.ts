@@ -501,31 +501,41 @@ export const evaluate = Effect.fnUntraced(function*(
       if (encoded.batch === 0 || document === undefined) {
         return { _tag: "Value", value: withBindings(encoded.value, () => undefined) } satisfies Adapter.RemoteResult
       }
-      // The nodes it holds, as remote objects: WebKit's handle on a node
-      const batch = yield* Runtime.callFunctionOn({
-        objectId: helper as Runtime.RemoteObjectId,
-        functionDeclaration: Utility.takeNodes,
-        arguments: [{ value: encoded.batch }]
-      }).pipe(on)
-      const objectIds = new Map<number, string>()
-      if (batch.result.objectId !== undefined) {
-        const { properties } = yield* Runtime.getProperties({ objectId: batch.result.objectId, ownProperties: true })
-          .pipe(on)
-        for (const property of properties) {
-          const index = Number(property.name)
-          if (Number.isInteger(index) && property.value?.objectId !== undefined) {
-            objectIds.set(index, property.value.objectId)
+      // The nodes it holds, as remote objects: WebKit's handle on a node. They go with the realm, so a realm that ends
+      // before they are all read and their batch is released ends the call, its page closed or not
+      return yield* inRealm(
+        state,
+        realm,
+        Effect.gen(function*() {
+          const batch = yield* Runtime.callFunctionOn({
+            objectId: helper as Runtime.RemoteObjectId,
+            functionDeclaration: Utility.takeNodes,
+            arguments: [{ value: encoded.batch }]
+          }).pipe(on)
+          const objectIds = new Map<number, string>()
+          if (batch.result.objectId !== undefined) {
+            const { properties } = yield* Runtime.getProperties({
+              objectId: batch.result.objectId,
+              ownProperties: true
+            })
+              .pipe(on)
+            for (const property of properties) {
+              const index = Number(property.name)
+              if (Number.isInteger(index) && property.value?.objectId !== undefined) {
+                objectIds.set(index, property.value.objectId)
+              }
+            }
+            yield* Runtime.releaseObject({ objectId: batch.result.objectId }).pipe(on, Effect.ignore)
           }
-        }
-        yield* Runtime.releaseObject({ objectId: batch.result.objectId }).pipe(on, Effect.ignore)
-      }
-      return {
-        _tag: "Value",
-        value: withBindings(encoded.value, (index) => {
-          const objectId = objectIds.get(index)
-          return objectId === undefined ? undefined : { document: document.id, binding: objectId }
+          return {
+            _tag: "Value",
+            value: withBindings(encoded.value, (index) => {
+              const objectId = objectIds.get(index)
+              return objectId === undefined ? undefined : { document: document.id, binding: objectId }
+            })
+          } satisfies Adapter.RemoteResult
         })
-      } satisfies Adapter.RemoteResult
+      )
     }),
     byValue
   )
