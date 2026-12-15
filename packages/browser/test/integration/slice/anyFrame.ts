@@ -36,6 +36,28 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
       const it = SharedContext.guard(suite)
 
       it.effect(
+        "does not fill the parent when a child focus handler moves focus outside the frame",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const child =
+              `<div id="edit" contenteditable onfocus="parent.document.getElementById('other').focus()">old</div>`
+            yield* page.goto(fixtureUrl(origin, `<input id="other" value="keep">${frame(origin, child)}`))
+            const edit = page.frame(page.locator("iframe")).locator("#edit")
+            const result = yield* edit.fill("new").pipe(Effect.result)
+            assert.strictEqual(yield* page.locator("#other").readValue, "keep")
+            if (result._tag === "Success") {
+              assert.strictEqual(yield* edit.readText, "new")
+            } else {
+              assert(Locator.isLocatorError(result.failure) && result.failure.reason._tag === "WrongElement")
+              assert.strictEqual(yield* edit.readText, "old")
+            }
+          })),
+        timeout
+      )
+
+      it.effect(
         "acts in the main frame or the one child frame that matches",
         () =>
           Effect.scoped(Effect.gen(function*() {
@@ -248,6 +270,63 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
             yield* pay.click().pipe(Deadline.within("5 seconds"))
             hook.mockRestore()
             assert.strictEqual(yield* page.frame(page.locator("iframe")).locator("#out").readText, "clicked")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "presses on an unfocusable element in a frame unless an element outside the frame has focus",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            yield* page.goto(fixtureUrl(
+              origin,
+              `<body onkeydown="events.textContent += event.key + ';'"><input id="other" value="keep">${
+                frame(origin, `<div id="panel">panel</div>`)
+              }<p id="events"></p></body>`
+            ))
+            const panel = page.frame(page.locator("iframe")).locator("#panel")
+            yield* panel.press("Escape")
+            assert.strictEqual(yield* page.locator("#events").readText, "Escape;")
+            yield* page.locator("#other").focus()
+            const error = yield* panel.press("x").pipe(Effect.flip)
+            assert(Locator.isLocatorError(error) && error.reason._tag === "WrongElement", String(error))
+            assert.strictEqual(yield* page.locator("#other").readValue, "keep")
+            assert.strictEqual(yield* page.locator("#events").readText, "Escape;")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fills an editable element in a cross-site frame without a preceding click",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin, crossSite } = yield* site
+            const page = yield* newPage
+            yield* page.goto(fixtureUrl(origin, frame(crossSite, "<div contenteditable id=\"edit\">old</div>")))
+            const edit = page.frame(page.locator("iframe")).locator("#edit")
+            yield* edit.fill("new")
+            assert.strictEqual(yield* edit.readText, "new")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "focuses and types into a field in a cross-site frame without a preceding click",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin, crossSite } = yield* site
+            const page = yield* newPage
+            yield* page.goto(
+              fixtureUrl(origin, frame(crossSite, "<input id=\"field\"><textarea id=\"area\"></textarea>"))
+            )
+            const inner = page.frame(page.locator("iframe"))
+            yield* inner.locator("#field").fill("new")
+            assert.strictEqual(yield* inner.locator("#field").readValue, "new")
+            yield* inner.locator("#area").focus()
+            yield* inner.locator("#area").press("x")
+            assert.strictEqual(yield* inner.locator("#area").readValue, "x")
           })),
         timeout
       )

@@ -108,7 +108,7 @@ export interface Fold {
   readonly configure: (context: Model.ContextEntry, settings: Model.ContextSettings) => Effect.Effect<void>
   readonly observeStorageSources: (
     context: Model.ContextEntry,
-    observe: (origins: ReadonlyArray<string>, cookieOnly?: boolean) => void
+    observe: (origins: ReadonlyArray<string>, cookieOnly?: boolean, page?: Model.PageEntry) => void
   ) => Effect.Effect<void, never, Scope.Scope>
   readonly navigation: (id: PageNavigation.Id) => Effect.Effect<Model.NavigationEntry>
   readonly forget: (id: PageNavigation.Id) => Effect.Effect<void>
@@ -127,6 +127,11 @@ export interface Fold {
   readonly stayed: (page: Model.PageEntry) => Effect.Effect<void>
   /** The page's open prompt, which nothing will decide: operations on the page fail with `PromptBlocking`. */
   readonly undecided: (page: Model.PageEntry, prompt: Model.PromptEvent) => Effect.Effect<void>
+  /**
+   * Records on a hop the request as a route's changes sent it, once the browser took them; on a hop whose request
+   * event hasn't come yet, the hop the event makes.
+   */
+  readonly continued: (hop: NetworkRequest.HopId, request: Model.ContinuedRequest) => Effect.Effect<void>
   /** Publishes a decision a policy or the default made, on the page's and the context's channels. */
   readonly autoResolved: (owner: Model.Owner, event: Model.AutoResolutionEvent) => Effect.Effect<void>
   /** Publishes a handler's decision for a dialog, which the browser applied, on the page's channel. */
@@ -241,6 +246,18 @@ export const make = Effect.fnUntraced(function*(options: {
       readonly url: Url.Url
     }
   >(maxNavigations)
+  // The page of each navigation in a page's `navigating`, until it ends: kept apart from `started`, which forgets
+  // the oldest starts past its bound while their navigations may still be under way
+  const navigatingPages = new Map<PageNavigation.Id, Model.PageEntry>()
+  // A removed frame's navigations, and a closed page's, end with it, with no NavigationEnded of their own
+  const forgetNavigations = (page: Model.PageEntry, gone: (frame: Target.NavigableId) => boolean) => {
+    for (const each of started.values()) {
+      if (each.page === page && gone(each.frame)) started.delete(each.navigation)
+    }
+    for (const each of page.state.getUnsafe().navigating) {
+      if (gone(each.frame)) navigatingPages.delete(each.navigation)
+    }
+  }
   const navigationHops = new Set<NetworkRequest.HopId>()
   const responses = NetworkIndex.bounded<NetworkRequest.HopId, NetworkResponse.NetworkResponse>(maxResponses)
   const hops = NetworkIndex.hops<Model.HopEntry, Model.HopEnd>(maxHops, { _tag: "Forgotten" }, (hop) => {
@@ -248,9 +265,13 @@ export const make = Effect.fnUntraced(function*(options: {
     if (Option.isSome(hop.context)) hop.context.value.sizes?.delete(hop.request.hop)
     Deferred.doneUnsafe(hop.sentKnown, Effect.void)
   })
+  // The requests routes changed before their request event came, which the event's hop takes, bounded as the hops are
+  const continuedEarly = new Map<NetworkRequest.HopId, Model.ContinuedRequest>()
   // Hops the adapter named before their request event, until the event comes or the adapter withdraws them
   const issued = new Map<NetworkRequest.HopId, Deferred.Deferred<Model.IssuedHop>>()
   const settleIssued = (hop: NetworkRequest.HopId, settled: Model.IssuedHop) => {
+    // Its request event has made its hop, which took any early record, or won't come
+    continuedEarly.delete(hop)
     const waiting = issued.get(hop)
     if (waiting === undefined) return
     issued.delete(hop)
@@ -402,7 +423,12 @@ export const make = Effect.fnUntraced(function*(options: {
         (events) => events.navigation
       )
     }
-    yield* update(page.state, (state) => ({ ...state, frames: state.frames.filter((frame) => !gone.has(frame.id)) }))
+    forgetNavigations(page, (frame) => gone.has(frame))
+    yield* update(page.state, (state) => ({
+      ...state,
+      frames: state.frames.filter((frame) => !gone.has(frame.id)),
+      navigating: state.navigating.filter((each) => !gone.has(each.frame))
+    }))
     for (const document of Array.from(documents.values())) {
       if (gone.has(document.navigable)) yield* endDocument(document.id, new Target.FrameDetached({}))
     }
@@ -449,7 +475,7 @@ export const make = Effect.fnUntraced(function*(options: {
       if (url !== null) {
         if (url.protocol === "ws:") url.protocol = "http:"
         else if (url.protocol === "wss:") url.protocol = "https:"
-        if (url.protocol === "http:" || url.protocol === "https:") listener.observe([url.origin], true)
+        if (url.protocol === "http:" || url.protocol === "https:") listener.observe([url.origin], true, page)
       }
     }
     const connection: Model.ConnectionEntry = {
@@ -599,12 +625,14 @@ export const make = Effect.fnUntraced(function*(options: {
     // Its close is an event before its channels end, so a page's stream and its context's both see it
     publishLifecycle(page, { _tag: "Closed", page: page.id, frame: page.id, reason })
     heldPages.delete(page.id)
+    forgetNavigations(page, () => true)
     const how = endOf(reason)
     for (const channel of Object.values(page.events)) Events.end(channel as Events.Channel<unknown>, how)
     yield* update(page.state, (state): Model.PageState => ({
       ...state,
       status: state.status._tag === "Closed" ? state.status : { _tag: "Closed", reason, url: state.status.url },
-      frames: []
+      frames: [],
+      navigating: []
     }))
     // Out of its context's pages before its end is told, so whoever waits for the end, as `Page.close` does, finds
     // it gone from the context too
@@ -784,6 +812,7 @@ export const make = Effect.fnUntraced(function*(options: {
               status: { _tag: "Opening", url: fact.url },
               frames: [],
               workers: [],
+              navigating: [],
               owner,
               promptHandlers: [],
               chooserHandlers: [],
@@ -793,6 +822,7 @@ export const make = Effect.fnUntraced(function*(options: {
             closed: yield* Deferred.make<Target.CloseReason>(),
             input: yield* Semaphore.make(1),
             inputState: Input.make(),
+            frameRefs: { numbers: new Map(), last: 0 },
             navigated: Events.navigated(),
             events: {
               popup: Events.make(target, cap),
@@ -898,6 +928,13 @@ export const make = Effect.fnUntraced(function*(options: {
               frame: fact.navigable,
               url: fact.url
             })
+            if (!fact.sameDocument) {
+              navigatingPages.set(fact.navigation, page.value)
+              yield* update(page.value.state, (state) => ({
+                ...state,
+                navigating: [...state.navigating, { navigation: fact.navigation, frame: fact.navigable }]
+              }))
+            }
           }
           return
         }
@@ -1062,6 +1099,14 @@ export const make = Effect.fnUntraced(function*(options: {
         case "NavigationEnded": {
           // The event first, then the outcome: `goto` returns once the outcome is latched, and a `next` its caller
           // subscribes then must not see the navigation `goto` made
+          const pending = navigatingPages.get(fact.navigation)
+          if (pending !== undefined) {
+            navigatingPages.delete(fact.navigation)
+            yield* update(pending.state, (state) => ({
+              ...state,
+              navigating: state.navigating.filter((each) => each.navigation !== fact.navigation)
+            }))
+          }
           const start = started.get(fact.navigation)
           if (Option.isSome(start)) {
             started.delete(fact.navigation)
@@ -1095,7 +1140,7 @@ export const make = Effect.fnUntraced(function*(options: {
             const listener = owner.context.value.storageSources
             if (listener !== undefined) {
               const url = URL.parse(fact.request.url)
-              if (url !== null) listener.observe([url.origin], true)
+              if (url !== null) listener.observe([url.origin], true, Option.getOrUndefined(owner.page))
             }
           }
           hops.keep(fact.request.hop, {
@@ -1103,13 +1148,15 @@ export const make = Effect.fnUntraced(function*(options: {
             state: yield* cell<Model.HopState>({
               response: Option.none(),
               sent: Option.none(),
-              received: Option.none()
+              received: Option.none(),
+              continued: Option.fromUndefinedOr(continuedEarly.get(fact.request.hop))
             }),
             sentKnown: Deferred.makeUnsafe<void>(),
             end: Deferred.makeUnsafe<Model.HopEnd>(),
             page: owner.page,
             context: owner.context
           })
+          continuedEarly.delete(fact.request.hop)
           publish(owner, fact.request, (events) => events.request, (events) => events.request)
           const kept = hops.get(fact.request.hop)
           if (Option.isSome(kept)) settleIssued(fact.request.hop, { _tag: "Reported", hop: kept.value })
@@ -1193,6 +1240,8 @@ export const make = Effect.fnUntraced(function*(options: {
             _tag: "Finished",
             transferBytes: fact.transferBytes,
             bodyBytes: fact.bodyBytes,
+            requestHeadersBytes: fact.requestHeadersBytes,
+            responseHeadersBytes: fact.responseHeadersBytes,
             at: fact.at,
             httpVersion: Option.fromUndefinedOr(fact.httpVersion),
             serverAddress: Option.fromUndefinedOr(fact.serverAddress),
@@ -1201,7 +1250,14 @@ export const make = Effect.fnUntraced(function*(options: {
           return
         }
         case "RequestFailed": {
-          endHop(fact.hop, { _tag: "Failed", error: fact.error, canceled: fact.canceled, at: fact.at })
+          endHop(fact.hop, {
+            _tag: "Failed",
+            error: fact.error,
+            requestHeadersBytes: fact.requestHeadersBytes,
+            responseHeadersBytes: fact.responseHeadersBytes,
+            canceled: fact.canceled,
+            at: fact.at
+          })
           return
         }
         case "ConsoleMessage": {
@@ -1401,6 +1457,8 @@ export const make = Effect.fnUntraced(function*(options: {
         Effect.succeed({
           _tag: "Failed",
           error: "connection lost",
+          requestHeadersBytes: Option.none(),
+          responseHeadersBytes: Option.none(),
           connectionLost: true,
           canceled: false,
           at: Adapter.now()
@@ -1434,20 +1492,23 @@ export const make = Effect.fnUntraced(function*(options: {
       chain.unshift(origin)
       current = parent
     }
-    listener.observe(chain)
+    listener.observe(chain, false, page)
   }
 
   const self: Fold = {
     sink: (fact) => apply(fold(fact)),
-    observeStorageSources: (context, observe) =>
-      scoped(
+    observeStorageSources: (context, observe) => {
+      const observer: Model.StorageSourceObserver = { observe, origins: new Map() }
+      return scoped(
         Effect.sync(() => {
-          context.storageSources = { observe, origins: new Map() }
+          context.storageSources = observer
         }),
+        // One that replaced it stays
         Effect.sync(() => {
-          delete context.storageSources
+          if (context.storageSources === observer) delete context.storageSources
         })
-      ),
+      )
+    },
     obligations,
     pages: pageList,
     contexts: contextList,
@@ -1487,6 +1548,16 @@ export const make = Effect.fnUntraced(function*(options: {
         Option.isSome(open.prompt) && open.prompt.value.id === prompt.prompt
           ? { ...open, undecided: Option.some({ kind: prompt.kind, text: prompt.message }) }
           : open)),
+    continued: (hop, request) =>
+      apply(Effect.gen(function*() {
+        const found = hops.get(hop)
+        if (Option.isSome(found)) {
+          return yield* update(found.value.state, (state) => ({ ...state, continued: Option.some(request) }))
+        }
+        if (!issued.has(hop)) return
+        continuedEarly.set(hop, request)
+        if (continuedEarly.size > maxHops) continuedEarly.delete(continuedEarly.keys().next().value!)
+      })),
     autoResolved: (owner, event) =>
       apply(
         Effect.sync(() => publish(owner, event, (events) => events.autoResolution, (events) => events.autoResolution))

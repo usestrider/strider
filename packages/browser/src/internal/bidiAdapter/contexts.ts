@@ -168,8 +168,8 @@ export const confirmFrameRemoval = (state: State, navigable: NavigableEntry) => 
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * A proxy as BiDi configures one, for a context or a session. Launched profiles let a proxy carry loopback, so it
- * stays direct here.
+ * A proxy as BiDi configures one, for a context or a session. Only the bypass list goes direct: a profile Strider
+ * launched lets the proxy carry loopback too, and an attached Firefox's own profile decides whether it does.
  */
 export const bidiProxy = (proxy: Adapter.ProxyOptions) =>
   proxy.scheme === "http"
@@ -177,14 +177,14 @@ export const bidiProxy = (proxy: Adapter.ProxyOptions) =>
       proxyType: "manual" as const,
       httpProxy: proxy.server,
       sslProxy: proxy.server,
-      noProxy: [...new Set([...Proxy.loopback, ...proxy.bypass])]
+      noProxy: [...proxy.bypass]
     }
     : {
       // Firefox's SOCKS4 sends names for the proxy to resolve (SOCKS4a)
       proxyType: "manual" as const,
       socksProxy: proxy.server,
       socksVersion: proxy.scheme === "socks4" ? 4 : 5,
-      noProxy: [...new Set([...Proxy.loopback, ...proxy.bypass])]
+      noProxy: [...proxy.bypass]
     }
 
 /** A proxy a launch can't give Firefox, as a context created with it can't have it either. */

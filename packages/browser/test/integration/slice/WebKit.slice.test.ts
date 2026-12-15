@@ -24,6 +24,7 @@ import { declarations } from "./declarations.ts"
 import { events } from "./events.ts"
 import { interaction } from "./interaction.ts"
 import { modules } from "./modules.ts"
+import { pendingNavigation } from "./pendingNavigation.ts"
 import { recordings } from "./recordings.ts"
 import { repeatedHeaders } from "./repeatedHeaders.ts"
 import { requestBodies } from "./requestBodies.ts"
@@ -36,6 +37,7 @@ import { serviceWorkerBlocking } from "./serviceWorkerBlocking.ts"
 import { serviceWorkers } from "./serviceWorkers.ts"
 import { sharedContextChecks } from "./sharedContextChecks.ts"
 import { slice } from "./slice.ts"
+import { storageExport } from "./storageExport.ts"
 import { storageReplacement } from "./storageReplacement.ts"
 import { styleTags } from "./styleTags.ts"
 import { tooling } from "./tooling.ts"
@@ -73,6 +75,7 @@ locatorHandlers("WebKit", backend)
 requestBodies("WebKit", backend)
 requestTiming("WebKit", backend)
 
+storageExport("WebKit", backend)
 storageReplacement("WebKit", backend)
 requestSizes("WebKit", backend)
 repeatedHeaders("WebKit", backend)
@@ -88,3 +91,4 @@ serviceWorkers("WebKit", backend)
 serviceWorkerBlocking("WebKit", backend)
 baseUrl("WebKit", backend)
 childFrames("WebKit", backend)
+pendingNavigation("WebKit", backend)

@@ -16,6 +16,7 @@ import * as BaseUrl from "./baseUrl.ts"
 import * as Events from "./events.ts"
 import type * as Model from "./model.ts"
 import type * as Runtime from "./runtime.ts"
+import * as SentHeaders from "./sentHeaders.ts"
 /**
  * The requests a page or a context makes (`NetworkRequest`): which entries a filter takes, and the headers the
  * browser sent.
@@ -100,11 +101,31 @@ export const headersSent = (
       () => Option.some("The browser hadn't said which headers it sent by the deadline"),
       "waitingForEvent"
     )
-    return Option.match((yield* hop.state.get).sent, {
-      onNone: () => request.headers,
-      onSome: HeaderFields.headersOf
-    })
+    return HeaderFields.headersOf(SentHeaders.of(hop, yield* hop.state.get))
   }).pipe(Operation.named("NetworkRequest.headersSent", { attributes: { "browser.hop.id": request.hop } }))
+
+/** The request as a route's changes sent it, once the browser took them. */
+export const continued = (
+  target: Page.ObservedPage | UserContext.ObservedUserContext,
+  request: NetworkRequest.NetworkRequest
+): Effect.Effect<Option.Option<NetworkRequest.Continued>> =>
+  Effect.gen(function*() {
+    const { runtime } = Handles.target(target as Page.Page | UserContext.UserContext).behind
+    const hop = runtime.model.hop(request.hop)
+    if (Option.isNone(hop)) return Option.none()
+    return Option.map((yield* hop.value.state.get).continued, ({ body, headers, method, url }) =>
+      new NetworkRequest.Continued({
+        url,
+        method,
+        headers: Option.match(headers, {
+          onNone: () =>
+            hop.value.request.headers,
+          onSome: (given) => HeaderFields.headersOf(HeaderFields.fieldsOf(given))
+        }),
+        // A copy, so a caller's change to it isn't what a HAR records
+        body: Option.map(body, (bytes) => bytes.slice())
+      }))
+  }).pipe(Operation.named("NetworkRequest.continued", { attributes: { "browser.hop.id": request.hop } }))
 
 export const history = plain.history
 

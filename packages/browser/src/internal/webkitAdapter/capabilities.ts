@@ -213,7 +213,8 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       ]),
       entry("network.failure", "supported"),
       entry("network.headersSent", "partial", [
-        "without the Cookie header, which WebKitGTK's network process doesn't report"
+        "with the Cookie header only for a request a route continued that finishes, whose headers come from its load's metrics; other requests, and a routed request that redirects or fails, leave it out",
+        "a request a route paused that redirects or fails gives the headers its continue sent, without what the network adds, such as Content-Length and Host"
       ]),
       entry("workers.shared", "unsupported", [
         "WebKit's inspector lists no shared worker, as a target or as a page's worker"
@@ -243,8 +244,12 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("storageState.partitioned", "supported", [
         "stock WebKit keys a frame's storage by its top-level origin, port included: a state saved without one is restored at its site's default port"
       ]),
+      entry("storageState.partitioned.crossSiteAncestor", "unsupported", [
+        "stock WebKit keys a frame on its top-level site as first-party, whatever the frames above it"
+      ]),
       entry("permissions", "unsupported", [noPermissions]),
       entry("permissions.anyOrigin", "unsupported", [noPermissions]),
+      entry("permissions.localNetwork", "unsupported", [noPermissions]),
       ...[
         "emulation.viewport",
         "emulation.viewport.mobile",
@@ -354,7 +359,7 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     acceptInsecureCerts: ["supported", ["native capability in the context-owned process"]],
     userContexts: ["supported", ["each context is a browser process of its own"]],
     "userContexts.proxy": ["supported", [
-      "isolated process environment; http, socks5 and socks4 endpoints; loopback stays direct, link-local goes through the proxy"
+      "isolated process environment; http, socks5 and socks4 endpoints; loopback and link-local go through the proxy"
     ]],
     "userContexts.proxy.socks4": ["supported", ["names are resolved at the proxy (SOCKS4a)"]],
     "pauseOnStart.popups": ["unsupported", [

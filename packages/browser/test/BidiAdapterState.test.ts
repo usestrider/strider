@@ -4,7 +4,7 @@
  * base64 the browser sent that doesn't decode fails rather than giving empty bytes.
  */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, WebSocketRoute } from "@usestrider/browser"
+import { Browser, type WebSocketRoute } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
@@ -720,6 +720,9 @@ describe("BidiAdapter state", () => {
         if (boundary !== "interrupted") yield* Fiber.join(fiber)
         if (overlapping !== undefined) yield* Fiber.join(overlapping)
         yield* state.buffer.flush
+        const starts = facts.filter((fact) => fact._tag === "NavigationStarted")
+        assert.lengthOf(starts, 1)
+        assert.isTrue(starts[0]!.sameDocument)
         const ends = facts.filter((fact) => fact._tag === "NavigationEnded")
         assert.lengthOf(ends, 1)
         const end = ends[0]!
@@ -998,6 +1001,8 @@ describe("BidiAdapter state", () => {
         )
         const ended = facts.filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === navigation.value)
         assert.lengthOf(started, 1, "the returned traversal must start")
+        assert(started[0]!._tag === "NavigationStarted")
+        assert.isFalse(started[0]!.sameDocument)
         assert.lengthOf(ended, 1, "the returned traversal must end")
         assert(ended[0]!._tag === "NavigationEnded")
         assert.deepStrictEqual(ended[0]!.outcome, {
@@ -1073,6 +1078,9 @@ describe("BidiAdapter state", () => {
           facts.filter((fact) => fact._tag === "NavigationStarted" && fact.navigation === navigation.value),
           1
         )
+        const started = facts.find((fact) => fact._tag === "NavigationStarted" && fact.navigation === navigation.value)
+        assert(started?._tag === "NavigationStarted")
+        assert.isFalse(started.sameDocument)
         assert.strictEqual(page.document!.url, url)
         assert.isTrue(sent.includes("script.evaluate"))
       }))
@@ -2029,7 +2037,7 @@ describe("BidiAdapter state", () => {
         }
         yield* state.buffer.flush
         if (outcome === "Failed") {
-          const document = facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)!
+          const document = facts.findLast((fact) => fact._tag === "DocumentCommitted")!
           assert.deepStrictEqual(document.createdBy, { _tag: "ErrorPage", navigation: reserved })
         }
         const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
@@ -2134,7 +2142,7 @@ describe("BidiAdapter state", () => {
         assert.lengthOf(ends, 1)
         assert.strictEqual(ends[0]!.outcome._tag, "Failed")
         assert.strictEqual(page.document!.url, errorUrl)
-        const errorDocument = facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)!
+        const errorDocument = facts.findLast((fact) => fact._tag === "DocumentCommitted")!
         assert.strictEqual(errorNavigation(facts, errorDocument), reserved)
         assert.isEmpty(page.expected.list)
         assert.isEmpty(page.navigationCommands)
@@ -2865,7 +2873,7 @@ describe("BidiAdapter state", () => {
       assert.deepStrictEqual(failedEnds.map((fact) => fact.outcome._tag), ["Failed"])
       const failedOutcome = failedEnds[0]!.outcome
       if (failedOutcome._tag === "Failed") assert.strictEqual(failedOutcome.error, "NS_ERROR_UNKNOWN_HOST")
-      const errorDocument = facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)!
+      const errorDocument = facts.findLast((fact) => fact._tag === "DocumentCommitted")!
       assert.strictEqual(errorNavigation(facts, errorDocument), failed)
       // The overlapping goto's own request was aborted and its command failed: it ends with that failure
       const ends = endsOf(reserved)
@@ -4178,7 +4186,7 @@ describe("BidiAdapter state", () => {
         assert.lengthOf(ended, 1)
         assert.strictEqual(ended[0]!.navigation, reserved)
         assert.strictEqual(ended[0]!.outcome._tag, "Failed")
-        const document = facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)!
+        const document = facts.findLast((fact) => fact._tag === "DocumentCommitted")!
         assert.strictEqual(errorNavigation(facts, document), reserved)
         assert.isEmpty(page.commandNavigations)
         assert.isEmpty(page.pendingTerminals)
@@ -4457,6 +4465,19 @@ describe("BidiAdapter state", () => {
         })
         yield* browser.delivered
         if (ending === "reply") {
+          // An awaited object might be a thenable: a second call settles it, and the first result's handle goes
+          const settle = yield* browser.next
+          assert.strictEqual(settle.method, "script.callFunction")
+          assert.deepStrictEqual((settle.params as { this: unknown }).this, { handle: "LATE" })
+          yield* browser.receive({
+            type: "success",
+            id: settle.id,
+            result: { type: "success", realm: realm.bidi, result: { type: "object", handle: "SETTLED" } }
+          })
+          const disown = yield* browser.next
+          assert.strictEqual(disown.method, "script.disown")
+          assert.deepStrictEqual((disown.params as { handles: unknown }).handles, ["LATE"])
+          yield* browser.receive({ type: "success", id: disown.id, result: {} })
           const result = yield* Fiber.join(running)
           assert.strictEqual(result._tag, "Success")
           assert.strictEqual(state.handles.size, 1)
@@ -5482,7 +5503,7 @@ it.effect("retires a Firefox missing realm without a handler error and reclaims 
           const registration = yield* context.routeWebSocket(
             "**",
             Effect.fnUntraced(function*(socket) {
-              yield* socket.open({})
+              const decision = yield* socket.open({})
               if (socket.realm === realm.id) {
                 old.push(socket)
                 if (old.length === 14) yield* Deferred.succeed(ready, undefined)
@@ -5494,6 +5515,7 @@ it.effect("retires a Firefox missing realm without a handler error and reclaims 
                 next.push(socket)
                 if (next.length === 14) yield* Deferred.succeed(replaced, undefined)
               }
+              return decision
             }),
             { implementation: "script" }
           )

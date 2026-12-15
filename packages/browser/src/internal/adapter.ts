@@ -17,7 +17,7 @@
 import * as Data from "effect/Data"
 import type * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
-import * as Redacted from "effect/Redacted"
+import type * as Redacted from "effect/Redacted"
 import type * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
 import type * as SubscriptionRef from "effect/SubscriptionRef"
@@ -41,6 +41,7 @@ import type * as UncaughtException from "../UncaughtException.ts"
 import type * as Url from "../Url.ts"
 import type * as UserContext from "../UserContext.ts"
 import type * as WebAuthn from "../WebAuthn.ts"
+import type * as WebSocketRoute from "../WebSocketRoute.ts"
 import * as BrowserClock from "./browserClock.ts"
 import type * as Geometry from "./geometry.ts"
 
@@ -328,6 +329,11 @@ export type Fact =
     readonly navigable: Target.NavigableId
     readonly url: Url.Url
     readonly initiatedAs: InitiatedAs
+    /**
+     * Whether it keeps the navigable's document, as a fragment, history API, or same-document traversal does; a
+     * traversal or any other navigation that loads a new document is `false`.
+     */
+    readonly sameDocument: boolean
   }
   | {
     readonly _tag: "NavigationEnded"
@@ -370,6 +376,10 @@ export type Fact =
      * report it.
      */
     readonly bodyBytes: Option.Option<number>
+    /** The request's header block as sent, in bytes; `None` where the backend doesn't report it. */
+    readonly requestHeadersBytes: Option.Option<number>
+    /** The response's header block as received, in bytes; `None` where the backend doesn't report it. */
+    readonly responseHeadersBytes: Option.Option<number>
     /** The response's protocol, where the backend says it only as the response ends (WebKit). */
     readonly httpVersion?: string | undefined
     /** The server's address, where the backend says it only as the response ends (WebKit). */
@@ -393,6 +403,10 @@ export type Fact =
     readonly _tag: "RequestFailed"
     readonly hop: NetworkRequest.HopId
     readonly error: string
+    /** The request's header block as sent, in bytes, where the backend reported it before the hop failed. */
+    readonly requestHeadersBytes: Option.Option<number>
+    /** The response's header block as received, in bytes, where the backend reported it before the hop failed. */
+    readonly responseHeadersBytes: Option.Option<number>
     readonly canceled: boolean
     readonly at: MonotonicInstant.MonotonicInstant
   }
@@ -522,6 +536,7 @@ export type RemoteValue =
       | "typedarray"
       | "arraybuffer"
       | "window"
+      | "platformobject"
     readonly handle?: HandleId | undefined
   }
 
@@ -666,7 +681,7 @@ export interface HostBridge {
   readonly receive: (
     realm: Target.RealmId,
     payload: Effect.Effect<string, AdapterError>,
-    origin: import("../WebSocketRoute.ts").Initiator,
+    origin: WebSocketRoute.Initiator,
     // On true, ownership of release transfers to the host, even if fetch never starts.
     // isAlive reads the originating adapter realm entry, never a replacement entry.
     ownership: { readonly isAlive: () => boolean; readonly release?: Effect.Effect<void> | undefined }
@@ -740,6 +755,11 @@ export type Declaration =
     readonly bodies: ReadonlyArray<"request" | "response">
     /** Bytes kept per body, at most; larger ones aren't kept. */
     readonly maxBytes: number
+    /**
+     * Requests whose response bodies this collection doesn't want, by resource type, such as a trace's scripts.
+     * A backend that can tell keeps none of theirs for this collection; another collection may still keep them.
+     */
+    readonly skipResponses?: ReadonlyArray<NetworkRequest.ResourceType> | undefined
     /** Reserve native encoding overhead for decoded request-byte subscriptions; legacy collectors keep their encoded limit. */
     readonly decodedRequestBytes?: true | undefined
     /**
@@ -1187,6 +1207,17 @@ export interface AdapterConnection {
    */
   readonly pauseScope: PauseScope
   /**
+   * Whether a request continued with new headers or a new body goes with the `Cookie` it had when it paused, which
+   * the adapter sends again. Elsewhere the browser attaches its store's as the request goes, so the paused request's
+   * isn't evidence of the one sent.
+   */
+  readonly continueKeepsCookie: boolean
+  /**
+   * The focus a context Strider creates has when its options name none: `"emulated"` where the backend can open its
+   * pages as tabs that keep rendering behind one another, `"system"` elsewhere.
+   */
+  readonly defaultFocus: "system" | "emulated"
+  /**
    * Whether the protocol reports a `document.open()` in a page, ordered after the old document's readiness and
    * before its replacement's, so `setContent` can wait for the replacement's readiness in the model. Where it
    * doesn't, `setContent` waits on a listener it registers from its own world, which runs with the page's scripts
@@ -1383,7 +1414,14 @@ export interface AdapterConnection {
     context: UserContext.Id,
     options?: { readonly page: Target.NavigableId }
   ) => Effect.Effect<void, AdapterError>
-  /** Sets each permission to `setting`, for one origin or, with none, every origin. */
+  /**
+   * The permissions the browser sets for a name the Permissions API writes, each set on its own by
+   * `grantPermissions`: the name alone, unless the browser checks what it covers against several, as Chromium does
+   * `local-network-access`. Two names whose permissions meet set the same thing, so L1 decides which declaration
+   * wins by these.
+   */
+  readonly permissionNames: (name: string) => ReadonlyArray<string>
+  /** Sets each permission, as `permissionNames` writes them, to `setting`, for one origin or, with none, every origin. */
   readonly grantPermissions: (
     context: UserContext.Id,
     origin: Option.Option<string>,

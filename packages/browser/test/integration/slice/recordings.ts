@@ -20,6 +20,7 @@ import {
   NetworkResponse,
   Operation,
   Page,
+  PageNavigation,
   Route,
   Trace
 } from "@usestrider/browser"
@@ -27,6 +28,7 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Zip from "effect/encoding/Zip"
 import * as Fiber from "effect/Fiber"
+import * as HttpBody from "effect/http/HttpBody"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
@@ -39,8 +41,9 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
 import { site } from "../adapter/harness.ts"
-import { fullySupports, keepsCutOffDocumentBody, status, supports } from "./capabilities.ts"
+import { fullySupports, keepsCutOffDocumentBody, reportsBlockedRequests, status, supports } from "./capabilities.ts"
 import { navigationFailure } from "./navigationFailure.ts"
+import { serve } from "./responseSecurity.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -153,6 +156,45 @@ interface HarEntry {
   readonly _incomplete?: boolean
 }
 
+/**
+ * Adds a script from `url` to the page, which the browser blocks before sending its request, and checks how the request
+ * ends: where the backend reports blocked requests, as failed, with `reason` on Chromium and some error text elsewhere;
+ * where it doesn't, the requests the page reported up to an unblocked `sentinel` it fetches after the script's `error`
+ * event don't include it.
+ */
+const blockedScript = Effect.fnUntraced(
+  function*(name: string, page: Page.Page, url: string, sentinel: string, reason: string) {
+    const ended = yield* NetworkRequestEnd.next(page, { url })
+    const requests = yield* NetworkRequest.stream(page)
+    const reported = yield* requests.pipe(
+      Stream.map((request) => request.url),
+      Stream.takeUntil((reported) => reported === sentinel),
+      Stream.runCollect,
+      Effect.forkChild
+    )
+    const outcome = yield* page.evaluateInMainWorld((src) =>
+      new Promise<string>((resolve) => {
+        const script = document.createElement("script")
+        script.src = src
+        script.onerror = () => resolve("error")
+        script.onload = () => resolve("load")
+        document.head.append(script)
+      }), url)
+    assert.strictEqual(outcome, "error")
+    yield* page.evaluateInMainWorld((sentinel) => void fetch(sentinel).catch(() => {}), sentinel)
+    const urls = Array.from(yield* Fiber.join(reported))
+    if (!reportsBlockedRequests[name as keyof typeof reportsBlockedRequests]) {
+      assert.notInclude(urls, url, `${url} isn't reported`)
+      return
+    }
+    assert.include(urls, url)
+    const end = yield* ended
+    assert(end._tag === "Failed", end._tag)
+    assert.isAbove(end.failure.errorText.length, 0)
+    if (name === "Chromium") assert.strictEqual(end.failure.errorText, reason)
+  }
+)
+
 export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} recordings`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
@@ -204,6 +246,55 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
           const failed = yield* blocked
           assert.strictEqual(failed._tag, "Failed")
           if (failed._tag === "Failed") assert.isAbove(failed.failure.errorText.length, 0)
+        })))
+
+      it.effect("reports a script the page's content security policy blocks as failed, with its reason", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const { origin } = yield* site
+          yield* page.goto(`${origin}/csp`)
+          yield* blockedScript(
+            name,
+            page,
+            `http://localhost:${new URL(origin).port}/script?js=1`,
+            `${origin}/json?after=blocked`,
+            "csp"
+          )
+        })))
+
+      if (name === "Chromium") {
+        it.effect("reports a CSP-blocked frame navigation with its reason", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const { origin } = yield* site
+            yield* page.goto(`${origin}/strict-csp`)
+            const url = `${origin}/child?blocked-navigation`
+            const navigation = yield* PageNavigation.next(page, { url, frames: "all" })
+            yield* page.evaluateInMainWorld((src) => {
+              const frame = document.createElement("iframe")
+              frame.src = src
+              document.body.append(frame)
+            }, url)
+            const error = yield* navigation.pipe(Effect.flip)
+            assert(Page.isPageError(error), String(error))
+            assert.deepInclude(error.reason, { _tag: "NavigationFailed", netError: "net::ERR_BLOCKED_BY_CSP" })
+          })))
+      }
+
+      it.effect("reports an HTTPS page's script over plain HTTP as failed, with its reason", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const served = yield* serve(true)
+          const context = yield* Browser.newContext({ acceptInsecureCerts: true })
+          const page = yield* context.newPage
+          yield* page.goto(`${served.origin}/`)
+          // Not loopback, which browsers count as secure; the block comes before the name would resolve
+          yield* blockedScript(
+            name,
+            page,
+            "http://mixed-content.invalid/script.js",
+            `${served.origin}/?after=blocked`,
+            "mixed-content"
+          )
         })))
 
       it.effect("reports request ends to a context subscription from a page opened after it", () =>
@@ -899,6 +990,260 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
       )
 
       it.effect(
+        "records only headers actually sent when a route clears a body for GET",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const out = path.join(directory(), "cleared-body.har")
+            const page = yield* Browser.newPage()
+            yield* page.goto(`${served.origin}/cookie`, { waitUntil: "load" })
+            const har = yield* Har.record(page, { content: "embed", url: "**/echo*", inFlightAtStop: "wait" })
+            const next = yield* NetworkRequest.next(page, { url: "**/echo*" })
+            yield* page.route("**/echo*", () =>
+              Route.continueWith((request) =>
+                request.pipe(
+                  HttpClientRequest.setMethod("GET"),
+                  HttpClientRequest.setBody(HttpBody.empty)
+                )
+              ))
+            const echo = (yield* page.evaluateInMainWorld(() =>
+              fetch("/echo").then((response) => response.json())
+            )) as { readonly method: string; readonly body: string; readonly headers: Readonly<Record<string, string>> }
+            assert.deepStrictEqual([echo.method, echo.body], ["GET", ""])
+            const sent = yield* NetworkRequest.headersSent(page, yield* next)
+            yield* har.entries.waitFor((count) =>
+              count === 1
+            )
+            yield* har.exportHar(out, { include: ["requestBodies"] })
+            const entry = JSON.parse(fs.readFileSync(out, "utf8")).log.entries[0]
+            const length = entry.request.headers.find(
+              (header: { name: string; value: string }) =>
+                header.name.toLowerCase() === "content-length"
+            )?.value
+            assert.deepStrictEqual(
+              { accessor: sent["content-length"], har: length },
+              { accessor: echo.headers["content-length"], har: echo.headers["content-length"] }
+            )
+            assert.strictEqual(entry.request.bodySize, 0)
+            assert.isUndefined(entry.request.postData)
+          })),
+        timeout
+      )
+
+      it.effect("records sent headers after a route replaces a POST body", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const served = yield* site
+          const out = path.join(directory(), "changed-headers.har")
+          const page = yield* Browser.newPage()
+          yield* page.goto(`${served.origin}/cookie`, { waitUntil: "load" })
+          const har = yield* Har.record(page, { content: "embed", url: "**/echo*", inFlightAtStop: "wait" })
+          const next = yield* NetworkRequest.next(page, { url: "**/echo*" })
+          yield* page.route("**/echo*", () =>
+            Route.continueWith((request) =>
+              request.pipe(
+                HttpClientRequest.removeHeader("x-removed"),
+                HttpClientRequest.setHeader("x-changed", "new"),
+                HttpClientRequest.bodyText("a longer replacement", "application/custom")
+              )
+            ))
+          const echo = (yield* page.evaluateInMainWorld(() =>
+            fetch("/echo", {
+              method: "POST",
+              headers: { "x-removed": "old", "x-changed": "old" },
+              body: "1"
+            }).then((response) => response.json())
+          )) as {
+            readonly headers: Readonly<Record<string, string>>
+            readonly body: string
+          }
+          assert.strictEqual(echo.body, "a longer replacement")
+          assert.isUndefined(echo.headers["x-removed"])
+          assert.strictEqual(echo.headers["x-changed"], "new")
+          const sent = yield* NetworkRequest.headersSent(page, yield* next)
+          yield* har.entries.waitFor((count) => count === 1)
+          yield* har.exportHar(out, { include: ["requestBodies", "cookies"] })
+          const entry = JSON.parse(fs.readFileSync(out, "utf8")).log.entries[0]
+          const recorded = Object.fromEntries(entry.request.headers.map(
+            (header: { name: string; value: string }) => [header.name.toLowerCase(), header.value]
+          ))
+          const names = ["x-removed", "x-changed", "content-type", "content-length"]
+          if (yield* fullySupports("network.headersSent")) names.push("cookie")
+          assert.deepStrictEqual(
+            { accessor: names.map((name) => sent[name]), har: names.map((name) => recorded[name]) },
+            { accessor: names.map((name) => echo.headers[name]), har: names.map((name) => echo.headers[name]) }
+          )
+        })), timeout)
+
+      it.effect(
+        "records the cookie the server received when one is set while a route changes the request",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const out = path.join(directory(), "changed-cookie.har")
+            const context = yield* Browser.newContext()
+            const page = yield* context.newPage
+            yield* page.goto(`${served.origin}/cookie`, { waitUntil: "load" })
+            const har = yield* Har.record(page, { content: "embed", url: "**/echo*", inFlightAtStop: "wait" })
+            const setCookie = (value: string) =>
+              context.cookies.set({ name: "flavor", value, scope: { url: served.origin } })
+            const changes = {
+              header: HttpClientRequest.setHeader("x-changed", "yes"),
+              body: HttpClientRequest.bodyText("changed", "text/plain;charset=UTF-8")
+            }
+            const reported = yield* fullySupports("network.headersSent")
+            const received: Array<string | undefined> = []
+            for (const [kind, change] of Object.entries(changes)) {
+              yield* setCookie("before")
+              yield* page.route(`**/echo?${kind}`, () => Effect.andThen(setCookie("after"), Route.continueWith(change)))
+              const next = yield* NetworkRequest.next(page, { url: `**/echo?${kind}` })
+              const echo = (yield* page.evaluateInMainWorld(
+                (url) => fetch(url, { method: "POST", body: "original" }).then((response) => response.json()),
+                `/echo?${kind}`
+              )) as { readonly headers: Readonly<Record<string, string>> }
+              received.push(echo.headers.cookie)
+              assert.match(echo.headers.cookie ?? "", /flavor=(before|after)/, kind)
+              const request = yield* next
+              const sent = yield* NetworkRequest.headersSent(page, request)
+              const continued = Option.getOrThrow(yield* NetworkRequest.continued(page, request))
+              // A backend that doesn't report the cookie sent leaves it out, and never gives another
+              assert.strictEqual(continued.headers.cookie ?? echo.headers.cookie, echo.headers.cookie, kind)
+              assert.strictEqual(reported ? sent.cookie : sent.cookie ?? echo.headers.cookie, echo.headers.cookie, kind)
+            }
+            yield* har.entries.waitFor((count) => count === 2)
+            yield* har.exportHar(out, { include: ["cookies"] })
+            const entries: ReadonlyArray<HarEntry> = JSON.parse(fs.readFileSync(out, "utf8")).log.entries
+            const recorded = entries.map((entry) =>
+              entry.request.headers.find((header) => header.name.toLowerCase() === "cookie")?.value
+            )
+            assert.deepStrictEqual(reported ? recorded : recorded.map((cookie, i) => cookie ?? received[i]), received)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "records an unchanged request when a route URL change is refused",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            if (yield* fullySupports("interception.continueUrl")) return
+            const served = yield* site
+            const out = path.join(directory(), "refused-change.har")
+            const page = yield* Browser.newPage()
+            yield* page.goto(`${served.origin}/cookie`, { waitUntil: "load" })
+            const har = yield* Har.record(page, { content: "embed", url: "**/echo*", inFlightAtStop: "wait" })
+            yield* page.route("**/echo?from", () =>
+              Route.continueWith((request) =>
+                request.pipe(
+                  HttpClientRequest.setUrl(`${served.origin}/echo?to`),
+                  HttpClientRequest.setMethod("PUT"),
+                  HttpClientRequest.bodyText("changed")
+                )
+              ))
+            const echo = (yield* page.evaluateInMainWorld(() =>
+              fetch("/echo?from", { method: "POST", body: "original" }).then((response) => response.json())
+            )) as {
+              readonly method: string
+              readonly url: string
+              readonly body: string
+            }
+            assert.deepStrictEqual([echo.method, echo.url, echo.body], ["POST", "/echo?from", "original"])
+            yield* har.entries.waitFor((count) =>
+              count === 1
+            )
+            yield* har.exportHar(out, { include: ["requestBodies"] })
+            const entry = JSON.parse(fs.readFileSync(out, "utf8")).log.entries[0]
+            assert.deepStrictEqual(
+              [entry.request.method, entry.request.url, entry.request.postData.text],
+              ["POST", `${served.origin}/echo?from`, "original"]
+            )
+          })),
+        timeout
+      )
+
+      it.effect("records the request a route changed, as it was sent", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const out = path.join(directory(), "changed.har")
+          // A backend that can't send a fetch to a new URL refuses the whole change, so there only the rest changes
+          const target = (yield* fullySupports("interception.continueUrl")) ? "/echo?to" : "/echo?from"
+          const sent = yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const har = yield* Har.record(page, { content: "embed", url: "**/echo*", inFlightAtStop: "wait" })
+            yield* page.goto(`${served.origin}/cookie`, { waitUntil: "load" })
+            yield* page.route("**/echo?from", () =>
+              Route.continueWith((request) =>
+                request.pipe(
+                  HttpClientRequest.setUrl(`${served.origin}${target}`),
+                  HttpClientRequest.setMethod("POST"),
+                  HttpClientRequest.setHeader("x-changed", "yes"),
+                  HttpClientRequest.bodyText("changed=1")
+                )
+              ))
+            const sent = yield* page.evaluateInMainWorld(() => fetch("/echo?from").then((response) => response.json()))
+            yield* har.entries.waitFor((count) => count === 1)
+            yield* har.exportHar(out, { include: ["requestBodies"] })
+            return sent as { readonly method: string; readonly url: string; readonly body: string }
+          }))
+          // The site got the changed request
+          assert.deepStrictEqual([sent.method, sent.url, sent.body], ["POST", target, "changed=1"])
+          const [entry]: ReadonlyArray<
+            HarEntry & {
+              readonly request: { readonly method: string; readonly postData?: { readonly text: string } }
+            }
+          > = JSON.parse(fs.readFileSync(out, "utf8")).log.entries
+          assert.deepStrictEqual(
+            [
+              entry!.request.url,
+              entry!.request.method,
+              entry!.request.headers.find((header) => header.name.toLowerCase() === "x-changed")?.value,
+              entry!.request.postData?.text
+            ],
+            [`${served.origin}${target}`, "POST", "yes", "changed=1"]
+          )
+        }), timeout)
+
+      it.effect(
+        "replays a HAR recorded through a route that changed the request, without the route",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const file = path.join(directory(), "routed.har")
+            const target = (yield* fullySupports("interception.continueUrl")) ? "/echo?to" : "/echo?from"
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              const har = yield* Har.record(page, { content: "embed", url: "**/echo*", inFlightAtStop: "wait" })
+              yield* page.goto(`${served.origin}/cookie`, { waitUntil: "load" })
+              yield* page.route("**/echo?from", () =>
+                Route.continueWith((request) =>
+                  request.pipe(
+                    HttpClientRequest.setUrl(`${served.origin}${target}`),
+                    HttpClientRequest.bodyText("11")
+                  )
+                ))
+              yield* page.evaluateInMainWorld(() => fetch("/echo?from", { method: "POST", body: "1" }).then(() => true))
+              yield* har.entries.waitFor((count) => count === 1)
+              yield* har.exportHar(file, { include: ["requestBodies"] })
+            }))
+            // The recording's answer, told apart from the site's
+            const log = JSON.parse(fs.readFileSync(file, "utf8"))
+            for (const entry of log.log.entries) entry.response.content.text = "recorded"
+            fs.writeFileSync(file, JSON.stringify(log))
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              yield* page.goto(`${served.origin}/cookie`)
+              yield* page.route("**/echo*", yield* Route.fromHar(file).pipe(Effect.provide(NodeFileSystem.layer)))
+              // The request as the route sent it is the one the recording answers
+              const answer = yield* page.evaluateInMainWorld(
+                (url: string) =>
+                  fetch(url, { method: "POST", body: "11" }).then((response) => response.text(), () => "failed"),
+                target
+              )
+              assert.strictEqual(answer, "recorded")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
         "writes an attached HAR's bodies into resourcesDir and replays them from there",
         () =>
           Effect.gen(function*() {
@@ -1113,6 +1458,64 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
               line.type === "resource-snapshot" && new URL(line.snapshot.request.url).pathname === "/fixture" &&
               line.snapshot.response.status === 200
             ))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "leaves a script's body out of a trace unless asked, keeping a fetched script's, and a HAR's",
+        () =>
+          Effect.gen(function*() {
+            const tag = crypto.randomUUID()
+            const script = (js: string) => `/script?js=${encodeURIComponent(js)}`
+            const url = yield* fixture(
+              `<script src="${script(`window.loaded = "${tag}"`)}"></script>
+<script>window.fetched = fetch(${JSON.stringify(script(`"fetched ${tag}"`))}).then((r) => r.text())</script>`
+            )
+            const loaded = new URL(script(`window.loaded = "${tag}"`), url).href
+            const fetched = new URL(script(`"fetched ${tag}"`), url).href
+            const out = directory()
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const omitting = yield* Trace.record(page, { network: true })
+              const including = yield* Trace.record(page, { network: true, includeScriptBodies: true })
+              const har = yield* Har.record(page, { content: "embed", url: /\/script\?/ })
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.evaluateInMainWorld(() => (window as unknown as { fetched: Promise<string> }).fetched)
+              yield* har.entries.waitFor((count) => count === 2)
+              yield* omitting.exportTrace(path.join(out, "omitting.zip"))
+              yield* including.exportTrace(path.join(out, "including.zip"))
+              yield* har.exportHar(path.join(out, "scripts.har"))
+            }))
+            const bodies = Effect.fnUntraced(function*(file: string) {
+              const files = yield* unzip(path.join(out, file))
+              const entries = lines(files.get("trace.network"))
+                .filter((line) => line.type === "resource-snapshot")
+                .map((line) => line.snapshot)
+              const body = (url: string) => {
+                const entry = entries.find((entry) => entry.request.url === url)
+                assert.isDefined(entry, `${url} in ${file}: ${entries.map((entry) => entry.request.url).join(", ")}`)
+                return entry.response.content._file === undefined
+                  ? undefined
+                  : text(files.get(entry.response.content._file))
+              }
+              return { loaded: body(loaded), fetched: body(fetched) }
+            })
+            assert.deepStrictEqual(yield* bodies("omitting.zip"), {
+              loaded: undefined,
+              fetched: `"fetched ${tag}"`
+            })
+            assert.deepStrictEqual(yield* bodies("including.zip"), {
+              loaded: `window.loaded = "${tag}"`,
+              fetched: `"fetched ${tag}"`
+            })
+            const entries: ReadonlyArray<HarEntry> = JSON.parse(
+              fs.readFileSync(path.join(out, "scripts.har"), "utf8")
+            ).log.entries
+            assert.strictEqual(
+              entries.find((entry) => entry.request.url === loaded)?.response.content.text,
+              `window.loaded = "${tag}"`
+            )
           }),
         timeout
       )
@@ -1367,7 +1770,36 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
       )
 
       it.effect(
-        "records DOM snapshots of every frame before and after each action, its target marked and its secrets redacted",
+        "captures the action phase when the page engine applies a select option",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              yield* fixture("<select><option value=\"a\">A</option><option value=\"b\">B</option></select>")
+            )
+            const trace = yield* Trace.record(page, { domSnapshots: true, network: true, screenshots: "perAction" })
+            yield* page.locator("select").selectOption({ value: "b" })
+            const out = path.join(directory(), "select-action.zip")
+            yield* trace.exportTrace(out)
+            const events = lines((yield* unzip(out)).get("trace.trace"))
+            const step = events.find((event) => event.type === "before" && event.title === "Locator.selectOption")!
+            const snapshots = events.filter((event) => event.type === "frame-snapshot").map((event) => event.snapshot)
+            const phases = snapshots.filter((snapshot) => snapshot.callId === step.callId && snapshot.isMainFrame)
+            assert.deepStrictEqual(phases.map((snapshot) => snapshot.phase), ["before", "action", "after"])
+            const action = phases.find((snapshot) => snapshot.phase === "action")!
+            const select = find(expand(snapshots, action), (node) => node[0] === "SELECT")!
+            assert.strictEqual(select[1].__playwright_target__, "")
+            assert.deepStrictEqual(
+              events.filter((event) => event.type === "screenshot" && event.callId === step.callId)
+                .map((event) => event.phase),
+              ["before", "action", "after"]
+            )
+          })),
+        timeout
+      )
+
+      it.effect(
+        "records DOM snapshots of every frame before, at the input of, and after each action, its target marked and its secrets redacted, and screenshots in each phase",
         () =>
           Effect.gen(function*() {
             const served = yield* site
@@ -1384,11 +1816,12 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             const local = path.join(directory(), "local.zip")
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
-              const trace = yield* Trace.record(page, { domSnapshots: true, network: true })
+              const trace = yield* Trace.record(page, { domSnapshots: true, network: true, screenshots: "perAction" })
               yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#name").fill("Ada")
               yield* page.locator("#secret").fill(Redacted.make("hunter2"))
               yield* page.getByRole("button", { name: "Go" }).click()
+              yield* page.screenshot()
               yield* page.setContent("<h1>Replacement fixture</h1>")
               yield* trace.exportTrace(strict)
               yield* trace.exportTrace(local).pipe(Diagnostics.withPreset("local"))
@@ -1419,10 +1852,36 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             assert.isDefined(after, seen)
             const tree = (snapshot: Record<string, any>) => expand(snapshots, snapshot)
             const button = (snapshot: Record<string, any>) => find(tree(snapshot), (node) => node[0] === "BUTTON")!
+            const action = main("action")
+            assert.isDefined(action, seen)
             assert.strictEqual(textOf(button(before)), "Go")
+            assert.strictEqual(textOf(button(action)), "Go")
             assert.strictEqual(textOf(button(after)), "Done")
+            assert.strictEqual(button(action)[1]["__playwright_target__"], "")
             assert.strictEqual(button(after)[1]["__playwright_target__"], "")
             assert.isUndefined(button(before)[1]["__playwright_target__"])
+            // An action's screenshots are taken in each of its phases; a navigation writes no input, so has no action
+            // phase, and a read such as Page.screenshot takes snapshots around it but no screenshot of its own
+            const files = yield* unzip(strict)
+            const phasesOf = (type: "screenshot" | "frame-snapshot", step: Record<string, any>) =>
+              events.filter((event) =>
+                event.type === type &&
+                (type === "screenshot" ? event.callId : event.snapshot.callId) === step.callId &&
+                (type === "screenshot" || event.snapshot.isMainFrame)
+              ).map((event) => type === "screenshot" ? event.phase : event.snapshot.phase)
+            assert.deepStrictEqual(phasesOf("screenshot", click), ["before", "action", "after"])
+            for (const shot of events.filter((event) => event.type === "screenshot" && event.callId === click.callId)) {
+              assert.strictEqual(shot.file, `screenshots/${click.callId}-${shot.phase}.png`)
+              assert.deepStrictEqual(Array.from(files.get(shot.file)!.slice(1, 4)), [0x50, 0x4e, 0x47])
+            }
+            assert.deepStrictEqual(phasesOf("frame-snapshot", click), ["before", "action", "after"])
+            const navigation = events.find((event) => event.type === "before" && event.title === "Page.goto")!
+            assert.deepStrictEqual(phasesOf("screenshot", navigation), ["before", "after"])
+            assert.deepStrictEqual(phasesOf("frame-snapshot", navigation), ["before", "after"])
+            const screenshot = events.find((event) => event.type === "before" && event.title === "Page.screenshot")!
+            assert.isDefined(screenshot)
+            assert.deepStrictEqual(phasesOf("frame-snapshot", screenshot), ["before", "after"])
+            assert.deepStrictEqual(phasesOf("screenshot", screenshot), [])
             // Live state, in the viewer's attributes
             const input = (id: string) => find(tree(after), (node) => node[0] === "INPUT" && node[1].id === id)!
             assert.strictEqual(input("name")[1]["__playwright_value_"], "Ada")

@@ -162,6 +162,25 @@ export interface ObservedUserContext extends Pipeable.Pipeable, Equal.Equal, Ins
  *
  * The type takes any other name too, for permissions added after this list.
  *
+ * `local-network-access` lets a page reach addresses on the local network and on the machine itself, such as
+ * `192.168.0.2` or `127.0.0.1`, from a public origin. Chromium checks those requests against `local-network` for
+ * private addresses and `loopback-network` for loopback ones, so granting or denying `local-network-access` there
+ * sets all three; `local-network` and `loopback-network` can also be set alone. Firefox has none of the three and
+ * refuses them with `InvalidInput` (`permissions.localNetwork`).
+ *
+ * **Example** (A public page that reaches a local server)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const reachLocalServer = Effect.fn("reachLocalServer")(function*(page: Page.Page) {
+ *   yield* page.context.grant(["local-network-access"], {
+ *     origin: "https://app.example.com"
+ *   })
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -183,6 +202,9 @@ export type Permission =
   | "storage-access"
   | "local-fonts"
   | "screen-wake-lock"
+  | "local-network-access"
+  | "local-network"
+  | "loopback-network"
   | (string & {})
 
 /**
@@ -279,8 +301,12 @@ export interface UserContext extends ObservedUserContext {
    *
    * **Details**
    *
-   * It reads the cookies, and the `localStorage`, IndexedDB, and private files (`opfs`) of every origin open in
-   * the context's pages and frames.
+   * It reads the cookies, and the `localStorage`, IndexedDB, and private files (`opfs`) of every origin the
+   * context has seen: those of its pages and frames, open or since closed or navigated away from, and those of the
+   * storage state it started from. An origin no page has open is read from a page Strider opens and closes before
+   * the export returns. An origin with nothing stored is left out. A context Strider didn't create, such as the
+   * browser's default, has its origins recorded from when it is controlled, starting with the documents it has open
+   * then, until the last control of it ends.
    * A file a worker holds open through a sync access handle is read as it stands.
    *
    * **Example** (Saving a login as JSON)
@@ -387,6 +413,9 @@ export interface UserContext extends ObservedUserContext {
    *
    * **Details**
    *
+   * The handler returns its connection's decision, the `Decision` that `open`, `connectToServer` or `fail`
+   * produces, so a handler that decides nothing does not compile.
+   *
    * Requires explicit script consent. The shim also reaches loaded documents, but cannot capture existing sockets
    * or constructors saved before installation. A page's own routes (`Page.routeWebSocket`) come first; among the
    * context's, the newest matching registration wins. WebKit and attached Chromium require explicit bestEffort timing,
@@ -414,7 +443,7 @@ export interface UserContext extends ObservedUserContext {
    */
   routeWebSocket<E, R>(
     pattern: Url.Pattern | string,
-    handler: (connection: WebSocketRoute.Connection) => Effect.Effect<void, E, R>,
+    handler: (connection: WebSocketRoute.Connection) => Effect.Effect<WebSocketRoute.Decision, E, R>,
     options: WebSocketRoute.Options
   ): Effect.Effect<
     WebSocketRoute.Registration,
@@ -788,8 +817,9 @@ export interface Options {
    * `bypass` lists hostnames or IP addresses to connect to directly, without URLs, ports, wildcards, or CIDR.
    * A hostname matches that host; `.example.com` matches the subdomains of `example.com`, not `example.com`
    * itself. Launched stock WebKit refuses the leading-dot form, and also bypasses a hostname's subdomains. Loopback
-   * destinations (`localhost`, `127.0.0.1`, and `::1`) remain direct on every backend; link-local ones, such as
-   * `169.254.0.0/16`, go through the proxy.
+   * destinations (`localhost`, `*.localhost`, `127.0.0.1`, and `::1`) and link-local ones, such as `169.254.0.0/16`,
+   * go through the proxy unless `bypass` lists them, except on an attached Firefox, which sends loopback directly
+   * unless its own profile sets `network.proxy.allow_hijacking_localhost`.
    * Credentials answer proxy challenges once per request; website authentication still uses auth routes.
    * Stock WebKit supports proxies only when launched, and refuses credentials with `Unsupported`.
    * A launch's `defaultContext` takes a proxy for the browser's default context; a context created without one then
@@ -834,12 +864,14 @@ export interface Options {
   } | undefined
 
   /**
-   * Retains visited origins and partitions so `setStorageState` can clear them after their pages close.
+   * Lets `setStorageState` replace the context's storage, clearing the origins and partitions it has visited,
+   * including those whose pages have closed.
    *
    * **Details**
    *
    * Enabled only when creating a context; reclaiming accepts false or omission and refuses true as invalid input.
-   * Contexts that omit this option collect no storage-replacement history.
+   * A context that omits it refuses `setStorageState`. Every context records the origins it visits, for
+   * `exportStorageState`, with or without it.
    *
    * @default false
    */
@@ -865,10 +897,11 @@ export interface Options {
    */
   readonly dialogs?: "dismiss" | "accept" | "leaveOpen" | undefined
   /**
-   * `"emulated"` makes every page report focus, so many pages can run at once. On Chromium it also opens each
-   * page you create as a tab, not as a window of its own, and keeps focus emulated for the context's life, which
-   * makes creating a page and closing a context faster: use it for suites that don't depend on real focus.
-   * `"system"` keeps each page you create in a window of its own, so focus and visibility are the browser's.
+   * `"emulated"` makes every page report focus, so many pages can run at once, and a popup's opener keeps
+   * rendering. On Chromium it also opens each page you create as a tab, not as a window of its own, and keeps
+   * focus emulated for the context's life, which makes creating a page and closing a context faster. `"system"`
+   * keeps each page you create in a window of its own, so focus and visibility are the browser's: use it for
+   * suites that test real focus or visibility.
    * On a WebKit Strider launches, `"emulated"` gives each page of the context, and each popup it opens, the
    * system's focus. `Unsupported` on Firefox, and on a WebKit Strider attaches to (`emulation.focus`).
    *
@@ -880,7 +913,11 @@ export interface Options {
    * `Unsupported` (`emulation.focus`), and for a popup, every operation on it but closing it and answering its
    * dialogs does.
    *
-   * @default "system"
+   * The default applies to a context Strider creates. A context it takes over rather than creates, such as a
+   * launch's default context or one `UserContext.reclaim` returns, keeps the system's focus unless this names
+   * `"emulated"`.
+   *
+   * @default "emulated" on Chromium, "system" on Firefox and WebKit
    */
   readonly focus?: "system" | "emulated" | undefined
   /**
@@ -1017,6 +1054,9 @@ export interface Options {
    *
    * **Details**
    *
+   * - A relative `directory` is resolved against the program's working directory, not the browser's. That needs
+   *   Effect's `Path` in the browser's layer, as `NodeServices.layer` provides; without it, a relative directory
+   *   fails with `InvalidInput`.
    * - A browser the program shares no file system with saves downloads where it can't read them: on such a
    *   browser, `Download.stream` and `saveAs` fail with `Unsupported`.
    * - A backend without the `downloads` capability, such as WebKit, has no downloads by default, and any value

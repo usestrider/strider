@@ -64,7 +64,7 @@ const activate = Effect.fnUntraced(function*(world: World, page: Target.Navigabl
 
 /** The realm of a page's current document in a world, waiting for it if it isn't there yet. */
 const mainRealm = Effect.fnUntraced(function*(world: World, navigable: Target.NavigableId) {
-  const committed = world.facts.all("DocumentCommitted").filter((fact) => fact.navigable === navigable).at(-1)
+  const committed = world.facts.all("DocumentCommitted").findLast((fact) => fact.navigable === navigable)
   assert.isDefined(committed, `no document committed in ${navigable}`)
   // A main-world realm created for the document, or the initial about:blank's, which it reused (probe 2)
   const isMain = (realm: Target.RealmId) =>
@@ -505,9 +505,9 @@ export const conformance = (backend: Backend) =>
                 mainRealm(world, navigable))
               // A cross-document navigation replaces the page's document and ends its frames' documents with it.
               yield* goto(world, page, `${world.site.origin}/hello`)
-              const replacement = world.facts.all("DocumentCommitted").filter((fact) =>
+              const replacement = world.facts.all("DocumentCommitted").findLast((fact) =>
                 fact.navigable === page
-              ).at(-1)!
+              )!
               const ends = yield* Effect.forEach(navigables, (navigable, index): Effect.Effect<Adapter.Fact> =>
                 index === 0
                   ? Effect.succeed(replacement)
@@ -572,7 +572,7 @@ export const conformance = (backend: Backend) =>
               yield* mainRealm(world, frame.frame)
             }
             const urls: Array<string> = frames.map((frame) =>
-              world.facts.all("DocumentCommitted").filter((fact) => fact.navigable === frame.frame).at(-1)!.url
+              world.facts.all("DocumentCommitted").findLast((fact) => fact.navigable === frame.frame)!.url
             )
             assert.sameMembers(urls, [`${world.site.origin}/child`, `${world.site.crossSite}/child`])
             // The cross-site frame is evaluated in its own process
@@ -626,6 +626,64 @@ export const conformance = (backend: Backend) =>
                 committed.url.endsWith("/init")
               ) && fact.readiness === "complete")
             assert.strictEqual(yield* evaluate(world, popup.page, "() => window.seenByAuthor"), "string")
+          }), timeout)
+
+        it.effect("evaluates: reads a thenable's then getter once", () =>
+          Effect.gen(function*() {
+            const world = yield* setup(backend)
+            const { page } = yield* newPage(world)
+            yield* gotoLoaded(world, page, `${world.site.origin}/form`)
+            assert.strictEqual(
+              yield* evaluate(
+                world,
+                page,
+                `() => {
+                let reads = 0
+                return {
+                  get then() {
+                    if (++reads !== 1) throw new Error('then read twice')
+                    return resolve => resolve(42)
+                  }
+                }
+              }`
+              ),
+              42
+            )
+          }), timeout)
+
+        it.effect("evaluates: awaiting preserves a strict function's receiver", () =>
+          Effect.gen(function*() {
+            const world = yield* setup(backend)
+            const { page } = yield* newPage(world)
+            yield* gotoLoaded(world, page, `${world.site.origin}/form`)
+            const realm = yield* mainRealm(world, page)
+            const call = {
+              functionDeclaration: "function() { 'use strict'; return this === undefined }",
+              arguments: [],
+              result: "value" as const,
+              userActivation: false
+            }
+            const immediate = yield* world.adapter.evaluate(realm, { ...call, awaitPromise: false })
+            const awaited = yield* world.adapter.evaluate(realm, { ...call, awaitPromise: true })
+            assert.strictEqual(immediate._tag, "Value")
+            assert.deepStrictEqual(awaited, immediate)
+          }), timeout)
+
+        it.effect("evaluates: awaiting preserves global variable lookup", () =>
+          Effect.gen(function*() {
+            const world = yield* setup(backend)
+            const { page } = yield* newPage(world)
+            yield* gotoLoaded(world, page, `${world.site.origin}/form`)
+            yield* evaluate(world, page, "() => { globalThis.__strider_argument_0 = 42 }")
+            const realm = yield* mainRealm(world, page)
+            const result = yield* world.adapter.evaluate(realm, {
+              functionDeclaration: "() => __strider_argument_0",
+              arguments: [{ _tag: "Value", value: { type: "number", value: 9 } }],
+              awaitPromise: true,
+              result: "value",
+              userActivation: false
+            })
+            assert.deepStrictEqual(result, { _tag: "Value", value: { type: "number", value: 42 } })
           }), timeout)
 
         it.effect("evaluates: values, exceptions, handles and nodes", () =>
@@ -871,7 +929,7 @@ export const conformance = (backend: Backend) =>
             }
             // A node returned from one world is an argument in another
             if (yield* supports(world, "isolatedWorlds")) {
-              const committed = world.facts.all("DocumentCommitted").filter((fact) => fact.navigable === page).at(-1)!
+              const committed = world.facts.all("DocumentCommitted").findLast((fact) => fact.navigable === page)!
               const isolated = yield* world.adapter.realm(committed.document, {
                 _tag: "Isolated",
                 name: "conformance"

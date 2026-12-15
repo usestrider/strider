@@ -116,9 +116,9 @@ const proxy = (proxied: Array<string>, credentials: boolean) =>
 
 const title = (page: Page.Page) => page.evaluateInMainWorld(() => document.title)
 
-/** The title of `url` in `page`, or undefined if it didn't load. */
+/** The title of `url` in `page`, or undefined if it didn't load. A commit can precede the body the title is in. */
 const load = Effect.fnUntraced(function*(page: Page.Page, url: string) {
-  const loaded = yield* page.goto(url).pipe(Effect.exit)
+  const loaded = yield* page.goto(url, { waitUntil: "load" }).pipe(Effect.exit)
   return Exit.isFailure(loaded) ? undefined : yield* title(page)
 })
 
@@ -149,10 +149,10 @@ export const launchedDefaultContext = (
         : {}),
       ...(sampled.includes("downloads") ? { downloads: { directory: downloads } } : {}),
       ...(sampled.includes("acceptInsecureCerts") ? { acceptInsecureCerts: true } : {}),
-      // Every launched backend takes a proxy; loopback, where the sites listen, stays direct
+      // Every launched backend takes a proxy; the sites listen on 127.0.0.1, which the bypass list keeps direct
       proxy: {
         server: `http://127.0.0.1:${proxyPort}`,
-        bypass: ["bypassed.test"],
+        bypass: ["bypassed.test", "127.0.0.1"],
         ...(sampled.includes("userContexts.proxy.credentials")
           ? { credentials: { username: "proxy", password: Redacted.make("secret") } }
           : {})
@@ -208,7 +208,7 @@ export const launchedDefaultContext = (
             }
           }
           if (yield* supports("popups.opener")) {
-            yield* opened.goto(`${site.origin}/`)
+            yield* opened.goto(`${site.origin}/`, { waitUntil: "load" })
             const popup = yield* Popup.next(opened)
             yield* opened.evaluateInMainWorld((url) => {
               const link = document.createElement("a")
@@ -273,7 +273,10 @@ export const launchedDefaultContext = (
               "proxied"
             )
             assert.include(site.proxied.slice(before), "http://169.254.3.4/link-local")
-            // A bypassed host and loopback go direct: the first has no address, and the second is the site
+            // Loopback goes through the proxy unless the bypass list names it
+            assert.strictEqual(yield* load(each, "http://localhost/"), "proxied")
+            assert.include(site.proxied.slice(before), "http://localhost/")
+            // Bypassed hosts go direct: the first has no address, and the second is the site
             assert.isUndefined(yield* load(each, "http://bypassed.test/"))
             assert.strictEqual(yield* load(each, `${site.origin}/`), "hello")
           }

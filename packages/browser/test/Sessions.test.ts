@@ -7,17 +7,17 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
-import { Ledger } from "@usestrider/browser"
-import { Declaration, Reason } from "@usestrider/browser"
+import { Declaration, Ledger, Reason } from "@usestrider/browser"
 import * as McpSchema from "effect/ai/McpSchema"
 import * as Tool from "effect/ai/Tool"
 import * as Command from "effect/cli/Command"
+import * as ConfigProvider from "effect/ConfigProvider"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
-import * as Scope from "effect/Scope"
+import type * as Scope from "effect/Scope"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -350,19 +350,44 @@ describe("strider start's launch flags", () => {
         firefox: Option.none(),
         webkit: Option.none(),
         attach: Option.some("ws://localhost:9222?token=t"),
+        attachEnv: Option.none(),
         browserArgs: [],
         headed: false
       })
       assert.deepStrictEqual(browser, {
         _tag: "Attach",
         backend: "bidi",
-        endpoint: "ws://localhost:9222/session?token=t"
+        endpoint: "ws://localhost:9222/session?token=t",
+        supplied: "ws://localhost:9222?token=t"
       })
+    }))
+
+  it.effect("reads a fragment-bearing BiDi attachment from configuration after adding its session path", () =>
+    Effect.gen(function*() {
+      const parsed = yield* startFlags(["--attach", "ws://example.test#section"])
+      assert.isDefined(parsed)
+      const { browser } = yield* Daemon.browserOf(parsed!)
+      const { endpointVariable, text } = ExportTest.render({
+        name: "shop",
+        browser,
+        secrets: {},
+        state: undefined,
+        steps: []
+      })
+      assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT")
+      assert.notInclude(text, "example.test")
+      assert.match(text, /\/\/ Set .* path \/session/)
     }))
 
   it.effect("launches with the arguments and window it was given, and adds nothing when none were", () =>
     Effect.gen(function*() {
-      const none = { chromium: Option.none(), firefox: Option.none(), webkit: Option.none(), attach: Option.none() }
+      const none = {
+        chromium: Option.none(),
+        firefox: Option.none(),
+        webkit: Option.none(),
+        attach: Option.none(),
+        attachEnv: Option.none()
+      }
       const { browser } = yield* Daemon.browserOf({
         ...none,
         firefox: Option.some("/bin/firefox"),
@@ -398,7 +423,8 @@ describe("strider start's launch flags", () => {
         chromium: Option.none(),
         firefox: Option.none(),
         webkit: Option.none(),
-        attach: Option.some("ws://127.0.0.1:9222/session")
+        attach: Option.some("ws://127.0.0.1:9222/session"),
+        attachEnv: Option.none()
       }
       for (const launch of [{ browserArgs: ["--lang=fr"], headed: false }, { browserArgs: [], headed: true }]) {
         const refused = yield* Effect.flip(Daemon.browserOf({ ...attach, ...launch }))
@@ -407,6 +433,90 @@ describe("strider start's launch flags", () => {
       }
       const { browser } = yield* Daemon.browserOf({ ...attach, browserArgs: [], headed: false })
       assert.strictEqual(browser._tag, "Attach")
+    }))
+
+  /** The browser `start` finds for its flags, run with these environment variables. */
+  const browserIn = (env: Readonly<Record<string, string>>, ...argv: ReadonlyArray<string>) =>
+    Effect.gen(function*() {
+      const parsed = yield* startFlags(argv)
+      assert.isDefined(parsed)
+      return (yield* Daemon.browserOf(parsed!)).browser
+    }).pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))))
+
+  it.effect("reads --attach-env's endpoint from the variable, and never exports it", () =>
+    Effect.gen(function*() {
+      // Each would be written into the test, or not, had --attach given it
+      for (
+        const [endpoint, backend] of [
+          ["ws://browser.example/secret-path", "bidi"],
+          ["ws://browser.example", "bidi"],
+          ["ws://browser.example/devtools/browser/a", "chromium"],
+          ["wss://u:PW@browser.example/session?token=t", "bidi"]
+        ] as const
+      ) {
+        const browser = yield* browserIn({ REMOTE_BROWSER: endpoint }, "--attach-env", "REMOTE_BROWSER")
+        assert.strictEqual(browser._tag, "Attach")
+        assert.strictEqual(browser.backend, backend)
+        if (browser._tag === "Attach") {
+          assert.strictEqual(browser.endpoint, endpoint === "ws://browser.example" ? `${endpoint}/session` : endpoint)
+          assert.strictEqual(browser.variable, "REMOTE_BROWSER")
+        }
+        const { endpointVariable, text } = ExportTest.render({
+          name: "shop",
+          browser,
+          secrets: {},
+          state: undefined,
+          steps: []
+        })
+        assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT")
+        assert.include(text, `Config.Redacted("BROWSER_WS_ENDPOINT")`)
+        assert.notInclude(text, "browser.example")
+        assert.notInclude(text, "secret-path")
+      }
+    }))
+
+  it.effect("refuses --attach-env with another browser, with launch flags, or with no endpoint in the variable", () =>
+    Effect.gen(function*() {
+      const env = { REMOTE_BROWSER: "ws://u:PW@browser.example/session", EMPTY: "" }
+      const refuse = Effect.fnUntraced(function*(...argv: ReadonlyArray<string>) {
+        const refused = yield* Effect.flip(browserIn(env, ...argv))
+        assert.strictEqual(refused._tag, "CommandFailed")
+        if (refused._tag !== "CommandFailed") return ""
+        assert.strictEqual(refused.error, "InvalidInput")
+        assert.notInclude(refused.message, "PW")
+        return refused.message
+      })
+      const attach = ["--attach-env", "REMOTE_BROWSER"]
+      for (
+        const other of [
+          ["--attach", "ws://127.0.0.1:9222/session"],
+          ["--chromium", "/bin/chromium"],
+          ["--firefox", "/bin/firefox"],
+          ["--webkit", "/bin/MiniBrowser"]
+        ]
+      ) {
+        assert.match(yield* refuse(...attach, ...other), /exactly one of .*--attach-env/)
+      }
+      for (const launch of ["--headed", "--browser-arg=--lang=fr"]) {
+        assert.match(yield* refuse(...attach, launch), /--headed .*--attach-env/)
+      }
+      for (const name of ["MISSING", "EMPTY"]) {
+        assert.strictEqual(yield* refuse("--attach-env", name), `--attach-env ${name}: ${name} isn't set, or is empty`)
+      }
+      // The endpoint itself, given where its variable's name belongs, isn't repeated
+      assert.include(yield* refuse("--attach-env", env.REMOTE_BROWSER), "takes the name of an environment variable")
+    }))
+
+  it.effect("forwards --attach-env's variable through MCP, not its endpoint", () =>
+    Effect.gen(function*() {
+      const plan = yield* Mcp.parse(["mcp", "--start", "--attach-env", "REMOTE_BROWSER"], 7, {
+        REMOTE_BROWSER: "ws://browser.example/session"
+      }).pipe(Effect.provide(NodeServices.layer))
+      assert.deepStrictEqual(plan, {
+        _tag: "Start",
+        session: "mcp-7",
+        start: ["start", "--name", "mcp-7", "--attach-env", "REMOTE_BROWSER", "--owner-pid", "7"]
+      })
     }))
 })
 
@@ -469,6 +579,93 @@ describe("strider export test", () => {
       steps: []
     })
     assert.include(text, "NodeSocket.layerWebSocketConstructor")
+  })
+  const attached = (
+    backend: "chromium" | "bidi" | "webkit",
+    endpoint: string,
+    secrets: Readonly<Record<string, string>> = {}
+  ) =>
+    ExportTest.render({
+      name: "remote",
+      browser: { _tag: "Attach", backend, endpoint },
+      secrets,
+      state: undefined,
+      steps: []
+    })
+  const attaches = {
+    chromium: "Chromium.layerConnect",
+    bidi: "Bidi.layerConnect",
+    webkit: "WebKit.layerAttach"
+  } as const
+  for (const backend of ["chromium", "bidi", "webkit"] as const) {
+    it(`reads a ${backend} endpoint that carries a credential from configuration`, () => {
+      const { endpointVariable, text } = attached(backend, "wss://u:PW@h.example/session?token=SECRET")
+      assert.notInclude(text, "PW")
+      assert.notInclude(text, "SECRET")
+      assert.notInclude(text, "h.example")
+      assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT")
+      assert.match(text, /\/\/ Set BROWSER_WS_ENDPOINT to .*\nconst browser = /)
+      assert.include(text, `import { Config, Effect, Layer, Redacted } from "effect"`)
+      assert.include(
+        text,
+        `const browser = Layer.unwrap(Effect.gen(function*() {
+  const endpoint = yield* Config.Redacted("BROWSER_WS_ENDPOINT")
+  return ${attaches[backend]}(Redacted.value(endpoint))
+})).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor)))`
+      )
+    })
+    it(`writes a ${backend} endpoint without a credential as it was given`, () => {
+      const { endpointVariable, text } = attached(backend, "ws://127.0.0.1:9222/session")
+      assert.isUndefined(endpointVariable)
+      assert.include(
+        text,
+        `\n\nconst browser = ${
+          attaches[backend]
+        }("ws://127.0.0.1:9222/session").pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor)))`
+      )
+      assert.include(text, `import { Effect, Layer } from "effect"`)
+    })
+  }
+  it("takes any part of an endpoint but its origin and path for a credential, and one it can't read", () => {
+    for (
+      const endpoint of [
+        "wss://u:SECRET@h.example/session",
+        "wss://SECRET@h.example/session",
+        "wss://:SECRET@h.example/session",
+        "wss://h.example/session?token=SECRET",
+        "wss://h.example/session?SECRET",
+        "wss://h.example/session#SECRET",
+        // Parsed, its scheme is `u:` and the password is in its path
+        "u:SECRET@h.example",
+        "wss://u:SECRET@h.example:port/session"
+      ]
+    ) {
+      const { endpointVariable, text } = attached("bidi", endpoint)
+      assert.notInclude(text, "SECRET", endpoint)
+      assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT", endpoint)
+    }
+  })
+  for (const endpoint of ["ws://example.test/session?", "ws://example.test/session#", "ws:example.test/session"]) {
+    it(`reads ${endpoint} from configuration even when URL parsing normalizes its spelling`, () => {
+      const { endpointVariable, text } = attached("bidi", endpoint)
+      assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT")
+      assert.notInclude(text, "example.test")
+    })
+  }
+  // The session adds /session to a BiDi endpoint without a path, which Bidi.layerConnect doesn't
+  it("says a BiDi endpoint read from configuration needs the path the session connected to", () => {
+    assert.match(attached("bidi", "ws://h.example/session?token=SECRET").text, /\/\/ Set .* path \/session/)
+    assert.notMatch(attached("bidi", "ws://h.example/other?token=SECRET").text, /path \/session/)
+    assert.notMatch(attached("chromium", "ws://h.example/session?token=SECRET").text, /path \/session/)
+  })
+  it("reads the endpoint from a variable none of the session's secrets is read from", () => {
+    const { endpointVariable, text } = attached("chromium", "wss://h.example/?token=SECRET", {
+      password: "BROWSER_WS_ENDPOINT",
+      other: "BROWSER_WS_ENDPOINT_2"
+    })
+    assert.strictEqual(endpointVariable, "BROWSER_WS_ENDPOINT_3")
+    assert.include(text, `Config.Redacted("BROWSER_WS_ENDPOINT_3")`)
+    assert.notInclude(text, `"BROWSER_WS_ENDPOINT"`)
   })
   const tool = <K extends Tools.ToolName>(name: K, params: Tools.Params<K>, result?: string): ExportTest.Step => {
     const call: Tools.Call = Tools.call(name, params)
@@ -869,7 +1066,7 @@ describe("strider export test", () => {
         ...origin,
         steps: [{ _tag: "NewPage", page: "main", url: "https://shop.example.com" }]
       }).text
-    const context = `        const context = yield* Browser.newContext({ focus: "emulated" })\n`
+    const context = `        const context = yield* Browser.newContext()\n`
     assert.include(
       exported({ fork: "login" }),
       `      Effect.scoped(Effect.gen(function*() {\n        // The session started from session login's state (start --fork), which no file holds: this test's context starts empty\n${context}`
