@@ -13,8 +13,7 @@
 const parses = (body: string): boolean => {
   try {
     // Compiles the body without calling it
-    new Function(body)
-    return true
+    return typeof new Function(body) === "function"
   } catch {
     return false
   }

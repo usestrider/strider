@@ -251,3 +251,21 @@ it("does not export from an outer scope that fails after the binding has returne
   )
   assert.equal(exports, 0)
 })
+
+it("passes the script body opt-in to failure traces", async (context) => {
+  const record = vi.mocked(Trace.record)
+  record.mockClear()
+  record.mockReturnValue(Effect.succeed({
+    remove: Effect.void,
+    exportTrace: () => Effect.succeed("trace.zip" as never)
+  }))
+  const backend = Layer.succeed(Browser.Browser, { newContext: () => Effect.succeed({}) } as never)
+  const trace = { directory: ".data/traces", includeScriptBodies: true }
+  await Effect.runPromise(
+    Effect.scoped(Browser.newContext()).pipe(
+      VitestBrowser.withTest(context),
+      Effect.provide(VitestBrowser.layer(backend, { trace }))
+    )
+  )
+  assert.strictEqual(record.mock.calls[0]?.[1]?.includeScriptBodies, true)
+})
