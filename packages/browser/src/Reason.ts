@@ -145,7 +145,8 @@ export class Unsupported extends Schema.Error<Unsupported>("@usestrider/browser/
  * **Details**
  *
  * `method` is the protocol command, such as `Input.dispatchMouseEvent`. A failure the browser reported carries
- * its `ProtocolError` as `cause`, with the browser's own code and message.
+ * its `ProtocolError` as `cause`, with the browser's own code and message. `file` is the path of a finished file
+ * the failure left somewhere other than where it was asked for, such as a video that couldn't be moved to its `path`.
  *
  * **Example** (Logging the browser's own message)
  *
@@ -179,10 +180,12 @@ export class BackendFailure extends Schema.Error<BackendFailure>("@usestrider/br
   kind: Schema.Literals(["Rejected", "IncompatibleResponse"]),
   method: Schema.String,
   hint: Schema.String,
+  file: Schema.optional(Schema.String),
   cause: Schema.optional(Schema.Defect())
 }) {
   override get message(): string {
-    return `${this.method}: ${this.kind} (${this.hint})`
+    const left = this.file === undefined ? "" : `; the file stays at ${this.file}`
+    return `${this.method}: ${this.kind} (${this.hint}${left})`
   }
 }
 

@@ -250,6 +250,9 @@ describe("strider mcp", () => {
             "5 minutes",
             "--capture",
             "strict",
+            "--ffmpeg",
+            "/bin/ffmpeg",
+            "--allow-video",
             "--secret",
             "pw=PW"
           ],
@@ -268,6 +271,9 @@ describe("strider mcp", () => {
             "5 minutes",
             "--capture",
             "strict",
+            "--ffmpeg",
+            "/bin/ffmpeg",
+            "--allow-video",
             "--secret",
             "pw=PW",
             "--owner-pid",
@@ -1323,6 +1329,16 @@ describe("strider export test's recorder", () => {
     recorder.end(running)
     recorder.popup({ id: "D", name: "p3", opener: "A", openerName: "shop" })
     assert.deepStrictEqual(recorder.steps, [{ _tag: "Segment", file: "pay.ts", pages: ["p1", "p2", "p3"] }])
+  })
+})
+
+describe("CLI artifact names", () => {
+  it("keeps every page name in one file of the artifacts directory", () => {
+    assert.strictEqual(Daemon.artifactName("shop", 1, "png"), "shop-1.png")
+    assert.strictEqual(Daemon.artifactName("checkout/receipt", 2, "webm"), "checkout-receipt-2.webm")
+    assert.strictEqual(Daemon.artifactName("../..\\a\0b", 3, "webm"), "..-..-a-b-3.webm")
+    assert.strictEqual(Daemon.artifactName("..", 4, "webm"), "..-4.webm")
+    assert.isAtMost(Buffer.byteLength(Daemon.artifactName("🎬".repeat(300), 12345, "webm")), 255)
   })
 })
 
