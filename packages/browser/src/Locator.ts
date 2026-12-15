@@ -1993,6 +1993,12 @@ export interface Locator extends ReadonlyLocator {
    * It's `fill("")`: the contents are selected and deleted with a key, or a value that isn't typed is set to empty.
    * Its focusing step runs as a user gesture, and it fails as `fill` does when the element doesn't keep the focus.
    *
+   * **Gotchas**
+   *
+   * The deletion fires `input` while Delete is still down. When an `input` handler closes the page, `clear` completes
+   * on Chromium, and fails with `TargetGone` on Firefox and stock WebKit, where the page goes before the key's
+   * release, though the contents were deleted.
+   *
    * **Example** (Removing a coupon code)
    *
    * ```ts import.meta.vitest
