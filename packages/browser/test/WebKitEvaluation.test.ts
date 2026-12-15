@@ -162,6 +162,42 @@ describe("WebKit evaluation retirement", () => {
       }
     }))
 
+  it.effect("keeps the command timeout when a page its script closed never answers", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      const browser = yield* makeBrowser
+      const replyClock = yield* Effect.service(Clock.Clock)
+      const client = yield* ProtocolClient.make(browser.transport, WebKitWire.wire, { replyClock })
+      Object.assign(f.realm, { session: client.root })
+      const running = yield* f.run.pipe(Protocol.withCommandTimeout("100 millis"), Effect.flip, Effect.forkChild)
+      yield* browser.next
+      Kit.removeRealm(f.buffer, f.realm, new Target.PageClosed({ by: "script" }), () => {})
+      yield* f.buffer.flush
+      assert.isUndefined(running.pollUnsafe())
+      yield* TestClock.adjust("100 millis")
+      const failure = yield* Fiber.join(running)
+      assert.strictEqual(failure.reason._tag, "Protocol")
+      if (failure.reason._tag === "Protocol") assert.strictEqual(failure.reason.error.reason._tag, "NoReply")
+    }).pipe(Effect.scoped))
+
+  it.live("ends a pending call that returns a handle when its page's script closes the page", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      const fiber = yield* Evaluation.evaluate(f.state, f.id, {
+        functionDeclaration: "() => document",
+        arguments: [],
+        result: "handle",
+        awaitPromise: true,
+        userActivation: false
+      }).pipe(Effect.flip, Effect.forkChild)
+      yield* Deferred.await(f.sent)
+      Kit.removeRealm(f.buffer, f.realm, new Target.PageClosed({ by: "script" }), () => {})
+      yield* f.buffer.flush
+      const failure = yield* Fiber.join(fiber)
+      assert.strictEqual(failure.reason._tag, "Gone")
+      assert.strictEqual(f.interrupted(), 1)
+    }).pipe(Effect.scoped, Effect.timeout("1 second")))
+
   it.live("ends a pending caller evaluation on page closure without dispatching it again", () =>
     Effect.gen(function*() {
       const f = yield* fixture()

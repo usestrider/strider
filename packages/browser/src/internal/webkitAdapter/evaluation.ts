@@ -211,16 +211,21 @@ const madeIn = (state: State, realm: RealmEntry) => (error: Protocol.ProtocolErr
     ? Kit.realmGone(realm, closingOf(state, realm))
     : Kit.realmFailure(realm, closingOf(state, realm))(error)
 
-/** Observe the captured realm through acquisition and result processing, including an already-ended realm. */
-const inRealm = <A, E, R>(state: State, realm: RealmEntry, work: Effect.Effect<A, E, R>) => {
-  const gone = () => Kit.realmGone(realm, closingOf(state, realm))
-  const check = Effect.suspend(() => realm.ended ? Effect.fail(gone()) : Effect.void)
-  return check.pipe(
+/**
+ * Observe the captured realm through acquisition and result processing, including an already-ended realm, in which
+ * nothing is sent. With `outlivesPage`, for work whose result needs nothing more of the realm, a result stands though
+ * the page closed before it was read, as when the call's own input closed the page. While the page's script closed it,
+ * the work is waited for: its reply, its session's end, or its command's deadline settles it.
+ */
+const inRealm = <A, E, R>(state: State, realm: RealmEntry, work: Effect.Effect<A, E, R>, outlivesPage = false) => {
+  const gone = Effect.suspend(() => Effect.fail(Kit.realmGone(realm, closingOf(state, realm))))
+  const pageClosed = () => outlivesPage && realm.endedWith?._tag === "PageClosed" ? realm.endedWith : undefined
+  return Effect.suspend(() => realm.ended ? gone : Effect.void).pipe(
     Effect.andThen(work),
-    Effect.tap(() => check),
+    Effect.tap(() => realm.ended && pageClosed() === undefined ? gone : Effect.void),
     Effect.raceFirst(
       state.buffer.waitFor(() => realm.ended ? true : undefined).pipe(
-        Effect.andThen(Effect.fail(gone()))
+        Effect.flatMap(() => pageClosed()?.by === "script" ? Effect.never : gone)
       )
     )
   )
@@ -378,6 +383,8 @@ export const evaluate = Effect.fnUntraced(function*(
 ) {
   const realm = yield* realmOf(state, id)
   yield* initialized(realm.target.page)
+  // A handle goes with its realm, so a call that returns one ends with the realm however it ended
+  const byValue = call.result !== "handle"
   return yield* inRealm(
     state,
     realm,
@@ -387,8 +394,8 @@ export const evaluate = Effect.fnUntraced(function*(
         ? yield* Cache.get(state.anchors, anchorKey(id, call.group))
         : undefined
       const realmGone = Kit.realmFailure(realm, closingOf(state, realm))
-      const on = <M extends string, P, A>(command: Protocol.Command<M, P, A>) =>
-        inRealm(state, realm, Protocol.on(command, realm.session).pipe(Effect.mapError(realmGone)))
+      const on = <M extends string, P, A>(command: Protocol.Command<M, P, A>, outlivesPage = false) =>
+        inRealm(state, realm, Protocol.on(command, realm.session).pipe(Effect.mapError(realmGone)), outlivesPage)
       // A node crosses as its binding: stock WebKit has one world, the page's, whose object the binding already is,
       // and its `DOM.resolveNode` takes only a node id (QUIRKS.md, Q229)
       const handle = (handle: Adapter.HandleId): Runtime.CallArgument | undefined => {
@@ -431,7 +438,7 @@ export const evaluate = Effect.fnUntraced(function*(
           awaitPromise: call.awaitPromise,
           returnByValue: false,
           emulateUserGesture: call.userActivation
-        }).pipe(on)
+        }).pipe((command) => on(command, byValue))
       const reply = yield* (parts === undefined
         ? send(undefined)
         : withStaged(state, realm, helper, parts, "unbounded", send))
@@ -519,7 +526,8 @@ export const evaluate = Effect.fnUntraced(function*(
           return objectId === undefined ? undefined : { document: document.id, binding: objectId }
         })
       } satisfies Adapter.RemoteResult
-    })
+    }),
+    byValue
   )
 })
 
