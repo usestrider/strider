@@ -253,7 +253,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.goto(url)
-            // Chromium attaches a noopener popup once its document has loaded, so no load event follows
+            // Chromium attaches a noopener popup once its document has loaded, and replays the load event it missed
             for (const name of ["Blank", "Empty", "Unlinked"]) {
               const popups = yield* Popup.next(page)
               yield* page.activate
