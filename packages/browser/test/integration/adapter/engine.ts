@@ -401,6 +401,43 @@ export const engine = (backend: Backend) =>
             assert.deepStrictEqual({ afterRole, afterViewport }, { afterRole: released, afterViewport: released })
           }), timeout)
 
+        it.effect("releases an ordinary round when registering a page listener throws", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              "<title>Waiting</title>",
+              `() => {
+                (${trackCooperativeResources})()
+                const add = globalThis.addEventListener
+                const listeners = Object.create(null)
+                globalThis.addEventListener = (type, listener, options) => {
+                  (listeners[type] ??= new Set()).add(listener)
+                  add(type, listener, options)
+                }
+              }`
+            )
+            const result = yield* call(
+              `async () => {
+                // The installed engine still has Set. The page's registration wrapper reads its own global.
+                Object.defineProperty(globalThis, "Set", { value: undefined, configurable: true })
+                const request = { op: "expect", steps: [], cap: 100,
+                  expectation: { _tag: "Title", expected: { _tag: "String", value: "Ready", exact: true } } }
+                let outcome
+                try { outcome = JSON.parse(await (${Engine.run})(JSON.stringify(request))).passed }
+                catch (error) { outcome = String(error) }
+                const left = Object.values(globalThis.engineTestResources).map((set) => set.size)
+                return JSON.stringify({ outcome, left })
+              }`,
+              []
+            )
+            assert(result._tag === "Value" && result.value.type === "string", JSON.stringify(result))
+            const { outcome, left } = JSON.parse(result.value.value)
+            if (outcome !== false) {
+              assert.include(outcome, "Set")
+            }
+            assert.deepStrictEqual(left, [0, 0, 0, 0])
+          }), timeout)
+
         it.effect("stops Web Animations started by chained finish handlers during a capture", () =>
           Effect.gen(function*() {
             const { call, send } = yield* open(backend, "<div id=\"box\"></div>")
