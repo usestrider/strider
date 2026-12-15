@@ -2062,6 +2062,30 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         )
       }
 
+      it.effect(
+        "ends a cross-site frame's dedicated worker when the frame is removed",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const started = yield* BrowserWorker.next(page)
+              const ran = yield* ConsoleMessage.next(page.context, { text: "from the worker" })
+              const inner = fixtureUrl(served.crossSite, "<script>window.worker = new Worker('/worker.js')</script>")
+              yield* page.goto(fixtureUrl(served.origin, `<iframe id="inner" src="${inner}"></iframe>`))
+              const worker = yield* started
+              yield* ran
+              yield* page.evaluateInMainWorld(() => document.getElementById("inner")!.remove())
+              const reason = yield* worker.closed.pipe(Effect.timeoutOption("3 seconds"))
+              assert.deepStrictEqual(
+                { listed: (yield* page.workers).length, closed: Option.isSome(reason) },
+                { listed: 0, closed: true }
+              )
+            }))
+          }),
+        timeout
+      )
+
       it.effect("keeps the new document's worker through same-document navigation", () =>
         Effect.gen(function*() {
           const served = yield* site
