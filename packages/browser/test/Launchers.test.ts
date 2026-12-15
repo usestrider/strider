@@ -856,6 +856,30 @@ describe("Chromium launcher", () => {
         })
     )
 
+    for (
+      const { group, moved, title } of [
+        { title: "the process it traces has left the browser's group", moved: 9000101, group: 9000300 },
+        { title: "it has entered the browser's group", moved: 9000201, group: 9000100 }
+      ] as const
+    ) {
+      it.effect.runIf(process.platform === "linux")(
+        `leaves a tracer alone when ${title} since it was found`,
+        () =>
+          Effect.gen(function*() {
+            const processes = {
+              9000101: { group: 9000100, tracer: 9000201, exe: "/opt/chromium/chrome", start: 1 },
+              9000201: { group: 9000201, tracer: 0, exe: handler, start: 1 }
+            }
+            const { reads, signaled } = yield* closeOver(processes, (_signaled, checks) => checks >= 5, (path) => {
+              // The pids, the start times, and the tracer are as they were
+              if (path === "/proc/9000201/exe") processes[moved].group = group
+            })
+            assert.include(reads, "/proc/9000201/exe")
+            assert.deepStrictEqual(signaled, [])
+          })
+      )
+    }
+
     it.effect.runIf(process.platform === "linux")(
       "leaves a tracer alone when its own group can't be read",
       () =>
