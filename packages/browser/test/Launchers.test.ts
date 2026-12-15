@@ -682,7 +682,9 @@ describe("Chromium launcher", () => {
     // to a process and how often the group was checked, says it is empty
     const closeOver = Effect.fnUntraced(function*(
       processes: Readonly<Record<number, { readonly group: number; readonly tracer: number; readonly exe: string }>>,
-      empties: (signaled: ReadonlyArray<number>, checks: number) => boolean
+      empties: (signaled: ReadonlyArray<number>, checks: number) => boolean,
+      beforeRead?: (path: string) => void,
+      listed = Object.keys(processes)
     ) {
       const pid = 9000100
       const signaled: Array<number> = []
@@ -703,13 +705,14 @@ describe("Chromium launcher", () => {
       })
       const processOf = (file: string) => {
         reads.push(file)
+        beforeRead?.(file)
         return processes[Number(file.split("/")[2])]!
       }
       const fs = FileSystem.makeNoop({
         readDirectory: (path) =>
           Effect.sync(() => {
             reads.push(path)
-            return [...Object.keys(processes), "self", "stat"]
+            return [...listed, "self", "stat"]
           }),
         readFileString: (path) =>
           Effect.sync(() => {
@@ -763,6 +766,43 @@ describe("Chromium launcher", () => {
             9000302: { group: 9000300, tracer: 9000301, exe: "/opt/chromium/chrome" }
           }, (signaled) => signaled.length >= 2)
           assert.deepStrictEqual(signaled, [9000201, 9000202])
+        })
+    )
+
+    it.effect.runIf(process.platform === "linux")(
+      "leaves a handler alone when the original tracer PID is reused",
+      () =>
+        Effect.gen(function*() {
+          const renderer = { group: 9000100, tracer: 9000201, exe: "/opt/chromium/chrome" }
+          const { signaled } = yield* closeOver(
+            {
+              9000101: renderer,
+              9000201: { group: 9000201, tracer: 0, exe: handler }
+            },
+            (_signaled, checks) => checks >= 5,
+            (path) => {
+              // The original tracer has exited. Another browser's handler has taken its PID and runs the same executable.
+              if (path === "/proc/9000201/exe") renderer.tracer = 0
+            }
+          )
+          assert.deepStrictEqual(signaled, [])
+        })
+    )
+
+    it.effect.runIf(process.platform === "linux")(
+      "checks the group of a tracer missing from the directory listing",
+      () =>
+        Effect.gen(function*() {
+          const { signaled } = yield* closeOver(
+            {
+              9000101: { group: 9000100, tracer: 9000102, exe: "/opt/chromium/chrome" },
+              9000102: { group: 9000100, tracer: 0, exe: handler }
+            },
+            (_signaled, checks) => checks >= 5,
+            undefined,
+            ["9000101"]
+          )
+          assert.deepStrictEqual(signaled, [])
         })
     )
 
