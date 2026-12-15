@@ -196,15 +196,17 @@ const trackCooperativeResources = `() => {
   const { observe, disconnect } = MutationObserver.prototype
   MutationObserver.prototype.observe = function(...args) { resources.observers.add(this); return observe.apply(this, args) }
   MutationObserver.prototype.disconnect = function() { resources.observers.delete(this); return disconnect.call(this) }
-  const add = globalThis.addEventListener.bind(globalThis)
-  const remove = globalThis.removeEventListener.bind(globalThis)
-  globalThis.addEventListener = (type, callback, options) => {
+  // The prototype's, which the engine takes as it installs, not the window's own. Firefox's isolated worlds ignore a
+  // second replacement, so a case that needs registration to fail names the types in engineTestRefusedTypes
+  const { addEventListener: add, removeEventListener: remove } = EventTarget.prototype
+  EventTarget.prototype.addEventListener = function(type, callback, options) {
+    if (globalThis.engineTestRefusedTypes?.includes(type)) throw new Error("No listener for " + type)
     resources.listeners.add(callback)
-    add(type, callback, options)
+    add.call(this ?? globalThis, type, callback, options)
   }
-  globalThis.removeEventListener = (type, callback, options) => {
+  EventTarget.prototype.removeEventListener = function(type, callback, options) {
     resources.listeners.delete(callback)
-    remove(type, callback, options)
+    remove.call(this ?? globalThis, type, callback, options)
   }
   Object.defineProperty(globalThis, Symbol.for("@usestrider/browser/clock/real"), {
     value: {
@@ -399,6 +401,46 @@ export const engine = (backend: Backend) =>
             }
             const released = { timers: 0, frames: 0, observers: 0, listeners: 0 }
             assert.deepStrictEqual({ afterRole, afterViewport }, { afterRole: released, afterViewport: released })
+          }), timeout)
+
+        it.effect("releases what a round, a watch or a cooperative wait started when its setup throws partway", () =>
+          Effect.gen(function*() {
+            // The last listener each one adds fails
+            const { call } = yield* open(
+              backend,
+              "<title>Waiting</title>",
+              `() => {
+                (${trackCooperativeResources})()
+                globalThis.engineTestRefusedTypes = ["focusout", "readystatechange"]
+              }`
+            )
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              const run = (request) => (${Engine.run})(JSON.stringify(request))
+              const request = { op: "expect", steps: [], cap: 2000,
+                expectation: { _tag: "Title", expected: { _tag: "String", value: "Ready", exact: true } } }
+              const observed = {}
+              const record = async (name, start) => {
+                let outcome
+                try { outcome = JSON.stringify(await start()) } catch (error) { outcome = String(error) }
+                const left = Object.values(globalThis.engineTestResources).map((set) => set.size)
+                observed[name] = { outcome, left }
+              }
+              await record("round", () => run(request))
+              await record("watch", () => run({ op: "change", token: null, next: "watch", signals: "all", cap: 2000 }))
+              await record("cooperative", async () => {
+                const first = await command({ command: "start", budget: 2000, request: { ...request,
+                  expectation: { _tag: "URL", expected: { _tag: "String", value: "absent", exact: true } } } })
+                return await command({ command: "resume", token: first.token, left: 2000, decision: "continue" })
+              })
+              return JSON.stringify(observed)
+            `
+            )
+            for (const name of ["round", "watch", "cooperative"]) {
+              assert.include(result[name].outcome, "No listener for", name)
+              assert.deepStrictEqual(result[name].left, [0, 0, 0, 0], name)
+            }
           }), timeout)
 
         it.effect("releases an ordinary round when registering a page listener throws", () =>
