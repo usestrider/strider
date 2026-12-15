@@ -2526,6 +2526,53 @@ export const contents = (
           )
         }).pipe(Effect.scoped), timeout)
 
+      it.effect("keeps the user's frames when reading a returned object's then getter throws", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const evaluate = yield* evaluator(page)
+          const fn = new Function(
+            "return () => { return { get then() { return settle() } }; function settle() { throw new Error('boom') } }"
+          )() as () => never
+          const reason = (reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError).reason
+          assert.strictEqual(reason._tag, "EvaluationThrown")
+          if (reason._tag === "EvaluationThrown") {
+            const lines = Option.getOrThrow(reason.exception.stack).split("\n")
+            assert.include(lines[1], "at settle")
+            assert.include(lines[2], "then")
+            // Stock WebKit also reports the native promise resolver that read the getter.
+            assert.deepStrictEqual(
+              lines.slice(3).filter((line) =>
+                line !== "    at resolve"
+              ),
+              []
+            )
+          }
+        }).pipe(Effect.scoped), timeout)
+
+      it.effect("keeps punctuation in a throwing method's stack frame name", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const evaluate = yield* evaluator(page)
+          const names = ["load*file", "load@file"]
+          const frames = yield* Effect.forEach(names, (name) =>
+            Effect.gen(function*() {
+              const fn = new Function(
+                `return () => ({ "${name}"() { throw new Error("boom") } })["${name}"]()`
+              )() as () => never
+              const reason = (reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError).reason
+              assert.strictEqual(reason._tag, "EvaluationThrown")
+              return reason._tag === "EvaluationThrown"
+                ? Option.getOrThrow(reason.exception.stack).split("\n")[1]
+                : undefined
+            }))
+          assert.deepStrictEqual(
+            frames.map((frame) =>
+              frame?.trim().replace(/^at (?:Object\.)?/, "").split(" (")[0]
+            ),
+            names
+          )
+        }).pipe(Effect.scoped), timeout)
+
       it.effect("gives the frames of an Error a function the evaluation awaits throws", () =>
         Effect.gen(function*() {
           const page = yield* SharedContext.newPage
