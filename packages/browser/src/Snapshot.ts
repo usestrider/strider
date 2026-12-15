@@ -16,10 +16,18 @@
  * wrapper with neither still gives its children to its parent. `snapshot({ sources: "aria" })` gives every such
  * element's children to its parent.
  *
+ * Text that sits together in a node, with `::before` and `::after` content, is one `text` node. Where an element
+ * gives its text to its parent, it is separated from its neighbours' as in an accessible name: an element with a box
+ * of its own that isn't `display: inline`, and `<br>`, adds a space on each side, and a `display: contents` element
+ * adds none of its own. Only rendered text is read: hidden elements add none, a closed `details` gives only its
+ * summary, and a textarea's text is its value, so its textbox has no children. A name a snapshot infers from an
+ * element's text, or from the element just before it, reads text the same way.
+ *
  * An element another names in `aria-owns` appears under its owner, after the owner's own children, and not where
  * it is in the document. When several elements name it, the first in the document owns it. An id names an element
  * in the owner's own document or shadow root. An element can't own itself or an element above it, by its parents,
- * its owners, or any mix of the two, and an owned element stays out when where it is hides it.
+ * its owners, or any mix of the two, and an owned element stays out when where it is hides it, as a closed `details`
+ * does.
  *
  * The tree is data, so it can be encoded for the CLI, an MCP result, or a trace. `ref(id)` returns a locator for a
  * node, bound to the page the snapshot came from and with that page's access.
@@ -458,9 +466,14 @@ export interface Options {
    *
    * **Details**
    *
-   * By default the tree of the document in each visible iframe is read and placed under the iframe, with refs
-   * prefixed by the frame's place in the snapshot (`f1e3`). With `false`, no frame is read: each iframe is a node
-   * with its own ref and no children, so a snapshot of the page doesn't change when an embedded page does.
+   * By default the tree of the document in each visible iframe is read and placed under the iframe. Its refs start
+   * with `f` and a number (`f1e3`), which the page gives the iframe's document the first time a snapshot includes
+   * it. The document keeps its number in later snapshots, even when other iframes are added or removed, and the
+   * page never gives that number to another document: when the iframe navigates, its new document gets a new one.
+   * If Strider has to rebuild a document's refs, which makes the old ones stale, that document gets a new number too.
+   *
+   * With `false`, no frame is read: each iframe is a node with its own ref and no children, so a snapshot of the
+   * page doesn't change when an embedded page does.
    *
    * **Example** (The page without its iframes' content)
    *

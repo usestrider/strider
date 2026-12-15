@@ -2112,6 +2112,132 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("refuses a built-in browser object by name, and a value too deep as too deep", () =>
+        Effect.gen(function*() {
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const evaluate = yield* evaluator(page)
+            const refusal = Effect.fnUntraced(function*(fn: () => unknown) {
+              const failure = reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError
+              assert.strictEqual(failure.reason._tag, "NotSerializable")
+              return failure.reason as { readonly path: string; readonly hint: string }
+            })
+            const url = yield* refusal(() => ({ url: new URL("https://example.com/") as unknown }))
+            assert.strictEqual(url.path, "result.url")
+            assert.include(url.hint, "Built-in browser objects")
+            const params = yield* refusal(() =>
+              new URLSearchParams("x=1") as unknown
+            )
+            assert.strictEqual(params.path, "result")
+            assert.include(params.hint, "Built-in browser objects")
+            const measure = yield* refusal(() => {
+              performance.mark("start")
+              performance.measure("measure", "start")
+              return performance.getEntriesByType("measure") as unknown
+            })
+            assert.strictEqual(measure.path, "result[0]")
+            assert.include(measure.hint, "Built-in browser objects")
+            const deep = yield* refusal(() => {
+              let value: unknown = { leaf: 1 }
+              for (let i = 0; i < 80; i++) {
+                value = { value }
+              }
+              return value
+            })
+            assert.include(deep.hint, "nested deeper")
+            // What a thenable settles to is refused as any other result is
+            const settled = yield* refusal(() => ({
+              // oxlint-disable-next-line unicorn/no-thenable -- tests awaiting a thenable
+              then(resolve: (value: unknown) => void) {
+                resolve({ url: new URL("https://example.com/") })
+              }
+            }))
+            assert.strictEqual(settled.path, "result.url")
+            assert.include(settled.hint, "Built-in browser objects")
+            const settledDeep = yield* refusal(() => ({
+              // oxlint-disable-next-line unicorn/no-thenable -- tests awaiting a thenable
+              then(resolve: (value: unknown) => void) {
+                let value: unknown = { leaf: 1 }
+                for (let i = 0; i < 80; i++) {
+                  value = { value }
+                }
+                resolve(value)
+              }
+            }))
+            assert.include(settledDeep.hint, "nested deeper")
+          }))
+        }), timeout)
+
+      it.effect("serializes a user event class as its data", () =>
+        Effect.gen(function*() {
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const plain = yield* page.evaluateInMainWorld(() => {
+              class UserEvents {
+                readonly count = 1
+                addEventListener() {}
+                removeEventListener() {}
+                dispatchEvent() {
+                  return true
+                }
+              }
+              return new UserEvents() as unknown
+            })
+            assert.deepStrictEqual(plain, { count: 1 })
+            const records = yield* page.evaluateInMainWorld(() => {
+              class Surface {
+                width = 640
+                height = 480
+                close() {}
+              }
+              return {
+                surface: new Surface(),
+                timing: {
+                  name: "render",
+                  entryType: "custom",
+                  startTime: 1,
+                  duration: 2,
+                  toJSON() {
+                    return {
+                      name: this.name,
+                      entryType: this.entryType,
+                      startTime: this.startTime,
+                      duration: this.duration
+                    }
+                  }
+                },
+                rect: {
+                  x: 0,
+                  y: 0,
+                  width: 10,
+                  height: 20,
+                  top: 0,
+                  right: 10,
+                  bottom: 20,
+                  left: 0,
+                  toJSON() {
+                    return {
+                      x: this.x,
+                      y: this.y,
+                      width: this.width,
+                      height: this.height,
+                      top: this.top,
+                      right: this.right,
+                      bottom: this.bottom,
+                      left: this.left
+                    }
+                  }
+                }
+              } as unknown
+            })
+            assert.deepStrictEqual(records, {
+              surface: { width: 640, height: 480 },
+              timing: { name: "render", entryType: "custom", startTime: 1, duration: 2 },
+              rect: { x: 0, y: 0, width: 10, height: 20, top: 0, right: 10, bottom: 20, left: 0 }
+            })
+          }))
+        }), timeout)
+
       it.effect("a handle inside an object argument crosses as itself", () =>
         Effect.gen(function*() {
           yield* Effect.scoped(Effect.gen(function*() {
@@ -2294,6 +2420,53 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("waits for a returned thenable that isn't a native promise", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<p>a</p>`), { waitUntil: "load" })
+            const evaluate = yield* evaluator(page)
+            assert.strictEqual(
+              yield* evaluate(() =>
+                ({
+                  // oxlint-disable-next-line unicorn/no-thenable -- tests awaiting a thenable
+                  then(resolve: (value: number) => void) {
+                    resolve(42)
+                  }
+                }) as unknown as Promise<number>
+              ),
+              42
+            )
+            // A page that replaces `Promise` with a thenable class of its own
+            yield* page.evaluateInMainWorld(() => {
+              const Native = window.Promise
+              class Thenable<T> {
+                _promise: Promise<T>
+                constructor(executor: (resolve: (value: T) => void, reject: (reason: unknown) => void) => void) {
+                  this._promise = new Native(executor)
+                }
+                // oxlint-disable-next-line unicorn/no-thenable -- tests awaiting a thenable
+                then<R>(onFulfilled: (value: T) => R, onRejected?: (reason: unknown) => R) {
+                  return this._promise.then(onFulfilled, onRejected)
+                }
+                static resolve<T>(value: T) {
+                  return new Thenable<T>((resolve) =>
+                    resolve(value)
+                  )
+                }
+              }
+              Reflect.set(window, "Promise", Thenable)
+            })
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                Promise.resolve(42)
+              ),
+              42
+            )
+          }))
+        }), timeout)
+
       it.effect("hands out handles the scope releases, which end with their realm", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -2471,9 +2644,7 @@ export const contents = (
               "function"
             )
             assert.deepStrictEqual(
-              yield* page.evaluateInMainWorld(() =>
-                (Reflect.get(window, "__counts") as () => [number, number])()
-              ),
+              yield* page.evaluateInMainWorld(() => (Reflect.get(window, "__counts") as () => [number, number])()),
               [1, 0]
             )
             const primitive = yield* page.evaluateHandleInMainWorld(() => 7)
@@ -2532,7 +2703,13 @@ export const contents = (
             const node = yield* page.evaluateHandleInMainWorld(() => document.querySelector("p"))
             assert.strictEqual(String(node), `JSHandle(${node.realm} node <p>)`)
             assert.strictEqual(String(secret), `JSHandle(${secret.realm} object)`)
-            if (yield* isolatedRefused(page.locator("#x").evaluateHandle((element) => element))) return
+            if (
+              yield* isolatedRefused(
+                page.locator("#x").evaluateHandle((element) => element)
+              )
+            ) {
+              return
+            }
             const handle = yield* page.locator("#x").evaluateHandle(
               (element, suffix: string) => ({ id: element.id + suffix, element }),
               "!"
@@ -3767,6 +3944,104 @@ export const contents = (
         timeout
       )
 
+      it.effect("keeps a frame's refs when an earlier frame is removed", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(
+              origin,
+              `<iframe id="one" title="One" src="${
+                fixtureUrl(origin, counter("One"))
+              }"></iframe><iframe id="two" title="Two" src="${fixtureUrl(origin, counter("Two"))}"></iframe>`
+            ))
+            yield* page.frame(page.locator("#one")).getByRole("heading").pipe(Expect.toHaveText("One"))
+            yield* page.frame(page.locator("#two")).getByRole("heading").pipe(Expect.toHaveText("Two"))
+            const addInTwo =
+              /- iframe "Two" \[ref=e\d+\]:\n {4}- heading "Two" \[level=1\] \[ref=\w+\]\n {4}- button "Add" \[ref=(\w+)\]/
+            const before = yield* page.snapshot()
+            const kept = addInTwo.exec(before.text)?.[1]
+            assert.isDefined(kept, before.text)
+            yield* page.evaluateInMainWorld(() => document.getElementById("one")!.remove())
+            yield* page.locator("#one").pipe(Expect.toHaveCount(0))
+            const after = yield* page.snapshot()
+            assert.strictEqual(addInTwo.exec(after.text)?.[1], kept, after.text)
+            yield* after.ref(Snapshot.RefId.make(kept!)).click()
+            yield* page.frame(page.locator("#two")).locator("#count").pipe(Expect.toHaveText("1"))
+          }))
+        }), timeout)
+
+      it.effect("a locator snapshot inside a frame keeps the page snapshot's ref", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(
+              origin,
+              `<iframe id="one" src="${fixtureUrl(origin, counter("One"))}"></iframe>`
+            ))
+            const frame = page.frame(page.locator("#one"))
+            yield* frame.getByRole("heading").pipe(Expect.toHaveText("One"))
+            const whole = yield* page.snapshot()
+            const kept = [...whole.refs].find(([, node]) => node.role.role === "button")![0]
+            const part = yield* frame.getByRole("button").snapshot()
+            assert.strictEqual(Option.getOrThrow(part.root.ref), kept, part.text)
+            yield* part.ref(kept).click()
+            yield* frame.locator("#count").pipe(Expect.toHaveText("1"))
+          }))
+        }), timeout)
+
+      it.effect("a frame owner's snapshot keeps page and child refs in their documents", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(
+              origin,
+              `<iframe id="one" src="${fixtureUrl(origin, counter("One"))}"></iframe>`
+            ))
+            const frame = page.frame(page.locator("#one"))
+            yield* frame.getByRole("heading").pipe(Expect.toHaveText("One"))
+            const whole = yield* page.snapshot()
+            const part = yield* frame.owner.snapshot()
+            const iframe = [...whole.refs].find(([, node]) => node.role.role === "iframe")![0]
+            const button = [...whole.refs].find(([, node]) => node.role.role === "button")![0]
+            assert.strictEqual(Option.getOrThrow(part.root.ref), iframe, part.text)
+            assert.isTrue(part.refs.has(button), part.text)
+            assert.strictEqual(yield* part.ref(button).readText, "Add")
+          }))
+        }), timeout)
+
+      it.effect("a frame's ref from before it navigated fails with StaleRef", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const second = fixtureUrl(origin, counter("Two"))
+            yield* page.goto(
+              fixtureUrl(origin, `<iframe id="one" title="One" src="${fixtureUrl(origin, counter("One"))}"></iframe>`)
+            )
+            const frame = page.frame(page.locator("#one"))
+            yield* frame.getByRole("heading").pipe(Expect.toHaveText("One"))
+            const addInFrame =
+              /- iframe "One" \[ref=e\d+\]:\n {4}- heading "\w+" \[level=1\] \[ref=\w+\]\n {4}- button "Add" \[ref=(\w+)\]/
+            const before = yield* page.snapshot()
+            const kept = addInFrame.exec(before.text)?.[1]
+            assert.isDefined(kept, before.text)
+            yield* page.evaluateInMainWorld((url) => {
+              ;(document.getElementById("one") as HTMLIFrameElement).src = url
+            }, second)
+            yield* frame.getByRole("heading").pipe(Expect.toHaveText("Two"))
+            const after = yield* page.snapshot()
+            const now = addInFrame.exec(after.text)?.[1]
+            assert.isDefined(now, after.text)
+            assert.notStrictEqual(now, kept, after.text)
+            const stale = yield* Effect.flip(after.ref(Snapshot.RefId.make(kept!)).click())
+            assert.strictEqual(Locator.isLocatorError(stale) ? stale.reason._tag : stale._tag, "StaleRef")
+            yield* frame.locator("#count").pipe(Expect.toHaveText("0"))
+          }))
+        }), timeout)
+
       it.effect("matches structure with toMatchAria, waiting in the page (call site 16)", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -4190,6 +4465,46 @@ export const contents = (
             const other = yield* SharedContext.newPage
             yield* other.goto(url("black"), { waitUntil: "load" })
             assert.deepStrictEqual(yield* pixel(yield* page.screenshot()), [50, 80, 220, 255])
+          }))
+        }), timeout)
+
+      it.effect("captures concurrent clips of one page, each its own", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const colors = [[200, 40, 60], [30, 170, 90], [50, 80, 220]] as const
+            // Three boxes in the viewport, and three far below it
+            const boxes = (top: number) =>
+              colors.map(([r, g, b], index) =>
+                `<div style="position:absolute;top:${top}px;left:${
+                  index * 60
+                }px;width:50px;height:50px;background:rgb(${r},${g},${b})"></div>`
+              ).join("")
+            yield* page.goto(
+              fixtureUrl(origin, `<body style="margin:0;height:4000px">${boxes(0)}${boxes(3000)}</body>`),
+              { waitUntil: "load" }
+            )
+            const pixel = (png: Uint8Array) => {
+              const pixels = pngRegion(png, { x: 4, y: 4, width: 8, height: 8 })
+              for (const value of pixels) {
+                assert.deepStrictEqual(value, pixels[0])
+              }
+              return pixels[0]
+            }
+            for (const top of [0, 3000]) {
+              const shots = yield* Effect.all(
+                colors.map((_, index) =>
+                  page.screenshot({ area: { clip: cssRect({ x: index * 60, y: top, width: 50, height: 50 }) } })
+                ),
+                { concurrency: "unbounded" }
+              )
+              assert.deepStrictEqual(
+                shots.map(pixel),
+                colors.map((color) => [...color, 255]),
+                `clips at ${top}px`
+              )
+            }
           }))
         }), timeout)
 

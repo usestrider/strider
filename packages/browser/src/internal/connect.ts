@@ -10,7 +10,8 @@
  * The headers go with the WebSocket handshake, and with Chromium's and WebKit's HTTP requests.
  *
  * An endpoint's userinfo and query can carry the credential that lets a program in, so errors show it, and any URL in
- * the message of the error beneath them, as the diagnostics preset shows a URL.
+ * the message of the error beneath them, as the diagnostics preset shows a URL. They name the variable an endpoint came
+ * from instead, when there is one (`endpointSource.ts`).
  */
 import * as Effect from "effect/Effect"
 import * as HttpClient from "effect/http/HttpClient"
@@ -25,6 +26,7 @@ import * as Browser from "../Browser.ts"
 import * as Diagnostics from "../Diagnostics.ts"
 import * as Transport from "../protocol/Transport.ts"
 import * as Reason from "../Reason.ts"
+import * as EndpointSource from "./endpointSource.ts"
 import * as EndpointUrl from "./endpointUrl.ts"
 import * as Launch from "./launch.ts"
 import * as Redaction from "./redaction.ts"
@@ -47,17 +49,27 @@ const refused = (hint: string) =>
  * doesn't parse, and names a scheme only when `//` follows it: what's before the colon in `user:password@host` isn't
  * one.
  */
-const parse = (endpoint: string, schemes: ReadonlyArray<string>, expected: string) =>
-  Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
-    const parsed = HttpUrl.fromString(endpoint)
-    if (Result.isFailure(parsed)) {
-      return invalid(expected, `${preset === "local" ? JSON.stringify(endpoint) : "the endpoint"} doesn't parse`)
-    }
-    const url = parsed.success
-    if (schemes.includes(url.protocol)) return Effect.succeed(url)
-    const scheme = preset === "local" || Redaction.hasAuthority(url) ? url.protocol : "the scheme"
-    return invalid(expected, `${scheme} isn't one of ${schemes.join(", ")}`)
-  })
+const parse = Effect.fnUntraced(function*(endpoint: string, schemes: ReadonlyArray<string>, expected: string) {
+  const preset = yield* Diagnostics.CurrentPreset
+  const variable = yield* EndpointSource.Variable
+  const parsed = HttpUrl.fromString(endpoint)
+  if (Result.isFailure(parsed)) {
+    const shown = variable !== undefined
+      ? EndpointSource.named(variable)
+      : preset === "local"
+      ? JSON.stringify(endpoint)
+      : "the endpoint"
+    return yield* invalid(expected, `${shown} doesn't parse`)
+  }
+  const url = parsed.success
+  if (schemes.includes(url.protocol)) return url
+  const scheme = variable !== undefined
+    ? `the scheme of ${EndpointSource.named(variable)}`
+    : preset === "local" || Redaction.hasAuthority(url)
+    ? url.protocol
+    : "the scheme"
+  return yield* invalid(expected, `${scheme} isn't one of ${schemes.join(", ")}`)
+})
 
 const plainHeaders = (headers: Browser.ConnectOptions["headers"]) =>
   Object.fromEntries(
@@ -85,6 +97,7 @@ export const chromiumWebSocket = (
     if (url.protocol === "ws:" || url.protocol === "wss:") return url.href
     const version = EndpointUrl.under(url, "json/version")
     const preset = yield* Diagnostics.CurrentPreset
+    const variable = yield* EndpointSource.Variable
     const answer = yield* Effect.flatMap(
       HttpClient.HttpClient,
       (client) =>
@@ -95,7 +108,13 @@ export const chromiumWebSocket = (
       Effect.flatMap((response) => response.json),
       EndpointUrl.requesting(preset),
       Effect.flatMap(Schema.decodeUnknownEffect(Version)),
-      Effect.catch((error) => refused(`${version.href} named no browser WebSocket: ${error.message}`))
+      Effect.catch((error) =>
+        refused(
+          variable === undefined
+            ? `${version.href} named no browser WebSocket: ${error.message}`
+            : `${EndpointSource.named(variable)} named no browser WebSocket${EndpointSource.detail(error)}`
+        )
+      )
     )
     return answer.webSocketDebuggerUrl
   }).pipe(Spans.operation("Chromium.resolveEndpoint", { attributes: { "browser.endpoint": endpoint } }))
@@ -116,8 +135,14 @@ export const webSocket = (
   url: string,
   options: Browser.ConnectOptions | undefined
 ): Effect.Effect<Transport.Transport, Browser.BrowserError, Scope.Scope | Socket.WebSocketConstructor> =>
-  Transport.webSocket(url, options?.headers === undefined ? {} : { headers: options.headers }).pipe(
-    Effect.catch((error) => refused(`${url}: ${error.message}`)),
+  Effect.gen(function*() {
+    const variable = yield* EndpointSource.Variable
+    return yield* Transport.webSocket(url, options?.headers === undefined ? {} : { headers: options.headers }).pipe(
+      Effect.catch((error) =>
+        refused(`${variable === undefined ? url : EndpointSource.named(variable)}: ${error.message}`)
+      )
+    )
+  }).pipe(
     Spans.operation("Browser.connect", { attributes: { "browser.endpoint": url } })
   )
 

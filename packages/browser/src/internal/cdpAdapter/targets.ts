@@ -35,7 +35,7 @@ import * as HostBridge from "./hostBridge.ts"
 import * as Input from "./input.ts"
 import { frameUrl, targetKind } from "./mapping.ts"
 import { handOver } from "./network.ts"
-import { releaseHeld } from "./responses.ts"
+import { mayMissExtraInfo, releaseHeld } from "./responses.ts"
 import {
   closingReason,
   ContextEntry,
@@ -256,6 +256,12 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   for (const [key, pending] of state.pendingAttribution) {
     if (pending.target === target) dropPending(state, key, true)
   }
+  // A preflight still waiting for the request it precedes is never reported, nor are its events
+  for (const [key, waiting] of state.awaitingInitiator) {
+    if (waiting.target !== target) continue
+    state.awaitingInitiator.delete(key)
+    state.earlyHeaders.delete(key)
+  }
   if (target.page === undefined) state.credentialsAttempted.delete(credentialsScope(target))
   else {
     // A worker or frame target ending inside a live page can no longer finish its requests, so their chains'
@@ -309,6 +315,10 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
   }
   // Nor can it say whether a held response's `ExtraInfo` or end was among what it discarded, so they go now
   releaseHeld(state, (request) => request.target.session === session)
+  // A response still to come may be promised an `ExtraInfo` that was discarded before it
+  for (const request of state.requests.values()) {
+    if (request.target.session === session) mayMissExtraInfo(state, request)
+  }
   const target = state.targets.get(session)
   if (target?.kind === "page" && target.page !== undefined) {
     state.control.sync(session, snapshot(state, target, target.page, false, false).pipe(Effect.scoped))

@@ -148,6 +148,11 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   for (const [key, pending] of state.pendingAttribution) {
     if (pending.target.page === page || pending.target === page.target) dropPending(state, key, true)
   }
+  for (const [key, waiting] of state.awaitingInitiator) {
+    if (waiting.target.page !== page && waiting.target !== page.target) continue
+    state.awaitingInitiator.delete(key)
+    state.earlyHeaders.delete(key)
+  }
   // A chain on a page that's gone carries nothing, whether or not its request reported an end
   for (const [key, carried] of state.carried) {
     if (carried.target.page === page || carried.target === page.target) state.carried.delete(key)
@@ -262,6 +267,7 @@ export const startNavigation = (
     documentHop: undefined,
     status: undefined,
     responded: false,
+    announced: false,
     failed: undefined,
     ended: false
   }
@@ -280,7 +286,8 @@ export const startNavigation = (
     navigation: navigation.id,
     navigable: frame.id,
     url: Urls.reported(url),
-    initiatedAs: type
+    initiatedAs: type,
+    sameDocument
   })
   return navigation
 }

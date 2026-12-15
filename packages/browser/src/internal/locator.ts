@@ -1029,7 +1029,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           "Locator.press",
           options,
           focusChecks,
-          { _tag: "Focus" },
+          { _tag: "Focus", recipient: true },
           (_ready, io, record) => {
             const state = this.owner.page.inputState
             const refusal = refused(state, key, layout, wanted)
@@ -1059,7 +1059,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       "Locator.pressSequentially",
       options,
       focusChecks,
-      { _tag: "Focus" },
+      { _tag: "Focus", recipient: true },
       (_ready, io, record) =>
         Effect.as(
           Effect.forEach(characters, (character, index) =>
@@ -2127,6 +2127,47 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   }
 
   /**
+   * Whether each document on the way to a frame's element has the focus on the iframe that leads to the next, outermost
+   * first: `false` when an iframe moved, so the action routes again, and `WrongElement` when another element has the
+   * focus, since input would reach it instead. With `orNothing`, a document where no element in particular has the
+   * focus passes too. One round per frame.
+   */
+  private framesFocused(
+    operation: string,
+    routed: Runtime.Routed,
+    orNothing: boolean,
+    record: Operation.Record,
+    id: Diagnostics.OperationId
+  ) {
+    return Effect.gen({ self: this }, function*() {
+      for (const hop of routed.hops) {
+        const answer = yield* Runtime.sendToDocument(this.owner.runtime, this.owner.page, hop.document, {
+          op: "frameFocus",
+          steps: hop.steps,
+          identity: hop.identity,
+          orNothing
+        }, id).pipe(
+          Effect.mapError((failure) =>
+            failure._tag === "Deadline" ? failure : this.sendFailure(operation, failure, record)
+          )
+        )
+        if (Option.isNone(answer) || answer.value._tag !== "FrameFocus" || !answer.value.held) return false
+        const active = answer.value.active
+        if (active !== null) {
+          return yield* Effect.fail(this.final(operation, {
+            _tag: "WrongElement",
+            expected: "the focus on the element",
+            element: active,
+            hint: `${active} has the focus in a document that holds the element's frame, so input would reach it ` +
+              "instead; nothing was sent"
+          }, id))
+        }
+      }
+      return true
+    })
+  }
+
+  /**
    * An action: rounds of checks in the page at each frame until they pass, then the page's
    * input permit, the checks once more with the action's part done in the page, and `perform`, which sends the
    * input once. `perform` may ask for another round, only when a guard proved the page never saw the input. In a
@@ -2352,7 +2393,24 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 inserted.value.text,
                 inserted.value.beforeInput,
                 id
-              ).pipe(Effect.mapError((failure) => this.sendFailure(operation, failure, record)))
+              ).pipe(
+                Effect.mapError((failure) => this.sendFailure(operation, failure, record)),
+                // A fill that left the focus where the text can't go would otherwise succeed with the element
+                // unchanged
+                Effect.flatMap((done) =>
+                  done ? Effect.void : Effect.fail(this.error(
+                    operation,
+                    new Reason.BackendFailure({
+                      kind: "Rejected",
+                      method: "insertText",
+                      hint: "The page's editing command inserted nothing: the focus wasn't in an editable element " +
+                        "when the text was inserted"
+                    }),
+                    id,
+                    record.dispatch
+                  ))
+                )
+              )
             }
             return owner.runtime.model.adapter.dispatchInput(
               owner.page.id,
@@ -2450,6 +2508,23 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             if (Option.isNone(again)) return "again" as const
             // A trial stops at the last check, holding the permit as the action would
             if (options?.trial === true) return { done: again.value.response }
+            // Input sent to the focused element starts at the page's top document: each document on the way to the
+            // element's must have the focus on the iframe that leads there, or, for keys, on nothing in particular
+            const response = again.value.response
+            if (
+              again.value.routed.hops.length > 0 &&
+              ((action._tag === "Focus" && action.recipient === true) ||
+                (action._tag === "Fill" && response._tag === "Ready" && response.fill !== "set"))
+            ) {
+              const focused = yield* this.framesFocused(
+                operation,
+                again.value.routed,
+                action._tag === "Focus",
+                record,
+                id
+              )
+              if (!focused) return "again" as const
+            }
             unconfirmed = sentInput
             const done = yield* perform(again.value.response, {
               send: send(again.value),

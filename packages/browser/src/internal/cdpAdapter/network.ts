@@ -22,7 +22,7 @@ import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
 import { carryIntercepts } from "./declare.ts"
 import { postData, resourceTypes } from "./mapping.ts"
-import { emitResponse, release, servedBy } from "./responses.ts"
+import { emitResponse, mayMissExtraInfo, release, servedBy } from "./responses.ts"
 import {
   credentialsScope,
   dropPending,
@@ -36,6 +36,7 @@ import {
   type RequestEntry,
   requestInitiator,
   requestKey,
+  requestOfPause,
   type State,
   streamOwner,
   type TargetEntry,
@@ -230,7 +231,17 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
   const routed = state.routeFailed.delete(requestKey(target, requestId))
   const request = state.requests.get(requestKey(target, requestId))
   dropProxyAuth(target, request, requestId)
-  if (request === undefined || Deferred.isDoneUnsafe(request.finished)) return
+  if (request === undefined) {
+    // Chromium sends no `Network.requestWillBeSent` for a navigation it blocks before sending its request, as one the
+    // page's content security policy refuses; its `Network.loadingFailed` carries the navigation's loader id, on the
+    // session of the navigation's frame. A request that was announced and has since been retired isn't one of these.
+    const navigation = state.navigations.get(requestId)
+    if (navigation !== undefined && !navigation.announced && navigation.frame.owner === target) {
+      failNavigation(state, navigation, errorText, routed)
+    }
+    return
+  }
+  if (Deferred.isDoneUnsafe(request.finished)) return
   request.frame?.page.context.requestTiming?.delete(request.hop)
   request.frame?.page.context.requestSizes?.delete(request.hop)
   // Keep the failed hop eligible for late sent headers. Earlier redirect obligations
@@ -257,7 +268,13 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
   endCommitWait(state, request)
   state.retire(requestKey(request.target, requestId))
   const navigation = request.navigation
-  if (navigation === undefined || navigation.ended || request.requestId !== navigation.loaderId) return
+  if (navigation === undefined || request.requestId !== navigation.loaderId) return
+  failNavigation(state, navigation, errorText, routed)
+}
+
+/** Ends a navigation whose document request failed, unless it has already ended. */
+const failNavigation = (state: State, navigation: NavigationEntry, errorText: string, routed: boolean) => {
+  if (navigation.ended) return
   navigation.failed = errorText
   if (navigation.status === 204 || navigation.status === 205) {
     endNavigation(state, navigation, {
@@ -311,10 +328,39 @@ export const endLeftDocument = (state: State, frame: FrameEntry, loaderId: strin
   }
 }
 
-export const register = (handlers: Kit.Handlers<Event>) =>
-  handlers
-    .on(Network.requestWillBeSent, (params, { state, target }) => {
+/**
+ * Applies, in the order they came, the events of each CORS preflight that was waiting for the request `target` just
+ * sent as `networkId`: one on the same target, or, for a dedicated worker's request, one on its page's session.
+ */
+const precededBy = (state: State, target: TargetEntry, networkId: string) => {
+  for (const [key, waiting] of state.awaitingInitiator) {
+    if (waiting.initiator !== networkId) continue
+    const named = waiting.target === target ||
+      (target.kind === "worker" && waiting.target.kind !== "worker" && waiting.target.page !== undefined &&
+        waiting.target.page === target.page)
+    if (!named) continue
+    state.awaitingInitiator.delete(key)
+    for (const apply of waiting.events) apply()
+  }
+}
+
+export const register = (handlers: Kit.Handlers<Event>) => {
+  /**
+   * Keeps an event of a CORS preflight still waiting for the request it precedes, to apply once that request comes
+   * (`precededBy`): true when it was kept. Its `ExtraInfo` waits in `earlyHeaders`, as any that comes early does.
+   */
+  const awaited = (method: string, requestId: string, params: unknown, event: Event) => {
+    if (event.target === undefined) return false
+    const waiting = event.state.awaitingInitiator.get(requestKey(event.target, requestId))
+    if (waiting === undefined) return false
+    waiting.events.push(() => handlers.apply(method, params, event))
+    return true
+  }
+  return handlers
+    .on(Network.requestWillBeSent, (params, event) => {
+      const { state, target } = event
       if (target === undefined) return
+      if (awaited(Network.requestWillBeSent.method, params.requestId, params, event)) return
       const key = requestKey(target, params.requestId)
       let request = state.requests.get(key)
       // A pause of this hop that came first, on this session or, for a dedicated worker, on its page's
@@ -329,8 +375,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
       if (request !== undefined && params.redirectResponse !== undefined) {
         // The redirect says whether `ExtraInfo` comes for the hop it ends
-        if (params.redirectHasExtraInfo === true) expectExtraInfo(state, request, ["request", "response"])
-        else noExtraInfo(state, request)
+        if (params.redirectHasExtraInfo === true) {
+          expectExtraInfo(state, request, ["request", "response"])
+          // It can say so and get none, as one served from a prefetch does, and is then given a later hop's
+          mayMissExtraInfo(state, request)
+        } else noExtraInfo(state, request)
         request.frame?.page.context.requestTiming?.get(request.hop)?.response(params.redirectResponse.timing)
         request.frame?.page.context.requestTiming?.get(request.hop)?.finish(params.timestamp)
         request.frame?.page.context.requestTiming?.delete(request.hop)
@@ -355,8 +404,31 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         request.sentBodies[request.redirects] = sentBody(state, target, params.request)
         state.hops.set(request.hop, request)
       } else {
-        const frame = frameOf(state, params.frameId)
+        // A CORS preflight names no frame, only the request it precedes, whose frame or worker it takes: on this
+        // target, or, for a preflight on a page's session, one of its dedicated workers
+        const precedes = params.frameId === undefined && params.initiator.requestId !== undefined
+          ? requestOfPause(state, target, params.initiator.requestId)
+          : undefined
+        if (
+          precedes === undefined && params.frameId === undefined && params.initiator.type === "preflight" &&
+          params.initiator.requestId !== undefined
+        ) {
+          // Chromium's network service can report a preflight before the renderer reports the request it precedes:
+          // it waits for that request, until it comes or this target ends
+          state.awaitingInitiator.set(key, {
+            target,
+            initiator: params.initiator.requestId,
+            events: [() => handlers.apply(Network.requestWillBeSent.method, params, event)]
+          })
+          return
+        }
+        const frame = params.frameId !== undefined ? frameOf(state, params.frameId) : precedes?.frame
+        const worker = precedes === undefined
+          ? undefined
+          : precedes.worker ??
+            (precedes.target !== target && precedes.target.kind === "worker" ? precedes.target : undefined)
         const navigation = params.type === "Document" ? state.navigations.get(params.loaderId) : undefined
+        if (navigation !== undefined && params.requestId === navigation.loaderId) navigation.announced = true
         const id = pending?.attribution.request ?? state.ids.request()
         request = {
           id,
@@ -367,6 +439,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           url: params.request.url,
           frame,
           navigation,
+          worker,
           finished: Deferred.makeUnsafe(),
           servedFromCache: false,
           network: false,
@@ -427,6 +500,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.earlyHeaders.delete(key)
         for (const extra of early) assign(state, request, extra)
       }
+      precededBy(state, target, params.requestId)
     })
     .on(Network.requestWillBeSentExtraInfo, (params, { state, target }) => {
       if (target === undefined) return
@@ -442,14 +516,18 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         statusText: reasonPhrase(params.headersText)
       })
     })
-    .on(Network.requestServedFromCache, (params, { state, target }) => {
+    .on(Network.requestServedFromCache, (params, event) => {
+      const { state, target } = event
       if (target === undefined) return
+      if (awaited(Network.requestServedFromCache.method, params.requestId, params, event)) return
       const request = state.requests.get(requestKey(target, params.requestId))
       // Its response comes next, and doesn't say it came from the cache (recorded)
       if (request !== undefined) request.servedFromCache = true
     })
-    .on(Network.responseReceived, (params, { state, target }) => {
+    .on(Network.responseReceived, (params, event) => {
+      const { state, target } = event
       if (target === undefined) return
+      if (awaited(Network.responseReceived.method, params.requestId, params, event)) return
       const request = state.requests.get(requestKey(target, params.requestId))
       if (request === undefined) return
       request.network = servedBy(request, params.response) === "network" && params.response.status !== 304
@@ -472,8 +550,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       noExtraInfo(state, request)
       emitResponse(state, request, params.response)
     })
-    .on(Network.dataReceived, (params, { state, target }) => {
+    .on(Network.dataReceived, (params, event) => {
+      const { state, target } = event
       if (target === undefined) return
+      if (awaited(Network.dataReceived.method, params.requestId, params, event)) return
       const request = state.requests.get(requestKey(target, params.requestId))
       if (request !== undefined && params.data !== undefined) {
         for (const listener of request.chunks ?? []) listener(params.data)
@@ -492,8 +572,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Network.policyUpdated, (_params, { received, target }) => {
       if (target !== undefined) target.policyUpdated = received
     })
-    .on(Network.loadingFinished, (params, { state, target }) => {
+    .on(Network.loadingFinished, (params, event) => {
+      const { state, target } = event
       if (target === undefined) return
+      if (awaited(Network.loadingFinished.method, params.requestId, params, event)) return
       dropCarried(state, params.requestId)
       dropPending(state, requestKey(target, params.requestId))
       state.credentialsAttempted.get(credentialsScope(target))?.delete(params.requestId)
@@ -530,16 +612,20 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
       if (request.held !== undefined) request.held.after.push(finish)
       else finish()
-      // A document's commit waits for its response no longer than its load: an `ExtraInfo` that hasn't come by
-      // then may never come, and every fact after the commit waits with it
-      if (request.held?.place !== undefined) release(state, request)
+      // A document's response still waits for its `ExtraInfo`, which can come after this, unless it may never come
+      if (request.held?.place !== undefined && request.extraInfoUnsure === true) release(state, request)
       Deferred.doneUnsafe(request.finished, Effect.void)
       endCommitWait(state, request)
       state.retire(requestKey(request.target, params.requestId))
     })
-    .on(Network.loadingFailed, (params, { state, target }) => {
+    .on(Network.loadingFailed, (params, event) => {
+      const { state, target } = event
       if (target === undefined) return
-      fail(state, target, params.requestId, params.errorText, params.canceled ?? false)
+      if (awaited(Network.loadingFailed.method, params.requestId, params, event)) return
+      // A request the browser blocks itself, as by a content security policy or as mixed content, has an empty
+      // `errorText` and its cause in `blockedReason` (`csp`, `mixed-content`, …)
+      const errorText = params.errorText === "" ? params.blockedReason ?? "" : params.errorText
+      fail(state, target, params.requestId, errorText, params.canceled ?? false)
     })
     .on(Network.webSocketCreated, (params, { state, target }) => {
       if (target === undefined) return
@@ -596,6 +682,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         })
       })
     })
+}
 
 // ── Bodies ────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -636,16 +723,15 @@ const bodyStreamed = (state: State, request: RequestEntry) => {
  * that rejoins its parent's process does the reverse: its target detaches, and the parent's session ends the
  * request. Reads go to the session it moved to; the one it left still finds it by its old key until it ends
  * (`RequestTable`), since Chromium can report its end there, as a load the frame's removal aborted. The frame's
- * other requests stay where they are: they are its parent's, or an earlier document's.
+ * other requests stay where they are: they are its parent's, or an earlier document's. `ExtraInfo` still to come for
+ * its document requests, finished or not, may be lost between the two sessions (`mayMissExtraInfo`).
  */
 export const handOver = (state: State, frame: FrameEntry) => {
   const to = frame.owner
   for (const request of Array.from(state.requests.values())) {
-    if (
-      request.frame !== frame || request.target === to || request.resourceType !== "document" ||
-      Deferred.isDoneUnsafe(request.finished)
-    ) continue
-    state.requests.move(request, to)
+    if (request.frame !== frame || request.target === to || request.resourceType !== "document") continue
+    mayMissExtraInfo(state, request)
+    if (!Deferred.isDoneUnsafe(request.finished)) state.requests.move(request, to)
   }
 }
 

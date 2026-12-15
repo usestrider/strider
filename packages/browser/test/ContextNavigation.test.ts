@@ -25,7 +25,8 @@ const setup = Effect.fnUntraced(function*() {
       navigation: navigation as PageNavigation.Id,
       navigable: page as Target.NavigableId,
       url: url as Url.Url,
-      initiatedAs: "crossDocument"
+      initiatedAs: "crossDocument",
+      sameDocument: false
     })
     yield* fold.sink({
       _tag: "NavigationEnded",

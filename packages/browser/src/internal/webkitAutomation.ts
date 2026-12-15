@@ -56,6 +56,19 @@ import * as WebKitWire from "./webkitWire.ts"
 export const automationArguments = (executablePath: string): Option.Option<ReadonlyArray<string>> =>
   executablePath.split(/[\\/]/).at(-1) === "MiniBrowser" ? Option.some(["--automation"]) : Option.none()
 
+/**
+ * MiniBrowser's command line, which GLib parses. A `--` doesn't always end its switches: an option that needs a value
+ * takes a `--` after it as that value, as in `--user-agent --`, so arguments after one are checked too. A launch
+ * manages the profile directory, through the process's XDG directories. WebKitGTK's and WPE's MiniBrowser read
+ * `--profile-dir` only outside automation mode, which a launch always uses, so they would ignore the caller's.
+ */
+export const commandLine: Launch.CommandLine = {
+  ignoreCase: false,
+  trims: false,
+  terminator: false,
+  owned: [{ switches: ["--profile-dir"], sets: "the profile directory", option: "userDataDir" }]
+}
+
 /** A proxy stock WebKit's process can't take, as a context created with it can't have it either. */
 export const refuseProxy = (proxy: Adapter.ProxyOptions): Reason.Unsupported | undefined =>
   proxy.credentials !== undefined
@@ -696,6 +709,7 @@ export const start: (
       hint: "Its window opens where DISPLAY or WAYLAND_DISPLAY says; give it one, such as Xvfb's"
     }, "check the options")
   }
+  yield* Launch.checkArgs([{ input: "args", args: settings.args }], commandLine)
   const scope = yield* Effect.scope
   const context = yield* Effect.context<
     FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner | SocketConnector.SocketConnector
