@@ -1995,9 +1995,10 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Gotchas**
    *
-   * The deletion fires `input` while Delete is still down. When an `input` handler closes the page, `clear` completes
-   * on Chromium, and fails with `TargetGone` on Firefox and stock WebKit, where the page goes before the key's
-   * release, though the contents were deleted.
+   * In a field cleared by pressing Delete, the deletion fires `input` while the key is still down. When an `input`
+   * handler closes the page, `clear` completes on Chromium, and fails with `TargetGone` on Firefox and stock WebKit,
+   * where the page goes before the key's release, though the contents were deleted. A field whose value is set to empty
+   * directly, such as a date input, presses no key, and `clear` completes on all three.
    *
    * **Example** (Removing a coupon code)
    *

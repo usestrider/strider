@@ -9,5 +9,6 @@ ended: detached)` on Chromium, and a `fill` whose `input` handler closes the pag
 `dragTo`, `check`, `uncheck`, `fill`, `clear`, `press`, and `pressSequentially`; `selectOption`, which returns the
 values it selected, fails with `TargetGone`. An action whose page closes before the browser takes all of its input,
 such as a click whose press closes the page on Firefox and stock WebKit, fails with `TargetGone` and the page's close
-reason instead of a protocol error. So does a `clear` whose `input` handler closes the page on those two browsers,
-since the deletion fires `input` before the Delete key's release; on Chromium it completes.
+reason instead of a protocol error. So does a `clear` that presses Delete, as in a text input, when an `input`
+handler closes the page on those two browsers, since the deletion fires `input` before the key's release; on Chromium
+it completes. A `clear` that sets the value directly, as in a date input, completes on all three.

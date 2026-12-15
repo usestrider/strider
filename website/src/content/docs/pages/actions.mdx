@@ -156,9 +156,10 @@ An action sends its input at most once. If it fails after the input may have rea
 An action whose own input closes its page completes: a click on a button whose handler calls `window.close()`
 succeeds, and the page's `closed` reports the close. That holds for `click`, `dblclick`, `tap`, `hover`, `dragTo`, `check`, `uncheck`, `fill`, `clear`, `press`, and `pressSequentially`. `selectOption`,
 which returns the values it selected, fails with `TargetGone` when its page closes, as does any action whose page
-closes before the browser takes all of its input ([Errors](/docs/errors)). `clear` deletes with the Delete key, which
-fires `input` before the key's release: when an `input` handler closes the page, `clear` completes on Chromium, and
-fails with `TargetGone` on Firefox and stock WebKit, though the contents were deleted.
+closes before the browser takes all of its input ([Errors](/docs/errors)). In a field that `clear` empties by pressing
+Delete, such as a text input, `input` fires before the key's release: when an `input` handler closes the page, `clear`
+completes on Chromium, and fails with `TargetGone` on Firefox and stock WebKit, though the contents were deleted. A
+field whose value `clear` sets directly, such as a date input, presses no key, and `clear` completes on all three.
 
 Unchecking a checked native radio fails with `WrongElement` before input, including with
 `uncheck({ trial: true })`. Check another radio in the group instead. An already-unchecked native
