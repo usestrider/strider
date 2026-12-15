@@ -373,10 +373,13 @@ const readNow = (file: string) => {
  * A handler is found only as the tracer `/proc` names for a process of the group. Its own `stat` must name another
  * group, and its executable must be the crash handler's; one whose files can't be read is left alone. Any of these
  * processes can exit between two reads, and its pid go to another process, so the last step before the signal reads
- * again, without yielding, that the same process of the group is still traced by that pid, and that the pid is still
- * the process whose executable was checked, by its start time. Node can't signal a process other than by its pid, so
- * what remains is the moment between the last read and the signal: a handler that exits then, and whose pid is reused
- * at once, would pass the signal on to the process that got the pid.
+ * three files again, without yielding: the group process's `status`, which must still name that pid as its tracer,
+ * then its `stat` and the tracer's, which must each give the group and start time read before.
+ *
+ * These are separate reads, not one snapshot, and the processes run on between them. The handler can detach after the
+ * `status` is read, with both groups and start times still matching, and is then signaled though it no longer traces
+ * the process. Node can signal a process only by its pid, so a handler that exits after the last read, and whose pid
+ * is reused at once, would pass the signal on to the process that got the pid.
  */
 const endCrashHandlers = Effect.fnUntraced(function*(fs: FileSystem.FileSystem, pgid: number) {
   // A process can exit between the listing and a read

@@ -8,6 +8,6 @@ and the two then wait for each other forever. The handler runs outside the brows
 Strider sends to that group never reached it. When the group outlives the browser, Strider now ends the crash handler
 that traces one of its processes, and the close finishes at once.
 A crash dump that handler was still writing is lost. Before it signals the handler, Strider checks that the process
-runs `chrome_crashpad_handler` outside the browser's group, and, just before the signal, that it is still the same
-process and still traces the same process of that group. Other tracers, and crash handlers that trace nothing of this
-browser's, are left alone.
+runs `chrome_crashpad_handler` outside the browser's group. Just before the signal, it checks again that the handler
+traces the same process of that group, and then that each of the two has the same group and start time. These checks
+are separate, so the handler can stop tracing that process while they are made, and still be ended.
