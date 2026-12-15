@@ -470,6 +470,12 @@ export interface PageEntry {
    * gesture holding `input`, the one state the fold doesn't write (CONCEPTS.md §5).
    */
   readonly inputState: Input.State
+  /**
+   * How many navigations to a new document the page and its frames have started, ended ones included: a gesture waits
+   * for its guard's removal only until one starts after its input. One within the document, such as a `pushState` or
+   * a link to a fragment, isn't counted, since the browser still answers the removal during it.
+   */
+  readonly documentStarts: Readable<number>
   /** The numbers its snapshots prefix a frame document's refs with (`FrameRefs`). */
   readonly frameRefs: FrameRefs
   /** Where its main frame last committed a new document, among the events the fold publishes. */
