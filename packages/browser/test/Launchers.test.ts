@@ -25,7 +25,9 @@ import * as Sink from "effect/Sink"
 import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
+import NodeFs from "node:fs"
 import { readFile } from "node:fs/promises"
+import { syncBuiltinESMExports } from "node:module"
 import { relative as relativePath } from "node:path"
 import { inspect } from "node:util"
 import { vi } from "vitest"
@@ -681,7 +683,14 @@ describe("Chromium launcher", () => {
     // A browser that has exited cleanly, whose group holds `/proc`'s processes until `empties`, given each signal sent
     // to a process and how often the group was checked, says it is empty
     const closeOver = Effect.fnUntraced(function*(
-      processes: Readonly<Record<number, { readonly group: number; readonly tracer: number; readonly exe: string }>>,
+      processes: Readonly<
+        Record<number, {
+          readonly group: number
+          readonly tracer: number
+          readonly exe: string
+          readonly start?: number
+        }>
+      >,
       empties: (signaled: ReadonlyArray<number>, checks: number) => boolean,
       beforeRead?: (path: string) => void,
       listed = Object.keys(processes)
@@ -706,20 +715,38 @@ describe("Chromium launcher", () => {
       const processOf = (file: string) => {
         reads.push(file)
         beforeRead?.(file)
-        return processes[Number(file.split("/")[2])]!
+        const found = processes[Number(file.split("/")[2])]
+        if (found === undefined) throw Object.assign(new Error("no such process"), { code: "ENOENT" })
+        return found
       }
+      const textOf = (path: string) => {
+        const { group, start, tracer } = processOf(path)
+        return path.endsWith("/stat")
+          ? `1 (a) b) S 1 ${group} 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 ${start ?? 1} 0 0`
+          : `Name:\ta\nTracerPid:\t${tracer}\nUid:\t1\n`
+      }
+      const orMissing = <A>(read: () => A) =>
+        Effect.try({
+          try: read,
+          catch: () => PlatformError.systemError({ _tag: "NotFound", module: "FileSystem", method: "read" })
+        })
+      // The last reads before a signal go to `node:fs`, since they may not yield
+      const readNow = NodeFs.readFileSync
+      const readSpy = vi.spyOn(NodeFs, "readFileSync").mockImplementation(
+        ((path: string, options: "utf8") =>
+          typeof path === "string" && /^\/proc\/9000\d+\//.test(path)
+            ? textOf(path)
+            : readNow(path, options)) as typeof NodeFs.readFileSync
+      )
+      syncBuiltinESMExports()
       const fs = FileSystem.makeNoop({
         readDirectory: (path) =>
           Effect.sync(() => {
             reads.push(path)
             return [...listed, "self", "stat"]
           }),
-        readFileString: (path) =>
-          Effect.sync(() => {
-            const { group, tracer } = processOf(path)
-            return path.endsWith("/stat") ? `1 (a) b) S 1 ${group} 1 0` : `Name:\ta\nTracerPid:\t${tracer}\nUid:\t1\n`
-          }),
-        readLink: (path) => Effect.sync(() => processOf(path).exe)
+        readFileString: (path) => orMissing(() => textOf(path)),
+        readLink: (path) => orMissing(() => processOf(path).exe)
       })
       const spawner = ChildProcessSpawner.make(() =>
         Effect.succeed(ChildProcessSpawner.makeHandle({
@@ -740,7 +767,11 @@ describe("Chromium launcher", () => {
         Effect.scoped,
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(FileSystem.FileSystem, fs),
-        Effect.ensuring(Effect.sync(() => spy.mockRestore()))
+        Effect.ensuring(Effect.sync(() => {
+          spy.mockRestore()
+          readSpy.mockRestore()
+          syncBuiltinESMExports()
+        }))
       )
       return { signaled, reads }
     })
@@ -802,6 +833,44 @@ describe("Chromium launcher", () => {
             undefined,
             ["9000101"]
           )
+          assert.deepStrictEqual(signaled, [])
+        })
+    )
+
+    it.effect.runIf(process.platform === "linux")(
+      "leaves a tracer alone when its pid, or the traced process's, has gone to another process",
+      () =>
+        Effect.gen(function*() {
+          for (const reused of [9000101, 9000201]) {
+            const processes = {
+              9000101: { group: 9000100, tracer: 9000201, exe: "/opt/chromium/chrome", start: 1 },
+              9000201: { group: 9000201, tracer: 0, exe: handler, start: 1 }
+            }
+            const { reads, signaled } = yield* closeOver(processes, (_signaled, checks) => checks >= 5, (path) => {
+              // Everything but the start time is as it was
+              if (path === "/proc/9000201/exe") processes[reused as keyof typeof processes].start = 2
+            })
+            assert.include(reads, "/proc/9000201/exe")
+            assert.deepStrictEqual(signaled, [])
+          }
+        })
+    )
+
+    it.effect.runIf(process.platform === "linux")(
+      "leaves a tracer alone when its own group can't be read",
+      () =>
+        Effect.gen(function*() {
+          const { reads, signaled } = yield* closeOver(
+            {
+              9000101: { group: 9000100, tracer: 9000201, exe: "/opt/chromium/chrome" },
+              9000201: { group: 9000201, tracer: 0, exe: handler }
+            },
+            (_signaled, checks) => checks >= 5,
+            (path) => {
+              if (path === "/proc/9000201/stat") throw new Error("unreadable")
+            }
+          )
+          assert.include(reads, "/proc/9000201/stat")
           assert.deepStrictEqual(signaled, [])
         })
     )

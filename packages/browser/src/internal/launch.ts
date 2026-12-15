@@ -11,6 +11,7 @@ import * as Option from "effect/Option"
 import * as ChildProcess from "effect/process/ChildProcess"
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Stream from "effect/Stream"
+import { readFileSync } from "node:fs"
 import * as Browser from "../Browser.ts"
 import * as Diagnostics from "../Diagnostics.ts"
 import * as Ledger from "../Ledger.ts"
@@ -339,36 +340,72 @@ const signalGroup = (pid: number, signal: NodeJS.Signals | 0): "sent" | "gone" |
 const crashHandler = "chrome_crashpad_handler"
 
 /**
+ * A process's group and when it started, in clock ticks since the system did, from the text of its
+ * `/proc/<pid>/stat`; `undefined` if the text doesn't say. The start time tells the process from a later one that was
+ * given the same pid.
+ */
+const statOf = (text: string) => {
+  // The third field follows the command, which may itself hold spaces and parentheses
+  const fields = text.slice(text.lastIndexOf(")") + 2).split(" ")
+  const group = fields[2]
+  const start = fields[19]
+  return group === undefined || start === undefined ? undefined : { group: Number(group), start }
+}
+
+/** The pid of the process tracing one, 0 if none is, from the text of its `/proc/<pid>/status`. */
+const tracerOf = (text: string) => Number(/^TracerPid:\s+(\d+)$/m.exec(text)?.[1] ?? 0)
+
+/** A file's text, read without yielding, or nothing if it can't be read, as when its process has exited. */
+const readNow = (file: string) => {
+  try {
+    return readFileSync(file, "utf8")
+  } catch {
+    return ""
+  }
+}
+
+/**
  * On Linux, ends each Chromium crash handler that traces a process of the group `pgid` leads. The handler runs
  * outside the group. When a renderer exits while the handler attaches to its threads, the two can wait for each other
  * forever: the kernel holds the renderer's last thread until the handler has reaped the others, and the handler waits
- * for that thread. No signal to the group ends that, and the handler's end frees the group at once. A handler is found
- * only as the tracer `/proc` names for a process of the group, so another browser's is never signaled, and nor is a
- * tracer that runs another executable, such as a debugger.
+ * for that thread. No signal to the group ends that, and the handler's end frees the group at once.
+ *
+ * A handler is found only as the tracer `/proc` names for a process of the group. Its own `stat` must name another
+ * group, and its executable must be the crash handler's; one whose files can't be read is left alone. Any of these
+ * processes can exit between two reads, and its pid go to another process, so the last step before the signal reads
+ * again, without yielding, that the same process of the group is still traced by that pid, and that the pid is still
+ * the process whose executable was checked, by its start time. Node can't signal a process other than by its pid, so
+ * what remains is the moment between the last read and the signal: a handler that exits then, and whose pid is reused
+ * at once, would pass the signal on to the process that got the pid.
  */
 const endCrashHandlers = Effect.fnUntraced(function*(fs: FileSystem.FileSystem, pgid: number) {
   // A process can exit between the listing and a read
   const read = (file: string) => fs.readFileString(file).pipe(Effect.orElseSucceed(() => ""))
   const pids = (yield* fs.readDirectory("/proc")).filter((name) => /^\d+$/.test(name))
-  const tracers = yield* Effect.forEach(pids, (pid) =>
+  const found = yield* Effect.forEach(pids, (pid) =>
     Effect.gen(function*() {
-      const stat = yield* read(`/proc/${pid}/stat`)
-      // The state, parent and group follow the command, which may itself hold spaces and parentheses
-      if (Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[2]) !== pgid) return undefined
-      const tracer = /^TracerPid:\s+(\d+)$/m.exec(yield* read(`/proc/${pid}/status`))?.[1]
-      return { pid, tracer }
+      const stat = statOf(yield* read(`/proc/${pid}/stat`))
+      if (stat?.group !== pgid) return undefined
+      return { pid, start: stat.start, tracer: tracerOf(yield* read(`/proc/${pid}/status`)) }
     }), { concurrency: 16 })
-  const members = tracers.filter((member) => member !== undefined)
-  const inside = new Set(members.map(({ pid }) => pid))
-  const outside = new Set(
-    members.flatMap(({ tracer }) => tracer === undefined || tracer === "0" || inside.has(tracer) ? [] : [tracer])
-  )
-  for (const tracer of outside) {
+  const ended = new Set<number>()
+  for (const member of found) {
+    if (member === undefined || member.tracer === 0 || ended.has(member.tracer)) continue
+    const { pid, start, tracer } = member
+    const handler = statOf(yield* read(`/proc/${tracer}/stat`))
+    if (handler === undefined || handler.group === pgid) continue
     const executable = yield* fs.readLink(`/proc/${tracer}/exe`).pipe(Effect.orElseSucceed(() => ""))
     // Linux adds the suffix once the file is replaced, as by an update while the browser runs
     if (executable.replace(/ \(deleted\)$/, "").split("/").at(-1) !== crashHandler) continue
+    // Nothing may yield from here to the signal
+    if (tracerOf(readNow(`/proc/${pid}/status`)) !== tracer) continue
+    const memberNow = statOf(readNow(`/proc/${pid}/stat`))
+    if (memberNow?.group !== pgid || memberNow.start !== start) continue
+    const handlerNow = statOf(readNow(`/proc/${tracer}/stat`))
+    if (handlerNow?.group !== handler.group || handlerNow.start !== handler.start) continue
     try {
-      process.kill(Number(tracer), "SIGKILL")
+      process.kill(tracer, "SIGKILL")
+      ended.add(tracer)
     } catch {
       // Exited since, or not ours to signal
     }
