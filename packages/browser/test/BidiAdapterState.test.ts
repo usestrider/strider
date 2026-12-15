@@ -301,6 +301,98 @@ describe("BidiAdapter state", () => {
       assert.isFalse(state.navigables.has("blank"), "the adapter's blank tab entered the model")
     }))
 
+  it.effect("does not add two spares when a popup closes during its owned window's spare creation", () =>
+    Effect.gen(function*() {
+      const requested = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      const secondStarted = yield* Deferred.make<void>()
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const popup = { ...info("C2"), originalOpener: "C1" as BrowsingContext.BrowsingContext }
+      const tabs = [info("C1"), popup]
+      let creates = 0
+      const world = yield* withPage({
+        "browsingContext.getTree": Effect.sync(() => ({ contexts: [...tabs] })),
+        "browsingContext.create": Effect.gen(function*() {
+          const context = `blank-${++creates}`
+          if (creates === 1) {
+            yield* Deferred.succeed(requested, undefined)
+            yield* Deferred.await(answer)
+          }
+          tabs.push(info(context))
+          return { context }
+        }),
+        "browsingContext.close": {}
+      })
+      const { state } = world
+      // An attached Firefox can open popups as tabs in their opener's window.
+      const opened = Tree.addNavigable(state, popup, false)!
+      Windows.of(state).pages.set("C1", undefined)
+      const first = yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      yield* Deferred.await(requested)
+      const second = yield* Effect.gen(function*() {
+        yield* Deferred.succeed(secondStarted, undefined)
+        yield* Contexts.closePage(state, opened.id, { runBeforeUnload: false })
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(secondStarted)
+      yield* Effect.yieldNow
+      yield* Deferred.succeed(answer, undefined)
+      yield* Fiber.join(first)
+      yield* Fiber.join(second)
+      assert.strictEqual(creates, 1, "one physical window must not acquire two reusable spare tabs")
+    }))
+
+  it.effect("does not add two spares when an owned window's page closes during its popup's tab count", () =>
+    Effect.gen(function*() {
+      const counting = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const popup = { ...info("C2"), originalOpener: "C1" as BrowsingContext.BrowsingContext }
+      const tabs = [info("C1"), popup]
+      let creates = 0
+      const world = yield* withPage({
+        "browsingContext.getTree": Effect.gen(function*() {
+          const contexts = [...tabs]
+          yield* Deferred.succeed(counting, undefined)
+          yield* Deferred.await(answer)
+          return { contexts }
+        }),
+        "browsingContext.create": Effect.sync(() => {
+          const context = `blank-${++creates}`
+          tabs.push(info(context))
+          return { context }
+        }),
+        "browsingContext.close": {}
+      })
+      const { state } = world
+      const opened = Tree.addNavigable(state, popup, false)!
+      Windows.of(state).pages.set("C1", undefined)
+      const first = yield* Contexts.closePage(state, opened.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      yield* Deferred.await(counting)
+      const second = yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      while (state.navigables.get("C1")!.closing === undefined) yield* Effect.yieldNow
+      yield* Deferred.succeed(answer, undefined)
+      yield* Fiber.join(first)
+      yield* Fiber.join(second)
+      assert.strictEqual(creates, 1, "one physical window must not acquire two reusable spare tabs")
+      assert.strictEqual(Windows.of(state).pages.get("C1"), "blank-1", "the owned page keeps its window")
+    }))
+
   it.effect("closes a window's blank tab whose creation is in flight as Strider disconnects", () =>
     Effect.gen(function*() {
       const requested = yield* Deferred.make<void>()
@@ -338,6 +430,8 @@ describe("BidiAdapter state", () => {
       const requested = yield* Deferred.make<void>()
       const answer = yield* Deferred.make<void>()
       const world = yield* withPage({
+        // The browser has another tab, so the page's close isn't of its last one
+        "browsingContext.getTree": { contexts: [{ context: "C1" }, { context: "other" }] },
         "browsingContext.close": Deferred.succeed(requested, undefined).pipe(Effect.andThen(Deferred.await(answer)))
       })
       const closing = yield* Effect.forkChild(
