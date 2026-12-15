@@ -580,10 +580,12 @@ export interface LaunchOptions {
    */
   readonly env?: Readonly<Record<string, string | undefined>> | undefined
   /**
-   * Let the browser write a core dump when it crashes. A crashed page is reported once its process has exited, and
-   * on a host that writes core dumps, a process doesn't exit until its core is written, which can take half a
-   * minute or more. So the browser starts with the limit on core dumps at 0, through `sh`, which then becomes the
-   * browser. It does nothing on Windows, which has no such limit. Set it to `true` to debug a crash with its core.
+   * Let the browser write a core dump when it crashes. The browser reports a page's crash once the page's process
+   * has exited, and on a host that writes core dumps, a process doesn't exit until its core is written, which can
+   * take half a minute or more. So the browser starts with the limit on core dumps at 0, through `sh`, which then
+   * becomes the browser, and a crashed process exits without that wait. The crash reaches the page after what the
+   * browser sent before it, so it can still wait, as for another page's response that is held for its headers. It
+   * does nothing on Windows, which has no such limit. Set it to `true` to debug a crash with its core.
    *
    * @default false
    */
