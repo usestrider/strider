@@ -161,13 +161,14 @@ strider -s demo -p main video stop
 ```
 
 - **The file** is complete once `video stop` answers, and the session goes on. Without `--path`, it's in the session's
-  artifacts directory, which `strider stop` deletes unless you give it `--keep`.
+  artifacts directory, which `strider stop` deletes unless you give it `--keep`. With `--path`, it replaces a file already there.
 - **WebKit** needs `--ffmpeg` too, and its video is pictures taken 100 ms apart, so it can miss a short state. A launched
   Firefox writes its own files without the flag, and an attached Firefox can't record.
-- **A page has one recording at a time.** Closing the page or stopping the session finishes its file. In Firefox, a page
+- **A page has one recording at a time.** `release`, closing the page, or stopping the session finishes its file, and a
+  `stop` that can't write one fails. In Firefox, a page
   that closes first leaves no video, so run `video stop` before it closes.
 - **`--capture strict`** refuses `video start`, as it refuses screenshots, unless the session was started with
-  `--allow-video`.
+  `--allow-video`. That flag allows video alone: screenshots stay denied.
 
 An exported test leaves the video out. To choose a video's size or frame rate, [record from code](/docs/tools/video).
 

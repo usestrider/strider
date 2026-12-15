@@ -194,7 +194,7 @@ Codes identify the outer error, not its nested reason: a LocatorError with an In
 
 ${example(examples.video)}
 
-Chromium and WebKit need \`--ffmpeg\` at \`start\`, with an absolute path; a Firefox that the session launched needs no flag, and an attached one cannot record. Without \`--path\`, the file goes in the session's artifacts directory, which \`stop\` deletes unless given \`--keep\`. A page has one recording at a time. Closing the page or stopping the session also finishes the file, except in Firefox, where a page that closes first leaves no video: run \`video stop\` before it closes.
+Chromium and WebKit need \`--ffmpeg\` at \`start\`, with an absolute path; a Firefox that the session launched needs no flag, and an attached one cannot record. Without \`--path\`, the file goes in the session's artifacts directory, which \`stop\` deletes unless given \`--keep\`. With it, the recording replaces a file already there. A page has one recording at a time. \`release\`, closing the page, or stopping the session also finishes the file, except in Firefox, where a page that closes first leaves no video: run \`video stop\` before it closes.
 
 ## Login state and separate jobs
 
