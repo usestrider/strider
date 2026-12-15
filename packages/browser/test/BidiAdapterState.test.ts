@@ -4351,6 +4351,67 @@ describe("BidiAdapter state", () => {
       }))
   }
 
+  for (const answer of ["result", "refusal"] as const) {
+    it.effect(`a call whose page closed under it takes the browser's ${answer}, which comes after the realm's end`, () =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire)
+        const { page, realm, state } = yield* withPage({}, {}, client.root)
+        const running = yield* Evaluation.evaluate(state, realm.id, {
+          functionDeclaration: "() => { window.close(); return 'ran' }",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }).pipe(Effect.result, Effect.forkChild)
+        const sent = yield* browser.next
+        Tree.removeNavigable(state, page, new Target.PageClosed({ by: "script" }), "test")
+        yield* state.buffer.flush
+        yield* browser.receive(
+          answer === "result"
+            ? {
+              type: "success",
+              id: sent.id,
+              result: { type: "success", realm: realm.bidi, result: { type: "string", value: "ran" } }
+            }
+            : { type: "error", id: sent.id, error: "no such frame", message: "BrowsingContext does no longer exist" }
+        )
+        const settled = yield* Fiber.join(running).pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
+        assert(Option.isSome(settled), "the browser's answer must end the call")
+        if (answer === "result") {
+          assert(settled.value._tag === "Success")
+          assert.deepStrictEqual(settled.value.success, { _tag: "Value", value: { type: "string", value: "ran" } })
+        } else {
+          assert(settled.value._tag === "Failure")
+          const reason = settled.value.failure.reason
+          assert(reason._tag === "Gone")
+          assert.deepStrictEqual(reason.reason, new Target.PageClosed({ by: "script" }))
+        }
+      }))
+  }
+
+  it.effect("refuses a call in a realm that ended before it, sending nothing", () =>
+    Effect.gen(function*() {
+      const methods: Array<string> = []
+      const { page, realm, state } = yield* withPage({}, {
+        "script.callFunction": () => {
+          methods.push("script.callFunction")
+          return new Protocol.ProtocolError({ reason: new Protocol.Unsupported({ method: "script.callFunction" }) })
+        }
+      })
+      Tree.removeNavigable(state, page, new Target.PageClosed({ by: "script" }), "test")
+      yield* state.buffer.flush
+      const failure = yield* Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "() => 1",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }).pipe(Effect.flip)
+      assert.strictEqual(failure.reason._tag, "Gone")
+      assert.deepStrictEqual(methods, [])
+    }))
+
   it.effect("disowns a root-owned handle returned after evaluation was interrupted", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser

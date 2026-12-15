@@ -402,8 +402,12 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       // A shared id names a node in every realm of its document
       node: (node) => ({ sharedId: node.binding as Script.SharedId })
     }))
-  // Firefox may never answer an awaited promise in a destroyed realm. End the call
-  // through the model lifecycle; interrupting send preserves protocol late-reply cleanup.
+  // Firefox may never answer an awaited promise in a realm that a navigation destroyed: the realm's end ends the
+  // call, and interrupting send preserves protocol late-reply cleanup. A page that closes is different: Firefox
+  // reports the realm's end first, then answers every call it was sent, with the result of one that ran, as when the
+  // call's own handler closed the page, or with `NoSuchFrame` for one that didn't finish. Only that answer says
+  // whether the call ran, so it is waited for, until the command's deadline. A handle goes with its realm, so a call
+  // that returns one ends with the realm either way.
   const reply = yield* state.send(Script.callFunction({
     functionDeclaration: call.functionDeclaration,
     awaitPromise: call.awaitPromise,
@@ -427,7 +431,11 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
     }),
     Effect.raceFirst(
       state.buffer.waitFor(() => realm.ended ? true : undefined).pipe(
-        Effect.flatMap(() => Effect.fail(Kit.realmGone(realm, closingOf(state, realm))))
+        Effect.flatMap(() =>
+          !keep && realm.endedWith?._tag === "PageClosed"
+            ? Effect.never
+            : Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
+        )
       )
     )
   )
