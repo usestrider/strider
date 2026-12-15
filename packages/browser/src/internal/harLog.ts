@@ -8,7 +8,10 @@
  *   `_failureText`, `_file` and `_webSocketMessages`. Ours: `_servedBy`, `_incomplete`, `_observedBy` (`"script"` where a page script reported the frames), and a request body's
  *   `_encoding`, as HAR's `postData` has no `encoding` of its own for a body that isn't text.
  */
+import * as Data from "effect/Data"
+import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
+import * as Stream from "effect/Stream"
 
 /** A header or a query parameter. */
 export const NameValue = Schema.Struct({ name: Schema.String, value: Schema.String })
@@ -157,3 +160,50 @@ export type Log = typeof Log.Type
 
 /** A HAR file's text, indented by two spaces as an export writes it. */
 export const LogJson = Schema.fromJsonString(Log, { space: 2 })
+
+/** An entry, or another part of a HAR, that couldn't be written as JSON, such as one longer than the longest string. */
+export class Unserializable extends Data.TaggedError("Unserializable")<{ readonly message: string }> {}
+
+/**
+ * A HAR file's text, indented by two spaces as an export writes it, in pieces whose concatenation is the file: the
+ * header, each entry, and the closing brackets. The log is encoded by its schema at once, so a log that doesn't fit
+ * it fails before anything is written. A HAR with bodies embedded can be longer than the longest string the
+ * JavaScript engine allows, so it is never one string; only an entry is. Each piece is serialized as it is pulled,
+ * so a writer holds one at a time.
+ */
+export const text = (log: Log): Effect.Effect<Stream.Stream<string, Unserializable>, Schema.SchemaError> =>
+  Effect.map(Schema.encodeEffect(Log)(log), (encoded) =>
+    Stream.fromIterable(pieces(encoded), { chunkSize: 1 }).pipe(
+      Stream.mapEffect((piece) =>
+        Effect.try({
+          try: piece,
+          catch: (cause) => new Unserializable({ message: cause instanceof Error ? cause.message : String(cause) })
+        })
+      )
+    ))
+
+// JSON.stringify(value, null, 2) nested `depth` levels down; a JSON text has no raw line break in a string
+const nested = (value: unknown, depth: number) => (): string =>
+  JSON.stringify(value, null, 2).replaceAll("\n", `\n${"  ".repeat(depth)}`)
+
+const literal = (text: string) => (): string => text
+
+// What JSON.stringify(encoded, null, 2) writes, with `entries` written one at a time, each piece serialized when called
+function* pieces(encoded: typeof Log.Encoded): Generator<() => string> {
+  const fields = Object.entries(encoded.log).filter(([, value]) => value !== undefined)
+  yield literal("{\n  \"log\": {")
+  for (const [index, [key, value]] of fields.entries()) {
+    yield literal(`${index === 0 ? "" : ","}\n    ${JSON.stringify(key)}: `)
+    if (key === "entries" && Array.isArray(value) && value.length > 0) {
+      yield literal("[")
+      for (const [at, entry] of value.entries()) {
+        const json = nested(entry, 3)
+        yield () => `${at === 0 ? "" : ","}\n      ${json()}`
+      }
+      yield literal("\n    ]")
+    } else {
+      yield nested(value, 2)
+    }
+  }
+  yield literal(fields.length === 0 ? "}\n}" : "\n  }\n}")
+}

@@ -5,9 +5,10 @@ import * as Exit from "effect/Exit"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as Script from "../../bidi-protocol/Script.ts"
+import type * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Declarations from "../declarations.ts"
-import { closingOf, placement, type RealmEntry, type State } from "./state.ts"
+import { placement, type RealmEntry, type State } from "./state.ts"
 
 export const channel = (bridge: Adapter.HostBridge): Script.ChannelValue => ({
   type: "channel",
@@ -15,7 +16,7 @@ export const channel = (bridge: Adapter.HostBridge): Script.ChannelValue => ({
 })
 export const prepare = Effect.fnUntraced(
   function*(state: State, scope: Adapter.DeclarationScope, bridge: Adapter.HostBridge) {
-    // The realm entries it learned, kept past their removal from the table: an ended one records why it ended
+    // The realms that sent on its channel and haven't ended, which it tells when they end or the channel fails
     const known = new Map<string, RealmEntry>()
     const messages = yield* state.root().subscribe(Script.message).pipe(Scope.provide(bridge.scope))
     yield* messages.pipe(
@@ -50,20 +51,14 @@ export const prepare = Effect.fnUntraced(
       ),
       Effect.forkIn(bridge.scope)
     )
-    const destroyed = yield* state.root().subscribe(Script.realmDestroyed).pipe(Scope.provide(bridge.scope))
-    yield* destroyed.pipe(
-      Stream.runForEach((event) =>
-        Effect.sync(() => {
-          const realm = known.get(event.realm)
-          if (realm !== undefined) {
-            known.delete(event.realm)
-            // The fold has already removed it, with the reason it chose
-            bridge.ended(realm.id, realm.endedWith ?? closingOf(state, realm)())
-          }
-        })
-      ),
-      Effect.forkIn(bridge.scope)
-    )
+    // Every way the adapter ends a realm, with or without `script.realmDestroyed`, with the reason it chose
+    const ended = (realm: RealmEntry, reason: L1Target.CloseReason) => {
+      if (known.delete(realm.bidi)) bridge.ended(realm.id, reason)
+    }
+    yield* Effect.acquireRelease(
+      Effect.sync(() => state.realmEnds.add(ended)),
+      () => Effect.sync(() => state.realmEnds.delete(ended))
+    ).pipe(Scope.provide(bridge.scope))
     for (const realm of state.realms.values()) {
       if (
         realm.ended || realm.world._tag !== "Main" || realm.navigable === undefined ||

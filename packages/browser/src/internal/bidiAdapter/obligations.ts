@@ -5,7 +5,6 @@
  * one scoped to a user context intercepts browser-wide and filters here too.
  */
 import * as Effect from "effect/Effect"
-import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
@@ -17,9 +16,11 @@ import * as Protocol from "../../protocol/Protocol.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
+import * as HeaderFields from "../headerFields.ts"
+import * as StatusPhrases from "../statusPhrases.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
-import { bidiHeaders, bytesOf, bytesText, headersOf, originOf, resourceType } from "./mapping.ts"
+import { bidiHeaders, bytesOf, bytesText, fieldsOf, headersOf, originOf, resourceType } from "./mapping.ts"
 import {
   type Event,
   navigableOf,
@@ -40,8 +41,8 @@ export const requestSnapshot = (
   new NetworkRequest.NetworkRequest({
     hop: request.hop,
     method: Kit.methodOf(params.request.method),
-    url: Urls.reported(params.request.url),
-    headers: headersOf(params.request.headers),
+    url: Urls.reportedSent(params.request.url),
+    ...HeaderFields.of(fieldsOf(params.request.headers)),
     resourceType: resourceType(params.request),
     initiator: request.navigable === undefined
       ? { _tag: "Unattributed" }
@@ -87,7 +88,7 @@ export const pause = (
     (where === undefined
       ? intercept.scope._tag === "Browser"
       : Declarations.covers(intercept.scope, where)) &&
-    (intercept.globs.length === 0 || intercept.globs.some((glob) => glob.test(params.request.url)))
+    (intercept.globs.length === 0 || intercept.globs.some((glob) => glob.test(Urls.sent(params.request.url))))
   )
   // A later hop of a chain whose headers a continue changed carries the change, applied to the headers the browser
   // gives this hop
@@ -122,7 +123,7 @@ export const pause = (
       _tag: "PausedRequest",
       request: carried === undefined ? request : new NetworkRequest.NetworkRequest({
         ...request,
-        headers: Headers.fromInput(Kit.applyHeaderChange(carried, headersOf(params.request.headers)))
+        ...HeaderFields.of(HeaderFields.fieldsOf(Kit.applyHeaderChange(carried, headersOf(params.request.headers))))
       }),
       phase,
       response,
@@ -143,7 +144,7 @@ export const pause = (
 export const settled = (
   state: State,
   entry: RequestEntry,
-  delivered: Pick<NetworkResponse.NetworkResponse, "status" | "headers"> | undefined
+  delivered: Pick<NetworkResponse.NetworkResponse, "status" | "statusText" | "headers" | "headerFields"> | undefined
 ) => {
   const response = entry.answering
   if (response === undefined) return
@@ -175,8 +176,11 @@ const responded = <A, E>(
     if (original === undefined || entry === undefined) return send
     const response = new NetworkResponse.NetworkResponse({
       ...original,
-      ...(status === undefined ? {} : { status: status as NetworkResponse.StatusCode }),
-      ...(headers === undefined ? {} : { headers: Headers.fromInput(headers) })
+      ...(status === undefined ? {} : {
+        status: status as NetworkResponse.StatusCode,
+        statusText: StatusPhrases.of(status)
+      }),
+      ...(headers === undefined ? {} : HeaderFields.of(fieldsOf(bidiHeaders(headers))))
     })
     entry.answering = response
     return send.pipe(
@@ -420,11 +424,17 @@ const decide = (
           ) => header.name.toLowerCase() !== "content-length"),
           { name: "content-length", value: { type: "string", value: String(overrides.body.length) } } as const
         ]
+      // Firefox attaches none of its store's cookies to the headers a continue gives, so the request keeps the
+      // Cookie Firefox chose for it when it paused, by its credentials mode, SameSite, and partition
+      const withCookie = headers === undefined ? undefined : [
+        ...headers.filter((header) => header.name.toLowerCase() !== "cookie"),
+        ...obligation.headers.filter((header) => header.name.toLowerCase() === "cookie")
+      ]
       const send = state.send(Network.continueRequest({
         request,
         ...(overrides?.url === undefined ? {} : { url: overrides.url }),
         ...(overrides?.method === undefined ? {} : { method: overrides.method }),
-        ...(headers === undefined ? {} : { headers }),
+        ...(withCookie === undefined ? {} : { headers: withCookie }),
         ...(overrides?.body === undefined ? {} : { body: { type: "base64", value: Kit.encodeBase64(overrides.body) } })
       }))
       // A route's change is measured against the headers it saw, the carried change already applied
@@ -448,7 +458,9 @@ const decide = (
         Option.getOrUndefined(decision.headers),
         state.send(Network.continueResponse({
           request,
-          ...(Option.isSome(decision.status) ? { statusCode: decision.status.value } : {}),
+          ...(Option.isSome(decision.status)
+            ? { statusCode: decision.status.value, reasonPhrase: StatusPhrases.of(decision.status.value) }
+            : {}),
           ...(Option.isSome(decision.headers) ? { headers: bidiHeaders(decision.headers.value) } : {})
         }))
       )
@@ -461,6 +473,7 @@ const decide = (
       return state.send(Network.provideResponse({
         request,
         statusCode: decision.status,
+        reasonPhrase: StatusPhrases.orStandard(decision.status, decision.statusText),
         headers: bidiHeaders(decision.headers),
         body: { type: "base64", value: Kit.encodeBase64(decision.body) }
       }))

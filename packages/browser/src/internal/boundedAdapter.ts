@@ -25,6 +25,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Deadline from "../Deadline.ts"
+import type * as Dialog from "../Dialog.ts"
 import type * as Target from "../Target.ts"
 import type * as UserContext from "../UserContext.ts"
 import * as Adapter from "./adapter.ts"
@@ -119,9 +120,10 @@ const closes = {
 /** The adapter as L1 calls it: every method but a release can fail with the operation's `Timeout` too. */
 export type Bounded = {
   readonly [K in keyof Connection]: K extends "claims" ? BoundedClaims | undefined : K extends Release ? Connection[K]
-  : Connection[K] extends (...args: infer P) => infer Call ? (
-      ...args: P
-    ) => Effect.Effect<Effect.Success<Call>, Effect.Error<Call> | Deadline.Timeout, Effect.Services<Call>>
+  : K extends Method ? Connection[K] extends (...args: infer P) => infer Call ? (
+        ...args: P
+      ) => Effect.Effect<Effect.Success<Call>, Effect.Error<Call> | Deadline.Timeout, Effect.Services<Call>>
+    : never
   : Connection[K]
 }
 
@@ -199,6 +201,9 @@ const creating = <A, E, R>(
     )
   })
 
+/** The writes that apply an action's input to the page, which a trace captures the action phase of first. */
+const appliesInput: ReadonlySet<Method> = new Set<Method>(["dispatchInput", "setInputFiles"])
+
 /** The adapter as L1 calls it, its calls bounded by the operation they run in. */
 export const make = (adapter: Connection): Bounded => {
   const bounded: Record<string, unknown> = { ...adapter }
@@ -227,10 +232,11 @@ export const make = (adapter: Connection): Bounded => {
           case "Read":
             return noting(record, kind, record.bound(unbounded, hint(kind)))
           case "Write":
-            return Effect.suspend(() => {
-              record.markSent()
-              return noting(record, kind, record.bound(Operation.answered(record, unbounded), hint(kind)))
-            })
+            return (appliesInput.has(name) ?
+              Effect.andThen(Operation.applyingInput, Operation.sending(record)) :
+              Operation.sending(record)).pipe(
+                Effect.andThen(noting(record, kind, record.bound(Operation.answered(record, unbounded), hint(kind))))
+              )
           case "Create":
             return creating(record, kind, unbounded, (made) => close!(adapter, made as never))
         }
@@ -258,7 +264,7 @@ export const make = (adapter: Connection): Bounded => {
       })
     bounded.claims = {
       browser: claims.browser,
-      dismiss: (id: Target.NavigableId, prompt: import("../Dialog.ts").PromptId) =>
+      dismiss: (id: Target.NavigableId, prompt: Dialog.PromptId) =>
         bound(claims.dismiss(id, prompt), write("handoff dialog dismissal")),
       dialogs: (id: Target.NavigableId) => bound(claims.dialogs(id)),
       page: (id: Target.NavigableId) => bound(claims.page(id)),

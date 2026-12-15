@@ -1,11 +1,20 @@
 import { assert, it } from "@effect/vitest"
-import { NetworkConnection, NetworkRequest, Target, Url, UserContext } from "@usestrider/browser"
+import {
+  Browser,
+  type NetworkConnection,
+  NetworkRequest,
+  Target,
+  type Url,
+  type UserContext
+} from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
+import * as Scheduler from "effect/Scheduler"
 import * as Scope from "effect/Scope"
 import * as Fold from "../src/internal/fold.ts"
+import * as Handles from "../src/internal/handles.ts"
 
 it.effect("dispatches storage tracking only to its context using the existing request owner, and releases it", () =>
   Effect.gen(function*() {
@@ -36,6 +45,7 @@ it.effect("dispatches storage tracking only to its context using the existing re
         hop: `${sequence++}.0` as NetworkRequest.HopId,
         method: "GET",
         url: "https://example.com/" as Url.Url,
+        headerFields: [],
         headers: Headers.empty,
         resourceType: "fetch",
         cause: Option.none(),
@@ -64,6 +74,7 @@ it.effect("dispatches storage tracking only to its context using the existing re
         },
         url: "https://example.com/" as Url.Url,
         origin: "https://example.com",
+        name: Option.none(),
         createdBy: { _tag: "Adopted" },
         replaced: Option.none(),
         evidence: "test"
@@ -165,6 +176,7 @@ it.effect("drops navigable origin bookkeeping on frame and page removal without 
         navigable,
         url: "https://example.com/" as Url.Url,
         origin: "https://example.com",
+        name: Option.none(),
         createdBy: { _tag: "Adopted" },
         replaced: Option.none(),
         evidence: "test"
@@ -198,3 +210,24 @@ it.effect("drops navigable origin bookkeeping on frame and page removal without 
     })
     assert.lengthOf(history, 3)
   })))
+
+it.effect("keeps one storage observer across concurrent control acquisition", () =>
+  Effect.scoped(Effect.gen(function*() {
+    const browser = yield* Browser.Browser
+    const first = yield* Scope.make()
+    const second = yield* Scope.make()
+    yield* Effect.addFinalizer(() => Scope.close(first, Exit.void))
+    yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
+    // Let concurrent acquisitions interleave at Effect boundaries, including creation of the observer scope.
+    const [context] = yield* Effect.all([
+      browser.defaultContext.control.pipe(Scope.provide(first)),
+      browser.defaultContext.control.pipe(Scope.provide(second))
+    ], { concurrency: "unbounded" }).pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, 10))
+    const { entry } = Handles.context(context)
+    const observer = entry.storageSources
+    assert.isDefined(observer)
+    yield* Scope.close(second, Exit.void)
+    assert.strictEqual(entry.storageSources, observer)
+    yield* Scope.close(first, Exit.void)
+    assert.isUndefined(entry.storageSources)
+  })).pipe(Effect.provide(Browser.layerTest(""))))

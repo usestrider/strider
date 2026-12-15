@@ -20,8 +20,9 @@
  * - **Text** is an element's text content in the flat tree (a shadow host's shadow tree, a slot's assigned
  *   nodes), skipping `script`, `style`, `noscript` and `template`, with a button-like `input`'s value, and
  *   whitespace collapsed and trimmed. Not `innerText`, which depends on layout and differs between engines;
- *   `toHaveText` and `toContainText` read an HTML element's `innerText` only when asked to (`useInnerText`), and
- *   collapse its whitespace the same way.
+ *   `toHaveText` and `toContainText` read an HTML element's `innerText` only when asked to (`useInnerText`).
+ *   A text matcher, in a query, a filter, or an expectation, is handed the text, label, or attribute as written: a
+ *   string compares with both sides' whitespace collapsed, and a regular expression tests it as it is.
  * - **`getByText`** matches the smallest element that says it: its text matches and no child element's does.
  *   The document's `head` isn't searched.
  * - **`getByRole`** takes the first role token the engine knows from `role`, or else the implicit role under
@@ -32,6 +33,9 @@
  *   the action point, which the target's nearest enclosing button or link in the flat tree, or else the target,
  *   must receive; an `input`, `textarea`, `select`, or editable target must receive it itself. The rendered check
  *   independently gates the first check on a rendering update.
+ * - **A measure**, an element capture's, checks only visible and stable, scrolling nothing. Its document may render
+ *   no frame, as an iframe out of view does, so a measure waits 100 ms for each frame at most; once one doesn't
+ *   come, it samples the box every 100 ms on a timer instead, since the page's timers can still move the element.
  */
 
 import * as Schema from "effect/Schema"
@@ -167,7 +171,8 @@ export type Action =
     readonly guard: boolean
     readonly checked?: boolean | undefined
   }
-  | { readonly _tag: "Focus" }
+  /** With `recipient`, it refuses when another element then has the focus, as keys sent to the page would reach that. */
+  | { readonly _tag: "Focus"; readonly recipient?: boolean }
   | { readonly _tag: "SelectText" }
   | { readonly _tag: "Blur" }
   | { readonly _tag: "Scroll" }
@@ -175,12 +180,21 @@ export type Action =
   | { readonly _tag: "Select"; readonly choices: ReadonlyArray<Choice> }
   | { readonly _tag: "Checked" }
   | { readonly _tag: "FileInput" }
+  /** Answer the element's box in its viewport, and the document's scroll offset, from the round that passed. */
+  | { readonly _tag: "Measure" }
   | { readonly _tag: "None" }
 
 /** Whether the action can change the element in its applying round, before native input dispatch. */
 export const appliesInRound = (action: Action): boolean =>
   action._tag === "Focus" || action._tag === "Scroll" || action._tag === "Fill" ||
   action._tag === "Select" || action._tag === "SelectText" || action._tag === "Blur"
+
+/**
+ * Whether the action moves the focus in its applying round. That round runs as a user gesture, since a browser may
+ * refuse a script's focus without one, as stock WebKit does in a cross-origin frame.
+ */
+export const focusesInRound = (action: Action): boolean =>
+  action._tag === "Focus" || action._tag === "Fill" || action._tag === "SelectText"
 
 /** A one-shot read of the one match. */
 export type Read =
@@ -417,6 +431,8 @@ export type Request =
      * @default 0
      */
     readonly alignment?: number
+    /** For `Measure`: the samples the capture's last round answered (`NotReady.samples`), for this one to go on from. */
+    readonly samples?: MeasureSamples
   }
   /** Removes the guard an action armed, and says whether it stopped the gesture. */
   | { readonly op: "disarm" }
@@ -493,6 +509,17 @@ export type Request =
     readonly identity?: string
   }
   /**
+   * Whether an iframe on the way to an input action's element holds the focus: this document's focused element,
+   * through open shadow roots, must be the iframe, or input sent to the page stops short of the frame. With
+   * `orNothing`, no element in particular having the focus passes too, as it does for keys.
+   */
+  | {
+    readonly op: "frameFocus"
+    readonly steps: ReadonlyArray<Step>
+    readonly identity: string
+    readonly orNothing: boolean
+  }
+  /**
    * The accessibility tree of the document, or of the one match's subtree, with inferred
    * interactivity when asked, down to `depth` levels below the root.
    */
@@ -522,7 +549,8 @@ export type Request =
    */
   | { readonly op: "animationsResume"; readonly token: string }
   /**
-   * The document's doctype and HTML. With `includeShadow`, each open shadow root is serialized inside its host as
+   * The document's HTML: each of its child nodes in order, the doctype and any comment or processing instruction
+   * outside the document element included. With `includeShadow`, each open shadow root is serialized inside its host as
    * declarative shadow DOM, a `<template shadowrootmode="open">` before the host's children.
    */
   | { readonly op: "html"; readonly includeShadow?: boolean | undefined }
@@ -604,6 +632,27 @@ const NormalizedStep = Schema.Union([
   Schema.TaggedStruct("Nth", { index: Schema.Number })
 ])
 
+/**
+ * What a measure's round that ended not ready has sampled of the element's box. The capture carries it to its next
+ * round, and the engine keeps none of it, so samples taken on a timer the browser throttles, as in an iframe out of
+ * view, add up across rounds.
+ */
+export const MeasureSamples = Schema.Struct({
+  /** The element sampled, by an id only the engine that gave it knows. */
+  element: Schema.String,
+  /** Its box at the last sample. */
+  box: Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number }),
+  /** How many samples in a row, the last included, had that box. */
+  still: Schema.Number,
+  /** How many samples the check has to go by, at most the number it needs: at that many, a moving box is reported. */
+  taken: Schema.Number,
+  /** Whether sampling has moved to the timer. */
+  timed: Schema.Boolean,
+  /** When the last sample was taken, by the page's clock, so a timer sample waits a full interval from it. */
+  sampledAt: Schema.Number
+})
+export type MeasureSamples = typeof MeasureSamples.Type
+
 export const Response = Schema.Union([
   Schema.TaggedStruct("Validation", { lines: Schema.Array(Schema.String) }),
   Schema.TaggedStruct("Count", { count: Schema.Number }),
@@ -624,7 +673,12 @@ export const Response = Schema.Union([
     /** For `Fill`: whether the value is to be typed (focused, contents selected) or was set. */
     fill: Schema.NullOr(Schema.Literals(["type", "set", "guarded"])),
     /** For `Select`, once applied: the values of the options it selected, in document order. */
-    selected: Schema.NullOr(Schema.Array(Schema.String))
+    selected: Schema.NullOr(Schema.Array(Schema.String)),
+    /** For `Measure`: the element's box in its viewport, and the document's scroll offset, as the round read them. */
+    box: Schema.optionalKey(Schema.Struct({
+      rect: Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number }),
+      scroll: Point
+    }))
   }),
   Schema.TaggedStruct("NotReady", {
     reason: NotReady,
@@ -637,7 +691,9 @@ export const Response = Schema.Union([
      * Whether the round recorded reportable evidence in history. An incomplete stability baseline adds none,
      * even with rendered disabled; an observed blocker or established instability does.
      */
-    checked: Schema.Boolean
+    checked: Schema.Boolean,
+    /** For `Measure`, once it has sampled a box: what the next round goes on from, if the capture sends it back. */
+    samples: Schema.optionalKey(MeasureSamples)
   }),
   Schema.TaggedStruct("Final", { final: Final }),
   Schema.TaggedStruct("Guarded", { blocked: Schema.NullOr(Schema.String) }),
@@ -653,7 +709,11 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("InvalidColor", {}),
   /** A `style` adopted, or an `unstyle` removed. */
   Schema.TaggedStruct("Styled", {}),
-  Schema.TaggedStruct("Inserted", { inserted: Schema.Boolean }),
+  /**
+   * An `insert`'s outcome: `declined` when an armed fill guard or the page's cancelled `beforeinput` stopped it,
+   * and otherwise whether the editing command inserted the text.
+   */
+  Schema.TaggedStruct("Inserted", { inserted: Schema.Boolean, declined: Schema.Boolean }),
   /** The focused element is the `index`th of the document's frames, in the order a `"iframe, frame"` query finds them. */
   Schema.TaggedStruct("InFrame", { index: Schema.Number }),
   Schema.TaggedStruct("FillGuard", {
@@ -716,6 +776,11 @@ export const Response = Schema.Union([
     /** Given an identity, whether the iframe found has it: the same iframe, holding the same frame. */
     held: Schema.optionalKey(Schema.Boolean)
   }),
+  /**
+   * A `frameFocus`'s answer: whether the steps still find the iframe with the identity given, and who has this
+   * document's focus instead of it, or `null` when the iframe has it, or nothing does and that passes.
+   */
+  Schema.TaggedStruct("FrameFocus", { held: Schema.Boolean, active: Schema.NullOr(Schema.String) }),
   Schema.TaggedStruct("Snapshot", { root: SnapNode, generation: Schema.Number }),
   Schema.TaggedStruct("Explained", {
     /** Whether the steps match something now, so there is nothing to explain. */
@@ -814,6 +879,8 @@ export function engine(render: (root: SnapNode) => string) {
     observe: method(IntersectionObserver.prototype, "observe"),
     disconnect: method(IntersectionObserver.prototype, "disconnect")
   }
+  // The element node type, read as the engine loads, so a page that replaces `Node` afterward changes nothing
+  const ELEMENT_NODE = Node.ELEMENT_NODE
   const dom = {
     nodeType: getter(Node.prototype, "nodeType"),
     nodeName: getter(Node.prototype, "nodeName"),
@@ -821,6 +888,8 @@ export function engine(render: (root: SnapNode) => string) {
     parentNode: getter(Node.prototype, "parentNode"),
     parentElement: getter(Node.prototype, "parentElement"),
     childNodes: getter(Node.prototype, "childNodes"),
+    firstChild: getter(Node.prototype, "firstChild"),
+    nextSibling: getter(Node.prototype, "nextSibling"),
     textContent: getter(Node.prototype, "textContent"),
     isConnected: getter(Node.prototype, "isConnected"),
     getRootNode: method(Node.prototype, "getRootNode"),
@@ -838,6 +907,13 @@ export function engine(render: (root: SnapNode) => string) {
     scrollHeight: getter(Element.prototype, "scrollHeight"),
     clientWidth: getter(Element.prototype, "clientWidth"),
     clientHeight: getter(Element.prototype, "clientHeight"),
+    clientLeft: getter(Element.prototype, "clientLeft"),
+    clientTop: getter(Element.prototype, "clientTop"),
+    // The options overload, which `method` can't pick from the two, so the scroll is instant whatever CSS says
+    scrollBy: method(Element.prototype, "scrollBy") as unknown as (receiver: Element, options: ScrollToOptions) => void,
+    scrollTo: method(Element.prototype, "scrollTo") as unknown as (receiver: Element, options: ScrollToOptions) => void,
+    scrollLeft: getter(Element.prototype, "scrollLeft"),
+    scrollTop: getter(Element.prototype, "scrollTop"),
     shadowRoot: getter(Element.prototype, "shadowRoot"),
     attachShadow: method(Element.prototype, "attachShadow"),
     getHTML: method(Element.prototype, "getHTML"),
@@ -864,10 +940,14 @@ export function engine(render: (root: SnapNode) => string) {
     addEventListener: method(EventTarget.prototype, "addEventListener"),
     removeEventListener: method(EventTarget.prototype, "removeEventListener"),
     isContentEditable: getter(HTMLElement.prototype, "isContentEditable"),
+    offsetWidth: getter(HTMLElement.prototype, "offsetWidth"),
+    offsetHeight: getter(HTMLElement.prototype, "offsetHeight"),
     tabIndex: getter(HTMLElement.prototype, "tabIndex"),
     innerText: getter(HTMLElement.prototype, "innerText"),
     activeElement: getter(Document.prototype, "activeElement"),
     documentElement: getter(Document.prototype, "documentElement"),
+    scrollingElement: getter(Document.prototype, "scrollingElement"),
+    body: getter(Document.prototype, "body"),
     doctype: getter(Document.prototype, "doctype"),
     title: getter(Document.prototype, "title"),
     designMode: getter(Document.prototype, "designMode"),
@@ -1319,6 +1399,33 @@ export function engine(render: (root: SnapNode) => string) {
     return Array.from(dom.childNodes(node))
   }
 
+  /**
+   * The flat-tree child nodes whose content a node renders: none for a textarea, whose child text is its default
+   * value, and for a closed details only its first summary, unless `hidden` asks for the content it hides too.
+   */
+  const renderedChildNodes = (node: Node, hidden = false): Array<Node> => {
+    if (node instanceof HTMLTextAreaElement) return []
+    const children = flatChildNodes(node)
+    if (hidden || !(node instanceof HTMLDetailsElement) || node.open) return children
+    const summary = children.find((child) => child instanceof Element && dom.localName(child) === "summary")
+    return summary === undefined ? [] : [summary]
+  }
+
+  /** Whether `parent`, the flat-tree parent of `child`, renders it: `renderedChildNodes`, asked from the child. */
+  const rendersChild = (parent: Element, child: Element): boolean =>
+    !(parent instanceof HTMLTextAreaElement || parent instanceof HTMLDetailsElement) ||
+    renderedChildNodes(parent).includes(child)
+
+  /**
+   * Whether a node's text runs into its neighbours': text and inline elements do, and `<br>` always separates. A
+   * `display: contents` element has no box, so it adds no boundary of its own and its children decide.
+   */
+  const runsInline = (node: Node): boolean => {
+    if (!(node instanceof Element)) return true
+    const display = getComputedStyle(node).display
+    return display === "contents" || (display === "inline" && dom.localName(node) !== "br")
+  }
+
   const flatChildElements = (element: Element): Array<Element> => {
     const out: Array<Element> = []
     for (const child of flatChildNodes(element)) {
@@ -1365,10 +1472,15 @@ export function engine(render: (root: SnapNode) => string) {
   /** An element's text: flat-tree text content, whitespace collapsed. */
   const textOf = (element: Element): string => collapse(textOfNode(element))
 
+  /**
+   * Whether a text, as written, matches: a regular expression tests it as it is, line breaks and repeated spaces
+   * included; a string compares with both sides' whitespace collapsed.
+   */
   const matches = (matcher: TextMatcher, text: string): boolean => {
     if (matcher._tag === "RegExp") return new RegExp(matcher.source, matcher.flags).test(text)
+    const actual = collapse(text)
     const expected = collapse(matcher.value)
-    return matcher.exact ? text === expected : text.toLowerCase().includes(expected.toLowerCase())
+    return matcher.exact ? actual === expected : actual.toLowerCase().includes(expected.toLowerCase())
   }
 
   // Roles
@@ -1586,14 +1698,18 @@ export function engine(render: (root: SnapNode) => string) {
   ])
   const presentationConflict = (element: Element, implicit: string | null): boolean => {
     if (focusable(element)) return true
+    // An implicit generic role is HTML-AAM's fallback for an element with no role of its own, so the naming
+    // exceptions, which are for the role, don't apply to it.
+    const role = implicit === "generic" ? "" : implicit ?? ""
     // One attribute snapshot avoids probing every possible global property on every presentation candidate.
     for (const attribute of dom.getAttributeNames(element)) {
       if (GLOBAL_ARIA.has(attribute)) return true
       if (
         (attribute === "aria-label" || attribute === "aria-labelledby") &&
-        !PRESENTATION_NAME_PROHIBITED.has(implicit ?? "")
+        !PRESENTATION_NAME_PROHIBITED.has(role)
       ) return true
-      if (attribute === "aria-roledescription" && implicit !== "generic") return true
+      // Only an explicit generic role prohibits aria-roledescription, and a presentation candidate has none.
+      if (attribute === "aria-roledescription") return true
     }
     return false
   }
@@ -1787,15 +1903,18 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   const roleCache = new Map<Element, string | null>()
+  /** The first role token of the `role` attribute that is a known role. */
+  const explicitRole = (element: Element): string | null => {
+    for (const token of (dom.getAttribute(element, "role") ?? "").split(/\s+/)) {
+      if (KNOWN_ROLES.has(token)) return token
+    }
+    return null
+  }
+
   /** Shared role computation, including ARIA presentation conflict resolution and required-child inheritance. */
   const roleOf = (element: Element): string | null => {
     if (roleCache.has(element)) return roleCache.get(element)!
-    let explicit: string | null = null
-    for (const token of (dom.getAttribute(element, "role") ?? "").split(/\s+/)) {
-      if (!KNOWN_ROLES.has(token)) continue
-      explicit = token
-      break
-    }
+    const explicit = explicitRole(element)
     let role = explicit
     if (explicit === null || explicit === "none" || explicit === "presentation") {
       const implicit = implicitRole(element)
@@ -1823,7 +1942,8 @@ export function engine(render: (root: SnapNode) => string) {
    * Whether a `display: contents` element shows what it holds. It has no box of its own, so it's judged by its
    * computed `visibility` and by its nearest flat-tree ancestor with a box: that one must not be `display: none`,
    * inside one, or skipping its content (`content-visibility: hidden`, or `auto` off screen with
-   * `contentVisibilityAuto`). With `opacityProperty`, opacity 0 hides it too: its own, a `display: contents`
+   * `contentVisibilityAuto`). Each ancestor up to that one must also render the child on the way, which a closed
+   * details does only for its first summary and a textarea for none. With `opacityProperty`, opacity 0 hides it too: its own, a `display: contents`
    * ancestor's on the way up, or that boxed ancestor's or one above it.
    */
   const contentsShown = (
@@ -1833,7 +1953,9 @@ export function engine(render: (root: SnapNode) => string) {
     const opacityProperty = options?.opacityProperty ?? false
     const own = getComputedStyle(element)
     if (own.visibility !== "visible" || (opacityProperty && own.opacity === "0")) return false
-    for (let current = flatParent(element); current !== null; current = flatParent(current)) {
+    let child = element
+    for (let current = flatParent(element); current !== null; child = current, current = flatParent(current)) {
+      if (!rendersChild(current, child)) return false
       const style = getComputedStyle(current)
       if (style.display === "contents") {
         if (opacityProperty && style.opacity === "0") return false
@@ -1978,6 +2100,25 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   const visible = (element: Element): boolean => rendered(element, true)
+
+  /** Whether the element's own border box has a positive width and height. */
+  const ownArea = (element: Element): boolean => {
+    const box = dom.getBoundingClientRect(element)
+    return box.width > 0 && box.height > 0
+  }
+
+  /**
+   * Whether the element, or for `display: contents` the flat-tree content it shows, has a layout box, whatever its CSS
+   * visibility or size: what a scroll needs. An element under `display: none` has none.
+   */
+  const hasBox = (element: Element): boolean => {
+    if (dom.getClientRects(element).length > 0) return true
+    if (getComputedStyle(element).display !== "contents") return false
+    for (const child of flatChildNodes(element)) {
+      if (child instanceof Element ? hasBox(child) : child instanceof Text && renderedText(child)) return true
+    }
+    return false
+  }
 
   // Accessible names (accname 1.2)
   /**
@@ -2207,20 +2348,17 @@ export function engine(render: (root: SnapNode) => string) {
       // Content on the element itself replaces its children.
       content += own
     } else {
-      for (const node of flatChildNodes(element)) {
+      for (const node of renderedChildNodes(element, child.includeHidden || child.hiddenReference)) {
         if (node instanceof Element && SKIPPED.has(dom.localName(node))) continue
         const name = nameOfNode(node, child)
-        // Only an inline child runs into its neighbours; <br> always separates.
-        const inline = !(node instanceof Element) ||
-          (getComputedStyle(node).display === "inline" && dom.localName(node) !== "br")
-        content += inline ? name : ` ${name} `
+        content += runsInline(node) ? name : ` ${name} `
       }
       // Elements it owns through aria-owns follow its children
       for (const owned of (dom.getAttribute(element, "aria-owns") ?? "").split(ID_SEPARATOR)) {
         const target = owned === "" ? null : byId(element, owned)
         if (target === null) continue
         const name = nameOfElement(target, child)
-        content += getComputedStyle(target).display === "inline" ? name : ` ${name} `
+        content += runsInline(target) ? name : ` ${name} `
       }
     }
     return content + (cssContent(element, "::after") ?? "")
@@ -2274,7 +2412,7 @@ export function engine(render: (root: SnapNode) => string) {
     // 2D: the host language's label
     if (role !== "none" && role !== "presentation") {
       const native = nativeName(element, context)
-      if (native.trim() !== "") {
+      if (native !== null) {
         nameSource(context, element, "native")
         return native
       }
@@ -2282,6 +2420,8 @@ export function engine(render: (root: SnapNode) => string) {
     // 2F: name from content. In the target's own content, only a descendant whose role allows it.
     const fromContent = context.embedded === "reference" ||
       (role !== null && NAME_FROM_CONTENT.has(role)) ||
+      // A summary without a role is named by its content too, before its title, as Chromium names it
+      (role === null && dom.localName(element) === "summary") ||
       (context.embedded === "descendant" && (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role)))
     if (fromContent) {
       const child: NameContext = context.embedded === "self" ? { ...context, embedded: "descendant" } : context
@@ -2294,11 +2434,17 @@ export function engine(render: (root: SnapNode) => string) {
         return content
       }
     }
-    // 2I: the tooltip, except on a presentational element, then a placeholder (HTML-AAM)
+    // 2I: the tooltip, except on a presentational element, then an image input's default, then a placeholder
     const title = role === "none" || role === "presentation" ? "" : dom.getAttribute(element, "title") ?? ""
     if (title.trim() !== "") {
       nameSource(context, element, "title")
       return title
+    }
+    // An image input with nothing else to name it submits, so it's named as a submit input is, never by a placeholder
+    if (element instanceof HTMLInputElement && element.type === "image") {
+      nameSource(context, element, "native")
+      if (inField(element)) context.contribution.fieldContent = true
+      return "Submit"
     }
     const placeholder = dom.getAttribute(element, "placeholder") ?? ""
     if ((element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) && placeholder.trim() !== "") {
@@ -2314,54 +2460,65 @@ export function engine(render: (root: SnapNode) => string) {
     embedded: "reference"
   })
 
-  const nativeName = (element: Element, context: NameContext): string => {
-    if (element instanceof HTMLInputElement) {
-      if (element.type === "submit" || element.type === "reset" || element.type === "button") {
-        const value = element.value !== "" ?
-          element.value :
-          element.type === "submit" ?
-          "Submit" :
-          element.type === "reset"
-          ? "Reset"
-          : ""
-        if (value !== "" && inField(element)) context.contribution.fieldContent = true
-        return value
-      }
-      if (element.type === "image") {
-        const value = element.alt !== "" ? element.alt : element.value
-        if (value !== "" && inField(element)) context.contribution.fieldContent = true
-        return value
-      }
-    }
+  /**
+   * The host language's name, as Chromium computes it: the text of the first native source that gives one, else
+   * `null`. A button-like or image input's value attribute and a table's caption end the computation there when
+   * present, even empty.
+   */
+  const nativeName = (element: Element, context: NameContext): string | null => {
+    const given = (text: string): string | null => text.trim() === "" ? null : text
     const labels = labelsOf(element)
     if (labels.length > 0) {
-      return labels.map((label) => nameOfElement(label, reference(context, label))).join(" ")
+      const name = labels.map((label) => nameOfElement(label, reference(context, label))).join(" ")
+      if (name.trim() !== "") return name
+    }
+    const image = element instanceof HTMLInputElement && element.type === "image"
+    if (image || buttonLikeInput(element)) {
+      const alt = image ? given(dom.getAttribute(element, "alt") ?? "") : null
+      // A value attribute names the input whenever it's present, even blank; the defaults need it absent
+      const value = alt ?? (dom.hasAttribute(element, "value") ?
+        element.value :
+        element.type === "submit" ?
+        "Submit" :
+        element.type === "reset" ?
+        "Reset" :
+        null)
+      if (value !== null && value.trim() !== "" && inField(element)) context.contribution.fieldContent = true
+      // An image input with none of these is named by its title, then "Submit", in the tooltip step
+      return value
     }
     if (element instanceof HTMLImageElement || element instanceof HTMLAreaElement) {
       const alt = dom.getAttribute(element, "alt") ?? ""
       if (alt.trim() !== "" && inField(element)) context.contribution.fieldContent = true
-      return alt
+      return given(alt)
     }
     const first = (selector: string) => Array.from(dom.children(element)).find((child) => dom.matches(child, selector))
     if (element instanceof HTMLFieldSetElement) {
       const legend = first("legend")
-      return legend === undefined ? "" : nameOfElement(legend, reference(context, legend))
+      return legend === undefined ? null : given(nameOfElement(legend, reference(context, legend)))
     }
     if (element instanceof HTMLTableElement) {
       const caption = first("caption")
-      return caption === undefined ? "" : nameOfElement(caption, reference(context, caption))
+      // A caption names its table even when it's empty; the obsolete summary attribute only a table without one
+      return caption === undefined ?
+        given(dom.getAttribute(element, "summary") ?? "") :
+        nameOfElement(caption, reference(context, caption))
     }
     if (dom.localName(element) === "figure") {
       const caption = first("figcaption")
-      return caption === undefined ? "" : nameOfElement(caption, reference(context, caption))
+      return caption === undefined ? null : given(nameOfElement(caption, reference(context, caption)))
     }
-    if (element instanceof SVGSVGElement) {
+    if (element instanceof SVGElement) {
       const title = first("title")
-      if (title === undefined) return ""
-      if (textContainsField(title)) context.contribution.fieldContent = true
-      return dom.textContent(title) ?? ""
+      if (title !== undefined) {
+        if (textContainsField(title)) context.contribution.fieldContent = true
+        const name = given(dom.textContent(title) ?? "")
+        if (name !== null) return name
+      }
+      // An SVG link's xlink:title, after its title child
+      return dom.localName(element) === "a" ? given(dom.getAttribute(element, "xlink:title") ?? "") : null
     }
-    return ""
+    return null
   }
 
   let provenance = false
@@ -2371,6 +2528,14 @@ export function engine(render: (root: SnapNode) => string) {
   const hiddenNameCache = new Map<Element, string>()
   const descriptionCache = new Map<Element, string>()
   const hiddenDescriptionCache = new Map<Element, string>()
+  /**
+   * Whether an element's role prohibits it a name of its own. Only an explicit `generic` does: the implicit one is
+   * HTML-AAM's fallback for an element with no role, such as a bare `a`, a `div` or an unknown role token, whose
+   * `aria-label`, `aria-labelledby` and `title` the browsers keep.
+   */
+  const prohibitsName = (element: Element, role: string | null): boolean =>
+    role !== null && NAME_PROHIBITED.has(role) && (role !== "generic" || explicitRole(element) === "generic")
+
   /** An element's accessible name, as a flat string. With `includeHidden`, hidden descendants count too. */
   const accessibleName = (element: Element, includeHidden: boolean): string => {
     const cache = includeHidden ? hiddenNameCache : nameCache
@@ -2383,7 +2548,7 @@ export function engine(render: (root: SnapNode) => string) {
     let name: string
     try {
       // This restriction is on the root, not on descendants or references contributing to another element's name.
-      name = role !== null && NAME_PROHIBITED.has(role) ? "" : flatString(
+      name = prohibitsName(element, role) ? "" : flatString(
         nameOfElement(element, {
           visited: new Set(),
           labelledBy: false,
@@ -2548,23 +2713,24 @@ export function engine(render: (root: SnapNode) => string) {
     element instanceof HTMLMeterElement || element instanceof HTMLOutputElement ||
     element instanceof HTMLProgressElement
 
+  /** The texts that label an element, as written. */
   const labelTexts = (element: Element): Array<string> => {
     const texts: Array<string> = []
     for (
       const id of (dom.getAttribute(element, "aria-labelledby") ?? "").split(ID_SEPARATOR).filter((id) => id !== "")
     ) {
       const target = byId(element, id)
-      if (target !== null) texts.push(textOf(target))
+      if (target !== null) texts.push(textOfNode(target))
     }
     const label = dom.getAttribute(element, "aria-label")
-    if (label !== null) texts.push(collapse(label))
-    for (const each of labelsOf(element)) texts.push(textOf(each))
+    if (label !== null) texts.push(label)
+    for (const each of labelsOf(element)) texts.push(textOfNode(each))
     return texts
   }
 
   const attributeMatches = (element: Element, attribute: string, matcher: TextMatcher): boolean => {
     const value = dom.getAttribute(element, attribute)
-    return value !== null && matches(matcher, collapse(value))
+    return value !== null && matches(matcher, value)
   }
 
   /**
@@ -2597,7 +2763,7 @@ export function engine(render: (root: SnapNode) => string) {
     const found: Array<Element> = []
     for (let index = 0, length = dom.snapshotLength(result); index < length; index++) {
       const node = dom.snapshotItem(result, index)
-      if (node !== null && dom.nodeType(node) === Node.ELEMENT_NODE) found.push(node as Element)
+      if (node !== null && dom.nodeType(node) === ELEMENT_NODE) found.push(node as Element)
     }
     return found
   }
@@ -2622,6 +2788,263 @@ export function engine(render: (root: SnapNode) => string) {
    */
   let xpathProbe: Element | undefined
 
+  /** A compound of a complex selector, with the combinator that joins it to the compound on its left. */
+  interface CssPart {
+    readonly combinator: " " | ">" | "+" | "~" | null
+    readonly compound: string
+  }
+
+  /** A member of a selector list: its text, its compounds, and whether it names `:scope` anywhere, as itself or `&`. */
+  interface CssMember {
+    readonly text: string
+    readonly parts: ReadonlyArray<CssPart>
+    readonly scope: boolean
+  }
+
+  /**
+   * CSS whitespace once the input is preprocessed, the only characters that separate compounds: a no-break space is
+   * part of an identifier.
+   */
+  const CSS_SPACE = /^[ \t\n]$/
+  /** What follows a backslash in an escape: up to six hex digits and the one whitespace that ends them. */
+  const CSS_HEX_ESCAPE = /^([0-9a-fA-F]{1,6})[ \t\n]?/
+  /** A character of an identifier, unescaped: ASCII letters, digits, `-`, `_`, and anything past ASCII. */
+  const CSS_NAME = /^[\w\u0080-￿-]$/
+  /** A character an identifier starts with, unescaped, unless it starts with a `-`. */
+  const CSS_NAME_START = /^[A-Za-z_\u0080-￿]$/
+  /** A number, from where the search starts: its sign, its digits and its exponent. */
+  const CSS_NUMBER = /[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?/y
+  /** What follows `url(` when it is a function, whose argument is a string, rather than a URL token. */
+  const CSS_URL_STRING = /[ \t\n]*["']/y
+
+  /**
+   * A token of CSS Syntax, as far as a selector's structure needs: where it ends, and its value. An identifier's
+   * value is its name, escapes decoded; that of a function, `(`, `[` or `{`, which opens a block, is what closes it;
+   * a delimiter's is its character; and any other token, such as a string, a URL, a hash or a number, has none.
+   */
+  interface CssToken {
+    readonly kind: "comment" | "space" | "identifier" | "open" | "delimiter" | "other"
+    readonly value: string
+    readonly end: number
+  }
+
+  /** The token of `selector`, preprocessed input, that starts at `index`. */
+  const cssToken = (selector: string, index: number): CssToken => {
+    const char = selector[index]!
+    const at = (pattern: RegExp, position: number): RegExpExecArray | null => {
+      pattern.lastIndex = position
+      return pattern.exec(selector)
+    }
+    /** Whether an escape starts at `position`: a backslash before a newline escapes nothing. */
+    const escapes = (position: number): boolean => selector[position] === "\\" && selector[position + 1] !== "\n"
+    /** The escape at `position`: where it ends, and the character it stands for, U+FFFD at the end of the input. */
+    const escape = (position: number): { readonly end: number; readonly char: string } => {
+      const hex = CSS_HEX_ESCAPE.exec(selector.slice(position + 1, position + 8))
+      if (hex === null) {
+        return { end: Math.min(position + 2, selector.length), char: selector[position + 1] ?? "�" }
+      }
+      const code = parseInt(hex[1]!, 16)
+      return {
+        end: position + 1 + hex[0].length,
+        char: code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)
+          ? "�"
+          : String.fromCodePoint(code)
+      }
+    }
+    /** Whether an identifier starts at `position`. */
+    const named = (position: number): boolean => {
+      const first = selector[position] ?? ""
+      if (first !== "-") return CSS_NAME_START.test(first) || escapes(position)
+      const second = selector[position + 1] ?? ""
+      return second === "-" || CSS_NAME_START.test(second) || escapes(position + 1)
+    }
+    /** The name at `position`, which is empty when no character of one is there. */
+    const name = (position: number): { readonly end: number; readonly value: string } => {
+      let end = position
+      let value = ""
+      while (end < selector.length) {
+        if (escapes(end)) {
+          const escaped = escape(end)
+          value += escaped.char
+          end = escaped.end
+        } else if (CSS_NAME.test(selector[end]!)) value += selector[end++]!
+        else break
+      }
+      return { end, value }
+    }
+
+    if (char === "/" && selector[index + 1] === "*") {
+      const close = selector.indexOf("*/", index + 2)
+      return { kind: "comment", value: "", end: close < 0 ? selector.length : close + 2 }
+    }
+    if (CSS_SPACE.test(char)) return { kind: "space", value: "", end: index + 1 }
+    if (char === "\"" || char === "'") {
+      // A newline ends a bad string and isn't part of it; one after a backslash continues the string
+      let end = index + 1
+      while (end < selector.length && selector[end] !== char && selector[end] !== "\n") {
+        end = selector[end] !== "\\" ? end + 1 : escapes(end) ? escape(end).end : end + 2
+      }
+      return { kind: "other", value: "", end: selector[end] === char ? end + 1 : end }
+    }
+    if (char === "#" || (char === "@" && named(index + 1))) {
+      const { end } = name(index + 1)
+      return { kind: end === index + 1 ? "delimiter" : "other", value: end === index + 1 ? char : "", end }
+    }
+    const number = at(CSS_NUMBER, index)
+    if (number !== null) {
+      const end = index + number[0].length
+      return { kind: "other", value: "", end: named(end) ? name(end).end : end }
+    }
+    if (selector.startsWith("<!--", index)) return { kind: "other", value: "", end: index + 4 }
+    if (selector.startsWith("-->", index)) return { kind: "other", value: "", end: index + 3 }
+    if (named(index)) {
+      const { end, value } = name(index)
+      if (selector[end] !== "(") return { kind: "identifier", value, end }
+      if (value.toLowerCase() !== "url" || at(CSS_URL_STRING, end + 1) !== null) {
+        return { kind: "open", value: ")", end: end + 1 }
+      }
+      // A URL token, well formed or not, ends at its first `)` that isn't escaped
+      let close = end + 1
+      while (close < selector.length && selector[close] !== ")") close = escapes(close) ? escape(close).end : close + 1
+      return { kind: "other", value: "", end: Math.min(close + 1, selector.length) }
+    }
+    if (char === "(") return { kind: "open", value: ")", end: index + 1 }
+    if (char === "[") return { kind: "open", value: "]", end: index + 1 }
+    if (char === "{") return { kind: "open", value: "}", end: index + 1 }
+    return { kind: "delimiter", value: char, end: index + 1 }
+  }
+
+  /**
+   * A selector list that parses, split at its top-level commas, each member into its compounds: `a > b c` is `a`,
+   * `>` `b` and ` ` `c`. It is read as CSS Syntax reads it, by tokens: CR LF, CR and form feed are one newline, and
+   * NUL is U+FFFD. A function, `(`, `[` or `{` opens a block that only its own closer ends, or the end of the input,
+   * and what a block holds stays in its compound, as a combinator inside `:is()` or an attribute value does. A
+   * comment joins nothing. A member names `:scope` where one colon, then that identifier, with nothing but comments
+   * between them, stand outside `[]` and `{}`, which hold no selector, and where `&` does, which outside a style rule
+   * is `:scope`.
+   */
+  const splitSelector = (source: string): Array<CssMember> => {
+    const selector = source.replace(/\r\n?|\f/g, "\n").replace(/\0/g, "�")
+    const list: Array<CssMember> = []
+    /** What closes each block that is open, the innermost last. */
+    const closers: Array<string> = []
+    let parts: Array<CssPart> = []
+    let compound = ""
+    let combinator: CssPart["combinator"] = null
+    let colons = 0
+    let scope = false
+    let start = 0
+    const flush = () => {
+      if (compound === "") return
+      parts.push({ combinator: parts.length === 0 ? null : combinator ?? " ", compound })
+      compound = ""
+      combinator = null
+    }
+    const finish = (end: number) => {
+      flush()
+      list.push({ text: selector.slice(start, end), parts, scope })
+      parts = []
+      combinator = null
+      scope = false
+      start = end + 1
+    }
+    for (let index = 0; index < selector.length;) {
+      const { end, kind, value } = cssToken(selector, index)
+      const text = selector.slice(index, end)
+      if (kind === "comment") {
+        // A comment between compounds is dropped; one inside a compound stays there, where it separates nothing
+        if (compound !== "") compound += text
+        index = end
+        continue
+      }
+      if (
+        (kind === "identifier" && colons === 1 && value.toLowerCase() === "scope" ||
+          kind === "delimiter" && value === "&") && closers.every((closer) => closer === ")")
+      ) scope = true
+      colons = kind === "delimiter" && value === ":" ? colons + 1 : 0
+      if (kind === "open") {
+        closers.push(value)
+        compound += text
+      } else if (closers.length > 0) {
+        if (kind === "delimiter" && value === closers[closers.length - 1]) closers.pop()
+        compound += text
+      } else if (kind === "space") {
+        flush()
+        combinator ??= " "
+      } else if (kind === "delimiter" && value === ",") {
+        finish(index)
+      } else if (kind === "delimiter" && (value === ">" || value === "+" || value === "~")) {
+        flush()
+        combinator = value
+      } else {
+        compound += text
+      }
+      index = end
+    }
+    finish(selector.length)
+    return list
+  }
+
+  /**
+   * The test of a complex selector's compounds over the composed tree, for one query: `>` and the descendant
+   * combinator step from a shadow root's top-level element to its host, and `+` and `~` stay among the siblings
+   * of one tree. Each compound is tested natively, so what it holds keeps its meaning within one tree. It keeps
+   * each element's native match of each compound, and whether the compounds to the left of each one match from
+   * each element, so one query tests an element against a compound at most once and visits each element from a
+   * compound at most once, whatever the number of candidates.
+   */
+  const composedMatcher = (parts: ReadonlyArray<CssPart>): (element: Element) => boolean => {
+    const matched = parts.map(() => new Map<Element, boolean>())
+    const reached = parts.map(() => new Map<Element, boolean>())
+    const matches = (element: Element, index: number): boolean => {
+      const known = matched[index]!.get(element)
+      if (known !== undefined) return known
+      const result = dom.matches(element, parts[index]!.compound)
+      matched[index]!.set(element, result)
+      return result
+    }
+    /** Whether `other` matches compound `index` and the compounds to its left match from it. */
+    const test = (other: Element, index: number): boolean => matches(other, index) && from(other, index)
+    /** Whether the compounds to the left of `index` match from `current`, whether or not it matches `index`. */
+    const from = (current: Element, index: number): boolean => {
+      if (index === 0) return true
+      const memo = reached[index]!
+      const known = memo.get(current)
+      if (known !== undefined) return known
+      const combinator = parts[index]!.combinator
+      const next = combinator === "+" || combinator === "~" ? dom.previousElementSibling : composedParent
+      if (combinator === ">" || combinator === "+") {
+        const other = next(current)
+        const result = other !== null && test(other, index - 1)
+        memo.set(current, result)
+        return result
+      }
+      // The descendant and `~` combinators hold from an element when they hold from the next one up, or that one
+      // matches: walked iteratively until an element whose answer is known, which all the walked ones share
+      const walked: Array<Element> = []
+      let result = false
+      for (let other: Element | null = current; other !== null;) {
+        const known = memo.get(other)
+        if (known !== undefined) {
+          result = known
+          break
+        }
+        walked.push(other)
+        other = next(other)
+        if (other !== null && test(other, index - 1)) {
+          result = true
+          break
+        }
+      }
+      for (const element of walked) memo.set(element, result)
+      return result
+    }
+    return (element) => from(element, parts.length - 1)
+  }
+
+  /** The detached element a CSS selector is parsed against, so a malformed one fails before any root is searched. */
+  let selectorProbe: Element | undefined
+
   /** The candidates of one query under `scope`, in tree order. */
   const query = (scope: Document | Element, step: Step): Array<Element> => {
     if (step._tag === "XPath") {
@@ -2638,22 +3061,38 @@ export function engine(render: (root: SnapNode) => string) {
           const shadow = dom.shadowRoot(element)
           if (shadow !== null) roots.push(shadow)
         }
-        const found = new Set<Element>()
-        for (const root of roots) {
-          try {
-            const all = root instanceof Document
-              ? dom.documentQuerySelectorAll(root, step.selector)
+        const native = (root: Document | Element | ShadowRoot, selector: string): Array<Element> =>
+          Array.from(
+            root instanceof Document
+              ? dom.documentQuerySelectorAll(root, selector)
               : root instanceof Element
-              ? dom.querySelectorAll(root, step.selector)
-              : root.querySelectorAll(step.selector)
-            for (const element of Array.from(all)) found.add(element)
-          } catch (error) {
-            throw {
-              invalidSelector: true,
-              selector: step.selector,
-              message: error instanceof Error ? error.message : String(error)
-            } satisfies InvalidSelector
+              ? dom.querySelectorAll(root, selector)
+              : root.querySelectorAll(selector)
+          )
+        // A member with no combinator matches natively in each root. So does one that names `:scope`, the element
+        // a native query runs from, which a compound tested on its own can't say.
+        const members = splitSelector(step.selector)
+        const simple = members.filter((member) => member.parts.length === 1 || member.scope)
+          .map((member) => member.text).join(",")
+        const complex = members.filter((member) => member.parts.length > 1 && !member.scope)
+        const found = new Set<Element>()
+        try {
+          if (simple !== "") {
+            for (const root of roots) for (const element of native(root, simple)) found.add(element)
           }
+          for (const member of complex) {
+            const matches = composedMatcher(member.parts)
+            const last = member.parts[member.parts.length - 1]!.compound
+            for (const root of roots) {
+              for (const element of native(root, last)) if (!found.has(element) && matches(element)) found.add(element)
+            }
+          }
+        } catch (error) {
+          throw {
+            invalidSelector: true,
+            selector: step.selector,
+            message: error instanceof Error ? error.message : String(error)
+          } satisfies InvalidSelector
         }
         return under.filter((element) => found.has(element))
       }
@@ -2664,7 +3103,7 @@ export function engine(render: (root: SnapNode) => string) {
         const candidates = (scope instanceof Element ? [scope, ...under] : under).filter((element) =>
           !(element instanceof HTMLSlotElement) && !inHead(element) && !SKIPPED.has(dom.localName(element))
         )
-        const says = (element: Element) => matches(step.matcher, textOf(element))
+        const says = (element: Element) => matches(step.matcher, textOfNode(element))
         return candidates.filter((element) => says(element) && !flatChildElements(element).some(says))
       }
       case "Role":
@@ -2740,6 +3179,18 @@ export function engine(render: (root: SnapNode) => string) {
           }
           break
         }
+        case "Css":
+          // Parsed as written on every resolve, against a detached element, so an empty scope still fails
+          try {
+            dom.matches(selectorProbe ??= dom.createElement(document, "div"), step.selector)
+          } catch (error) {
+            throw {
+              invalidSelector: true,
+              selector: step.selector,
+              message: error instanceof Error ? error.message : String(error)
+            } satisfies InvalidSelector
+          }
+          break
         case "XPath":
           // Checked as written on every resolve, from a detached element, so an empty scope still fails and no
           // document is searched to do it. A valid expression stays valid with its leading step read from an element.
@@ -2779,8 +3230,8 @@ export function engine(render: (root: SnapNode) => string) {
         case "Filter": {
           current = current.filter((scope) => {
             if (!(scope instanceof Element)) return false
-            if (step.hasText !== null && !matches(step.hasText, textOf(scope))) return false
-            if (step.hasNotText !== null && matches(step.hasNotText, textOf(scope))) return false
+            if (step.hasText !== null && !matches(step.hasText, textOfNode(scope))) return false
+            if (step.hasNotText !== null && matches(step.hasNotText, textOfNode(scope))) return false
             if (step.has !== null && resolve(step.has, [scope]).length === 0) return false
             if (step.hasNot !== null && resolve(step.hasNot, [scope]).length > 0) return false
             if (step.visible !== null && visible(scope) !== step.visible) return false
@@ -2844,8 +3295,52 @@ export function engine(render: (root: SnapNode) => string) {
     return out
   }
 
-  /** `aria-disabled` on the element or a flat-tree ancestor, so a slotted element inherits its slot's. */
+  /**
+   * The roles that support `aria-disabled` in ARIA 1.2: the widget roles, `application`, `group` and their
+   * subclasses. On an element of any other role, such as a heading or plain text, `aria-disabled` has no effect.
+   */
+  const ARIA_DISABLED_ROLES = new Set([
+    "application",
+    "button",
+    "checkbox",
+    "columnheader",
+    "combobox",
+    "grid",
+    "gridcell",
+    "group",
+    "link",
+    "listbox",
+    "menu",
+    "menubar",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "option",
+    "radio",
+    "radiogroup",
+    "row",
+    "rowheader",
+    "scrollbar",
+    "searchbox",
+    "separator",
+    "slider",
+    "spinbutton",
+    "switch",
+    "tab",
+    "tablist",
+    "textbox",
+    "toolbar",
+    "tree",
+    "treegrid",
+    "treeitem"
+  ])
+
+  /**
+   * `aria-disabled="true"` on an element whose role supports it, or on a flat-tree ancestor of one, so a slotted
+   * element inherits its slot's. A nearer `aria-disabled="false"` doesn't re-enable a descendant of a disabled one.
+   */
   const ariaDisabled = (element: Element): boolean => {
+    if (!ARIA_DISABLED_ROLES.has(roleOf(element) ?? "")) return false
     for (let current: Element | null = element; current !== null; current = flatParent(current)) {
       if (dom.getAttribute(current, "aria-disabled") === "true") return true
     }
@@ -2882,6 +3377,9 @@ export function engine(render: (root: SnapNode) => string) {
 
   const SET = new Set(["date", "datetime-local", "month", "week", "time", "color", "range"])
 
+  /** Input types the readonly attribute applies to; it doesn't stop a color or range input changing. */
+  const READONLY_APPLIES = new Set([...TYPED, "date", "datetime-local", "month", "week", "time"])
+
   const settable = (element: Element): element is HTMLInputElement =>
     element instanceof HTMLInputElement && SET.has(element.type)
 
@@ -2913,7 +3411,8 @@ export function engine(render: (root: SnapNode) => string) {
 
   /** The Editable predicate: enabled, not read-only, and an editable kind (CONCEPTS.md §8). */
   const readOnly = (element: Element): boolean =>
-    ((element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) && element.readOnly) ||
+    (element instanceof HTMLTextAreaElement && element.readOnly) ||
+    (element instanceof HTMLInputElement && READONLY_APPLIES.has(element.type) && element.readOnly) ||
     dom.getAttribute(element, "aria-readonly") === "true"
 
   const CHECKABLE_ROLES = new Set([
@@ -2946,9 +3445,8 @@ export function engine(render: (root: SnapNode) => string) {
         checked: false
       }
     }
-    // Invalid optional state must not authorize check/uncheck input.
-    const fallback = role === "option" || role === "treeitem" ? null : false
-    return { state: fallback, checked: fallback }
+    // An absent or unrecognized value is unchecked on every checkable role, so check clicks and then verifies
+    return { state: false, checked: false }
   }
 
   const checkedOf = (element: Element): boolean | null => checkedState(element).checked
@@ -3122,6 +3620,51 @@ export function engine(render: (root: SnapNode) => string) {
     }
     return active
   }
+  /**
+   * Who has the focus instead of the element, where input sent to the focused element would miss it, or `null` when
+   * it would reach it: the element, an element inside it, or the editing host or design-mode document it edits in.
+   */
+  const focusMiss = (element: Element): string | null => {
+    // An invisible, inert, or disabled element loses the focus at the browser's next rendering update, which may come
+    // before or after the input does. An element with no box, or a zero-size one, isn't among them: one with no box
+    // can't take the focus, which the comparison below finds, and a zero-size one keeps it and takes input
+    clearTreeCaches()
+    const visibility = getComputedStyle(element).visibility
+    if (
+      visibility === "hidden" || visibility === "collapse" || inertReason(element) !== null ||
+      element.matches(":disabled")
+    ) {
+      return "no element, since an invisible, inert, or disabled element can't keep the focus"
+    }
+    return focusElsewhere(element)
+  }
+  /** Whether no element in particular has the document's focus, so its keys go to the body or the root element. */
+  const nothingFocused = (): boolean => {
+    const active = deepActive()
+    return active === null || active === dom.body(document) || active === dom.documentElement(document)
+  }
+  /** `focusMiss` by where the focus is now alone, whatever the element's state. */
+  const focusElsewhere = (element: Element): string | null => {
+    const active = deepActive()
+    if (active === null) return "nothing"
+    if (flatContains(element, active)) return null
+    if (flatContains(active, element) && active instanceof HTMLElement && dom.isContentEditable(active)) return null
+    if (
+      dom.designMode(document) === "on" && (active === dom.body(document) || active === dom.documentElement(document))
+    ) {
+      return null
+    }
+    return describe(active)
+  }
+  const focusMissed = (element: Element, active: string): Response => ({
+    _tag: "Final",
+    final: {
+      _tag: "WrongElement",
+      expected: "the focus on the element",
+      element: active,
+      hint: `${describe(element)} didn't keep the focus, so input would reach ${active} instead; nothing was sent`
+    }
+  })
 
   const valueOf = (element: Element): string | null =>
     element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ||
@@ -3194,19 +3737,23 @@ export function engine(render: (root: SnapNode) => string) {
   /** Paint-stack membership ignores overlays without mistaking their coverage for clipping. */
   const exposedFragment = (element: Element, clip?: Clip): boolean => {
     for (const rect of fragments(element, clip)) {
-      const x = fragmentCenter(rect.left, rect.right)
-      const y = fragmentCenter(rect.top, rect.bottom)
-      const roots: Array<Document | ShadowRoot> = [document]
-      const seen = new Set<Document | ShadowRoot>()
-      while (roots.length > 0) {
-        const root = roots.pop()!
-        if (seen.has(root)) continue
-        seen.add(root)
-        for (const hit of root instanceof Document ? dom.elementsFromPoint(root, x, y) : root.elementsFromPoint(x, y)) {
-          if (flatContains(element, hit)) return true
-          const shadow = dom.shadowRoot(hit)
-          if (shadow !== null) roots.push(shadow)
-        }
+      if (paintedAt(element, fragmentCenter(rect.left, rect.right), fragmentCenter(rect.top, rect.bottom))) return true
+    }
+    return false
+  }
+
+  /** Whether the browser's paint stack at a point, through open shadow roots, holds the element or a descendant. */
+  const paintedAt = (element: Element, x: number, y: number): boolean => {
+    const roots: Array<Document | ShadowRoot> = [document]
+    const seen = new Set<Document | ShadowRoot>()
+    while (roots.length > 0) {
+      const root = roots.pop()!
+      if (seen.has(root)) continue
+      seen.add(root)
+      for (const hit of root instanceof Document ? dom.elementsFromPoint(root, x, y) : root.elementsFromPoint(x, y)) {
+        if (flatContains(element, hit)) return true
+        const shadow = dom.shadowRoot(hit)
+        if (shadow !== null) roots.push(shadow)
       }
     }
     return false
@@ -3273,11 +3820,142 @@ export function engine(render: (root: SnapNode) => string) {
    * rendering update. `nearest` is left out: it doesn't move an element already in view.
    */
   const coverAlignments = ["end", "center", "start"] as const
-  // It leaves `scrolled`, which says the target was scrolled into view, and allows that scroll once a round
-  const scrollAside = (element: Element, state: { alignment: number }) => {
+  // It leaves `scrolled`, which says the target was scrolled into view, and allows that scroll once a round.
+  // With an explicit position, the point is aligned rather than the element.
+  const scrollAside = (
+    element: Element,
+    position: { readonly x: number; readonly y: number } | null,
+    inherited: Clip | undefined,
+    state: { alignment: number }
+  ) => {
     const alignment = coverAlignments[state.alignment % coverAlignments.length]!
-    dom.scrollIntoView(element, { block: alignment, inline: alignment, behavior: "instant" })
+    if (position === null) dom.scrollIntoView(element, { block: alignment, inline: alignment, behavior: "instant" })
+    else scrollToPoint(element, position, inherited, alignment)
     state.alignment = (state.alignment + 1) % coverAlignments.length
+  }
+
+  /** An explicit position's point: the element's padding-box origin plus the offset. */
+  const positionPoint = (element: Element, position: { readonly x: number; readonly y: number }) => {
+    const rect = dom.getBoundingClientRect(element)
+    const style = getComputedStyle(element)
+    return {
+      x: rect.left + parseFloat(style.borderLeftWidth) + position.x,
+      y: rect.top + parseFloat(style.borderTopWidth) + position.y
+    }
+  }
+
+  /**
+   * Scrolls an explicit position's point into view: in each ancestor with scrollable overflow, innermost first, then
+   * in the viewport. Aligning the element can't reach a point far inside an element larger than the scrollport.
+   * Which ancestors scroll the point, which way, and by how much, is measured on each axis, not read from their
+   * styles: an ancestor counts only when its scroll offset moves the point, and the move gives its scale, negative in
+   * a mirrored scroller. An ancestor that can't bring the point closer is put back. The point is placed in the part of
+   * each scroller the viewport and the parent frames leave in view, or in all of it when none is, decided on each
+   * axis alone, since a transform can mirror one axis and not the other. Without an
+   * alignment, only a scroller the point lies outside is scrolled, to put it at the centre; with one, every scroller
+   * puts it at that edge or the centre. Without an alignment, a point the browser already paints the element at
+   * is left where it is, and no ancestor is tried. Answers whether a scroller brought the point closer.
+   */
+  const scrollToPoint = (
+    element: Element,
+    position: { readonly x: number; readonly y: number },
+    inherited?: Clip,
+    alignment?: typeof coverAlignments[number]
+  ): boolean => {
+    type Interval = { readonly low: number; readonly high: number }
+    let scrolled = false
+    const bounds = viewportBounds(inherited)
+    const across: Interval = { low: bounds.left, high: bounds.right }
+    const down: Interval = { low: bounds.top, high: bounds.bottom }
+    // A point already exposed, inside the viewport and the parent frames' clip with the element in the paint stack
+    // there, needs no scroll: nothing is tried, so no ancestor sees a scroll event
+    if (alignment === undefined) {
+      const point = positionPoint(element, position)
+      if (
+        point.x >= bounds.left && point.x < bounds.right && point.y >= bounds.top && point.y < bounds.bottom &&
+        paintedAt(element, point.x, point.y)
+      ) return false
+    }
+    const offset = (point: number, low: number, high: number): number => {
+      if (point >= low && point < high && alignment === undefined) return 0
+      return point - (alignment === "start" ? low : alignment === "end" ? high - 1 : (low + high) / 2)
+    }
+    // Moves the point into a scroller's interval along one axis, with the scale first estimated from its box. An axis
+    // that is mirrored draws the scroller's borders and scrollbar on its other side, so it has an interval of its own;
+    // the viewport, which no transform mirrors, has none.
+    const shift = (scroller: Element, axis: "x" | "y", scale: number, upright: Interval, mirrored: Interval | null) => {
+      const read = () => positionPoint(element, position)[axis]
+      const before = read()
+      const scrollOffset = () => axis === "x" ? dom.scrollLeft(scroller) : dom.scrollTop(scroller)
+      const scrollBy = (by: number) =>
+        dom.scrollBy(scroller, { left: axis === "x" ? by : 0, top: axis === "y" ? by : 0, behavior: "instant" })
+      const distance = (interval: Interval) => offset(before, interval.low, interval.high)
+      const start = scrollOffset()
+      const estimate = distance(upright) || (mirrored === null ? 0 : distance(mirrored))
+      if (estimate === 0) return
+      // A scroller at its end has room only the other way, and a mirrored one moves the point the other way
+      scrollBy(estimate / scale)
+      if (mirrored !== null && scrollOffset() === start) scrollBy(-estimate / scale)
+      const by = scrollOffset() - start
+      if (by === 0) return
+      let moved = before - read()
+      let wanted = estimate
+      // Less than a hundredth of a pixel is the rounding of a transform, not a move
+      if (Math.abs(moved) >= 0.01) {
+        wanted = distance(mirrored !== null && moved / by < 0 ? mirrored : upright)
+        // The measured scale and direction correct what the estimate left
+        const rest = (wanted - moved) * by / moved
+        if (Math.abs(rest) >= 1) {
+          scrollBy(rest)
+          moved = before - read()
+        }
+      }
+      if (Math.abs(wanted) - Math.abs(wanted - moved) >= 0.01) scrolled = true
+      else dom.scrollTo(scroller, { [axis === "x" ? "left" : "top"]: start, behavior: "instant" })
+    }
+    const viewport = dom.scrollingElement(document)
+    for (let ancestor = flatParent(element); ancestor !== null; ancestor = flatParent(ancestor)) {
+      if (
+        ancestor === viewport ||
+        (dom.scrollWidth(ancestor) <= dom.clientWidth(ancestor) &&
+          dom.scrollHeight(ancestor) <= dom.clientHeight(ancestor))
+      ) continue
+      // The client box in viewport pixels, scaled as the browser draws the border box
+      const rect = dom.getBoundingClientRect(ancestor)
+      const width = ancestor instanceof HTMLElement ? dom.offsetWidth(ancestor) : 0
+      const height = ancestor instanceof HTMLElement ? dom.offsetHeight(ancestor) : 0
+      const scaleX = width > 0 && rect.width > 0 ? rect.width / width : 1
+      const scaleY = height > 0 && rect.height > 0 ? rect.height / height : 1
+      // The part of an axis's client interval in view, or all of it when none is
+      const shown = (low: number, size: number, view: Interval): Interval => {
+        const high = low + size
+        const visible = { low: Math.max(low, view.low), high: Math.min(high, view.high) }
+        return visible.high > visible.low ? visible : { low, high }
+      }
+      const startX = dom.clientLeft(ancestor) * scaleX
+      const startY = dom.clientTop(ancestor) * scaleY
+      const sizeX = dom.clientWidth(ancestor) * scaleX
+      const sizeY = dom.clientHeight(ancestor) * scaleY
+      shift(
+        ancestor,
+        "x",
+        scaleX,
+        shown(rect.left + startX, sizeX, across),
+        shown(rect.right - startX - sizeX, sizeX, across)
+      )
+      shift(
+        ancestor,
+        "y",
+        scaleY,
+        shown(rect.top + startY, sizeY, down),
+        shown(rect.bottom - startY - sizeY, sizeY, down)
+      )
+    }
+    if (viewport !== null) {
+      shift(viewport, "x", 1, across, null)
+      shift(viewport, "y", 1, down, null)
+    }
+    return scrolled
   }
 
   /** Keep integer-coordinate backends inside the fragment whenever it contains an integer point. */
@@ -3313,12 +3991,7 @@ export function engine(render: (root: SnapNode) => string) {
       }
       return points.length > 0 ? points : first === null ? [] : [first]
     }
-    const rect = dom.getBoundingClientRect(element)
-    const style = getComputedStyle(element)
-    return [{
-      x: rect.left + parseFloat(style.borderLeftWidth) + position.x,
-      y: rect.top + parseFloat(style.borderTopWidth) + position.y
-    }]
+    return [positionPoint(element, position)]
   }
 
   /**
@@ -3341,8 +4014,16 @@ export function engine(render: (root: SnapNode) => string) {
     return hit
   }
 
-  const sameRect = (a: DOMRect, b: DOMRect) =>
-    a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+  /** A box as it was read: a `DOMRect`, or one a measure's samples carried. */
+  type Box = { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+
+  const sameRect = (a: Box, b: Box) => a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+
+  /**
+   * How long a measure waits for a rendered frame before it samples the element's box on a timer instead, and that
+   * timer's interval, in milliseconds.
+   */
+  const measureInterval = 100
 
   const nextFrame = (timeout: number): Promise<boolean> =>
     new Promise((resume) => {
@@ -3583,7 +4264,7 @@ export function engine(render: (root: SnapNode) => string) {
       guard.blocked ??= guard.check()
       return guard.blocked !== null
     }
-    if (blocked()) return { _tag: "Inserted", inserted: false }
+    if (blocked()) return { _tag: "Inserted", inserted: false, declined: true }
     if (active instanceof HTMLIFrameElement || active instanceof HTMLFrameElement) {
       return { _tag: "InFrame", index: resolve([{ _tag: "Css", selector: "iframe, frame" }]).indexOf(active) }
     }
@@ -3595,15 +4276,15 @@ export function engine(render: (root: SnapNode) => string) {
         cancelable: true,
         composed: true
       })
-      if (!dom.dispatchEvent(active, event)) return { _tag: "Inserted", inserted: false }
+      if (!dom.dispatchEvent(active, event)) return { _tag: "Inserted", inserted: false, declined: true }
       // Its handlers may have moved the focus or the selection
-      if (blocked()) return { _tag: "Inserted", inserted: false }
+      if (blocked()) return { _tag: "Inserted", inserted: false, declined: true }
     }
     if (guard !== null) {
       guard.accepted = true
       guard.inserting = true
     }
-    return { _tag: "Inserted", inserted: dom.execCommand(document, "insertText", false, text) }
+    return { _tag: "Inserted", inserted: dom.execCommand(document, "insertText", false, text), declined: false }
   }
 
   // Actions
@@ -3611,7 +4292,7 @@ export function engine(render: (root: SnapNode) => string) {
   let stability: {
     readonly token: string
     readonly element: Element
-    readonly rect: DOMRect
+    readonly rect: Box
     readonly frames: number
   } | null = null
 
@@ -3629,14 +4310,29 @@ export function engine(render: (root: SnapNode) => string) {
       alignment: request.alignment ?? 0,
       frames: 0,
       sampled: false,
+      /** Set once a measure's document rendered no frame for `measureInterval`: later samples wait on the timer. */
+      timed: false,
       tracked: null as Element | null,
-      rects: [] as Array<DOMRect>,
+      /** The tracked element's box at the last sample. */
+      box: null as Box | null,
+      /** How many samples in a row, the last included, had that box. */
+      still: 0,
+      /** How many samples of it the stability check has, at most the number it needs. */
+      taken: 0,
+      /** When this action's last sample was taken, by `now()`. */
+      sampledAt: 0,
       /** Set once the owner stops the action; a pending clipping observation then never continues. */
       stopped: false,
       cancelObservation: undefined as (() => void) | undefined
     }
   }
   type ActionState = ReturnType<typeof createAction>
+  /** Starts the stability check's samples over. */
+  const dropSamples = (state: ActionState) => {
+    state.box = null
+    state.still = 0
+    state.taken = 0
+  }
   const noteAction = (state: ActionState, reason: NotReady) => {
     const key = JSON.stringify(reason)
     if (!state.seen.has(key)) {
@@ -3686,7 +4382,7 @@ export function engine(render: (root: SnapNode) => string) {
     const element = found[0]
     if (element !== state.tracked) {
       state.tracked = element ?? null
-      state.rects = []
+      dropSamples(state)
     }
     // Observation is asynchronous only when a clipping check is needed: a synchronous caller sees no extra turn.
     const observation = element !== undefined && request.checks.inViewport &&
@@ -3730,8 +4426,16 @@ export function engine(render: (root: SnapNode) => string) {
       let reason: NotReady | null = null
       // Computed once: its dialog search may walk the whole document
       let inert: NotReady | null = null
+      const position = action._tag === "Point" ? action.position : null
       if (element === undefined) reason = { _tag: "NoMatch" }
       else if (checks.visible && !rendered(element, false)) reason = { _tag: "NotVisible" }
+      // A measure captures the element's own box, so one whose box is empty, as a display:contents element whose
+      // content shows, waits until it has an area
+      else if (action._tag === "Measure" && checks.visible && !ownArea(element)) reason = { _tag: "NotVisible" }
+      // Scrolling needs a box to bring into view, whatever the checks: an element with none (display:none, or
+      // outside the rendering) waits for one. A zero-size or visibility:hidden element has one and scrolls, and a
+      // display:contents element passes when content it shows has one.
+      else if (action._tag === "Scroll" && !hasBox(element)) reason = { _tag: "NotVisible" }
       else if (
         checks.enabled && (
           !enabledControl(element) || (action._tag === "Point" && action.checked === true &&
@@ -3743,23 +4447,27 @@ export function engine(render: (root: SnapNode) => string) {
       else if (checks.inViewport && (visibleFragment(element, request.clip) === null || clipped)) {
         reason = { _tag: "OutsideViewport" }
         if (!state.scrolled) {
-          scrollToFragments(element, request.clip)
+          if (position === null) scrollToFragments(element, request.clip)
+          else scrollToPoint(element, position, request.clip)
           state.scrolled = true
         }
       } else if (checks.stable > 0) {
         const rect = dom.getBoundingClientRect(element)
-        state.rects.push(rect)
-        if (state.rects.length > checks.stable + 1) state.rects.shift()
+        state.still = state.box !== null && sameRect(state.box, rect) ? state.still + 1 : 1
+        state.taken = Math.min(state.taken + 1, checks.stable + 1)
+        state.box = rect
         const unchanged = evidence !== null && evidence.element === element && evidence.frames === checks.stable &&
           sameRect(evidence.rect, rect)
-        if (
-          !unchanged &&
-          (state.rects.length < checks.stable + 1 || !state.rects.every((rect) => sameRect(rect, state.rects[0]!)))
-        ) {
-          reason = { _tag: "NotStable" }
-        }
+        if (!unchanged && state.still < checks.stable + 1) reason = { _tag: "NotStable" }
       }
-      const position = action._tag === "Point" ? action.position : null
+      // The element is in view, but an explicit position's point may not be: scroll the point itself
+      if (
+        reason === null && element !== undefined && position !== null && checks.inViewport &&
+        scrollToPoint(element, position, request.clip)
+      ) {
+        reason = { _tag: "OutsideViewport" }
+        state.scrolled = true
+      }
       const points = reason === null && element !== undefined && (action._tag === "Point" || checks.receivesPointer)
         ? actionPoints(element, position, request.clip, checks.receivesPointer)
         : []
@@ -3770,7 +4478,7 @@ export function engine(render: (root: SnapNode) => string) {
           const hit = hitTarget(point.x, point.y)
           if (hit === null || !flatContains(pointerRecipient(element), hit)) {
             reason = missed(element, hit)
-            if (reason._tag === "Covered" && checks.inViewport) scrollAside(element, state)
+            if (reason._tag === "Covered" && checks.inViewport) scrollAside(element, position, request.clip, state)
           }
         }
       }
@@ -3802,7 +4510,7 @@ export function engine(render: (root: SnapNode) => string) {
             active.blur()
             // Blur handlers can replace the target or change any effective check. Resolve and check again
             // through the ordinary wait loop before selecting a range or allowing native insertion.
-            state.rects = []
+            dropSamples(state)
             return
           }
         }
@@ -3822,7 +4530,7 @@ export function engine(render: (root: SnapNode) => string) {
             const captured = {
               token: `${generation}:${++stabilitySequence}`,
               element,
-              rect: state.rects[state.rects.length - 1]!,
+              rect: state.box!,
               frames: checks.stable
             }
             stability = captured
@@ -3835,9 +4543,9 @@ export function engine(render: (root: SnapNode) => string) {
           return response
         }
       }
-      if (reason!._tag !== "NotStable") state.rects = []
+      if (reason!._tag !== "NotStable") dropSamples(state)
       // A rect still settling within its first frames is the check working, not a reason to report
-      if (reason!._tag !== "NotStable" || state.rects.length === checks.stable + 1) noteAction(state, reason!)
+      if (reason!._tag !== "NotStable" || state.taken === checks.stable + 1) noteAction(state, reason!)
       else if (state.history.length === 0) state.last = reason!
     }
     if (observation === null) return proceed(false)
@@ -3866,20 +4574,98 @@ export function engine(render: (root: SnapNode) => string) {
     state.cancelObservation?.()
   }
 
+  /**
+   * The id a measure's samples name each element by. It carries the engine's `generation`, so another document's
+   * engine doesn't know it, and it isn't one of the `refs` a snapshot hands out.
+   */
+  const measuredIds = new WeakMap<Element, string>()
+  let measuredCount = 0
+  const measuredId = (element: Element): string => {
+    let id = measuredIds.get(element)
+    if (id === undefined) {
+      id = `${generation}:${++measuredCount}`
+      measuredIds.set(element, id)
+    }
+    return id
+  }
+
+  /** Goes on from an earlier round's samples, if the one match is still the element they are of. */
+  const resumeMeasure = (
+    request: Extract<Request, { op: "act" }>,
+    state: ActionState,
+    samples: MeasureSamples
+  ) => {
+    treeScope = {}
+    let found: ReadonlyArray<Element>
+    try {
+      clearTreeCaches()
+      found = resolve(request.steps)
+    } finally {
+      treeScope = null
+    }
+    const element = found[0]
+    if (found.length !== 1 || element === undefined || measuredIds.get(element) !== samples.element) return
+    state.tracked = element
+    state.box = samples.box
+    state.still = samples.still
+    state.taken = samples.taken
+    state.timed = samples.timed
+    state.sampledAt = samples.sampledAt
+    // The carried samples are the baseline: this round's first sample waits, as any later one does
+    state.sampled = true
+  }
+
   const act = async (request: Extract<Request, { op: "act" }>): Promise<Response> => {
     const state = createAction(request)
+    const measure = request.action._tag === "Measure"
+    if (measure && request.samples !== undefined) resumeMeasure(request, state, request.samples)
+    const response = await actRounds(request, state)
+    const { box, tracked } = state
+    if (!measure || response._tag !== "NotReady" || tracked === null || box === null) return response
+    return {
+      ...response,
+      samples: {
+        element: measuredId(tracked),
+        box: { x: box.x, y: box.y, width: box.width, height: box.height },
+        still: state.still,
+        taken: state.taken,
+        timed: state.timed,
+        sampledAt: state.sampledAt
+      }
+    }
+  }
+
+  const actRounds = async (request: Extract<Request, { op: "act" }>, state: ActionState): Promise<Response> => {
     while (true) {
       const left = state.end - now()
       if (left <= 0) return actionTimeout(request, state)
       // The baseline is immediate; later samples and the independent rendered check wait for a frame.
       if (state.sampled || (request.checks.rendered && !(request.checks.stable > 0))) {
-        if (!(await nextFrame(left))) {
-          return actionFrameTimeout(request, state)
+        const measure = request.action._tag === "Measure"
+        if (measure && state.timed) {
+          // Each timer sample is a full interval after the last. One due after the round's end waits for the next
+          // round, which carries the time of the last sample. A sample a throttled timer takes after the round's
+          // end still counts, carried to the next round.
+          const due = state.sampledAt + measureInterval - now()
+          if (due > 0) await new Promise<void>((resume) => setTimer(() => resume(), Math.min(left, due)))
+          // A timer can fire a little before the time it was set for: wait out the rest, or end at the round's end
+          if (now() < state.sampledAt + measureInterval) continue
+        } else {
+          // A document that renders no frame, as an iframe out of view or a page in the background, still runs its
+          // timers, which can move the element: a measure waits `measureInterval` for a frame at most, then samples
+          // on the timer, since a capture never scrolls to make it render
+          const wait = measure ? Math.min(left, measureInterval) : left
+          if (!(await nextFrame(wait))) {
+            if (!measure) return actionFrameTimeout(request, state)
+            if (left <= measureInterval) return actionTimeout(request, state)
+            state.timed = true
+          }
         }
         state.frames++
       }
       const first = !state.sampled
       state.sampled = true
+      state.sampledAt = now()
       const checked = checkAction(request, state)
       const response = checked instanceof Promise ? await checked : checked
       if (response !== undefined) return response
@@ -3919,6 +4705,16 @@ export function engine(render: (root: SnapNode) => string) {
       }
       case "Checked":
         return { ...answer, checked: checkedOf(element) }
+      case "Measure": {
+        const box = dom.getBoundingClientRect(element)
+        return {
+          ...answer,
+          box: {
+            rect: { x: box.x, y: box.y, width: box.width, height: box.height },
+            scroll: { x: scrollX, y: scrollY }
+          }
+        }
+      }
       case "Blur":
         const blur = blurOf(element)
         if (blur === undefined) {
@@ -3951,9 +4747,12 @@ export function engine(render: (root: SnapNode) => string) {
         }
         return answer
       }
-      case "Focus":
+      case "Focus": {
         if (element instanceof HTMLElement || element instanceof SVGElement) focus(element)
-        return answer
+        // Keys need no focused element: with none, they reach the body, as a shortcut's listener expects
+        const miss = action.recipient === true && !nothingFocused() ? focusElsewhere(element) : null
+        return miss === null ? answer : focusMissed(element, miss)
+      }
       case "Scroll":
         dom.scrollIntoView(element, { block: "center", inline: "center", behavior: "instant" })
         return answer
@@ -3984,7 +4783,10 @@ export function engine(render: (root: SnapNode) => string) {
               return { _tag: "Final", final: { _tag: "Refused", element: describe(element), value: action.value } }
             }
             selectContents(element)
-            return recheckFill() ?? { ...answer, fill: "type" }
+            const selected = recheckFill()
+            if (selected !== undefined) return selected
+            const miss = focusMiss(element)
+            return miss === null ? { ...answer, fill: "type" } : focusMissed(element, miss)
           }
           const candidate = fillCandidate(element, action.value)
           if (candidate === undefined) {
@@ -4000,7 +4802,11 @@ export function engine(render: (root: SnapNode) => string) {
         if (checks.editable && !editableKind(element)) {
           return { _tag: "Final", final: { _tag: "NotEditable", element: describe(element) } }
         }
-        return recheckFill() ?? {
+        const selected = recheckFill()
+        if (selected !== undefined) return selected
+        const miss = focusMiss(element)
+        if (miss !== null) return focusMissed(element, miss)
+        return {
           ...answer,
           fill: dom.designMode(document) === "on" &&
               !(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) ?
@@ -4011,10 +4817,22 @@ export function engine(render: (root: SnapNode) => string) {
       case "Select": {
         const select = element as HTMLSelectElement
         const chosen = new Set<HTMLOptionElement>()
-        for (const [index, option] of Array.from(select.options).entries()) {
-          const matches = action.choices.some((choice) => optionMatches(option, index, choice))
-          option.selected = matches
-          if (matches) chosen.add(option)
+        const options = Array.from(select.options)
+        const matching = (option: HTMLOptionElement, index: number) =>
+          action.choices.some((choice) => optionMatches(option, index, choice))
+        if (select.multiple) {
+          for (const [index, option] of options.entries()) {
+            const matches = matching(option, index)
+            option.selected = matches
+            if (matches) chosen.add(option)
+          }
+        } else {
+          // A select without multiple holds one option: the first match in document order. Setting each option's
+          // `selected` would leave the last match, and deselecting them all makes a drop-down reset to its first
+          // option, so the selection is set once, and -1 clears it.
+          const index = options.findIndex(matching)
+          select.selectedIndex = index
+          if (index >= 0) chosen.add(options[index]!)
         }
         fire(select, "input")
         fire(select, "change")
@@ -4090,16 +4908,20 @@ export function engine(render: (root: SnapNode) => string) {
     return whole ? actual === wanted : actual.includes(wanted)
   }
 
+  /** Whether a text, as written, is a string entry with whitespace collapsed, or matches a regular expression one. */
   const expected = (matcher: TextMatcher, text: string): boolean =>
     matcher._tag === "RegExp"
       ? new RegExp(matcher.source, matcher.flags).test(text)
-      : compare(text, collapse(matcher.value), true, matcher.ignoreCase)
+      : compare(collapse(text), collapse(matcher.value), true, matcher.ignoreCase)
 
-  /** Whether a text contains a string entry, or matches a regular expression one. */
+  /**
+   * Whether a text, as written, contains a string entry with whitespace collapsed, or matches a regular expression
+   * one.
+   */
   const contains = (matcher: TextMatcher, text: string): boolean =>
     matcher._tag === "RegExp"
       ? new RegExp(matcher.source, matcher.flags).test(text)
-      : compare(text, collapse(matcher.value), false, matcher.ignoreCase)
+      : compare(collapse(text), collapse(matcher.value), false, matcher.ignoreCase)
 
   /** A value as written, such as a class or an attribute, matched without collapsing its whitespace. */
   const rawMatches = (matcher: TextMatcher, value: string): boolean =>
@@ -4107,9 +4929,16 @@ export function engine(render: (root: SnapNode) => string) {
       ? new RegExp(matcher.source, matcher.flags).test(value)
       : compare(value, matcher.value, true, matcher.ignoreCase)
 
-  /** An element's text for `toHaveText` and `toContainText`: its rendered text when asked, collapsed alike. */
+  /** An element's text for `toHaveText` and `toContainText`, as written: its rendered text when asked. */
   const expectedTextOf = (element: Element, useInnerText: boolean): string =>
-    useInnerText && element instanceof HTMLElement ? collapse(dom.innerText(element)) : textOf(element)
+    useInnerText && element instanceof HTMLElement ? dom.innerText(element) : textOfNode(element)
+
+  /**
+   * What a text expectation reports it saw: the text as written when an entry is a regular expression, which tests
+   * it so, and otherwise collapsed, as its strings compare it.
+   */
+  const observedTexts = (texts: ReadonlyArray<string>, entries: ReadonlyArray<TextMatcher>): Array<string> =>
+    entries.some((entry) => entry._tag === "RegExp") ? [...texts] : texts.map(collapse)
 
   /** Checks an expectation once: whether it holds, and what was seen. */
   const evaluate = (steps: ReadonlyArray<Step>, expectation: Expectation): { passed: boolean; observed: unknown } => {
@@ -4144,31 +4973,33 @@ export function engine(render: (root: SnapNode) => string) {
         return { passed: found.length === expectation.count, observed: found.length }
       case "Text": {
         const texts = found.map((element) => expectedTextOf(element, expectation.useInnerText))
+        const observed = observedTexts(texts, expectation.expected)
         if (expectation.list) {
           return {
             passed: texts.length === expectation.expected.length &&
               texts.every((text, index) => expected(expectation.expected[index]!, text)),
-            observed: texts
+            observed
           }
         }
         if (found.length !== 1) return { passed: false, observed: { matches: found.length } }
-        return { passed: expected(expectation.expected[0]!, texts[0]!), observed: texts[0] }
+        return { passed: expected(expectation.expected[0]!, texts[0]!), observed: observed[0] }
       }
       case "ContainsText": {
         const texts = found.map((element) => expectedTextOf(element, expectation.useInnerText))
+        const observed = observedTexts(texts, expectation.expected)
         if (expectation.list) {
-          if (expectation.expected.length === 0) return { passed: texts.length === 0, observed: texts }
+          if (expectation.expected.length === 0) return { passed: texts.length === 0, observed }
           // Each entry is contained in a later match than the entry before it
           let next = 0
           for (const entry of expectation.expected) {
             while (next < texts.length && !contains(entry, texts[next]!)) next++
-            if (next === texts.length) return { passed: false, observed: texts }
+            if (next === texts.length) return { passed: false, observed }
             next++
           }
-          return { passed: true, observed: texts }
+          return { passed: true, observed }
         }
         if (found.length !== 1) return { passed: false, observed: { matches: found.length } }
-        return { passed: contains(expectation.expected[0]!, texts[0]!), observed: texts[0] }
+        return { passed: contains(expectation.expected[0]!, texts[0]!), observed: observed[0] }
       }
       case "Class": {
         const texts = found.map((element) => dom.classList(element).toString())
@@ -4224,8 +5055,17 @@ export function engine(render: (root: SnapNode) => string) {
         }
       }
       case "Focused": {
+        // Focused when it is the active element of its own document or shadow root, which the browser retargets to
+        // each host whose tree holds focus, open or closed, whether or not the window has system focus; the
+        // observation names the deepest active element reachable through open shadow roots
+        const root = dom.getRootNode(element)
+        const own = root instanceof ShadowRoot
+          ? root.activeElement
+          : root instanceof Document
+          ? dom.activeElement(root)
+          : null
         const active = deepActive()
-        return { passed: active === element, observed: active === null ? "nothing focused" : describe(active) }
+        return { passed: own === element, observed: active === null ? "nothing focused" : describe(active) }
       }
       case "Empty": {
         const empty = dom.nodeName(element) === "INPUT" || dom.nodeName(element) === "TEXTAREA"
@@ -4569,25 +5409,6 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   // Snapshots
-  const INTERACTIVE = new Set([
-    "button",
-    "checkbox",
-    "combobox",
-    "link",
-    "listbox",
-    "menuitem",
-    "menuitemcheckbox",
-    "menuitemradio",
-    "option",
-    "radio",
-    "searchbox",
-    "slider",
-    "spinbutton",
-    "switch",
-    "tab",
-    "textbox",
-    "treeitem"
-  ])
 
   interface Walk {
     readonly interactivity: boolean
@@ -4597,6 +5418,10 @@ export function engine(render: (root: SnapNode) => string) {
     readonly owned: Set<Element>
     /** The elements the walk reached, so no element appears twice. */
     readonly visited: Set<Element>
+    /** Whether each plain element read so far is a node of the interactivity snapshot. */
+    readonly kept: Map<Element, boolean>
+    /** Whether each element read so far adds text to its parent's when shown. */
+    readonly texts: Map<Element, boolean>
   }
 
   /**
@@ -4635,17 +5460,25 @@ export function engine(render: (root: SnapNode) => string) {
         else list.push(target)
       }
     }
-    return { interactivity, depth, owns, owned: new Set(owners.keys()), visited: new Set() }
+    return {
+      interactivity,
+      depth,
+      owns,
+      owned: new Set(owners.keys()),
+      visited: new Set(),
+      kept: new Map(),
+      texts: new Map()
+    }
   }
 
-  const statesOf = (element: Element, role: string | null): Array<string> => {
+  const statesOf = (element: Element): Array<string> => {
     const states: Array<string> = []
     const checked = checkedState(element).state
     if (checked === "mixed") states.push("checked=mixed")
     else if (checked === true) states.push("checked")
     if (expandedOf(element) === true) states.push("expanded")
     if (selectedOf(element) === true) states.push("selected")
-    if ((INTERACTIVE.has(role ?? "") || dom.matches(element, ":disabled")) && !enabled(element)) states.push("disabled")
+    if (!enabled(element)) states.push("disabled")
     if (deepActive() === element) states.push("focused")
     const pressed = pressedOf(element)
     if (pressed === "mixed") states.push("pressed=mixed")
@@ -4751,6 +5584,8 @@ export function engine(render: (root: SnapNode) => string) {
 
   const clearTreeCaches = (): void => {
     rawText.clear()
+    shownText.clear()
+    shownTextOf.clear()
     roleCache.clear()
     nameCache.clear()
     hiddenNameCache.clear()
@@ -4781,13 +5616,13 @@ export function engine(render: (root: SnapNode) => string) {
         ...(namesFromFields.has(element) ? { fieldContent: true } : {})
       }
     }
-    const text = textOf(element)
-    if (text !== "") {
+    const own = renderedTextOf(element, false)
+    if (own.text !== "") {
       return {
         _tag: "Inferred",
-        value: clip(text),
+        value: clip(own.text),
         from: "text",
-        ...(textContainsField(element) ? { fieldContent: true } : {})
+        ...(own.field ? { fieldContent: true } : {})
       }
     }
     const title = collapse(dom.getAttribute(element, "title") ?? "")
@@ -4808,13 +5643,13 @@ export function engine(render: (root: SnapNode) => string) {
       }
     }
     const previous = dom.previousElementSibling(element)
-    const nearby = previous === null ? "" : textOf(previous)
-    if (nearby !== "" && nearby.length <= 40) {
+    const nearby = previous === null ? null : renderedTextOf(previous, true)
+    if (nearby !== null && nearby.text !== "" && nearby.text.length <= 40) {
       return {
         _tag: "Inferred",
-        value: nearby,
+        value: nearby.text,
         from: "nearbyLabel",
-        ...(previous !== null && textContainsField(previous) ? { fieldContent: true } : {})
+        ...(nearby.field ? { fieldContent: true } : {})
       }
     }
     return { _tag: "None" }
@@ -4830,6 +5665,98 @@ export function engine(render: (root: SnapNode) => string) {
     frame: false
   })
 
+  /** What a rendered-text walk does with what it reads. */
+  interface TextReader {
+    /** Adds text the walk reads: a text node's, or `node`'s pseudo-element content. */
+    readonly text: (value: string, node: Node) => void
+    /** Whether the walk enters an element, `owned` when an owner reaches it through `aria-owns`. */
+    readonly enters: (element: Element, owned: boolean) => boolean
+    /** Reads a shown element as a node of its own, returning `true` when it does, so its content isn't text here. */
+    readonly node: (element: Element) => boolean
+    /** The elements an element owns through `aria-owns`, read after its children. */
+    readonly owns: (element: Element) => Iterable<Element>
+  }
+
+  /**
+   * Walks what a page renders as text, as a snapshot reads it: elements outside the accessibility tree add nothing,
+   * only rendered children are read, `::before` and `::after` content counts, and an element that doesn't run inline
+   * is separated from its neighbours by spaces. `visit` reads a node itself; `contents` reads a node's content.
+   */
+  const renderedTextWalk = (reader: TextReader) => {
+    const visit = (node: Node, textShown: boolean, owned = false): void => {
+      if (dom.nodeType(node) === 3) {
+        if (textShown) reader.text(dom.textContent(node) ?? "", node)
+        return
+      }
+      if (!(node instanceof Element) || SKIPPED.has(dom.localName(node)) || drawn(node)) return
+      if (!reader.enters(node, owned)) return
+      const present = presence(node)
+      if (present === "absent") return
+      if (present === "inert") {
+        // An inert ancestor of the topmost modal dialog adds nothing of its own, but the dialog escapes it
+        if (modalAncestors().has(node)) {
+          for (const child of flatChildNodes(node)) visit(child, false)
+        }
+        return
+      }
+      const shown = present === "shown"
+      if (shown && reader.node(node)) return
+      // As in a name, only an inline element's text runs into its neighbours'
+      const separator = runsInline(node) ? "" : " "
+      reader.text(separator, node)
+      if (shown) reader.text(cssContent(node, "::before") ?? "", node)
+      for (const child of renderedChildNodes(node)) visit(child, shown)
+      if (shown) reader.text(cssContent(node, "::after") ?? "", node)
+      visitOwned(node)
+      reader.text(separator, node)
+    }
+    // The elements an element owns through aria-owns follow its children, unless where they are hides them
+    const visitOwned = (owner: Element) => {
+      for (const owned of reader.owns(owner)) {
+        if (!hiddenFromAccessibility(owned)) visit(owned, true, true)
+      }
+    }
+    const contents = (parent: Node): void => {
+      // Pseudo-element content is part of the text, as it is of a name
+      if (parent instanceof Element) reader.text(cssContent(parent, "::before") ?? "", parent)
+      for (const child of renderedChildNodes(parent)) visit(child, true)
+      if (parent instanceof Element) {
+        reader.text(cssContent(parent, "::after") ?? "", parent)
+        visitOwned(parent)
+      }
+    }
+    return { visit, contents }
+  }
+
+  const shownText = new Map<Element, { readonly text: string; readonly field: boolean }>()
+  const shownTextOf = new Map<Element, { readonly text: string; readonly field: boolean }>()
+  /**
+   * The text a snapshot reads in an element, whitespace collapsed, for a name it infers: its content, or with
+   * `itself` the element as a whole, which gives nothing when it isn't rendered. `field` says whether text a field
+   * holds contributes to it.
+   */
+  const renderedTextOf = (element: Element, itself: boolean): { readonly text: string; readonly field: boolean } => {
+    const cache = itself ? shownTextOf : shownText
+    const cached = cache.get(element)
+    if (cached !== undefined) return cached
+    let text = ""
+    let field = false
+    const walk = renderedTextWalk({
+      text: (value, node) => {
+        text += value
+        if (!field && value.trim() !== "" && inField(node)) field = true
+      },
+      enters: () => true,
+      node: () => false,
+      owns: () => []
+    })
+    if (itself) walk.visit(element, true)
+    else walk.contents(element)
+    const read = { text: collapse(text.replace(/[\u200b\u00ad]/g, "")), field }
+    cache.set(element, read)
+    return read
+  }
+
   /** The nodes under `parent`: text runs merged, elements without a role giving theirs to the parent. */
   const childrenOf = (parent: Node, level: number, walk: Walk): Array<SnapNode> => {
     const out: Array<SnapNode> = []
@@ -4839,58 +5766,117 @@ export function engine(render: (root: SnapNode) => string) {
       pending = ""
       if (text !== "") out.push(textNode(text))
     }
-    const visit = (node: Node, textShown: boolean, owned = false) => {
-      if (dom.nodeType(node) === 3) {
-        if (textShown) pending += dom.textContent(node) ?? ""
-        return
-      }
-      if (!(node instanceof Element) || SKIPPED.has(dom.localName(node)) || drawn(node)) return
+    renderedTextWalk({
+      text: (value) => {
+        pending += value
+      },
       // An owned element appears under its owner instead of where it is
-      if ((!owned && walk.owned.has(node)) || walk.visited.has(node)) return
-      walk.visited.add(node)
-      if (dom.getAttribute(node, "aria-hidden") === "true") return
-      if (inert(node)) {
-        // An inert ancestor of the topmost modal dialog adds nothing of its own, but the dialog escapes it
-        if (modalAncestors().has(node)) {
-          for (const child of flatChildNodes(node)) visit(child, false)
-        }
-        return
-      }
-      const display = getComputedStyle(node).display
-      if (display === "none") return
-      if (display !== "contents" && !dom.checkVisibility(node)) return
-      const shown = display === "contents"
-        ? contentsShown(node)
-        : dom.checkVisibility(node, { visibilityProperty: true })
-      const made = shown ? elementNode(node, level, walk) : null
-      if (made === null) {
-        if (shown) pending += cssContent(node, "::before") ?? ""
-        for (const child of flatChildNodes(node)) visit(child, shown)
-        if (shown) pending += cssContent(node, "::after") ?? ""
-        visitOwned(node)
-        return
-      }
-      flush()
-      out.push(made)
-    }
-    // The elements an element owns through aria-owns follow its children, unless where they are hides them
-    const visitOwned = (owner: Element) => {
-      for (const owned of walk.owns.get(owner) ?? []) {
-        if (!hiddenFromAccessibility(owned)) visit(owned, true, true)
-      }
-    }
-    // Pseudo-element content is part of the text, as it is of a name
-    if (parent instanceof Element) pending += cssContent(parent, "::before") ?? ""
-    for (const child of flatChildNodes(parent)) visit(child, true)
-    if (parent instanceof Element) {
-      pending += cssContent(parent, "::after") ?? ""
-      visitOwned(parent)
-    }
+      enters: (element, owned) => {
+        if ((!owned && walk.owned.has(element)) || walk.visited.has(element)) return false
+        walk.visited.add(element)
+        return true
+      },
+      node: (element) => {
+        const made = elementNode(element, level, walk)
+        if (made === null) return false
+        flush()
+        out.push(made)
+        return true
+      },
+      owns: (owner) => walk.owns.get(owner) ?? []
+    }).contents(parent)
     flush()
     return out
   }
 
-  /** An element's own node, or `null` when it has no role and shows no interactivity. */
+  /**
+   * How the walk reads an element: `absent` when it and its subtree add nothing, `inert` when it is inert, and
+   * otherwise whether it is shown or only holds what may be (`visibility: hidden`, a `display: contents` element).
+   */
+  const presence = (element: Element): "absent" | "inert" | "hidden" | "shown" => {
+    if (dom.getAttribute(element, "aria-hidden") === "true") return "absent"
+    if (inert(element)) return "inert"
+    const display = getComputedStyle(element).display
+    if (display === "none") return "absent"
+    if (display !== "contents" && !dom.checkVisibility(element)) return "absent"
+    const shown = display === "contents"
+      ? contentsShown(element)
+      : dom.checkVisibility(element, { visibilityProperty: true })
+    return shown ? "shown" : "hidden"
+  }
+
+  const showsText = (text: string | null | undefined): boolean =>
+    collapse((text ?? "").replace(/[\u200b\u00ad]/g, "")) !== ""
+
+  /** Whether an element's text, its pseudo-elements' and that of what gives its children to it, shows in its children. */
+  const holdsText = (element: Element, walk: Walk): boolean => {
+    const known = walk.texts.get(element)
+    if (known !== undefined) return known
+    // An aria-owns cycle reads as no text
+    walk.texts.set(element, false)
+    const holds = showsText(cssContent(element, "::before")) || showsText(cssContent(element, "::after")) ||
+      renderedChildNodes(element).some((child) => textIn(child, true, walk, false)) ||
+      (walk.owns.get(element) ?? []).some((owned) => !hiddenFromAccessibility(owned) && textIn(owned, true, walk, true))
+    walk.texts.set(element, holds)
+    return holds
+  }
+
+  /** Whether a node adds text to its parent's in the snapshot: only rendered children count, as in `childrenOf`. */
+  const textIn = (node: Node, textShown: boolean, walk: Walk, owned: boolean): boolean => {
+    if (dom.nodeType(node) === 3) return textShown && showsText(dom.textContent(node))
+    if (!(node instanceof Element) || SKIPPED.has(dom.localName(node)) || drawn(node)) return false
+    if (!owned && walk.owned.has(node)) return false
+    const present = presence(node)
+    if (present === "absent" || present === "inert") return false
+    if (present === "hidden") {
+      return renderedChildNodes(node).some((child) => textIn(child, false, walk, false)) ||
+        (walk.owns.get(node) ?? []).some((child) => !hiddenFromAccessibility(child) && textIn(child, true, walk, true))
+    }
+    return !isNode(node, walk) && holdsText(node, walk)
+  }
+
+  /** Whether an element shown in the interactivity snapshot is a node of its own. */
+  const isNode = (element: Element, walk: Walk): boolean => {
+    if (element instanceof HTMLIFrameElement || element instanceof HTMLFrameElement) return true
+    const role = roleOf(element)
+    if (role !== null && role !== "generic" && role !== "none" && role !== "presentation") return true
+    if (evidenceOf(element).length > 0) return true
+    return role !== "none" && role !== "presentation" && keptGeneric(element, walk)
+  }
+
+  /**
+   * Whether a plain element, with no role or `generic`, is a `generic` node of the interactivity snapshot: when it has
+   * a name, or text of its own shows among its children, except an inline element whose only child is text, which
+   * stays part of its parent's text even when it has a name. Any other plain element gives its children to its parent,
+   * so wrappers collapse. The document's `html` and `body` are the document node's.
+   */
+  const keptGeneric = (element: Element, walk: Walk): boolean => {
+    const known = walk.kept.get(element)
+    if (known !== undefined) return known
+    const local = dom.localName(element)
+    const children = flatChildNodes(element)
+    const inlineText = getComputedStyle(element).display === "inline" && children.length === 1 &&
+      dom.nodeType(children[0]!) === 3
+    const kept = local !== "html" && local !== "body" && !inlineText &&
+      (collapse(accessibleName(element, false)) !== "" || holdsText(element, walk))
+    walk.kept.set(element, kept)
+    return kept
+  }
+
+  /**
+   * The nodes under a node at `level`. At the depth limit they are dropped, unless they are a single text run, which
+   * reads as the node's own text; past it they aren't walked.
+   */
+  const childrenWithin = (parent: Node, level: number, walk: Walk): Array<SnapNode> => {
+    if (walk.depth !== null && level > walk.depth) return []
+    const children = childrenOf(parent, level + 1, walk)
+    if (walk.depth === null || level < walk.depth) return children
+    return children.length === 1 && children[0]!.role._tag === "Aria" && children[0]!.role.role === "text"
+      ? children
+      : []
+  }
+
+  /** An element's own node, or `null` when it gives its children to its parent. */
   const elementNode = (element: Element, level: number, walk: Walk): SnapNode | null => {
     const frame = element instanceof HTMLIFrameElement || element instanceof HTMLFrameElement
     const role = frame ? "iframe" : roleOf(element)
@@ -4910,7 +5896,10 @@ export function engine(render: (root: SnapNode) => string) {
         }
       }
     }
-    if (plain && inferred === null) return null
+    if (plain && inferred === null) {
+      if (!walk.interactivity || role === "none" || role === "presentation" || !keptGeneric(element, walk)) return null
+      return made(element, { _tag: "Aria", role: "generic" }, level, walk, false)
+    }
     return made(element, inferred ?? { _tag: "Aria", role: role! }, level, walk, frame)
   }
 
@@ -4936,7 +5925,7 @@ export function engine(render: (root: SnapNode) => string) {
       }
     // Only a role that takes a level has one, so an h2 with role="tab" has none
     const level_ = role._tag === "Aria" && LEVEL_ROLES.has(role.role) ? levelOf(element) : 0
-    let children = frame || (walk.depth !== null && level >= walk.depth) ? [] : childrenOf(element, level + 1, walk)
+    let children = frame ? [] : childrenWithin(element, level, walk)
     // Text that only repeats the node's name isn't a node of its own
     if (
       name._tag !== "None" && children.length === 1 && children[0]!.role._tag === "Aria" &&
@@ -4947,7 +5936,7 @@ export function engine(render: (root: SnapNode) => string) {
       ref: refFor(element),
       role,
       name,
-      states: statesOf(element, role._tag === "Aria" ? role.role : null),
+      states: statesOf(element),
       ...(level_ > 0 ? { level: level_ } : {}),
       ...(field ? { editable: true } : {}),
       validationMessage: validationMessageOf(element),
@@ -4970,7 +5959,7 @@ export function engine(render: (root: SnapNode) => string) {
       name: title === "" ? { _tag: "None" } : { _tag: "Accessible", value: title },
       states: [],
       validationMessage: null,
-      children: root === null || (walk.depth !== null && walk.depth < 1) ? [] : childrenOf(root, 1, walk),
+      children: root === null ? [] : childrenWithin(root, 0, walk),
       frame: false
     }
   }
@@ -5116,14 +6105,25 @@ export function engine(render: (root: SnapNode) => string) {
     }
   }
 
+  /**
+   * The document's child nodes serialized in order: the doctype, and any comment or processing instruction before
+   * or after the document element, as they are, and the document element through `rootHtml`.
+   */
   const html = (includeShadow: boolean): Response => {
-    const type = dom.doctype(document)
-    const doctype = type === null ? "" : dom.serializeToString(xmlSerializer, type)
-    const root = dom.documentElement(document)
-    if (root === null) return { _tag: "Read", value: doctype }
-    if (includeShadow) return { _tag: "Read", value: doctype + withShadow(root) }
+    let value = ""
+    for (let node = dom.firstChild(document); node !== null; node = dom.nextSibling(node)) {
+      value += dom.nodeType(node) === ELEMENT_NODE
+        ? rootHtml(node as Element, includeShadow)
+        : dom.serializeToString(xmlSerializer, node)
+    }
+    return { _tag: "Read", value }
+  }
+
+  /** The document element's HTML, with its open shadow roots when `includeShadow`, and without the library's hosts. */
+  const rootHtml = (root: Element, includeShadow: boolean): string => {
+    if (includeShadow) return withShadow(root)
     const hosts = [overlayHost, maskHost].filter((host): host is Element => host !== null && dom.contains(root, host))
-    if (hosts.length === 0) return { _tag: "Read", value: doctype + dom.outerHTML(root) }
+    if (hosts.length === 0) return dom.outerHTML(root)
     // The library's hosts leave the page's HTML by node, wherever the page moved them: the document element is
     // copied into a document with no browsing context, where nothing upgrades, loads or observes, and each host's
     // copy, found by its path of child indices, is removed before serializing. The page's tree is never touched
@@ -5148,7 +6148,7 @@ export function engine(render: (root: SnapNode) => string) {
       return twin
     })
     for (const twin of twins) remove(twin)
-    return { _tag: "Read", value: doctype + dom.outerHTML(copy) }
+    return dom.outerHTML(copy)
   }
 
   /** Removes a node of a copy from its parent, if it has one. */
@@ -5175,7 +6175,7 @@ export function engine(render: (root: SnapNode) => string) {
         drawnTwins.push(twin)
         return
       }
-      if (dom.nodeType(node) === Node.ELEMENT_NODE) {
+      if (dom.nodeType(node) === ELEMENT_NODE) {
         const open = dom.shadowRoot(node as Element)
         if (open !== null) {
           // A clonable root was copied with its host; any other is attached to the copy and filled here
@@ -5188,7 +6188,9 @@ export function engine(render: (root: SnapNode) => string) {
               clonable: open.clonable,
               serializable: open.serializable
             })
-            for (const child of dom.childNodes(open)) dom.appendChild(twinRoot, dom.importNode(inert, child, true))
+            for (let child = dom.firstChild(open); child !== null; child = dom.nextSibling(child)) {
+              dom.appendChild(twinRoot, dom.importNode(inert, child, true))
+            }
           }
           roots.push(twinRoot)
           walk(open, twinRoot)
@@ -5201,9 +6203,11 @@ export function engine(render: (root: SnapNode) => string) {
           walk(dom.templateContent(node as HTMLTemplateElement), dom.templateContent(twin as HTMLTemplateElement))
         }
       }
-      const children = dom.childNodes(node)
-      const twins = dom.childNodes(twin)
-      for (let index = 0; index < children.length; index++) walk(children[index]!, twins[index]!)
+      for (
+        let child = dom.firstChild(node), childTwin = dom.firstChild(twin);
+        child !== null;
+        child = dom.nextSibling(child), childTwin = dom.nextSibling(childTwin!)
+      ) walk(child, childTwin!)
     }
     walk(root, copy)
     // Every copy is found before any is removed, so one's removal doesn't misalign the walk
@@ -5246,7 +6250,7 @@ export function engine(render: (root: SnapNode) => string) {
           includeHidden: false
         }]
       }
-      const label = labelTexts(target).find((text) => text !== "")
+      const label = labelTexts(target).map(collapse).find((text) => text !== "")
       if (label !== undefined) yield [{ _tag: "Label", matcher: exact(label) }]
       for (const [name, _tag] of [["placeholder", "Placeholder"], ["alt", "AltText"], ["title", "Title"]] as const) {
         const value = attribute(name)
@@ -5413,6 +6417,22 @@ export function engine(render: (root: SnapNode) => string) {
     }
   }
 
+  const frameFocus = (request: Extract<Request, { op: "frameFocus" }>): Response => {
+    const found = resolve(request.steps)
+    const iframe = found.length === 1 ? found[0]! : null
+    const held = iframe !== null && frameIdentity(iframe) === request.identity
+    const active = deepActive()
+    return {
+      _tag: "FrameFocus",
+      held,
+      active: (held && active === iframe) || (request.orNothing && nothingFocused())
+        ? null
+        : active === null
+        ? "nothing"
+        : describe(active)
+    }
+  }
+
   // Invalid events do not bubble or cross shadow boundaries. Listen on each existing open root,
   // without probing validity or changing page behavior. Each call owns its listeners and deduplication.
   const validationObservers = new Map<string, () => Array<string>>()
@@ -5560,6 +6580,8 @@ export function engine(render: (root: SnapNode) => string) {
       const message = validationMessageOf(element)
       if (message === null) return
       rawText.clear()
+      shownText.clear()
+      shownTextOf.clear()
       roleCache.clear()
       nameCache.clear()
       hiddenNameCache.clear()
@@ -5644,6 +6666,8 @@ export function engine(render: (root: SnapNode) => string) {
           return JSON.stringify({ _tag: "Title", title: dom.title(document) } satisfies Response)
         case "frame":
           return JSON.stringify(await frame(request))
+        case "frameFocus":
+          return JSON.stringify(frameFocus(request))
         case "snapshot":
           return JSON.stringify(snapshot(request))
         case "explain":
@@ -5877,7 +6901,8 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
     const bytes = 2 * (text.length + session.session.length + session.document.length +
       session.operation.length + (token?.length ?? 0))
     if (bytes > terminalByteLimit) return
-    while (terminals.size >= terminalLimit || terminalBytes + bytes > terminalByteLimit) {
+    while (terminals.size > 0) {
+      if (terminals.size < terminalLimit && terminalBytes + bytes <= terminalByteLimit) break
       forgetTerminal(terminals.keys().next().value!)
     }
     terminals.set(session.session, {
