@@ -1567,7 +1567,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             }"></iframe><div id="cover" style="position:absolute;left:0;top:0;width:400px;height:200px"></div>`
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(fixtureUrl(origin, html))
+            yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
             const frame = page.frame(page.locator("iframe"))
             const error = yield* frame.locator("#go").click().pipe(Deadline.within("1 second"), Effect.flip)
             assert(Deadline.isTimeout(error), String(error))
@@ -2971,7 +2971,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             `<iframe id="frame" style="pointer-events:none" srcdoc='<button id="go">Go</button>'></iframe>`
           )
           const page = yield* newPage
-          yield* page.goto(url)
+          yield* page.goto(url, { waitUntil: "load" })
           const error = yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(
             Deadline.within("1 second"),
             Effect.flip

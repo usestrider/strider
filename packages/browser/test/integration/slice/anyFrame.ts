@@ -79,7 +79,9 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
           Effect.scoped(Effect.gen(function*() {
             const { origin } = yield* site
             const page = yield* newPage
-            yield* page.goto(fixtureUrl(origin, `${button("Pay")}${frame(origin, button("Pay"))}`))
+            yield* page.goto(fixtureUrl(origin, `${button("Pay")}${frame(origin, button("Pay"))}`), {
+              waitUntil: "load"
+            })
             const pay = page.anyFrame.getByRole("button", { name: "Pay" })
             strict(yield* pay.click().pipe(Deadline.within("1 second"), Effect.flip), 2)
             strict(yield* pay.count.pipe(Effect.flip), 2)
@@ -183,7 +185,8 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
                 `<style>iframe { display: block; width: 300px; height: 100px; }</style>${
                   frame(origin, "<p>Before</p>")
                 }${frame(origin, button("Pay"))}${frame(origin, button("Decoy"))}`
-              )
+              ),
+              { waitUntil: "load" }
             )
             const execution = Handles.page(page).entry.execution
             const original = execution.action
