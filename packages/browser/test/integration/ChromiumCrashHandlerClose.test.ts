@@ -106,7 +106,7 @@ const exitOf = async (browser: number, handler: number | undefined) => {
   return exited
 }
 
-/** About one close in eighteen stalls (6 of 111, on Chromium 155.0.8059.79), so this many miss it once in 300. */
+/** About one close in 23 stalls (9 of 204, on Chromium 155.0.8059.79), so this many miss it about once in 90 runs. */
 const attempts = 100
 
 describe.runIf(process.platform === "linux")("closing Chromium while its crash handler traces a renderer", () => {
