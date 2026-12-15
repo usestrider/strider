@@ -348,6 +348,29 @@ const withStaged = <A, E, R>(
   )
 }
 
+/**
+ * The frames of JSC's `error.stack`, one `fn@url:line:column` a line, without the helper's own last two, `run@` and
+ * `@`, only when they are the stack's last two lines: after an `await` they are gone. Code run by
+ * `Runtime.callFunctionOn` has no URL or position (`fn@`), and native code none either (`fn@[native code]`).
+ */
+const ownFrames = (stack: string): ReadonlyArray<Kit.V8Frame> => {
+  const lines = stack.split("\n").filter((line) => line !== "")
+  const own = lines.length >= 2 && lines.at(-2) === "run@" && lines.at(-1) === "@" ? lines.slice(0, -2) : lines
+  return own.map((line) => {
+    const at = line.indexOf("@")
+    const functionName = at < 0 ? line : line.slice(0, at)
+    const place = /^(.*):(\d+):(\d+)$/.exec(at < 0 ? "" : line.slice(at + 1))
+    return place === null
+      ? { functionName, url: Option.none() }
+      : {
+        functionName,
+        url: place[1] === "" ? Option.none() : Option.some(place[1]!),
+        line: Number(place[2]),
+        column: Number(place[3])
+      }
+  })
+}
+
 export const evaluate = Effect.fnUntraced(function*(
   state: State,
   id: L1Target.RealmId,
@@ -431,13 +454,34 @@ export const evaluate = Effect.fnUntraced(function*(
       if (reply.wasThrown === true) {
         const thrown = reply.result
         const text = thrown.description ?? Kit.textOf(thrown)
+        // The reply has no frames: an Error's stack is its own `stack` property, read only on a throw. A read the
+        // browser refused, or whose realm went, leaves the stack out, not the error; one that got no reply, as when
+        // the operation's deadline passed, fails the evaluation
+        const jscStack = thrown.subtype === "error" && thrown.objectId !== undefined
+          ? yield* Runtime.callFunctionOn({
+            objectId: thrown.objectId,
+            functionDeclaration: "function() { return typeof this.stack === \"string\" ? this.stack : undefined }",
+            returnByValue: true
+          }).pipe(
+            on,
+            // A read the page threw from, as from a `stack` getter, gave the thrown value, not the stack
+            Effect.map((read) =>
+              read.wasThrown !== true && typeof read.result.value === "string" ? read.result.value : undefined
+            ),
+            Effect.catchIf(
+              (error) => !(error.reason._tag === "Protocol" && error.reason.error.reason._tag === "NoReply"),
+              () => Effect.succeed(undefined)
+            )
+          )
+          : undefined
+        const frames = jscStack === undefined ? [] : ownFrames(jscStack)
         return {
           _tag: "Exception",
           text,
           exception: thrown.objectId === undefined
             ? primitive(thrown)
             : { type: remoteType(thrown) } as Adapter.RemoteValue,
-          stack: Option.fromUndefinedOr(text.includes("\n") ? text : undefined)
+          stack: frames.length === 0 ? Option.none() : Option.some(Kit.v8Stack(text, frames))
         } satisfies Adapter.RemoteResult
       }
       if (call.result === "handle") {

@@ -4552,9 +4552,22 @@ describe("BidiAdapter state", () => {
           }
         }
       })
+      const read = yield* browser.next
+      assert.deepStrictEqual(read.params?.this, { handle: "E1" })
+      // The declaration has 33 characters, so Firefox's call of it is at column 37 of its one line
+      const stack = "run@https://example.test/app.js:3:9\n@https://example.test/:1:36\n@https://example.test/:1:37\n"
+      yield* browser.receive({
+        type: "success",
+        id: read.id,
+        result: { type: "success", realm: realm.bidi, result: { type: "string", value: stack } }
+      })
       yield* browser.delivered
       const result = yield* Fiber.join(evaluation)
       assert.strictEqual(result._tag, "Exception")
+      assert.deepStrictEqual(
+        result._tag === "Exception" ? result.stack : undefined,
+        Option.some("Error: boom\n    at run (https://example.test/app.js:3:9)\n    at https://example.test/:1:36")
+      )
       // The caller gets no handle for the exception, so nothing else can ever release it.
       assert.deepStrictEqual(result._tag === "Exception" ? result.exception : undefined, {
         type: "error",
@@ -4620,7 +4633,10 @@ describe("BidiAdapter state", () => {
                     realm: "R2",
                     exceptionDetails: {
                       text: "Error: boom",
-                      exception: kind === "handleless" ? { type: "error" } : { type: "error", handle: "E1" }
+                      exception: kind === "handleless" ? { type: "error" } : { type: "error", handle: "E1" },
+                      lineNumber: 0,
+                      columnNumber: 0,
+                      stackTrace: { callFrames: [] }
                     }
                   },
                 "script.disown": cleanup
@@ -4655,12 +4671,13 @@ describe("BidiAdapter state", () => {
             if (kind === "interruption") yield* Deferred.await(entered)
             yield* Effect.yieldNow
             if (kind === "release" || kind === "failure" || kind === "interruption") {
-              assert.deepStrictEqual(commands[1]?.params, { handles: ["E1"], target: { realm: "R2" } })
+              assert.deepStrictEqual(commands[2]?.params, { handles: ["E1"], target: { realm: "R2" } })
             }
+            // The second call reads the Error's stack, before its handle goes
             assert.deepStrictEqual(
               sent,
               kind === "release" || kind === "failure" || kind === "interruption"
-                ? ["script.callFunction", "script.disown"]
+                ? ["script.callFunction", "script.callFunction", "script.disown"]
                 : ["script.callFunction"]
             )
           }).pipe(Effect.provideService(
