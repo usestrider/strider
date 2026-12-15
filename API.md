@@ -1503,7 +1503,7 @@ class NotPermitted extends Schema.Error<NotPermitted>("@usestrider/browser/Reaso
   required: Schema.Literals(["inspect", "control", "browserWide"]),
   hint: Schema.String                                    // "call `.control` on this page"
 }) {}
-// InvalidInput{input, expected}, Unsupported{capability, backend}, BackendFailure{kind, method, cause},
+// InvalidInput{input, expected}, Unsupported{capability, backend}, BackendFailure{kind, method, file?, cause?},
 // EvaluationThrown{exception}, NotSerializable{path}
 
 // Locator: the module's own reasons, then the module's error
