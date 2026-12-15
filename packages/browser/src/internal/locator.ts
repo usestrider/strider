@@ -2439,9 +2439,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                   ).pipe(
                     Effect.mapError((failure) => this.sendFailure(operation, failure, record)),
                     // A fill that left the focus where the text can't go would otherwise succeed with the element
-                    // unchanged
-                    Effect.flatMap((done) =>
-                      done ? Effect.void : Effect.fail(this.error(
+                    // unchanged. A declined insertion put no text in, so a page that ends before its guard answers
+                    // ended before the fill was delivered
+                    Effect.flatMap((outcome) =>
+                      outcome !== "nothing" ? Effect.succeed(outcome === "inserted") : Effect.fail(this.error(
                         operation,
                         new Reason.BackendFailure({
                           kind: "Rejected",
@@ -2464,6 +2465,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                     : { frame: frame.frame, origin: ready.path.at(-1)?.origin ?? { x: 0, y: 0 }, path: ready.path },
                   pointer ? frames : undefined
                 ).pipe(
+                  Effect.as(true),
                   Effect.tapError((error) =>
                     Effect.sync(() => {
                       // A page that is gone took its input with it, and input refused before any of it was written

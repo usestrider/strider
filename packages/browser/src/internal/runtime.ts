@@ -1202,9 +1202,9 @@ export const insertsInPage = (
  * Inserts text through the page's editing command, in the document that has focus, the deepest across frames,
  * for a backend whose protocol has no command to insert text (`Adapter.textInsertion`). With `beforeInput`, the
  * engine first dispatches the cancelable `beforeinput` the browser leaves out of the command, and inserts nothing
- * when the page cancels it. Succeeds with `false` when the editing command inserted nothing, as where the focus
- * isn't in an editable element, or the focused frame went before the text reached it; a page's cancelled
- * `beforeinput` or an armed fill guard's refusal is `true`, since the page decided it.
+ * when the page cancels it. Succeeds with `"nothing"` when the editing command inserted nothing, as where the focus
+ * isn't in an editable element, or the focused frame went before the text reached it, and with `"declined"` when a
+ * page's cancelled `beforeinput` or an armed fill guard stopped the text before the command ran.
  */
 export const insertText = (
   runtime: Runtime,
@@ -1212,7 +1212,7 @@ export const insertText = (
   text: string,
   beforeInput: boolean,
   id: Diagnostics.OperationId
-): Effect.Effect<boolean, SendFailure> =>
+): Effect.Effect<"inserted" | "declined" | "nothing", SendFailure> =>
   Effect.gen(function*() {
     const { at } = yield* Operation.budget
     let document = (yield* openState(page, id)).document.id
@@ -1228,8 +1228,10 @@ export const insertText = (
         continue
       }
       const response = answer.value
-      if (response._tag === "Inserted") return response.inserted || response.declined
-      if (response._tag !== "InFrame") return false
+      if (response._tag === "Inserted") {
+        return response.inserted ? "inserted" : response.declined ? "declined" : "nothing"
+      }
+      if (response._tag !== "InFrame") return "nothing"
       const found = yield* elementIn(
         runtime,
         document,
@@ -1240,12 +1242,12 @@ export const insertText = (
         null,
         id
       )
-      if (Option.isNone(found) || found.value._tag !== "Found") return false
+      if (Option.isNone(found) || found.value._tag !== "Found") return "nothing"
       const frame = yield* runtime.model.adapter.contentFrame(found.value.node).pipe(
         Effect.mapError((error) => fromAdapter(error, id, runtime.backend))
       )
       const next = Option.isNone(frame) ? Option.none() : yield* runtime.model.documentOf(frame.value)
-      if (Option.isNone(next)) return false
+      if (Option.isNone(next)) return "nothing"
       document = next.value
     }
   })
@@ -1438,15 +1440,16 @@ export const pageEnded = (page: Model.PageEntry) =>
 /** An action's input calls: the one in flight, which the page's end waits for (`pageEndedAfter`), and the last's outcome. */
 export interface InputInFlight {
   /**
-   * Runs an input call, marking it in flight until it settles. `more` says the action has more input to send after
+   * Runs an input call, marking it in flight until it settles. It succeeds with whether its input was taken:
+   * `false` for an insertion stopped before any text went in. `more` says the action has more input to send after
    * it, so its success doesn't deliver the action's input.
    */
-  readonly track: <A, E, R>(effect: Effect.Effect<A, E, R>, more: boolean) => Effect.Effect<A, E, R>
+  readonly track: <E, R>(effect: Effect.Effect<boolean, E, R>, more: boolean) => Effect.Effect<void, E, R>
   readonly settled: Effect.Effect<void>
   /** The page never saw the last call's input: a guard stopped it. */
   readonly stopped: () => void
   /**
-   * Whether the browser took the action's input: its last call succeeded, with no more to send. An earlier call's
+   * Whether the browser took the action's input: its last call took it, with no more to send. An earlier call's
    * success says nothing of a later one. `undefined` when the action made no input call.
    */
   readonly delivered: () => boolean | undefined
@@ -1466,10 +1469,9 @@ export const inputInFlight = (): InputInFlight => {
         current = settled
         delivered = false
         return Effect.ensuring(
-          Effect.tap(effect, () =>
-            Effect.sync(() => {
-              delivered = !more
-            })),
+          Effect.map(effect, (taken) => {
+            delivered = taken && !more
+          }),
           Effect.suspend(() => {
             if (current === settled) current = undefined
             return Deferred.succeed(settled, undefined)
