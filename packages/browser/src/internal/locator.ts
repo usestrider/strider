@@ -1066,7 +1066,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                   this.owner.page.inputState,
                   character,
                   Devices.layoutOf(this.owner.runtime, this.owner.page)
-                )!
+                )!,
+                [],
+                index < characters.length - 1
               )
             ), { discard: true }),
           "done" as const
@@ -1779,23 +1781,26 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         { checked: true }
       )
       if (options?.trial === true) return
-      const after = yield* this.readOne(operation, { _tag: "Checked", followLabel: true }, (value) => value as boolean)
-      if (after !== checked) {
-        return yield* Effect.fail(this.error(
-          operation,
-          new Locator.StateUnchanged({
-            expected,
-            hint: "The click reached it and its state didn't change; the page may prevent it"
-          }),
-          (yield* Operation.record).id
-        ))
-      }
-    }).pipe(
-      Runtime.completesOnOwnClose(this.owner.page),
-      Operation.named(operation, {
-        attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
-      })
-    )
+      yield* this.readOne(operation, { _tag: "Checked", followLabel: true }, (value) => value as boolean).pipe(
+        Effect.flatMap((after) =>
+          after === checked
+            ? Effect.void
+            : Effect.flatMap(Operation.record, ({ id }) =>
+              Effect.fail(this.error(
+                operation,
+                new Locator.StateUnchanged({
+                  expected,
+                  hint: "The click reached it and its state didn't change; the page may prevent it"
+                }),
+                id
+              )))
+        ),
+        // The click has completed, so the browser took its input: a page that ends now may have been closed by it
+        Runtime.completesOnOwnClose(this.owner.page, () => true)
+      )
+    }).pipe(Operation.named(operation, {
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
+    }))
   }
 
   /** `fill` and `clear`: the contents selected in the page and the value inserted, or set for a non-text input. */
@@ -1957,7 +1962,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         entry
       ])
     )
-    // A document that answers nothing has ended, or its end is coming. Once the model has folded it, a page that
+    // A document that is gone to a call has ended, or its end is coming: its realm can go first. Once the model has folded it, a page that
     // closed with it, as by the input's own handler, fails as the page's end; a document that another replaced
     // fails as unconfirmed.
     const ended = Effect.fnUntraced(function*(document: Target.DocumentId) {
@@ -1966,18 +1971,23 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       if (Deferred.isDoneUnsafe(page.closed)) return yield* Runtime.pageEnded(page)
       return yield* Effect.fail(rejected())
     })
-    const call = (document: Target.DocumentId, request: Engine.Request) =>
-      Runtime.sendToDocument(this.owner.runtime, page, document, request, record.id).pipe(
-        Effect.mapError((failure) => this.sendFailure(operation, failure, record)),
-        Effect.flatMap((response): Effect.Effect<
-          Extract<Engine.Response, { _tag: "FillGuard" }>,
-          Locator.LocatorError | Target.TargetGone
-        > => {
-          if (Option.isNone(response)) return ended(document)
-          if (response.value._tag === "FillGuard") return Effect.succeed(response.value)
-          return Effect.fail(rejected())
-        })
-      )
+    const call = Effect.fnUntraced(function*(this: LocatorImpl, document: Target.DocumentId, request: Engine.Request) {
+      let gone = false
+      const response = yield* Runtime.sendToDocument(
+        this.owner.runtime,
+        page,
+        document,
+        request,
+        record.id,
+        true,
+        () => {
+          gone = true
+        }
+      ).pipe(Effect.mapError((failure) => this.sendFailure(operation, failure, record)))
+      if (Option.isSome(response) && response.value._tag === "FillGuard") return response.value
+      // A live document that gives no guard, its engine missing or its answer malformed, has no end to wait for
+      return yield* (gone ? ended(document) : Effect.fail(rejected()))
+    }).bind(this)
     const rejected = () =>
       this.error(
         operation,
@@ -2153,10 +2163,14 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     perform: (
       ready: Extract<Engine.Response, { _tag: "Ready" }>,
       io: {
-        /** Sends input to the page, into the frame the element is in, and any other frames its points land in. */
+        /**
+         * Sends input to the page, into the frame the element is in, and any other frames its points land in.
+         * `more` says `perform` sends more input after it.
+         */
         readonly send: (
           events: ReadonlyArray<Adapter.InputEvent>,
-          lands?: ReadonlyArray<Target.NavigableId>
+          lands?: ReadonlyArray<Target.NavigableId>,
+          more?: boolean
         ) => Effect.Effect<void, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
         /** Removes the guard the round armed: what stopped the gesture, if anything did. */
         readonly disarm: Effect.Effect<Option.Option<string>>
@@ -2323,7 +2337,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const send = (ready: Ready) =>
       (
         events: ReadonlyArray<Adapter.InputEvent>,
-        lands: ReadonlyArray<Target.NavigableId> = []
+        lands: ReadonlyArray<Target.NavigableId> = [],
+        more = false
       ) => {
         // The frame the element is in, and the others the gesture's points land in, the page's own main frame
         // among them when one does
@@ -2349,56 +2364,59 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               ))
             }
             record.markSent()
-            return input.track(Effect.suspend(() => {
-              const inserted = Runtime.insertsInPage(owner.runtime, events)
-              if (Option.isSome(inserted)) {
-                return Runtime.insertText(
-                  owner.runtime,
-                  owner.page,
-                  inserted.value.text,
-                  inserted.value.beforeInput,
-                  id
-                ).pipe(Effect.mapError((failure) => this.sendFailure(operation, failure, record)))
-              }
-              return owner.runtime.model.adapter.dispatchInput(
-                owner.page.id,
-                events,
-                frame === undefined
-                  ? undefined
-                  : { frame: frame.frame, origin: ready.path.at(-1)?.origin ?? { x: 0, y: 0 }, path: ready.path },
-                pointer ? frames : undefined
-              ).pipe(
-                Effect.tapError((error) =>
-                  Effect.sync(() => {
-                    // A page that is gone took its input with it, and input refused before any of it was written
-                    // left nothing pressed; otherwise the gesture may have left input pressed
-                    if (Deadline.isTimeout(error) || (error.reason._tag !== "Gone" && error.unsent !== true)) {
-                      Input.uncertain(owner.page.inputState, `${operation}: ${error.message}`, events)
-                    }
-                  })
-                ),
-                // Cut short, by a deadline or a dialog, it may still have pressed something
-                Effect.onInterrupt(() =>
-                  Effect.sync(() => Input.uncertain(owner.page.inputState, `${operation}: interrupted`, events))
-                ),
-                Effect.mapError((error) => Runtime.fromAdapter(error, id, owner.runtime.backend)),
-                Effect.raceFirst(Runtime.promptBlocked(owner.page, true)),
-                Effect.mapError((failure) =>
-                  // The input may have reached the page: the error says so, and nothing is sent again. A backend
-                  // that can't send input refuses before it sends any (stock WebKit's inspector)
-                  failure._tag === "Gone"
-                    ? failure.error
-                    : failure._tag === "Reason"
-                    ? this.error(
-                      operation,
-                      failure.reason,
-                      id,
-                      failure.reason._tag === "Unsupported" ? { _tag: "NotSent" } : record.dispatch
-                    )
-                    : timedOut()
+            return input.track(
+              Effect.suspend(() => {
+                const inserted = Runtime.insertsInPage(owner.runtime, events)
+                if (Option.isSome(inserted)) {
+                  return Runtime.insertText(
+                    owner.runtime,
+                    owner.page,
+                    inserted.value.text,
+                    inserted.value.beforeInput,
+                    id
+                  ).pipe(Effect.mapError((failure) => this.sendFailure(operation, failure, record)))
+                }
+                return owner.runtime.model.adapter.dispatchInput(
+                  owner.page.id,
+                  events,
+                  frame === undefined
+                    ? undefined
+                    : { frame: frame.frame, origin: ready.path.at(-1)?.origin ?? { x: 0, y: 0 }, path: ready.path },
+                  pointer ? frames : undefined
+                ).pipe(
+                  Effect.tapError((error) =>
+                    Effect.sync(() => {
+                      // A page that is gone took its input with it, and input refused before any of it was written
+                      // left nothing pressed; otherwise the gesture may have left input pressed
+                      if (Deadline.isTimeout(error) || (error.reason._tag !== "Gone" && error.unsent !== true)) {
+                        Input.uncertain(owner.page.inputState, `${operation}: ${error.message}`, events)
+                      }
+                    })
+                  ),
+                  // Cut short, by a deadline or a dialog, it may still have pressed something
+                  Effect.onInterrupt(() =>
+                    Effect.sync(() => Input.uncertain(owner.page.inputState, `${operation}: interrupted`, events))
+                  ),
+                  Effect.mapError((error) => Runtime.fromAdapter(error, id, owner.runtime.backend)),
+                  Effect.raceFirst(Runtime.promptBlocked(owner.page, true)),
+                  Effect.mapError((failure) =>
+                    // The input may have reached the page: the error says so, and nothing is sent again. A backend
+                    // that can't send input refuses before it sends any (stock WebKit's inspector)
+                    failure._tag === "Gone"
+                      ? failure.error
+                      : failure._tag === "Reason"
+                      ? this.error(
+                        operation,
+                        failure.reason,
+                        id,
+                        failure.reason._tag === "Unsupported" ? { _tag: "NotSent" } : record.dispatch
+                      )
+                      : timedOut()
+                  )
                 )
-              )
-            }))
+              }),
+              more
+            )
           }
         )
       }
@@ -2469,6 +2487,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             if (done === "done") return { done: again.value.response }
             // The guard stopped the gesture before the page saw it: nothing happened, so check again
             record.markNotSent()
+            input.stopped()
             record.observe(done.retry)
             return "again" as const
           }).bind(this)
@@ -2491,9 +2510,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         // Input in flight answers for the page's end: the action's own input may close its page
         Effect.raceFirst(Runtime.pageEndedAfter(owner.page, input))
       )
-      // An action with no result completes once the browser has acknowledged input that closed its own page
+      // An action with no result completes once the browser has taken all of the input that closed its own page. One
+      // that applied itself in a single call into the page, sending no input, has that call's answer in its record
+      const delivered = () =>
+        input.delivered() ?? (record.dispatch._tag === "Acknowledged" && record.dispatch.result === "ok")
       return yield* (extra.result === undefined
-        ? Runtime.completesOnOwnClose(owner.page, input)(
+        ? Runtime.completesOnOwnClose(owner.page, delivered)(
           outcome as Effect.Effect<void, Effect.Error<typeof outcome>>
         ) as typeof outcome
         : outcome)

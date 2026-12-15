@@ -190,6 +190,93 @@ it.effect("pressSequentially preserves a later input refusal after an earlier ch
     }).pipe(Effect.scoped, Effect.provide(layer))
   }).pipe(Effect.scoped))
 
+it.effect("pressSequentially fails when its page closes with characters still to send", () =>
+  Effect.gen(function*() {
+    let attempts = 0
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        realm: () => Effect.succeed("typing-realm" as Target.RealmId),
+        dispatchInput: Effect.fnUntraced(function*(page) {
+          attempts++
+          // The browser takes this character, whose handler closes the page
+          yield* adapter.closePage(page, { runBeforeUnload: false })
+        }),
+        evaluate: (_realm, call) =>
+          Effect.succeed({
+            _tag: "Value",
+            value: {
+              type: "string",
+              value: call.functionDeclaration === Engine.install ? "installed" : JSON.stringify({
+                _tag: "Ready",
+                element: "input#target",
+                scrolled: false,
+                point: null,
+                draggable: false,
+                checked: null,
+                fill: null,
+                selected: null
+              })
+            }
+          })
+      })))
+    )
+    yield* Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const result = yield* page.locator("#target").pressSequentially("ab", { delay: "1 second" }).pipe(Effect.result)
+      assert.strictEqual(attempts, 1)
+      assert.strictEqual(result._tag, "Failure")
+      if (result._tag === "Failure") {
+        assert.strictEqual(result.failure._tag, "TargetGone")
+      }
+    }).pipe(Effect.scoped, Effect.provide(layer))
+  }).pipe(Effect.scoped))
+
+it.effect("pressSequentially completes when its last character closes its page", () =>
+  Effect.gen(function*() {
+    let attempts = 0
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        realm: () => Effect.succeed("typing-realm" as Target.RealmId),
+        dispatchInput: Effect.fnUntraced(function*(page) {
+          attempts++
+          // The browser takes this character, whose handler closes the page
+          yield* adapter.closePage(page, { runBeforeUnload: false })
+        }),
+        evaluate: (_realm, call) =>
+          Effect.succeed({
+            _tag: "Value",
+            value: {
+              type: "string",
+              value: call.functionDeclaration === Engine.install ? "installed" : JSON.stringify({
+                _tag: "Ready",
+                element: "input#target",
+                scrolled: false,
+                point: null,
+                draggable: false,
+                checked: null,
+                fill: null,
+                selected: null
+              })
+            }
+          })
+      })))
+    )
+    yield* Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const result = yield* page.locator("#target").pressSequentially("a").pipe(Effect.result)
+      assert.strictEqual(attempts, 1)
+      assert.strictEqual(result._tag, "Success")
+    }).pipe(Effect.scoped, Effect.provide(layer))
+  }).pipe(Effect.scoped))
+
 for (const loss of ["realm", "engine"] as const) {
   it.effect(
     loss === "realm"
