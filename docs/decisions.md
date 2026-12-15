@@ -1122,7 +1122,11 @@ An action races its page's end only until its input may have reached the browser
 the action's outcome. So a click whose release runs `window.close()` completes, and the page reports its close,
 while input the browser refused because its page had already gone (Firefox's `NoSuchFrame`, a CDP session that
 ended before the release was written) fails with `TargetGone` and the page's reason. Chromium never answers a
-release whose page it closes, so a release written before the page's session ended counts as delivered. The actions
+release whose page it closes, so a release written before the page's session ended counts as delivered. Firefox
+answers a call into a page after reporting that the page closed, so text inserted by such a call is delivered when
+that answer says it ran, never because the page closed. Delivery is each input call's own: an action of several, as
+`pressSequentially` is, completes only once the last was taken, and fails when its page closes with characters still
+to send. The actions
 that complete this way are those that send input and return nothing: `click`, `dblclick`, `tap`, `hover`, `dragTo`,
 `check`, `uncheck`, `fill`, `clear`, `press`, and `pressSequentially`. `selectOption` returns the values it
 selected, which went with the page, so it fails with `TargetGone`. Rejected:
