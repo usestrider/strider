@@ -176,6 +176,42 @@ describe("CDP beforeunload refusal", () => {
 
   const detached = new Protocol.SessionEnded({ why: "detached" })
 
+  it.effect("fails a refused close when the prompting frame is removed before its live renderer replies", () =>
+    Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<{ id: string }>()
+      const { state, page, target } = yield* withPage({
+        ...session,
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          command.method === "Runtime.getIsolateId"
+            ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+            : Effect.succeed({})
+      } as ProtocolClient.Session)
+      Object.assign(target, { page })
+      const handlers = Navigation.register(Obligations.register(Kit.handlers<State.Event>()))
+      const event = { state, target, received: 0 }
+      handlers.apply("Page.frameAttached", { frameId: "F2", parentFrameId: "T1" }, event)
+      const frame = state.frames.get("F2")!
+      handlers.apply("Page.javascriptDialogOpening", {
+        frameId: "F2",
+        url: "about:blank",
+        type: "beforeunload",
+        message: "",
+        hasBrowserHandler: true
+      }, event)
+      const obligation = Array.from(state.obligations.values())[0]!
+      const resolving = yield* Effect.forkChild(Obligations.resolve(state, obligation.id, { _tag: "Dismiss" }))
+      yield* Deferred.await(sent)
+      // Removing a same-process iframe leaves its page's session able to answer the isolate command.
+      handlers.apply("Page.frameDetached", { frameId: "F2", reason: "remove" }, event)
+      assert.isTrue(frame.removed)
+      assert.isFalse(target.ended)
+      yield* Deferred.succeed(reply, { id: "page-isolate" })
+      const result = yield* Fiber.await(resolving)
+      assert(Exit.isFailure(result), "the live page session confirmed a stay for a removed iframe")
+      assert.deepStrictEqual(Cause.squash(result.cause), Kit.ended({ _tag: "Frame", id: frame.id }))
+    }).pipe(Effect.scoped))
+
   it.effect("orders an iframe refusal against the renderer that opened the prompt", () =>
     Effect.gen(function*() {
       const { state, commands, obligation } = yield* iframePrompt(answer)
