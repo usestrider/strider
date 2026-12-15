@@ -350,19 +350,26 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
     // does, takes nothing and starts nothing until the facts before it are applied. What a flush wakes can flush in
     // turn, so it wakes it once the next may deliver.
     const delivering = Semaphore.makeUnsafe(1)
-    const deliver = delivering.withPermit(Effect.suspend(() => {
+    const deliver = Effect.suspend(() => {
       const { facts, starts } = ready()
       return Effect.as(Effect.forEach(facts, sink, { discard: true }), starts)
-    }))
-    // Facts a flush took are in no other, so it delivers them all, and starts what waits on them, even if its caller
-    // is interrupted
-    const flush = Effect.uninterruptible(Effect.map(deliver, (starts) => {
-      for (const waiter of Array.from(waiters)) waiter()
-      const list = queued
-      queued = []
-      for (const effect of list) fork(Effect.ignore(effect))
-      for (const effect of starts) fork(Effect.ignore(effect))
-    }))
+    })
+    // A flush waiting its turn has taken nothing, so its caller can still interrupt it. Facts a flush took are in no
+    // other, so once it has its turn it delivers them all, and starts what waits on them, even if its caller is
+    // interrupted
+    const flush = Effect.uninterruptibleMask((restore) =>
+      Effect.flatMap(restore(delivering.take(1)), () =>
+        deliver.pipe(
+          Effect.ensuring(delivering.release(1)),
+          Effect.map((starts) => {
+            for (const waiter of Array.from(waiters)) waiter()
+            const list = queued
+            queued = []
+            for (const effect of list) fork(Effect.ignore(effect))
+            for (const effect of starts) fork(Effect.ignore(effect))
+          })
+        ))
+    )
     return {
       emit,
       emitFrom: (realm, fact) => {
