@@ -556,7 +556,7 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
   // operation's deadline passed, fails the evaluation
   const stackOf = Effect.fnUntraced(function*(reply: Script.EvaluateResult) {
     if (reply.type !== "exception") return Option.none<string>()
-    const { exception, text } = reply.exceptionDetails
+    const { exception, stackTrace, text } = reply.exceptionDetails
     if (exception.type !== "error" || exception.handle === undefined) return Option.none<string>()
     const read = yield* state.send(Script.callFunction({
       functionDeclaration: "function() { return this.stack }",
@@ -574,7 +574,7 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       Effect.onError(() => Effect.sync(() => disown([exception.handle!], reply.realm)))
     )
     const frames = read?.type === "success" && read.result.type === "string"
-      ? ownFrames(read.result.value, call.functionDeclaration)
+      ? ownFrames(read.result.value, call.functionDeclaration, stackTrace.callFrames)
       : []
     return frames.length === 0 ? Option.none<string>() : Option.some(Kit.v8Stack(text, frames))
   })
@@ -625,10 +625,19 @@ const settleRead = (() => {
 /**
  * What Firefox puts before the name of a frame an asynchronous call resumed from, as `async*` after an `await`,
  * `promise callback*`, `setTimeout handler*`, or a Web IDL callback's name, such as `FrameRequestCallback*`. Only those
- * are taken off, since a method's own name may hold a `*`.
+ * are taken off, since a method's own name may hold a `*`, and `withoutCause` says when one of those is a name's own.
  */
 const asyncCause =
   /^(?:async|promise callback|\w+ handler|VoidFunction|EventListener\.handleEvent|[A-Z]\w*(?:Callback|HandlerNonNull))\*/
+
+/**
+ * A line of Firefox's `error.stack` without its asynchronous cause. A method may be named as a cause is written, such as
+ * `async*file`, so two lines are kept whole: one in `named`, the exception's own frames, whose names never have a cause;
+ * and a first line that starts with `async*`, since a function resumed after an `await` is itself the innermost frame,
+ * above the caller the cause is written on. Another cause may come first, as where a promise calls native code that throws.
+ */
+const withoutCause = (line: string, index: number, named: ReadonlySet<string>): string =>
+  named.has(line) || (index === 0 && line.startsWith("async*")) ? line : line.replace(asyncCause, "")
 
 /**
  * Whether `frame` is Firefox's own call of `declaration`. Firefox runs `(declaration).apply(…)`, so the call is an
@@ -645,11 +654,20 @@ const isCallOf = (frame: Kit.V8Frame | undefined, declaration: string): boolean 
 /**
  * The frames of Firefox's `error.stack`, one `fn@url:line:column` a line, an async caller's after its cause
  * (`async*fn@…`), without Firefox's call of the declaration, or of `settle` with `settle`'s own frames. Those are
- * outermost, so a stack as long as Firefox keeps may have lost them, and keeps every frame it has.
+ * outermost, so a stack as long as Firefox keeps may have lost them, and keeps every frame it has. `thrown` is the frames
+ * the exception came with, where it was thrown, which may not be where the Error was made.
  */
-export const ownFrames = (stack: string, declaration: string): ReadonlyArray<Kit.V8Frame> => {
-  const frames = stack.split("\n").flatMap((line): Array<Kit.V8Frame> => {
-    const { functionName, place } = Kit.frameParts(line.replace(asyncCause, ""))
+export const ownFrames = (
+  stack: string,
+  declaration: string,
+  thrown: ReadonlyArray<Script.StackFrame>
+): ReadonlyArray<Kit.V8Frame> => {
+  // The protocol counts lines and columns from 0, and `error.stack` from 1
+  const named = new Set(
+    thrown.map((frame) => `${frame.functionName}@${frame.url}:${frame.lineNumber + 1}:${frame.columnNumber + 1}`)
+  )
+  const frames = stack.split("\n").flatMap((line, index): Array<Kit.V8Frame> => {
+    const { functionName, place } = Kit.frameParts(withoutCause(line, index, named))
     const found = /^(.*):(\d+):(\d+)$/.exec(place)
     if (found === null) return []
     const { url } = ownUrl({ url: found[1]! })
