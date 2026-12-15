@@ -27,6 +27,7 @@ import * as DeclarationCleanup from "../src/internal/declarationCleanup.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
+import type * as UserContext from "../src/UserContext.ts"
 
 interface Sent {
   readonly method: string
@@ -39,8 +40,10 @@ interface Sent {
 
 const control: ProtocolClient.FoldControl = {
   sync: () => {},
+  settled: () => Effect.void,
   session: () => undefined,
   received: () => undefined,
+  end: () => {},
   run: (effect) => effect
 }
 
@@ -230,7 +233,7 @@ describe("BidiAdapter viewports", () => {
       })
       const adapter = Bounded.make({
         createUserContext: () => Contexts.createUserContext(state, options),
-        removeUserContext: (id: import("../src/UserContext.ts").Id) => Contexts.removeUserContext(state, id)
+        removeUserContext: (id: UserContext.Id) => Contexts.removeUserContext(state, id)
       } as unknown as Adapter.AdapterConnection)
       yield* Effect.gen(function*() {
         const creating = yield* adapter.createUserContext(options).pipe(
@@ -335,17 +338,19 @@ describe("BidiAdapter viewports", () => {
       const target = page("P1")
       const lifetime = yield* Scope.make()
       yield* declare(state, { _tag: "Page", page: target.id }, 640, lifetime)
-      let command = Effect.void as Effect.Effect<unknown, unknown>
-      Object.assign(state.buffer, {
-        start: (effect: Effect.Effect<unknown, unknown>) => {
-          command = effect
-        }
-      })
+      const sending = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<void>()
       session.rejects = (entry) => entry.method === "browsingContext.close"
-      yield* Contexts.closePage(state, target.id, { runBeforeUnload: false })
+      session.around = (entry, next) =>
+        entry.method === "browsingContext.close"
+          ? Deferred.succeed(sending, undefined).pipe(Effect.andThen(Deferred.await(reply)), Effect.andThen(next))
+          : next
+      const closing = yield* Contexts.closePage(state, target.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      yield* Deferred.await(sending)
       yield* Scope.close(lifetime, Exit.void)
       sent.length = 0
-      const result = yield* Effect.exit(command)
+      yield* Deferred.succeed(reply, undefined)
+      const result = yield* Fiber.await(closing)
       assert.isTrue(Exit.isFailure(result))
       assert.strictEqual(target.closing, undefined)
       assert.deepStrictEqual(widthsFor(sent, (params) => params.context === "P1"), [null])
