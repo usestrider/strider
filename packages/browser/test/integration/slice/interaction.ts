@@ -1823,6 +1823,169 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      // An explicit position far inside an element larger than the viewport is scrolled into view itself, in the
+      // page and in a scrolling container. At (1900, 1910) of a 6000 px button, none of the element's alignments
+      // (start, center, end) brings the point into view.
+      for (const scroller of ["page", "container"] as const) {
+        it.effect(
+          `scrolls an explicit position on a large element into view: ${scroller}`,
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              // A default button: border-box sizing, its own padding, and the body's margin
+              const button = `<button id="go" style="width:6000px;height:6000px;border-width:8px">Go</button>`
+              const { url } = yield* fixture(() =>
+                `<!doctype html>${
+                  scroller === "container"
+                    ? `<div style="width:200px;height:200px;overflow:auto">${button}</div>`
+                    : button
+                }<output id="out"></output><script>go.onclick=e=>out.textContent=JSON.stringify({trusted:e.isTrusted,x:e.offsetX,y:e.offsetY})</script>`
+              )
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#go").click({ position: { x: 1900, y: 1910 } }).pipe(Deadline.within("1 second"))
+              const click = JSON.parse(yield* page.locator("#out").readText)
+              assert.deepStrictEqual(click, { trusted: true, x: 1900, y: 1910 })
+            })),
+          timeout
+        )
+      }
+
+      it.effect(
+        "clicks an explicit position in the visible corner of a horizontally mirrored scroller",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // Only the top-right corner is visible. Reflecting X leaves the bottom border below that corner.
+            // Start partway across so the scroller has room to move in either direction.
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>
+                #s { position:fixed;left:-150px;top:calc(100vh - 40px);width:200px;height:200px;
+                     overflow:auto;transform:scaleX(-1);border-bottom:80px solid }
+                #go { display:block;width:6000px;height:100px;border:0;padding:0 }
+              </style><div id="s"><button id="go">Go</button></div><output id="out"></output>
+              <script>s.scrollLeft=3000</script>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 1900, y: 10 }, checks: { receivesPointer: false } })
+              .pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "scrolls an explicit position inside a reflected scrollport",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0}</style><div id="s" style="width:200px;height:200px;overflow:auto;transform:scaleX(-1)"><button id="go" style="display:block;width:6000px;height:100px;border:0;padding:0">Go</button></div><output id="out"></output>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // Prove the requested viewport offset can be exposed by this scroller, then restore the initial state.
+            const reachable = yield* page.evaluateInMainWorld(() => {
+              const scroller = document.getElementById("s")!
+              const target = document.getElementById("go")!
+              scroller.scrollLeft = 4000
+              const rect = target.getBoundingClientRect()
+              const exposed = document.elementFromPoint(rect.left + 1900, rect.top + 10) === target
+              scroller.scrollLeft = 0
+              return exposed
+            })
+            assert.strictEqual(reachable, true)
+            yield* page.locator("#go").click({ position: { x: 1900, y: 10 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "scrolls an explicit position out from under the border of a half-turned scrollport",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // The half turn draws the left and top borders at the right and bottom, over the requested point. Without
+            // the pointer check, only the viewport check's scroll can bring the point out.
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0}</style><div id="s" style="width:200px;height:200px;overflow:auto;border:solid red;border-width:60px 0 0 60px;transform:rotate(180deg)"><button id="go" style="display:block;width:6000px;height:6000px;border:0;padding:0">Go</button></div><output id="out"></output><script>s.scrollTo(2000,2000)</script>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 4030, y: 4030 }, checks: { receivesPointer: false } })
+              .pipe(
+                Deadline.within("1 second")
+              )
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "leaves a scroller at its end there when the page brings an explicit position into view",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // The scroller straddles the viewport's bottom edge, and the point is just below that edge. It would stay
+            // in the scroller's view if measuring the scroller left it short of its end.
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0;height:5000px}</style><div style="height:calc(100vh - 100px)"></div><div id="s" style="width:200px;height:300px;overflow:auto"><button id="go" style="display:block;width:100px;height:2000px;border:0;padding:0">Go</button></div><output id="out"></output><script>s.scrollTop=1700</script>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 10, y: 1810 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+            const at = yield* page.evaluateInMainWorld(() => ({
+              scroller: document.getElementById("s")!.scrollTop,
+              page: window.scrollY > 0
+            }))
+            assert.deepStrictEqual(at, { scroller: 1700, page: true })
+          })),
+        timeout
+      )
+
+      for (const behavior of ["scroll-behavior:smooth", "scroll-snap-type:both mandatory"] as const) {
+        it.effect(`scrolls an explicit position with ${behavior}`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><div style="width:200px;height:200px;overflow:auto;${behavior}"><button id="go" style="width:6000px;height:6000px;border-width:8px;scroll-snap-align:start">Go</button></div><output id="out"></output><script>go.onclick=e=>out.textContent=JSON.stringify({x:e.offsetX,y:e.offsetY})</script>`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 1900, y: 1910 } }).pipe(Deadline.within("1 second"))
+            assert.deepStrictEqual(JSON.parse(yield* page.locator("#out").readText), { x: 1900, y: 1910 })
+          })), timeout)
+      }
+
+      it.effect(
+        "leaves an unrelated scroller unchanged when clicking an explicit position",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><div id="s" style="width:100px;height:100px;overflow:auto"><div style="height:1000px"></div><button id="go" style="position:fixed;left:300px;top:300px;width:100px;height:40px">Go</button></div><output id="out"></output>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const before = yield* page.evaluateInMainWorld(async () => {
+              const scroller = document.getElementById("s")!
+              scroller.scrollTo({ top: 10.5, behavior: "instant" })
+              await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+              scroller.setAttribute("data-scrolls", "0")
+              scroller.addEventListener("scroll", () => {
+                scroller.setAttribute("data-scrolls", String(Number(scroller.getAttribute("data-scrolls")) + 1))
+              })
+              return scroller.scrollTop
+            })
+            yield* page.locator("#go").click({ position: { x: 10, y: 10 } }).pipe(Deadline.within("1 second"))
+            const after = yield* page.evaluateInMainWorld(async () => {
+              await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+              const scroller = document.getElementById("s")!
+              return { top: scroller.scrollTop, events: Number(scroller.getAttribute("data-scrolls")) }
+            })
+            assert.strictEqual(after.top, before, JSON.stringify({ before, after }))
+            assert.strictEqual(after.events, 0, JSON.stringify({ before, after }))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
       for (const clipping of ["overflow:clip", "contain:paint"] as const) {
         it.effect(
           `viewport check alone does not scroll unrelated scrollers for ${clipping}`,
@@ -2202,6 +2365,72 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             }))
           }), timeout)
       }
+
+      for (
+        const [title, html] of [
+          [
+            "a fixed target outside an ancestor scrollport",
+            `<div style="width:100px;height:100px;overflow:auto"><div style="height:1000px"></div><button id="go" style="position:fixed;left:300px;top:300px;width:100px;height:40px">Go</button></div>`
+          ],
+          [
+            "a target inside a scaled scrollport",
+            `<div style="width:200px;height:200px;overflow:auto;transform:scale(2);transform-origin:0 0"><button id="go" style="display:block;margin-top:120px;width:100px;height:40px">Go</button><div style="height:1000px"></div></div>`
+          ]
+        ] as const
+      ) {
+        it.effect(`clicks an explicit position on ${title}`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0}</style>${html}<output id="out"></output>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // Both points are already exposed; an ancestor's unrelated scroll extent must not hide them.
+            const hit = yield* page.evaluateInMainWorld(() => {
+              const rect = document.getElementById("go")!.getBoundingClientRect()
+              return document.elementFromPoint(rect.left + 12, rect.top + 12)?.id
+            })
+            assert.strictEqual(hit, "go")
+            yield* page.locator("#go").click({ position: { x: 10, y: 10 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })), timeout)
+      }
+
+      it.effect(
+        "scrolls an explicit position within the exposed part of a clipped frame",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const child = fixtureUrl(
+              origin,
+              `<!doctype html><style>body{margin:0}#s{position:fixed;left:0;top:0;width:200px;height:600px;overflow:auto}#go{width:150px;height:6000px}</style><div id="s"><button id="go">Go</button></div><output id="out"></output>${recordsClick}`
+            )
+            const url = fixtureUrl(
+              origin,
+              `<!doctype html><iframe style="position:fixed;left:0;top:-400px;width:300px;height:600px;border:0" src="${child}"></iframe>`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const frame = page.frame(page.locator("iframe"))
+            const reachable = yield* page.evaluateInMainWorld(() => {
+              const childDocument = document.querySelector("iframe")!.contentDocument!
+              const scroller = childDocument.getElementById("s")!
+              const target = childDocument.getElementById("go")!
+              scroller.scrollTop = 1402
+              const rect = target.getBoundingClientRect()
+              const style = getComputedStyle(target)
+              const x = rect.left + parseFloat(style.borderLeftWidth) + 50
+              const y = rect.top + parseFloat(style.borderTopWidth) + 1900
+              const exposed = y >= 400 && y < 600 && childDocument.elementFromPoint(x, y) === target
+              scroller.scrollTop = 0
+              return exposed
+            })
+            assert.strictEqual(reachable, true)
+            yield* frame.locator("#go").click({ position: { x: 50, y: 1900 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* frame.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
 
       it.effect(
         "clicks at an explicit position inside an inline ancestor whose overflow has no effect",
