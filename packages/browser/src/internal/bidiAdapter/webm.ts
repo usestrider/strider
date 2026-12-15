@@ -1,21 +1,33 @@
 /**
- * Whether a WebM file holds a frame, read from its elements: the EBML header, then the Segment, then a Cluster, then
- * a SimpleBlock, or a Block in a BlockGroup, with a frame's bytes after its track number, timecode and flags. Firefox
+ * What Strider reads and writes of a WebM file Firefox recorded: whether it holds a frame, and its duration, which
+ * Firefox leaves at zero.
+ *
+ * A frame is found through the file's elements: the EBML header, then the Segment, then a Cluster, then a
+ * SimpleBlock, or a Block in a BlockGroup, with a frame's bytes after its track number, timecode and flags. Firefox
  * writes the Segment and each Cluster with an unknown size, as a live stream does, so an unknown size is read as
  * running until a sibling begins or the bytes end.
  */
+import * as ByteSize from "effect/ByteSize"
+import * as Effect from "effect/Effect"
+import type * as FileSystem from "effect/FileSystem"
+import * as Option from "effect/Option"
 
 const ebmlHeader = 0x1a45dfa3
 const segment = 0x18538067
+const info = 0x1549a966
+const timecodeScale = 0x2ad7b1
+const duration = 0x4489
 const cluster = 0x1f43b675
 const simpleBlock = 0xa3
 const blockGroup = 0xa0
 const block = 0xa1
+const blockDuration = 0x9b
+const timecode = 0xe7
 
 /** The Segment's own children, any of which ends a Cluster of unknown size. */
 const segmentChildren = new Set([
   0x114d9b74, // SeekHead
-  0x1549a966, // Info
+  info,
   0x1654ae6b, // Tracks
   cluster,
   0x1c53bb6b, // Cues
@@ -136,3 +148,106 @@ export const holdsFrame = (bytes: Uint8Array): Found => {
   }
   return "none"
 }
+
+/** The elements whose children the duration is read from: entered, where any other is passed over by its size. */
+const entered = new Set([segment, info, cluster, blockGroup])
+
+/** The longest element header: a 4-byte ID and an 8-byte size. A block's own header is no longer. */
+const headerLength = 12
+
+/** How much of the file is read at a time. */
+const windowLength = 64 * 1024
+
+const unsigned = (bytes: Uint8Array): number => bytes.reduce((value, byte) => value * 256 + byte, 0)
+
+/**
+ * Writes the duration of the WebM file at `path` over its Duration element, at that element's own width, so no other
+ * byte changes. The duration is the end of the last frame: its time, plus its BlockDuration, or else the interval
+ * from the frame before it, or else, for a file with one frame, `frameNanos`. A file that ends partway through an
+ * element counts up to the last complete frame.
+ *
+ * The file is left as it is when it has no Duration 4 or 8 bytes wide, or an element can't be read. It is written
+ * once, after the whole walk, and a write that fails has the element's former bytes put back.
+ *
+ * The walk reads the file a window at a time and skips the frames' own bytes, so its memory doesn't grow with the
+ * recording.
+ */
+export const writeDuration = Effect.fnUntraced(function*(
+  fs: FileSystem.FileSystem,
+  path: string,
+  frameNanos: number
+) {
+  const file = yield* fs.open(path, { flag: "r+" })
+  const fileSize = Number(ByteSize.toBigInt((yield* file.stat).size))
+
+  let window = new Uint8Array(0)
+  let windowAt = 0
+  /** The file's bytes from `at`, `length` of them or as many as it has. */
+  const read = Effect.fnUntraced(function*(at: number, length: number) {
+    const wanted = Math.min(length, fileSize - at)
+    if (at < windowAt || at + wanted > windowAt + window.length) {
+      window = new Uint8Array(0)
+      windowAt = at
+      while (window.length < wanted) {
+        const more = yield* file.readAlloc(windowLength, { position: BigInt(at + window.length) })
+        if (Option.isNone(more)) break
+        const joined = new Uint8Array(window.length + more.value.length)
+        joined.set(window)
+        joined.set(more.value, window.length)
+        window = joined
+      }
+    }
+    return window.subarray(at - windowAt, at - windowAt + wanted)
+  })
+
+  let scale = 1_000_000
+  let target: { readonly at: number; readonly width: 4 | 8 } | undefined
+  let clusterTime = 0
+  let blockTime: number | undefined
+  let last: { readonly time: number; readonly length: number | undefined } | undefined
+
+  let at = 0
+  while (at < fileSize) {
+    const found = element(yield* read(at, headerLength), 0)
+    if (found === "more") break
+    if (found === "none") return
+    const data = at + found.data
+    if (entered.has(found.id)) {
+      at = data
+      continue
+    }
+    if (found.size === undefined) return
+    const { id, size } = found
+    if (data + size > fileSize) break
+    if (id === duration) {
+      target = size === 4 || size === 8 ? { at: data, width: size } : undefined
+    } else if (id === timecodeScale || id === timecode || id === blockDuration) {
+      if (size > 8) return
+      const value = unsigned(yield* read(data, size))
+      if (id === timecodeScale) scale = value
+      else if (id === timecode) clusterTime = value
+      else if (value > 0 && last !== undefined && last.time === blockTime) last = { time: last.time, length: value }
+    } else if (id === simpleBlock || id === block) {
+      const header = yield* read(data, Math.min(size, headerLength))
+      if (blockHoldsFrame(header, 0, size) !== "none") {
+        const track = vintLength(header[0]!, 8)
+        blockTime = clusterTime + new DataView(header.buffer, header.byteOffset + track, 2).getInt16(0)
+        if (last === undefined) last = { time: blockTime, length: undefined }
+        else if (blockTime > last.time) last = { time: blockTime, length: blockTime - last.time }
+      }
+    }
+    at = data + size
+  }
+
+  if (target === undefined || last === undefined) return
+  const value = last.time + (last.length ?? frameNanos / scale)
+  if (!(value > 0 && Number.isFinite(value))) return
+  const former = (yield* read(target.at, target.width)).slice()
+  const written = new Uint8Array(target.width)
+  const view = new DataView(written.buffer)
+  if (target.width === 4) view.setFloat32(0, value)
+  else view.setFloat64(0, value)
+  const position = BigInt(target.at)
+  const write = (bytes: Uint8Array) => Effect.andThen(file.seek(position, "start"), file.writeAll(bytes))
+  yield* write(written).pipe(Effect.onError(() => Effect.ignore(write(former))))
+}, Effect.scoped)

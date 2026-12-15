@@ -210,6 +210,16 @@ const withFrame = (fs: FileSystem.FileSystem, path: string): Effect.Effect<strin
     )
   })
 
+/**
+ * Writes the recording's duration into its file, which Firefox leaves at zero. The file plays without one, so
+ * failing to write it, for whatever reason, keeps the file as Firefox wrote it and doesn't fail the recording. A
+ * recording of one frame lasts that frame's share of a second at the rate asked for, or else at 30 frames a second.
+ */
+const withDuration = (fs: FileSystem.FileSystem, path: string, fps: Option.Option<number>): Effect.Effect<void> =>
+  Webm.writeDuration(fs, path, 1e9 / Option.getOrElse(fps, () => 30)).pipe(
+    Effect.ignoreCause({ log: "Debug", message: `Couldn't write the duration of the recording at ${path}` })
+  )
+
 const failed = (method: string, hint: string): Adapter.AdapterError =>
   new Adapter.AdapterError({ reason: new Reason.BackendFailure({ kind: "Rejected", method, hint }) })
 
@@ -305,7 +315,7 @@ export const video = Effect.fnUntraced(function*(
                     "browsingContext.stopScreencast",
                     `Firefox reported an error finishing the recording at ${stopped.path}: ${stopped.error}`
                   ))
-                  : withFrame(fs, stopped.path)
+                  : Effect.tap(withFrame(fs, stopped.path), (path) => withDuration(fs, path, options.fps))
               ),
               Effect.exit,
               Effect.flatMap((exit) =>
