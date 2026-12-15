@@ -93,10 +93,10 @@ const frameTree = (page: Target.NavigableId, state: Model.PageState): Page.Frame
     state.frames.filter((frame) => frame.parent === parent).map((frame) => ({
       id: frame.id,
       url: frame.url,
-      // No backend reports a frame's name, and `window.name` is its document's to read
-      name: Option.none(),
+      name: frame.name,
       children: children(frame.id)
     }))
+  // No backend reports the page's own name, which is its document's `window.name`
   return { id: page, url: state.status.url, name: Option.none(), children: children(page) }
 }
 
@@ -246,7 +246,10 @@ export const navigateOptions = (
   }
 }
 
-/** Waits for a navigation the adapter started, then for `waitUntil` on the document it committed. */
+/**
+ * Waits for a navigation the adapter started, then for `waitUntil` on the document it committed. A frame's
+ * navigation that its frame's removal ended, before or after it committed, fails with the frame's removal.
+ */
 export const navigateIn = <E>(
   target: Driven<E>,
   operation: string,
@@ -255,11 +258,7 @@ export const navigateIn = <E>(
     id: Diagnostics.OperationId
   ) => Effect.Effect<Option.Option<PageNavigation.Id>, Target.TargetGone | E | Deadline.Timeout>,
   waitUntil: PageNavigation.LoadState,
-  accept: ReadonlyArray<"download" | "noContent"> = [],
-  reached: (
-    result: PageNavigation.PageNavigation,
-    id: Diagnostics.OperationId
-  ) => Effect.Effect<void, Target.TargetGone> = () => Effect.void
+  accept: ReadonlyArray<"download" | "noContent"> = []
 ) => {
   const model = target.runtime.model
   return Effect.gen(function*() {
@@ -285,6 +284,14 @@ export const navigateIn = <E>(
     const at = Option.isSome(document)
       ? (yield* document.value.state.get).url
       : Option.getOrElse(url, () => Urls.reported(""))
+    const detached = Effect.fail(
+      new Target.TargetGone({
+        target: { _tag: "Frame", id: target.navigable },
+        reason: new Target.FrameDetached({}),
+        diagnostics: Operation.diagnostics(id)
+      })
+    )
+    if (yield* Navigated.left(model, target.entry, target.navigable, outcome)) return yield* detached
     const result = yield* Navigation.settle(
       model,
       operation,
@@ -297,10 +304,11 @@ export const navigateIn = <E>(
       id,
       accept
     ).pipe(Effect.mapError((error) => target.error(operation, error.reason, id)))
-    if (!(yield* Navigated.reached(model, result, waitUntil, Option.some(budget.at)))) {
+    const reached = yield* Navigated.reached(model, result, waitUntil, Option.some(budget.at))
+    if (reached._tag === "Deadline") {
       return yield* Effect.fail(record.timeout(Option.some(`The document committed but didn't reach ${waitUntil}`)))
     }
-    yield* reached(result, id)
+    if (yield* Navigated.detached(model, target.entry, result, reached)) return yield* detached
     return Option.some(result)
   }).pipe(
     Effect.raceFirst(target.ended),
@@ -906,12 +914,15 @@ export const make = (owner: PageOwner): Page.Page => {
             Effect.raceFirst(Effect.as(stayed, "stayed" as const)),
             Effect.raceFirst(refused)
           ),
+          // Without the prompt, the close returns at the browser's answer, so its fiber says whether it came
           () =>
             Option.some(
               runBeforeUnload
                 ? "The browser was asked to close the page, and hadn't confirmed it by the deadline; a " +
                   "beforeunload prompt nothing decided keeps it open"
-                : "The browser was asked to close the page, and hadn't confirmed it by the deadline"
+                : close.pollUnsafe() === undefined
+                ? "The browser was asked to close the page, and hadn't confirmed it by the deadline"
+                : "The browser answered the command to close the page, and the page hadn't ended by the deadline"
             )
         )
         if (outcome === "stayed") {

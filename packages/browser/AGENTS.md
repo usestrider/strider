@@ -106,7 +106,8 @@ emulation; attached, input, dialogs, file choosers and new pages too (`WebKit.la
 - **Record, then export.** `const har = yield* Har.record(page, { content: "embed" })`, act, then
   `har.exportHar("run.har")`; `Trace.record(page, { screenshots: "perAction" })` and `exportTrace("trace.zip")`
   write a trace trace.playwright.dev opens; `domSnapshots: true` with `network: true` adds DOM snapshots before and
-  after each action, which the viewer renders. Exports are redacted unless `include` names a class of secret;
+  after each action, navigation, and `page.screenshot`, and as an action writes its input, which the viewer renders.
+  Exports are redacted unless `include` names a class of secret;
   requests' bodies are left out unless it names `"requestBodies"`. Trace exports also include available caller locations
   and local source files, read at export time and copied unchanged under every diagnostics preset; unreadable files
   are omitted. A request event's `headers` can lack `Cookie`:

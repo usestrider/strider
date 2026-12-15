@@ -124,7 +124,7 @@ export interface RoleOptions {
    * menuitemradio, option, or treeitem. ARIA keywords are ASCII case-insensitive without trimming.
    * Mixed matches false on radio, menuitemradio, and switch; on the other four roles it matches
    * neither boolean. Native indeterminate inputs match neither boolean. Absent, empty, undefined,
-   * and unrecognized values match neither boolean on option/treeitem and false on the other roles.
+   * and unrecognized values match false on every role.
    *
    * **Example** (Filter by checked)
    *
@@ -200,8 +200,9 @@ export interface RoleOptions {
    * aria-disabled. An option inherits native disabled state from its optgroup or fieldset, but not its select.
    * These explicit native rules give the same filter matches across browsers; enabled reads, expectations,
    * and action checks still use the browser's `:disabled` result and can differ for options and optgroups.
-   * Unlike Playwright, the disabled `<fieldset>` element itself also matches; aria-disabled is
-   * case-sensitive, applies on any role, and false on a descendant does not cancel a disabled ancestor.
+   * aria-disabled counts only on a role that supports it, such as a button, checkbox, textbox, or group, set on
+   * the element or an ancestor. Unlike Playwright, the disabled `<fieldset>` element itself also matches;
+   * aria-disabled is case-sensitive, and false on a descendant does not cancel a disabled ancestor.
    *
    * **Example** (Filter by disabled)
    *
@@ -277,6 +278,11 @@ export interface TextOptions {
   /**
    * Match a string exactly and case-sensitively, instead of as a case-insensitive substring.
    *
+   * **Details**
+   *
+   * A string compares with whitespace collapsed on both sides; a `RegExp` is tested against the text, label, or
+   * attribute as written, line breaks and repeated spaces included.
+   *
    * @default false
    */
   readonly exact?: boolean | undefined
@@ -313,9 +319,10 @@ export interface Queries<L> {
    * item's group, or an `alert` inside a heading, adds nothing. An embedded combobox or listbox adds its selected
    * options. Soft hyphens and zero-width spaces are dropped from a name, and non-breaking spaces are kept.
    *
-   * Roles that prohibit naming, such as generic, paragraph, and code, have an empty name even with an author
-   * label. Their descendants and referenced labels can still contribute to another element's name; an explicit
-   * nameable role overrides the implicit role.
+   * Roles that prohibit naming, such as paragraph, code, and an explicit `role="generic"`, have an empty name even
+   * with an author label. Their descendants and referenced labels can still contribute to another element's name;
+   * an explicit nameable role overrides the implicit role. A plain element whose `generic` role is implicit, such
+   * as a `div`, a `span`, or an `a` without `href`, takes its `aria-label`, `aria-labelledby`, or `title`.
    *
    * **Example** (Clicking Save, not Save draft)
    *
@@ -340,7 +347,8 @@ export interface Queries<L> {
    * An element's text is its text content through open shadow roots, without `script`, `style`,
    * `noscript`, and `template`, with a button-like `input`'s value, and with whitespace collapsed and trimmed; it
    * isn't `innerText`, which depends on layout and differs between browsers. A string matches as a case-insensitive
-   * substring, or with `exact` as the whole text, case-sensitively; a `RegExp` is tested as given. The document's
+   * substring, or with `exact` as the whole text, case-sensitively, with whitespace collapsed on both sides; a
+   * `RegExp` is tested against the text before it is collapsed, so it can match a line break. The document's
    * `head` isn't searched.
    *
    * Chained from a locator, it searches the locator's own element as well as the elements inside it, so
@@ -461,13 +469,18 @@ export interface Queries<L> {
    *
    * **Details**
    *
-   * A string is always CSS, which searches open shadow roots too. An XPath expression is evaluated from the
-   * document, from a page or after `frame`, or from each element matched so far when chained. Chained, a `/`
-   * that begins the expression's first step, after optional whitespace, is read from the element, so `//li` reads
-   * as `.//li` and searches inside it; a bare `/`, alone or before `|`, is left as written. Only that very start
-   * is rewritten: in `//a | //b` the second branch searches the whole document (`.//a | .//b` keeps both inside),
-   * and `(//a)[1]` stays document-relative. Other axes, such as `..` or `following-sibling::`, reach wherever
-   * they lead. See `Locator.xpath` for the rest of its rules.
+   * A string is always CSS, which searches open shadow roots too, and whose combinators cross into them: a shadow
+   * root's top-level elements are its host's children, so `my-host > .child` and `section .child` find `.child`
+   * in the shadow tree of a `my-host` inside a `section`. `+` and `~` stay among the siblings of one tree, and a
+   * combinator inside `:is()`, `:not()`, `:has()`, or `:where()` matches within one tree. A selector in the list
+   * that names `:scope`, or `&`, which means the same here, matches only within each tree, as the browser's
+   * `querySelectorAll` does. An XPath expression is evaluated from the document, from a page or after `frame`, or
+   * from each element matched so far when chained. Chained, a `/` that begins the expression's first step, after
+   * optional whitespace, is read from the element, so `//li` reads as `.//li` and searches inside it; a bare `/`,
+   * alone or before `|`, is left as written. Only that very start is rewritten: in `//a | //b` the second branch
+   * searches the whole document (`.//a | .//b` keeps both inside), and `(//a)[1]` stays document-relative. Other
+   * axes, such as `..` or `following-sibling::`, reach wherever they lead. See `Locator.xpath` for the rest of its
+   * rules.
    *
    * **Example** (Submitting a form found by CSS)
    *
@@ -512,11 +525,13 @@ export interface FilterOptions {
    */
   readonly hasNot?: RelativeLocator | undefined
   /**
-   * Keep elements whose text contains this, case-insensitively.
+   * Keep elements whose text contains this, case-insensitively, with whitespace collapsed; a `RegExp` is tested
+   * against the text as written.
    */
   readonly hasText?: string | RegExp | undefined
   /**
-   * Keep elements whose text doesn't contain this, case-insensitively.
+   * Keep elements whose text doesn't contain this, case-insensitively, with whitespace collapsed; a `RegExp` is
+   * tested against the text as written.
    */
   readonly hasNotText?: string | RegExp | undefined
   /**
@@ -981,8 +996,12 @@ export interface ReadonlyLocator
    * Text inputs, settable inputs (date, datetime-local, month, week, time, color, and range),
    * textareas, and inherited contenteditable elements qualify when enabled and not read-only.
    * Native disabled state, including disabled fieldsets, and aria-disabled="true" on the element
-   * or an ancestor disable editing. Native readOnly or aria-readonly="true" on the element
-   * prevent editing. ARIA tokens are case-sensitive. Visibility and inertness are not checked.
+   * or an ancestor disable editing, aria-disabled only where the element's role supports it, as a text input's
+   * or a textarea's `textbox` role does. Editable controls with no such role, such as a password input or a
+   * contenteditable element without a role like `textbox`, stay editable under aria-disabled. The readonly
+   * attribute on a textarea, or on a text, number, date, or time input, and aria-readonly="true" on the element,
+   * prevent editing; readonly doesn't apply to a color or range input, which stays editable. ARIA tokens are
+   * case-sensitive. Visibility and inertness are not checked.
    * Other kinds, including selects, checkboxes, and ARIA-only textboxes, return false.
    *
    * **Gotchas**
@@ -990,7 +1009,7 @@ export interface ReadonlyLocator
    * Fails with NoMatch or StrictViolation unless exactly one element matches; never waits.
    * Unlike Playwright, unsupported kinds return false, and only kinds supported by Strider's
    * editing actions qualify. Strider also honors aria-readonly on native inputs and contenteditable
-   * elements, and aria-disabled on ancestors regardless of role. Use toBeEditable when the state
+   * elements. Use toBeEditable when the state
    * needs time to change.
    *
    * **Example** (Reading whether a name can be changed)
@@ -1014,6 +1033,8 @@ export interface ReadonlyLocator
    * when it and the nearest such control both are. The control is found through shadow roots and the slots the
    * element is assigned to: a span inside a disabled button is disabled. Inputs, textareas, selects, and editable
    * content are read on themselves alone. Native `disabled`, a disabled `fieldset`, and `aria-disabled` all count.
+   * `aria-disabled` counts only on an element whose role supports it, such as a button, checkbox, or textbox, set on
+   * it or an ancestor: a heading inside a wrapper with `aria-disabled` stays enabled.
    *
    * **Example** (Reading whether checkout is available)
    *
@@ -1035,9 +1056,7 @@ export interface ReadonlyLocator
    * Native checkbox and radio inputs use their checked property, including when indeterminate.
    * ARIA roles checkbox, radio, switch, menuitemcheckbox, menuitemradio, option, and treeitem use
    * aria-checked keywords ASCII case-insensitively, without trimming. True reads true; false and
-   * mixed read false. Absent, empty, undefined, and unrecognized values read false on the first five
-   * roles; on option/treeitem they fail with WrongElement, as do check/uncheck before input.
-   * Use explicit true, false, or mixed tokens to make option/treeitem checkable.
+   * mixed read false, as do absent, empty, undefined, and unrecognized values.
    * Selection through aria-selected is independent. Other elements fail with WrongElement.
    *
    * **Example** (Reading a preference)
@@ -1164,8 +1183,11 @@ export interface ReadonlyLocator
  * wholly clips the target, including scrollers in parent documents. Non-scrollable clipping alone does not scroll.
  * A pointer action whose target is in view but covered, as by a fixed header, scrolls it with the next alignment
  * of `end`, `center`, `start`, instantly, and checks again; a cover no alignment escapes fails with `Covered` at the
- * deadline, and a parent document's element over an iframe scrolls nothing. Disabling `receivesPointer` preserves
- * the scrolling for clipping; disabling `inViewport` prevents both. Explicit positions remain padding-box offsets.
+ * deadline, and a parent document's element over an iframe scrolls nothing. With an explicit `position`, the scrolls
+ * move the point rather than the element: a point outside the visible part of the viewport or of an ancestor whose
+ * scrolling moves it is scrolled to the centre of that part, even when the element is partly in view, and a covered
+ * point is aligned at the edges and centre in turn. Disabling `receivesPointer` preserves the scrolling for clipping;
+ * disabling `inViewport` prevents both. Explicit positions remain padding-box offsets.
  *
  * Each action documents which checks it runs. An override is recorded in the action's span. `stable` waits for
  * the element's box to stay the same for 2 animation frames, or as many as `{ frames }` says, and a timeout says
@@ -1185,7 +1207,9 @@ export interface ReadonlyLocator
  * `display: contents` has no box, so it needs a visible child element or visible text instead. Pointer actions
  * also check that the point receives input. Non-pointer actions do not hit-test: `fill` and `clear` check enabled,
  * editable, and not inert; `focus`, `press`, and `pressSequentially` check not inert; `blur` has no checks by default; `selectOption` checks enabled;
- * `selectText` checks only visibility; `scrollIntoView` checks stability. `setInputFiles` runs no readiness checks.
+ * `selectText` checks only visibility; `scrollIntoView` checks stability, and waits for the element to have a layout box,
+ * or a `display: contents` element for content it shows to have one.
+ * `setInputFiles` runs no readiness checks.
  *
  * **Gotchas**
  *
@@ -1302,6 +1326,11 @@ export interface DispatchEventOptions {
 export interface PointerOptions extends ActionOptions {
   /**
    * Where to point, from the top left of the element's padding box.
+   * With `inViewport` enabled, the point itself is scrolled into view, in the page and in each scrolling ancestor,
+   * so a point far inside an element larger than the viewport is reached. A point already in view, with the element
+   * painted there, scrolls nothing. Otherwise each ancestor with more content than fits is tried by scrolling it,
+   * and put back when that brings the point no closer, so its `scroll` listeners can run even when it ends where it
+   * started.
    * With no position, client rectangles are clipped by the viewport and all parent frames.
    * With `receivesPointer` enabled, the first centre hitting the target or a descendant and its iframe in every parent is selected
    * (for a target inside a `button`, `a`, or `role=button` or `role=link` element other than a form field or editable element,
@@ -1321,9 +1350,10 @@ export interface PointerOptions extends ActionOptions {
    */
   readonly position?: Mouse.Point | undefined
   /**
-   * Modifiers held for the action.
+   * The modifiers the action's gesture has: exactly these, replacing the ones held, which are released before it and pressed
+   * again after. Leave it out to carry the modifiers held; `[]` has none, even while Shift is held.
    *
-   * @default none
+   * @default the modifiers held
    */
   readonly modifiers?: ReadonlyArray<Keyboard.Modifier> | undefined
 }
@@ -1579,9 +1609,10 @@ export interface Locator extends ReadonlyLocator {
    *
    * The constructor is explicit: `Event` by default, regardless of the event name. Choose `MouseEvent` for
    * mouse fields, or `CustomEvent` for `detail`. Bubbles, cancelable, and composed default to true; `init`
-   * can override them. Initialization crosses by value using the evaluation serialization rules; nested
-   * handles and DOM nodes cannot cross. The target document constructs the event in an isolated world where
-   * supported, otherwise in its main world.
+   * can override them. Initialization crosses by value using the evaluation serialization rules, except that a
+   * handle from the realm the event is constructed in, a handle to a DOM node included, crosses as itself
+   * anywhere in `init`; a DOM node itself can't cross. The target document constructs the event in an isolated
+   * world where supported, otherwise in its main world.
    *
    * A missing constructor fails with `Unsupported`; rejected initialization fails with `InvalidInput`.
    * No trusted input, focus, or scrolling is sent. Cancellation by a listener still succeeds. Dispatch is
@@ -1681,8 +1712,10 @@ export interface Locator extends ReadonlyLocator {
    *   editable element always is. If the page covered it between the checks and the input, the gesture is stopped before the page's handlers see
    *   it, and the action checks again. With `receivesPointer` disabled the gesture isn't guarded, and lands on
    *   whatever covers the element.
-   * - `modifiers` are pressed before the gesture and released after it. On a backend without
-   *   `input.pointerModifiers`, an action with modifiers fails with `Unsupported` before anything is sent.
+   * - `modifiers` are exactly the gesture's: held modifier keys it leaves out are released before the gesture and
+   *   pressed again after, and the ones it lists are pressed before and released after. Without `modifiers`, the
+   *   gesture carries the modifiers held. On a backend without `input.pointerModifiers`, an action whose gesture
+   *   has any modifier fails with `Unsupported` before anything is sent.
    *
    * **Gotchas**
    *
@@ -1760,10 +1793,12 @@ export interface Locator extends ReadonlyLocator {
    */
   tap(options?: PointerOptions | undefined): ActionEffect
   /**
-   * Moves the pointer over the one match. Checks: visible, stable, enabled, notInert, inViewport,
-   * receivesPointer.
+   * Moves the pointer over the one match. Checks: visible, stable, notInert, inViewport, receivesPointer.
    *
    * **Details**
+   *
+   * It doesn't wait for the element to be enabled, since a move activates nothing: a disabled button, or text inside
+   * one, is hovered at once, as to show its tooltip. `checks: { enabled: true }` waits for it.
    *
    * Unlike `click`, it isn't guarded: if the page covers the element after the checks, whatever covers it gets the
    * move.
@@ -1795,7 +1830,7 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Details**
    *
-   * Checked state follows `isChecked`, including its supported ARIA roles and optional checkability. If
+   * Checked state follows `isChecked`, including its supported ARIA roles. If
    * it's already checked, nothing is sent. Otherwise it clicks and reads the state again; a click that
    * didn't check it fails with `StateUnchanged{expected: "checked"}`. The selected element's own checked
    * state takes precedence. Otherwise a selected label, or an ordinary descendant's nearest DOM label,
@@ -1843,7 +1878,7 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Details**
    *
-   * It follows `check`, using the checked state and optional checkability described by `isChecked`. The
+   * It follows `check`, using the checked state described by `isChecked`. The
    * selected element's own checked state takes precedence. Otherwise a selected label, or an ordinary
    * descendant's nearest DOM label, supplies its associated control. The selected element remains the
    * click target and position origin. If already unchecked, nothing is sent. A checked native radio
@@ -1887,7 +1922,15 @@ export interface Locator extends ReadonlyLocator {
    */
   uncheck(options?: PointerOptions | undefined): ActionEffect
   /**
-   * Focuses the one match, from an isolated world of Strider's. Checks: visible, notInert.
+   * Focuses the one match, from an isolated world of Strider's. Checks: notInert.
+   *
+   * **Details**
+   *
+   * An element with no size, such as an empty `tabindex` element, is focused too; pass `checks: { visible: true }`
+   * to wait until it can be seen.
+   *
+   * The step that focuses it runs as a user gesture, since a browser may refuse focus from a script without one, as
+   * stock WebKit does in a cross-origin frame; the page sees user activation from that step, which may outlast it.
    *
    * **Example** (Focusing the search field)
    *
@@ -1911,8 +1954,9 @@ export interface Locator extends ReadonlyLocator {
    * Waits for exactly one match without visibility, enabled, or inert checks by default. An unfocused element
    * is unchanged. Calls the element's native blur method through Strider's engine without sending keyboard
    * or pointer input. Uses an isolated world where the backend provides one; stock WebKit shares the page world.
-   * Events follow the browser's native behavior. In stock WebKitGTK's MiniBrowser, when the page doesn't
-   * have focus (`document.hasFocus()` is false), the element gets `focusout` but no `blur` event.
+   * Events follow the browser's native behavior. In stock WebKitGTK's MiniBrowser, a page you create starts
+   * with focus, but when it has lost it (`document.hasFocus()` is false), as to a later window where a window
+   * manager runs, the element gets `focusout` but no `blur` event.
    * Missing matches wait until the deadline; several matches fail with `StrictViolation`.
    *
    * **Example** (Leaving an email field)
@@ -1936,6 +1980,7 @@ export interface Locator extends ReadonlyLocator {
    * **Details**
    *
    * It's `fill("")`: the contents are selected and deleted with a key, or a value that isn't typed is set to empty.
+   * Its focusing step runs as a user gesture, and it fails as `fill` does when the element doesn't keep the focus.
    *
    * **Example** (Removing a coupon code)
    *
@@ -1952,7 +1997,18 @@ export interface Locator extends ReadonlyLocator {
    */
   clear(options?: ActionOptions | undefined): ActionEffect
   /**
-   * Scrolls the one match into view, from an isolated world of Strider's. Checks: visible, stable.
+   * Scrolls the one match into view, from an isolated world of Strider's. Checks: stable.
+   *
+   * **Details**
+   *
+   * An element with `visibility: hidden` or no height is scrolled to. One with no layout box, such as one under
+   * `display: none`, makes the action wait for it to get one, whatever its `checks`, and time out with "The element
+   * isn't visible".
+   *
+   * **Gotchas**
+   *
+   * A `display: contents` element has no box of its own. When content it shows has one, the action succeeds but
+   * doesn't scroll to that content.
    *
    * **Example** (Scrolling to the footer)
    *
@@ -1979,13 +2035,28 @@ export interface Locator extends ReadonlyLocator {
    *   are deleted by pressing Delete. An editor that cancels the `beforeinput` and writes the
    *   text itself is filled. Firefox's `beforeinput` here is dispatched by Strider, untrusted (`isTrusted` is
    *   `false`), since Firefox's editing command fires none; see `Keyboard.insertText`.
+   * - The step that focuses the element runs as a user gesture, as `focus`, `press`, `pressSequentially`, and
+   *   `selectText` do, since a browser may refuse focus from a script without one, as stock WebKit does in a
+   *   cross-origin frame. The page sees user activation from that step, which may outlast it.
+   * - Before any text is sent, the focus must be on the element, inside it, or on the editing host or design-mode
+   *   document it edits in, and, for an element in a frame, each document above it must have the focus on the
+   *   frame that leads to it. When it isn't, as for an element with `visibility: hidden`, an inert one, or a disabled
+   *   one whose check was turned off, or one whose focus handler moved the focus elsewhere, even out of its frame, the
+   *   fill fails with `WrongElement` and sends nothing, so no other field gets the text. A zero-size element keeps
+   *   the focus, so with the `visible` check off it is filled.
+   * - On Firefox and stock WebKit, which insert with the page's editing command, a fill fails with
+   *   `BackendFailure` (`method: "insertText"`) when that command reports that it inserted nothing. A canceled
+   *   `beforeinput` isn't a failure. The check has limits: Chromium's command reports nothing, and stock WebKit's
+   *   can report an insertion into an element that took none, as one a `beforeinput` handler made uneditable, so
+   *   there such a fill succeeds with the element unchanged.
    * - An input whose value isn't typed (`date`, `time`, `color`, `range`, and their kin) has it set from that
    *   world, with `input` then `change` dispatched. Equivalent browser serialization is accepted, such as
    *   lowercase color hex or omitted zero seconds. A malformed value, or a range value changed by clamping
    *   or rounding, fails with `InvalidInput` without changing the value or dispatching those events.
    *   Validation runs before and after focus; changes made by a focus handler remain on refusal.
    * - An element that can't be edited fails at once with `NotEditable`. A read-only one is waited for, and a
-   *   timeout reports it as `ReadOnly`.
+   *   timeout reports it as `ReadOnly`. The `readonly` attribute doesn't apply to a `color` or `range` input,
+   *   which is filled.
    * - The value must be a string, including inside `Redacted`; other runtime values fail with `InvalidInput`
    *   before contacting the browser.
    * - A number input takes an empty string to clear, or a finite HTML floating-point string: an optional minus,
@@ -2016,12 +2087,21 @@ export interface Locator extends ReadonlyLocator {
    */
   fill(value: string | Redacted.Redacted<string>, options?: ActionOptions | undefined): ActionEffect
   /**
-   * Focuses the one match and presses one key. Checks: visible, notInert.
+   * Focuses the one match and presses one key. Checks: notInert.
    *
    * **Details**
    *
    * A key is a UI Events `key` value (`"Enter"`, `"a"`, `"ArrowDown"`), one character, or a key's UI Events `code`
-   * (`"ControlRight"`, `"Numpad1"`, `"KeyW"`), as `Keyboard.Key` describes; anything else fails with `InvalidInput`. `modifiers` are pressed before it and released after, and Shift turns `"a"` into `"A"`.
+   * (`"ControlRight"`, `"Numpad1"`, `"KeyW"`), as `Keyboard.Key` describes; anything else fails with `InvalidInput`. `modifiers` are exactly the press's, replacing the modifiers held for it, though a character its layout types with Shift, such as `"A"`, still gets Shift; Shift turns `"a"` into `"A"`.
+   *
+   * The step that focuses it runs as a user gesture, which the page sees as user activation that may outlast it.
+   * When another element then has the focus, as when this one can't take it or its focus handler moved it, the action
+   * fails with `WrongElement` and sends no key, so no other field gets it. The focus may be on the element, inside it,
+   * or on the editing host or design-mode document it edits in. When nothing specific has it, the keys are sent too,
+   * so `press("Escape")` works on a plain `<div>`. They go where the browser sends them: usually the page's `body`, or
+   * the root element (`<html>`) when it has the focus. For an element in a frame, the same holds in each document
+   * above it, where the frame that leads to the element may have the focus. To send keys to whichever element has the
+   * focus, use `page.keyboard`.
    *
    * **Example** (Submitting a search with Enter)
    *
@@ -2039,13 +2119,22 @@ export interface Locator extends ReadonlyLocator {
    */
   press(key: Keyboard.Key | string, options?: PressOptions | undefined): ActionEffect
   /**
-   * Focuses the one match and types text one key at a time. Checks: visible, notInert.
+   * Focuses the one match and types text one key at a time. Checks: notInert.
    *
    * **Details**
    *
    * Accepts a string or a `Redacted` string; any other value fails with `InvalidInput` before contacting the browser.
    * `\n` is Enter and `\t` is Tab; `delay` waits between keys. A `Redacted` text is never shown in spans, traces, or
    * errors.
+   *
+   * The step that focuses it runs as a user gesture, which the page sees as user activation that may outlast it.
+   * When another element then has the focus, as when this one can't take it or its focus handler moved it, the action
+   * fails with `WrongElement` and sends no key, so no other field gets it. The focus may be on the element, inside it,
+   * or on the editing host or design-mode document it edits in. When nothing specific has it, the keys are sent too,
+   * so `press("Escape")` works on a plain `<div>`. They go where the browser sends them: usually the page's `body`, or
+   * the root element (`<html>`) when it has the focus. For an element in a frame, the same holds in each document
+   * above it, where the frame that leads to the element may have the focus. To send keys to whichever element has the
+   * focus, use `page.keyboard`.
    *
    * **Example** (Typing into an autocomplete)
    *
@@ -2085,6 +2174,9 @@ export interface Locator extends ReadonlyLocator {
    * focus or selection; `checks: { visible: false }` skips visibility. There is no blanket force option.
    * Focus and selection handlers can change the resulting selection; this operation does not lock it.
    *
+   * The step that focuses it runs as a user gesture, since a browser may refuse focus from a script without one, as
+   * stock WebKit does in a cross-origin frame; the page sees user activation from that step, which may outlast it.
+   *
    * **Example** (Selecting a field's text)
    *
    * ```ts import.meta.vitest
@@ -2110,15 +2202,17 @@ export interface Locator extends ReadonlyLocator {
    *
    * The values are those of the chosen options that are still selected once `input` and `change` have run, read
    * as they are then, in document order. The action selects every matching option on a `<select>` with
-   * `multiple`, and only the matching option that comes last on one without it, so that gives one value; an empty
-   * list of choices deselects every option and gives `[]`. Event handlers can change what the action selected, so
+   * `multiple`, and only the matching option that comes first in the document on one without it, so that gives one
+   * value; an empty list of choices deselects every option, leaving a `<select>` without `multiple` with no option
+   * selected, and gives `[]`. Event handlers can change what the action selected, so
    * the list can be shorter, or empty, when one selects another option. A `trial` selects nothing and gives `[]`.
    *
    * The options are chosen from an isolated world of Strider's, with `input` and `change` dispatched as for a
-   * user's choice. An option that isn't there yet is waited for, and a timeout reports it as `NoSuchOption`. Enabled
-   * covers the chosen options too: while a chosen option, or its `<optgroup>`, is disabled the action waits, and a
-   * timeout reports it as `DisabledOption`; `checks.enabled: false` skips this. Any
-   * element but a `<select>` fails at once with `WrongElement`.
+   * user's choice. The checks cover every option a choice matches, even on a `<select>` without `multiple`, which
+   * selects only the first. While a choice matches no option the action waits, and a timeout reports it as
+   * `NoSuchOption`. Enabled covers the matched options too: while one, or its `<optgroup>`, is disabled the action
+   * waits, and a timeout reports it as `DisabledOption`; `checks.enabled: false` skips this. Any element but a
+   * `<select>` fails at once with `WrongElement`.
    *
    * **Example** (Choosing a country)
    *
@@ -2198,10 +2292,15 @@ export interface Locator extends ReadonlyLocator {
    *   `drag` on the element, `dragenter` and `dragover` where the target's point is, then `drop` there if a
    *   `dragover` handler accepted it, or `dragleave`, and `dragend` on the element. A document without the native
    *   `DataTransfer` and `DragEvent` constructors fails with `Unsupported` before any event is sent.
-   * - The element and the target must be in one document.
+   * - With `html: "synthetic"`, the element and the target must be in one document.
    *
    * **Gotchas**
    *
+   * - On Chromium, a native HTML drag between a page and a cross-site iframe is incomplete. The document it leaves
+   *   fires no `dragleave` or `dragend`. From the page into the iframe, the drag doesn't start with one move (the
+   *   default `steps`), and with more the iframe fires no `dragenter`, `dragover`, or `drop`. From the iframe onto
+   *   the page, one move drops, but with more the page fires none of the three. Pointer events, and HTML drags
+   *   within one document, are unaffected.
    * - In a synthetic drag, only Firefox lets `dragend` see the `dropEffect` the target set: Chromium and WebKit
    *   ignore a `dropEffect` set on a `DataTransfer` that a script made, so `dragend` sees `"none"` there.
    * - A `target` from another page is a mistake in the program, so it throws at once instead of failing as an

@@ -20,6 +20,8 @@ import * as https from "node:https"
 import type * as net from "node:net"
 import * as stream from "node:stream"
 import * as tls from "node:tls"
+import * as Diagnostics from "../Diagnostics.ts"
+import * as Redaction from "./redaction.ts"
 
 const defaultPort = (url: URL) => url.port !== "" ? url.port : url.protocol === "https:" ? "443" : "80"
 
@@ -62,9 +64,19 @@ const proxyFor = (url: URL): Effect.Effect<URL | undefined> =>
     return URL.parse(/^[a-z][a-z0-9+.-]*:\/\//i.test(proxy) ? proxy : `http://${proxy}`) ?? undefined
   })
 
-const transportError = (request: HttpClientRequest.HttpClientRequest, description: string, cause?: unknown) =>
+/** A failed request, redacted as the preset has it before the request's span ends with it. */
+const transportError = (
+  request: HttpClientRequest.HttpClientRequest,
+  preset: Diagnostics.Preset,
+  description: string,
+  cause?: unknown
+) =>
   new HttpClientError.HttpClientError({
-    reason: new HttpClientError.TransportError({ request, description, cause })
+    reason: new HttpClientError.TransportError({
+      request,
+      description: Redaction.text(description, preset),
+      cause: Redaction.error(cause, preset)
+    })
   })
 
 /** What a proxy URL adds to every request sent to it: its credentials. */
@@ -104,7 +116,13 @@ const toResponse = (request: HttpClientRequest.HttpClientRequest, response: http
  * which TLS to the endpoint, checked against the endpoint's name, carries the request. Interrupting it destroys
  * its sockets.
  */
-const viaProxy = (request: HttpClientRequest.HttpClientRequest, url: URL, proxy: URL, signal: AbortSignal) =>
+const viaProxy = (
+  request: HttpClientRequest.HttpClientRequest,
+  url: URL,
+  proxy: URL,
+  signal: AbortSignal,
+  preset: Diagnostics.Preset
+) =>
   Effect.callback<HttpClientResponse.HttpClientResponse, HttpClientError.HttpClientError>((resume) => {
     let done = false
     const settle = (effect: Effect.Effect<HttpClientResponse.HttpClientResponse, HttpClientError.HttpClientError>) => {
@@ -113,7 +131,7 @@ const viaProxy = (request: HttpClientRequest.HttpClientRequest, url: URL, proxy:
       resume(effect)
     }
     const fail = (description: string, cause?: unknown) =>
-      settle(Effect.fail(transportError(request, `${description} (proxy ${proxy.host})`, cause)))
+      settle(Effect.fail(transportError(request, preset, `${description} (proxy ${proxy.host})`, cause)))
     const sockets: Array<{ destroy: () => void }> = []
     const send = proxy.protocol === "https:" ? https.request : http.request
     const headers = { ...request.headers, host: url.host }
@@ -193,7 +211,8 @@ const discard = (response: HttpClientResponse.HttpClientResponse) =>
  * through that proxy instead. Redirects are followed as `fetch` follows them, at most 20, unless
  * `FetchHttpClient.RequestInit` sets `redirect: "manual"`: each hop is asked directly or through the proxy its own
  * URL calls for, a hop to another origin drops `Authorization` and `Cookie`, and a redirect's body is cancelled
- * rather than read. A `Location` that isn't a URL fails the request.
+ * rather than read. A `Location` that isn't an HTTP URL fails the request, and under the `"strict"` diagnostics
+ * preset the failure doesn't repeat it.
  */
 export const layer: Layer.Layer<HttpClient.HttpClient> = Layer.effect(HttpClient.HttpClient)(
   Effect.map(
@@ -205,6 +224,7 @@ export const layer: Layer.Layer<HttpClient.HttpClient> = Layer.effect(HttpClient
             yield* Effect.serviceOption(FetchHttpClient.RequestInit),
             (): RequestInit => ({})
           )
+          const preset = yield* Diagnostics.CurrentPreset
           const manual = init.redirect === "manual"
           let current = request
           let target = url
@@ -214,16 +234,20 @@ export const layer: Layer.Layer<HttpClient.HttpClient> = Layer.effect(HttpClient
               ? yield* direct.execute(current).pipe(
                 Effect.provideService(FetchHttpClient.RequestInit, { ...init, redirect: "manual" })
               )
-              : yield* viaProxy(current, target, proxy, signal)
+              : yield* viaProxy(current, target, proxy, signal, preset)
             const location = response.headers.location
             if (manual || !redirects.has(response.status) || location === undefined) return response
             yield* discard(response)
             if (hop === maxRedirects) {
-              return yield* Effect.fail(transportError(request, `more than ${maxRedirects} redirects`))
+              return yield* Effect.fail(transportError(request, preset, `more than ${maxRedirects} redirects`))
             }
             const next = URL.parse(location, target)
-            if (next === null) {
-              return yield* Effect.fail(transportError(request, `a redirect to ${location}, which isn't a URL`))
+            // `user:password@host` parses, as a URL of the scheme `user:`, which a request would name in its span
+            if (next === null || !/^https?:$/.test(next.protocol)) {
+              const where = preset === "local" ? location : "a Location"
+              return yield* Effect.fail(
+                transportError(request, preset, `a redirect to ${where}, which isn't an HTTP URL`)
+              )
             }
             if (next.origin !== target.origin) {
               for (const name of credentials) current = HttpClientRequest.removeHeader(current, name)
