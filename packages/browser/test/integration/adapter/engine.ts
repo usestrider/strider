@@ -358,6 +358,48 @@ export const engine = (backend: Backend) =>
             }
           }), timeout)
 
+        it.effect("releases a round's resources when a missing Map rejects an expectation", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              "<main></main>",
+              `() => {
+                (${trackCooperativeResources})()
+                Object.defineProperty(globalThis, "Map", { value: undefined, configurable: true })
+              }`
+            )
+            const result = yield* call(
+              `async () => {
+                const invoke = ${Engine.run}
+                const round = (selector, expectation, token) => invoke(JSON.stringify({
+                  op: "expect", steps: [{ _tag: "Css", selector }], expectation, token, cap: 500
+                }))
+                const resources = globalThis.engineTestResources
+                const counts = () => Object.fromEntries(Object.entries(resources).map(([key, set]) => [key, set.size]))
+                const role = round("h1", { _tag: "Role", expected: "heading" })
+                document.querySelector("main").append(document.createElement("h1"))
+                const outcome = async (pending) => {
+                  try { return JSON.parse(await pending).passed } catch (error) { return String(error) }
+                }
+                const roleResult = await outcome(role)
+                const afterRole = counts()
+                const viewportResult = await outcome(round("#absent", { _tag: "Viewport", inViewport: false, ratio: 0 }, "v"))
+                const afterViewport = counts()
+                const kept = globalThis[Symbol.for("@usestrider/browser/constructors")]?.Map !== undefined
+                return JSON.stringify({ roleResult, afterRole, viewportResult, afterViewport, kept })
+              }`,
+              []
+            )
+            assert(result._tag === "Value" && result.value.type === "string", JSON.stringify(result))
+            const { roleResult, afterRole, viewportResult, afterViewport, kept } = JSON.parse(result.value.value)
+            for (const outcome of [roleResult, viewportResult]) {
+              if (kept) assert.isTrue(outcome)
+              else assert.include(outcome, "The page has no Map")
+            }
+            const released = { timers: 0, frames: 0, observers: 0, listeners: 0 }
+            assert.deepStrictEqual({ afterRole, afterViewport }, { afterRole: released, afterViewport: released })
+          }), timeout)
+
         it.effect("stops Web Animations started by chained finish handlers during a capture", () =>
           Effect.gen(function*() {
             const { call, send } = yield* open(backend, "<div id=\"box\"></div>")
