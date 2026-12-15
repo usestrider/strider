@@ -84,6 +84,15 @@ const popupsRefused = Effect.fnUntraced(function*() {
   return true
 })
 
+/** Opens the fixture's only other page, including where the browser cannot identify its opener. */
+const openPopup = Effect.fnUntraced(function*(page: Page.Page) {
+  const next = (yield* supports("popups.opener")) ? yield* Popup.next(page) : page.context.pages.waitFor(
+    (pages) => pages.some((other) => other.id !== page.id)
+  ).pipe(Effect.map((pages) => pages.find((other) => other.id !== page.id)!))
+  yield* page.getByText("Open").click()
+  return yield* next
+})
+
 export const events = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} events`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
@@ -181,16 +190,13 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
 
       it.effect("completes a click whose release closes its popup", () =>
         Effect.gen(function*() {
-          if (yield* popupsRefused()) return
           const { url } = yield* fixture((origin) =>
             opener("Open", fixtureUrl(origin, `<button onclick="window.close()">Close</button>`))
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.goto(url)
-            const popups = yield* Popup.next(page)
-            yield* page.getByText("Open").click()
-            const popup = yield* popups
+            const popup = yield* openPopup(page)
             // The button's handler runs on the release, so the page closes while the click is still being delivered
             yield* popup.getByRole("button", { name: "Close" }).click()
             assert.strictEqual((yield* popup.closed)._tag, "PageClosed")
@@ -199,7 +205,6 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
 
       it.effect("completes a click whose release closes its popup with a child frame", () =>
         Effect.gen(function*() {
-          if (yield* popupsRefused()) return
           const { url } = yield* fixture((origin) =>
             opener(
               "Open",
@@ -212,9 +217,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.goto(url)
-            const popups = yield* Popup.next(page)
-            yield* page.getByText("Open").click()
-            const popup = yield* popups
+            const popup = yield* openPopup(page)
             yield* popup.frame(popup.locator("iframe")).getByText("Child").pipe(Expect.toBeVisible)
             yield* popup.getByRole("button", { name: "Close" }).click()
             assert.strictEqual((yield* popup.closed)._tag, "PageClosed")
@@ -223,16 +226,13 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
 
       it.effect("completes a check whose release closes its popup", () =>
         Effect.gen(function*() {
-          if (yield* popupsRefused()) return
           const { url } = yield* fixture((origin) =>
             opener("Open", fixtureUrl(origin, `<input type="checkbox" onclick="window.close()">`))
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.goto(url)
-            const popups = yield* Popup.next(page)
-            yield* page.getByText("Open").click()
-            const popup = yield* popups
+            const popup = yield* openPopup(page)
             yield* popup.getByRole("checkbox").check()
             assert.strictEqual((yield* popup.closed)._tag, "PageClosed")
           }))
@@ -240,7 +240,6 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
 
       it.effect("completes a guarded fill whose input closes its popup", () =>
         Effect.gen(function*() {
-          if (yield* popupsRefused()) return
           const { url } = yield* fixture((origin) =>
             opener(
               "Open",
@@ -253,9 +252,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.goto(url)
-            const popups = yield* Popup.next(page)
-            yield* page.getByText("Open").click()
-            const popup = yield* popups
+            const popup = yield* openPopup(page)
             yield* popup.locator("body").fill("After")
             assert.strictEqual((yield* popup.closed)._tag, "PageClosed")
           }))
@@ -263,16 +260,13 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
 
       it.effect("fails a click whose press closes its popup only as the popup's close", () =>
         Effect.gen(function*() {
-          if (yield* popupsRefused()) return
           const { url } = yield* fixture((origin) =>
             opener("Open", fixtureUrl(origin, `<button onmousedown="window.close()">Close</button>`))
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.goto(url)
-            const popups = yield* Popup.next(page)
-            yield* page.getByText("Open").click()
-            const popup = yield* popups
+            const popup = yield* openPopup(page)
             // Firefox and stock WebKit close the page on the press, before the release reaches it, and the click
             // fails with the page's close. Chromium closes it only after the release it has already been sent, which
             // the page then takes, so the click completes there. Either way it never fails as the protocol's error

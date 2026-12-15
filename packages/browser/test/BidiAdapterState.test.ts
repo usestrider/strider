@@ -4532,6 +4532,35 @@ describe("BidiAdapter state", () => {
       }))
   }
 
+  it.effect("preserves the command timeout when a closed page's evaluation reply misses its deadline", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const replyClock = yield* Effect.service(Clock.Clock)
+      const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, { replyClock })
+      const { page, realm, state } = yield* withPage({}, {}, client.root)
+      const running = yield* Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "() => { window.close(); return new Promise(() => {}) }",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }).pipe(Protocol.withCommandTimeout("100 millis"), Effect.flip, Effect.forkChild)
+      const sent = yield* browser.next
+      Tree.removeNavigable(state, page, new Target.PageClosed({ by: "script" }), "test")
+      yield* state.buffer.flush
+      assert.isUndefined(running.pollUnsafe())
+      yield* TestClock.adjust("100 millis")
+      const failure = yield* Fiber.join(running)
+      yield* browser.receive({
+        type: "error",
+        id: sent.id,
+        error: "no such frame",
+        message: "BrowsingContext does no longer exist"
+      })
+      assert.strictEqual(failure.reason._tag, "Protocol")
+      if (failure.reason._tag === "Protocol") assert.strictEqual(failure.reason.error.reason._tag, "NoReply")
+    }))
+
   it.effect("refuses a call in a realm that ended before it, sending nothing", () =>
     Effect.gen(function*() {
       const methods: Array<string> = []

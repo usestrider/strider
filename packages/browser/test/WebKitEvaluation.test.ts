@@ -115,6 +115,53 @@ describe("WebKit evaluation retirement", () => {
       assert.strictEqual(f.calls(), 1)
     }).pipe(Effect.scoped))
 
+  it.effect("keeps the insertion result when the page closes before its successful reply", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      const browser = yield* makeBrowser
+      const client = yield* ProtocolClient.make(browser.transport, WebKitWire.wire)
+      Object.assign(f.realm, { session: client.root })
+      const inserted = JSON.stringify({ _tag: "Inserted", inserted: true, declined: false })
+      const running = yield* Evaluation.evaluate(f.state, f.id, {
+        functionDeclaration: Engine.run,
+        arguments: [{
+          _tag: "Value",
+          value: {
+            type: "string",
+            value: JSON.stringify({
+              op: "insert",
+              text: "After",
+              beforeInput: false
+            })
+          }
+        }],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }).pipe(Effect.result, Effect.forkChild)
+      const sent = yield* browser.next
+      assert.strictEqual(sent.method, "Runtime.callFunctionOn")
+      Kit.removeRealm(f.buffer, f.realm, new Target.PageClosed({ by: "script" }), () => {})
+      yield* f.buffer.flush
+      yield* browser.receive({
+        id: sent.id,
+        result: {
+          result: {
+            type: "string",
+            value: JSON.stringify({
+              batch: 0,
+              value: { type: "string", value: inserted }
+            })
+          }
+        }
+      })
+      const result = yield* Fiber.join(running)
+      assert.strictEqual(result._tag, "Success")
+      if (result._tag === "Success") {
+        assert.deepStrictEqual(result.success, { _tag: "Value", value: { type: "string", value: inserted } })
+      }
+    }))
+
   it.live("ends a pending caller evaluation on page closure without dispatching it again", () =>
     Effect.gen(function*() {
       const f = yield* fixture()
