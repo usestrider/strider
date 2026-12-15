@@ -36,6 +36,7 @@ const framing: Record<string, number> = {
 const site = Effect.gen(function*() {
   let hits = 0
   let revalidated = 0
+  const sent: Array<readonly [string, number]> = []
   let release: (() => void) | undefined
   const server = http.createServer((request, response) => {
     if (request.url === "/redirect") {
@@ -66,12 +67,22 @@ const site = Effect.gen(function*() {
       response.end()
     } else if (request.url === "/revalidate-script") {
       if (request.headers["if-none-match"] === "\"v1\"") revalidated++
+      sent.push(["script", request.headers["if-none-match"] === "\"v1\"" ? 304 : 200])
       response.writeHead(request.headers["if-none-match"] === "\"v1\"" ? 304 : 200, {
         "content-type": "text/javascript",
         "cache-control": "no-cache",
         etag: "\"v1\""
       })
       response.end(request.headers["if-none-match"] === "\"v1\"" ? undefined : "globalThis.revalidated = true")
+    } else if (request.url === "/revalidate-page") {
+      if (request.headers["if-none-match"] === "\"p1\"") revalidated++
+      sent.push(["document", request.headers["if-none-match"] === "\"p1\"" ? 304 : 200])
+      response.writeHead(request.headers["if-none-match"] === "\"p1\"" ? 304 : 200, {
+        "content-type": "text/html",
+        "cache-control": "no-cache",
+        etag: "\"p1\""
+      })
+      response.end(request.headers["if-none-match"] === "\"p1\"" ? undefined : "<title>revalidated</title>")
     } else if (request.url === "/cache-script") {
       hits++
       response.writeHead(200, { "content-type": "text/javascript", "cache-control": "max-age=3600" })
@@ -91,6 +102,7 @@ const site = Effect.gen(function*() {
     origin: `http://127.0.0.1:${address.port}`,
     hits: () => hits,
     revalidated: () => revalidated,
+    sent: () => sent,
     release: () => {
       assert(release !== undefined)
       release()
@@ -105,10 +117,12 @@ const ended = (page: Page.ObservedPage, request: NetworkRequest.NetworkRequest) 
     Effect.timeout("5 seconds")
   )
 
-// Whether the backend counts a path's body: where it counts bodies only in part, as stock WebKit does, it has no
-// count of a content-coded one sent chunked or over HTTP/2 or HTTP/3, and these paths are HTTP/1.1
+// Whether the backend counts a path's body. Every backend counts these HTTP/1.1 bodies where they have no content
+// coding or no chunked framing; where it counts bodies only in part, it has no count of a content-coded one sent
+// chunked or over HTTP/2 or HTTP/3
 const bodyCounted = Effect.fnUntraced(function*(path: string) {
-  if (!(yield* supports("network.sizes.responseBody"))) return false
+  assert.isTrue(yield* supports("network.sizes.responseHeaders"), "network.sizes.responseHeaders")
+  assert.isTrue(yield* supports("network.sizes.responseBody"), "network.sizes.responseBody")
   return path !== "/chunked" || (yield* fullySupports("network.sizes.responseBody"))
 })
 
@@ -199,6 +213,10 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
                 )
               } else assert.deepStrictEqual(sizes.responseBodySize, Option.none())
               if (yield* supports("network.sizes.request")) {
+                assert.isTrue(Option.isSome(sizes.requestHeadersSize), path)
+              } else assert.deepStrictEqual(sizes.requestHeadersSize, Option.none())
+              // Firefox counts a request's headers but not its body
+              if (yield* fullySupports("network.sizes.request")) {
                 assert.deepStrictEqual(sizes.requestBodySize, Option.some(path === "/fixed" ? 3 : 0))
               } else assert.deepStrictEqual(sizes.requestBodySize, Option.none())
             }
@@ -229,8 +247,9 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
               yield* har.exportHar(out)
             }))
             const entries: ReadonlyArray<{
-              readonly request: { readonly url: string }
+              readonly request: { readonly url: string; readonly headersSize: number }
               readonly response: {
+                readonly headersSize: number
                 readonly bodySize: number
                 readonly _transferSize: number
                 readonly content: { readonly size: number; readonly compression?: number }
@@ -245,6 +264,21 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
               assert.strictEqual(bodySize, Option.getOrElse(counted.responseBodySize, () => -1), path)
               assert.strictEqual(bodySize, (yield* bodyCounted(path)) ? entity[path]! : -1, path)
               assert.strictEqual(_transferSize, Option.getOrElse(counted.responseTransferSize, () => -1), path)
+              // The header blocks as the backend counted them on the wire, or -1 where it doesn't
+              assert.strictEqual(
+                entry.request.headersSize,
+                Option.getOrElse(counted.requestHeadersSize, () => -1),
+                `${path} request`
+              )
+              assert.strictEqual(
+                entry.response.headersSize,
+                Option.getOrElse(counted.responseHeadersSize, () => -1),
+                `${path} response`
+              )
+              // Every backend counts a response's headers over this server's HTTP/1.1
+              if (yield* supports("network.sizes.responseHeaders")) {
+                assert.isAbove(entry.response.headersSize, 0, `${path} response`)
+              }
               // Stock WebKit keeps no content for an empty response, so the HAR has no body to measure
               if (entity[path]! === 0) assert.include([0, -1], content.size, path)
               else assert.strictEqual(content.size, text.length, path)
@@ -278,6 +312,13 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
             const error = yield* Effect.flip(read(99))
             assert(NetworkResponse.isResponseError(error), String(error))
             assert.deepInclude(error.reason, { _tag: "BodyUnavailable", why: "overLimit" })
+            // A gzip body is held to the limit as sent, 38 bytes, not as decoded, 4096
+            const gzipped = yield* NetworkResponse.next(page, {
+              url: `${served.origin}/fixed`,
+              body: (message) => message.text
+            }).pipe(NetworkResponse.withBodyLimit(1000))
+            yield* page.evaluateInMainWorld(() => fetch("/fixed").then((r) => r.text()))
+            assert.strictEqual((yield* gzipped).body, text)
           }).pipe(Effect.scoped),
         60_000
       )
@@ -290,8 +331,11 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
             const context = yield* Browser.newContext({ requestSizes: true })
             const page = yield* context.newPage
             yield* page.goto(served.origin, { waitUntil: "load" })
+            const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-har-failed-sizes-"))
+            yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true })))
+            const har = yield* Har.record(page, { content: "omit" })
             for (const failed of [false, true]) {
-              const path = failed ? "/broken" : "/redirect"
+              const requestPath = failed ? "/broken" : "/redirect"
               const sent = yield* NetworkRequest.next(page, { url: served.origin + (failed ? "/broken" : "/stream") })
               const first = failed ? undefined : yield* NetworkRequest.next(page, { url: served.origin + "/redirect" })
               const headers = yield* NetworkResponse.next(page, {
@@ -299,7 +343,7 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
               })
               const fetched = yield* page.evaluateInMainWorld(
                 (path) => fetch(path).then((r) => r.text()).catch(() => "failed"),
-                path
+                requestPath
               ).pipe(Effect.forkScoped)
               const original = yield* sent
               yield* headers
@@ -313,6 +357,22 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
               if (failed) {
                 assert.deepStrictEqual(after.responseTransferSize, Option.none())
                 assert.deepStrictEqual(after.responseBodyDecodedSize, Option.none())
+                const out = path.join(directory, "failed.har")
+                yield* har.exportHar(out)
+                const entries: ReadonlyArray<{
+                  readonly request: { readonly url: string; readonly headersSize: number }
+                  readonly response: { readonly headersSize: number }
+                }> = JSON.parse(fs.readFileSync(out, "utf8")).log.entries
+                const entry = entries.find((entry) => entry.request.url === served.origin + "/broken")
+                assert(entry !== undefined)
+                assert.deepStrictEqual(
+                  [entry.request.headersSize, entry.response.headersSize],
+                  [
+                    Option.getOrElse(after.requestHeadersSize, () => -1),
+                    Option.getOrElse(after.responseHeadersSize, () => -1)
+                  ],
+                  "failed hop retains native request and response header evidence"
+                )
               } else {
                 assert.isTrue(Option.isSome(after.responseTransferSize))
                 const earlier = yield* NetworkRequest.sizes(page, yield* first!)
@@ -333,7 +393,7 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
             const other = yield* off.newPage
             const page = yield* on.newPage
             for (const current of [other, page]) {
-              yield* current.goto(served.origin)
+              yield* current.goto(served.origin, { waitUntil: "load" })
               const load = () =>
                 current.evaluateInMainWorld(async () => {
                   await new Promise<void>((resolve, reject) => {
@@ -426,6 +486,44 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
               }
             }
           }
+        }).pipe(Effect.scoped), 60_000)
+
+      it.effect("reports the status the server sent for a revalidated response", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const context = yield* Browser.newContext()
+          const page = yield* context.newPage
+          const statuses: Array<readonly [string, number, NetworkResponse.ServedBy]> = []
+          // A document loaded, then reloaded
+          for (let i = 0; i < 2; i++) {
+            const arrived = yield* NetworkResponse.next(page, { url: served.origin + "/revalidate-page" })
+            if (i === 0) yield* page.goto(served.origin + "/revalidate-page", { waitUntil: "load" })
+            else yield* page.reload({ waitUntil: "load" })
+            const response = yield* arrived
+            statuses.push(["document", response.status, response.servedBy])
+          }
+          // A script loaded again, which the browser revalidates
+          for (let i = 0; i < 2; i++) {
+            const arrived = yield* NetworkResponse.next(page, { url: served.origin + "/revalidate-script" })
+            yield* page.evaluateInMainWorld(async () => {
+              await new Promise<void>((resolve, reject) => {
+                const script = document.createElement("script")
+                script.src = "/revalidate-script"
+                script.onload = () => resolve()
+                script.onerror = () => reject(new Error("script failed"))
+                document.head.append(script)
+              })
+            })
+            const response = yield* arrived
+            statuses.push(["script", response.status, response.servedBy])
+          }
+          // Chromium and Firefox revalidate the reloaded document; stock WebKit's reload fetches it again in full
+          assert.deepStrictEqual(
+            served.sent().slice(-1),
+            [["script", 304]],
+            "the server answered the script's conditional request with 304"
+          )
+          assert.deepStrictEqual(statuses, served.sent().map(([kind, status]) => [kind, status, "network"]))
         }).pipe(Effect.scoped), 60_000)
     })
   })

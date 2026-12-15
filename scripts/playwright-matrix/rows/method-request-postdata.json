@@ -14,9 +14,14 @@
       "module": "NetworkRequest",
       "symbol": "stream",
       "url": "/docs/api/browser/NetworkRequest#stream"
+    },
+    {
+      "module": "NetworkRequest",
+      "symbol": "continued",
+      "url": "/docs/api/browser/NetworkRequest#continued"
     }
   ],
-  "notes": "Opt-in scoped request subscription with an Effect HTTP body decoder; owned Option result distinguishes absent from typed unavailable/incomplete errors. Plain snapshots and history retain no bodies. Use message.text; stock WebKit returns only nonempty native reported text and refuses empty or missing reports because Blob/File data may be omitted. Chromium empty fallback reports are also refused.",
+  "notes": "Opt-in scoped request subscription with an Effect HTTP body decoder; owned Option result distinguishes absent from typed unavailable/incomplete errors. Plain snapshots and history retain no bodies. Use message.text; stock WebKit returns only nonempty native reported text and refuses empty or missing reports because Blob/File data may be omitted. Chromium empty fallback reports are also refused. Playwright's request shows a route's changes; Strider's stays the request the page made, and `NetworkRequest.continued` gives the body the route sent.",
   "capabilities": [
     "network.requestBody.text"
   ],

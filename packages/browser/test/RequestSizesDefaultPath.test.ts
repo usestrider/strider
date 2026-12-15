@@ -9,7 +9,7 @@ import * as State from "../src/internal/cdpAdapter/state.ts"
 import * as Ingestion from "../src/internal/ingestion.ts"
 import type * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Sizes from "../src/internal/requestSizes.ts"
-import * as Request from "../src/NetworkRequest.ts"
+import type * as Request from "../src/NetworkRequest.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 
 const method = "Network.dataReceived"
@@ -31,7 +31,7 @@ const setup = Effect.fnUntraced(function*() {
     end: () => {
       throw new Error("Unexpected session loss")
     },
-    lost: () => false,
+    lost: () => undefined,
     decoder: (codec, method) => (params) =>
       Effect.sync(() => {
         decodes.push(method)
@@ -125,7 +125,7 @@ describe("Request sizes ingestion isolation", () => {
       assert.deepStrictEqual(world.dispatches, ["on", "on"])
       assert.strictEqual(on.context.requestSizes!.get(on.hop)!.decoded, 4124)
       assert.deepStrictEqual(
-        Sizes.cdp(262, on.context.requestSizes!.get(on.hop)!.decoded).responseBodyDecodedSize,
+        Sizes.cdp(262, undefined, on.context.requestSizes!.get(on.hop)!.decoded).responseBodyDecodedSize,
         Option.some(4124)
       )
       assert.strictEqual(off.ingest.queuedEvents, 0)

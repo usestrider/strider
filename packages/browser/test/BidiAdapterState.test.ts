@@ -5,7 +5,7 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, WebSocketRoute } from "@usestrider/browser"
+import { Browser, type WebSocketRoute } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
@@ -30,6 +30,7 @@ import * as Deadline from "../src/Deadline.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as Capture from "../src/internal/bidiAdapter/capture.ts"
+import * as CaptureGuard from "../src/internal/bidiAdapter/captureGuard.ts"
 import * as Contexts from "../src/internal/bidiAdapter/contexts.ts"
 import * as Declare from "../src/internal/bidiAdapter/declare.ts"
 import * as Evaluation from "../src/internal/bidiAdapter/evaluation.ts"
@@ -44,6 +45,7 @@ import * as BidiWire from "../src/internal/bidiWire.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Fold from "../src/internal/fold.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as WorldNames from "../src/internal/worldNames.ts"
 import type * as MonotonicInstant from "../src/MonotonicInstant.ts"
 import * as Request from "../src/NetworkRequest.ts"
 import type * as PageNavigation from "../src/PageNavigation.ts"
@@ -54,8 +56,10 @@ import { harness as webSocketHarness } from "./utils/WebSocketHostHarness.ts"
 
 const control: ProtocolClient.FoldControl = {
   sync: () => {},
+  settled: () => Effect.void,
   session: () => undefined,
   received: () => undefined,
+  end: () => {},
   run: (effect) => effect
 }
 
@@ -93,13 +97,27 @@ const withPage = Effect.fnUntraced(function*(
   const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void facts.push(fact)))
   buffer.connect(control)
   const { root, sent, commands } = session(replies, failures)
+  // The page's first document asks its readiness as it's added: answered here, still loading, before the case's
+  // own session takes the commands
+  const asked = yield* Deferred.make<void>()
+  const setup = {
+    key: undefined,
+    send: () =>
+      Effect.as(Deferred.succeed(asked, undefined), {
+        type: "success",
+        realm: "R0",
+        result: { type: "string", value: "loading" }
+      }),
+    drainObserved: Effect.void
+  } as unknown as ProtocolClient.Session
+  let setupDone = false
   const state = State.make({
     cleanupScope: yield* Effect.scope,
     connect: { sink: () => Effect.void, ownership: "launched" },
     ids: Kit.makeIds(),
     buffer,
     control,
-    root: () => protocolRoot ?? root
+    root: () => setupDone ? protocolRoot ?? root : setup
   })
   const page = Tree.addNavigable(state, {
     context: "C1" as BrowsingContext.BrowsingContext,
@@ -107,6 +125,9 @@ const withPage = Effect.fnUntraced(function*(
     originalOpener: null,
     url: "about:blank"
   }, false)!
+  yield* buffer.flush
+  yield* Deferred.await(asked)
+  setupDone = true
   const document = page.document!
   const realm: State.RealmEntry = {
     id: state.ids.realm(),
@@ -514,7 +535,11 @@ describe("BidiAdapter state", () => {
       })
       const { commands, state } = world
       Windows.of(state).pages.set("C1", undefined)
-      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      // The close waits for the blank tab's creation, and then for its own reply
+      const page = yield* Effect.forkChild(
+        Contexts.closePage(state, world.page.id, { runBeforeUnload: false }),
+        { startImmediately: true }
+      )
       yield* Deferred.await(requested)
       const closing = yield* Effect.forkChild(Windows.closeAll(state))
       yield* Effect.yieldNow
@@ -526,7 +551,26 @@ describe("BidiAdapter state", () => {
       assert.notInclude(closed(), "blank")
       yield* Deferred.succeed(answer, undefined)
       yield* Fiber.join(closing)
+      yield* Fiber.join(page)
       assert.include(closed(), "blank", "the blank tab created during the disconnect must close")
+    }))
+
+  it.effect("returns from a close without the beforeunload prompt once the browser answers it", () =>
+    Effect.gen(function*() {
+      const requested = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      const world = yield* withPage({
+        "browsingContext.close": Deferred.succeed(requested, undefined).pipe(Effect.andThen(Deferred.await(answer)))
+      })
+      const closing = yield* Effect.forkChild(
+        Contexts.closePage(world.state, world.page.id, { runBeforeUnload: false }),
+        { startImmediately: true }
+      )
+      yield* Deferred.await(requested)
+      yield* Effect.yieldNow
+      assert.isUndefined(closing.pollUnsafe(), "the close returned before the browser answered it")
+      yield* Deferred.succeed(answer, undefined)
+      yield* Fiber.join(closing)
     }))
 
   it.effect("keeps the active document usable after prospective realms are destroyed without commit", () =>
@@ -562,6 +606,79 @@ describe("BidiAdapter state", () => {
       )
     }))
 
+  it.effect("takes a main realm for the same window when nothing could commit another document", () =>
+    Effect.gen(function*() {
+      const { document, page, realm, state } = yield* withPage({
+        "script.evaluate": { type: "success", realm: "tools-again", result: { type: "number", value: 0 } }
+      })
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const created = (id: string, sandbox?: string) =>
+        handlers.apply("script.realmCreated", {
+          realm: id,
+          context: page.bidi,
+          type: "window",
+          origin: "null",
+          sandbox
+        }, { state })
+      created("tools", "tools")
+      // A link navigation that became a download, then Firefox's new realm for the same window
+      const navigation = { context: page.bidi, navigation: "N1", url: "http://127.0.0.1/download", timestamp: 1 }
+      handlers.apply("browsingContext.navigationStarted", navigation, { state })
+      handlers.apply("browsingContext.downloadWillBegin", {
+        ...navigation,
+        download: "D1",
+        suggestedFilename: "file.txt"
+      }, { state })
+      created("same-window")
+      created("tools-again", "tools")
+      yield* state.buffer.flush
+      assert.strictEqual(page.document, document)
+      assert.isEmpty(page.pendingRealms)
+      assert.isTrue(realm.ended)
+      assert.isTrue(state.realms.get("tools") === undefined)
+      assert.strictEqual(
+        yield* Evaluation.realm(state, document.id, { _tag: "Main" }),
+        state.realms.get("same-window")!.id
+      )
+      assert.strictEqual(
+        yield* Evaluation.realm(state, document.id, { _tag: "Isolated", name: "tools" }),
+        state.realms.get("tools-again")!.id
+      )
+    }))
+
+  it.effect("holds a main realm for the next document while a navigation is in flight", () =>
+    Effect.gen(function*() {
+      const { page, realm, state } = yield* withPage()
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      handlers.apply("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "N1",
+        url: "about:blank#next",
+        timestamp: 1
+      }, { state })
+      handlers.apply("script.realmCreated", { realm: "next", context: page.bidi, type: "window", origin: "null" }, {
+        state
+      })
+      yield* state.buffer.flush
+      assert.isFalse(realm.ended)
+      assert.strictEqual(page.pendingRealms[0], state.realms.get("next"))
+    }))
+
+  it.effect("holds another origin's main realm for the next document", () =>
+    Effect.gen(function*() {
+      const { page, realm, state } = yield* withPage()
+      const handlers = Evaluation.register(Kit.handlers<State.Event>())
+      handlers.apply("script.realmCreated", {
+        realm: "next",
+        context: page.bidi,
+        type: "window",
+        origin: "http://next.example"
+      }, { state })
+      yield* state.buffer.flush
+      assert.isFalse(realm.ended)
+      assert.strictEqual(page.pendingRealms[0], state.realms.get("next"))
+    }))
+
   it.effect("closing a replaced page preserves another page's current and pending realms", () =>
     Effect.gen(function*() {
       const { page, state } = yield* withPage()
@@ -573,13 +690,14 @@ describe("BidiAdapter state", () => {
       }, false)!
       const handlers = Evaluation.register(Kit.handlers<State.Event>())
       for (
-        const [context, realm] of [
-          [page.bidi, "replacement"],
-          [sibling.bidi, "sibling-main"],
-          [sibling.bidi, "sibling-pending"]
+        const [context, realm, origin] of [
+          [page.bidi, "replacement", "null"],
+          [sibling.bidi, "sibling-main", "null"],
+          // Another origin's main realm is the next document's
+          [sibling.bidi, "sibling-pending", "http://next.example"]
         ]
       ) {
-        handlers.apply("script.realmCreated", { context, realm, type: "window", origin: "null" }, { state })
+        handlers.apply("script.realmCreated", { context, realm, type: "window", origin }, { state })
       }
       Tree.commit(state, page, "http://next.example/", "http://next.example", { _tag: "InitialBlank" }, "next", "test")
       Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
@@ -824,6 +942,9 @@ describe("BidiAdapter state", () => {
         if (boundary !== "interrupted") yield* Fiber.join(fiber)
         if (overlapping !== undefined) yield* Fiber.join(overlapping)
         yield* state.buffer.flush
+        const starts = facts.filter((fact) => fact._tag === "NavigationStarted")
+        assert.lengthOf(starts, 1)
+        assert.isTrue(starts[0]!.sameDocument)
         const ends = facts.filter((fact) => fact._tag === "NavigationEnded")
         assert.lengthOf(ends, 1)
         const end = ends[0]!
@@ -1102,6 +1223,8 @@ describe("BidiAdapter state", () => {
         )
         const ended = facts.filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === navigation.value)
         assert.lengthOf(started, 1, "the returned traversal must start")
+        assert(started[0]!._tag === "NavigationStarted")
+        assert.isFalse(started[0]!.sameDocument)
         assert.lengthOf(ended, 1, "the returned traversal must end")
         assert(ended[0]!._tag === "NavigationEnded")
         assert.deepStrictEqual(ended[0]!.outcome, {
@@ -1122,13 +1245,14 @@ describe("BidiAdapter state", () => {
       Effect.gen(function*() {
         const entered = yield* Deferred.make<void>()
         const release = yield* Deferred.make<void>()
+        const url = "http://past.example/"
         const { facts, page, realm, state, sent } = yield* withPage({
           "browsingContext.traverseHistory": Effect.andThen(
             Deferred.succeed(entered, undefined),
             Deferred.await(release)
-          )
+          ),
+          "script.evaluate": { type: "success", realm: "R2", result: { type: "string", value: url } }
         })
-        const url = "http://past.example/"
         const from = page.document!.id
         page.past.set(url, from)
         const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
@@ -1137,7 +1261,8 @@ describe("BidiAdapter state", () => {
         handlers.apply("browsingContext.navigationStarted", {
           context: page.bidi,
           navigation: "announced",
-          url,
+          // Firefox 158 announces a restore at the history entry's original URL, before its redirect
+          url: "http://requested.example/",
           timestamp: 1
         }, { state })
         handlers.apply("script.realmDestroyed", { realm: realm.bidi }, { state })
@@ -1175,7 +1300,11 @@ describe("BidiAdapter state", () => {
           facts.filter((fact) => fact._tag === "NavigationStarted" && fact.navigation === navigation.value),
           1
         )
-        assert.isFalse(sent.includes("script.evaluate"))
+        const started = facts.find((fact) => fact._tag === "NavigationStarted" && fact.navigation === navigation.value)
+        assert(started?._tag === "NavigationStarted")
+        assert.isFalse(started.sameDocument)
+        assert.strictEqual(page.document!.url, url)
+        assert.isTrue(sent.includes("script.evaluate"))
       }))
   }
 
@@ -2130,7 +2259,7 @@ describe("BidiAdapter state", () => {
         }
         yield* state.buffer.flush
         if (outcome === "Failed") {
-          const document = facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)!
+          const document = facts.findLast((fact) => fact._tag === "DocumentCommitted")!
           assert.deepStrictEqual(document.createdBy, { _tag: "ErrorPage", navigation: reserved })
         }
         const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
@@ -2235,7 +2364,7 @@ describe("BidiAdapter state", () => {
         assert.lengthOf(ends, 1)
         assert.strictEqual(ends[0]!.outcome._tag, "Failed")
         assert.strictEqual(page.document!.url, errorUrl)
-        const errorDocument = facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)!
+        const errorDocument = facts.findLast((fact) => fact._tag === "DocumentCommitted")!
         assert.strictEqual(errorNavigation(facts, errorDocument), reserved)
         assert.isEmpty(page.expected.list)
         assert.isEmpty(page.navigationCommands)
@@ -2966,7 +3095,7 @@ describe("BidiAdapter state", () => {
       assert.deepStrictEqual(failedEnds.map((fact) => fact.outcome._tag), ["Failed"])
       const failedOutcome = failedEnds[0]!.outcome
       if (failedOutcome._tag === "Failed") assert.strictEqual(failedOutcome.error, "NS_ERROR_UNKNOWN_HOST")
-      const errorDocument = facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)!
+      const errorDocument = facts.findLast((fact) => fact._tag === "DocumentCommitted")!
       assert.strictEqual(errorNavigation(facts, errorDocument), failed)
       // The overlapping goto's own request was aborted and its command failed: it ends with that failure
       const ends = endsOf(reserved)
@@ -4279,7 +4408,7 @@ describe("BidiAdapter state", () => {
         assert.lengthOf(ended, 1)
         assert.strictEqual(ended[0]!.navigation, reserved)
         assert.strictEqual(ended[0]!.outcome._tag, "Failed")
-        const document = facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)!
+        const document = facts.findLast((fact) => fact._tag === "DocumentCommitted")!
         assert.strictEqual(errorNavigation(facts, document), reserved)
         assert.isEmpty(page.commandNavigations)
         assert.isEmpty(page.pendingTerminals)
@@ -4558,6 +4687,19 @@ describe("BidiAdapter state", () => {
         })
         yield* browser.delivered
         if (ending === "reply") {
+          // An awaited object might be a thenable: a second call settles it, and the first result's handle goes
+          const settle = yield* browser.next
+          assert.strictEqual(settle.method, "script.callFunction")
+          assert.deepStrictEqual((settle.params as { this: unknown }).this, { handle: "LATE" })
+          yield* browser.receive({
+            type: "success",
+            id: settle.id,
+            result: { type: "success", realm: realm.bidi, result: { type: "object", handle: "SETTLED" } }
+          })
+          const disown = yield* browser.next
+          assert.strictEqual(disown.method, "script.disown")
+          assert.deepStrictEqual((disown.params as { handles: unknown }).handles, ["LATE"])
+          yield* browser.receive({ type: "success", id: disown.id, result: {} })
           const result = yield* Fiber.join(running)
           assert.strictEqual(result._tag, "Success")
           assert.strictEqual(state.handles.size, 1)
@@ -4633,9 +4775,22 @@ describe("BidiAdapter state", () => {
           }
         }
       })
+      const read = yield* browser.next
+      assert.deepStrictEqual(read.params?.this, { handle: "E1" })
+      // The declaration has 33 characters, so Firefox's call of it is at column 37 of its one line
+      const stack = "run@https://example.test/app.js:3:9\n@https://example.test/:1:36\n@https://example.test/:1:37\n"
+      yield* browser.receive({
+        type: "success",
+        id: read.id,
+        result: { type: "success", realm: realm.bidi, result: { type: "string", value: stack } }
+      })
       yield* browser.delivered
       const result = yield* Fiber.join(evaluation)
       assert.strictEqual(result._tag, "Exception")
+      assert.deepStrictEqual(
+        result._tag === "Exception" ? result.stack : undefined,
+        Option.some("Error: boom\n    at run (https://example.test/app.js:3:9)\n    at https://example.test/:1:36")
+      )
       // The caller gets no handle for the exception, so nothing else can ever release it.
       assert.deepStrictEqual(result._tag === "Exception" ? result.exception : undefined, {
         type: "error",
@@ -4701,7 +4856,10 @@ describe("BidiAdapter state", () => {
                     realm: "R2",
                     exceptionDetails: {
                       text: "Error: boom",
-                      exception: kind === "handleless" ? { type: "error" } : { type: "error", handle: "E1" }
+                      exception: kind === "handleless" ? { type: "error" } : { type: "error", handle: "E1" },
+                      lineNumber: 0,
+                      columnNumber: 0,
+                      stackTrace: { callFrames: [] }
                     }
                   },
                 "script.disown": cleanup
@@ -4736,12 +4894,13 @@ describe("BidiAdapter state", () => {
             if (kind === "interruption") yield* Deferred.await(entered)
             yield* Effect.yieldNow
             if (kind === "release" || kind === "failure" || kind === "interruption") {
-              assert.deepStrictEqual(commands[1]?.params, { handles: ["E1"], target: { realm: "R2" } })
+              assert.deepStrictEqual(commands[2]?.params, { handles: ["E1"], target: { realm: "R2" } })
             }
+            // The second call reads the Error's stack, before its handle goes
             assert.deepStrictEqual(
               sent,
               kind === "release" || kind === "failure" || kind === "interruption"
-                ? ["script.callFunction", "script.disown"]
+                ? ["script.callFunction", "script.callFunction", "script.disown"]
                 : ["script.callFunction"]
             )
           }).pipe(Effect.provideService(
@@ -4829,6 +4988,118 @@ describe("BidiAdapter state", () => {
       assert.strictEqual(error.reason._tag, "Protocol")
     }))
 })
+
+it.effect("does not reuse a blank tab missing with its page from a rebuilt tree", () =>
+  Effect.gen(function*() {
+    const { page, state } = yield* withPage()
+    const windows = Windows.of(state)
+    // A reused window was closed while events were lost. The fresh tree has neither tab.
+    windows.pages.set(page.bidi, "blank")
+    windows.blanks.add("blank")
+    Tree.reconcile(state, { contexts: [] })
+    assert.isTrue(page.removed)
+    assert.isUndefined(Windows.take(state), "the next page must not reference a blank tab absent from the tree")
+  }))
+
+it.effect("keeps reusing a blank tab a rebuilt tree lists, though its page is missing", () =>
+  Effect.gen(function*() {
+    const { page, state } = yield* withPage()
+    const windows = Windows.of(state)
+    windows.pages.set(page.bidi, "blank")
+    windows.blanks.add("blank")
+    Tree.reconcile(state, {
+      contexts: [{
+        context: "blank" as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: [],
+        parent: null
+      }]
+    })
+    assert.isTrue(page.removed)
+    assert.isFalse(state.navigables.has("blank"), "the blank tab stays hidden")
+    assert.strictEqual(Windows.take(state), "blank", "the window it keeps is idle")
+  }))
+
+it.effect("keeps a blank tab whose creation answered after the rebuilt tree was asked for", () =>
+  Effect.gen(function*() {
+    const { state } = yield* withPage()
+    const windows = Windows.of(state)
+    windows.blanks.add("blank")
+    windows.idle.push("blank")
+    Tree.reconcile(state, { contexts: [] }, new Set())
+    assert.isTrue(windows.blanks.has("blank"))
+    assert.strictEqual(Windows.take(state), "blank")
+  }))
+
+it.effect("forgets a page's window when its context's removal answers before the page's contextDestroyed", () =>
+  Effect.gen(function*() {
+    let state!: State.State
+    const handlers = Contexts.register(Kit.handlers<State.Event>())
+    const info = {
+      context: "alone" as BrowsingContext.BrowsingContext,
+      userContext: "removed" as BrowsingContext.Info["userContext"],
+      originalOpener: null,
+      clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+      url: "about:blank",
+      children: null,
+      parent: null
+    }
+    const world = yield* withPage({
+      "browser.createUserContext": { userContext: "removed" },
+      "browsingContext.create": Effect.sync(() => {
+        handlers.apply("browsingContext.contextCreated", info, { state })
+        return { context: "alone" }
+      }),
+      // Firefox 158 answers before the page alone in its window reports its end, about 40 ms later
+      "browser.removeUserContext": {}
+    })
+    state = world.state
+    const id = yield* Contexts.createUserContext(state, { proxy: Option.none(), acceptInsecureCerts: false })
+    yield* Contexts.createPage(state, id)
+    assert.isTrue(Windows.of(state).pages.has("alone"), "the page is alone in a window Strider opened")
+    yield* Contexts.removeUserContext(state, id)
+    handlers.apply("browsingContext.contextDestroyed", info, { state })
+    assert.isFalse(state.navigables.has("alone"))
+    assert.isFalse(Windows.of(state).pages.has("alone"), "the removed page's window is still recorded")
+  }))
+
+it.effect("idles a reused window's blank tab when its page's context removal answers before the page's contextDestroyed", () =>
+  Effect.gen(function*() {
+    let state!: State.State
+    const handlers = Contexts.register(Kit.handlers<State.Event>())
+    const info = {
+      context: "reusing" as BrowsingContext.BrowsingContext,
+      userContext: "removed" as BrowsingContext.Info["userContext"],
+      originalOpener: null,
+      clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+      url: "about:blank",
+      children: null,
+      parent: null
+    }
+    const world = yield* withPage({
+      "browser.createUserContext": { userContext: "removed" },
+      "browsingContext.create": Effect.sync(() => {
+        handlers.apply("browsingContext.contextCreated", info, { state })
+        return { context: "reusing" }
+      }),
+      "browser.removeUserContext": {}
+    })
+    state = world.state
+    // An idle window, kept by its blank tab, which the page reuses
+    Windows.of(state).blanks.add("blank")
+    Windows.of(state).idle.push("blank")
+    const id = yield* Contexts.createUserContext(state, { proxy: Option.none(), acceptInsecureCerts: false })
+    yield* Contexts.createPage(state, id)
+    assert.strictEqual(Windows.of(state).pages.get("reusing"), "blank", "the page reuses the idle window")
+    assert.deepStrictEqual(Windows.of(state).idle, [])
+    yield* Contexts.removeUserContext(state, id)
+    handlers.apply("browsingContext.contextDestroyed", info, { state })
+    assert.isFalse(Windows.of(state).pages.has("reusing"))
+    assert.deepStrictEqual(Windows.of(state).idle, ["blank"], "the window is idle again")
+  }))
 
 it.effect("removes a context's proxy auth interceptor and attempts, retaining only the browser-cache binding", () =>
   Effect.gen(function*() {
@@ -5290,6 +5561,7 @@ describe("BiDi request body identity", () => {
         hop: entry.hop,
         method: "POST",
         url: "http://site.test/send" as Request.NetworkRequest["url"],
+        headerFields: [],
         headers: Headers.empty,
         resourceType: "fetch",
         cause: Option.none(),
@@ -5470,7 +5742,7 @@ it.effect("retires a Firefox missing realm without a handler error and reclaims 
           const registration = yield* context.routeWebSocket(
             "**",
             Effect.fnUntraced(function*(socket) {
-              yield* socket.open({})
+              const decision = yield* socket.open({})
               if (socket.realm === realm.id) {
                 old.push(socket)
                 if (old.length === 14) yield* Deferred.succeed(ready, undefined)
@@ -5482,6 +5754,7 @@ it.effect("retires a Firefox missing realm without a handler error and reclaims 
                 next.push(socket)
                 if (next.length === 14) yield* Deferred.succeed(replaced, undefined)
               }
+              return decision
             }),
             { implementation: "script" }
           )
@@ -5981,6 +6254,80 @@ it.effect("passes a closing page's reason to the WebSocket bridge after the real
     assert.deepStrictEqual(reason, new Target.PageClosed({ by: "command" }))
   }))
 
+it.effect("ends the WebSocket bridge when a download gives the same window a new realm", () =>
+  Effect.gen(function*() {
+    const browser = yield* makeBrowser
+    const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+    const folded = yield* Deferred.make<void>()
+    let state: State.State
+    const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, {
+      fold: () => ({
+        events: handlers.events,
+        apply: (_session, method, params) =>
+          Effect.sync(() => {
+            handlers.apply(method, params, { state })
+            if (method === "script.realmCreated") Deferred.doneUnsafe(folded, Effect.void)
+          }),
+        lost: () => Effect.void,
+        ended: () => Effect.void
+      })
+    })
+    const fixture = yield* withPage({}, {}, client.root)
+    state = fixture.state
+    const received = yield* Deferred.make<void>()
+    const ended = yield* Deferred.make<Target.CloseReason | undefined>()
+    const bridge: Adapter.HostBridge = {
+      name: "test-channel",
+      token: "test-token",
+      scope: yield* Effect.scope,
+      captured: () => Effect.void,
+      receive: () => {
+        Deferred.doneUnsafe(received, Effect.void)
+        return true
+      },
+      ended: (_realm, reason) => {
+        Deferred.doneUnsafe(ended, Effect.succeed(reason))
+      },
+      failed: () => {}
+    }
+    const preparing = yield* HostBridge.prepare(state, { _tag: "Browser" }, bridge).pipe(Effect.forkChild)
+    const command = yield* browser.next
+    yield* browser.receive({
+      type: "success",
+      id: command.id,
+      result: { type: "success", realm: fixture.realm.bidi, result: { type: "undefined" } }
+    })
+    yield* Fiber.join(preparing)
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "string", value: "payload" },
+        source: { realm: fixture.realm.bidi, context: fixture.page.bidi }
+      }
+    })
+    yield* Deferred.await(received)
+    // Firefox's download sequence: the old realm is never reported destroyed.
+    const navigation = { context: fixture.page.bidi, navigation: "N1", url: "http://127.0.0.1/download", timestamp: 1 }
+    for (
+      const [method, params] of [
+        ["browsingContext.navigationStarted", navigation],
+        ["browsingContext.downloadWillBegin", { ...navigation, download: "D1", suggestedFilename: "file.txt" }],
+        ["script.realmCreated", { realm: "same-window", context: fixture.page.bidi, type: "window", origin: "null" }]
+      ] as const
+    ) {
+      yield* browser.receive({ type: "event", method, params })
+    }
+    yield* Deferred.await(folded)
+    yield* state.buffer.flush
+    yield* Effect.yieldNow
+    assert.isTrue(fixture.realm.ended)
+    assert.isFalse(state.realms.has(fixture.realm.bidi))
+    assert.isTrue(Deferred.isDoneUnsafe(ended), "the bridge must release the old realm without a realmDestroyed event")
+    assert.deepStrictEqual(yield* Deferred.await(ended), new Target.RealmDestroyed({}))
+  }))
+
 it.effect("does not retain a preload removed before its reply timed out", () =>
   Effect.gen(function*() {
     const clock = yield* Clock.Clock
@@ -6025,6 +6372,62 @@ it.effect("does not retain a preload removed before its reply timed out", () =>
     assert.deepStrictEqual(state.preloads.map(({ script }) => script).sort(), [...native].sort())
     assert.deepStrictEqual(state.unconfirmedPreloads, [])
   }).pipe(Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))))
+
+describe("BiDi readiness of a context's first document", () => {
+  const settle = Effect.forEach(Array.from({ length: 20 }), () => Effect.yieldNow, { discard: true })
+  const readyState = (value: string) => ({ type: "success", realm: "PR", result: { type: "string", value } })
+
+  // Firefox sends no navigation or load events for a popup's initial about:blank, so its readiness is asked
+  const openPopup = Effect.fnUntraced(function*(answer: Effect.Effect<unknown>) {
+    const setup = yield* withPage({ "script.evaluate": answer })
+    const popup = Tree.addNavigable(setup.state, {
+      context: "C2" as BrowsingContext.BrowsingContext,
+      userContext: "default",
+      originalOpener: "C1",
+      url: "about:blank"
+    }, false)!
+    const document = popup.document!
+    const readiness = () =>
+      setup.facts.flatMap((fact) =>
+        fact._tag === "DocumentReadiness" && fact.document === document.id ? [fact.readiness] : []
+      )
+    yield* setup.state.buffer.flush
+    yield* settle
+    return { ...setup, popup, document, readiness }
+  })
+
+  it.effect("reports the readiness the document answers", () =>
+    Effect.gen(function*() {
+      const { commands, readiness, state } = yield* openPopup(Effect.succeed(readyState("complete")))
+      assert.deepStrictEqual(commands.map((command) => command.params), [{
+        expression: "document.readyState",
+        target: { context: "C2", sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
+        awaitPromise: false,
+        resultOwnership: "none"
+      }])
+      assert.deepStrictEqual(readiness(), ["interactive", "complete"])
+    }))
+
+  it.effect("drops an answer when a navigation started after it was asked", () =>
+    Effect.gen(function*() {
+      const gate = yield* Deferred.make<void>()
+      const { document, popup, readiness, state } = yield* openPopup(
+        Effect.as(Deferred.await(gate), readyState("complete"))
+      )
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      handlers.apply("browsingContext.navigationStarted", {
+        context: popup.bidi,
+        navigation: "N1",
+        url: "http://next.example/",
+        timestamp: 1
+      }, { state })
+      yield* state.buffer.flush
+      yield* Deferred.succeed(gate, undefined)
+      yield* settle
+      assert.strictEqual(popup.document, document)
+      assert.deepStrictEqual(readiness(), [])
+    }))
+})
 
 describe("BiDi frame removal without contextDestroyed", () => {
   const evaluated = { type: "success", realm: "PR", result: { type: "number", value: 0 } }
@@ -6073,8 +6476,12 @@ describe("BiDi frame removal without contextDestroyed", () => {
         sandbox
       }, { state: setup.state })
     created("FR")
-    created("FS", "__strider_utility__")
+    created("FS", WorldNames.wire(setup.state.worlds, "__strider_utility__"))
     yield* setup.state.buffer.flush
+    // The frame's first document asks its readiness as it's added, which isn't the probe
+    yield* settle
+    setup.commands.length = 0
+    setup.sent.length = 0
     const destroyRealms = Effect.fnUntraced(function*() {
       handlers.apply("script.realmDestroyed", { realm: "FR" }, { state: setup.state })
       handlers.apply("script.realmDestroyed", { realm: "FS" }, { state: setup.state })
@@ -6098,7 +6505,7 @@ describe("BiDi frame removal without contextDestroyed", () => {
       ])
       assert.deepStrictEqual(commands[0]!.params, {
         expression: "0",
-        target: { context: "C1", sandbox: "__strider_utility__" },
+        target: { context: "C1", sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
         awaitPromise: false,
         resultOwnership: "none"
       })
@@ -6743,3 +7150,152 @@ it.effect("keeps a reload whose start is folded after its null navigation reply"
     assert.strictEqual(ended[0].outcome._tag, "Committed")
     assert.isEmpty(state.cache.reloads)
   }))
+
+describe("Firefox capture document replacement", () => {
+  for (const errorPage of [false, true]) {
+    it.effect(
+      errorPage
+        ? "records a replacement realm's commit after an error document without committedAt"
+        : "records a replacement realm's commit even when the timestamp matches",
+      () =>
+        Effect.gen(function*() {
+          const { page, state } = yield* withPage()
+          const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+          const url = errorPage
+            ? "about:neterror?e=connectionFailure&u=http%3A%2F%2Flocalhost%3A1%2F"
+            : "http://loop.example/"
+          const info = { context: page.bidi, navigation: "N1", url, timestamp: 1 }
+          const realm = (id: string) =>
+            handlers.apply("script.realmCreated", {
+              context: page.bidi,
+              realm: id,
+              type: "window",
+              origin: "null"
+            }, { state })
+          realm("first")
+          handlers.apply("browsingContext.navigationCommitted", info, { state })
+          const first = page.document!
+          assert.strictEqual(first.committedAt, errorPage ? undefined : 1)
+          // Replaying the same notification without a replacement realm is still a duplicate.
+          handlers.apply("browsingContext.navigationCommitted", info, { state })
+          assert.strictEqual(page.document, first)
+          handlers.apply("script.realmDestroyed", { realm: "first" }, { state })
+          realm("second")
+          // Firefox stamps commits with Date.now(), not a unique document identifier. A new main realm
+          // proves replacement even if the timestamp collides, or the previous document has no timestamp.
+          handlers.apply("browsingContext.navigationCommitted", {
+            ...info,
+            timestamp: errorPage ? 2 : 1
+          }, { state })
+          yield* state.buffer.flush
+          assert.notStrictEqual(page.document!.id, first.id)
+          assert.strictEqual(
+            yield* Evaluation.realm(state, page.document!.id, { _tag: "Main" }),
+            state.realms.get("second")!.id
+          )
+        })
+    )
+  }
+
+  const options: Adapter.ScreenshotOptions = {
+    format: "png",
+    quality: Option.none(),
+    clip: Option.none(),
+    fullPage: false,
+    scale: "device",
+    clipScale: 1,
+    omitBackground: false
+  }
+  const rejected = () =>
+    new Protocol.ProtocolError({
+      reason: new Protocol.Rejected({
+        method: "browsingContext.captureScreenshot",
+        code: "unknown error",
+        reason: "Unrecognized",
+        description: "Unable to capture screenshot: "
+      })
+    })
+
+  /**
+   * A page whose capture replies with sequence 10, and whose event worker folds a main-document commit received at
+   * `received` only after the reply wakes the command, as the protocol client may.
+   */
+  const capturing = Effect.fnUntraced(function*(received: number, outcome: "image" | "rejection") {
+    let fold: (() => void) | undefined
+    const root = {
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.flatMap(ProtocolClient.ReplyReceived, (reply) =>
+          Effect.suspend(() => {
+            if (command.method !== "browsingContext.captureScreenshot") return Effect.succeed({})
+            reply?.(10)
+            fold?.()
+            return outcome === "image" ? Effect.succeed({ data: "AA==" }) : Effect.fail(rejected())
+          })),
+      drainObserved: Effect.void
+    } as unknown as ProtocolClient.Session
+    const { document, page, state } = yield* withPage({}, {}, root)
+    let replacement: Target.DocumentId | undefined
+    fold = () => {
+      replacement = Tree.commit(state, page, "about:blank", "null", { _tag: "InitialBlank" }, undefined, "test").id
+      CaptureGuard.observe(state, received)
+    }
+    const exit = yield* Effect.exit(CaptureGuard.guard(state, page.id, Capture.screenshot(state, page.id, options)))
+    assert.strictEqual(state.captures.size, 0)
+    return { exit, document: document.id, replacement }
+  })
+
+  for (const outcome of ["image", "rejection"] as const) {
+    it.effect(`fails a capture whose ${outcome} reply follows a replacement still queued in the worker`, () =>
+      Effect.gen(function*() {
+        const { document, exit, replacement } = yield* capturing(9, outcome)
+        assert(Exit.isFailure(exit))
+        const error = Option.getOrThrow(Exit.findErrorOption(exit))
+        assert(error.reason._tag === "CaptureInvalidated")
+        assert.deepStrictEqual([error.reason.document, error.reason.replacement], [document, replacement])
+      }))
+  }
+
+  it.effect("keeps a reply received before the replacement", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* capturing(11, "image")
+      assert(Exit.isSuccess(exit))
+      assert.deepStrictEqual(Array.from(exit.value), [0])
+    }))
+
+  it.effect("fails a capture whose document is replaced during its preparation", () =>
+    Effect.gen(function*() {
+      const { document, page, state } = yield* withPage({
+        "script.evaluate": Effect.sync(() => {
+          Tree.commit(state, page, "about:blank", "null", { _tag: "InitialBlank" }, undefined, "test")
+          CaptureGuard.observe(state, 3)
+          return { type: "success", realm: "R1", result: { type: "string", value: "[0,0,500,500,1,500,500]" } }
+        }),
+        "browsingContext.captureScreenshot": { data: "AA==" }
+      })
+      const error = yield* Effect.flip(
+        CaptureGuard.guard(state, page.id, Capture.screenshot(state, page.id, { ...options, scale: "css" }))
+      )
+      assert(error.reason._tag === "CaptureInvalidated")
+      assert.strictEqual(error.reason.document, document.id)
+    }))
+
+  it.effect("leaves a capture alone when only a frame's document is replaced", () =>
+    Effect.gen(function*() {
+      const { page, state } = yield* withPage({
+        "browsingContext.captureScreenshot": Effect.sync(() => {
+          Tree.commit(state, frame, "about:blank", "null", { _tag: "InitialBlank" }, undefined, "test")
+          CaptureGuard.observe(state, 3)
+          return { data: "AA==" }
+        })
+      })
+      const frame = Tree.addNavigable(state, {
+        context: "F1" as BrowsingContext.BrowsingContext,
+        parent: page.bidi,
+        userContext: "default",
+        originalOpener: null,
+        url: "about:blank"
+      }, false)!
+      const bytes = yield* CaptureGuard.guard(state, page.id, Capture.screenshot(state, page.id, options))
+      assert.deepStrictEqual(Array.from(bytes), [0])
+    }))
+})

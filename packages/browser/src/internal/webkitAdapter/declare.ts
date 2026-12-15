@@ -14,6 +14,7 @@ import * as Page from "../../webkit-stock-protocol/Page.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
+import * as Engine from "../engine.ts"
 import * as WebKitAutomation from "../webkitAutomation.ts"
 import {
   activateWindow,
@@ -23,7 +24,8 @@ import {
   pageHandleOf,
   processOfContext,
   resizeWindow,
-  scaleOfContext
+  scaleOfContext,
+  withFocusPermit
 } from "./automation.ts"
 import { overrideCapability } from "./capabilities.ts"
 import * as FileChooser from "./fileChooser.ts"
@@ -141,9 +143,10 @@ const writeBootstrap = Effect.fnUntraced(function*(state: State, target: TargetE
   if (main?.hostBridges !== undefined) {
     yield* HostBridge.prepare(state, target, main.hostBridges)
   }
-  // A launched browser's pages queue the inputs whose choosers it cancels, in every document, before any script of
-  // the page's runs
-  const source = (state.automation === undefined ? "" : FileChooser.source) + (main?.source ?? "")
+  // In every document of a launched browser's pages, before any script of the page's runs: the constructors the
+  // engine uses are kept for it, and the inputs whose choosers the browser cancels are queued
+  const source = (state.automation === undefined ? "" : Engine.keepConstructors + FileChooser.source) +
+    (main?.source ?? "")
   return yield* Page.setBootstrapScript(source === "" ? {} : { source }).pipe(
     Protocol.on(target.session)
   )
@@ -230,14 +233,17 @@ const applyFocus = Effect.fnUntraced(function*(state: State, scope: Adapter.Decl
   const handles = new Map<PageEntry, Automation.BrowsingContextHandle>()
   for (const page of pages) handles.set(page, yield* pageHandleOf(state, page))
   if (pages.length === 0) return
-  yield* state.focusPermit.withPermits(1)(Effect.gen(function*() {
-    for (const [page, handle] of handles) {
-      if (page.ended) continue
-      yield* activateWindow(handle, yield* processOfContext(state, page.context))
-      page.focusGiven = true
-    }
-    yield* confirmFocus(state, focusedPages(state))
-  }))
+  yield* withFocusPermit(
+    state,
+    Effect.gen(function*() {
+      for (const [page, handle] of handles) {
+        if (page.ended || page.closing !== undefined) continue
+        yield* activateWindow(handle, yield* processOfContext(state, page.context))
+        page.focusGiven = true
+      }
+      yield* confirmFocus(state, focusedPages(state))
+    })
+  )
 })
 
 const applyDeclaration = (
