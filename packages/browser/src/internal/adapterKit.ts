@@ -755,6 +755,52 @@ export const stackFrames = (
     scriptId: frame.scriptId === undefined || frame.scriptId === "" ? Option.none() : Option.some(frame.scriptId)
   }))
 
+/** A frame of a stack to write as V8 does: one with no line or column, as stock WebKit gives some, writes none. */
+export interface V8Frame {
+  readonly functionName: string
+  /** As the browser gives it, since a script's `sourceURL` may be any name, such as `app.js`. */
+  readonly url: Option.Option<string>
+  readonly line?: number | undefined
+  readonly column?: number | undefined
+}
+
+/**
+ * A stack as V8 writes `error.stack`: the error's `header` (`Error: boom`), then a line a frame, innermost first:
+ * `    at fn (url:line:column)`, or `    at url:line:column` for an unnamed function, with `<anonymous>` for a script
+ * with no URL. A frame with no position writes only its name, `    at fn`, or `    at <anonymous>` when unnamed.
+ */
+export const v8Stack = (header: string, frames: ReadonlyArray<V8Frame>): string =>
+  [
+    header,
+    ...frames.map((frame) => {
+      if (frame.line === undefined || frame.column === undefined) {
+        return `    at ${frame.functionName === "" ? "<anonymous>" : frame.functionName}`
+      }
+      const place = `${Option.getOrElse(frame.url, () => "<anonymous>")}:${frame.line}:${frame.column}`
+      return frame.functionName === "" ? `    at ${place}` : `    at ${frame.functionName} (${place})`
+    })
+  ].join("\n")
+
+/**
+ * What a frame's place starts with in SpiderMonkey's and JSC's `error.stack`: a URL, JSC's `[native code]`, or nothing
+ * but a position where the script has no URL.
+ */
+const framePlace =
+  /@(?=[a-z][a-z\d+.-]*:\/\/|(?:about|blob|data|javascript):|\[(?:native|wasm) code\]$|(?::\d+:\d+)?$)/i
+
+/**
+ * A `fn@place` line of SpiderMonkey's or JSC's `error.stack`, as its function's name and its place. Either may hold an
+ * `@`, as a method named `load@file` or a URL with `pkg@1.0` does, so the line divides at the first one a URL follows.
+ * A script named by a relative `sourceURL`, such as `app.js`, has none, and its line divides at the first `@`.
+ */
+export const frameParts = (line: string): { readonly functionName: string; readonly place: string } => {
+  const url = line.search(framePlace)
+  const at = url < 0 ? line.indexOf("@") : url
+  return at < 0
+    ? { functionName: line, place: "" }
+    : { functionName: line.slice(0, at), place: line.slice(at + 1) }
+}
+
 /** An initiator as every wire sends one: its type, a parser's place in the document, and a script's stack. */
 export interface WireInitiator {
   readonly type?: string | undefined

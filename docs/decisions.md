@@ -1522,6 +1522,13 @@ teardown was rejected because the reproduced normal shutdown lost a recent write
 wait could hang scope closure, and a caller-configurable budget would add public configuration for a bounded
 internal cleanup policy. Attached browsers and failed connections retain their existing release behavior.
 
+On Linux, Chromium's crash handler, which runs outside the browser's process group, can deadlock with a renderer that
+exits while the handler attaches to it, and signals to the group end neither. When a cleanly exited browser's group
+doesn't empty, Strider ends the crash handler that traces one of its processes. That trades the crash dump the handler
+was writing for a close that ends at once and leaves no process behind. Rejected: leaving it to Chromium, where each
+such close takes ten seconds and leaks processes; turning the handler off, since the switch that does also stops pages
+from loading; and finding the handler by name, which would end other browsers'.
+
 ## Only an explicit close ends an attached browser
 
 Closing the scope of a layer that connected to a running browser disconnects from it and never closes it, while
@@ -1666,7 +1673,7 @@ codec dependency; no implicit external image tool is introduced.
 
 WebKit reads it only with an explicit polling interval and output directory on its layer; a writer alone
 leaves video unsupported. PNG polling has renderer cost and misses intermediate states, so it is never
-inferred from writer availability. The interval is finite and positive with no hidden default, and a writable directory owned by the caller keeps video independent of unsupported WebKit downloads. The first PNG is
+inferred from writer availability. The interval is finite and positive with no hidden default: the library requires the caller to choose it, while `strider start --ffmpeg`, the caller here, chooses 100 ms and says so in its help. A writable directory owned by the caller keeps video independent of unsupported WebKit downloads. The first PNG is
 immediate, subsequent serial captures wait the configured interval after completion and any backpressure, and
 navigation target replacement does not end the page proxy recording. Actual page, context, or connection end is
 observed independently of writer reads. Rejected: enabling polling whenever a writer is supplied, claiming

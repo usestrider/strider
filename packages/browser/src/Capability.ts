@@ -231,6 +231,7 @@ export interface VideoOptions {
 export interface VideoRecording {
   /**
    * The finished file when recording ends. A writer failure fails this effect with `BackendFailure`.
+   * So does a finished file that can't be moved to `path`, with where it stays as the reason's `file`.
    */
   readonly file: Effect.Effect<FilePath.Local, CapabilityError | Target.TargetGone | Deadline.Timeout>
 }

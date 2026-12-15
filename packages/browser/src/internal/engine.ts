@@ -13,6 +13,14 @@
  * named images, forms, embeds, objects and iframes do the same. Members of a value already known not to be a form,
  * such as an input's `value` or a shadow root's `activeElement`, are read directly.
  *
+ * It takes every constructor it calls with `new`, such as `MutationObserver`, once as it loads, and its cooperative
+ * part gets them from it, so a page that deletes or replaces one afterward changes nothing. Where it shares the page's
+ * world, the page may do so before the engine is installed: there it takes first the ones a script kept
+ * (`keepConstructors`), which launched stock WebKit runs as each document starts, before the page's own scripts. A
+ * popup's opener can still change the popup's window before that, and a browser Strider attached to keeps none. A
+ * constructor the engine finds nowhere fails only the requests that come to need it, naming it, even partway through
+ * an expectation's round; the engine installs without it.
+ *
  * - **The tree** is the document's elements and those of every open shadow root, in tree order, a shadow
  *   root's elements right after its host. Closed shadow roots are invisible to scripts, so to the engine too;
  *   iframes are entered only through `frame()`, whose steps L1 resolves with the engine of each document
@@ -837,8 +845,78 @@ export function renderText(root: SnapNode): string {
   return lines.join("\n")
 }
 
+/** Every constructor the engine and its cooperative part call with `new`. */
+const constructorNames = [
+  "CSSStyleSheet",
+  "Event",
+  "InputEvent",
+  "IntersectionObserver",
+  "Map",
+  "MutationObserver",
+  "Promise",
+  "RegExp",
+  "Set",
+  "TypeError",
+  "WeakMap",
+  "WeakRef",
+  "XMLSerializer"
+] as const
+
+/**
+ * A script that keeps a document's own constructors for an engine that shares the page's world, under the registered
+ * symbol the engine reads them from. Run before any script of the page's, so one that deletes or replaces a
+ * constructor before the engine is installed changes nothing the engine uses. It runs once per window.
+ */
+export const keepConstructors =
+  `(() => { const key = Symbol.for("@usestrider/browser/constructors"); if (Object.hasOwn(globalThis, key)) return; ` +
+  `const kept = {}; for (const name of ${JSON.stringify(constructorNames)}) kept[name] = globalThis[name]; ` +
+  `Object.defineProperty(globalThis, key, { value: Object.freeze(kept) }) })();`
+
 /** The engine. Self-contained: its source is evaluated in the page, with `renderText`'s. */
 export function engine(render: (root: SnapNode) => string) {
+  // Constructors
+  // Each one the engine calls with `new`, taken once as the engine loads and shadowing the global of its name, so a
+  // page that deletes or replaces one afterward changes nothing here. Where the engine shares the page's world, the
+  // originals kept as the document started (`keepConstructors`) come first. One that's missing stops only what
+  // needs it, never the install: `new` throws, naming it, but for the collections, which the engine makes as it
+  // loads. A missing collection's stand-in is empty, so clearing it does nothing, and any other use of it throws.
+  const keptConstructors = (globalThis as any)[Symbol.for("@usestrider/browser/constructors")] as
+    | Partial<typeof globalThis>
+    | undefined
+  const TypeError = keptConstructors?.TypeError ?? globalThis.TypeError as TypeErrorConstructor | undefined
+  const missingConstructor = (name: string): any => {
+    const refuse = (): never => {
+      const message = `The page has no ${name}`
+      throw TypeError === undefined ? message : new TypeError(message)
+    }
+    if (name !== "Map" && name !== "Set" && name !== "WeakMap") {
+      return function() {
+        refuse()
+      }
+    }
+    const collection = function() {}
+    for (
+      const member of ["add", "delete", "entries", "forEach", "get", "has", "keys", "set", "size", "values"]
+        .concat(Symbol.iterator as any)
+    ) Object.defineProperty(collection.prototype, member, { get: refuse })
+    collection.prototype.clear = () => {}
+    return collection
+  }
+  const constructorOf = <K extends (typeof constructorNames)[number]>(name: K): (typeof globalThis)[K] =>
+    keptConstructors?.[name] ?? globalThis[name] ?? missingConstructor(name)
+  const CSSStyleSheet = constructorOf("CSSStyleSheet")
+  const Event = constructorOf("Event")
+  const InputEvent = constructorOf("InputEvent")
+  const IntersectionObserver = constructorOf("IntersectionObserver")
+  const Map = constructorOf("Map")
+  const MutationObserver = constructorOf("MutationObserver")
+  const Promise = constructorOf("Promise")
+  const RegExp = constructorOf("RegExp")
+  const Set = constructorOf("Set")
+  const WeakMap = constructorOf("WeakMap")
+  const WeakRef = constructorOf("WeakRef")
+  const XMLSerializer = constructorOf("XMLSerializer")
+
   // Time
   // The page's own timers and frames, never a page clock's (`clock.ts`): where the engine shares the page's world,
   // a clock installed first leaves the real ones under this symbol, and one installed later finds these taken
@@ -875,12 +953,11 @@ export function engine(render: (root: SnapNode) => string) {
       ...args: P[K] extends (...args: infer A) => any ? A : never
     ): P[K] extends (...args: Array<any>) => infer R ? R : never => call(member, receiver, args)
   }
-  // The viewport observer, its constructor and methods taken as the engine loads, as the DOM's members are, so a
-  // page that replaces or patches them afterward changes nothing the engine observes
-  const Observer = IntersectionObserver
+  // The viewport observer's methods, taken as the engine loads, as the DOM's members are, so a page that patches
+  // them afterward changes nothing the engine observes
   const intersections = {
     create: (callback: IntersectionObserverCallback, options?: IntersectionObserverInit) =>
-      new Observer(callback, options),
+      new IntersectionObserver(callback, options),
     observe: method(IntersectionObserver.prototype, "observe"),
     disconnect: method(IntersectionObserver.prototype, "disconnect")
   }
@@ -970,10 +1047,27 @@ export function engine(render: (root: SnapNode) => string) {
     snapshotItem: method(XPathResult.prototype, "snapshotItem"),
     serializeToString: method(XMLSerializer.prototype, "serializeToString")
   }
-  /** The serializer the doctype is read with, made once as the engine loads. */
-  const xmlSerializer = new XMLSerializer()
+  /** The serializer the doctype is read with, made on first use, so a page without one still gets the engine. */
+  let xmlSerializer: XMLSerializer | undefined
   /** `document.evaluate`'s result type, read once, like the methods above, so a replaced `XPathResult` can't change it. */
   const ORDERED_NODE_SNAPSHOT_TYPE = XPathResult.ORDERED_NODE_SNAPSHOT_TYPE
+  /** The window's listeners, through the methods taken above, so one the page puts on its window is never called. */
+  const listen = (type: string, listener: (event: any) => void, capture = false): void =>
+    dom.addEventListener(window, type, listener, capture)
+  const unlisten = (type: string, listener: (event: any) => void, capture = false): void =>
+    dom.removeEventListener(window, type, listener, capture)
+  /**
+   * Runs a setup that starts several things, such as an observer, listeners and a timer. One that throws partway
+   * releases what it had started, and its error goes on to the caller.
+   */
+  const setUp = (start: () => void, release: () => void): void => {
+    try {
+      start()
+    } catch (error) {
+      release()
+      throw error
+    }
+  }
   // The labelable elements, each with its own `labels` getter
   const nativeLabels = [
     HTMLButtonElement,
@@ -1228,7 +1322,6 @@ export function engine(render: (root: SnapNode) => string) {
     HTMLElement,
     { readonly value: string; readonly priority: string; readonly attribute: boolean }
   >()
-  const StyleSheet = CSSStyleSheet
   const styleDom = {
     replaceSync: method(CSSStyleSheet.prototype, "replaceSync"),
     adopted: (root: DocumentOrShadowRoot) =>
@@ -1312,7 +1405,7 @@ export function engine(render: (root: SnapNode) => string) {
   }
   const style = (request: Extract<Request, { op: "style" }>): Response => {
     if (captureStyles.has(request.token)) return { _tag: "Styled" }
-    const sheet = new StyleSheet()
+    const sheet = new CSSStyleSheet()
     styleDom.replaceSync(sheet, request.css)
     const roots: Array<DocumentOrShadowRoot> = [document]
     for (const element of elementsUnder(document)) {
@@ -2673,6 +2766,15 @@ export function engine(render: (root: SnapNode) => string) {
   }
   const isInvalidSelector = (error: unknown): error is InvalidSelector =>
     typeof error === "object" && error !== null && "invalidSelector" in error
+  /**
+   * What a native call that refuses a CSS selector throws. Only those calls are caught for it, so a constructor the
+   * page lacks, which the query needs too, is never reported as an invalid selector.
+   */
+  const invalidCss = (selector: string, error: unknown): InvalidSelector => ({
+    invalidSelector: true,
+    selector,
+    message: error instanceof Error ? error.message : String(error)
+  })
 
   interface StaleMarker {
     readonly staleRef: true
@@ -2996,15 +3098,20 @@ export function engine(render: (root: SnapNode) => string) {
    * of one tree. Each compound is tested natively, so what it holds keeps its meaning within one tree. It keeps
    * each element's native match of each compound, and whether the compounds to the left of each one match from
    * each element, so one query tests an element against a compound at most once and visits each element from a
-   * compound at most once, whatever the number of candidates.
+   * compound at most once, whatever the number of candidates. `selector` is the whole one, which an error names.
    */
-  const composedMatcher = (parts: ReadonlyArray<CssPart>): (element: Element) => boolean => {
+  const composedMatcher = (parts: ReadonlyArray<CssPart>, selector: string): (element: Element) => boolean => {
     const matched = parts.map(() => new Map<Element, boolean>())
     const reached = parts.map(() => new Map<Element, boolean>())
     const matches = (element: Element, index: number): boolean => {
       const known = matched[index]!.get(element)
       if (known !== undefined) return known
-      const result = dom.matches(element, parts[index]!.compound)
+      let result: boolean
+      try {
+        result = dom.matches(element, parts[index]!.compound)
+      } catch (error) {
+        throw invalidCss(selector, error)
+      }
       matched[index]!.set(element, result)
       return result
     }
@@ -3066,14 +3173,19 @@ export function engine(render: (root: SnapNode) => string) {
           const shadow = dom.shadowRoot(element)
           if (shadow !== null) roots.push(shadow)
         }
-        const native = (root: Document | Element | ShadowRoot, selector: string): Array<Element> =>
-          Array.from(
-            root instanceof Document
+        const native = (root: Document | Element | ShadowRoot, selector: string): Array<Element> => {
+          let all: NodeListOf<Element>
+          try {
+            all = root instanceof Document
               ? dom.documentQuerySelectorAll(root, selector)
               : root instanceof Element
               ? dom.querySelectorAll(root, selector)
               : root.querySelectorAll(selector)
-          )
+          } catch (error) {
+            throw invalidCss(step.selector, error)
+          }
+          return Array.from(all)
+        }
         // A member with no combinator matches natively in each root. So does one that names `:scope`, the element
         // a native query runs from, which a compound tested on its own can't say.
         const members = splitSelector(step.selector)
@@ -3081,23 +3193,15 @@ export function engine(render: (root: SnapNode) => string) {
           .map((member) => member.text).join(",")
         const complex = members.filter((member) => member.parts.length > 1 && !member.scope)
         const found = new Set<Element>()
-        try {
-          if (simple !== "") {
-            for (const root of roots) for (const element of native(root, simple)) found.add(element)
+        if (simple !== "") {
+          for (const root of roots) for (const element of native(root, simple)) found.add(element)
+        }
+        for (const member of complex) {
+          const matches = composedMatcher(member.parts, step.selector)
+          const last = member.parts[member.parts.length - 1]!.compound
+          for (const root of roots) {
+            for (const element of native(root, last)) if (!found.has(element) && matches(element)) found.add(element)
           }
-          for (const member of complex) {
-            const matches = composedMatcher(member.parts)
-            const last = member.parts[member.parts.length - 1]!.compound
-            for (const root of roots) {
-              for (const element of native(root, last)) if (!found.has(element) && matches(element)) found.add(element)
-            }
-          }
-        } catch (error) {
-          throw {
-            invalidSelector: true,
-            selector: step.selector,
-            message: error instanceof Error ? error.message : String(error)
-          } satisfies InvalidSelector
         }
         return under.filter((element) => found.has(element))
       }
@@ -3374,7 +3478,8 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   /** Text inputs whose value is typed; the other input types have it set. */
-  const TYPED = new Set(["text", "search", "email", "password", "tel", "url", "number"])
+  const TYPED_TYPES = ["text", "search", "email", "password", "tel", "url", "number"]
+  const TYPED = new Set(TYPED_TYPES)
 
   const typed = (element: Element): element is HTMLInputElement | HTMLTextAreaElement =>
     element instanceof HTMLTextAreaElement ||
@@ -3383,7 +3488,7 @@ export function engine(render: (root: SnapNode) => string) {
   const SET = new Set(["date", "datetime-local", "month", "week", "time", "color", "range"])
 
   /** Input types the readonly attribute applies to; it doesn't stop a color or range input changing. */
-  const READONLY_APPLIES = new Set([...TYPED, "date", "datetime-local", "month", "week", "time"])
+  const READONLY_APPLIES = new Set([...TYPED_TYPES, "date", "datetime-local", "month", "week", "time"])
 
   const settable = (element: Element): element is HTMLInputElement =>
     element instanceof HTMLInputElement && SET.has(element.type)
@@ -4125,11 +4230,11 @@ export function engine(render: (root: SnapNode) => string) {
     const current: { readonly id: string; readonly remove: () => void; blocked: string | null } = {
       id,
       remove: () => {
-        for (const type of GUARDED) removeEventListener(type, handler, true)
+        for (const type of GUARDED) unlisten(type, handler, true)
       },
       blocked: null
     }
-    for (const type of GUARDED) addEventListener(type, handler, true)
+    for (const type of GUARDED) listen(type, handler, true)
     guard = current
   }
 
@@ -4162,7 +4267,7 @@ export function engine(render: (root: SnapNode) => string) {
     const types = ["keydown", "keypress", "keyup", "beforeinput"]
     const current = {
       remove: () => {
-        for (const type of types) removeEventListener(type, handler, true)
+        for (const type of types) unlisten(type, handler, true)
       },
       blocked: null as string | null,
       unsafe: false,
@@ -4244,7 +4349,7 @@ export function engine(render: (root: SnapNode) => string) {
     current.blocked ??= blocker()
     // A preparation blocker sends no native input. Recheck through the ordinary action loop after focusing the frame,
     // whose handlers may replace the target or change readiness, before installing an insertion guard.
-    if (current.blocked === null) { for (const type of types) addEventListener(type, handler, true) }
+    if (current.blocked === null) { for (const type of types) listen(type, handler, true) }
     fillGuard = current
     return {
       _tag: "FillGuard" as const,
@@ -5219,24 +5324,26 @@ export function engine(render: (root: SnapNode) => string) {
       let done = false
       let cancelObservation: (() => void) | undefined
       let frame: number | undefined
+      let timer: number | undefined
       let last: { passed: boolean; observed: unknown } = { passed: false, observed: null }
       let provisional = false
       let changed = false
       let samples = 0
       // Each frame ends the round once its cap has passed: frames come on time where the cap timer may fire late
       const end = now() + Math.max(0, request.cap)
-      const finish = (error?: unknown) => {
-        if (done) return
+      const release = () => {
         done = true
         cancelObservation?.()
-        if (frame !== undefined) {
-          cancelFrame(frame)
-        }
-        clearTimer(timer)
+        if (frame !== undefined) cancelFrame(frame)
+        if (timer !== undefined) clearTimer(timer)
         if (request.token !== undefined) {
           viewportRounds?.delete(request.token)
           if (viewportRounds?.size === 0) viewportRounds = undefined
         }
+      }
+      const finish = (error?: unknown) => {
+        if (done) return
+        release()
         if (error !== undefined) reject(error)
         else resume({ _tag: "Expected", ...last, changed, ...(provisional ? { provisional } : {}) })
       }
@@ -5260,58 +5367,81 @@ export function engine(render: (root: SnapNode) => string) {
           }
         })
       }
-      const timer = setTimer(finish, Math.max(0, request.cap))
-      if (request.token !== undefined) (viewportRounds ??= new Map()).set(request.token, finish)
-      sample()
+      setUp(() => {
+        if (request.token !== undefined) {
+          const rounds = viewportRounds ?? new Map<string, () => void>()
+          rounds.set(request.token, finish)
+          viewportRounds = rounds
+        }
+        timer = setTimer(finish, Math.max(0, request.cap))
+        sample()
+      }, release)
     })
 
   /**
    * One round of an expectation: a check now, then again on each change the page makes (a mutation, an `input`,
-   * `change` or focus event, an animation frame) until it holds or the round's cap runs out.
+   * `change` or focus event, an animation frame) until it holds or the round's cap runs out. An ordinary
+   * expectation its first check settles is answered without a promise, so it needs no `Promise` of the page's; a
+   * viewport expectation always makes one.
    */
-  const expect = (request: Extract<Request, { op: "expect" }>): Promise<Response> => {
+  const expect = (request: Extract<Request, { op: "expect" }>): Response | Promise<Response> => {
     if (request.expectation._tag === "Viewport") {
       resolve(request.steps)
       return expectViewport(request)
     }
     const first = evaluate(request.steps, request.expectation)
     if (first.passed || request.cap <= 0) {
-      return Promise.resolve({ _tag: "Expected", passed: first.passed, observed: first.observed, changed: false })
+      return { _tag: "Expected", passed: first.passed, observed: first.observed, changed: false }
     }
-    return new Promise((resume) => {
+    return new Promise((resume, reject) => {
       let done = false
       let last = first
+      let observer: MutationObserver | undefined
+      let frame: number | undefined
+      let timer: number | undefined
       // Each frame ends the round once its cap has passed: frames come on time where the cap timer may fire late
       const end = now() + request.cap
+      const stop = () => {
+        done = true
+        observer?.disconnect()
+        if (frame !== undefined) cancelFrame(frame)
+        if (timer !== undefined) clearTimer(timer)
+        for (const type of EVENTS) unlisten(type, recheck, true)
+      }
       const finish = (changed: boolean) => {
         if (done) return
-        done = true
-        observer.disconnect()
-        for (const type of EVENTS) removeEventListener(type, recheck, true)
-        clearTimer(timer)
+        stop()
         resume({ _tag: "Expected", passed: last.passed, observed: last.observed, changed })
       }
       const recheck = () => {
         if (done) return
         try {
           last = evaluate(request.steps, request.expectation)
-        } catch {
-          return
+        } catch (error) {
+          // A stale ref or an invalid selector found mid-round leaves the last observation, and the next round's
+          // first check reports it. Anything else, such as a constructor the page has none of, ends the round: what
+          // it observed before says nothing of the page now
+          if (isStale(error) || isInvalidSelector(error)) return
+          stop()
+          return reject(error)
         }
         if (last.passed) finish(true)
       }
       const EVENTS = ["input", "change", "focusin", "focusout"]
-      const observer = new MutationObserver(recheck)
-      observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true })
-      for (const type of EVENTS) addEventListener(type, recheck, true)
       const tick = () => {
         if (done) return
         recheck()
+        if (done) return
         if (now() >= end) finish(true)
-        else onFrame(tick)
+        else frame = onFrame(tick)
       }
-      onFrame(tick)
-      const timer = setTimer(() => finish(true), request.cap)
+      setUp(() => {
+        observer = new MutationObserver(recheck)
+        observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true })
+        for (const type of EVENTS) listen(type, recheck, true)
+        frame = onFrame(tick)
+        timer = setTimer(() => finish(true), request.cap)
+      }, stop)
     })
   }
 
@@ -5338,37 +5468,42 @@ export function engine(render: (root: SnapNode) => string) {
       earlier.stop()
     }
     const EVENTS = signals === "all" ? ["input", "change", "focusin", "focusout"] : []
-    const unlisten = () => {
-      observer.disconnect()
-      for (const type of EVENTS) removeEventListener(type, noticed, true)
+    let observer: MutationObserver | undefined
+    let frame: number | undefined
+    let expiry: number | undefined
+    const release = () => {
+      observer?.disconnect()
       if (frame !== undefined) cancelFrame(frame)
+      for (const type of EVENTS) unlisten(type, noticed, true)
     }
-    // The signal is kept until a wait reads it or the watch is forgotten
-    const noticed = () => {
-      unlisten()
-      watch.changed = true
-      watch.waiter?.(true, true)
-    }
-    const observer = new MutationObserver(noticed)
-    if (signals !== "frames") {
-      observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true })
-    }
-    for (const type of EVENTS) addEventListener(type, noticed, true)
-    const frame = signals === "mutations" ? undefined : onFrame(noticed)
-    // A watch forgotten counts as changed: what happened since is unknown
-    const expiry = setTimer(() => {
-      unlisten()
-      watches.delete(token)
-      watch.waiter?.(true, true)
-    }, watchLifetime)
     const watch: Watch = {
       changed: false,
       waiter: undefined,
       stop: () => {
-        unlisten()
-        clearTimer(expiry)
+        release()
+        if (expiry !== undefined) clearTimer(expiry)
       }
     }
+    // The signal is kept until a wait reads it or the watch is forgotten
+    const noticed = () => {
+      release()
+      watch.changed = true
+      watch.waiter?.(true, true)
+    }
+    setUp(() => {
+      observer = new MutationObserver(noticed)
+      if (signals !== "frames") {
+        observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true })
+      }
+      for (const type of EVENTS) listen(type, noticed, true)
+      if (signals !== "mutations") frame = onFrame(noticed)
+      // A watch forgotten counts as changed: what happened since is unknown
+      expiry = setTimer(() => {
+        release()
+        watches.delete(token)
+        watch.waiter?.(true, true)
+      }, watchLifetime)
+    }, watch.stop)
     watches.set(token, watch)
     return token
   }
@@ -6121,7 +6256,7 @@ export function engine(render: (root: SnapNode) => string) {
     for (let node = dom.firstChild(document); node !== null; node = dom.nextSibling(node)) {
       value += dom.nodeType(node) === ELEMENT_NODE
         ? rootHtml(node as Element, includeShadow)
-        : dom.serializeToString(xmlSerializer, node)
+        : dom.serializeToString(xmlSerializer ??= new XMLSerializer(), node)
     }
     return { _tag: "Read", value }
   }
@@ -6491,11 +6626,11 @@ export function engine(render: (root: SnapNode) => string) {
       if (!stopped.roots.has(root)) {
         found = true
         const listener = () => stopAllAnimations()
-        root.addEventListener("transitionrun", listener)
-        root.addEventListener("animationstart", listener)
+        dom.addEventListener(root, "transitionrun", listener)
+        dom.addEventListener(root, "animationstart", listener)
         stopped.roots.set(root, () => {
-          root.removeEventListener("transitionrun", listener)
-          root.removeEventListener("animationstart", listener)
+          dom.removeEventListener(root, "transitionrun", listener)
+          dom.removeEventListener(root, "animationstart", listener)
         })
       }
       if (stopRootAnimations(root, stopped.cancelled)) found = true
@@ -6745,7 +6880,13 @@ export function engine(render: (root: SnapNode) => string) {
     setTimer,
     clearTimer,
     onFrame,
-    cancelFrame
+    cancelFrame,
+    listen,
+    unlisten,
+    setUp,
+    Map,
+    MutationObserver,
+    Promise
   })
   return { run, element, cooperativeHelpers }
 }
@@ -6837,7 +6978,8 @@ export const decodeCooperativeResponse = Schema.decodeUnknownEffect(Schema.fromJ
  * Each session owns its timers, frame callbacks, observer and references to action state.
  */
 function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooperativeHelpers"]>) {
-  const { now, setTimer, clearTimer, onFrame, cancelFrame } = helpers
+  const { now, setTimer, clearTimer, onFrame, cancelFrame, listen, unlisten, setUp, Map, MutationObserver, Promise } =
+    helpers
   type ActionState = ReturnType<typeof helpers.createAction>
   interface Session {
     readonly document: string
@@ -6881,8 +7023,8 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
   const disposed = { _tag: "Disposed" } as const
   const lifecycle = () => {
     const needed = sessions.size > 0 || terminals.size > 0
-    if (needed && !listening) addEventListener("pagehide", navigated)
-    else if (!needed && listening) removeEventListener("pagehide", navigated)
+    if (needed && !listening) listen("pagehide", navigated)
+    else if (!needed && listening) unlisten("pagehide", navigated)
     listening = needed
   }
   const forgetTerminal = (key: string) => {
@@ -6977,33 +7119,50 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
       ? session.departed ? { _tag: "Departed" } : disposed
       : { _tag: "Done", response: session.terminal, retained: terminals.has(session.session) }
   // A cooperative wait only announces that another check is due. It never evaluates/asserts/applies DOM.
-  const wait = (session: Session, mutations: boolean): Promise<boolean> =>
+  const armWait = (session: Session, mutations: boolean): Promise<boolean> =>
     new Promise((resume) => {
       let done = false
       let frame: number | undefined
       let observer: MutationObserver | undefined
       const events = ["input", "change", "focusin", "focusout", "hashchange", "popstate", "readystatechange"]
-      const finish = (ready: boolean) => {
-        if (done) return
+      const release = () => {
         done = true
+        session.stopWaiting = undefined
         if (frame !== undefined) cancelFrame(frame)
         observer?.disconnect()
-        if (mutations) { for (const type of events) removeEventListener(type, changed, true) }
-        session.stopWaiting = undefined
+        if (mutations) { for (const type of events) unlisten(type, changed, true) }
+      }
+      const finish = (ready: boolean) => {
+        if (done) return
+        release()
         resume(ready)
       }
       const changed = () => finish(true)
       session.stopWaiting = () => finish(false)
-      frame = onFrame(() => {
-        if (session.state !== undefined) session.state.frames++
-        finish(true)
+      setUp(() => {
+        frame = onFrame(() => {
+          if (session.state !== undefined) session.state.frames++
+          finish(true)
+        })
+        if (mutations) {
+          observer = new MutationObserver(changed)
+          observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true })
+          for (const type of events) listen(type, changed, true)
+        }
+      }, () => {
+        release()
+        remove(session)
       })
-      if (mutations) {
-        observer = new MutationObserver(changed)
-        observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true })
-        for (const type of events) addEventListener(type, changed, true)
-      }
     })
+  /** Waits, or releases the session where the wait can't be made, as on a page that has no Promise. */
+  const wait = (session: Session, mutations: boolean): Promise<boolean> => {
+    try {
+      return armWait(session, mutations)
+    } catch (error) {
+      remove(session)
+      throw error
+    }
+  }
   // An expectation's cap-0 round samples once; an action's first round ends early only on recorded evidence.
   const singleSample = (request: CooperativeRequest): boolean => request.op !== "act" && request.cap <= 0
   const run = async (command: CooperativeCommand): Promise<CooperativeResponse> => {

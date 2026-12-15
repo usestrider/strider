@@ -203,6 +203,11 @@ export interface RequestEntry {
   /** The current hop's header blocks, as its response's start counted them, for a hop that then fails. */
   headerBytes: RequestSizes.HeaderBytes
   /**
+   * Firefox's `fromCache` for the current hop's response, true for its cache and a service worker alike: a body it
+   * refuses for such a response is one it didn't keep from its cache.
+   */
+  fromCache: boolean
+  /**
    * Each hop's request body size, `null` where Firefox doesn't say: a request's data is its first body, which a
    * hop that sent none still answers with (QUIRKS.md, Q183).
    */
