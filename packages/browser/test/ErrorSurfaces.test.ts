@@ -81,9 +81,14 @@ const shownAsIs = (ast: Ast): "string" | "number" | "literal" | undefined => {
   return defined.length === 1 && defined.length < ast.types.length ? shownAsIs(defined[0]!) : undefined
 }
 
+/** Whether a declaration is `Schema.Option`'s, by the id it declares: a set or a chunk has one type parameter too. */
+const isOption = (ast: Ast): ast is Extract<Ast, { readonly _tag: "Declaration" }> =>
+  ast._tag === "Declaration" &&
+  (ast.annotations?.["representation"] as { readonly id?: unknown } | undefined)?.id === "effect/schema/Option"
+
 /**
  * How a message is expected to show a field: as it is; each element of an array of those; or an `Option` of one
- * when it's `Some`.
+ * when it's `Some`. Any other kind of field, such as a set, has no shape, so it must be listed in `summarized`.
  */
 const shapeOf = (
   ast: Ast
@@ -94,7 +99,7 @@ const shapeOf = (
     const element = shownAsIs(ast.rest[0]!)
     return element === undefined ? undefined : { kind: element, in: "array" }
   }
-  if (ast._tag === "Declaration" && ast.typeParameters.length === 1) {
+  if (isOption(ast)) {
     const inner = shownAsIs(ast.typeParameters[0]!)
     return inner === undefined ? undefined : { kind: inner, in: "option" }
   }
@@ -112,7 +117,6 @@ const textsOf = (shape: NonNullable<ReturnType<typeof shapeOf>>, field: unknown)
 }
 
 const cause = "the underlying error, which the module error lifts as its cause; the hint says what failed"
-const going = "an optional URL, rendered as \"to <url>\" when the navigation knew where it was going"
 
 /**
  * The fields of other kinds, such as arrays, structs, options, and unknown values, that a reason's message
@@ -124,11 +128,6 @@ const summarized: Readonly<Record<string, string>> = {
   "FileUnreadable.cause": cause,
   "ReadFailed.cause": cause,
   "WriteFailed.cause": cause,
-  "NavigationFailed.url": going,
-  "NavigationCanceled.url": going,
-  "NavigationSuperseded.url": going,
-  "BecameDownload.url": going,
-  "NoContent.url": going,
   "EvaluationThrown.exception": "summarized as the exception's name and message; its stack stays out",
   "ViewportMismatch.requested": "rendered as <width>x<height>",
   "ViewportMismatch.actual": "rendered as <width>x<height>",
@@ -140,9 +139,9 @@ const summarized: Readonly<Record<string, string>> = {
 }
 
 /**
- * One value of a reason, its string and number fields, and those in an array or an `Option`, set to markers naming the field and where it is, so a message
- * that drops one shows which; what its message is expected to contain; and its fields of other kinds that aren't
- * listed in `summarized`.
+ * One value of a reason, its string and number fields, and those in an array or an `Option`, set to markers, so a
+ * message that drops one shows which; what its message is expected to contain; and its fields of other kinds that
+ * aren't listed in `summarized`. A string's marker names the field and where it is.
  */
 const reasonOf = Effect.fnUntraced(function*(error: string, reason: ReasonClass) {
   const sampled = (yield* sample(reason)) as Record<string, unknown>
@@ -153,17 +152,15 @@ const reasonOf = Effect.fnUntraced(function*(error: string, reason: ReasonClass)
   for (const [name, schema] of Object.entries(reason.fields)) {
     const shape = name === "_tag" ? undefined : shapeOf(schema.ast)
     if (shape === undefined || shape.kind === "literal") continue
-    const marker = shape.kind === "string" ? `<${name} of ${where}>` : number++
-    fields[name] = shape.in === "array" ? [marker] : shape.in === "option" ? Option.some(marker) : marker
+    const held = (marker: string | number) =>
+      shape.in === "array" ? [marker] : shape.in === "option" ? Option.some(marker) : marker
+    const marker = held(shape.kind === "string" ? `<${name} of ${where}>` : number++)
+    // A URL field refuses that marker, so its marker is a URL
+    fields[name] = shape.kind === "string" && !Schema.is(schema)(marker)
+      ? held(`https://marker.example/${name}/${where}`)
+      : marker
   }
-  const value = (() => {
-    try {
-      return new reason(fields)
-    } catch {
-      // A field with a format of its own keeps the sampled value
-      return new reason({ ...sampled, ...("hint" in reason.fields ? { hint: `<hint of ${where}>` } : {}) })
-    }
-  })()
+  const value = new reason(fields)
   const expected: Array<{ readonly name: string; readonly text: string }> = []
   const unlisted: Array<string> = []
   for (const [name, schema] of Object.entries(reason.fields)) {
