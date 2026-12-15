@@ -258,14 +258,16 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
           }))
         }), timeout)
 
-      it.effect("completes a guarded fill whose capture listener consumes input and closes its popup", () =>
-        Effect.gen(function*() {
-          const { url } = yield* fixture((origin) =>
-            opener(
-              "Open",
-              fixtureUrl(
-                origin,
-                `<body>Before<script>
+      it.effect(
+        "completes a guarded fill whose capture listener consumes input and closes its popup",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture((origin) =>
+              opener(
+                "Open",
+                fixtureUrl(
+                  origin,
+                  `<body>Before<script>
                   document.designMode = "on"
                   window.addEventListener("input", (event) => {
                     event.stopImmediatePropagation()
@@ -273,19 +275,21 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
                     window.close()
                   }, true)
                 </script></body>`
+                )
               )
             )
-          )
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* SharedContext.newPage
-            yield* page.goto(url)
-            const popup = yield* openPopup(page)
-            const result = yield* popup.locator("body").fill("After").pipe(Effect.result)
-            assert.deepInclude(yield* popup.closed, { _tag: "PageClosed", by: "script" })
-            yield* page.pipe(Expect.toHaveTitle("After"))
-            assert.strictEqual(result._tag, "Success")
-          }))
-        }), timeout)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              const popup = yield* openPopup(page)
+              const result = yield* popup.locator("body").fill("After").pipe(Effect.result)
+              assert.deepInclude(yield* popup.closed, { _tag: "PageClosed", by: "script" })
+              yield* page.pipe(Expect.toHaveTitle("After"))
+              assert.strictEqual(result._tag, "Success")
+            }))
+          }),
+        timeout
+      )
 
       it.effect("fails a guarded fill when clearing the selection closes its popup", () =>
         Effect.gen(function*() {
