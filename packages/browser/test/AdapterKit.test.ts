@@ -13,6 +13,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Ref from "effect/Ref"
+import * as Scheduler from "effect/Scheduler"
 import * as Scope from "effect/Scope"
 import * as TestClock from "effect/testing/TestClock"
 import { vi } from "vitest"
@@ -231,6 +232,29 @@ describe("AdapterKit", () => {
         yield* Effect.yieldNow
         assert.deepStrictEqual(seen, ["PageReady", "PageInitializationFailed", "afterDelivery"])
       }).pipe(Effect.scoped))
+
+    it.effect("keeps the next flush usable when interrupted while acquiring the delivery permit", () =>
+      Effect.gen(function*() {
+        const seen: Array<string> = []
+        const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void seen.push(fact._tag)))
+        // Yield just after the semaphore takes the permit, before the flush enters its delivery.
+        const first = yield* Effect.forkChild(
+          buffer.flush.pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, 6)),
+          {
+            startImmediately: true
+          }
+        )
+        assert.isUndefined(first.pollUnsafe())
+        yield* Fiber.interrupt(first)
+
+        buffer.emit({ _tag: "PageReady", page: Kit.makeIds().navigable() })
+        const next = yield* Effect.forkChild(buffer.flush.pipe(Effect.timeoutOption("1 second")), {
+          startImmediately: true
+        })
+        yield* TestClock.adjust("1 second")
+        assert.deepStrictEqual(yield* Fiber.join(next), Option.some(undefined))
+        assert.deepStrictEqual(seen, ["PageReady"])
+      }))
 
     it.effect("honors a caller's deadline while its flush waits for another delivery", () =>
       Effect.gen(function*() {
