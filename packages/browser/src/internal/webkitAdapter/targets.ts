@@ -36,6 +36,7 @@ import { focusEmulated, pageHandleOf } from "./automation.ts"
 import { mainRealmOf } from "./console.ts"
 import { configureTarget } from "./declare.ts"
 import {
+  closingReason,
   type Event,
   eventContext,
   eventOf,
@@ -205,10 +206,7 @@ export const endedEvent = (
     ? Kit.closed(state)
     : reason.why === "modelUnavailable"
     ? new L1Target.ModelUnavailable({})
-    : page.closing ??
-      (page.context.removing
-        ? new L1Target.PageClosed({ by: "userContextRemoved" })
-        : state.browserEnd ?? new L1Target.PageClosed({ by: "script" }))
+    : closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
   endPage(state, page, why, `webkit: the page proxy's session ended (${reason.why})`)
 }
 
