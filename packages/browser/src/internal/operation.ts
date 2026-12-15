@@ -345,14 +345,17 @@ export class Record implements Operation.Operation {
   }
 
   /**
-   * Adds one of Strider's own observations to the history, unless it repeats the one before it. Only these kinds
-   * are named in a `Timeout`'s message.
+   * Adds one of Strider's own observations to the history, unless it repeats the one before it. A `Timeout`'s
+   * message names only these kinds.
    */
   observe(value: Observations.Observation): void {
     appendObservation(this.history, value)
   }
 
-  /** Adds a value the operation watched to the history, unless it repeats the one before it; never named. */
+  /**
+   * Adds a value the operation watched, of any type, to the history, unless it repeats the one before it. A
+   * `Timeout`'s message names it only when its `_tag` is one of the kinds `observe` takes, and never shows its fields.
+   */
   observeValue(value: unknown): void {
     appendObservation(this.history, value)
   }

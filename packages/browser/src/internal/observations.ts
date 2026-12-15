@@ -1,7 +1,8 @@
 /**
  * The kinds of observation Strider's own operations record, the only ones a `Timeout`'s message names: what an
- * action's readiness checks found, and input held by another gesture. A value an operation watches, which can come
- * from the page or the caller, is recorded as it is and never named.
+ * action's readiness checks found, and input held by another gesture. A value's `_tag` being one of them decides,
+ * however the value was recorded, so one a caller records with such a tag is named too. Only the kind's name is
+ * shown, never the value's fields, and any other value stays out of the message.
  */
 import * as Predicate from "effect/Predicate"
 import type * as Engine from "./engine.ts"
