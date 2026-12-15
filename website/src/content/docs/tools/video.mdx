@@ -42,7 +42,7 @@ To add titles, chapter cards or marks for each action to what's recorded, use
 | Firefox  | nothing, when the program launched it                               | Firefox's own, as the page paints               |
 | WebKit   | a writer and [polling enabled](/docs/browsers/webkit-video)         | screenshots at the interval you choose          |
 
-Firefox writes the file itself. Chromium only streams the frames it paints, so a writer turns them into a file.
+Firefox writes the file itself, and Strider fills in its duration, which Firefox leaves at zero. Chromium only streams the frames it paints, so a writer turns them into a file.
 `VideoWriter.layerFfmpeg` runs the ffmpeg you name, by its absolute path, and writes VP8 with no audio. Its quality
 is fixed so small text stays legible: constrained quality with a 4 Mbit/s average target, which a scroll can
 burst above. For another trade-off, provide your own `VideoWriter`:

@@ -288,7 +288,8 @@ export const Screencast: Capability<ScreencastControl> = make("Screencast")
  * clock, as read when the capability is acquired: wrap the acquisition in `Deadline.withDefaultBudget` to give a
  * slow encoder longer. A recording that receives no image fails promptly with `BackendFailure`. Firefox finishes
  * its file itself when the recording stops: when its scope closes, its page closes, or Strider closes the browser,
- * whichever comes first. A Firefox recording that stopped before its first frame fails with
+ * whichever comes first. Firefox leaves the file's duration at zero, so Strider writes it in then; the file has no
+ * seek index. A Firefox recording that stopped before its first frame fails with
  * `BackendFailure` and its file is removed; one whose browser ended before it stopped, as in a crash, or that
  * Firefox reports an error finishing, fails the same way.
  *
