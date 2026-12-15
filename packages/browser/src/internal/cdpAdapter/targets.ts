@@ -35,7 +35,7 @@ import * as HostBridge from "./hostBridge.ts"
 import * as Input from "./input.ts"
 import { frameUrl, targetKind } from "./mapping.ts"
 import { handOver } from "./network.ts"
-import { releaseHeld } from "./responses.ts"
+import { mayMissExtraInfo, releaseHeld } from "./responses.ts"
 import {
   closingReason,
   ContextEntry,
@@ -281,14 +281,18 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
     ? Kit.closed(state)
     : reason.why === "modelUnavailable"
     ? new L1Target.ModelUnavailable({})
+    : reason.why === "crashed"
+    ? new L1Target.PageCrashed({})
     : closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
-  // A page's realms end with it, for its reason; a worker's or a frame's are destroyed
+  // A page's realms end with it, for its reason; a worker's or a frame's end with its page's, where the page ended
+  // first, as a crashed page's children do, and are destroyed otherwise
+  const pageEnd = page === undefined && target.page !== undefined ? state.endedPages.get(target.page.id) : undefined
   for (const realm of Array.from(state.realms.values())) {
     if (realm.target === target) {
       removeRealm(
         state,
         realm,
-        why ??
+        why ?? pageEnd ??
           (reason.why === "connectionLost" ? Kit.closed(state) : state.browserEnd ?? new L1Target.RealmDestroyed({}))
       )
     }
@@ -315,6 +319,10 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
   }
   // Nor can it say whether a held response's `ExtraInfo` or end was among what it discarded, so they go now
   releaseHeld(state, (request) => request.target.session === session)
+  // A response still to come may be promised an `ExtraInfo` that was discarded before it
+  for (const request of state.requests.values()) {
+    if (request.target.session === session) mayMissExtraInfo(state, request)
+  }
   const target = state.targets.get(session)
   if (target?.kind === "page" && target.page !== undefined) {
     state.control.sync(session, snapshot(state, target, target.page, false, false).pipe(Effect.scoped))
@@ -641,6 +649,28 @@ export const installHostBridgeGates = Effect.fnUntraced(
   }
 )
 
+/**
+ * A page's or an out-of-process frame's renderer crashed. Chromium keeps its session attached but answers nothing
+ * sent on it, so the session ends, with the sessions under it (a page's workers and out-of-process frames): the
+ * commands waiting on them fail at once, and so does any sent after, rather than each waiting out its deadline. A
+ * page ends as crashed first, and its session once that end is delivered, which another page's held response can
+ * delay, so what waits on the page sees `PageCrashed`. A crashed out-of-process frame leaves its page open; its realms
+ * go as when its session detaches. Its session ends without waiting for delivery: no end of the frame's own comes
+ * first, and a document response it holds is released only by that session's end (`ended`).
+ *
+ * Any other target's session is left alone: for a service worker the event means that it stopped, and the same
+ * session carries its restart (`Inspector.targetReloadedAfterCrash`).
+ */
+const crashed = (state: State, target: TargetEntry, evidence: string) => {
+  if (target.kind !== "page" && target.kind !== "iframe") return
+  const session = target.session
+  const end = Effect.sync(() => state.control.end(session, "crashed"))
+  if (target.kind === "page" && target.page !== undefined) {
+    endPage(state, target.page, new L1Target.PageCrashed({}), evidence)
+    state.buffer.afterDelivery(end)
+  } else state.buffer.later(end)
+}
+
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
 export const register = (handlers: Kit.Handlers<Event>) =>
@@ -669,14 +699,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Inspector.workerScriptLoaded, (_params, { target }) => {
       if (target !== undefined) release(target)
     })
+    // Both crash events end only a page's or an out-of-process frame's session: a service worker that merely stops
+    // sends `Inspector.targetCrashed` too, and needs its session to start again
     .on(Target.targetCrashed, (params, { state }) => {
-      const page = state.targetsById.get(params.targetId)?.page
-      if (page !== undefined) endPage(state, page, new L1Target.PageCrashed({}), "cdp:Target.targetCrashed")
+      const target = state.targetsById.get(params.targetId)
+      if (target !== undefined) crashed(state, target, "cdp:Target.targetCrashed")
     })
     .on(Inspector.targetCrashed, (_params, { state, target }) => {
-      if (target?.kind === "page" && target.page !== undefined) {
-        endPage(state, target.page, new L1Target.PageCrashed({}), "cdp:Inspector.targetCrashed")
-      }
+      if (target !== undefined) crashed(state, target, "cdp:Inspector.targetCrashed")
     })
     // A service worker that stopped, as `ServiceWorker.stopWorker` stops one, starts again on the session that
     // holds it, with no new attach: `Inspector.targetCrashed`, then this event, then its old realm cleared and a new

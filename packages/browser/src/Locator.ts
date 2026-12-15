@@ -469,13 +469,18 @@ export interface Queries<L> {
    *
    * **Details**
    *
-   * A string is always CSS, which searches open shadow roots too. An XPath expression is evaluated from the
-   * document, from a page or after `frame`, or from each element matched so far when chained. Chained, a `/`
-   * that begins the expression's first step, after optional whitespace, is read from the element, so `//li` reads
-   * as `.//li` and searches inside it; a bare `/`, alone or before `|`, is left as written. Only that very start
-   * is rewritten: in `//a | //b` the second branch searches the whole document (`.//a | .//b` keeps both inside),
-   * and `(//a)[1]` stays document-relative. Other axes, such as `..` or `following-sibling::`, reach wherever
-   * they lead. See `Locator.xpath` for the rest of its rules.
+   * A string is always CSS, which searches open shadow roots too, and whose combinators cross into them: a shadow
+   * root's top-level elements are its host's children, so `my-host > .child` and `section .child` find `.child`
+   * in the shadow tree of a `my-host` inside a `section`. `+` and `~` stay among the siblings of one tree, and a
+   * combinator inside `:is()`, `:not()`, `:has()`, or `:where()` matches within one tree. A selector in the list
+   * that names `:scope`, or `&`, which means the same here, matches only within each tree, as the browser's
+   * `querySelectorAll` does. An XPath expression is evaluated from the document, from a page or after `frame`, or
+   * from each element matched so far when chained. Chained, a `/` that begins the expression's first step, after
+   * optional whitespace, is read from the element, so `//li` reads as `.//li` and searches inside it; a bare `/`,
+   * alone or before `|`, is left as written. Only that very start is rewritten: in `//a | //b` the second branch
+   * searches the whole document (`.//a | .//b` keeps both inside), and `(//a)[1]` stays document-relative. Other
+   * axes, such as `..` or `following-sibling::`, reach wherever they lead. See `Locator.xpath` for the rest of its
+   * rules.
    *
    * **Example** (Submitting a form found by CSS)
    *
@@ -1178,8 +1183,11 @@ export interface ReadonlyLocator
  * wholly clips the target, including scrollers in parent documents. Non-scrollable clipping alone does not scroll.
  * A pointer action whose target is in view but covered, as by a fixed header, scrolls it with the next alignment
  * of `end`, `center`, `start`, instantly, and checks again; a cover no alignment escapes fails with `Covered` at the
- * deadline, and a parent document's element over an iframe scrolls nothing. Disabling `receivesPointer` preserves
- * the scrolling for clipping; disabling `inViewport` prevents both. Explicit positions remain padding-box offsets.
+ * deadline, and a parent document's element over an iframe scrolls nothing. With an explicit `position`, the scrolls
+ * move the point rather than the element: a point outside the visible part of the viewport or of an ancestor whose
+ * scrolling moves it is scrolled to the centre of that part, even when the element is partly in view, and a covered
+ * point is aligned at the edges and centre in turn. Disabling `receivesPointer` preserves the scrolling for clipping;
+ * disabling `inViewport` prevents both. Explicit positions remain padding-box offsets.
  *
  * Each action documents which checks it runs. An override is recorded in the action's span. `stable` waits for
  * the element's box to stay the same for 2 animation frames, or as many as `{ frames }` says, and a timeout says
@@ -1318,6 +1326,11 @@ export interface DispatchEventOptions {
 export interface PointerOptions extends ActionOptions {
   /**
    * Where to point, from the top left of the element's padding box.
+   * With `inViewport` enabled, the point itself is scrolled into view, in the page and in each scrolling ancestor,
+   * so a point far inside an element larger than the viewport is reached. A point already in view, with the element
+   * painted there, scrolls nothing. Otherwise each ancestor with more content than fits is tried by scrolling it,
+   * and put back when that brings the point no closer, so its `scroll` listeners can run even when it ends where it
+   * started.
    * With no position, client rectangles are clipped by the viewport and all parent frames.
    * With `receivesPointer` enabled, the first centre hitting the target or a descendant and its iframe in every parent is selected
    * (for a target inside a `button`, `a`, or `role=button` or `role=link` element other than a form field or editable element,

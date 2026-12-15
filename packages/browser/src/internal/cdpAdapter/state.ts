@@ -253,10 +253,13 @@ export const closingReason = (state: State, page: PageEntry): L1Target.CloseReas
     ? new L1Target.PageClosed({ by: "userContextRemoved" })
     : page.closeRequested ?? state.browserEnd)
 
-/** Why a realm's page is closing, once a close command or its context's removal closes it. */
+/**
+ * Why a realm's page is closing, once a close command or its context's removal closes it, or why it ended, as a
+ * crashed page ends before the sessions under it do.
+ */
 export const closingOf = (state: State, realm: RealmEntry) => (): L1Target.CloseReason | undefined => {
   const page = realm.frame?.page ?? realm.target.page
-  return page === undefined ? state.browserEnd : closingReason(state, page)
+  return page === undefined ? state.browserEnd : closingReason(state, page) ?? state.endedPages.get(page.id)
 }
 
 /** Why a realm ends when the browser destroys it: its page's reason while the page closes, else `RealmDestroyed`. */
@@ -399,6 +402,11 @@ export interface RequestEntry {
    * Hops that ended saying `ExtraInfo` would come, before it did: the next of each phase is theirs, oldest first.
    */
   readonly owed: Array<{ readonly hop: NetworkRequest.HopId; readonly phase: ExtraInfo["phase"] }>
+  /**
+   * The `ExtraInfo` its response says will follow may never come, so a document's response waits for it no longer
+   * than its load (`mayMissExtraInfo`).
+   */
+  extraInfoUnsure?: boolean | undefined
   /**
    * Each hop's request body: whether it had one, and its bytes as the event carried them, kept where a body
    * collection covers the page (Q164).

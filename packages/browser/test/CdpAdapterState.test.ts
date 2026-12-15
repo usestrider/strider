@@ -45,6 +45,7 @@ import * as Input from "../src/internal/input.ts"
 import * as Groups from "../src/internal/objectGroups.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as Retired from "../src/internal/retired.ts"
 import * as Serialization from "../src/internal/serialization.ts"
 import * as Request from "../src/NetworkRequest.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
@@ -66,6 +67,7 @@ const control: ProtocolClient.FoldControl = {
   settled: () => Effect.void,
   session: () => undefined,
   received: () => undefined,
+  end: () => {},
   run: (effect) => effect
 }
 
@@ -121,6 +123,78 @@ const withPage = Effect.fnUntraced(function*(protocolSession = session, requestT
   state.frames.set("T1", main)
   state.navigables.set(page.id, main)
   return { state, page, target, facts }
+})
+
+describe("CDP crash session cleanup", () => {
+  it.effect("keeps PageCrashed when a child worker's session ends with its page", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      const worker: State.TargetEntry = {
+        ...target,
+        page,
+        kind: "worker",
+        ownerFrameId: "T1",
+        session: { ...session, key: "worker" as Protocol.SessionKey }
+      }
+      state.targets.set(worker.session, worker)
+      const realm = Tree.addRealm(state, {
+        uniqueId: "worker-realm",
+        contextId: 1,
+        target: worker,
+        frame: undefined,
+        world: { _tag: "Main" },
+        origin: "https://example.test"
+      })
+      const failure = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "crashed" }) })
+      const failed = Kit.realmFailure(realm, State.closingOf(state, realm))
+      state.endedPages.set(state.ids.navigable(), new Target.PageCrashed({}))
+      const unrelated = failed(failure)
+      assert(unrelated.reason._tag === "Gone")
+      assert.strictEqual(unrelated.reason.reason._tag, "RealmDestroyed")
+      // The page end is delivered before the client's recursive session end reaches its children.
+      Tree.endPage(state, page, new Target.PageCrashed({}), "cdp:Inspector.targetCrashed")
+      yield* state.buffer.flush
+      assert.isFalse(realm.ended)
+      const beforeRemoval = failed(failure)
+      assert(beforeRemoval.reason._tag === "Gone")
+      assert.strictEqual(beforeRemoval.reason.reason._tag, "PageCrashed")
+      Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "crashed" }))
+      yield* state.buffer.flush
+      const removed = facts.find((fact) => fact._tag === "RealmRemoved" && fact.realm === realm.id)
+      assert(removed?._tag === "RealmRemoved")
+      assert.strictEqual(removed.reason._tag, "PageCrashed")
+      const error = failed(failure)
+      assert(error.reason._tag === "Gone")
+      assert.strictEqual(error.reason.reason._tag, "PageCrashed")
+    }).pipe(Effect.scoped))
+
+  // Chromium sends a service worker's session this event when the worker stops, and restarts it on that session
+  for (
+    const [kind, ends] of [["page", true], ["iframe", true], ["service_worker", false]] as const
+  ) {
+    it.effect(`${ends ? "ends" : "keeps"} a ${kind} session on Inspector.targetCrashed`, () =>
+      Effect.gen(function*() {
+        const fixture = yield* withPage()
+        const ended: Array<readonly [string | undefined, string]> = []
+        const state: State.State = {
+          ...fixture.state,
+          control: { ...control, end: (session, why) => void ended.push([session.key, why]) }
+        }
+        const target: State.TargetEntry = kind === "page" ? fixture.target : {
+          ...fixture.target,
+          kind,
+          targetId: "T2",
+          page: kind === "iframe" ? fixture.page : undefined,
+          session: { ...session, key: "S2" as Protocol.SessionKey }
+        }
+        state.targets.set(target.session, target)
+        const handlers = Kit.handlers<State.Event>()
+        Targets.register(handlers)
+        handlers.apply("Inspector.targetCrashed", {}, { state, target, received: 0 })
+        yield* state.buffer.flush
+        assert.deepStrictEqual(ended, ends ? [[target.session.key, "crashed"]] : [])
+      }).pipe(Effect.scoped))
+  }
 })
 
 it.effect("refuses a status-only response change when the response pause has only a network error", () =>
@@ -433,7 +507,11 @@ describe("CdpAdapter headers of a document response", () => {
   const url = `${origin}/cookie`
 
   // A document response awaiting ExtraInfo, with its commit left to the caller.
-  const pendingDocument = Effect.fnUntraced(function*(child = false) {
+  const pendingDocument = Effect.fnUntraced(function*(
+    child = false,
+    headers: Record<string, string> = { "content-type": "text/html" },
+    beforeResponse?: (state: State.State, target: State.TargetEntry) => void
+  ) {
     const { facts, page, state, target: parentTarget } = yield* withPage()
     const frameId = child ? "C1" : "T1"
     const frame = child ? Tree.addFrame(state, frameId, state.frames.get("T1")!, parentTarget) : undefined
@@ -464,12 +542,13 @@ describe("CdpAdapter headers of a document response", () => {
       initiator: { type: "other" },
       type: "Document"
     })
+    beforeResponse?.(state, target)
     apply("Network.responseReceived", {
       ...landed,
       frameId,
       requestId: "L1",
       type: "Document",
-      response: { ...landed.response, url, headers: { "content-type": "text/html" }, mimeType: "text/html" }
+      response: { ...landed.response, url, headers, mimeType: "text/html" }
     })
     const commit = () =>
       apply("Page.frameNavigated", {
@@ -508,6 +587,57 @@ describe("CdpAdapter headers of a document response", () => {
   const responses = (facts: ReadonlyArray<Adapter.Fact>) =>
     facts.flatMap((fact) => fact._tag === "ResponseReceived" ? [fact.response] : [])
 
+  it.effect("delivers a page crash before ending its session while another page awaits response headers", () =>
+    Effect.gen(function*() {
+      const fixture = yield* pendingDocument()
+      const second = { ...session, key: "S2" as Protocol.SessionKey }
+      const deliveredAtEnd: Array<boolean> = []
+      const crashDelivered = () =>
+        fixture.facts.some((fact) => fact._tag === "NavigableRemoved" && fact.reason._tag === "PageCrashed")
+      const state: State.State = {
+        ...fixture.state,
+        control: {
+          ...control,
+          session: () => second,
+          end: (ended) => {
+            if (ended === second) deliveredAtEnd.push(crashDelivered())
+          }
+        }
+      }
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      handlers.apply("Target.attachedToTarget", {
+        sessionId: second.key,
+        waitingForDebugger: false,
+        targetInfo: { targetId: "T2", type: "page", title: "", url: "about:blank", attached: true }
+      }, { state, target: undefined, received: 0 })
+      fixture.commit()
+      yield* state.buffer.flush
+      handlers.apply("Inspector.targetCrashed", {}, { state, target: state.targets.get(second)!, received: 0 })
+      yield* state.buffer.flush
+      fixture.apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "L1" })
+      fixture.apply("Network.responseReceivedExtraInfo", { ...received(200, {}), requestId: "L1" })
+      yield* state.buffer.flush
+      assert.isTrue(crashDelivered())
+      assert.deepStrictEqual(deliveredAtEnd, [true])
+    }).pipe(Effect.scoped))
+
+  it.effect("ends a crashed out-of-process frame's session while its own document awaits response headers", () =>
+    Effect.gen(function*() {
+      const fixture = yield* pendingDocument(true)
+      const ends: Array<ProtocolClient.Session> = []
+      const state: State.State = {
+        ...fixture.state,
+        control: { ...control, end: (ended) => void ends.push(ended) }
+      }
+      fixture.commit()
+      yield* state.buffer.flush
+      Targets.register(Kit.handlers<State.Event>())
+        .apply("Inspector.targetCrashed", {}, { state, target: fixture.target, received: 0 })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      assert.deepStrictEqual(ends, [fixture.target.session])
+    }).pipe(Effect.scoped))
+
   // Chromium can send a document response's ExtraInfo, with its `Set-Cookie`, after the document commits: seen on
   // macOS Chrome for Testing 155, where `responseReceivedExtraInfo` came 11 ms after `Page.frameNavigated`
   it.effect("gives a document its Set-Cookie when the ExtraInfo comes after the commit", () =>
@@ -541,18 +671,245 @@ describe("CdpAdapter headers of a document response", () => {
       assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
     }).pipe(Effect.scoped))
 
-  it.effect("reports a document response when its load finished before its commit", () =>
+  const finished = { requestId: "L1", timestamp: 0, encodedDataLength: 20 }
+  const reported = ["ResponseReceived", "RequestFinished", "DocumentCommitted", "NavigationEnded"]
+
+  it.effect("holds a document response whose load finished before its commit until its ExtraInfo", () =>
     Effect.gen(function*() {
       const { apply, commit, facts, state } = yield* pendingDocument()
-      apply("Network.loadingFinished", { requestId: "L1", timestamp: 0, encodedDataLength: 20 })
+      apply("Network.loadingFinished", finished)
       commit()
       yield* state.buffer.flush
-      assert.deepStrictEqual(tags(facts), [
-        "ResponseReceived",
-        "RequestFinished",
-        "DocumentCommitted",
-        "NavigationEnded"
-      ])
+      assert.deepStrictEqual(tags(facts), [])
+      apply("Network.responseReceivedExtraInfo", {
+        ...received(200, { "content-type": "text/html", "set-cookie": "flavor=oat; Path=/" }),
+        requestId: "L1"
+      })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), reported)
+      assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], "flavor=oat; Path=/")
+    }).pipe(Effect.scoped))
+
+  // As macOS Chrome for Testing 155 sent them, the ExtraInfo 7 ms and 16 ms after the load's end
+  const repeated = [
+    {
+      name: "a field's three values in order",
+      field: "x-dup",
+      value: "v1, v2, v3",
+      response: { "Content-Type": "text/html", "X-DUP": "v3", "X-Dup": "v1", "x-dup": "v2" },
+      extra: {
+        headers: { "Content-Type": "text/html", "X-DUP": "v3", "X-Dup": "v1", "x-dup": "v2" },
+        headersText: "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-Dup: v1\r\nx-dup: v2\r\nX-DUP: v3\r\n\r\n"
+      }
+    },
+    {
+      name: "both Set-Cookie fields",
+      field: "set-cookie",
+      value: "a=b; Expires=Wed, 21 Oct 2037 07:28:00 GMT\nc=d",
+      response: { "Content-Type": "text/html" },
+      extra: {
+        headers: { "Content-Type": "text/html", "Set-Cookie": "a=b; Expires=Wed, 21 Oct 2037 07:28:00 GMT\nc=d" },
+        headersText:
+          "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: a=b; Expires=Wed, 21 Oct 2037 07:28:00 GMT\r\nSet-Cookie: c=d\r\n\r\n"
+      }
+    }
+  ]
+  for (const { extra, field, name, response, value } of repeated) {
+    for (const first of ["commit", "load"] as const) {
+      it.effect(`gives a document ${name} when its ExtraInfo comes after the load's end, the ${first} first`, () =>
+        Effect.gen(function*() {
+          const { apply, commit, facts, state } = yield* pendingDocument(false, response)
+          if (first === "commit") commit()
+          apply("Network.loadingFinished", finished)
+          if (first === "load") commit()
+          apply("Network.responseReceivedExtraInfo", { ...received(200, {}), ...extra, requestId: "L1" })
+          yield* state.buffer.flush
+          assert.deepStrictEqual(tags(facts), reported)
+          assert.strictEqual(responses(facts)[0]!.headers[field], value)
+        }).pipe(Effect.scoped))
+    }
+  }
+
+  // A reload's revalidation as macOS Chrome for Testing 155 sent it, the ExtraInfo 5 ms after the load's end
+  it.effect("reports a revalidated document's 304 when its ExtraInfo comes after its load's end", () =>
+    Effect.gen(function*() {
+      const { apply, commit, facts, state } = yield* pendingDocument()
+      commit()
+      apply("Network.loadingFinished", finished)
+      apply("Network.responseReceivedExtraInfo", {
+        ...received(304, {}),
+        headersText: "HTTP/1.1 304 Not Modified\r\n\r\n",
+        requestId: "L1"
+      })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), reported)
+      assert.strictEqual(responses(facts)[0]!.status, 304)
+      assert.strictEqual(responses(facts)[0]!.statusText, "Not Modified")
+    }).pipe(Effect.scoped))
+
+  // The load's end doesn't end the wait, so whatever else ends has to
+  const ends: ReadonlyArray<
+    readonly [string, (fixture: Effect.Success<ReturnType<typeof pendingDocument>>) => void]
+  > = [
+    ["frame is removed", ({ apply }) => apply("Page.frameDetached", { frameId: "C1", reason: "remove" })],
+    [
+      "session ends",
+      ({ state, target }) => Targets.ended(state, target.session, new Protocol.SessionEnded({ why: "detached" }))
+    ],
+    ["session loses events", ({ state, target }) => Targets.lost(state, target.session)],
+    [
+      "page ends",
+      ({ page, state }) => Tree.endPage(state, page, new Target.PageClosed({ by: "script" }), "test page end")
+    ],
+    ["request is evicted", ({ state }) => {
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+    }],
+    ["frame moves to another session", ({ state, target }) => {
+      const frame = state.frames.get("C1")!
+      frame.owner = { ...target, session: { ...session, key: "S3" as Protocol.SessionKey } }
+      Network.handOver(state, frame)
+    }]
+  ]
+  for (const [end, apply] of ends) {
+    it.effect(`releases a document response held past its load's end when its ${end}`, () =>
+      Effect.gen(function*() {
+        const fixture = yield* pendingDocument(true)
+        const { commit, facts, state } = fixture
+        commit()
+        fixture.apply("Network.loadingFinished", finished)
+        yield* state.buffer.flush
+        assert.deepStrictEqual(tags(facts), [])
+        apply(fixture)
+        state.buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true })
+        yield* state.buffer.flush
+        assert.deepStrictEqual(tags(facts), reported)
+        assert.strictEqual(facts.at(-1)?._tag, "UserContextAdded")
+        assert.strictEqual(state.held.size, 0)
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("finishes a document whose session lost events before its response was held", () =>
+    Effect.gen(function*() {
+      const { apply, commit, facts, state } = yield* pendingDocument(true, undefined, (state, target) => {
+        Targets.lost(state, target.session)
+      })
+      commit()
+      apply("Network.loadingFinished", finished)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), reported)
+    }).pipe(Effect.scoped))
+
+  // Chromium sends a frame's ExtraInfo to the session the frame has then, and drops it when that session hasn't
+  // enabled `Network` yet
+  for (const first of ["commit", "load"] as const) {
+    it.effect(`reports a document response at its load's end when its request changed session, the ${first} first`, () =>
+      Effect.gen(function*() {
+        const { commit, facts, state, target } = yield* pendingDocument(true)
+        const frame = state.frames.get("C1")!
+        frame.owner = { ...target, session: { ...session, key: "S3" as Protocol.SessionKey } }
+        Network.handOver(state, frame)
+        if (first === "commit") commit()
+        Network.register(Kit.handlers<State.Event>()).apply("Network.loadingFinished", finished, {
+          state,
+          target: frame.owner,
+          received: 0
+        })
+        if (first === "load") commit()
+        yield* state.buffer.flush
+        assert.deepStrictEqual(tags(facts), reported)
+      }).pipe(Effect.scoped))
+  }
+
+  const redirectedDocument = Effect.fnUntraced(function*() {
+    const { facts, state, target } = yield* withPage()
+    const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
+    const apply = (method: string, params: unknown) => handlers.apply(method, params, { state, target, received: 0 })
+    const document = { requestId: "L1", documentURL: url, initiator: { type: "other" }, type: "Document" }
+    apply("Page.frameStartedNavigating", {
+      frameId: "T1",
+      url,
+      loaderId: "L1",
+      navigationType: "differentDocument"
+    })
+    apply("Network.requestWillBeSent", { ...sent(`${origin}/redirect`), ...document })
+    const redirect = () => apply("Network.requestWillBeSent", { ...sent(url, { location: "/cookie" }), ...document })
+    const respond = (status = 200) =>
+      apply("Network.responseReceived", {
+        ...landed,
+        requestId: "L1",
+        type: "Document",
+        response: { ...landed.response, url, status, statusText: status === 200 ? "OK" : "Found" }
+      })
+    const commit = () =>
+      Tree.commit(
+        state,
+        state.frames.get("T1")!,
+        { loaderId: "L1", url, origin },
+        () => ({ _tag: "InitialBlank" }),
+        state.navigations.get("L1"),
+        "test commit"
+      )
+    const extraResponse = (status: number, headers: Record<string, string>) =>
+      apply("Network.responseReceivedExtraInfo", { ...received(status, headers), requestId: "L1" })
+    const finish = () => apply("Network.loadingFinished", finished)
+    return { apply, commit, extraResponse, facts, finish, redirect, respond, state }
+  })
+
+  // Chromium says a redirect it serves from a prefetch has ExtraInfo, which came for the prefetch's own request. When
+  // the next hop isn't served from it, as once that site's cookies changed, the hop's own is the first to come
+  for (const first of ["ExtraInfo", "load"] as const) {
+    it.effect(`reports a document response after a prefetched redirect at its load's end, the ${first} first`, () =>
+      Effect.gen(function*() {
+        const { apply, commit, facts, redirect, respond, state } = yield* redirectedDocument()
+        redirect()
+        respond()
+        commit()
+        const extra = () => {
+          apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "L1" })
+          apply("Network.responseReceivedExtraInfo", { ...received(200, {}), requestId: "L1" })
+        }
+        if (first === "ExtraInfo") extra()
+        apply("Network.loadingFinished", finished)
+        if (first === "load") extra()
+        yield* state.buffer.flush
+        assert.deepStrictEqual(responses(facts).map((response) => response.status), [302, 200])
+        assert.include(tags(facts), "DocumentCommitted")
+        assert.strictEqual(state.held.size, 0)
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("reports a terminal 302 with no Location after a prefetched 302 redirect", () =>
+    Effect.gen(function*() {
+      const { commit, extraResponse, facts, finish, redirect, respond, state } = yield* redirectedDocument()
+      redirect()
+      extraResponse(302, { "content-type": "text/html", "set-cookie": "final=yes" })
+      respond(302)
+      commit()
+      finish()
+      state.buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true })
+      yield* state.buffer.flush
+      assert.include(tags(facts), "DocumentCommitted")
+      assert.strictEqual(facts.at(-1)?._tag, "UserContextAdded")
+    }).pipe(Effect.scoped))
+
+  // Nothing says whether a redirected document's own ExtraInfo is still to come, so its load's end ends the wait
+  it.effect("reports a redirected document at its load's end with the headers it has, before its late ExtraInfo", () =>
+    Effect.gen(function*() {
+      const { commit, extraResponse, facts, finish, redirect, respond, state } = yield* redirectedDocument()
+      extraResponse(304, { etag: "\"redirect\"" })
+      redirect()
+      respond()
+      commit()
+      yield* state.buffer.flush
+      assert.notInclude(tags(facts), "DocumentCommitted")
+      finish()
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts).slice(-3), ["ResponseReceived", "RequestFinished", "DocumentCommitted"])
+      assert.strictEqual(responses(facts).at(-1)!.status, 200)
+      assert.strictEqual(responses(facts).at(-1)!.headers["set-cookie"], undefined)
+      extraResponse(200, { "set-cookie": "final=yes" })
+      yield* state.buffer.flush
+      assert.strictEqual(responses(facts).length, 2)
     }).pipe(Effect.scoped))
 
   it.effect("releases a held document response when its iframe session ends", () =>
@@ -616,24 +973,19 @@ describe("CdpAdapter headers of a document response", () => {
       assert.strictEqual(facts.at(-1)?._tag, "NavigableRemoved")
     }).pipe(Effect.scoped))
 
-  it.effect("reports a held document response before its commit when its load finishes first", () =>
+  it.effect("keeps a held document response and its commit waiting when its load finishes first", () =>
     Effect.gen(function*() {
       const { apply, facts, state } = yield* committedAhead()
-      apply("Network.loadingFinished", { requestId: "L1", timestamp: 0, encodedDataLength: 20 })
+      apply("Network.loadingFinished", finished)
       yield* state.buffer.flush
-      assert.deepStrictEqual(tags(facts), [
-        "ResponseReceived",
-        "RequestFinished",
-        "DocumentCommitted",
-        "NavigationEnded"
-      ])
-      // An ExtraInfo that comes after it still reports the hop's headers
+      assert.deepStrictEqual(tags(facts), [])
       apply("Network.responseReceivedExtraInfo", {
         ...received(200, { "content-type": "text/html", "set-cookie": "flavor=oat; Path=/" }),
         requestId: "L1"
       })
       yield* state.buffer.flush
-      assert.strictEqual(responses(facts).length, 1)
+      assert.deepStrictEqual(tags(facts), reported)
+      assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], "flavor=oat; Path=/")
       assert.isTrue(
         facts.some((fact) =>
           fact._tag === "HopHeaders" && HeaderFields.headersOf(fact.fields)["set-cookie"] === "flavor=oat; Path=/"

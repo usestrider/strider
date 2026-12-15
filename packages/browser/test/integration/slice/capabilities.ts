@@ -5,6 +5,7 @@
 import { assert } from "@effect/vitest"
 import { Browser, type ConsoleMessage } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
+import * as Option from "effect/Option"
 
 /** A capability's status in the browser's table; a name the table lacks fails the test. */
 export const status = Effect.fnUntraced(function*(name: string) {
@@ -54,6 +55,35 @@ export const beforeUnloadMessage: Readonly<Record<string, string>> = {
   Chromium: "",
   "Chromium attached": "",
   Firefox: "This page is asking you to confirm that you want to leave — information you’ve entered may not be saved."
+}
+
+/**
+ * The stack of an Error made in a thenable an evaluation on a blank page returned, with its caller's frames.
+ */
+export const thenableRejectionStack: Readonly<Record<"Chromium" | "Firefox" | "WebKit", Option.Option<string>>> = {
+  Chromium: Option.some("Error: boom\n    at late (<anonymous>:3:28)\n    at Object.then (<anonymous>:2:37)"),
+  Firefox: Option.some("Error: boom\n    at late (about:blank:3:28)\n    at then (about:blank:2:37)"),
+  WebKit: Option.some("Error: boom\n    at late\n    at then")
+}
+
+/**
+ * What a stack writes for the URL of evaluated code that names no source URL, on a page at `url`: Firefox gives the
+ * page's. Stock WebKit's frames of it have no place to write one in (`evaluationStackPositions`).
+ */
+export const evaluationFrameUrl: Readonly<Record<"Chromium" | "Firefox" | "WebKit", (url: string) => string>> = {
+  Chromium: () => "<anonymous>",
+  Firefox: (url) => url,
+  WebKit: () => "<anonymous>"
+}
+
+/**
+ * Whether an evaluation's thrown Error has lines and columns in its stack for the evaluated code: stock WebKit's
+ * names only its functions, and gives a position only to a frame of a script with a URL.
+ */
+export const evaluationStackPositions: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
 }
 
 /** Native upload metadata supplied by the pinned browsers, independently of transferred File construction. */

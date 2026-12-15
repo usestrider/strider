@@ -5,20 +5,23 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, BrowserWorker, Deadline, Dialog, Expect, Ledger } from "@usestrider/browser"
+import { Browser, BrowserWorker, Deadline, Dialog, Expect, Ledger, Trace } from "@usestrider/browser"
 import * as BrowserCdp from "@usestrider/browser/cdp/Browser"
 import * as Page from "@usestrider/browser/cdp/Page"
 import * as Runtime from "@usestrider/browser/cdp/Runtime"
 import * as Target from "@usestrider/browser/cdp/Target"
 import { Chromium } from "@usestrider/browser/chromium"
 import { CdpConnection, Protocol, Transport } from "@usestrider/browser/protocol"
+import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Schedule from "effect/Schedule"
+import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Adapter from "../../../src/internal/adapter.ts"
@@ -1983,6 +1986,112 @@ describe("Chromium adapter, CDP only", () => {
             const removed = yield* facts.when("NavigableRemoved", (fact) => fact.navigable === page)
             assert.deepStrictEqual(removed.reason, new L1Target.PageCrashed({}))
           }),
+        timeout
+      )
+
+      it.effect(
+        "settles an evaluation when an out-of-process frame crashes",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const dispatched = yield* Deferred.make<void>()
+            const crashed = yield* Deferred.make<string>()
+            let evaluating = false
+            let evaluationSession: string | undefined
+            const { launched, transport } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: true,
+              executablePath: executable
+            })
+            const { port, browserPath } = yield* DevToolsActivePort.read(launched.userDataDir)
+            const other = yield* CdpConnection.make(yield* Transport.webSocket(`ws://127.0.0.1:${port}${browserPath}`))
+            const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
+              return yield* CdpAdapter.connect({
+                ...transport,
+                messages: transport.messages.pipe(Stream.tap((message) => {
+                  const wire = JSON.parse(message)
+                  return wire.method === "Inspector.targetCrashed"
+                    ? Deferred.succeed(crashed, wire.sessionId)
+                    : Effect.void
+                })),
+                send: Effect.fnUntraced(function*(message: string) {
+                  const wire = JSON.parse(message)
+                  yield* transport.send(message)
+                  if (evaluating && wire.method === "Runtime.callFunctionOn") {
+                    evaluationSession = wire.sessionId
+                    yield* Deferred.succeed(dispatched, undefined)
+                  }
+                })
+              }, { sink, ownership: "launched" })
+            }))
+            yield* Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+              yield* page.goto(
+                fixture(served.origin, `<iframe src="${fixture(served.crossSite, "<p>crash me</p>")}"></iframe>`),
+                { waitUntil: "load" }
+              )
+              const frame = yield* page.frame(page.locator("iframe")).resolve
+              const { targetInfos } = yield* Target.getTargets({}).pipe(Protocol.on(other.browser))
+              const target = targetInfos.find((info) => info.type === "iframe")
+              assert.isDefined(target)
+              const { sessionId } = yield* Target.attachToTarget({ targetId: target!.targetId, flatten: true }).pipe(
+                Protocol.on(other.browser)
+              )
+              evaluating = true
+              const pending = yield* frame.evaluateInMainWorld(() => new Promise<void>(() => {})).pipe(
+                Effect.exit,
+                Effect.forkScoped
+              )
+              yield* Deferred.await(dispatched)
+              evaluating = false
+              yield* Page.crash().pipe(Protocol.on(yield* other.session(sessionId)), Effect.exit, Effect.forkScoped)
+              assert.strictEqual(yield* Deferred.await(crashed), evaluationSession)
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => 42), 42)
+              const result = yield* Fiber.join(pending).pipe(Effect.timeoutOrElse({
+                duration: "2 seconds",
+                orElse: () => Effect.die(new Error("the crashed frame's evaluation did not settle within 2 seconds"))
+              }))
+              assert(Exit.isFailure(result))
+              assert.deepInclude(Cause.squash(result.cause), {
+                _tag: "TargetGone",
+                reason: new L1Target.RealmDestroyed({})
+              })
+            }).pipe(Effect.provide(backend))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "settles a command in flight on a page when the page crashes",
+        () =>
+          Effect.gen(function*() {
+            const browser = yield* Browser.Browser
+            const scope = yield* Scope.make()
+            const { page } = yield* Effect.gen(function*() {
+              const context = yield* browser.newContext({ emulation: { viewport: { width: 1280, height: 720 } } })
+              yield* Trace.record(context, {
+                screenshots: "perAction",
+                screencast: "off",
+                domSnapshots: true,
+                network: true
+              })
+              return { page: yield* context.newPage }
+            }).pipe(Scope.provide(scope))
+            yield* page.setContent("<p>crash me</p>")
+            // chrome://crash ends the navigation with net::ERR_ABORTED, then the renderer crashes. The recording's
+            // capture after the goto is in flight on the page's session when the crash arrives.
+            const [reason] = yield* Effect.all([
+              page.closed,
+              page.goto("chrome://crash").pipe(Effect.ignore)
+            ], { concurrency: "unbounded" }).pipe(
+              Effect.timeoutOrElse({
+                duration: "2 seconds",
+                orElse: () => Effect.die(new Error("the crashed page's goto and close didn't settle within 2 seconds"))
+              })
+            )
+            assert.strictEqual(reason._tag, "PageCrashed")
+            yield* Scope.close(scope, Exit.void)
+          }).pipe(Effect.provide(Chromium.layer({ executablePath: executable }))),
         timeout
       )
 

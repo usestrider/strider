@@ -3412,6 +3412,286 @@ export const engine = (backend: Backend) =>
             assert.include(JSON.stringify(snapshot.root), `"Hello there world"`)
           }), timeout)
 
+        it.effect("snapshot text separates block siblings with a space, as a name does", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<div>One</div><div>Two</div><div>Three</div>`)
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(
+              snapshot.root.children.map((child) =>
+                child.name
+              ),
+              [
+                { _tag: "Accessible", value: "One Two Three" }
+              ]
+            )
+          }), timeout)
+
+        it.effect("a closed details gives only its summary, in a snapshot and in a name that references it", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<details id="details"><summary>Summary</summary>Hidden text<p>Hidden paragraph</p></details>
+<button data-t aria-labelledby="details"></button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Summary"])
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const tree = JSON.stringify(snapshot.root)
+            assert.include(tree, `"Summary"`)
+            assert.notInclude(tree, "Hidden")
+          }), timeout)
+
+        it.effect("text a closed details hides doesn't make a roleless element a generic node", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<div><details role="generic"><summary></summary>Hidden text</details></div>`
+            )
+            const snapshot = send({ op: "snapshot", steps: null, interactivity: true, depth: null })
+            const closed = yield* snapshot
+            assert(closed._tag === "Snapshot")
+            assert.deepStrictEqual(closed.root.children, [])
+            yield* call(`() => { document.querySelector('details').open = true }`, [])
+            const opened = yield* snapshot
+            assert(opened._tag === "Snapshot")
+            assert.deepStrictEqual(
+              opened.root.children.map((child) =>
+                child.role
+              ),
+              [{ _tag: "Aria", role: "generic" }]
+            )
+            assert.include(JSON.stringify(opened.root), `"Hidden text"`)
+          }), timeout)
+
+        it.effect("an owner gets display contents text inside details only while the details is open", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<div aria-owns="extra"></div><details><summary>More</summary><span role="presentation" id="extra" style="display:contents">Extra</span></details>`
+            )
+            const capture = Effect.fnUntraced(function*(interactivity: boolean) {
+              const result = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
+              assert(result._tag === "Snapshot")
+              return result.root.children
+            })
+            const closed = yield* capture(true)
+            const closedAria = yield* capture(false)
+            yield* call(`() => { document.querySelector('details').open = true }`, [])
+            const opened = yield* capture(true)
+            assert.deepStrictEqual(opened[0]?.role, { _tag: "Aria", role: "generic" })
+            assert.include(JSON.stringify(opened[0]), "\"Extra\"")
+            assert.deepStrictEqual(
+              [closed, closedAria].map((children) =>
+                children.map((child) =>
+                  child.role
+                )
+              ),
+              [[{ _tag: "Aria", role: "group" }], [{ _tag: "Aria", role: "group" }]]
+            )
+          }), timeout)
+
+        it.effect("an owner gets nothing a closed details or a textarea doesn't render, with a box or without", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<div aria-owns="inside box nested second boxed-value value"></div>
+<details><summary>More <span id="inside" style="display:contents">Inside</span></summary><span id="box">Box</span>
+<div style="display:contents"><span id="nested" style="display:contents">Nested</span></div>
+<summary id="second" style="display:contents">Second</summary></details><textarea></textarea>`
+            )
+            yield* call(
+              `() => {
+                for (const [id, display] of [["boxed-value", "inline"], ["value", "contents"]]) {
+                  const span = document.createElement("span")
+                  span.id = id
+                  span.style.display = display
+                  span.textContent = "Value"
+                  document.querySelector("textarea").append(span)
+                }
+              }`,
+              []
+            )
+            for (const interactivity of [true, false]) {
+              const snapshot = yield* send({ op: "snapshot", steps: null, interactivity, depth: null })
+              assert(snapshot._tag === "Snapshot")
+              assert.include(JSON.stringify(snapshot.root.children[0]), `"Inside"`)
+              assert.notMatch(JSON.stringify(snapshot.root), /Box|Nested|Second|Value/)
+            }
+          }), timeout)
+
+        it.effect("a role query finds a display: contents element in a details only where it is rendered", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<details><summary>More <button style="display:contents">Inside</button></summary>
+<button style="display:contents">Outside</button></details>`
+            )
+            const buttons = (name: string, includeHidden = false) =>
+              send({ op: "count", steps: [role("button", text(name, true), includeHidden)] })
+            assert.strictEqual(count(yield* buttons("Inside")), 1)
+            assert.strictEqual(count(yield* buttons("Outside")), 0)
+            assert.strictEqual(count(yield* buttons("Outside", true)), 1)
+            yield* call(`() => { document.querySelector('details').open = true }`, [])
+            assert.strictEqual(count(yield* buttons("Outside")), 1)
+          }), timeout)
+
+        it.effect("a textarea's initial text is its value, not a child of its textbox", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<textarea>Initial</textarea>`)
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const [textbox] = snapshot.root.children
+            assert(textbox !== undefined && textbox.role._tag === "Aria", JSON.stringify(snapshot.root))
+            assert.strictEqual(textbox.role.role, "textbox")
+            assert.deepStrictEqual(textbox.children, [])
+          }), timeout)
+
+        it.effect("snapshot text keeps display contents transparent to inline text", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<span>One<span style="display:contents">Two</span>Three</span>`)
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(
+              snapshot.root.children.map((child) =>
+                child.name
+              ),
+              [
+                { _tag: "Accessible", value: "OneTwoThree" }
+              ]
+            )
+          }), timeout)
+
+        it.effect("snapshot text puts a block boundary after its owned inline content", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div aria-owns="owned">One</div><span>Three</span><span id="owned">Two</span>`
+            )
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(
+              snapshot.root.children.map((child) =>
+                child.name
+              ),
+              [
+                { _tag: "Accessible", value: "OneTwo Three" }
+              ]
+            )
+          }), timeout)
+
+        it.effect("snapshot inferred text excludes the hidden content of closed details", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div tabindex="0"><details><summary>Summary</summary>Hidden</details></div>`
+            )
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "div" }],
+              interactivity: true,
+              depth: 0
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(snapshot.root.name, { _tag: "Inferred", value: "Summary", from: "text" })
+          }), timeout)
+
+        it.effect("snapshot nearby labels exclude the hidden content of closed details", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<details><summary>Summary</summary>Hidden</details><div tabindex="0"></div>`
+            )
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "div" }],
+              interactivity: true,
+              depth: 0
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(snapshot.root.name, { _tag: "Inferred", value: "Summary", from: "nearbyLabel" })
+          }), timeout)
+
+        it.effect("snapshot inferred text separates rendered block children", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<div tabindex="0"><div>One</div><div>Two</div></div>`)
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "[tabindex]" }],
+              interactivity: true,
+              depth: 0
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(snapshot.root.name, { _tag: "Inferred", value: "One Two", from: "text" })
+          }), timeout)
+
+        it.effect("snapshot inferred text excludes unrendered descendant elements", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<div tabindex="0">Shown<span hidden>Hidden</span></div>`)
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "[tabindex]" }],
+              interactivity: true,
+              depth: 0
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(snapshot.root.name, { _tag: "Inferred", value: "Shown", from: "text" })
+          }), timeout)
+
+        it.effect("snapshot rendered text caches stay separate from raw filters and refresh with details state", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<div tabindex="0"><details><summary>Summary</summary><span contenteditable>Private</span></details></div>`
+            )
+            const capture = () =>
+              send({
+                op: "snapshot",
+                steps: [{ _tag: "Css", selector: "[tabindex]" }, {
+                  _tag: "Filter",
+                  hasText: text("Private"),
+                  hasNotText: null,
+                  has: null,
+                  hasNot: null,
+                  visible: null
+                }],
+                interactivity: true,
+                depth: 0,
+                provenance: true
+              })
+            const closed = yield* capture()
+            assert(closed._tag === "Snapshot")
+            assert.deepStrictEqual(closed.root.name, { _tag: "Inferred", value: "Summary", from: "text" })
+            yield* call(`() => { document.querySelector('details').open = true }`, [])
+            const opened = yield* capture()
+            assert(opened._tag === "Snapshot")
+            assert(opened.root.name._tag === "Inferred")
+            assert.include(opened.root.name.value, "Private")
+            assert.strictEqual(opened.root.name.fieldContent, true)
+            yield* call(
+              `() => { document.querySelector('details').open = false; document.querySelector('summary').textContent = 'Changed' }`,
+              []
+            )
+            const changed = yield* capture()
+            assert(changed._tag === "Snapshot")
+            assert.deepStrictEqual(changed.root.name, { _tag: "Inferred", value: "Changed", from: "text" })
+            assert.deepStrictEqual(
+              yield* send({ op: "read", steps: [{ _tag: "Css", selector: "[tabindex]" }], read: { _tag: "Text" } }),
+              { _tag: "Read", value: "ChangedPrivate" }
+            )
+          }), timeout)
+
+        it.effect("names preserve child boundaries in owned display contents elements and owned breaks", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<button data-t aria-owns="owned br tail">One</button><span id="owned" style="display:contents">Two</span><br id="br"><span id="tail">Three</span>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["OneTwo Three"])
+            yield* call(`() => { document.querySelector('#owned').innerHTML = '<div>Two</div>' }`, [])
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["One Two Three"])
+          }), timeout)
+
         it.effect("snapshot names show a non-breaking space as a space, and names keep it", () =>
           Effect.gen(function*() {
             const { send } = yield* open(backend, `<button data-t>a&nbsp;b</button>`)
@@ -3921,6 +4201,284 @@ document.getElementById("list").attachShadow({ mode: "open" }).innerHTML = '<ul>
             )
             const invalid = yield* send({ op: "count", steps: [{ _tag: "Css", selector: "button[" }] })
             assert.strictEqual(invalid._tag, "InvalidSelector")
+          }), timeout)
+
+        it.effect(
+          "keeps list and shadow combinator boundaries after a CSS comment-open token followed by a URL token",
+          () =>
+            Effect.gen(function*() {
+              const { call, send } = yield* open(backend, "<main><div id=\"host\"><p></p></div></main><aside></aside>")
+              const selector = "main :is(div, <!--url([)) > p, aside"
+              const matches = () =>
+                send({ op: "count", steps: [{ _tag: "Css", selector }] }).pipe(Effect.map(count))
+              const native = yield* call("(selector) => document.querySelectorAll(selector).length", [string(selector)])
+              assert.deepStrictEqual(native, { _tag: "Value", value: { type: "number", value: 2 } })
+              const plain = yield* matches()
+              yield* call(
+                `() => { document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = "<p></p>" }`,
+                []
+              )
+              assert.deepStrictEqual([plain, yield* matches()], [2, 3])
+            }),
+          timeout
+        )
+
+        it.effect("keeps a CSS URL token in a forgiving pseudo-class from changing attribute boundaries", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div><p data-a=\"b c\"></p></div>")
+            const selector = ":is(div, url(])) > [data-a~=b]"
+            const native = yield* call("(selector) => document.querySelectorAll(selector).length", [string(selector)])
+            assert.deepStrictEqual(native, { _tag: "Value", value: { type: "number", value: 1 } })
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })), 1)
+          }), timeout)
+
+        it.effect("preserves CSS scope after a URL token in a forgiving pseudo-class", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div><p></p></div>")
+            const selector = ":is(div, url(])):scope > p"
+            const native = yield* call("(selector) => document.querySelectorAll(selector).length", [string(selector)])
+            assert.deepStrictEqual(native, { _tag: "Value", value: { type: "number", value: 0 } })
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })), 0)
+          }), timeout)
+
+        it.effect("keeps CSS block contents inside a forgiving pseudo-class", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div><p></p><p></p></div>")
+            const selector = ":is(div, {) > p"
+            // Some browsers reject this syntax; those that accept it consume the unclosed block through EOF.
+            const native = yield* call(
+              `(selector) => {
+              try { return document.querySelectorAll(selector).length }
+              catch { return -1 }
+            }`,
+              [string(selector)]
+            )
+            assert(native._tag === "Value" && native.value.type === "number")
+            const actual = yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })
+            if (native.value.value === -1) {
+              assert.strictEqual(actual._tag, "InvalidSelector")
+            } else assert.strictEqual(count(actual), native.value.value)
+          }), timeout)
+
+        it.effect("ends a CSS bad string at a newline inside a forgiving pseudo-class", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div id="host"></div>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<p></p>'</script>`
+            )
+            const selector = ":is(div, \"\n) > p"
+            const native = yield* call(
+              `(selector) => {
+              const box = document.createElement('section');
+              box.innerHTML = '<div><p></p></div>';
+              try { return box.querySelectorAll(selector).length }
+              catch { return -1 }
+            }`,
+              [string(selector)]
+            )
+            assert(native._tag === "Value" && native.value.type === "number")
+            const actual = yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })
+            if (native.value.value === -1) {
+              assert.strictEqual(actual._tag, "InvalidSelector")
+            } else {
+              assert.strictEqual(native.value.value, 1)
+              assert.strictEqual(count(actual), 1)
+            }
+          }), timeout)
+
+        it.effect("reads a CSS nesting selector outside a style rule as the scope", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div><p></p></div>")
+            const selector = "& > p, :is(&) > div > p"
+            const native = yield* call("(selector) => document.querySelectorAll(selector).length", [string(selector)])
+            assert.deepStrictEqual(native, { _tag: "Value", value: { type: "number", value: 0 } })
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })), 0)
+          }), timeout)
+
+        it.effect("crosses an open shadow boundary with a CSS combinator, from the host to its shadow tree", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<section><host-tag id="host"></host-tag></section>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<p class="child">Inside</p>'</script>`
+            )
+            const css = (selector: string) =>
+              send({ op: "count", steps: [{ _tag: "Css", selector }] }).pipe(Effect.map(count))
+            assert.strictEqual(yield* css(".child"), 1)
+            // The host is the parent of its shadow tree's top-level elements, and an ancestor of all of it.
+            assert.strictEqual(yield* css("host-tag > .child"), 1)
+            assert.strictEqual(yield* css("section .child"), 1)
+          }), timeout)
+
+        it.effect(
+          "walks CSS combinators over open shadow trees, keeping siblings and pseudo-class arguments in one tree",
+          () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(
+                backend,
+                `<section><span class="before"></span><outer-host id="outer"></outer-host><closed-host id="closed"></closed-host></section>
+<script>
+document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
+  '<i class="first"></i><div class="mid"><inner-host id="inner"></inner-host></div>'
+document.getElementById("outer").shadowRoot.getElementById("inner").attachShadow({ mode: "open" }).innerHTML =
+  '<p class="deep">Deep</p>'
+document.getElementById("closed").attachShadow({ mode: "closed" }).innerHTML = '<p class="deep">Closed</p>'
+</script>`
+              )
+              const css = (selector: string) =>
+                send({ op: "count", steps: [{ _tag: "Css", selector }] })
+              // A descendant combinator crosses each open boundary on the way up, through a nested root
+              assert.strictEqual(count(yield* css("section .deep")), 1)
+              assert.strictEqual(count(yield* css(".mid .deep")), 1)
+              assert.strictEqual(count(yield* css("section > outer-host .mid > inner-host > .deep")), 1)
+              // Siblings stay in their tree: the host's light siblings aren't its shadow tree's
+              assert.strictEqual(count(yield* css(".first + .mid")), 1)
+              assert.strictEqual(count(yield* css(".before + .first")), 0)
+              assert.strictEqual(count(yield* css(".before ~ .mid")), 0)
+              // A combinator inside a pseudo-class's argument keeps its native meaning, within one tree
+              assert.strictEqual(count(yield* css(":is(outer-host > .mid)")), 0)
+              assert.strictEqual(count(yield* css("outer-host:has(> .mid)")), 0)
+              // A closed root is never searched
+              assert.strictEqual(count(yield* css("closed-host > .deep")), 0)
+              const invalid = yield* css("section > p[")
+              assert.strictEqual(invalid._tag, "InvalidSelector")
+            }),
+          timeout
+        )
+
+        it.effect("matches CSS compounds under a shadow host scope", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<section><host-tag id="host"></host-tag></section>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<div class="a"><p data-label="x > y, (z)" class="b"></p></div>'</script>`
+            )
+            for (
+              const selector of [
+                ".a > .b",
+                "host-tag > .a > .b",
+                "section .b",
+                ":is(.a, :not(div)) > [data-label=\"x > y, (z)\"]"
+              ]
+            ) {
+              assert.strictEqual(
+                count(
+                  yield* send({
+                    op: "count",
+                    steps: [
+                      { _tag: "Css", selector: "host-tag" },
+                      { _tag: "Css", selector }
+                    ]
+                  })
+                ),
+                1,
+                selector
+              )
+            }
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [
+                    { _tag: "Css", selector: ".a" },
+                    { _tag: "Css", selector: ":scope > .b" }
+                  ]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("preserves a CSS scope name separated from its colon by a comment", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<section><p></p><div><p></p></div></section>")
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [
+                    { _tag: "Css", selector: "section" },
+                    { _tag: "Css", selector: ":/**/scope > p" }
+                  ]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("consumes a CRLF ending a CSS hex escape as one newline", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<div class=\"abc\"></div>")
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [
+                    { _tag: "Css", selector: ".a\\62\r\nc" }
+                  ]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("keeps CSS comments inside compounds", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<div class=\"target\"></div>")
+            assert.strictEqual(
+              count(yield* send({ op: "count", steps: [{ _tag: "Css", selector: "div/**/.target" }] })),
+              1
+            )
+          }), timeout)
+
+        it.effect("keeps non-ASCII whitespace in CSS identifiers", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<div class=\"a\u00a0b\"></div>")
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector: ".a\u00a0b" }] })), 1)
+          }), timeout)
+
+        it.effect("preserves escaped CSS scope in a chained selector", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<section><p></p><div><p></p></div></section>")
+            const steps: ReadonlyArray<Engine.Step> = [
+              { _tag: "Css", selector: "section" },
+              { _tag: "Css", selector: ":sc\\6f pe > p" }
+            ]
+            assert.strictEqual(count(yield* send({ op: "count", steps })), 1)
+          }), timeout)
+
+        it.effect("does not treat CSS attribute text as the scope pseudo-class", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<host-tag id="host" data-label=":scope"></host-tag>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<p class="child"></p>'</script>`
+            )
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [
+                    { _tag: "Css", selector: "host-tag[data-label=\":scope\"] > .child" }
+                  ]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("rejects malformed CSS after an empty scope", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<p></p>")
+            const result = yield* send({
+              op: "count",
+              steps: [
+                { _tag: "Css", selector: ".missing" },
+                { _tag: "Css", selector: "section > p[" }
+              ]
+            })
+            assert.strictEqual(result._tag, "InvalidSelector")
           }), timeout)
 
         it.effect("matches test ids exactly as written, by string or by pattern", () =>
