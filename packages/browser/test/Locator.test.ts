@@ -277,6 +277,57 @@ it.effect("pressSequentially completes when its last character closes its page",
     }).pipe(Effect.scoped, Effect.provide(layer))
   }).pipe(Effect.scoped))
 
+it.effect("clear completes when a value set directly closes its page before the call answers", () =>
+  Effect.gen(function*() {
+    let applied = 0
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        realm: () => Effect.succeed("clearing-realm" as Target.RealmId),
+        evaluate: Effect.fnUntraced(function*(_realm, call) {
+          if (call.functionDeclaration === Engine.install) {
+            return { _tag: "Value", value: { type: "string", value: "installed" } } as const
+          }
+          if (JSON.stringify(call.arguments).includes("\\\"apply\\\":true")) {
+            applied++
+            // The field's `input` handler closes the page, whose end the browser reports before the call's answer
+            yield* close
+            for (let turn = 0; turn < 50; turn++) yield* Effect.yieldNow
+          }
+          return {
+            _tag: "Value",
+            value: {
+              type: "string",
+              value: JSON.stringify({
+                _tag: "Ready",
+                element: "input#target",
+                scrolled: false,
+                point: null,
+                draggable: false,
+                checked: null,
+                fill: "set",
+                selected: null
+              })
+            }
+          } as const
+        })
+      })))
+    )
+    let close: Effect.Effect<void> = Effect.void
+    yield* Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const { runtime } = Handles.page(page)
+      close = runtime.model.adapter.closePage(page.id, { runBeforeUnload: false }).pipe(Effect.orDie)
+      const result = yield* page.locator("#target").clear().pipe(Effect.result)
+      assert.strictEqual(applied, 1)
+      assert.strictEqual((yield* page.closed)._tag, "PageClosed")
+      assert.strictEqual(result._tag, "Success")
+    }).pipe(Effect.scoped, Effect.provide(layer))
+  }).pipe(Effect.scoped))
+
 for (const loss of ["realm", "engine"] as const) {
   it.effect(
     loss === "realm"
