@@ -1597,6 +1597,30 @@ describe("strider", () => {
       }))
     }), timeout)
 
+  it.live("reports a video deleted at session stop when its path used a directory alias", () =>
+    Effect.gen(function*() {
+      const env = environment()
+      const session = (...args: ReadonlyArray<string>) => strider(env, "-s", "film", ...args)
+      const started = yield* strider(env, "start", "--name", "film", "--firefox", firefox.executable)
+      assert.strictEqual(started.code, 0, started.err)
+      try {
+        const alias = path.join(env.XDG_RUNTIME_DIR, "captures")
+        fs.symlinkSync(path.join(env.XDG_RUNTIME_DIR, "strider", "film", "artifacts"), alias, "dir")
+        const output = path.join(alias, "checkout.webm")
+        const page = yield* session("page", "new", "--name", "checkout", "about:blank")
+        assert.strictEqual(page.code, 0, page.err)
+        const started = yield* session("-p", "checkout", "video", "start", "--path", output)
+        assert.strictEqual(started.code, 0, started.err)
+        const stopped = yield* session("stop")
+        assert.strictEqual(stopped.code, 0, stopped.err)
+        assert.isFalse(fs.existsSync(output))
+        assert.notInclude(stopped.out, output)
+        assert.include(stopped.err, "deleted with the session")
+      } finally {
+        yield* session("stop")
+      }
+    }), timeout)
+
   it.live("finishes stop cleanup while keeping the session directory", () =>
     Effect.gen(function*() {
       const env = environment()
