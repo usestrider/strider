@@ -94,6 +94,41 @@ describe("CLI video recordings", () => {
       assert.strictEqual(yield* videos.stop("main", "1"), "/a.webm")
     })))
 
+  for (const event of ["release", "session stop"] as const) {
+    it.effect(`ends a recording when ${event} arrives during acquisition`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const videos = Videos.make(yield* Effect.scope)
+        const main = makePage("1")
+        const acquired = yield* Deferred.make<void>()
+        const resume = yield* Deferred.make<void>()
+        const path = "/a.webm"
+        const starting = yield* videos.start({
+          name: "main",
+          page: main.page,
+          path,
+          record: Effect.tap(main.record(path), () =>
+            Deferred.succeed(acquired, undefined).pipe(Effect.andThen(Deferred.await(resume))))
+        }).pipe(Effect.forkChild)
+        yield* Deferred.await(acquired)
+        const ending = yield* (event === "release" ? videos.ended(main.id) : videos.finish).pipe(
+          Effect.forkChild({ startImmediately: true })
+        )
+        yield* Deferred.succeed(resume, undefined)
+        const started = yield* Fiber.await(starting)
+        yield* Fiber.join(ending)
+        // Completing acquisition can schedule the finalizer in the session's scope.
+        yield* Effect.yieldNow
+        assert.strictEqual(main.state.open, 0)
+        if (started._tag === "Success") {
+          assert.strictEqual(
+            event === "release" ? yield* videos.stop("main", undefined) : videos.finished[0]?.path,
+            path
+          )
+          assert.strictEqual(main.state.finished, 1)
+        }
+      })))
+  }
+
   it.effect("keeps finishing a file whose stop is interrupted", () =>
     Effect.scoped(Effect.gen(function*() {
       const videos = Videos.make(yield* Effect.scope)

@@ -899,6 +899,16 @@ describe("strider", () => {
             assert.notStrictEqual(download.code, 0, download.out)
             assert.include(download.err, "SubscriptionError")
             assert.include(download.err, "downloads is unsupported")
+
+            // A page name is a label. The default output belongs directly in artifacts.
+            const label = "checkout/receipt"
+            const labelled = yield* session("page", "new", "--name", label)
+            assert.strictEqual(labelled.code, 0, labelled.err)
+            const recordingLabel = yield* session("-p", label, "video", "start")
+            assert.strictEqual(recordingLabel.code, 0, recordingLabel.err)
+            const finished = yield* session("-p", label, "--json", "video", "stop")
+            assert.strictEqual(finished.code, 0, finished.err)
+            assert.strictEqual(path.dirname(JSON.parse(finished.out).files[0]), path.join(directory, "artifacts"))
           } finally {
             yield* session("stop")
           }
@@ -1500,6 +1510,18 @@ describe("strider", () => {
           assertWebM(closing)
 
           assert.strictEqual((yield* run("-p", "left", "video", "start", "--path", left)).code, 0)
+          // The caller's relative path can reach the same file through another name for its directory.
+          const alias = path.join(directory, "captures")
+          fs.symlinkSync(path.dirname(left), alias, "dir")
+          const duplicate = yield* run(
+            "-p",
+            "main",
+            "video",
+            "start",
+            "--path",
+            path.relative(process.cwd(), path.join(alias, "left.webm"))
+          )
+          assert.strictEqual(duplicate.code, 15, duplicate.out)
           const exported = path.join(directory, "film.test.ts")
           assert.strictEqual((yield* run("export", "test", exported)).code, 0)
           assert.notInclude(fs.readFileSync(exported, "utf8"), "ideo")
@@ -1562,6 +1584,16 @@ describe("strider", () => {
         const empty = yield* native.run("-p", "closing", "video", "stop")
         assert.notStrictEqual(empty.code, 0, empty.out)
         assert.include(empty.err, "empty")
+
+        // The session's stop must report a failure if the finished file cannot be placed at its destination.
+        const blocked = path.join(env.XDG_RUNTIME_DIR, "strider", "native", "artifacts", "blocked.webm")
+        const pending = yield* native.run("-p", "main", "video", "start", "--path", blocked)
+        assert.strictEqual(pending.code, 0, pending.err)
+        fs.mkdirSync(blocked)
+        const shutdown = yield* native.run("stop")
+        assert.notStrictEqual(shutdown.code, 0, shutdown.err)
+        assert.include(shutdown.err, blocked)
+        assert.isFalse(fs.existsSync(path.dirname(blocked)))
       }))
     }), timeout)
 
