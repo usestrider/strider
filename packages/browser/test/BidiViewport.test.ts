@@ -72,7 +72,14 @@ const make = Effect.fnUntraced(function*() {
         sent.push(entry)
         const result = session.rejects(entry)
           ? Effect.fail(rejected(command.method))
-          : Effect.succeed(command.method === "browser.createUserContext" ? { userContext: `U${++contexts}` } : {})
+          : Effect.succeed(
+            command.method === "browser.createUserContext"
+              ? { userContext: `U${++contexts}` }
+              // The browser has a tab beyond the model's pages, so no page's close is of its last tab
+              : command.method === "browsingContext.getTree"
+              ? { contexts: [...state.navigables.keys(), "T0"].map((context) => ({ context })) }
+              : {}
+          )
         return session.around(entry, result)
       }),
     drainObserved: Effect.void
@@ -355,6 +362,33 @@ describe("BidiAdapter viewports", () => {
       assert.strictEqual(target.closing, undefined)
       assert.deepStrictEqual(widthsFor(sent, (params) => params.context === "P1"), [null])
     }))
+
+  for (const prerequisite of ["browsingContext.getTree", "browsingContext.create"]) {
+    it.effect(`does not dispatch a last-tab close after ${prerequisite} fails`, () =>
+      Effect.gen(function*() {
+        const { page, sent, session, state } = yield* make()
+        const target = page("P1")
+        let command = Effect.void as Effect.Effect<unknown, unknown>
+        Object.assign(state.buffer, {
+          start: (effect: Effect.Effect<unknown, unknown>) => {
+            command = effect
+          }
+        })
+        session.around = (entry, next) =>
+          entry.method === prerequisite
+            ? Effect.fail(rejected(prerequisite))
+            : entry.method === "browsingContext.getTree"
+            ? Effect.succeed({ contexts: [{ context: "P1" }] })
+            : next
+        // The close fails with the prerequisite's error, and its command is never started
+        const result = yield* Effect.exit(Contexts.closePage(state, target.id, { runBeforeUnload: false }))
+        yield* command
+        // Without a confirmed spare tab Firefox can acknowledge this close without destroying the page.
+        assert.deepStrictEqual(sent.filter((entry) => entry.method === "browsingContext.close"), [])
+        assert.isTrue(Exit.isFailure(result))
+        assert.strictEqual(target.closing, undefined)
+      }))
+  }
 
   it.effect("restores a context after interrupted removal without replacing the interruption", () =>
     Effect.gen(function*() {
