@@ -328,6 +328,50 @@ describe("BidiAdapter state", () => {
       assert.strictEqual(creates, 1, "one physical window must not acquire two reusable spare tabs")
     }))
 
+  it.effect("does not add two spares when an owned window's page closes during its popup's tab count", () =>
+    Effect.gen(function*() {
+      const counting = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const popup = { ...info("C2"), originalOpener: "C1" as BrowsingContext.BrowsingContext }
+      const tabs = [info("C1"), popup]
+      let creates = 0
+      const world = yield* withPage({
+        "browsingContext.getTree": Effect.gen(function*() {
+          const contexts = [...tabs]
+          yield* Deferred.succeed(counting, undefined)
+          yield* Deferred.await(answer)
+          return { contexts }
+        }),
+        "browsingContext.create": Effect.sync(() => {
+          const context = `blank-${++creates}`
+          tabs.push(info(context))
+          return { context }
+        }),
+        "browsingContext.close": {}
+      })
+      const { state } = world
+      const opened = Tree.addNavigable(state, popup, false)!
+      Windows.of(state).pages.set("C1", undefined)
+      const first = yield* Contexts.closePage(state, opened.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      yield* Deferred.await(counting)
+      const second = yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      while (state.navigables.get("C1")!.closing === undefined) yield* Effect.yieldNow
+      yield* Deferred.succeed(answer, undefined)
+      yield* Fiber.join(first)
+      yield* Fiber.join(second)
+      assert.strictEqual(creates, 1, "one physical window must not acquire two reusable spare tabs")
+      assert.strictEqual(Windows.of(state).pages.get("C1"), "blank-1", "the owned page keeps its window")
+    }))
+
   it.effect("closes a window's blank tab whose creation is in flight as Strider disconnects", () =>
     Effect.gen(function*() {
       const requested = yield* Deferred.make<void>()
