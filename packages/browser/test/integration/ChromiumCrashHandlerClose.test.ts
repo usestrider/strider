@@ -61,8 +61,11 @@ const signal = (pid: number, name: NodeJS.Signals) => {
   }
 }
 
-/** Waits until a process traces the third thread of one of the group's renderers, and stops that process there. */
-const stopTracer = async (group: number) => {
+/**
+ * Waits until one of `own`, the crash handlers this launch started, traces the third thread of one of the group's
+ * renderers, and stops it there. Any other tracer, such as a debugger, is left alone.
+ */
+const stopTracer = async (group: number, own: ReadonlyArray<number>) => {
   // The zygote rewrites a renderer's command line as one string
   const renderers = members(group).filter(({ cmdline }) => cmdline?.some((arg) => arg.includes("--type=renderer")))
   const threads = renderers.map(({ pid }) => {
@@ -73,7 +76,7 @@ const stopTracer = async (group: number) => {
   while (performance.now() - started < 2_000) {
     for (const thread of threads) {
       const tracer = tracerOf(thread)
-      if (tracer !== 0) {
+      if (own.includes(tracer)) {
         signal(tracer, "SIGSTOP")
         return tracer
       }
@@ -134,7 +137,7 @@ describe.runIf(process.platform === "linux")("closing Chromium while its crash h
             const page = yield* Browser.newPage().pipe(Effect.provide(context), Scope.provide(scope))
             // A dump without a crash: the renderer waits for the handler, and the navigation never commits
             yield* page.goto("chrome://crashdump").pipe(Effect.ignore, Effect.forkIn(scope))
-            const handler = yield* Effect.promise(() => stopTracer(browser))
+            const handler = yield* Effect.promise(() => stopTracer(browser, started()))
             if (handler === undefined) return false
             const exiting = exitOf(browser, handler)
             yield* Scope.close(scope, Exit.void)
