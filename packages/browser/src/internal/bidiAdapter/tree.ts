@@ -135,9 +135,17 @@ const finishRestoration = (navigable: NavigableEntry) => {
   navigable.restoring = undefined
 }
 
-/** Removes a realm; one still pending, created and destroyed before its document committed, is never reported. */
-export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.CloseReason) =>
+/**
+ * Removes a realm; one still pending, created and destroyed before its document committed, is never reported. The
+ * dedicated workers it started, and theirs, end first, for its reason: they can't outlive it, and Firefox can send no
+ * `script.realmDestroyed` for one, as when a cross-site frame is removed, or its page goes to another site while the
+ * worker's script loads. One sent later finds no realm.
+ */
+export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.CloseReason): void =>
   Kit.removeRealm(state.buffer, realm, reason, (realm) => {
+    for (const worker of Array.from(state.realms.values())) {
+      if (worker.owner === realm) removeRealm(state, worker, reason)
+    }
     state.realms.delete(realm.bidi)
     state.realmsById.delete(realm.id)
     state.workerPages.delete(realm)

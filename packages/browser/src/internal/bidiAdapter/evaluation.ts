@@ -259,7 +259,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         if (
           document !== undefined && realm.world._tag === "Main" && document.hadMainRealm && regained(navigable, realm)
         ) {
-          // The same window under a new realm id: its document's realms, main and sandboxes, are gone
+          // The same window under a new realm id: its document's realms, main and sandboxes, are gone, but the
+          // dedicated workers it started still run, and are the new realm's
+          for (const worker of state.realms.values()) {
+            if (worker.owner !== undefined && document.realms.has(worker.owner)) worker.owner = realm
+          }
           for (const current of Array.from(document.realms)) {
             removeRealm(state, current, new L1Target.RealmDestroyed({}))
           }
@@ -322,7 +326,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Script.realmDestroyed, (params, { state }) => {
       const realm = state.realms.get(params.realm)
       // One created and destroyed before its document committed never reached the model. Firefox destroys a closing
-      // page's realms before its context, and they end with the page
+      // page's realms before its context, and they end with the page. It can leave out a dedicated worker's, which
+      // ends with its owner's (`removeRealm`), or send it after its owner's, when the worker has ended already
       if (realm !== undefined) {
         const closing = closingOf(state, realm)()
         removeRealm(state, realm, closing ?? new L1Target.RealmDestroyed({}))

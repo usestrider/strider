@@ -150,8 +150,8 @@ export interface DocumentEntry {
 export interface RealmEntry extends Kit.RealmNode {
   readonly bidi: Script.Realm
   readonly navigable: NavigableEntry | undefined
-  /** A dedicated worker's owner: the realm that started it. */
-  readonly owner?: RealmEntry | undefined
+  /** A dedicated worker's owner, which it ends with: the realm that started it, or its window's under a new id. */
+  owner?: RealmEntry | undefined
   readonly world: Adapter.World
   readonly origin: string
 }
