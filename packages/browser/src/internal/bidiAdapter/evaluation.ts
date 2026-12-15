@@ -338,7 +338,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const navigable = navigableOf(state, params.source.context)
       // BiDi's frames name no script. Firefox names code run by `eval` or `Function` by the script that ran it
       // (`https://example.com/ line 1 > eval`), which is not the code's own URL, and an evaluation's code by the
-      // name Strider gave it
+      // page's address
       const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames.map(ownUrl), 0)
       const location = Kit.topLocation(stackTrace)
       const origin: L1Target.EventOrigin = navigable !== undefined
@@ -616,6 +616,20 @@ const stackLimit = 128
 /** The frames of `settle`'s own in the stack of an Error made in a thenable's `then`, before Firefox's call of it. */
 const settleFrames = ["then", "settle/<", "settle"]
 
+/** Where `settle` reads `then`: its only frame in the stack of an Error made in a `then` getter. */
+const settleRead = (() => {
+  const before = settle.slice(0, settle.indexOf("this.then")).split("\n")
+  return { line: before.length, column: before.at(-1)!.length + 1 }
+})()
+
+/**
+ * What Firefox puts before the name of a frame an asynchronous call resumed from, as `async*` after an `await`,
+ * `promise callback*`, `setTimeout handler*`, or a Web IDL callback's name, such as `FrameRequestCallback*`. Only those
+ * are taken off, since a method's own name may hold a `*`.
+ */
+const asyncCause =
+  /^(?:async|promise callback|\w+ handler|VoidFunction|EventListener\.handleEvent|[A-Z]\w*(?:Callback|HandlerNonNull))\*/
+
 /**
  * Whether `frame` is Firefox's own call of `declaration`. Firefox runs `(declaration).apply(…)`, so the call is an
  * unnamed frame at `apply`: on the declaration's last line, two characters past its end, and one more on a first line,
@@ -633,25 +647,31 @@ const isCallOf = (frame: Kit.V8Frame | undefined, declaration: string): boolean 
  * (`async*fn@…`), without Firefox's call of the declaration, or of `settle` with `settle`'s own frames. Those are
  * outermost, so a stack as long as Firefox keeps may have lost them, and keeps every frame it has.
  */
-const ownFrames = (stack: string, declaration: string): ReadonlyArray<Kit.V8Frame> => {
+export const ownFrames = (stack: string, declaration: string): ReadonlyArray<Kit.V8Frame> => {
   const frames = stack.split("\n").flatMap((line): Array<Kit.V8Frame> => {
-    const found = /^(?:[^*@]*\*)?([^@]*)@(.*):(\d+):(\d+)$/.exec(line)
+    const { functionName, place } = Kit.frameParts(line.replace(asyncCause, ""))
+    const found = /^(.*):(\d+):(\d+)$/.exec(place)
     if (found === null) return []
-    const { url } = ownUrl({ url: found[2]! })
+    const { url } = ownUrl({ url: found[1]! })
     return [{
-      functionName: found[1]!,
+      functionName,
       url: url === "" ? Option.none() : Option.some(url),
-      line: Number(found[3]),
-      column: Number(found[4])
+      line: Number(found[2]),
+      column: Number(found[3])
     }]
   })
   if (frames.length >= stackLimit) return frames
   const last = frames.at(-1)
-  const own = settleFrames.length + 1
-  if (
-    isCallOf(last, settle) &&
-    settleFrames.every((name, index) => frames.at(index - own)?.functionName === name)
-  ) return frames.slice(0, -own)
+  if (isCallOf(last, settle)) {
+    const own = settleFrames.length + 1
+    if (settleFrames.every((name, index) => frames.at(index - own)?.functionName === name)) {
+      return frames.slice(0, -own)
+    }
+    const read = frames.at(-2)
+    if (read?.functionName === "settle" && read.line === settleRead.line && read.column === settleRead.column) {
+      return frames.slice(0, -2)
+    }
+  }
   return isCallOf(last, declaration) ? frames.slice(0, -1) : frames
 }
 

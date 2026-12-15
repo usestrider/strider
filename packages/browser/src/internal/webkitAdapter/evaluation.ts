@@ -353,13 +353,13 @@ const withStaged = <A, E, R>(
  * `@`, only when they are the stack's last two lines: after an `await` they are gone. Code run by
  * `Runtime.callFunctionOn` has no URL or position (`fn@`), and native code none either (`fn@[native code]`).
  */
-const ownFrames = (stack: string): ReadonlyArray<Kit.V8Frame> => {
+export const ownFrames = (stack: string): ReadonlyArray<Kit.V8Frame> => {
   const lines = stack.split("\n").filter((line) => line !== "")
   const own = lines.length >= 2 && lines.at(-2) === "run@" && lines.at(-1) === "@" ? lines.slice(0, -2) : lines
   return own.map((line) => {
-    const at = line.indexOf("@")
-    const functionName = at < 0 ? line : line.slice(0, at)
-    const place = /^(.*):(\d+):(\d+)$/.exec(at < 0 ? "" : line.slice(at + 1))
+    const parts = Kit.frameParts(line)
+    const { functionName } = parts
+    const place = /^(.*):(\d+):(\d+)$/.exec(parts.place)
     return place === null
       ? { functionName, url: Option.none() }
       : {
