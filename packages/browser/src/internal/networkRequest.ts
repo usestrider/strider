@@ -148,7 +148,7 @@ const requestUnavailableHints: Record<NetworkRequest.RequestUnavailable["why"], 
 
 /** `NetworkRequest.response`'s hints: it fails only while no response is known. */
 const responseWaitHints: Record<NetworkRequest.ResponseUnavailable["why"], string> = {
-  evicted: "Strider's bounded request index forgot this request before it had a response; acquire the wait sooner",
+  evicted: "Strider's bounded request index no longer retains this request; acquire the wait sooner",
   foreignTarget: otherOwner,
   released: "The scope that acquired the response closed; wait for it inside that scope",
   targetClosed: "The page or context closed, or the browser connection was lost, before the request had a response"
@@ -156,7 +156,7 @@ const responseWaitHints: Record<NetworkRequest.ResponseUnavailable["why"], strin
 
 /** `NetworkRequest.end`'s hints: it can fail after a response arrived, until the request ends. */
 const endWaitHints: Record<NetworkRequest.ResponseUnavailable["why"], string> = {
-  evicted: "Strider's bounded request index forgot this request before it ended; acquire the wait sooner",
+  evicted: "Strider's bounded request index no longer retains this request; acquire the wait sooner",
   foreignTarget: otherOwner,
   released: "The scope that acquired the end closed; wait for it inside that scope",
   targetClosed: "The page or context closed, or the browser connection was lost, before the request ended"
