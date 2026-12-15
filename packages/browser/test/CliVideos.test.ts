@@ -172,6 +172,33 @@ describe("CLI video recordings", () => {
       assert.strictEqual(main.state.finished, 1)
     })))
 
+  it.effect("reports an uncollected failure after a released tab is taken and recorded again", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const videos = Videos.make(yield* Effect.scope)
+      const tab = makePage("1")
+      const finalizer = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>()
+      yield* videos.start({
+        name: "original",
+        page: tab.page,
+        path: "/first.webm",
+        record: Effect.as(
+          tab.record("/first.webm"),
+          Effect.gen(function*() {
+            yield* Deferred.succeed(finalizer, yield* Effect.fiber)
+            return yield* Effect.fail("writer failed")
+          })
+        )
+      })
+      yield* videos.ended(tab.id)
+      yield* Fiber.await(yield* Deferred.await(finalizer))
+      yield* videos.start({ name: "retaken", page: tab.page, path: "/next.webm", record: tab.record("/next.webm") })
+      yield* videos.stop("retaken", tab.id)
+      yield* videos.finish
+      assert.deepStrictEqual(videos.finished.map((file) => [file.name, file.path, file.exit._tag]), [
+        ["original", "/first.webm", "Failure"]
+      ])
+    })))
+
   it.effect("finishes every file as the session ends, and starts no more", () =>
     Effect.scoped(Effect.gen(function*() {
       const videos = Videos.make(yield* Effect.scope)

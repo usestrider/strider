@@ -15,6 +15,7 @@ import { WebKit } from "@usestrider/browser/webkit"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as Scope from "effect/Scope"
 import { execFile, spawn } from "node:child_process"
@@ -1593,9 +1594,18 @@ describe("strider", () => {
         const pending = yield* native.run("-p", "main", "video", "start", "--path", blocked)
         assert.strictEqual(pending.code, 0, pending.err)
         fs.mkdirSync(blocked)
+
+        // The temporary file's directory name may span multiple lines in a write failure.
+        const second = path.join(path.dirname(blocked), "take\n2", "film.webm")
+        const opened = yield* native.run("page", "new", "--name", "second", "about:blank")
+        assert.strictEqual(opened.code, 0, opened.err)
+        const another = yield* native.run("-p", "second", "video", "start", "--path", second)
+        assert.strictEqual(another.code, 0, another.err)
+        fs.mkdirSync(second)
         const shutdown = yield* native.run("stop")
         assert.notStrictEqual(shutdown.code, 0, shutdown.err)
         assert.include(shutdown.err, blocked)
+        assert.include(shutdown.err, second)
         assert.notInclude(shutdown.err, "stays at")
         assert.isFalse(fs.existsSync(path.dirname(blocked)))
       }))
@@ -2608,7 +2618,21 @@ describe("strider", () => {
       Effect.gen(function*() {
         const served = yield* site
         const env = environment()
-        const run = (...args: ReadonlyArray<string>) => strider(env, ...args)
+        const output = path.join(env.XDG_RUNTIME_DIR, "video")
+        const barrier = path.join(env.XDG_RUNTIME_DIR, "lookup.sock")
+        const entered = yield* Deferred.make<net.Socket>()
+        const server = net.createServer((socket) => Deferred.doneUnsafe(entered, Exit.succeed(socket)))
+        yield* Effect.acquireRelease(
+          Effect.callback<void>((resume) => void server.listen(barrier, () => resume(Effect.void))),
+          () => Effect.sync(() => server.close())
+        )
+        const run = (...args: ReadonlyArray<string>) =>
+          strider({
+            ...env,
+            STRIDER_VIDEO_DIRECTORY: output,
+            STRIDER_VIDEO_BARRIER: barrier,
+            NODE_OPTIONS: `--import=${path.join(fixtures, "video-directory-barrier.mjs")}`
+          }, ...args)
         const tab = `${served.origin}/fixture?html=${encodeURIComponent("<title>remote</title>")}`
         const { endpoint } = yield* startMiniBrowser(tab)
         const before = yield* inspectorTargetIds(endpoint, "stock WebKit")
@@ -2632,6 +2656,24 @@ describe("strider", () => {
           const recorded = yield* run("-s", "remote", "-p", "own", "--json", "video", "stop")
           assert.strictEqual(recorded.code, 0, recorded.err)
           assertWebM(JSON.parse(recorded.out).files[0])
+          // A second start has found the tab, but hasn't reserved its output when release lands.
+          const retaken = yield* run("-s", "remote", "control", id, "--name", "own")
+          assert.strictEqual(retaken.code, 0, retaken.err)
+          const file = path.join(output, "early.webm")
+          const starting = yield* run("-s", "remote", "-p", "own", "video", "start", "--path", file).pipe(
+            Effect.forkChild
+          )
+          const waiting = yield* Deferred.await(entered).pipe(Effect.timeout("5 seconds"))
+          try {
+            const released = yield* run("-s", "remote", "-p", "own", "release")
+            assert.strictEqual(released.code, 0, released.err)
+          } finally {
+            waiting.end()
+          }
+          const refused = yield* Fiber.join(starting)
+          assert.isFalse(fs.existsSync(file))
+          assert.strictEqual(refused.code, 16, refused.err)
+          assert.include(refused.err, "PageNotFound")
           assert.include((yield* run("-s", "remote", "tabs")).out, tab)
           assert.includeMembers(
             yield* inspectorTargetIds(endpoint, "stock WebKit"),
