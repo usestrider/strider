@@ -19,6 +19,7 @@ import { contents } from "./contents.ts"
 import { deadlines } from "./deadlines.ts"
 import { declarations } from "./declarations.ts"
 import { events } from "./events.ts"
+import { initialDocument } from "./initialDocument.ts"
 import { interaction } from "./interaction.ts"
 import { modules } from "./modules.ts"
 import { pendingNavigation } from "./pendingNavigation.ts"
@@ -98,5 +99,6 @@ responseSecurityCases("Firefox", backend)
 serviceWorkers("Firefox", backend)
 serviceWorkerBlocking("Firefox", backend)
 baseUrl("Firefox", backend)
+initialDocument("Firefox", backend)
 childFrames("Firefox", backend)
 pendingNavigation("Firefox", backend)
