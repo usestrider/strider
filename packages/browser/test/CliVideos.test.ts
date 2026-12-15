@@ -129,6 +129,31 @@ describe("CLI video recordings", () => {
       })))
   }
 
+  it.effect("ends the session without waiting forever for, or reporting, a recording that fails to start", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const videos = Videos.make(yield* Effect.scope)
+      const main = makePage("1")
+      const acquired = yield* Deferred.make<void>()
+      const resume = yield* Deferred.make<void>()
+      const starting = yield* videos.start({
+        name: "main",
+        page: main.page,
+        path: "/a.webm",
+        record: Effect.tap(main.record("/a.webm"), () =>
+          Deferred.succeed(acquired, undefined).pipe(
+            Effect.andThen(Deferred.await(resume)),
+            Effect.andThen(Effect.fail("unsupported"))
+          ))
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(acquired)
+      const ending = yield* Effect.forkChild(videos.finish, { startImmediately: true })
+      yield* Deferred.succeed(resume, undefined)
+      yield* Fiber.join(ending)
+      assert.strictEqual((yield* Fiber.await(starting))._tag, "Failure")
+      assert.strictEqual(main.state.open, 0)
+      assert.isEmpty(videos.finished)
+    })))
+
   it.effect("keeps finishing a file whose stop is interrupted", () =>
     Effect.scoped(Effect.gen(function*() {
       const videos = Videos.make(yield* Effect.scope)

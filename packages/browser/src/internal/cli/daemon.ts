@@ -134,6 +134,8 @@ interface Daemon {
   /** The ffmpeg that writes videos on Chromium and WebKit. */
   readonly ffmpeg: string | undefined
   readonly videos: Videos.Videos
+  /** The session's directory with its symbolic links resolved, as a video's path is. */
+  readonly realDir: string
   readonly paths: ReturnType<typeof Session.paths>
   readonly browser: ExportTest.Browser
   readonly secretVariables: Readonly<Record<string, string>>
@@ -443,7 +445,7 @@ export const commands = (getDaemon: () => Daemon) => {
           tool("screenshot", { page }, (outcome) =>
             Effect.gen(function*() {
               const fs = yield* FileSystem.FileSystem
-              const file = `${getDaemon().paths.artifacts}/${page}-${++getDaemon().shots}.png`
+              const file = `${getDaemon().paths.artifacts}/${artifactName(page, ++getDaemon().shots, "png")}`
               const bytes = Encoding.decode(outcome.data)
               if (bytes._tag === "Success") yield* Effect.orDie(fs.writeFile(file, bytes.success))
               return { text: `screenshot of ${page}`, files: [file] }
@@ -955,7 +957,7 @@ ${expressionSource}
         )
       }, ({ path }) => videoCommand("recording", (page) => startVideo(getDaemon(), page, path))).pipe(
         Command.withDescription(
-          "Record the page to a WebM file until video stop, the page closing, or the session stopping; Chromium and WebKit need start --ffmpeg"
+          "Record the page to a WebM file until video stop, release, the page closing, or the session stopping; in Firefox, a page that closes first leaves no video. Chromium and WebKit need start --ffmpeg"
         )
       ),
       Command.make("stop", {}, () =>
@@ -971,19 +973,38 @@ ${expressionSource}
     { keep: Flag.Boolean("keep").pipe(Flag.withDefault(false)) },
     ({ keep }) =>
       Effect.gen(function*() {
-        const retained = yield* getDaemon().stop(keep, yield* CurrentRequest)
-        yield* Console.log(
-          retained
-            ? `stopping ${getDaemon().name}; its directory stays at ${getDaemon().paths.dir}`
-            : `stopping ${getDaemon().name}`
-        )
+        const daemon = getDaemon()
+        const fs = yield* FileSystem.FileSystem
+        const stopped = yield* Effect.result(daemon.stop(keep, yield* CurrentRequest))
+        if (Result.isSuccess(stopped)) {
+          yield* Console.log(
+            stopped.success
+              ? `stopping ${daemon.name}; its directory stays at ${daemon.paths.dir}`
+              : `stopping ${daemon.name}`
+          )
+        }
+        const failures = Result.isFailure(stopped) ? [stopped.failure.message] : []
         // What the stop finished, or a closed page left: a file in the session's directory went with it
-        for (const { exit, name, path } of getDaemon().videos.finished) {
+        for (const { exit, name, path } of daemon.videos.finished) {
+          const deleted = path.startsWith(`${daemon.realDir}/`) && (Result.isSuccess(stopped)
+            ? !stopped.success
+            : !(yield* fs.exists(path).pipe(Effect.orElseSucceed(() => false))))
           if (Exit.isFailure(exit)) {
-            yield* Console.error(`the video of ${name} failed: ${failedWith(Cause.squash(exit.cause)).message}`)
-          } else if (retained || !path.startsWith(`${getDaemon().paths.dir}/`)) {
-            yield* Console.log(`recorded ${name}\n  ${path}`)
-          } else yield* Console.error(`the video of ${name} was deleted with the session's directory`)
+            const { message } = failedWith(Cause.squash(exit.cause))
+            // The library says where an unmoved recording stays, which is beside its path, deleted too
+            const why = deleted ? message.replace(/The recording stays at .*?: (?=it couldn't be moved)/, "") : message
+            failures.push(`the video of ${name} failed: ${why}`)
+          } else if (deleted) {
+            yield* Console.error(`the video of ${name} was deleted with the session's directory`)
+          } else yield* Console.log(`recorded ${name}\n  ${path}`)
+        }
+        if (failures.length > 0) {
+          return yield* Effect.fail(
+            new CommandFailed({
+              error: Result.isFailure(stopped) ? stopped.failure.error : "VideoFailed",
+              message: failures.join("\n")
+            })
+          )
         }
       })
   )
@@ -1036,18 +1057,31 @@ const resolvePath = Effect.fnUntraced(function*(path: string) {
   return paths.resolve(cwd, path)
 })
 
+/** A file of a page's in the session's artifacts: the page's name is any text, so what a file's name can't be is replaced. */
+export const artifactName = (page: string, count: number, extension: string): string =>
+  // A file's name has at most 255 bytes, and a character at most 4
+  `${[...page.replace(/[/\\\p{Cc}]/gu, "-")].slice(0, 50).join("")}-${count}.${extension}`
+
 /**
  * Starts recording a page, to the file given or a new one in the session's artifacts, and gives its path. Not a step
  * of an exported test, which a video changes nothing in.
  */
 const startVideo = Effect.fnUntraced(function*(daemon: Daemon, name: string, given: Option.Option<string>) {
-  const found = (yield* daemon.session.pages).find((each) => each.name === name)
-  if (found === undefined) {
-    const others = (yield* daemon.session.pages).map((each) => each.name).join(", ") || "none"
-    return yield* Effect.fail(
-      new CommandFailed({ error: "PageNotFound", message: `No page named ${name}; the pages are ${others}` })
+  const lookup = Effect.flatMap(daemon.session.pages, (pages) => {
+    const found = pages.find((each) => each.name === name)
+    return found !== undefined ? Effect.succeed(found) : Effect.fail(
+      new CommandFailed({
+        error: "PageNotFound",
+        message: `No page named ${name}; the pages are ${pages.map((each) => each.name).join(", ") || "none"}`
+      })
     )
-  }
+  })
+  const found = yield* lookup
+  // Read again once the recording is listed: a release before that found nothing to end, and one after ends it
+  const held = Effect.flatMap(
+    daemon.session.pages,
+    (pages) => pages.some((each) => each.page.id === found.page.id) ? Effect.void : lookup
+  )
   if (!daemon.videoAllowed) {
     return yield* Effect.fail(
       new CommandFailed({
@@ -1056,19 +1090,20 @@ const startVideo = Effect.fnUntraced(function*(daemon: Daemon, name: string, giv
       })
     )
   }
-  const path = Option.isSome(given)
-    ? yield* resolvePath(given.value)
-    : `${daemon.paths.artifacts}/${name}-${++daemon.shots}.webm`
   const fs = yield* FileSystem.FileSystem
-  if (Option.isSome(given)) {
-    const paths = yield* Path.Path
-    yield* fs.makeDirectory(paths.dirname(path), { recursive: true }).pipe(Effect.mapError(failedWith))
-  }
+  const paths = yield* Path.Path
+  const asked = Option.isSome(given)
+    ? yield* resolvePath(given.value)
+    : paths.join(daemon.paths.artifacts, artifactName(name, ++daemon.shots, "webm"))
+  const directory = paths.dirname(asked)
+  if (Option.isSome(given)) yield* fs.makeDirectory(directory, { recursive: true }).pipe(Effect.mapError(failedWith))
+  // The file is replaced by its name, so its directory alone is resolved, not a link that is at the path
+  const path = paths.join(yield* fs.realPath(directory).pipe(Effect.mapError(failedWith)), paths.basename(asked))
   yield* daemon.videos.start({
     name,
     page: found.page,
     path,
-    record: Effect.map(found.page.capability(Capability.Video, { path }), (recording) =>
+    record: Effect.map(held.pipe(Effect.andThen(found.page.capability(Capability.Video, { path }))), (recording) =>
       // Firefox writes nothing to the file of a page that closes while it's recorded, and answers with its path
       Effect.tap(recording.file, (file) =>
         Effect.flatMap(fs.stat(file), (info) =>
@@ -2083,6 +2118,7 @@ const serve = Effect.fnUntraced(
     }
     // The session's own profile directory, made here: a launcher uses a directory it is given as it is
     if (Option.isNone(flags.userDataDir)) yield* fs.makeDirectory(paths.profile).pipe(Effect.mapError(failedWith))
+    const realDir = yield* fs.realPath(paths.dir).pipe(Effect.mapError(failedWith))
     const userDataDir = Option.getOrElse(flags.userDataDir, () => paths.profile)
     const forkState = Option.isSome(forkOf) && Option.isNone(stateFile) && Option.isSome(initial)
       ? yield* Schema.encodeEffect(StorageState.Json)(initial.value).pipe(Effect.orDie)
@@ -2153,6 +2189,7 @@ const serve = Effect.fnUntraced(
       videoAllowed: flags.capture !== "strict" || flags.allowVideo,
       ffmpeg,
       videos: Videos.make(scope),
+      realDir,
       viewport,
       viewports: new Map(),
       paths,

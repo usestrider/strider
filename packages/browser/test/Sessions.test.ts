@@ -1332,6 +1332,16 @@ describe("strider export test's recorder", () => {
   })
 })
 
+describe("CLI artifact names", () => {
+  it("keeps every page name in one file of the artifacts directory", () => {
+    assert.strictEqual(Daemon.artifactName("shop", 1, "png"), "shop-1.png")
+    assert.strictEqual(Daemon.artifactName("checkout/receipt", 2, "webm"), "checkout-receipt-2.webm")
+    assert.strictEqual(Daemon.artifactName("../..\\a\0b", 3, "webm"), "..-..-a-b-3.webm")
+    assert.strictEqual(Daemon.artifactName("..", 4, "webm"), "..-4.webm")
+    assert.isAtMost(Buffer.byteLength(Daemon.artifactName("🎬".repeat(300), 12345, "webm")), 255)
+  })
+})
+
 describe("CLI viewport overrides", () => {
   it.effect("releases replaced scopes and preserves the last override on capability failure", () =>
     Effect.gen(function*() {

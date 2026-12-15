@@ -18,10 +18,12 @@ export class VideoRefused extends Data.TaggedError("InvalidInput")<{ readonly me
 interface Recording {
   /** Its page's name, as the session last gave it. */
   name: string
+  /** The file, by its directory's real path, so each file has one spelling. */
   readonly path: string
   readonly scope: Scope.Closeable
   /** The finished file's path, to run once the scope has closed; none while the recording is starting. */
   file: Effect.Effect<string, unknown> | undefined
+  /** Whether it was asked to end, which one still starting does once it has started. */
   ending: boolean
   readonly done: Deferred.Deferred<string, unknown>
 }
@@ -38,6 +40,7 @@ export interface Videos {
   readonly start: <E>(options: {
     readonly name: string
     readonly page: { readonly id: string; readonly closed: Effect.Effect<unknown> }
+    /** The file's one spelling: its directory's real path, and its name. */
     readonly path: string
     readonly record: Effect.Effect<Effect.Effect<string, unknown>, E, Scope.Scope>
   }) => Effect.Effect<void, E | VideoRefused>
@@ -60,19 +63,24 @@ export const make = (owner: Scope.Scope): Videos => {
   let stopping = false
   const refuse = (message: string) => Effect.fail(new VideoRefused({ message }))
 
+  /** Closes a recording that has started and gets its file, apart from what asked. */
+  const settle = (recording: Recording, file: Effect.Effect<string, unknown>) =>
+    Scope.close(recording.scope, Exit.void).pipe(
+      Effect.andThen(file),
+      Effect.exit,
+      Effect.flatMap((exit) => Deferred.done(recording.done, exit)),
+      Operation.detached,
+      Effect.forkIn(owner),
+      Effect.asVoid
+    )
+
   /** Ends a recording, unless it's ending already, without waiting for its file. */
-  const end = (recording: Recording, file: Effect.Effect<string, unknown>) =>
+  const end = (recording: Recording) =>
     Effect.suspend(() => {
       if (recording.ending) return Effect.void
       recording.ending = true
-      return Scope.close(recording.scope, Exit.void).pipe(
-        Effect.andThen(file),
-        Effect.exit,
-        Effect.flatMap((exit) => Deferred.done(recording.done, exit)),
-        Operation.detached,
-        Effect.forkIn(owner),
-        Effect.asVoid
-      )
+      // One still starting is settled by its start
+      return recording.file === undefined ? Effect.void : settle(recording, recording.file)
     }).pipe(Effect.uninterruptible)
 
   return {
@@ -106,14 +114,15 @@ export const make = (owner: Scope.Scope): Videos => {
           const file = yield* record.pipe(
             Scope.provide(scope),
             restore,
-            Effect.onError(() => {
+            Effect.onError((cause) => {
               recordings.delete(page.id)
-              return Scope.close(scope, Exit.void)
+              return Effect.andThen(Scope.close(scope, Exit.void), Deferred.failCause(recording.done, cause))
             })
           )
           recording.file = file
+          if (recording.ending) return yield* settle(recording, file)
           yield* page.closed.pipe(
-            Effect.andThen(end(recording, file)),
+            Effect.andThen(end(recording)),
             Operation.detached,
             Effect.interruptible,
             Effect.forkIn(scope)
@@ -129,8 +138,10 @@ export const make = (owner: Scope.Scope): Videos => {
       if (id === undefined || recording === undefined) {
         return yield* refuse(`${name} isn't being recorded; strider video start records it`)
       }
-      if (recording.file === undefined) return yield* refuse(`The video of ${name} is still starting`)
-      yield* end(recording, recording.file)
+      if (recording.file === undefined && !recording.ending) {
+        return yield* refuse(`The video of ${name} is still starting`)
+      }
+      yield* end(recording)
       const exit = yield* Effect.exit(Deferred.await(recording.done))
       if (Deferred.isDoneUnsafe(recording.done) && recordings.get(id) === recording) recordings.delete(id)
       return yield* exit
@@ -138,7 +149,7 @@ export const make = (owner: Scope.Scope): Videos => {
     ended: (page) =>
       Effect.suspend(() => {
         const recording = recordings.get(page)
-        return recording?.file === undefined ? Effect.void : end(recording, recording.file)
+        return recording === undefined ? Effect.void : end(recording)
       }),
     renamed: (page, name) => {
       const recording = recordings.get(page)
@@ -147,13 +158,11 @@ export const make = (owner: Scope.Scope): Videos => {
     finish: Effect.gen(function*() {
       stopping = true
       const all = [...recordings.values()]
-      // One still starting has no file yet, and the session's scope ends it
-      yield* Effect.forEach(all, (each) => each.file === undefined ? Effect.void : end(each, each.file), {
-        discard: true
-      })
+      yield* Effect.forEach(all, end, { discard: true })
       for (const each of all) {
-        if (each.file === undefined) continue
-        finished.push({ name: each.name, path: each.path, exit: yield* Effect.exit(Deferred.await(each.done)) })
+        const exit = yield* Effect.exit(Deferred.await(each.done))
+        // One that failed to start recorded nothing, and its own command says why
+        if (each.file !== undefined) finished.push({ name: each.name, path: each.path, exit })
       }
     }),
     finished

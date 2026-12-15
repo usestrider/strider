@@ -909,6 +909,9 @@ describe("strider", () => {
             const finished = yield* session("-p", label, "--json", "video", "stop")
             assert.strictEqual(finished.code, 0, finished.err)
             assert.strictEqual(path.dirname(JSON.parse(finished.out).files[0]), path.join(directory, "artifacts"))
+            const shot = yield* session("-p", label, "--json", "screenshot")
+            assert.strictEqual(shot.code, 0, shot.err)
+            assert.isTrue(fs.existsSync(JSON.parse(shot.out).files[0]))
           } finally {
             yield* session("stop")
           }
@@ -1593,6 +1596,7 @@ describe("strider", () => {
         const shutdown = yield* native.run("stop")
         assert.notStrictEqual(shutdown.code, 0, shutdown.err)
         assert.include(shutdown.err, blocked)
+        assert.notInclude(shutdown.err, "stays at")
         assert.isFalse(fs.existsSync(path.dirname(blocked)))
       }))
     }), timeout)
