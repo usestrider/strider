@@ -37,6 +37,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const previous = request.finished
         request.finished = Deferred.makeUnsafe()
         request.terminalRedirect = false
+        request.fromCache = false
         request.headerBytes = Sizes.noHeaders
         request.fulfilled = false
         request.redirects = params.redirectCount
@@ -77,6 +78,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           finished: Deferred.makeUnsafe(),
           terminalRedirect: false,
           fulfilled: false,
+          fromCache: false,
           headerBytes: Sizes.noHeaders,
           bodySizes: []
         }
@@ -139,6 +141,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       request.terminalRedirect = [301, 302, 303, 307, 308].includes(params.response.status) &&
         headersOf(params.response.headers)["location"] === undefined
       if (request.navigation !== undefined) request.navigation.status = params.response.status
+      request.fromCache = params.response.fromCache
       const response = new NetworkResponse.NetworkResponse({
         hop: request.hop,
         url: Urls.reportedSent(params.response.url),
@@ -285,6 +288,13 @@ const notCollected = (error: Parameters<typeof Kit.protocolError>[0]) =>
     )
     : Kit.protocolError(error)
 
+// Firefox keeps no data for a response it serves from its cache, though a collector covers it
+const notKept = () =>
+  Kit.unsupported(
+    "network.responseBody.fromCache",
+    "Firefox keeps no body for a response served from its cache"
+  )
+
 const terminalRedirect = () =>
   Kit.unsupported(
     "network.responseBody.terminalRedirect",
@@ -305,7 +315,7 @@ export const responseBody = Effect.fnUntraced(function*(state: State, hop: Netwo
   }
   if (request.terminalRedirect) return yield* Effect.fail(terminalRedirect())
   const result = yield* state.send(Network.getData({ dataType: "response", request: request.bidi })).pipe(
-    Effect.mapError(notCollected),
+    Effect.mapError((error) => request.fromCache && error.reason._tag === "Rejected" ? notKept() : notCollected(error)),
     Effect.result
   )
   // The native request id is reused: a successor can arrive while getData is in flight.

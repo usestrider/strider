@@ -177,6 +177,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const document = state.frames.get(params.frame.id)?.document
       if (document === undefined) return
       document.generation++
+      // `document.open()` starts the document loading again, and it reports its lifecycle anew
+      document.readiness = undefined
       state.buffer.emit({ _tag: "DocumentOpened", document: document.id, generation: document.generation })
     })
     .on(Page.lifecycleEvent, (params, { state }) => {
@@ -189,11 +191,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.documentsByLoader.set(params.loaderId, document)
       }
       if (document.loaderId !== params.loaderId) return
-      if (params.name === "DOMContentLoaded") {
-        state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness: "interactive" })
-      } else if (params.name === "load") {
-        state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness: "complete" })
-      }
+      const readiness = params.name === "DOMContentLoaded"
+        ? "interactive"
+        : params.name === "load"
+        ? "complete"
+        : undefined
+      // `Page.setLifecycleEventsEnabled` replays the events a document already had, so a resync reports a loaded
+      // document's `DOMContentLoaded` again: a fact that doesn't move the document forward is dropped
+      if (readiness === undefined || document.readiness === "complete" || document.readiness === readiness) return
+      document.readiness = readiness
+      state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness })
     })
 
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────

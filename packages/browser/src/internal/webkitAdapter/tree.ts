@@ -47,6 +47,21 @@ export const endNavigation = (
     if (state.navigations.get(navigation.loaderId) === navigation) state.navigations.delete(navigation.loaderId)
   })
 
+/**
+ * Ends a page's dedicated workers, with those they started, as its main document is replaced. WebKit can omit
+ * `Worker.workerTerminated` then, and doesn't say which frame started a worker, so all of them end with the main
+ * document. The wire ends their sessions at the same commit (`webkitWire.ts`), but a session's end waits for the
+ * worker's gate, which can outlast the commit, so the model doesn't wait for it: once a worker is dropped from
+ * `state.workers`, its session's end, and the events held for its gate, find no worker and do nothing.
+ */
+const endWorkers = (state: State, page: PageEntry, reason: L1Target.CloseReason) => {
+  for (const [session, worker] of Array.from(state.workers)) {
+    if (worker.target.page !== page) continue
+    state.workers.delete(session)
+    if (worker.realm !== undefined) removeRealm(state, worker.realm, reason)
+  }
+}
+
 const dropDocument = (state: State, document: DocumentEntry, reason: L1Target.CloseReason) => {
   for (const realm of Array.from(document.realms)) removeRealm(state, realm, reason)
   state.documents.delete(document.id)
@@ -132,6 +147,7 @@ export const commit = (
     removeFrame(state, child, new L1Target.FrameDetached({}), "webkit: the parent's document was replaced")
   }
   const old = frame.document
+  if (old !== undefined && frame.parent === undefined) endWorkers(state, frame.page, new L1Target.RealmDestroyed({}))
   const document: DocumentEntry = {
     id: state.ids.document(),
     frame,

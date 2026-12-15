@@ -22,6 +22,7 @@ import * as Reason from "../Reason.ts"
 import * as Target from "../Target.ts"
 import { AdapterError, now } from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
+import type * as Observations from "./observations.ts"
 import * as ProtocolClient from "./protocolClient.ts"
 import * as Recorders from "./recorders.ts"
 import * as Spans from "./spans.ts"
@@ -343,8 +344,19 @@ export class Record implements Operation.Operation {
     return BrowserClock.millisLeft(this.clock, this.budget.at)
   }
 
-  /** Adds an observation to the history, unless it repeats the one before it. */
-  observe(value: unknown): void {
+  /**
+   * Adds one of Strider's own observations to the history, unless it repeats the one before it. A `Timeout`'s
+   * message names only these kinds.
+   */
+  observe(value: Observations.Observation): void {
+    appendObservation(this.history, value)
+  }
+
+  /**
+   * Adds a value the operation watched, of any type, to the history, unless it repeats the one before it. A
+   * `Timeout`'s message names it only when its `_tag` is one of the kinds `observe` takes, and never shows its fields.
+   */
+  observeValue(value: unknown): void {
     appendObservation(this.history, value)
   }
 

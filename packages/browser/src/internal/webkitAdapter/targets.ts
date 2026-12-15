@@ -280,7 +280,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       state.control.sync(session, workerGate(state, worker))
     })
     .on(Worker.workerTerminated, () => {
-      // The worker's session ends with it, and its end carries everything
+      // The worker's session ends with it, and its end carries everything. WebKit can omit this event when the
+      // page's main document is replaced, so that commit ends the page's workers too (`commit`, in `tree.ts`)
     })
 
 // ── The gate ──────────────────────────────────────────────────────────────────────────────────────────────
