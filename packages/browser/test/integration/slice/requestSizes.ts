@@ -393,7 +393,7 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
             const other = yield* off.newPage
             const page = yield* on.newPage
             for (const current of [other, page]) {
-              yield* current.goto(served.origin)
+              yield* current.goto(served.origin, { waitUntil: "load" })
               const load = () =>
                 current.evaluateInMainWorld(async () => {
                   await new Promise<void>((resolve, reject) => {

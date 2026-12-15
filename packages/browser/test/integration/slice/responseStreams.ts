@@ -359,8 +359,10 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
                 document.body.append(frame)
               }, `${child}/initial`)
               yield* initial
+              // A third site on loopback: Chromium resolves `*.localhost` itself, and macOS answers on no 127/8 address
+              // but 127.0.0.1
               const final = destination === "other site"
-                ? `${served.origin.replace("127.0.0.1", "127.0.0.2")}/final`
+                ? `${served.origin.replace("127.0.0.1", "other.localhost")}/final`
                 : `${served.origin}/final`
               const next = yield* NetworkResponse.next(page, { url: final, body: (m) => m.text })
               yield* page.evaluateInMainWorld((url) => {
