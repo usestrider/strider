@@ -258,7 +258,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
           }))
         }), timeout)
 
-      it.effect("fails a guarded fill when a selection change blocks the text and closes its popup", () =>
+      it.effect("fails a guarded fill when clearing the selection closes its popup", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture((origin) =>
             opener(
@@ -283,6 +283,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
             const popup = yield* openPopup(page)
             const result = yield* popup.locator("body").fill("After").pipe(Effect.result)
             const reason = yield* popup.closed
+            assert.deepInclude(reason, { _tag: "PageClosed", by: "script" })
             yield* page.pipe(Expect.toHaveTitle("selection cleared"))
             assert.strictEqual(result._tag, "Failure")
             if (result._tag === "Failure") {
