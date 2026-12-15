@@ -447,7 +447,9 @@ describe("BidiAdapter state", () => {
         startWorker(handlers, state, "nested", "outer")
         // Its owner is a realm the adapter never heard of
         startWorker(handlers, state, "stranger", "unknown")
-        const [outer, nested, stranger] = ["outer", "nested", "stranger"].map((id) => state.realms.get(id)!)
+        const outer = state.realms.get("outer")!
+        const nested = state.realms.get("nested")!
+        const stranger = state.realms.get("stranger")!
         if (ending === "realm is destroyed") {
           handlers.apply("script.realmDestroyed", { realm: realm.bidi }, { state })
         } else {
