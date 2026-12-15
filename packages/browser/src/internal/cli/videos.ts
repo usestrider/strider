@@ -16,6 +16,8 @@ import * as Operation from "../operation.ts"
 export class VideoRefused extends Data.TaggedError("InvalidInput")<{ readonly message: string }> {}
 
 interface Recording {
+  /** Its page's id. */
+  readonly page: string
   /** Its page's name, as the session last gave it. */
   name: string
   /** The file, by its directory's real path, so each file has one spelling. */
@@ -25,6 +27,8 @@ interface Recording {
   file: Effect.Effect<string, unknown> | undefined
   /** Whether it was asked to end, which one still starting does once it has started. */
   ending: boolean
+  /** Whether its file is finished and in place. */
+  written: boolean
   readonly done: Deferred.Deferred<string, unknown>
 }
 
@@ -58,7 +62,11 @@ export interface Videos {
 
 /** The recordings of a session whose scope is `owner`. */
 export const make = (owner: Scope.Scope): Videos => {
-  const recordings = new Map<string, Recording>()
+  // Every recording whose file no one has asked for yet, in the order they started: a page recorded again keeps the
+  // result of the one before, and only its last can still be going on
+  const recordings = new Set<Recording>()
+  const last = (is: (recording: Recording) => boolean) => [...recordings].findLast(is)
+  const ofPage = (page: string) => last((each) => each.page === page)
   const finished: Array<Finished> = []
   let stopping = false
   const refuse = (message: string) => Effect.fail(new VideoRefused({ message }))
@@ -68,7 +76,14 @@ export const make = (owner: Scope.Scope): Videos => {
     Scope.close(recording.scope, Exit.void).pipe(
       Effect.andThen(file),
       Effect.exit,
-      Effect.flatMap((exit) => Deferred.done(recording.done, exit)),
+      Effect.flatMap((exit) => {
+        // A file this one replaced is no longer there to report; a failure still is
+        for (const each of Exit.isSuccess(exit) ? recordings : []) {
+          if (each !== recording && each.path === recording.path && each.written) recordings.delete(each)
+        }
+        recording.written = Exit.isSuccess(exit)
+        return Deferred.done(recording.done, exit)
+      }),
       Operation.detached,
       Effect.forkIn(owner),
       Effect.asVoid
@@ -88,7 +103,7 @@ export const make = (owner: Scope.Scope): Videos => {
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function*() {
           if (stopping) return yield* refuse("The session is stopping, so it records no more")
-          const current = recordings.get(page.id)
+          const current = ofPage(page.id)
           if (current !== undefined && !(current.ending && Deferred.isDoneUnsafe(current.done))) {
             return yield* refuse(
               current.ending
@@ -96,26 +111,28 @@ export const make = (owner: Scope.Scope): Videos => {
                 : `${name} is already being recorded to ${current.path}; strider video stop finishes it`
             )
           }
-          const other = [...recordings.values()].find((each) => each.path === path && !Deferred.isDoneUnsafe(each.done))
+          const other = last((each) => each.path === path && !Deferred.isDoneUnsafe(each.done))
           if (other !== undefined) {
             return yield* refuse(`${other.name} is being recorded to ${path}; give another --path`)
           }
           // Held from here, so a second start, at once, finds it
           const scope = yield* Scope.fork(owner)
           const recording: Recording = {
+            page: page.id,
             name,
             path,
             scope,
             file: undefined,
             ending: false,
+            written: false,
             done: Deferred.makeUnsafe()
           }
-          recordings.set(page.id, recording)
+          recordings.add(recording)
           const file = yield* record.pipe(
             Scope.provide(scope),
             restore,
             Effect.onError((cause) => {
-              recordings.delete(page.id)
+              recordings.delete(recording)
               return Effect.andThen(Scope.close(scope, Exit.void), Deferred.failCause(recording.done, cause))
             })
           )
@@ -130,12 +147,10 @@ export const make = (owner: Scope.Scope): Videos => {
         })
       ),
     stop: Effect.fnUntraced(function*(name, page) {
-      const open = page === undefined ? undefined : recordings.get(page)
       // A page that closed has no id to ask by, and its name may be another page's by now
-      const [id, recording] = open !== undefined && page !== undefined
-        ? [page, open]
-        : [...recordings].find(([, each]) => each.name === name && (each.ending || page === undefined)) ?? []
-      if (id === undefined || recording === undefined) {
+      const recording = (page === undefined ? undefined : ofPage(page)) ??
+        last((each) => each.name === name && (each.ending || page === undefined))
+      if (recording === undefined) {
         return yield* refuse(`${name} isn't being recorded; strider video start records it`)
       }
       if (recording.file === undefined && !recording.ending) {
@@ -143,26 +158,27 @@ export const make = (owner: Scope.Scope): Videos => {
       }
       yield* end(recording)
       const exit = yield* Effect.exit(Deferred.await(recording.done))
-      if (Deferred.isDoneUnsafe(recording.done) && recordings.get(id) === recording) recordings.delete(id)
+      if (Deferred.isDoneUnsafe(recording.done)) recordings.delete(recording)
       return yield* exit
     }),
     ended: (page) =>
       Effect.suspend(() => {
-        const recording = recordings.get(page)
+        const recording = ofPage(page)
         return recording === undefined ? Effect.void : end(recording)
       }),
     renamed: (page, name) => {
-      const recording = recordings.get(page)
+      const recording = ofPage(page)
       if (recording !== undefined) recording.name = name
     },
     finish: Effect.gen(function*() {
       stopping = true
-      const all = [...recordings.values()]
+      const all = [...recordings]
       yield* Effect.forEach(all, end, { discard: true })
-      for (const each of all) {
-        const exit = yield* Effect.exit(Deferred.await(each.done))
+      const exits = yield* Effect.forEach(all, (each) => Effect.exit(Deferred.await(each.done)))
+      for (const [index, each] of all.entries()) {
+        const exit = exits[index]!
         // One that failed to start recorded nothing, and its own command says why
-        if (each.file !== undefined) finished.push({ name: each.name, path: each.path, exit })
+        if (each.file !== undefined && recordings.has(each)) finished.push({ name: each.name, path: each.path, exit })
       }
     }),
     finished

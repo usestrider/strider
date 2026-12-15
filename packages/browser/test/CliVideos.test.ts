@@ -199,6 +199,32 @@ describe("CLI video recordings", () => {
       ])
     })))
 
+  it.effect("keeps a page's earlier file for a later stop, unless another recording replaced it", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const videos = Videos.make(yield* Effect.scope)
+      const tab = makePage("1")
+      const take = Effect.fnUntraced(function*(name: string, path: string) {
+        const settled = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>()
+        yield* videos.start({
+          name,
+          page: tab.page,
+          path,
+          record: Effect.map(
+            tab.record(path),
+            (file) => Effect.flatMap(Effect.fiber, (fiber) => Effect.andThen(Deferred.succeed(settled, fiber), file))
+          )
+        })
+        yield* videos.ended(tab.id)
+        yield* Fiber.await(yield* Deferred.await(settled))
+      })
+      yield* take("first", "/a.webm")
+      yield* take("second", "/b.webm")
+      assert.strictEqual(yield* videos.stop("first", undefined), "/a.webm")
+      yield* take("third", "/b.webm")
+      yield* videos.finish
+      assert.deepStrictEqual(videos.finished.map((file) => [file.name, file.path]), [["third", "/b.webm"]])
+    })))
+
   it.effect("finishes every file as the session ends, and starts no more", () =>
     Effect.scoped(Effect.gen(function*() {
       const videos = Videos.make(yield* Effect.scope)
