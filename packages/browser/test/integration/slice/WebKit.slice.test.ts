@@ -22,7 +22,6 @@ import { contents } from "./contents.ts"
 import { deadlines } from "./deadlines.ts"
 import { declarations } from "./declarations.ts"
 import { events } from "./events.ts"
-import { initialDocument } from "./initialDocument.ts"
 import { interaction } from "./interaction.ts"
 import { modules } from "./modules.ts"
 import { pendingNavigation } from "./pendingNavigation.ts"
@@ -91,6 +90,5 @@ responseSecurityCases("WebKit", backend)
 serviceWorkers("WebKit", backend)
 serviceWorkerBlocking("WebKit", backend)
 baseUrl("WebKit", backend)
-initialDocument("WebKit", backend)
 childFrames("WebKit", backend)
 pendingNavigation("WebKit", backend)

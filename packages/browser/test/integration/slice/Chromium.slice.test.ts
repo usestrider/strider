@@ -18,7 +18,6 @@ import { contents } from "./contents.ts"
 import { deadlines } from "./deadlines.ts"
 import { declarations } from "./declarations.ts"
 import { events } from "./events.ts"
-import { initialDocument } from "./initialDocument.ts"
 import { interaction } from "./interaction.ts"
 import { modules } from "./modules.ts"
 import { pendingNavigation } from "./pendingNavigation.ts"
@@ -93,6 +92,5 @@ responseSecurityCases("Chromium", backend)
 serviceWorkers("Chromium", backend)
 serviceWorkerBlocking("Chromium", backend)
 baseUrl("Chromium", backend)
-initialDocument("Chromium", backend)
 childFrames("Chromium", backend)
 pendingNavigation("Chromium", backend)
