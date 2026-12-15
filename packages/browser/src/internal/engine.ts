@@ -1062,6 +1062,9 @@ export function engine(render: (root: SnapNode) => string) {
     dom.addEventListener(window, type, listener, capture)
   const unlisten = (type: string, listener: (event: any) => void, capture = false): void =>
     dom.removeEventListener(window, type, listener, capture)
+  const windowEvent = Object.getOwnPropertyDescriptor(globalThis, "event")?.get
+  /** The event a listener of the window is handling now, the page's own listeners included, where the browser says. */
+  const currentEvent = (): Event | undefined => windowEvent === undefined ? undefined : call(windowEvent, window, [])
   /**
    * Runs a setup that starts several things, such as an observer, listeners and a timer. One that throws partway
    * releases what it had started, and its error goes on to the caller.
@@ -4253,6 +4256,7 @@ export function engine(render: (root: SnapNode) => string) {
     inserting: boolean
     taken: boolean
     check: () => string | null
+    canceled: () => boolean
   } | null = null
   type FillReport = Extract<Response, { _tag: "FillGuard" }>
   let fillWatch: ((report: FillReport) => void) | null = null
@@ -4294,6 +4298,7 @@ export function engine(render: (root: SnapNode) => string) {
       remove: () => {
         for (const type of types) unlisten(type, handler, true)
         unlisten("input", took, true)
+        changes?.disconnect()
       },
       blocked: null as string | null,
       unsafe: false,
@@ -4306,7 +4311,29 @@ export function engine(render: (root: SnapNode) => string) {
         if (!ancestor) return blocker()
         const active = deepActive()
         return active === element ? null : active === null ? "another document" : describe(active)
+      },
+      // Whether the page canceled the `beforeinput` the editing command dispatched, once the command has returned
+      canceled: (): boolean => {
+        if (before !== null) return before.defaultPrevented
+        if (current.taken) return false
+        // An earlier listener stopped the `beforeinput` before it got here. Text that went in leaves the caret after it
+        const selection = getSelection()
+        if (selection?.rangeCount !== 1) return true
+        const { startContainer, startOffset } = selection.getRangeAt(0)
+        return atEdge(startContainer, startOffset, false)
       }
+    }
+    // WebKit canonicalizes element-edge ranges to text-node edges. Ascend equivalent edges rather
+    // than treating those native representations as different selections.
+    const atEdge = (node: Node, offset: number, end: boolean): boolean => {
+      while (node !== element) {
+        const length = node instanceof CharacterData ? node.length : dom.childNodes(node).length
+        const parent = dom.parentNode(node)
+        if (offset !== (end ? length : 0) || parent === null) return false
+        offset = Array.prototype.indexOf.call(dom.childNodes(parent), node) + (end ? 1 : 0)
+        node = parent
+      }
+      return offset === (end ? dom.childNodes(element).length : 0)
     }
     const blocker = (): string | null => {
       // Ancestors should receive no insertion event: correct input reaches the target document instead.
@@ -4324,24 +4351,13 @@ export function engine(render: (root: SnapNode) => string) {
       ) {
         return null
       }
-      // WebKit canonicalizes element-edge ranges to text-node edges. Ascend equivalent edges rather
-      // than treating those native representations as different selections.
-      const atEdge = (node: Node, offset: number, end: boolean): boolean => {
-        while (node !== element) {
-          const length = node instanceof CharacterData ? node.length : dom.childNodes(node).length
-          const parent = dom.parentNode(node)
-          if (offset !== (end ? length : 0) || parent === null) return false
-          offset = Array.prototype.indexOf.call(dom.childNodes(parent), node) + (end ? 1 : 0)
-          node = parent
-        }
-        return offset === (end ? dom.childNodes(element).length : 0)
-      }
       return atEdge(selected.startContainer, selected.startOffset, false) &&
           atEdge(selected.endContainer, selected.endOffset, true)
         ? null :
         "the selection left the target"
     }
     let before: Event | null = null
+    let changes: MutationObserver | undefined
     const took = (event: Event) => {
       if (!event.isTrusted || current.blocked !== null) return
       current.taken = true
@@ -4394,6 +4410,15 @@ export function engine(render: (root: SnapNode) => string) {
     if (current.blocked === null) {
       for (const type of types) listen(type, handler, true)
       listen("input", took, true)
+      // A page's earlier capture listener on the window can stop the `input` before it gets here. The change the text
+      // made is reported as that listener returns, while its `input` is still the window's current event
+      if (!ancestor && element !== null) {
+        changes = new MutationObserver(() => {
+          const event = currentEvent()
+          if (event?.type === "input") took(event)
+        })
+        changes.observe(dom.getRootNode(element), { subtree: true, childList: true, characterData: true })
+      }
     }
     fillGuard = current
     return {
@@ -4442,8 +4467,9 @@ export function engine(render: (root: SnapNode) => string) {
       guard.inserting = true
     }
     const inserted = dom.execCommand(document, "insertText", false, text)
-    // WebKit's command dispatches `beforeinput` itself, where the guard may stop the text, and answers true all the same
-    const stopped = guard !== null && guard.blocked !== null
+    // WebKit's command dispatches `beforeinput` itself, where the guard or the page may stop the text, and answers true
+    // all the same
+    const stopped = guard !== null && (guard.blocked !== null || (inserted && !beforeInput && guard.canceled()))
     return { _tag: "Inserted", inserted: inserted && !stopped, declined: stopped }
   }
 
