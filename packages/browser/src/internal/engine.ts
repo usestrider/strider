@@ -4256,7 +4256,7 @@ export function engine(render: (root: SnapNode) => string) {
     inserting: boolean
     taken: boolean
     check: () => string | null
-    canceled: () => boolean
+    canceled: (text: string) => boolean
   } | null = null
   type FillReport = Extract<Response, { _tag: "FillGuard" }>
   let fillWatch: ((report: FillReport) => void) | null = null
@@ -4313,27 +4313,30 @@ export function engine(render: (root: SnapNode) => string) {
         return active === element ? null : active === null ? "another document" : describe(active)
       },
       // Whether the page canceled the `beforeinput` the editing command dispatched, once the command has returned
-      canceled: (): boolean => {
+      canceled: (text: string): boolean => {
         if (before !== null) return before.defaultPrevented
         if (current.taken) return false
-        // An earlier listener stopped the `beforeinput` before it got here. Text that went in leaves the caret after it
-        const selection = getSelection()
-        if (selection?.rangeCount !== 1) return true
-        const { startContainer, startOffset } = selection.getRangeAt(0)
-        return atEdge(startContainer, startOffset, false)
+        // An earlier listener stopped the `beforeinput` before it got here
+        return !wrote(text, changes?.takeRecords() ?? [])
       }
     }
-    // WebKit canonicalizes element-edge ranges to text-node edges. Ascend equivalent edges rather
-    // than treating those native representations as different selections.
-    const atEdge = (node: Node, offset: number, end: boolean): boolean => {
-      while (node !== element) {
-        const length = node instanceof CharacterData ? node.length : dom.childNodes(node).length
-        const parent = dom.parentNode(node)
-        if (offset !== (end ? length : 0) || parent === null) return false
-        offset = Array.prototype.indexOf.call(dom.childNodes(parent), node) + (end ? 1 : 0)
-        node = parent
-      }
-      return offset === (end ? dom.childNodes(element).length : 0)
+    // Whether WebKit's editing command is what changed the document: it writes the text a line at a time, each into a
+    // text node already in the document, which grows by that line. What the page adds itself, wherever it leaves the
+    // caret, comes as nodes added with their text in them
+    const wrote = (text: string, records: ReadonlyArray<MutationRecord>): boolean => {
+      // The command writes some spaces as no-break ones
+      const spaced = (value: string) => value.replace(/\s/g, " ")
+      const line = text.split("\n").find((each) => each !== "")
+      if (line === undefined) return false
+      return records.some((record, index) => {
+        if (record.type !== "characterData") return false
+        // What this change left: the node may have changed again since
+        const next = records.slice(index + 1).find((each) =>
+          each.type === "characterData" && each.target === record.target
+        )
+        const left = next === undefined ? (record.target as CharacterData).data : next.oldValue!
+        return left.length === record.oldValue!.length + line.length && spaced(left).includes(spaced(line))
+      })
     }
     const blocker = (): string | null => {
       // Ancestors should receive no insertion event: correct input reaches the target document instead.
@@ -4350,6 +4353,18 @@ export function engine(render: (root: SnapNode) => string) {
         dom.contains(element, selected.endContainer)
       ) {
         return null
+      }
+      // WebKit canonicalizes element-edge ranges to text-node edges. Ascend equivalent edges rather
+      // than treating those native representations as different selections.
+      const atEdge = (node: Node, offset: number, end: boolean): boolean => {
+        while (node !== element) {
+          const length = node instanceof CharacterData ? node.length : dom.childNodes(node).length
+          const parent = dom.parentNode(node)
+          if (offset !== (end ? length : 0) || parent === null) return false
+          offset = Array.prototype.indexOf.call(dom.childNodes(parent), node) + (end ? 1 : 0)
+          node = parent
+        }
+        return offset === (end ? dom.childNodes(element).length : 0)
       }
       return atEdge(selected.startContainer, selected.startOffset, false) &&
           atEdge(selected.endContainer, selected.endOffset, true)
@@ -4417,7 +4432,12 @@ export function engine(render: (root: SnapNode) => string) {
           const event = currentEvent()
           if (event?.type === "input") took(event)
         })
-        changes.observe(dom.getRootNode(element), { subtree: true, childList: true, characterData: true })
+        changes.observe(dom.getRootNode(element), {
+          subtree: true,
+          childList: true,
+          characterData: true,
+          characterDataOldValue: true
+        })
       }
     }
     fillGuard = current
@@ -4469,7 +4489,7 @@ export function engine(render: (root: SnapNode) => string) {
     const inserted = dom.execCommand(document, "insertText", false, text)
     // WebKit's command dispatches `beforeinput` itself, where the guard or the page may stop the text, and answers true
     // all the same
-    const stopped = guard !== null && (guard.blocked !== null || (inserted && !beforeInput && guard.canceled()))
+    const stopped = guard !== null && (guard.blocked !== null || (inserted && !beforeInput && guard.canceled(text)))
     return { _tag: "Inserted", inserted: inserted && !stopped, declined: stopped }
   }
 
