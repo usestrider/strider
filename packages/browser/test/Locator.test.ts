@@ -1390,6 +1390,73 @@ it.effect("does not acknowledge native fill while its insertion guard is still p
     })).pipe(Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
   }).pipe(Effect.scoped))
 
+it.effect("fails a guarded fill when its guard blocked insertion and the popup closes before disarm answers", () =>
+  Effect.gen(function*() {
+    const disarming = yield* Deferred.make<void>()
+    const answer = yield* Deferred.make<void>()
+    let inserts = 0
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        textInsertion: "beforeInputAndEditingCommand",
+        realm: () => Effect.succeed("fill-realm" as Target.RealmId),
+        evaluate: Effect.fnUntraced(function*(_realm, call) {
+          const value = (text: string) => ({ _tag: "Value", value: { type: "string", value: text } }) as const
+          if (call.functionDeclaration === Engine.install) return value("installed")
+          const argument = call.arguments[0]
+          assert(argument?._tag === "Value" && argument.value.type === "string")
+          const request = JSON.parse(argument.value.value) as Engine.Request
+          switch (request.op) {
+            case "act":
+              return value(JSON.stringify({
+                _tag: "Ready",
+                element: "p#target",
+                scrolled: false,
+                point: null,
+                draggable: false,
+                checked: null,
+                fill: request.apply ? "guarded" : null,
+                selected: null
+              }))
+            case "insert":
+              inserts++
+              return value(JSON.stringify({ _tag: "Inserted", inserted: false, declined: true }))
+            case "fillDisarm":
+              yield* Deferred.succeed(disarming, undefined)
+              yield* Deferred.await(answer)
+              return value(
+                JSON.stringify({ _tag: "FillGuard", blocked: "input#other", unsafe: false, accepted: false })
+              )
+            case "fillGuard":
+              return value(JSON.stringify({ _tag: "FillGuard", blocked: null, unsafe: false, accepted: false }))
+            default:
+              return assert.fail(request.op)
+          }
+        })
+      })))
+    )
+    yield* Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const fill = yield* page.locator("#target").fill("After").pipe(Effect.result, Effect.forkChild)
+      yield* Deferred.await(disarming)
+      yield* page.close()
+      yield* page.closed
+      // Let the action observe the close while the already-sent guard answer is still in flight.
+      yield* Effect.yieldNow
+      yield* Deferred.succeed(answer, undefined)
+      const result = yield* Fiber.join(fill)
+      assert.strictEqual(inserts, 1)
+      assert.strictEqual(result._tag, "Failure")
+      if (result._tag === "Failure") {
+        assert(Target.isTargetGone(result.failure))
+        assert.deepStrictEqual(result.failure.target, { _tag: "Page", id: page.id })
+      }
+    })).pipe(Effect.provide(layer))
+  }).pipe(Effect.scoped))
+
 it.effect("rejects a live document whose fill guard engine is missing", () =>
   Effect.gen(function*() {
     const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
