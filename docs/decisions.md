@@ -2688,6 +2688,18 @@ made a new route in force at once, the dialog case included, but gives up the sa
 stays only for worker targets, whose loaders no command is known to follow. Rejected too: refusing a route declared
 while a dialog is open, which would refuse a call that works today to close the same rare gap.
 
+## A timeout's message names only Strider's kinds of observation
+
+An error's message is all the toolkit and the CLI carry, so every reason's message includes its hint, and a
+`Timeout` with no hint ends with "last observed" and the kind of its `last` when the value's `_tag` is in the fixed
+set Strider's actions record (the readiness checks, such as `NotVisible`, and `InputBusy`), declared once and typed
+at every place the library records one. The tag alone decides, so a value recorded through `Operation.observe` with
+one of those tags is named too. Only the kind's name is shown, never the value's fields, and any other value, tagged
+or not, stays out of the message, so no capture preset has to mask it. A browser that exits at launch ends its
+message with its standard error's last 20 lines, which are the browser's output, not the page's. Rejected: rendering any `last`, which would put page
+content in every printed timeout and need the capture presets to mask it there too; and naming any `_tag`, which
+would print a caller's own tagged data as though Strider had observed it.
+
 ## aria-disabled counts only on roles that support it
 
 `aria-disabled="true"` disables an element only when the element's own role supports the attribute in ARIA 1.2: the

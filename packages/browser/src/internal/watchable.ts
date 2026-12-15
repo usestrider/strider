@@ -91,7 +91,7 @@ class WatchableImpl<S, A> extends Effectable.Class<A> implements Watchable.Watch
         Stream.mapEffect((state): Effect.Effect<Option.Option<A>, Target.TargetGone | Watchable.Ended> => {
           const value = source.project(state)
           if (Option.isSome(value)) {
-            record.observe(value.value)
+            record.observeValue(value.value)
             if (predicate(value.value)) return Effect.succeed(Option.some(value.value))
           }
           const ended = source.ended(state)
