@@ -25,7 +25,9 @@ import * as Sink from "effect/Sink"
 import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
+import NodeFs from "node:fs"
 import { readFile } from "node:fs/promises"
+import { syncBuiltinESMExports } from "node:module"
 import { relative as relativePath } from "node:path"
 import { inspect } from "node:util"
 import { vi } from "vitest"
@@ -677,6 +679,235 @@ describe("Chromium launcher", () => {
         yield* Fiber.join(closing).pipe(Effect.ensuring(Effect.sync(() => spy.mockRestore())))
         assert.isTrue(releasedAtDeadline, "the five-second timeout did not hand cleanup to the process release")
       }).pipe(Effect.provide(TestClock.layer())))
+
+    // A browser that has exited cleanly, whose group holds `/proc`'s processes until `empties`, given each signal sent
+    // to a process and how often the group was checked, says it is empty
+    const closeOver = Effect.fnUntraced(function*(
+      processes: Readonly<
+        Record<number, {
+          readonly group: number
+          readonly tracer: number
+          readonly exe: string
+          readonly start?: number
+        }>
+      >,
+      empties: (signaled: ReadonlyArray<number>, checks: number) => boolean,
+      beforeRead?: (path: string) => void,
+      listed = Object.keys(processes)
+    ) {
+      const pid = 9000100
+      const signaled: Array<number> = []
+      const reads: Array<string> = []
+      let checks = 0
+      const kill = process.kill.bind(process)
+      const spy = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+        if (target === -pid) {
+          if (signal === 0) checks++
+          if (empties(signaled, checks)) throw Object.assign(new Error("group gone"), { code: "ESRCH" })
+          return true
+        }
+        if (target in processes) {
+          signaled.push(target)
+          return true
+        }
+        return kill(target, signal)
+      })
+      const processOf = (file: string) => {
+        reads.push(file)
+        beforeRead?.(file)
+        const found = processes[Number(file.split("/")[2])]
+        if (found === undefined) throw Object.assign(new Error("no such process"), { code: "ENOENT" })
+        return found
+      }
+      const textOf = (path: string) => {
+        const { group, start, tracer } = processOf(path)
+        return path.endsWith("/stat")
+          ? `1 (a) b) S 1 ${group} 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 ${start ?? 1} 0 0`
+          : `Name:\ta\nTracerPid:\t${tracer}\nUid:\t1\n`
+      }
+      const orMissing = <A>(read: () => A) =>
+        Effect.try({
+          try: read,
+          catch: () => PlatformError.systemError({ _tag: "NotFound", module: "FileSystem", method: "read" })
+        })
+      // The last reads before a signal go to `node:fs`, since they may not yield
+      const readNow = NodeFs.readFileSync
+      const readSpy = vi.spyOn(NodeFs, "readFileSync").mockImplementation(
+        ((path: string, options: "utf8") =>
+          typeof path === "string" && /^\/proc\/9000\d+\//.test(path)
+            ? textOf(path)
+            : readNow(path, options)) as typeof NodeFs.readFileSync
+      )
+      syncBuiltinESMExports()
+      const fs = FileSystem.makeNoop({
+        readDirectory: (path) =>
+          Effect.sync(() => {
+            reads.push(path)
+            return [...listed, "self", "stat"]
+          }),
+        readFileString: (path) => orMissing(() => textOf(path)),
+        readLink: (path) => orMissing(() => processOf(path).exe)
+      })
+      const spawner = ChildProcessSpawner.make(() =>
+        Effect.succeed(ChildProcessSpawner.makeHandle({
+          pid: ChildProcessSpawner.ProcessId(pid),
+          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+          isRunning: Effect.succeed(false),
+          kill: () => Effect.void,
+          stdin: Sink.drain,
+          stdout: Stream.empty,
+          stderr: Stream.empty,
+          all: Stream.empty,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+          unref: Effect.succeed(Effect.void)
+        }))
+      )
+      yield* Launch.spawn("/fake/browser", [], "/fake/profile", {}).pipe(
+        Effect.scoped,
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.ensuring(Effect.sync(() => {
+          spy.mockRestore()
+          readSpy.mockRestore()
+          syncBuiltinESMExports()
+        }))
+      )
+      return { signaled, reads }
+    })
+    const handler = "/opt/chromium/chrome_crashpad_handler"
+
+    it.effect.runIf(process.platform === "linux")(
+      "ends only the crash handlers that trace a process of an exited browser's group",
+      () =>
+        Effect.gen(function*() {
+          const { signaled } = yield* closeOver({
+            9000101: { group: 9000100, tracer: 9000201, exe: "/opt/chromium/chrome" },
+            9000102: { group: 9000100, tracer: 9000202, exe: "/opt/chromium/chrome" },
+            9000103: { group: 9000100, tracer: 9000203, exe: "/opt/chromium/chrome" },
+            // Traced by a process of the group, which the group's own signals reach
+            9000104: { group: 9000100, tracer: 9000105, exe: "/opt/chromium/chrome" },
+            9000105: { group: 9000100, tracer: 0, exe: handler },
+            // The browser's handler, one whose file an update replaced, and a debugger
+            9000201: { group: 9000201, tracer: 0, exe: handler },
+            9000202: { group: 9000202, tracer: 0, exe: `${handler} (deleted)` },
+            9000203: { group: 9000203, tracer: 0, exe: "/usr/bin/gdb" },
+            // Another browser's handler, and the process it traces
+            9000301: { group: 9000301, tracer: 0, exe: handler },
+            9000302: { group: 9000300, tracer: 9000301, exe: "/opt/chromium/chrome" }
+          }, (signaled) => signaled.length >= 2)
+          assert.deepStrictEqual(signaled, [9000201, 9000202])
+        })
+    )
+
+    it.effect.runIf(process.platform === "linux")(
+      "leaves a handler alone when the original tracer PID is reused",
+      () =>
+        Effect.gen(function*() {
+          const renderer = { group: 9000100, tracer: 9000201, exe: "/opt/chromium/chrome" }
+          const { signaled } = yield* closeOver(
+            {
+              9000101: renderer,
+              9000201: { group: 9000201, tracer: 0, exe: handler }
+            },
+            (_signaled, checks) => checks >= 5,
+            (path) => {
+              // The original tracer has exited. Another browser's handler has taken its PID and runs the same executable.
+              if (path === "/proc/9000201/exe") renderer.tracer = 0
+            }
+          )
+          assert.deepStrictEqual(signaled, [])
+        })
+    )
+
+    it.effect.runIf(process.platform === "linux")(
+      "checks the group of a tracer missing from the directory listing",
+      () =>
+        Effect.gen(function*() {
+          const { signaled } = yield* closeOver(
+            {
+              9000101: { group: 9000100, tracer: 9000102, exe: "/opt/chromium/chrome" },
+              9000102: { group: 9000100, tracer: 0, exe: handler }
+            },
+            (_signaled, checks) => checks >= 5,
+            undefined,
+            ["9000101"]
+          )
+          assert.deepStrictEqual(signaled, [])
+        })
+    )
+
+    it.effect.runIf(process.platform === "linux")(
+      "leaves a tracer alone when its pid, or the traced process's, has gone to another process",
+      () =>
+        Effect.gen(function*() {
+          for (const reused of [9000101, 9000201]) {
+            const processes = {
+              9000101: { group: 9000100, tracer: 9000201, exe: "/opt/chromium/chrome", start: 1 },
+              9000201: { group: 9000201, tracer: 0, exe: handler, start: 1 }
+            }
+            const { reads, signaled } = yield* closeOver(processes, (_signaled, checks) => checks >= 5, (path) => {
+              // Everything but the start time is as it was
+              if (path === "/proc/9000201/exe") processes[reused as keyof typeof processes].start = 2
+            })
+            assert.include(reads, "/proc/9000201/exe")
+            assert.deepStrictEqual(signaled, [])
+          }
+        })
+    )
+
+    for (
+      const { group, moved, title } of [
+        { title: "the process it traces has left the browser's group", moved: 9000101, group: 9000300 },
+        { title: "it has entered the browser's group", moved: 9000201, group: 9000100 }
+      ] as const
+    ) {
+      it.effect.runIf(process.platform === "linux")(
+        `leaves a tracer alone when ${title} since it was found`,
+        () =>
+          Effect.gen(function*() {
+            const processes = {
+              9000101: { group: 9000100, tracer: 9000201, exe: "/opt/chromium/chrome", start: 1 },
+              9000201: { group: 9000201, tracer: 0, exe: handler, start: 1 }
+            }
+            const { reads, signaled } = yield* closeOver(processes, (_signaled, checks) => checks >= 5, (path) => {
+              // The pids, the start times, and the tracer are as they were
+              if (path === "/proc/9000201/exe") processes[moved].group = group
+            })
+            assert.include(reads, "/proc/9000201/exe")
+            assert.deepStrictEqual(signaled, [])
+          })
+      )
+    }
+
+    it.effect.runIf(process.platform === "linux")(
+      "leaves a tracer alone when its own group can't be read",
+      () =>
+        Effect.gen(function*() {
+          const { reads, signaled } = yield* closeOver(
+            {
+              9000101: { group: 9000100, tracer: 9000201, exe: "/opt/chromium/chrome" },
+              9000201: { group: 9000201, tracer: 0, exe: handler }
+            },
+            (_signaled, checks) => checks >= 5,
+            (path) => {
+              if (path === "/proc/9000201/stat") throw new Error("unreadable")
+            }
+          )
+          assert.include(reads, "/proc/9000201/stat")
+          assert.deepStrictEqual(signaled, [])
+        })
+    )
+
+    it.effect("looks for no crash handler when an exited browser's group empties at once", () =>
+      Effect.gen(function*() {
+        const { reads, signaled } = yield* closeOver({
+          9000101: { group: 9000100, tracer: 9000201, exe: "/opt/chromium/chrome" },
+          9000201: { group: 9000201, tracer: 0, exe: handler }
+        }, (_signaled, checks) => checks >= 2)
+        assert.deepStrictEqual(reads, [])
+        assert.deepStrictEqual(signaled, [])
+      }))
 
     it.effect("does not signal a process group again after observing that it is gone", () =>
       Effect.gen(function*() {

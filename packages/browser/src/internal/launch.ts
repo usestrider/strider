@@ -11,6 +11,7 @@ import * as Option from "effect/Option"
 import * as ChildProcess from "effect/process/ChildProcess"
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Stream from "effect/Stream"
+import { readFileSync } from "node:fs"
 import * as Browser from "../Browser.ts"
 import * as Diagnostics from "../Diagnostics.ts"
 import * as Ledger from "../Ledger.ts"
@@ -335,29 +336,122 @@ const signalGroup = (pid: number, signal: NodeJS.Signals | 0): "sent" | "gone" |
   }
 }
 
+/** The name of the executable of Chromium's crash handler. */
+const crashHandler = "chrome_crashpad_handler"
+
+/**
+ * A process's group and when it started, in clock ticks since the system did, from the text of its
+ * `/proc/<pid>/stat`; `undefined` if the text doesn't say. The start time tells the process from a later one that was
+ * given the same pid.
+ */
+const statOf = (text: string) => {
+  // The third field follows the command, which may itself hold spaces and parentheses
+  const fields = text.slice(text.lastIndexOf(")") + 2).split(" ")
+  const group = fields[2]
+  const start = fields[19]
+  return group === undefined || start === undefined ? undefined : { group: Number(group), start }
+}
+
+/** The pid of the process tracing one, 0 if none is, from the text of its `/proc/<pid>/status`. */
+const tracerOf = (text: string) => Number(/^TracerPid:\s+(\d+)$/m.exec(text)?.[1] ?? 0)
+
+/** A file's text, read without yielding, or nothing if it can't be read, as when its process has exited. */
+const readNow = (file: string) => {
+  try {
+    return readFileSync(file, "utf8")
+  } catch {
+    return ""
+  }
+}
+
+/**
+ * On Linux, ends each Chromium crash handler that traces a process of the group `pgid` leads. The handler runs
+ * outside the group. When a renderer exits while the handler attaches to its threads, the two can wait for each other
+ * forever: the kernel holds the renderer's last thread until the handler has reaped the others, and the handler waits
+ * for that thread. No signal to the group ends that, and the handler's end frees the group at once.
+ *
+ * A handler is found only as the tracer `/proc` names for a process of the group. Its own `stat` must name another
+ * group, and its executable must be the crash handler's; one whose files can't be read is left alone. Any of these
+ * processes can exit between two reads, and its pid go to another process, so the last step before the signal reads
+ * three files again, without yielding: the group process's `status`, which must still name that pid as its tracer,
+ * then its `stat` and the tracer's, which must each give the group and start time read before.
+ *
+ * These are separate reads, not one snapshot, and the processes run on between them. The handler can detach after the
+ * `status` is read, with both groups and start times still matching, and is then signaled though it no longer traces
+ * the process. Node can signal a process only by its pid, so a handler that exits after the last read, and whose pid
+ * is reused at once, would pass the signal on to the process that got the pid.
+ */
+const endCrashHandlers = Effect.fnUntraced(function*(fs: FileSystem.FileSystem, pgid: number) {
+  // A process can exit between the listing and a read
+  const read = (file: string) => fs.readFileString(file).pipe(Effect.orElseSucceed(() => ""))
+  const pids = (yield* fs.readDirectory("/proc")).filter((name) => /^\d+$/.test(name))
+  const found = yield* Effect.forEach(pids, (pid) =>
+    Effect.gen(function*() {
+      const stat = statOf(yield* read(`/proc/${pid}/stat`))
+      if (stat?.group !== pgid) return undefined
+      return { pid, start: stat.start, tracer: tracerOf(yield* read(`/proc/${pid}/status`)) }
+    }), { concurrency: 16 })
+  const ended = new Set<number>()
+  for (const member of found) {
+    if (member === undefined || member.tracer === 0 || ended.has(member.tracer)) continue
+    const { pid, start, tracer } = member
+    const handler = statOf(yield* read(`/proc/${tracer}/stat`))
+    if (handler === undefined || handler.group === pgid) continue
+    const executable = yield* fs.readLink(`/proc/${tracer}/exe`).pipe(Effect.orElseSucceed(() => ""))
+    // Linux adds the suffix once the file is replaced, as by an update while the browser runs
+    if (executable.replace(/ \(deleted\)$/, "").split("/").at(-1) !== crashHandler) continue
+    // Nothing may yield from here to the signal
+    if (tracerOf(readNow(`/proc/${pid}/status`)) !== tracer) continue
+    const memberNow = statOf(readNow(`/proc/${pid}/stat`))
+    if (memberNow?.group !== pgid || memberNow.start !== start) continue
+    const handlerNow = statOf(readNow(`/proc/${tracer}/stat`))
+    if (handlerNow?.group !== handler.group || handlerNow.start !== handler.start) continue
+    try {
+      process.kill(tracer, "SIGKILL")
+      ended.add(tracer)
+    } catch {
+      // Exited since, or not ours to signal
+    }
+  }
+})
+
+/** How many checks find a group that isn't empty before its tracers are looked for, about 15 ms after the first. */
+const checksBeforeTracers = 4
+
 /**
  * Once the browser itself has exited cleanly, ends what is left of its process group, such as Chromium's zygotes,
  * which outlive it by about a millisecond. The child-process release that runs next signals the group of a process
  * that exited too, but then checks every 10 ms whether it has emptied, so every close would wait up to 10 ms for
- * processes already gone. This signals the group and checks it at 1 ms, backing off to 10 ms. Once it has seen the
- * group gone, it unreferences the handle, which makes the release skip the group: a group id that is gone may be
- * reused by an unrelated group, which must never be signaled. A group not seen gone within five seconds on the
- * browser's clock is left to the release, which then signals it and kills it after its own `forceKillAfter`, so a
- * group that won't empty takes this five seconds more. A browser still running, one that exited with an error or
- * by a signal, and Windows are left to the release as they were.
+ * processes already gone. This signals the group and checks it at 1 ms, backing off to 10 ms. On Linux, a group still
+ * there at the fourth check may be held by Chromium's crash handler, which is then ended (`endCrashHandlers`). The
+ * handler is looked for again each time the count of checks doubles, since it can attach later, and never for a group
+ * that empties sooner. Once it has seen the group gone, it unreferences the handle, which makes the release skip the
+ * group: a group id that is gone may be reused by an unrelated group, which must never be signaled. A group not seen
+ * gone within five seconds on the browser's clock is left to the release, which then signals it and kills it after its
+ * own `forceKillAfter`, so a group that won't empty takes this five seconds more. A browser still running, one that
+ * exited with an error or by a signal, and Windows are left to the release as they were.
  */
-const emptyGroup: (handle: ChildProcessSpawner.ChildProcessHandle) => Effect.Effect<void> = Effect.fnUntraced(
-  function*(handle: ChildProcessSpawner.ChildProcessHandle) {
+const emptyGroup: (
+  handle: ChildProcessSpawner.ChildProcessHandle,
+  fs: FileSystem.FileSystem
+) => Effect.Effect<void> = Effect.fnUntraced(
+  function*(handle: ChildProcessSpawner.ChildProcessHandle, fs: FileSystem.FileSystem) {
     if (process.platform === "win32" || (yield* handle.isRunning)) return
     const code = yield* Effect.option(handle.exitCode)
     if (Option.getOrUndefined(code) !== 0) return
     const pid = Number(handle.pid)
     let result = signalGroup(pid, "SIGTERM")
     let interval = 1
+    let checks = 0
+    let lookAt = checksBeforeTracers
     while (result === "sent") {
       yield* BrowserClock.sleep(interval)
       interval = Math.min(interval * 2, 10)
       result = signalGroup(pid, 0)
+      if (process.platform === "linux" && result === "sent" && ++checks === lookAt) {
+        lookAt *= 2
+        yield* Effect.ignore(endCrashHandlers(fs, pid))
+      }
     }
     if (result === "gone") yield* Effect.asVoid(handle.unref)
   },
@@ -368,8 +462,8 @@ const emptyGroup: (handle: ChildProcessSpawner.ChildProcessHandle) => Effect.Eff
  * Starts the browser in the scope. Closing the scope terminates it, killing it after `forceKillAfter` if it
  * hasn't exited. This raw process release sends a signal immediately; a connected Chromium or Firefox layer first
  * asks the browser to close and waits for it to exit (`closeGracefully`), with its own five-second budget. A
- * browser that has exited cleanly by then has what is left of its process group ended first (`emptyGroup`). Core dumps are
- * off unless `coreDumps` is true (see `command`).
+ * browser that has exited cleanly by then has what is left of its process group ended first, and on Linux a crash
+ * handler of Chromium's that holds it (`emptyGroup`). Core dumps are off unless `coreDumps` is true (see `command`).
  */
 export const spawn = Effect.fnUntraced(function*(
   executable: string,
@@ -384,6 +478,7 @@ export const spawn = Effect.fnUntraced(function*(
     readonly coreDumps?: boolean | undefined
   }
 ) {
+  const fs = yield* FileSystem.FileSystem
   // In the ledger while it runs, known by the profile its command line names
   const ledger = yield* Ledger.CurrentLedger
   let launched: Ledger.Item | undefined
@@ -413,7 +508,7 @@ export const spawn = Effect.fnUntraced(function*(
     )
   )
   // Runs before the process release, which `ChildProcess.make` registered just before it
-  yield* Effect.addFinalizer(() => emptyGroup(handle))
+  yield* Effect.addFinalizer(() => emptyGroup(handle, fs))
   launched = { _tag: "Browser", pid: Number(handle.pid), executable, profile: userDataDir }
   yield* ledger.add(launched)
   let tail = ""

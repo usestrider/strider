@@ -133,6 +133,9 @@ export interface LaunchOptions extends Browser.LaunchOptions {
  * roughly ten seconds to stop, plus process-group cleanup. If startup fails after spawning the browser, cleanup
  * skips the graceful-close wait and uses signals.
  *
+ * On Linux, Chromium's crash handler can keep some of the browser's processes from ending after the browser has
+ * exited. Strider then ends that handler, and a crash dump it was still writing is lost.
+ *
  * This best-effort shutdown helps preserve recent storage in a supplied profile; crashes and forced termination
  * can still lose writes. The layer starts the browser with the platform's `ChildProcessSpawner` and `FileSystem`,
  * which `NodeServices.layer` from `@effect/platform-node` provides.
