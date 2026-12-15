@@ -68,7 +68,8 @@ export interface ObservedBrowserWorker extends Pipeable.Pipeable, Inspectable.In
    * **Gotchas**
    *
    * On WebKit, a dedicated worker ends when its page's main document is replaced, whichever frame started it: WebKit
-   * reports no end for it then, and doesn't say which frame started it. A frame's own navigation leaves it running.
+   * can omit the worker's end then, and doesn't say which frame started it. It has ended by the time the new document
+   * is reported. A frame's own navigation leaves it running.
    *
    * **Example** (Logging when a worker ends)
    *

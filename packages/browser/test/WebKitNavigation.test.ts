@@ -42,6 +42,7 @@ describe("WebKit navigation of a page attached while it loads", () => {
         navigables: new Map([[frame.id, frame]]),
         documents: new Map(),
         navigations: new Map(),
+        workers: new Map(),
         errorLoaders: new Map(),
         errorPageFor: new Map()
       } as unknown as State.State
@@ -97,6 +98,7 @@ describe("WebKit navigation of a page attached while it loads", () => {
         navigables: new Map([[frame.id, frame]]),
         documents: new Map(),
         navigations: new Map(),
+        workers: new Map(),
         errorLoaders: new Map(),
         errorPageFor: new Map()
       } as unknown as State.State
@@ -162,6 +164,7 @@ describe("WebKit navigation of a page attached while it loads", () => {
         navigables: new Map([[frame.id, frame]]),
         documents: new Map(),
         navigations: new Map(),
+        workers: new Map(),
         errorLoaders: new Map(),
         errorPageFor: new Map()
       } as unknown as State.State
@@ -207,7 +210,7 @@ describe("WebKit worker sessions after document replacement", () => {
       })
       yield* browser.delivered
       const target = client.session(WebKitWire.targetKey("5", "t"))!
-      // WebKitGTK 2.54.1 reports each worker's creation and the main frame's commit, but no worker termination
+      // WebKitGTK 2.54.1 can report each worker's creation and the main frame's commit, but no worker termination
       const retained: Array<number> = []
       for (let generation = 1; generation <= 3; generation++) {
         const workerId = `worker:${generation}`
