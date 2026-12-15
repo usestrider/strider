@@ -354,22 +354,25 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
       const { facts, starts } = ready()
       return Effect.as(Effect.forEach(facts, sink, { discard: true }), starts)
     })
-    // A flush waiting its turn has taken nothing, so its caller can still interrupt it. Facts a flush took are in no
-    // other, so once it has its turn it delivers them all, and starts what waits on them, even if its caller is
-    // interrupted
-    const flush = Effect.uninterruptibleMask((restore) =>
-      Effect.flatMap(restore(delivering.take(1)), () =>
-        deliver.pipe(
-          Effect.ensuring(delivering.release(1)),
-          Effect.map((starts) => {
-            for (const waiter of Array.from(waiters)) waiter()
-            const list = queued
-            queued = []
-            for (const effect of list) fork(Effect.ignore(effect))
-            for (const effect of starts) fork(Effect.ignore(effect))
-          })
-        ))
-    )
+    // A flush waiting its turn has taken nothing, so its caller can still interrupt it. `withPermit` takes the turn and
+    // registers its release in one step, so no interruption keeps the turn. Facts a flush took are in no other, so it
+    // delivers them all, and once its turn is over starts what waits on them, even if its caller is interrupted.
+    const flush = Effect.suspend(() => {
+      let delivered: ReadonlyArray<Effect.Effect<unknown, unknown>> | undefined
+      return deliver.pipe(
+        Effect.map((starts) => void (delivered = starts)),
+        Effect.uninterruptible,
+        delivering.withPermit,
+        Effect.ensuring(Effect.sync(() => {
+          if (delivered === undefined) return
+          for (const waiter of Array.from(waiters)) waiter()
+          const list = queued
+          queued = []
+          for (const effect of list) fork(Effect.ignore(effect))
+          for (const effect of delivered) fork(Effect.ignore(effect))
+        }))
+      )
+    })
     return {
       emit,
       emitFrom: (realm, fact) => {
