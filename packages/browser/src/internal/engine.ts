@@ -17,8 +17,9 @@
  * part gets them from it, so a page that deletes or replaces one afterward changes nothing. Where it shares the page's
  * world, the page may do so before the engine is installed: there it takes first the ones a script kept
  * (`keepConstructors`), which launched stock WebKit runs as each document starts, before the page's own scripts. A
- * popup's opener can still change the popup's window before that. A constructor the engine finds nowhere fails only
- * the requests that need it, naming it; the engine installs without it.
+ * popup's opener can still change the popup's window before that, and a browser Strider attached to keeps none. A
+ * constructor the engine finds nowhere fails only the requests that come to need it, naming it, even partway through
+ * an expectation's round; the engine installs without it.
  *
  * - **The tree** is the document's elements and those of every open shadow root, in tree order, a shadow
  *   root's elements right after its host. Closed shadow roots are invisible to scripts, so to the engine too;
@@ -4792,36 +4793,45 @@ export function engine(render: (root: SnapNode) => string) {
 
   /**
    * One round of an expectation: a check now, then again on each change the page makes (a mutation, an `input`,
-   * `change` or focus event, an animation frame) until it holds or the round's cap runs out.
+   * `change` or focus event, an animation frame) until it holds or the round's cap runs out. A first check that
+   * settles the round is answered as it is, without a promise, so it needs no `Promise` of the page's.
    */
-  const expect = (request: Extract<Request, { op: "expect" }>): Promise<Response> => {
+  const expect = (request: Extract<Request, { op: "expect" }>): Response | Promise<Response> => {
     if (request.expectation._tag === "Viewport") {
       resolve(request.steps)
       return expectViewport(request)
     }
     const first = evaluate(request.steps, request.expectation)
     if (first.passed || request.cap <= 0) {
-      return Promise.resolve({ _tag: "Expected", passed: first.passed, observed: first.observed, changed: false })
+      return { _tag: "Expected", passed: first.passed, observed: first.observed, changed: false }
     }
-    return new Promise((resume) => {
+    return new Promise((resume, reject) => {
       let done = false
       let last = first
       // Each frame ends the round once its cap has passed: frames come on time where the cap timer may fire late
       const end = now() + request.cap
-      const finish = (changed: boolean) => {
-        if (done) return
+      const stop = () => {
         done = true
         observer.disconnect()
         for (const type of EVENTS) removeEventListener(type, recheck, true)
         clearTimer(timer)
+      }
+      const finish = (changed: boolean) => {
+        if (done) return
+        stop()
         resume({ _tag: "Expected", passed: last.passed, observed: last.observed, changed })
       }
       const recheck = () => {
         if (done) return
         try {
           last = evaluate(request.steps, request.expectation)
-        } catch {
-          return
+        } catch (error) {
+          // A stale ref or an invalid selector found mid-round leaves the last observation, and the next round's
+          // first check reports it. Anything else, such as a constructor the page has none of, ends the round: what
+          // it observed before says nothing of the page now
+          if (isStale(error) || isInvalidSelector(error)) return
+          stop()
+          return reject(error)
         }
         if (last.passed) finish(true)
       }
@@ -4832,6 +4842,7 @@ export function engine(render: (root: SnapNode) => string) {
       const tick = () => {
         if (done) return
         recheck()
+        if (done) return
         if (now() >= end) finish(true)
         else onFrame(tick)
       }
