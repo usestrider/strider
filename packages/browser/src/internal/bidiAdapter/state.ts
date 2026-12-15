@@ -18,6 +18,7 @@ import type * as Script from "../../bidi-protocol/Script.ts"
 import type * as Dialog from "../../Dialog.ts"
 import type * as Download from "../../Download.ts"
 import type * as NetworkRequest from "../../NetworkRequest.ts"
+import type * as NetworkResponse from "../../NetworkResponse.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
@@ -203,6 +204,11 @@ export interface RequestEntry {
   /** The current hop's header blocks, as its response's start counted them, for a hop that then fails. */
   headerBytes: RequestSizes.HeaderBytes
   /**
+   * The response a route's continue reports, from when the command is sent until the browser accepts it or its
+   * request goes on, whichever Strider learns first: completion can come before the command's reply.
+   */
+  answering?: NetworkResponse.NetworkResponse | undefined
+  /**
    * Firefox's `fromCache` for the current hop's response, true for its cache and a service worker alike: a body it
    * refuses for such a response is one it didn't keep from its cache.
    */
@@ -230,6 +236,11 @@ export type ObligationEntry =
     readonly url: string
     /** Whether it loads a document into a navigable, the only request Firefox sends on to a new URL intact. */
     readonly navigation: boolean
+    /**
+     * At the response phase, the response as the network gave it, reported once the route decides, with what the
+     * route continued it with.
+     */
+    readonly response: NetworkResponse.NetworkResponse | undefined
   }
   | {
     readonly _tag: "Prompt"

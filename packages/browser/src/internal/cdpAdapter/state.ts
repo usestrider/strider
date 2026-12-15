@@ -295,10 +295,21 @@ export interface ExtraInfo {
   readonly headersText?: string | undefined
 }
 
+/**
+ * The status and headers a route gave a response, each `undefined` where it left the response's own. Chromium's
+ * `ExtraInfo` gives the network's, and its response event leaves out cookies (QUIRKS.md, Q158).
+ */
+export interface Answer {
+  readonly status: number | undefined
+  readonly headers: Readonly<Record<string, string>> | undefined
+}
+
 /** Shared by a Fetch pause and its Network hop, even when the pause comes first. */
 export interface Attribution {
   readonly target: TargetEntry
   fulfilled: boolean
+  /** What a route fulfilled the response with, or changed of it, which its response event reports. */
+  answered?: Answer | undefined
   fetchId?: string | undefined
   /** The target whose session received the pause with `fetchId`: a dedicated worker's, or its page's. */
   pausedOn?: TargetEntry | undefined

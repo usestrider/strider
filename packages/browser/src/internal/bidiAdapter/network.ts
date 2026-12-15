@@ -16,7 +16,7 @@ import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
 import { bytesOf, fieldsOf, headersOf, resourceType } from "./mapping.ts"
-import { continued, pause, requestSnapshot } from "./obligations.ts"
+import { continued, pause, requestSnapshot, settled } from "./obligations.ts"
 import { type Event, navigableOf, placement, type RequestEntry, type State } from "./state.ts"
 import { endNavigation, startNavigation } from "./tree.ts"
 
@@ -33,6 +33,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         return
       }
       if (request !== undefined && params.redirectCount > request.redirects) {
+        // A redirect a route continued went on, so the browser took the route's answer
+        settled(state, request, request.answering)
         // The earlier hop's id stays, so a body read for it says it was a redirect (QUIRKS.md, Q39)
         const previous = request.finished
         request.finished = Deferred.makeUnsafe()
@@ -156,16 +158,22 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         servedBy: request.fulfilled ? "route" : params.response.fromCache ? "cacheOrServiceWorker" : "network",
         at: Adapter.now()
       })
-      state.buffer.emit({ _tag: "ResponseReceived", response })
-      if (params.isBlocked) {
+      // A response a route holds is reported once the browser accepts the route's decision, as the page gets it
+      const held = params.isBlocked &&
         pause(state, params, "response", requestSnapshot(params, request), Option.some(response))
-      }
+      if (!held) state.buffer.emit({ _tag: "ResponseReceived", response })
     })
     .on(Network.responseCompleted, (params, { state }) => {
       ;(state.contextsByBidi.get(params.userContext ?? "") ?? navigableOf(state, params.context)?.context)
         ?.proxyAttempts?.delete(params.request.request)
       const request = state.requests.get(params.request.request)
       if (request === undefined) return
+      // Completion can come before the reply to a route's continue: its response, as Firefox delivered it, comes first
+      settled(state, request, {
+        status: Math.min(599, Math.max(100, params.response.status || 200)) as NetworkResponse.StatusCode,
+        statusText: params.response.statusText,
+        ...HeaderFields.of(fieldsOf(params.response.headers))
+      })
       if (request.navigable?.context.requestSizes && !request.fulfilled) {
         state.buffer.emit({
           _tag: "HopSizes",
@@ -201,6 +209,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const request = state.requests.get(params.request.request)
       if (request === undefined) return
       sent(state, request, params)
+      // A route's continue still unanswered when the request fails reports no response
+      settled(state, request, undefined)
       state.buffer.emit({
         _tag: "RequestFailed",
         hop: request.hop,

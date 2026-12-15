@@ -6882,6 +6882,56 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         }), timeout)
 
       it.effect(
+        "taps a link whose navigation stays pending, sending its request and returning",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("input.touch"))) return
+            const served = yield* site
+            // The server doesn't answer the link until the case ends, so the navigation the tap starts stays pending
+            const release = yield* served.hold("/never-answers")
+            const page = yield* newPage
+            if (yield* supports("emulation.touch")) yield* page.emulate({ touch: true })
+            yield* page.goto(fixtureUrl(served.origin, `<a id="a" href="/never-answers">link</a>`), {
+              waitUntil: "load"
+            })
+            const tapped = yield* Effect.forkChild(Effect.exit(page.locator("#a").tap()))
+            const sent = yield* served.requested("/never-answers").pipe(Effect.timeoutOption("5 seconds"))
+            const returned = yield* Fiber.join(tapped).pipe(Effect.timeoutOption("5 seconds"))
+            assert(Option.isSome(sent), "the server never saw the link's request")
+            assert(Option.isSome(returned), "the tap didn't return")
+            yield* returned.value
+            // Chromium answers nothing sent to the page until the navigation has its response, the shared context's
+            // check of the page's storage among them
+            yield* release
+          }).pipe(Effect.scoped),
+        timeout
+      )
+
+      it.effect("clicks again once a navigation a click started is cancelled", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const release = yield* served.hold("/204")
+          const page = yield* newPage
+          yield* page.goto(
+            fixtureUrl(
+              served.origin,
+              `<a id="a" href="/204">link</a><button id="b" onclick="this.textContent = 'clicked'">button</button>`
+            ),
+            { waitUntil: "load" }
+          )
+          // The click returns while the navigation waits for its response; its guard's removal may still be on its way
+          yield* page.locator("#a").click().pipe(
+            Effect.timeoutOption("5 seconds"),
+            Effect.flatMap((returned) => Effect.sync(() => assert(Option.isSome(returned), "the click didn't return")))
+          )
+          yield* served.requested("/204")
+          // A 204 cancels the navigation: the page stays, and the removal arrives before the next click's guard
+          yield* release
+          yield* page.locator("#b").click()
+          yield* page.locator("#b").pipe(Expect.toHaveText("clicked"))
+        }).pipe(Effect.scoped), timeout)
+
+      it.effect(
         "clicks with exactly the modifiers given while a modifier is held, then carries it again",
         () =>
           Effect.gen(function*() {
@@ -7245,14 +7295,14 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
-        "stops a click whose element was covered when the input arrived, and clicks again",
+        "retries a covered click when the pointer move also changes the history entry",
         () =>
           Effect.gen(function*() {
             // The overlay appears when the pointer moves over the button, after the checks passed
             const { url } = yield* fixture(() =>
               `<div style="position:relative"><button id="b" onclick="window.clicks = (window.clicks ?? 0) + 1; ${
                 say("'clicked ' + window.clicks")
-              }" onmousemove="if (!window.covered) { window.covered = true; const o = document.getElementById('o'); o.style.display = 'block'; setTimeout(() => o.style.display = 'none', 300) }">Pay</button><div id="o" onclick="${
+              }" onmousemove="if (!window.covered) { window.covered = true; history.pushState(null, '', '#saving'); const o = document.getElementById('o'); o.style.display = 'block'; setTimeout(() => o.style.display = 'none', 300) }">Pay</button><div id="o" onclick="${
                 say("'overlay clicked'")
               }" style="display:none;position:absolute;inset:0;background:white">Saving</div></div>${out}`
             )
@@ -7260,6 +7310,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               const page = yield* newPage
               yield* page.goto(url)
               yield* page.locator("#b").click()
+              assert.strictEqual(yield* page.locator("#out").readText, "clicked 1")
               yield* page.getByText("clicked 1").pipe(Expect.toBeVisible)
             }))
           }),
