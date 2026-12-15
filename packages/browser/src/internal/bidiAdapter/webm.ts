@@ -161,13 +161,14 @@ const windowLength = 64 * 1024
 const unsigned = (bytes: Uint8Array): number => bytes.reduce((value, byte) => value * 256 + byte, 0)
 
 /**
- * Writes the duration of the WebM file at `path` over its Duration element, at that element's own width, so no other
- * byte changes. The duration is the end of the last frame: its time, plus its BlockDuration, or else the interval
+ * Writes the duration of the WebM file at `path` over a Duration element of zero, at that element's own width, so no
+ * other byte changes. The duration is the end of the last frame: its time, plus its BlockDuration, or else the interval
  * from the frame before it, or else, for a file with one frame, `frameNanos`. A file that ends partway through an
  * element counts up to the last complete frame.
  *
- * The file is left as it is when it has no Duration 4 or 8 bytes wide, or an element can't be read. It is written
- * once, after the whole walk, and a write that fails has the element's former bytes put back.
+ * The file is left as it is when its Duration already has a value, when it has none 4 or 8 bytes wide, or when an
+ * element can't be read. It is written once, after the whole walk, and a write that fails has the element's former
+ * bytes put back.
  *
  * The walk reads the file a window at a time and skips the frames' own bytes, so its memory doesn't grow with the
  * recording.
@@ -203,7 +204,8 @@ export const writeDuration = Effect.fnUntraced(function*(
   let scale = 1_000_000
   let target: { readonly at: number; readonly width: 4 | 8 } | undefined
   let clusterTime = 0
-  let blockTime: number | undefined
+  /** The BlockGroup being read: where it ends, and its Block's time and BlockDuration, which come in either order. */
+  let group: { readonly end: number; time?: number; length?: number } | undefined
   let last: { readonly time: number; readonly length: number | undefined } | undefined
 
   let at = 0
@@ -212,7 +214,13 @@ export const writeDuration = Effect.fnUntraced(function*(
     if (found === "more") break
     if (found === "none") return
     const data = at + found.data
+    if (group !== undefined && at >= group.end) group = undefined
     if (entered.has(found.id)) {
+      if (found.id === blockGroup) {
+        // Only the Segment and a Cluster can have an unknown size
+        if (found.size === undefined) return
+        group = { end: data + found.size }
+      }
       at = data
       continue
     }
@@ -220,21 +228,33 @@ export const writeDuration = Effect.fnUntraced(function*(
     const { id, size } = found
     if (data + size > fileSize) break
     if (id === duration) {
-      target = size === 4 || size === 8 ? { at: data, width: size } : undefined
+      if (size === 4 || size === 8) {
+        const bytes = yield* read(data, size)
+        const view = new DataView(bytes.buffer, bytes.byteOffset, size)
+        if ((size === 4 ? view.getFloat32(0) : view.getFloat64(0)) !== 0) return
+        target = { at: data, width: size }
+      } else {
+        target = undefined
+      }
     } else if (id === timecodeScale || id === timecode || id === blockDuration) {
       if (size > 8) return
       const value = unsigned(yield* read(data, size))
       if (id === timecodeScale) scale = value
       else if (id === timecode) clusterTime = value
-      else if (value > 0 && last !== undefined && last.time === blockTime) last = { time: last.time, length: value }
+      else if (value > 0 && group !== undefined) group.length = value
     } else if (id === simpleBlock || id === block) {
       const header = yield* read(data, Math.min(size, headerLength))
       if (blockHoldsFrame(header, 0, size) !== "none") {
         const track = vintLength(header[0]!, 8)
-        blockTime = clusterTime + new DataView(header.buffer, header.byteOffset + track, 2).getInt16(0)
+        const blockTime = clusterTime + new DataView(header.buffer, header.byteOffset + track, 2).getInt16(0)
         if (last === undefined) last = { time: blockTime, length: undefined }
         else if (blockTime > last.time) last = { time: blockTime, length: blockTime - last.time }
+        if (id === block && group !== undefined) group.time = blockTime
       }
+    }
+    // A BlockDuration replaces the interval once both it and its own Block are read, if that is the last frame
+    if (group?.length !== undefined && group.time !== undefined && group.time === last?.time) {
+      last = { time: group.time, length: group.length }
     }
     at = data + size
   }
