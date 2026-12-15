@@ -362,7 +362,7 @@ interface AdapterConnection {
   apply(declaration: Declaration): Effect<Acknowledged, DeclarationError>   // compile per backend; acknowledge or fail
   resolve(obligation: Obligation, decision: Decision): Effect<Acknowledged, ProtocolError>
   dispatchInput(page: NavigableId, gesture: CompiledGesture): Effect<GestureEvidence, ProtocolError>
-  evaluate(realm: RealmId, call: EvaluationCall): Effect<RemoteResult, ProtocolError>   // a closed page's answer, where the browser still sends one, comes before the realm's end
+  evaluate(realm: RealmId, call: EvaluationCall): Effect<RemoteResult, ProtocolError>   // by value, a closed page's answer takes precedence over the realm's end, in whichever order the wire has them; none by the deadline is `NoReply`
   closing(reason: CloseReason): Effect<void>                     // the browser is closing: records its reason
 }
 ```

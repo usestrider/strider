@@ -1222,8 +1222,10 @@ the action's outcome. So a click whose release runs `window.close()` completes, 
 while input the browser refused because its page had already gone (Firefox's `NoSuchFrame`, a CDP session that
 ended before the release was written) fails with `TargetGone` and the page's reason. Chromium never answers a
 release whose page it closes, so a release written before the page's session ended counts as delivered. Firefox
-answers a call into a page after reporting that the page closed, so text inserted by such a call is delivered when
-that answer says it ran, never because the page closed. Delivery is each input call's own: an action of several, as
+answers a call into a page after reporting that the page closed, and stock WebKit's answer can be read after the
+page's end, so text inserted by such a call is delivered when that answer says it went in, never because the page
+closed: an insertion that a guard or the page's `beforeinput` stopped isn't delivered, and an answer that misses its
+deadline is the action's `Timeout`. Delivery is each input call's own: an action of several, as
 `pressSequentially` is, completes only once the last was taken, and fails when its page closes with characters still
 to send. The actions
 that complete this way are those that send input and return nothing: `click`, `dblclick`, `tap`, `hover`, `dragTo`,

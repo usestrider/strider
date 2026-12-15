@@ -7,5 +7,6 @@ A locator action whose own input closes its page now completes: a click on a but
 ended: detached)` on Chromium, and a `fill` whose `input` handler closes the page no longer fails with `Rejected
 (The insertion guard could not confirm the native input)`. This holds for `click`, `dblclick`, `tap`, `hover`,
 `dragTo`, `check`, `uncheck`, `fill`, `clear`, `press`, and `pressSequentially`; `selectOption`, which returns the
-values it selected, fails with `TargetGone`. An action whose page closes before the browser takes its input, such as on Chromium a
-press that loses its page, fails with `TargetGone` and the page's close reason instead of a protocol error.
+values it selected, fails with `TargetGone`. An action whose page closes before the browser takes its input, such as
+a click whose press closes the page on Firefox and stock WebKit, fails with `TargetGone` and the page's close reason
+instead of a protocol error.
