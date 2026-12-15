@@ -11,4 +11,4 @@ complete with the path of a file no player could read. A popup that closes while
 since Firefox writes none of its frames.
 
 The file now also has a duration, which Firefox leaves at zero: Strider writes it into the finished file, changing
-nothing else in it. Nothing breaks: the file only gains a duration.
+nothing else in it.
