@@ -393,8 +393,9 @@ export const engine = (backend: Backend) =>
             assert(result._tag === "Value" && result.value.type === "string", JSON.stringify(result))
             const { roleResult, afterRole, viewportResult, afterViewport, kept } = JSON.parse(result.value.value)
             for (const outcome of [roleResult, viewportResult]) {
-              if (kept) assert.isTrue(outcome)
-              else assert.include(outcome, "The page has no Map")
+              if (kept) {
+                assert.isTrue(outcome)
+              } else assert.include(outcome, "The page has no Map")
             }
             const released = { timers: 0, frames: 0, observers: 0, listeners: 0 }
             assert.deepStrictEqual({ afterRole, afterViewport }, { afterRole: released, afterViewport: released })
@@ -1290,8 +1291,9 @@ export const engine = (backend: Backend) =>
               return JSON.stringify({ kept, outcome, left })
             `
             )
-            if (result.kept) assert.strictEqual(result.outcome, "Check")
-            else assert.include(result.outcome, "The page has no Promise")
+            if (result.kept) {
+              assert.strictEqual(result.outcome, "Check")
+            } else assert.include(result.outcome, "The page has no Promise")
             assert.deepStrictEqual(result.left, [0, 0, 0, 0])
           }), timeout)
         it.effect("cooperative cancellation and deadline expiry release observers, frames, timers and listeners", () =>
