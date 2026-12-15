@@ -111,39 +111,3 @@ export const declaration = (fn: Function): string => {
   declarations.set(fn, found)
   return found
 }
-
-// A character no token holds, but a comment, a string, a template and a regular expression do
-const stray = "\u0001"
-
-/**
- * The URL a declaration names itself with, by the last `sourceURL` directive Firefox reads in it, or `undefined` where
- * it has none. Firefox reads a directive, `#` or `@`, one space, then `sourceURL=` or `sourceMappingURL=`, right after
- * a line comment's `//` and anywhere in a block comment. Its URL runs to the next whitespace or the block comment's
- * end, so a `#` inside one directive's URL starts no other. The same text inside a string, a template, a regular
- * expression or later in a line comment names nothing, as in a function that writes a script, so the parser is asked
- * which it is: a stray character before a line comment breaks the source, and one after a `*\/` breaks it only inside
- * a block comment, once a `/` there is known to close nothing. A source that doesn't parse here, as where compiling
- * code is refused, is taken to name nothing, whatever Firefox would read in it.
- */
-export const sourceUrl = (source: string): string | undefined => {
-  if (!/[#@] sourceURL=\S/.test(source) || !isExpression(source)) return undefined
-  const breaks = (index: number, text: string) =>
-    !isExpression(`${source.slice(0, index)}${text}${source.slice(index)}`)
-  const directive = /[#@] source(Mapping)?URL=(\S*)/g
-  let found: string | undefined
-  for (let match = directive.exec(source); match !== null; match = directive.exec(source)) {
-    const at = match.index
-    let url = match[2]!
-    if (!(source.startsWith("//", at - 2) && breaks(at - 2, stray))) {
-      if (!breaks(at, ` */${stray}`) || breaks(at, ` /${stray}`)) {
-        // Not a directive, so one may start inside it
-        directive.lastIndex = at + 1
-        continue
-      }
-      url = url.split("*/")[0]!
-      directive.lastIndex = at + match[0].length - match[2]!.length + url.length
-    }
-    if (match[1] === undefined && url !== "") found = url
-  }
-  return found
-}

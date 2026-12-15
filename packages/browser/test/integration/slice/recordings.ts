@@ -1403,7 +1403,7 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
           yield* page.getByText("You logged into a secure area!").pipe(Expect.toBeVisible)
         }), timeout)
 
-      it.effect("keeps generated script names out of page stacks logged to a trace", () =>
+      it.effect("shows page code nothing of the library's in a stack it reads or logs", () =>
         Effect.gen(function*() {
           const page = yield* SharedContext.newPage
           const trace = yield* Trace.record(page)
@@ -1417,10 +1417,10 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
           const out = path.join(directory(), "trace.zip")
           yield* trace.exportTrace(out)
           const archived = lines((yield* unzip(out)).get("trace.trace")).find((event) => event.type === "console")
-          assert.notMatch(JSON.stringify(message.stackTrace), /__strider_(?:evaluation|settle)_/)
+          assert.notMatch(JSON.stringify(message.stackTrace), /strider/i)
           assert.strictEqual(message.text, stack)
           assert.strictEqual(archived?.text, stack)
-          assert.notMatch(stack, /__strider_(?:evaluation|settle)_/)
+          assert.notMatch(stack, /strider|settle/i)
         }).pipe(Effect.scoped), timeout)
 
       it.effect(

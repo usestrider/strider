@@ -48,6 +48,7 @@ import { animations } from "./animations.ts"
 import {
   consoleMethodReads,
   crossSiteFrameNamedById,
+  evaluationFrameUrl,
   evaluationStackPositions,
   frameNameSource,
   fullySupports,
@@ -2367,7 +2368,9 @@ export const contents = (
             const { origin } = yield* site
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
-              yield* page.goto(fixtureUrl(origin, `<p>hi</p>`), { waitUntil: "load" })
+              const url = fixtureUrl(origin, `<p>hi</p>`)
+              yield* page.goto(url, { waitUntil: "load" })
+              const code = evaluationFrameUrl[name](url)
               const evaluate = yield* evaluator(page)
               const exceptionOf = (exit: Exit.Exit<unknown, unknown>) => {
                 const reason = (reasonOf(exit) as unknown as Page.PageError).reason
@@ -2386,9 +2389,9 @@ export const contents = (
               const stack = (evaluationStackPositions[name]
                 ? [
                   "Error: boom",
-                  "    at inner (<anonymous>:4:28)",
-                  "    at middle (<anonymous>:3:30)",
-                  "    at outer (<anonymous>:2:10)"
+                  `    at inner (${code}:4:28)`,
+                  `    at middle (${code}:3:30)`,
+                  `    at outer (${code}:2:10)`
                 ]
                 : ["Error: boom", "    at inner", "    at middle", "    at outer"]).join("\n")
               const text = exceptionOf(
@@ -2427,6 +2430,7 @@ export const contents = (
                 return reason._tag === "EvaluationThrown" ? reason.exception.stack : undefined
               }
               // Built from fixed text, so its lines and columns are the same whatever compiles this file
+              const code = evaluationFrameUrl[name](url)
               const arrow = new Function("return () => { throw new Error(\"top\") }")() as () => never
               const callsPage = new Function("return () => pageThrows()")() as () => never
               const evaluate = yield* evaluator(page)
@@ -2439,8 +2443,8 @@ export const contents = (
                 // evaluated code no position
                 evaluationStackPositions[name]
                   ? {
-                    arrow: Option.some("Error: top\n    at <anonymous>:1:16"),
-                    page: Option.some(`Error: page\n    at pageThrows (${url}:3:9)\n    at <anonymous>:1:8`)
+                    arrow: Option.some(`Error: top\n    at ${code}:1:16`),
+                    page: Option.some(`Error: page\n    at pageThrows (${url}:3:9)\n    at ${code}:1:8`)
                   }
                   : {
                     arrow: Option.some("Error: top\n    at <anonymous>"),
@@ -2490,51 +2494,19 @@ export const contents = (
         timeout
       )
 
-      it.effect("keeps the caller's frames when a source URL contains a null character", () =>
+      it.effect("keeps a source URL that is a name, not an absolute URL", () =>
         Effect.gen(function*() {
           const page = yield* SharedContext.newPage
           const evaluate = yield* evaluator(page)
           const fn = new Function(
-            "return function own() {\n  throw new Error(\"boom\")\n  //# sourceURL=app.js\u0000suffix\n}"
-          )() as () => never
-          const reason = (reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError).reason
-          assert.strictEqual(reason._tag, "EvaluationThrown")
-          if (reason._tag === "EvaluationThrown") {
-            const lines = Option.getOrThrow(reason.exception.stack).split("\n")
-            assert.include(lines[1], "at own")
-            assert.lengthOf(lines, 2)
-          }
-        }).pipe(Effect.scoped), timeout)
-
-      it.effect("keeps an evaluation stack when a source map URL ends in a hash", () =>
-        Effect.gen(function*() {
-          const page = yield* SharedContext.newPage
-          const evaluate = yield* evaluator(page)
-          const fn = new Function(
-            "return function own() {\n  throw new Error(\"boom\")\n  /*# sourceMappingURL=app.map# sourceURL=ignored.js */\n}"
-          )() as () => never
-          const reason = (reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError).reason
-          assert.deepStrictEqual(
-            reason._tag === "EvaluationThrown" ? reason.exception.stack : undefined,
-            Option.some(
-              evaluationStackPositions[name] ? "Error: boom\n    at own (<anonymous>:2:9)" : "Error: boom\n    at own"
-            )
-          )
-        }).pipe(Effect.scoped), timeout)
-
-      it.effect("keeps an explicit source URL that matches the default evaluation name", () =>
-        Effect.gen(function*() {
-          const page = yield* SharedContext.newPage
-          const evaluate = yield* evaluator(page)
-          const fn = new Function(
-            "return function own() {\n  throw new Error(\"boom\")\n  //# sourceURL=__strider_evaluation__\n}"
+            "return function own() {\n  throw new Error(\"boom\")\n  //# sourceURL=app.js\n}"
           )() as () => never
           const reason = (reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError).reason
           assert.deepStrictEqual(
             reason._tag === "EvaluationThrown" ? reason.exception.stack : undefined,
             Option.some(
               evaluationStackPositions[name]
-                ? "Error: boom\n    at own (__strider_evaluation__:2:9)"
+                ? "Error: boom\n    at own (app.js:2:9)"
                 : "Error: boom\n    at own"
             )
           )
@@ -2554,35 +2526,43 @@ export const contents = (
           )
         }).pipe(Effect.scoped), timeout)
 
-      it.effect("keeps the last page frame in a truncated stack when the evaluation shares its URL", () =>
+      it.effect("gives the frames of an Error a function the evaluation awaits throws", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const evaluate = yield* evaluator(page)
+          const fn = new Function(
+            "return async function outer() {\n  await inner()\n  async function inner() { await null; throw new Error(\"boom\") }\n}"
+          )() as () => never
+          const reason = (reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError).reason
+          const stack = reason._tag === "EvaluationThrown" ? Option.getOrThrow(reason.exception.stack) : ""
+          assert.match(stack.split("\n")[1] ?? "", /^    at inner\b/)
+        }).pipe(Effect.scoped), timeout)
+
+      it.effect("keeps the last page frame in a truncated stack when it is where the browser's call would be", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
           const page = yield* SharedContext.newPage
-          const url = "https://example.com/shared.js"
-          // The browser call falls outside the captured stack. The last frame is the page's anonymous
-          // recursive call on line four, where Firefox also puts the call of a three-line declaration.
-          const html = `<script>
-function register(f) { window.start = () => f(f, 256) }
+          // The browser's call falls outside the captured stack. The last frame is the page's unnamed recursive call,
+          // at 3:17 of the document, where Firefox also puts its call of a function whose third line has 14 characters.
+          const html = `<script>function register(f) { window.start = () => f(f, 256) }
 register(function (self, n) {
   if (n) return self(self, n - 1)
   throw new Error("boom")
 })
-//# sourceURL=${url}
 </script>`
           yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
-          const stack = Effect.fnUntraced(function*(sourceUrl: string) {
-            const fn = new Function(`return () => {\n  start()\n  /*# sourceURL=${sourceUrl} */}`)() as () => never
+          const lines = Effect.fnUntraced(function*(length: number) {
+            const fn = new Function(`return () => {\n  start()\n${"}".padStart(length)}`)() as () => never
             const reason =
               (reasonOf(yield* Effect.exit(page.evaluateInMainWorld(fn))) as unknown as Page.PageError).reason
             if (reason._tag !== "EvaluationThrown") {
               assert.fail("expected an error thrown by the page")
             }
-            return Option.getOrThrow(reason.exception.stack).split("\n").length
+            return Option.getOrThrow(reason.exception.stack).split("\n")
           })
-          const distinct = yield* stack("https://example.com/evaluation.js")
-          const shared = yield* stack(url)
-          assert.isAbove(distinct, 1)
-          assert.strictEqual(shared, distinct)
+          const apart = yield* lines(1)
+          assert.isAbove(apart.length, 2)
+          assert.deepStrictEqual(yield* lines(14), apart)
         }).pipe(Effect.scoped), timeout)
 
       it.effect("preserves a user run frame, an async frame, and a last-line frame", () =>
@@ -2590,8 +2570,10 @@ register(function (self, n) {
           const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
-            yield* page.goto(fixtureUrl(origin, "<p>hi</p>"), { waitUntil: "load" })
+            const url = fixtureUrl(origin, "<p>hi</p>")
+            yield* page.goto(url, { waitUntil: "load" })
             const evaluate = yield* evaluator(page)
+            const code = evaluationFrameUrl[name](url)
             const actual: Array<Option.Option<string> | undefined> = []
             for (
               const source of [
@@ -2608,9 +2590,9 @@ register(function (self, n) {
               actual,
               evaluationStackPositions[name]
                 ? [
-                  Option.some("Error: boom\n    at run (<anonymous>:1:25)"),
-                  Option.some("Error: boom\n    at later (<anonymous>:1:58)"),
-                  Option.some("Error: boom\n    at <anonymous>:2:7")
+                  Option.some(`Error: boom\n    at run (${code}:1:25)`),
+                  Option.some(`Error: boom\n    at later (${code}:1:58)`),
+                  Option.some(`Error: boom\n    at ${code}:2:7`)
                 ]
                 : [
                   Option.some("Error: boom\n    at run"),
@@ -2626,7 +2608,8 @@ register(function (self, n) {
           const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
-            yield* page.goto(fixtureUrl(origin, "<p>hi</p>"), { waitUntil: "load" })
+            const url = fixtureUrl(origin, "<p>hi</p>")
+            yield* page.goto(url, { waitUntil: "load" })
             const evaluate = yield* evaluator(page)
             // A bare CR is a JavaScript line terminator, just as LF is.
             const fn = new Function("return () => {\rthrow new Error(\"boom\") }")() as () => never
@@ -2639,7 +2622,7 @@ register(function (self, n) {
               reason.exception.stack,
               Option.some(
                 evaluationStackPositions[name]
-                  ? "Error: boom\n    at <anonymous>:2:7"
+                  ? `Error: boom\n    at ${evaluationFrameUrl[name](url)}:2:7`
                   : "Error: boom\n    at <anonymous>"
               )
             )
@@ -3031,7 +3014,9 @@ register(function (self, n) {
             assert.strictEqual(String(secret), `JSHandle(${secret.realm} object)`)
             if (
               yield* isolatedRefused(
-                page.locator("#x").evaluateHandle((element) => element)
+                page.locator("#x").evaluateHandle((element) =>
+                  element
+                )
               )
             ) {
               return

@@ -58,12 +58,22 @@ export const beforeUnloadMessage: Readonly<Record<string, string>> = {
 }
 
 /**
- * The stack of the Error created in the returned thenable, with its caller's frames.
+ * The stack of an Error made in a thenable an evaluation on a blank page returned, with its caller's frames.
  */
 export const thenableRejectionStack: Readonly<Record<"Chromium" | "Firefox" | "WebKit", Option.Option<string>>> = {
   Chromium: Option.some("Error: boom\n    at late (<anonymous>:3:28)\n    at Object.then (<anonymous>:2:37)"),
-  Firefox: Option.some("Error: boom\n    at late (<anonymous>:3:28)\n    at then (<anonymous>:2:37)"),
+  Firefox: Option.some("Error: boom\n    at late (about:blank:3:28)\n    at then (about:blank:2:37)"),
   WebKit: Option.some("Error: boom\n    at late\n    at then")
+}
+
+/**
+ * What a stack writes for the URL of evaluated code that names no source URL, on a page at `url`: Firefox gives the
+ * page's. Stock WebKit's frames of it have no place to write one in (`evaluationStackPositions`).
+ */
+export const evaluationFrameUrl: Readonly<Record<"Chromium" | "Firefox" | "WebKit", (url: string) => string>> = {
+  Chromium: () => "<anonymous>",
+  Firefox: (url) => url,
+  WebKit: () => "<anonymous>"
 }
 
 /**
