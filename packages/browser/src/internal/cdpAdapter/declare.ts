@@ -186,7 +186,7 @@ const viewport = (
         Stream.mapEffect(() =>
           dimensions(state, target).pipe(Effect.tap((value) =>
             Effect.sync(() => {
-              if (Option.isSome(operation)) operation.value.observe(value)
+              if (Option.isSome(operation)) operation.value.observeValue(value)
             })
           ))
         ),

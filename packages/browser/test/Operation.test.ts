@@ -71,7 +71,7 @@ describe("Operation", () => {
 
     it.effect("retains PreparingFocus history when an apply call is unanswered or confirmed blocked", () =>
       Effect.gen(function*() {
-        const preparingFocus = { _tag: "PreparingFocus", from: "input#other" }
+        const preparingFocus = { _tag: "PreparingFocus", from: "input#other" } as const
         const unanswered = yield* timeoutAfter((record) => {
           record.markSent()
           record.markNotSent()

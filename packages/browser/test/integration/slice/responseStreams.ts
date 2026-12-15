@@ -7,10 +7,11 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Result from "effect/Result"
 import * as Stream from "effect/Stream"
 import * as http from "node:http"
 import { site as frames } from "../adapter/harness.ts"
-import { fullySupports, status, supports } from "./capabilities.ts"
+import { fullySupports, keepsCachedResponseBody, status, supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -23,6 +24,7 @@ const textBodies = {
 const site = Effect.gen(function*() {
   const releases = new Map<string, () => void>()
   const writes = new Map<string, (text: string) => void>()
+  let stylesheets = 0
   const server = http.createServer((request, response) => {
     if (request.url === "/document-empty") {
       response.writeHead(204)
@@ -52,6 +54,14 @@ const site = Effect.gen(function*() {
         response.write(text)
       })
       releases.set(request.url, request.url === "/broken" ? () => response.destroy() : () => response.end("last"))
+    } else if (request.url === "/styled") {
+      response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
+      response.end(`<link rel="stylesheet" href="/cached.css"><title>styled</title>`)
+    } else if (request.url === "/cached.css") {
+      // Cacheable, so a reload serves it from the browser's cache
+      stylesheets++
+      response.writeHead(200, { "content-type": "text/css", "cache-control": "public, max-age=10031518" })
+      response.end("body { color: red }")
     } else if (request.url !== undefined && request.url in textBodies) {
       const body = textBodies[request.url as keyof typeof textBodies]
       response.writeHead(200, { "content-type": body.type, "cache-control": "no-store" })
@@ -75,6 +85,7 @@ const site = Effect.gen(function*() {
   assert(address !== null && typeof address !== "string")
   return {
     origin: `http://127.0.0.1:${address.port}`,
+    stylesheets: () => stylesheets,
     write: (path: string, text: string) => {
       const write = writes.get(path)
       assert(write !== undefined)
@@ -154,6 +165,31 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
           timeout
         )
       }
+
+      it.effect(
+        "reads the body of a stylesheet a reload serves from the browser's cache, or refuses it where none is kept",
+        () =>
+          Effect.gen(function*() {
+            const { page, served } = yield* open()
+            yield* page.goto(`${served.origin}/styled`, { waitUntil: "load" })
+            const next = yield* NetworkResponse.next(page, { url: "**/cached.css", body: (message) => message.text })
+            yield* page.reload({ waitUntil: "load" })
+            const response = yield* Effect.result(next)
+            assert.strictEqual(served.stylesheets(), 1, "the reload took the stylesheet from the cache")
+            if (keepsCachedResponseBody[name as keyof typeof keepsCachedResponseBody]) {
+              assert(Result.isSuccess(response), `read the body: ${Result.isFailure(response) ? response.failure : ""}`)
+              assert.strictEqual(response.success.status, 200)
+              assert.strictEqual(response.success.body, "body { color: red }")
+            } else {
+              // Nothing was evicted: the browser kept no body for a response its cache served
+              assert(Result.isFailure(response), "the body of a cached response is refused")
+              assert.instanceOf(response.failure, NetworkResponse.ResponseError)
+              assert.deepInclude(response.failure.reason, { _tag: "BodyUnavailable", why: "notCollected" })
+              assert.notInclude(response.failure.message, "service worker", "service-worker bodies can be collected")
+            }
+          }),
+        timeout
+      )
 
       it.effect(
         "delivers on arrival, and gives chunks before the response ends where the browser reports them",

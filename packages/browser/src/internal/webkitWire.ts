@@ -15,7 +15,9 @@
  * - **A worker** is reached through its target the same way, wrapped in `Worker.sendMessageToWorker` and
  *   `Worker.dispatchMessageFromWorker`, and announced by `Worker.workerCreated`. A worker that a worker starts is
  *   announced on its starter's session, once that session has `Worker.enable`, and reached through it: one more
- *   wrapping for each worker on its path.
+ *   wrapping for each worker on its path. `Worker.workerTerminated` ends it, and so does a `Page.frameNavigated`
+ *   for its target's main frame: WebKit can omit a dedicated worker's `workerTerminated` when the document is
+ *   replaced. The adapter ends the worker in the model at that commit too (`webkitAdapter/tree.ts`).
  *
  * A wrapper is a command of its own, with an id. Each one takes the negated id of the command it carries:
  * WebKit accepts negative ids, and the wrapped command's reply still comes with the positive id. The wrapper's
@@ -239,6 +241,17 @@ export const wire: Wire = {
         if (worker !== undefined) sessions.ended(worker, "targetDestroyed")
         return
       }
+      case "Page.frameNavigated":
+        // WebKit can omit `Worker.workerTerminated` for a target's dedicated workers when its main frame commits a
+        // new document, and doesn't say which frame started one, so their sessions end with the main document, and
+        // those of the workers they started with them. The adapter ends them in the model at the same commit. A
+        // worker the new document starts is announced after this, and messages from an ended one are dropped
+        if (at?._tag === "Target" && isRecord(params.frame) && params.frame.parentId === undefined) {
+          for (const child of sessions.children(targetKey(at.pageProxyId, at.targetId))) {
+            sessions.ended(child, "targetDestroyed")
+          }
+        }
+        return
     }
   },
   errors

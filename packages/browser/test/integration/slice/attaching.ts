@@ -8,6 +8,7 @@ import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
 import {
   Browser,
+  Deadline,
   Dialog,
   Expect,
   Har,
@@ -536,6 +537,38 @@ export const attaching = (
                 )
                 assert.strictEqual(href, requested)
                 assert.strictEqual(yield* page.url, href)
+              }))
+            }).pipe(Effect.provide(attached))
+          }), timeout)
+
+        it.effect("reports an already loaded page's documents complete when attaching, its child frame's too", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const loaded = fixtureUrl(
+              origin,
+              `<h1>Framed</h1><iframe id="child" src="${fixtureUrl(origin, "<p>child</p>")}"></iframe>`
+            )
+            const { layer: attached } = yield* start(loaded, tabUrl(origin, "Other"))
+            // The first client waits for the frame's content, so the next one attaches to documents already loaded
+            yield* Effect.gen(function*() {
+              const page = yield* byHeading(yield* Browser.Browser, "Framed")
+              yield* Effect.scoped(Effect.gen(function*() {
+                const reader = yield* page.inspect
+                yield* reader.frame(reader.locator("#child")).locator("p").pipe(Expect.toHaveText("child"))
+              }))
+            }).pipe(Effect.provide(attached))
+            yield* Effect.gen(function*() {
+              const page = yield* byHeading(yield* Browser.Browser, "Framed")
+              yield* page.status.waitFor((status) =>
+                status._tag === "Open" && status.document.readiness === "complete"
+              ).pipe(Deadline.within("1 second"))
+              yield* Effect.scoped(Effect.gen(function*() {
+                const reader = yield* page.inspect
+                const frame = yield* reader.frame(reader.locator("#child")).resolve
+                yield* frame.status.waitFor((status) =>
+                  status._tag === "Attached" && Option.isSome(status.document) &&
+                  status.document.value.readiness === "complete"
+                ).pipe(Deadline.within("1 second"))
               }))
             }).pipe(Effect.provide(attached))
           }), timeout)

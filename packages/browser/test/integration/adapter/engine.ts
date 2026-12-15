@@ -192,20 +192,21 @@ const trackCooperativeResources = `() => {
     return id
   }
   globalThis.cancelAnimationFrame = (id) => { resources.frames.delete(id); cancel(id) }
-  const Observer = globalThis.MutationObserver
-  globalThis.MutationObserver = class extends Observer {
-    observe(...args) { resources.observers.add(this); return super.observe(...args) }
-    disconnect() { resources.observers.delete(this); return super.disconnect() }
-  }
-  const add = globalThis.addEventListener.bind(globalThis)
-  const remove = globalThis.removeEventListener.bind(globalThis)
-  globalThis.addEventListener = (type, callback, options) => {
+  // The methods, not the constructor, which launched stock WebKit keeps for the engine before this runs
+  const { observe, disconnect } = MutationObserver.prototype
+  MutationObserver.prototype.observe = function(...args) { resources.observers.add(this); return observe.apply(this, args) }
+  MutationObserver.prototype.disconnect = function() { resources.observers.delete(this); return disconnect.call(this) }
+  // The prototype's, which the engine takes as it installs, not the window's own. Firefox's isolated worlds ignore a
+  // second replacement, so a case that needs registration to fail names the types in engineTestRefusedTypes
+  const { addEventListener: add, removeEventListener: remove } = EventTarget.prototype
+  EventTarget.prototype.addEventListener = function(type, callback, options) {
+    if (globalThis.engineTestRefusedTypes?.includes(type)) throw new Error("No listener for " + type)
     resources.listeners.add(callback)
-    add(type, callback, options)
+    add.call(this ?? globalThis, type, callback, options)
   }
-  globalThis.removeEventListener = (type, callback, options) => {
+  EventTarget.prototype.removeEventListener = function(type, callback, options) {
     resources.listeners.delete(callback)
-    remove(type, callback, options)
+    remove.call(this ?? globalThis, type, callback, options)
   }
   Object.defineProperty(globalThis, Symbol.for("@usestrider/browser/clock/real"), {
     value: {
@@ -278,6 +279,207 @@ export const engine = (backend: Backend) =>
     ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor)))
     layer(fixture, { excludeTestServices: true })(
       (it) => {
+        it.effect("installs where the page has removed the constructors it takes", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              "<p>Seen</p>",
+              // Not deleted: Firefox's sandbox has them from the window behind it, which a delete leaves there
+              `() => {
+                for (const name of [
+                  "CSSStyleSheet", "Event", "InputEvent", "IntersectionObserver", "Map", "MutationObserver",
+                  "WeakMap", "WeakRef", "XMLSerializer"
+                ]) Object.defineProperty(globalThis, name, { value: undefined, configurable: true })
+              }`
+            )
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector: "p" }] })), 1)
+            // The missing observer is still named if the page removes the error constructor after installation.
+            const removed = yield* call(
+              `() => { Object.defineProperty(globalThis, "TypeError", { value: undefined, configurable: true }) }`,
+              []
+            )
+            assert(removed._tag === "Value")
+            const waited = yield* call(Engine.run, [string(JSON.stringify(
+              {
+                op: "expect",
+                steps: [{ _tag: "Css", selector: "#absent" }],
+                expectation: { _tag: "Visible" },
+                cap: 100
+              } satisfies Engine.Request
+            ))])
+            // Launched stock WebKit kept them as the document started, so there nothing is missing
+            const kept = yield* call(
+              `() => globalThis[Symbol.for("@usestrider/browser/constructors")] !== undefined`,
+              []
+            )
+            assert.deepStrictEqual(kept, {
+              _tag: "Value",
+              value: { type: "boolean", value: backend.name.startsWith("WebKit") }
+            })
+            if (backend.name.startsWith("WebKit")) {
+              assert(waited._tag === "Value" && waited.value.type === "string", JSON.stringify(waited))
+              assert.strictEqual(JSON.parse(waited.value.value)._tag, "Expected")
+              return
+            }
+            assert(waited._tag === "Exception", JSON.stringify(waited))
+            assert.include(waited.text, "The page has no MutationObserver")
+          }), timeout)
+
+        it.effect("reports a missing role cache when a match appears during an expectation round", () =>
+          Effect.gen(function*() {
+            const { adapter, call } = yield* open(
+              backend,
+              "<main></main>",
+              `() => { Object.defineProperty(globalThis, "Map", { value: undefined, configurable: true }) }`
+            )
+            const request = {
+              op: "expect",
+              steps: [{ _tag: "Css", selector: "h1" }],
+              expectation: { _tag: "Role", expected: "heading" },
+              cap: 500
+            } satisfies Engine.Request
+            const result = yield* call(
+              `async function(request) {
+                const round = (${Engine.run})(request)
+                document.querySelector("main").append(document.createElement("h1"))
+                return await round
+              }`,
+              [string(JSON.stringify(request))]
+            )
+            const capabilities = yield* SubscriptionRef.get(adapter.capabilities)
+            if (
+              capabilities.entries.some((entry) =>
+                entry.name === "isolatedWorlds" && entry.status === "unsupported"
+              )
+            ) {
+              assert(result._tag === "Value" && result.value.type === "string", JSON.stringify(result))
+              assert.isTrue(JSON.parse(result.value.value).passed)
+            } else {
+              assert(result._tag === "Exception", JSON.stringify(result))
+              assert.include(result.text, "The page has no Map")
+            }
+          }), timeout)
+
+        it.effect("releases a round's resources when a missing Map rejects an expectation", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              "<main></main>",
+              `() => {
+                (${trackCooperativeResources})()
+                Object.defineProperty(globalThis, "Map", { value: undefined, configurable: true })
+              }`
+            )
+            const result = yield* call(
+              `async () => {
+                const invoke = ${Engine.run}
+                const round = (selector, expectation, token) => invoke(JSON.stringify({
+                  op: "expect", steps: [{ _tag: "Css", selector }], expectation, token, cap: 500
+                }))
+                const resources = globalThis.engineTestResources
+                const counts = () => Object.fromEntries(Object.entries(resources).map(([key, set]) => [key, set.size]))
+                const role = round("h1", { _tag: "Role", expected: "heading" })
+                document.querySelector("main").append(document.createElement("h1"))
+                const outcome = async (pending) => {
+                  try { return JSON.parse(await pending).passed } catch (error) { return String(error) }
+                }
+                const roleResult = await outcome(role)
+                const afterRole = counts()
+                const viewportResult = await outcome(round("#absent", { _tag: "Viewport", inViewport: false, ratio: 0 }, "v"))
+                const afterViewport = counts()
+                const kept = globalThis[Symbol.for("@usestrider/browser/constructors")]?.Map !== undefined
+                return JSON.stringify({ roleResult, afterRole, viewportResult, afterViewport, kept })
+              }`,
+              []
+            )
+            assert(result._tag === "Value" && result.value.type === "string", JSON.stringify(result))
+            const { roleResult, afterRole, viewportResult, afterViewport, kept } = JSON.parse(result.value.value)
+            for (const outcome of [roleResult, viewportResult]) {
+              if (kept) {
+                assert.isTrue(outcome)
+              } else assert.include(outcome, "The page has no Map")
+            }
+            const released = { timers: 0, frames: 0, observers: 0, listeners: 0 }
+            assert.deepStrictEqual({ afterRole, afterViewport }, { afterRole: released, afterViewport: released })
+          }), timeout)
+
+        it.effect("releases what a round, a watch or a cooperative wait started when its setup throws partway", () =>
+          Effect.gen(function*() {
+            // The last listener each one adds fails
+            const { call } = yield* open(
+              backend,
+              "<title>Waiting</title>",
+              `() => {
+                (${trackCooperativeResources})()
+                globalThis.engineTestRefusedTypes = ["focusout", "readystatechange"]
+              }`
+            )
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              const run = (request) => (${Engine.run})(JSON.stringify(request))
+              const request = { op: "expect", steps: [], cap: 2000,
+                expectation: { _tag: "Title", expected: { _tag: "String", value: "Ready", exact: true } } }
+              const observed = {}
+              const record = async (name, start) => {
+                let outcome
+                try { outcome = JSON.stringify(await start()) } catch (error) { outcome = String(error) }
+                const left = Object.values(globalThis.engineTestResources).map((set) => set.size)
+                observed[name] = { outcome, left }
+              }
+              await record("round", () => run(request))
+              await record("watch", () => run({ op: "change", token: null, next: "watch", signals: "all", cap: 2000 }))
+              await record("cooperative", async () => {
+                const first = await command({ command: "start", budget: 2000, request: { ...request,
+                  expectation: { _tag: "URL", expected: { _tag: "String", value: "absent", exact: true } } } })
+                return await command({ command: "resume", token: first.token, left: 2000, decision: "continue" })
+              })
+              return JSON.stringify(observed)
+            `
+            )
+            for (const name of ["round", "watch", "cooperative"]) {
+              assert.include(result[name].outcome, "No listener for", name)
+              assert.deepStrictEqual(result[name].left, [0, 0, 0, 0], name)
+            }
+          }), timeout)
+
+        it.effect("releases an ordinary round when registering a page listener throws", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              "<title>Waiting</title>",
+              `() => {
+                (${trackCooperativeResources})()
+                const add = globalThis.addEventListener
+                const listeners = Object.create(null)
+                globalThis.addEventListener = (type, listener, options) => {
+                  (listeners[type] ??= new Set()).add(listener)
+                  add(type, listener, options)
+                }
+              }`
+            )
+            const result = yield* call(
+              `async () => {
+                // The installed engine still has Set. The page's registration wrapper reads its own global.
+                Object.defineProperty(globalThis, "Set", { value: undefined, configurable: true })
+                const request = { op: "expect", steps: [], cap: 100,
+                  expectation: { _tag: "Title", expected: { _tag: "String", value: "Ready", exact: true } } }
+                let outcome
+                try { outcome = JSON.parse(await (${Engine.run})(JSON.stringify(request))).passed }
+                catch (error) { outcome = String(error) }
+                const left = Object.values(globalThis.engineTestResources).map((set) => set.size)
+                return JSON.stringify({ outcome, left })
+              }`,
+              []
+            )
+            assert(result._tag === "Value" && result.value.type === "string", JSON.stringify(result))
+            const { outcome, left } = JSON.parse(result.value.value)
+            if (outcome !== false) {
+              assert.include(outcome, "Set")
+            }
+            assert.deepStrictEqual(left, [0, 0, 0, 0])
+          }), timeout)
+
         it.effect("stops Web Animations started by chained finish handlers during a capture", () =>
           Effect.gen(function*() {
             const { call, send } = yield* open(backend, "<div id=\"box\"></div>")
@@ -399,6 +601,7 @@ export const engine = (backend: Backend) =>
               const forgotten = await send({ op: "change", steps: [], token: first.token, next: "forgotten", cap: 0 })
               await send({ op: "unwatch", token: forgotten.token })
               const second = await arm("second")
+              const live = sizes().observers
               const pending = send({ op: "change", steps: [], token: second.token, next: "successor", cap: 1000 })
               await send({ op: "unwatch", token: second.token })
               const released = await pending
@@ -406,13 +609,14 @@ export const engine = (backend: Backend) =>
               await send({ op: "unwatch", token: second.token })
               const afterRelease = sizes()
               globalThis.engineTestAdvance(60000)
-              return JSON.stringify({ forgotten: forgotten.changed, released, afterRelease, afterExpiry: sizes() })
+              return JSON.stringify({ forgotten: forgotten.changed, live, released, afterRelease, afterExpiry: sizes() })
             }`,
               []
             )
             assert(result._tag === "Value" && result.value.type === "string")
             const observed = JSON.parse(result.value.value)
             assert.isTrue(observed.forgotten)
+            assert.strictEqual(observed.live, 1)
             assert.deepStrictEqual(observed.released, { _tag: "Watching", changed: false, token: "" })
             assert.deepStrictEqual(observed.afterRelease, { timers: 1, frames: 0, observers: 0, listeners: 0 })
             assert.deepStrictEqual(observed.afterExpiry, { timers: 0, frames: 0, observers: 0, listeners: 0 })
@@ -426,6 +630,7 @@ export const engine = (backend: Backend) =>
               const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
               const send = async (request) => JSON.parse(await engine.run(JSON.stringify(request)))
               await send({ op: "change", steps: [], token: null, next: "first", cap: 0, signals: "mutations" })
+              const live = globalThis.engineTestResources.observers.size
               const pending = send({ op: "change", steps: [], token: "first", next: "next", cap: 10, signals: "mutations" })
               await send({ op: "unwatch", token: "next" })
               globalThis.engineTestAdvance(10)
@@ -433,7 +638,7 @@ export const engine = (backend: Backend) =>
               const resources = globalThis.engineTestResources
               const beforeExpiry = { observers: resources.observers.size, frames: resources.frames.size, listeners: resources.listeners.size }
               globalThis.engineTestAdvance(60000)
-              return JSON.stringify({ answer, beforeExpiry,
+              return JSON.stringify({ answer, live, beforeExpiry,
                 afterExpiry: Object.fromEntries(Object.entries(resources).map(([key, value]) => [key, value.size])) })
             }`,
               []
@@ -441,6 +646,7 @@ export const engine = (backend: Backend) =>
             assert(result._tag === "Value" && result.value.type === "string")
             const observed = JSON.parse(result.value.value)
             assert.strictEqual(observed.answer.changed, false)
+            assert.strictEqual(observed.live, 1)
             assert.deepStrictEqual(observed.beforeExpiry, { observers: 0, frames: 0, listeners: 0 })
             assert.deepStrictEqual(observed.afterExpiry, { timers: 0, frames: 0, observers: 0, listeners: 0 })
           }), timeout)
@@ -592,25 +798,21 @@ export const engine = (backend: Backend) =>
                 backend,
                 `<style>#s{height:40px;overflow:auto}#go{margin-top:120px}#tail{height:300px}</style><div id="s"><button id="go">Go</button><div id="tail"></div></div>`,
                 `() => {
-                  const Native = IntersectionObserver
+                  // The engine reads the observed box in its callback, so the page changes right before its answer
                   let changed = false
-                  globalThis.IntersectionObserver = class extends Native {
-                    constructor(callback, options) {
-                      super((entries, observer) => {
-                        if (!changed) {
-                          changed = true
-                          const go = document.getElementById("go")
-                          ${
+                  Object.defineProperty(IntersectionObserverEntry.prototype, "intersectionRect", { get() {
+                    if (!changed) {
+                      changed = true
+                      const go = document.getElementById("go")
+                      ${
                   mutation === "disable"
                     ? "go.disabled = true"
                     : `go.outerHTML = '<button id="go" disabled>Replacement</button>'`
                 }
-                          document.getElementById("s").scrollTop = 120
-                        }
-                        callback(entries.map(entry => ({ target: entry.target, intersectionRect: { width: 20, height: 20 } })), observer)
-                      }, options)
+                      document.getElementById("s").scrollTop = 120
                     }
-                  }
+                    return { width: 20, height: 20 }
+                  } })
                 }`
               )
               const response = yield* send({
@@ -636,16 +838,13 @@ export const engine = (backend: Backend) =>
                 backend,
                 `<style>#s{height:40px;overflow:auto}#go{margin-top:120px}#tail{height:300px}</style><div id="s"><button id="go">Go</button><div id="tail"></div></div>`,
                 `() => {
-                  const Native = IntersectionObserver
+                  const { observe } = IntersectionObserver.prototype
                   globalThis.clippingObservations = 0
                   let started
                   globalThis.clippingStarted = new Promise(resolve => { started = resolve })
-                  globalThis.IntersectionObserver = class extends Native {
-                    constructor(callback, options) {
-                      super(callback, options)
-                      globalThis.clippingObservations++
-                      if (globalThis.clippingObservations === 2) started()
-                    }
+                  IntersectionObserver.prototype.observe = function(element) {
+                    observe.call(this, element)
+                    if (++globalThis.clippingObservations === 2) started()
                   }
                 }`
               )
@@ -907,13 +1106,12 @@ export const engine = (backend: Backend) =>
               `() => {
               (${controlledCooperativeClock})()
               let observations = 0
-              globalThis.IntersectionObserver = class {
-                constructor(callback) { this.callback = callback }
-                observe() {
-                  if (++observations === 1) queueMicrotask(() => this.callback([{ intersectionRatio: 0 }]))
-                }
-                disconnect() {}
+              const { observe } = IntersectionObserver.prototype
+              // Only the first observation is ever answered
+              IntersectionObserver.prototype.observe = function(element) {
+                if (++observations === 1) observe.call(this, element)
               }
+              Object.defineProperty(IntersectionObserverEntry.prototype, "intersectionRatio", { get: () => 0 })
             }`
             )
             const result = yield* cooperativeExercise(
@@ -959,15 +1157,12 @@ export const engine = (backend: Backend) =>
               backend,
               "<div id=\"moving\" style=\"width:100px;height:100px\">Moving</div>",
               `() => {
-                const Observer = globalThis.IntersectionObserver
+                const { observe } = IntersectionObserver.prototype
                 let offset = 0
-                globalThis.IntersectionObserver = class extends Observer {
-                  constructor(callback, options) {
-                    super((entries, observer) => {
-                      document.querySelector('#moving').style.transform = 'translateX(' + ++offset + 'px)'
-                      callback(entries, observer)
-                    }, options)
-                  }
+                // Each observation's target moves before the observer answers
+                IntersectionObserver.prototype.observe = function(element) {
+                  observe.call(this, element)
+                  document.querySelector('#moving').style.transform = 'translateX(' + ++offset + 'px)'
                 }
               }`
             )
@@ -1146,6 +1341,40 @@ export const engine = (backend: Backend) =>
               assert.strictEqual((response as { _tag: string })._tag, "Disposed")
             }
           }), timeout)
+        it.effect("cooperative start releases its session when a missing Promise stops its first wait", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              "<button>Go</button>",
+              `() => {
+                (${trackCooperativeResources})()
+                Object.defineProperty(globalThis, "Promise", { value: undefined, configurable: true })
+              }`
+            )
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              const request = {
+                op: "act", steps: [{ _tag: "Css", selector: "button" }], apply: false, cap: 2000,
+                checks: ${JSON.stringify({ ...all, stable: 0 })}, action: { _tag: "Focus" }
+              }
+              const kept = globalThis[Symbol.for("@usestrider/browser/constructors")]?.Promise !== undefined
+              let outcome
+              try {
+                outcome = (await command({ command: "start", budget: 2000, request }))._tag
+                await command({ command: "cancel" })
+              } catch (error) {
+                outcome = String(error)
+              }
+              const left = Object.values(globalThis.engineTestResources).map((set) => set.size)
+              return JSON.stringify({ kept, outcome, left })
+            `
+            )
+            if (result.kept) {
+              assert.strictEqual(result.outcome, "Check")
+            } else assert.include(result.outcome, "The page has no Promise")
+            assert.deepStrictEqual(result.left, [0, 0, 0, 0])
+          }), timeout)
         it.effect("cooperative cancellation and deadline expiry release observers, frames, timers and listeners", () =>
           Effect.gen(function*() {
             const { call } = yield* open(backend, "<div id=\"done\" hidden>Done</div>", trackCooperativeResources)
@@ -1155,15 +1384,19 @@ export const engine = (backend: Backend) =>
               const request = { op: "expect", steps: [{ _tag: "Css", selector: "#done" }], expectation: { _tag: "Visible" }, cap: 2000 }
               const first = await command({ command: "start", budget: 2000, request })
               const pending = command({ command: "resume", token: first.token, left: 2000, decision: "continue" })
+              // The round arms its observer within a few microtasks, before the frame that ends it
+              for (let i = 0; i < 50 && globalThis.engineTestResources.observers.size === 0; i++) await null
+              const live = globalThis.engineTestResources.observers.size
               await command({ command: "cancel" })
               await pending
               const afterCancel = Object.values(globalThis.engineTestResources).map((set) => set.size)
               const second = await command({ command: "start", budget: 2000, request })
               const expired = await command({ command: "resume", token: second.token, left: 0, decision: "continue" })
               const afterExpiry = Object.values(globalThis.engineTestResources).map((set) => set.size)
-              return JSON.stringify({ afterCancel, expired, afterExpiry })
+              return JSON.stringify({ live, afterCancel, expired, afterExpiry })
             `
             )
+            assert.strictEqual(result.live, 1)
             assert.deepStrictEqual(result.afterCancel, [0, 0, 0, 0])
             assert.strictEqual(result.expired._tag, "Done")
             assert.isFalse(result.expired.response.passed)
@@ -1469,19 +1702,18 @@ export const engine = (backend: Backend) =>
               `function() {
                 globalThis.viewportActive = 0;
                 globalThis.viewportCreated = 0;
-                const Native = globalThis.IntersectionObserver;
-                globalThis.IntersectionObserver = class {
-                  active = true;
-                  constructor(callback, options) {
-                    this.native = new Native(callback, options);
-                    globalThis.viewportActive++;
-                    globalThis.viewportCreated++;
-                  }
-                  observe(element) { this.native.observe(element); }
-                  disconnect() {
-                    if (this.active) { globalThis.viewportActive--; this.active = false; }
-                    this.native.disconnect();
-                  }
+                const active = new Set();
+                const { observe, disconnect } = IntersectionObserver.prototype;
+                IntersectionObserver.prototype.observe = function(element) {
+                  if (!active.has(this)) globalThis.viewportCreated++;
+                  active.add(this);
+                  globalThis.viewportActive = active.size;
+                  observe.call(this, element);
+                };
+                IntersectionObserver.prototype.disconnect = function() {
+                  active.delete(this);
+                  globalThis.viewportActive = active.size;
+                  disconnect.call(this);
                 };
               }`
             )

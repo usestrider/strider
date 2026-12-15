@@ -56,7 +56,7 @@ export const make = (runtime: Runtime.Runtime, entry: Model.DownloadEntry): Down
   /** Waits for the download to end, under the deadline in force: where it was written, once completed. */
   const completed = Effect.fnUntraced(function*(operation: string) {
     const record = yield* Operation.record
-    record.observe((yield* entry.state.get).status)
+    record.observeValue((yield* entry.state.get).status)
     const terminal = yield* entry.state.changes.pipe(
       Stream.map((state) => state.status),
       Stream.filter((status) => status._tag !== "InProgress"),

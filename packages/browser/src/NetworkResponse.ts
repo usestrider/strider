@@ -471,6 +471,12 @@ export const withBodyLimit: {
  * cause `Deadline.Timeout`; close the scopes owning all response-body collection before navigating if preserving
  * the body is unnecessary. Navigation started by page scripts or input is outside this coordination.
  *
+ * **Gotchas**
+ *
+ * On Firefox, a response served from its cache has no body to read, such as a stylesheet a reload takes from the
+ * memory cache: reading it fails with `BodyUnavailable`, `why: "notCollected"`. Chromium and WebKit return the body
+ * of a response served from their cache.
+ *
  * **Example** (Waiting for the cart's response)
  *
  * ```ts import.meta.vitest
@@ -557,6 +563,12 @@ export const next: {
  *
  * On Firefox and WebKit, a textual body is the text the browser decoded, not always the bytes the server sent (see
  * `CapturedResponse`, `network.responseBody.textBytes`).
+ *
+ * **Gotchas**
+ *
+ * On Firefox, a response served from its cache has no body to read, such as a stylesheet a reload takes from the
+ * memory cache: reading it fails with `BodyUnavailable`, `why: "notCollected"`. Chromium and WebKit return the body
+ * of a response served from their cache.
  *
  * **Example** (Logging server errors)
  *
@@ -653,7 +665,8 @@ export const history = (
  *
  * **Details**
  *
- * - `notCollected`: no subscription asked for it.
+ * - `notCollected`: no subscription asked for it, or the browser kept none: Firefox keeps no body for a response
+ *   served from its cache.
  * - `evicted`: the browser discarded it, or too many requests were in flight for Strider to keep it, before it
  *   was read.
  * - `redirect`: redirect hops have no body.

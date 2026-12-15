@@ -14,6 +14,7 @@ import * as Page from "../../webkit-stock-protocol/Page.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
+import * as Engine from "../engine.ts"
 import * as WebKitAutomation from "../webkitAutomation.ts"
 import {
   activateWindow,
@@ -142,9 +143,10 @@ const writeBootstrap = Effect.fnUntraced(function*(state: State, target: TargetE
   if (main?.hostBridges !== undefined) {
     yield* HostBridge.prepare(state, target, main.hostBridges)
   }
-  // A launched browser's pages queue the inputs whose choosers it cancels, in every document, before any script of
-  // the page's runs
-  const source = (state.automation === undefined ? "" : FileChooser.source) + (main?.source ?? "")
+  // In every document of a launched browser's pages, before any script of the page's runs: the constructors the
+  // engine uses are kept for it, and the inputs whose choosers the browser cancels are queued
+  const source = (state.automation === undefined ? "" : Engine.keepConstructors + FileChooser.source) +
+    (main?.source ?? "")
   return yield* Page.setBootstrapScript(source === "" ? {} : { source }).pipe(
     Protocol.on(target.session)
   )
