@@ -2553,7 +2553,7 @@ export const contents = (
         Effect.gen(function*() {
           const page = yield* SharedContext.newPage
           const evaluate = yield* evaluator(page)
-          const names = ["load*file", "load@file"]
+          const names = ["load*file", "load@file", "async*file"]
           const frames = yield* Effect.forEach(names, (name) =>
             Effect.gen(function*() {
               const fn = new Function(
