@@ -28,6 +28,8 @@
  *
  * The helper captures the intrinsics it uses when it is installed, so a page that later replaces
  * `JSON.stringify` or `Array.prototype` doesn't change what it returns; a page that replaced them before can.
+ * `Map`, `Set`, `Promise`, `RegExp` and `TypeError` are the ones kept as the document started, where a launched
+ * browser kept them.
  * It lives in a closure, never on a global, so a page can't reach it.
  */
 
@@ -40,21 +42,31 @@ export const source = String.raw`(() => {
   const ownKeys = Object.keys
   const is = Object.is
   const stringify = JSON.stringify
+  const create = Object.create
+  // The constructors kept as the document started come first (engine.ts, keepConstructors). A page that has no Map
+  // or Set still gets the helper, which then refuses only the values that need one. Promise and RegExp are read from
+  // the language's own syntax where the page has none.
+  // Each shadows the global of its name, for the arguments' decoder too
+  const kept = globalThis[Symbol.for("@usestrider/browser/constructors")]
+  const constructorOf = (name) => kept?.[name] ?? globalThis[name]
+  const Map = constructorOf("Map")
+  const Set = constructorOf("Set")
+  const Promise = constructorOf("Promise") ?? Object.getPrototypeOf((async () => {})()).constructor
+  const RegExp = constructorOf("RegExp") ?? /./.constructor
+  const TypeError = constructorOf("TypeError") ?? Error
   const resolve = Promise.resolve.bind(Promise)
   const then = Promise.prototype.then
   const apply = Reflect.apply
-  const mapEntries = Map.prototype.entries
-  const setValues = Set.prototype.values
+  const mapEntries = Map?.prototype.entries
+  const setValues = Set?.prototype.values
   const iteratorNext = Object.getPrototypeOf([][Symbol.iterator]()).next
-  const mapIteratorNext = Object.getPrototypeOf(new Map()[Symbol.iterator]()).next
-  const setIteratorNext = Object.getPrototypeOf(new Set()[Symbol.iterator]()).next
+  const mapIteratorNext = Map && Object.getPrototypeOf(new Map()[Symbol.iterator]()).next
+  const setIteratorNext = Set && Object.getPrototypeOf(new Set()[Symbol.iterator]()).next
   const isView = ArrayBuffer.isView
   const getTime = Date.prototype.getTime
   const toISOString = Date.prototype.toISOString
   const NodeType = typeof Node === "function" ? Node : undefined
   const ErrorType = Error
-  const MapType = Map
-  const SetType = Set
   const join = Array.prototype.join
   const slice = Array.prototype.slice
   const trim = String.prototype.trim
@@ -121,8 +133,18 @@ export const source = String.raw`(() => {
       }
     }
   })()
-  const batches = new Map()
-  const staged = new Map()
+  // Keyed by number: a Map, or where the page has none, as much of one as these two use
+  const makeTable = () => {
+    if (Map !== undefined) return new Map()
+    const entries = create(null)
+    return {
+      get: (key) => entries[key],
+      set: (key, value) => { entries[key] = value },
+      delete: (key) => { delete entries[key] }
+    }
+  }
+  const batches = makeTable()
+  const staged = makeTable()
   // The highest key released: a key at or below it that holds no parts has ended for good, since an upload's first
   // part reaches the helper before any later key's, and its release after all its parts
   let releasedThrough = 0
@@ -183,6 +205,12 @@ export const source = String.raw`(() => {
     return description
   }
 
+  // Whether a value is one of those it's nested in, which are at most as many as the depth allows
+  const isNestedIn = (seen, value) => {
+    for (let i = 0; i < seen.length; i++) if (seen[i] === value) return true
+    return false
+  }
+
   const serialize = (value, seen, nodes, depth) => {
     switch (typeof value) {
       case "undefined": return { type: "undefined" }
@@ -215,8 +243,8 @@ export const source = String.raw`(() => {
         return { type }
     }
     // A cycle, or a value nested too deep, is reported by its type alone
-    if (seen.has(value) || depth >= 64) return { type }
-    seen.add(value)
+    if (depth >= 64 || isNestedIn(seen, value)) return { type }
+    seen[seen.length] = value
     try {
       const items = []
       switch (type) {
@@ -242,7 +270,7 @@ export const source = String.raw`(() => {
       }
       return { type, value: items }
     } finally {
-      seen.delete(value)
+      seen.length--
     }
   }
 
@@ -267,7 +295,7 @@ export const source = String.raw`(() => {
 
   const encode = (value) => {
     const nodes = []
-    const serialized = serialize(value, new SetType(), nodes, 0)
+    const serialized = serialize(value, [], nodes, 0)
     const id = nodes.length === 0 ? 0 : ++batchId
     if (id !== 0) batches.set(id, nodes)
     return stringify({ batch: id, value: serialized })
