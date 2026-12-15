@@ -1437,7 +1437,10 @@ export const pageEnded = (page: Model.PageEntry) =>
         Effect.fail(new Target.TargetGone({ target: { _tag: "Page", id: page.id }, reason, diagnostics })))
   )
 
-/** An action's input calls: the one in flight, which the page's end waits for (`pageEndedAfter`), and the last's outcome. */
+/**
+ * An action's calls that may change its page: the one in flight, which the page's end waits for (`pageEndedAfter`),
+ * and the last input call's outcome.
+ */
 export interface InputInFlight {
   /**
    * Runs an input call, marking it in flight until it settles. It succeeds with whether its input was taken:
@@ -1445,6 +1448,11 @@ export interface InputInFlight {
    * it, so its success doesn't deliver the action's input.
    */
   readonly track: <E, R>(effect: Effect.Effect<boolean, E, R>, more: boolean) => Effect.Effect<void, E, R>
+  /**
+   * Runs a call that applies the action in the page and sends no input, marking it in flight until it settles. Its
+   * own answer says whether the action happened, so it leaves `delivered` as it was.
+   */
+  readonly during: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
   readonly settled: Effect.Effect<void>
   /** The page never saw the last call's input: a guard stopped it. */
   readonly stopped: () => void
@@ -1458,33 +1466,38 @@ export interface InputInFlight {
 export const inputInFlight = (): InputInFlight => {
   let current: Deferred.Deferred<void> | undefined
   let delivered: boolean | undefined
+  const during = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+    Effect.suspend(() => {
+      const settled = Deferred.makeUnsafe<void>()
+      current = settled
+      return Effect.ensuring(
+        effect,
+        Effect.suspend(() => {
+          if (current === settled) current = undefined
+          return Deferred.succeed(settled, undefined)
+        })
+      )
+    })
   return {
+    during,
     delivered: () => delivered,
     stopped: () => {
       if (delivered !== undefined) delivered = false
     },
     track: (effect, more) =>
       Effect.suspend(() => {
-        const settled = Deferred.makeUnsafe<void>()
-        current = settled
         delivered = false
-        return Effect.ensuring(
-          Effect.map(effect, (taken) => {
-            delivered = taken && !more
-          }),
-          Effect.suspend(() => {
-            if (current === settled) current = undefined
-            return Deferred.succeed(settled, undefined)
-          })
-        )
+        return during(Effect.map(effect, (taken) => {
+          delivered = taken && !more
+        }))
       }),
     settled: Effect.suspend(() => current === undefined ? Effect.void : Deferred.await(current))
   }
 }
 
 /**
- * The page's end, as `pageEnded`, for an action that sends input: once its input call in flight, if any, has
- * settled, so that call answers whether the browser took its input before the page went.
+ * The page's end, as `pageEnded`, for an action that may close its own page: once its call in flight, if any, has
+ * settled, so that call answers whether the browser took the input, or the page the change, before the page went.
  */
 export const pageEndedAfter = (page: Model.PageEntry, input: InputInFlight) =>
   Deferred.await(page.closed).pipe(Effect.andThen(input.settled), Effect.andThen(pageEnded(page)))

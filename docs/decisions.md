@@ -1225,7 +1225,8 @@ release whose page it closes, so a release written before the page's session end
 answers a call into a page after reporting that the page closed, and stock WebKit's answer can be read after the
 page's end, so text inserted by such a call is delivered when that answer says it went in, never because the page
 closed: an insertion that a guard or the page's `beforeinput` stopped isn't delivered, and an answer that misses its
-deadline is the action's `Timeout`. Delivery is each input call's own: an action of several, as
+deadline is the action's `Timeout`. A call that applies the action in the page without input, as clearing a date
+field does, is waited for the same way. Delivery is each input call's own: an action of several, as
 `pressSequentially` is, completes only once the last was taken, and fails when its page closes with characters still
 to send. The actions
 that complete this way are those that send input and return nothing: `click`, `dblclick`, `tap`, `hover`, `dragTo`,

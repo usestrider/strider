@@ -2299,8 +2299,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       // The attempt the rounds belong to: one ends when its last check isn't ready, and the next runs the page's
       // `noWaitAfter` locator handlers again
       let attempt = {}
-      const round = (cap: number, apply: boolean, stability?: string, final = false, sample = false) =>
-        Effect.suspend(() => {
+      const round = (cap: number, apply: boolean, stability?: string, final = false, sample = false) => {
+        const call = Effect.suspend(() => {
           return owner.page.execution.action(
             owner.runtime,
             owner.page,
@@ -2350,6 +2350,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               : this.sendFailure(operation, failure, record)
           )
         )
+        // The page's end waits for the answer of the round that applies the action, which Firefox sends after it. An
+        // action with a result fails with its page, so it doesn't wait
+        return apply && inRound && extra.result === undefined ? input.during(call) : call
+      }
       // What the input sent in this round may have done, as `perform` says it (`io.unconfirmed`)
       let unconfirmed = sentInput
       // The record's phase says where the action stopped; the hint says why, from what it saw
@@ -2640,7 +2644,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       })
       const outcome = attempts.pipe(
         Effect.catchTag("Deadline", (failure) => Effect.fail(timedOut(failure.hint))),
-        // Input in flight answers for the page's end: the action's own input may close its page
+        // A call in flight answers for the page's end: the action itself may close its page
         Effect.raceFirst(Runtime.pageEndedAfter(owner.page, input))
       )
       // An action with no result completes once the browser has taken all of the input that closed its own page. One
