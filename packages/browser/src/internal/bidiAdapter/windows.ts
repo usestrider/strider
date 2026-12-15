@@ -90,7 +90,11 @@ export interface Windows {
   readonly last: Set<string>
   /** Each blank tab creation not yet answered, done once it is. */
   readonly creating: Set<Deferred.Deferred<void>>
-  /** Held while a close counts the browser's tabs and adds a blank tab if its page is the last, one close at a time. */
+  /**
+   * Held while a close decides whether its page needs a blank tab and adds it, one close at a time: for a page alone
+   * in a window Strider opened, the blank tab's creation and its entry in `pages`; for any other page, the count of
+   * the browser's tabs too. It isn't held for the close itself.
+   */
   readonly lock: Semaphore.Semaphore
   /** Set as Strider disconnects from a browser it didn't launch: no blank tab is created or reused after. */
   ending: boolean
@@ -120,6 +124,12 @@ export const of = (state: State): Windows => {
 
 /** Whether a context is one of the adapter's blank tabs, which the model never holds. */
 export const hidden = (state: State, context: string): boolean => all.get(state)?.blanks.has(context) ?? false
+
+/** Whether a page is alone in a window Strider opened that has no blank tab yet, which the page's close adds. */
+export const owes = (state: State, page: string): boolean => {
+  const { pages } = of(state)
+  return pages.has(page) && pages.get(page) === undefined
+}
 
 /** Whether a new context could be a blank tab still being created: top-level, blank, unopened, in the default context. */
 const mayBeBlank = (state: State, info: BrowsingContext.Info): boolean =>
