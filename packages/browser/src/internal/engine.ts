@@ -453,6 +453,12 @@ export type Request =
   }
   | { readonly op: "fillDisarm" }
   /**
+   * Waits for what the fill guard armed next makes of the input sent through it, answering as soon as it is known:
+   * from the input's own event, before a page that its handler closes is gone, and otherwise at `fillDisarm`. Sent
+   * before `fillGuard`, so it is waiting when the input arrives.
+   */
+  | { readonly op: "fillWatch" }
+  /**
    * Inserts text with the editing command in this document's focused element, after a cancelable `beforeinput`
    * when `beforeInput` is set; answers `InFrame` when the focus is in a frame's document instead.
    */
@@ -728,6 +734,11 @@ export const Response = Schema.Union([
     blocked: Schema.NullOr(Schema.String),
     unsafe: Schema.Boolean,
     accepted: Schema.Boolean,
+    /**
+     * Whether the browser's input went through: the document's `input` event came, or a key's release with no
+     * `beforeinput` canceled. Absent for input the engine inserts itself, which `Inserted` answers for.
+     */
+    taken: Schema.optionalKey(Schema.Boolean),
     /** Given an identity, whether the iframe guarded has it: the same iframe, holding the same frame. */
     held: Schema.optionalKey(Schema.Boolean)
   }),
@@ -4240,32 +4251,55 @@ export function engine(render: (root: SnapNode) => string) {
     unsafe: boolean
     accepted: boolean
     inserting: boolean
+    taken: boolean
     check: () => string | null
   } | null = null
-  const fillDisarm = () => {
-    const current = fillGuard
+  type FillReport = Extract<Response, { _tag: "FillGuard" }>
+  let fillWatch: ((report: FillReport) => void) | null = null
+  const fillReport = (): FillReport => ({
+    _tag: "FillGuard",
+    blocked: fillGuard?.blocked ?? null,
+    unsafe: fillGuard?.unsafe ?? false,
+    accepted: fillGuard?.accepted ?? false,
+    taken: fillGuard?.taken ?? false
+  })
+  /** Answers the wait on the guard, if there is one, with what it has seen. */
+  const settleFill = () => {
+    const settle = fillWatch
+    fillWatch = null
+    settle?.(fillReport())
+  }
+  const watchFill = (): Promise<FillReport> => {
+    settleFill()
+    return new Promise((resolve) => {
+      fillWatch = resolve
+    })
+  }
+  const dropFill = () => {
+    fillGuard?.remove()
     fillGuard = null
-    current?.remove()
-    return {
-      _tag: "FillGuard" as const,
-      blocked: current?.blocked ?? null,
-      unsafe: current?.unsafe ?? false,
-      accepted: current?.accepted ?? false
-    }
+  }
+  const fillDisarm = (): FillReport => {
+    settleFill()
+    const report = fillReport()
+    dropFill()
+    return report
   }
   const armFill = (steps: ReadonlyArray<Step>, ancestor: boolean, identity: string | undefined) => {
-    fillDisarm()
+    dropFill()
     const matches = resolve(steps)
     const element = matches.length === 1 ? matches[0]! : null
     const types = ["keydown", "keypress", "keyup", "beforeinput"]
     const current = {
       remove: () => {
         for (const type of types) unlisten(type, handler, true)
+        unlisten("input", took, true)
       },
       blocked: null as string | null,
       unsafe: false,
       accepted: false,
       inserting: false,
+      taken: false,
       // At an insertion the engine makes itself: an ancestor's focus must still be on the guarded frame, as the
       // trusted events a native insertion sends would show it
       check: (): string | null => {
@@ -4307,8 +4341,19 @@ export function engine(render: (root: SnapNode) => string) {
         ? null :
         "the selection left the target"
     }
+    let before: Event | null = null
+    const took = (event: Event) => {
+      if (!event.isTrusted || current.blocked !== null) return
+      current.taken = true
+      settleFill()
+    }
     const handler = (event: Event) => {
-      if (!event.isTrusted || (event.type === "keyup" && current.blocked === null)) return
+      if (!event.isTrusted) return
+      if (event.type === "keyup" && current.blocked === null) {
+        // A key that changed nothing fires no `input`: its release says the browser is done with it
+        if (before?.defaultPrevented !== true) took(event)
+        return
+      }
       const recipient = event.composedPath()[0]
       const elsewhere = ancestor ?
         (recipient instanceof Element ? describe(recipient) : "another document")
@@ -4319,7 +4364,10 @@ export function engine(render: (root: SnapNode) => string) {
       const blocked = current.blocked ?? elsewhere ?? blocker()
       if (blocked === null) {
         current.accepted = true
-        if (event.type === "beforeinput") current.inserting = true
+        if (event.type === "beforeinput") {
+          current.inserting = true
+          before = event
+        }
         return
       }
       // Cancellation must be confirmed locally; the host also combines accepted input across documents.
@@ -4327,6 +4375,7 @@ export function engine(render: (root: SnapNode) => string) {
       event.preventDefault()
       event.stopImmediatePropagation()
       if (event.defaultPrevented) current.blocked = blocked
+      settleFill()
     }
     if (ancestor) {
       if (!(element instanceof HTMLIFrameElement || element instanceof HTMLFrameElement)) {
@@ -4342,7 +4391,10 @@ export function engine(render: (root: SnapNode) => string) {
     current.blocked ??= blocker()
     // A preparation blocker sends no native input. Recheck through the ordinary action loop after focusing the frame,
     // whose handlers may replace the target or change readiness, before installing an insertion guard.
-    if (current.blocked === null) { for (const type of types) listen(type, handler, true) }
+    if (current.blocked === null) {
+      for (const type of types) listen(type, handler, true)
+      listen("input", took, true)
+    }
     fillGuard = current
     return {
       _tag: "FillGuard" as const,
@@ -4389,7 +4441,10 @@ export function engine(render: (root: SnapNode) => string) {
       guard.accepted = true
       guard.inserting = true
     }
-    return { _tag: "Inserted", inserted: dom.execCommand(document, "insertText", false, text), declined: false }
+    const inserted = dom.execCommand(document, "insertText", false, text)
+    // WebKit's command dispatches `beforeinput` itself, where the guard may stop the text, and answers true all the same
+    const stopped = guard !== null && guard.blocked !== null
+    return { _tag: "Inserted", inserted: inserted && !stopped, declined: stopped }
   }
 
   // Actions
@@ -6780,6 +6835,8 @@ export function engine(render: (root: SnapNode) => string) {
           return JSON.stringify(armFill(request.steps, request.ancestor, request.identity) satisfies Response)
         case "fillDisarm":
           return JSON.stringify(fillDisarm() satisfies Response)
+        case "fillWatch":
+          return JSON.stringify(await watchFill() satisfies Response)
         case "insert":
           return JSON.stringify(insert(request.text, request.beforeInput) satisfies Response)
         case "disarm":

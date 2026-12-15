@@ -20,6 +20,7 @@ import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Equal from "effect/Equal"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as Hash from "effect/Hash"
 import * as Inspectable from "effect/Inspectable"
 import * as Option from "effect/Option"
@@ -1840,12 +1841,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       { _tag: "Fill", value: text },
       (ready, io) => {
         if (ready.fill === "set") return Effect.succeed("done" as const)
-        const insert = io.send(
-          text === ""
-            ? Input.press(this.owner.page.inputState, Keys.definition("Delete")!)
-            : [{ _tag: "InsertText", text }]
-        )
-        return ready.fill === "guarded" ? io.guardFill(insert) : Effect.as(insert, "done" as const)
+        const events: ReadonlyArray<Adapter.InputEvent> = text === ""
+          ? Input.press(this.owner.page.inputState, Keys.definition("Delete")!)
+          : [{ _tag: "InsertText", text }]
+        return ready.fill === "guarded" ? io.guardFill(events) : Effect.as(io.send(events), "done" as const)
       },
       { redacted: Redacted.isRedacted(value) }
     )
@@ -1956,7 +1955,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     operation: string,
     routed: Runtime.Routed,
     record: Operation.Record,
-    insert: Effect.Effect<void, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
+    events: ReadonlyArray<Adapter.InputEvent>,
+    send: (
+      events: ReadonlyArray<Adapter.InputEvent>,
+      lands: ReadonlyArray<Target.NavigableId>,
+      more: boolean,
+      taken: Effect.Effect<boolean, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
+    ) => Effect.Effect<void, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
   ) {
     const targets = [
       ...routed.hops.map((hop) => ({
@@ -2014,18 +2019,25 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         record.id,
         record.dispatch
       )
-    let released = false
+    let outcomes: ReadonlyArray<Extract<Engine.Response, { _tag: "FillGuard" }>> | undefined
     const disarm = Effect.forEach(documents, (document) => call(document, { op: "fillDisarm" })).pipe(
-      Effect.tap(() =>
+      Effect.tap((answers) =>
         Effect.sync(() => {
-          released = true
+          outcomes = answers
         })
       )
     )
+    // The browser answers for its own insertion or key alike whether it went in or the guard stopped it. Only the
+    // guards know which, and the page may close before they are asked, so a wait sent before the target's is armed
+    // answers from the input's own event
+    const native = Option.isNone(Runtime.insertsInPage(this.owner.runtime, events))
     return Effect.acquireUseRelease(
       Effect.void,
       () =>
         Effect.gen({ self: this }, function*() {
+          const watch = native
+            ? yield* Effect.forkChild(call(routed.document, { op: "fillWatch" }), { startImmediately: true })
+            : undefined
           const guards = yield* Effect.forEach(targets, (target) =>
             call(target.document, {
               op: "fillGuard",
@@ -2033,16 +2045,29 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               ancestor: target.ancestor,
               ...(target.identity === undefined ? {} : { identity: target.identity })
             }))
+          const taken = disarm.pipe(
+            Effect.map((answers) => answers.every((guard) => guard.blocked === null) && answers.at(-1)?.taken === true),
+            Effect.catchIf(
+              (failure) => watch !== undefined && Target.isTargetGone(failure),
+              () =>
+                Effect.map(Fiber.await(watch!), (exit) =>
+                  Exit.isSuccess(exit) && exit.value.blocked === null && exit.value.taken === true)
+            )
+          )
           // Guards armed on iframes that no longer hold the hops' frames guard another frame: insert nothing
-          if (guards.some((guard) => guard.held === false)) {
+          if (
+            guards.some((guard) =>
+              guard.held === false
+            )
+          ) {
             yield* disarm
             return { retry: { _tag: "NoMatch" } as Engine.NotReady }
           }
-          if (guards.every((guard) => guard.blocked === null)) yield* insert
-          const outcomes = yield* disarm
-          const blocked = outcomes.find((guard) => guard.blocked !== null)?.blocked ?? null
+          if (guards.every((guard) => guard.blocked === null)) yield* send(events, [], false, taken)
+          const answers = outcomes ?? (yield* disarm)
+          const blocked = answers.find((guard) => guard.blocked !== null)?.blocked ?? null
           if (
-            outcomes.some((guard) => guard.unsafe) || (blocked !== null && outcomes.some((guard) => guard.accepted))
+            answers.some((guard) => guard.unsafe) || (blocked !== null && answers.some((guard) => guard.accepted))
           ) {
             return yield* Effect.fail(this.error(
               operation,
@@ -2060,7 +2085,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             : { retry: { _tag: "PreparingFocus", from: blocked } as Engine.NotReady }
         }),
       () =>
-        released ? Effect.void : Effect.gen({ self: this }, function*() {
+        outcomes !== undefined ? Effect.void : Effect.gen({ self: this }, function*() {
           // Close the permit while we still own it. Taking it again in the cleanup fiber would queue
           // behind already waiting input, which must not run through the guard we are removing.
           yield* this.owner.page.input.resize(0)
@@ -2237,8 +2262,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
          * have reached the page, and returns that timeout, for `perform`'s own waits at the deadline to fail with.
          */
         readonly unconfirmed: (hint: string) => () => Deadline.Timeout
+        /** Sends a fill's input with a guard on its target, which stops it when the focus or selection left. */
         readonly guardFill: (
-          insert: Effect.Effect<void, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
+          events: ReadonlyArray<Adapter.InputEvent>
         ) => Effect.Effect<
           "done" | { readonly retry: Engine.NotReady },
           Locator.LocatorError | Target.TargetGone | Deadline.Timeout
@@ -2400,7 +2426,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       (
         events: ReadonlyArray<Adapter.InputEvent>,
         lands: ReadonlyArray<Target.NavigableId> = [],
-        more = false
+        more = false,
+        // Whether input the browser dispatched went in, for input something in the page may have stopped
+        taken: Effect.Effect<boolean, Locator.LocatorError | Target.TargetGone | Deadline.Timeout> = Effect.succeed(
+          true
+        )
       ) => {
         // The frame the element is in, and the others the gesture's points land in, the page's own main frame
         // among them when one does
@@ -2465,7 +2495,6 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                     : { frame: frame.frame, origin: ready.path.at(-1)?.origin ?? { x: 0, y: 0 }, path: ready.path },
                   pointer ? frames : undefined
                 ).pipe(
-                  Effect.as(true),
                   Effect.tapError((error) =>
                     Effect.sync(() => {
                       // A page that is gone took its input with it, and input refused before any of it was written
@@ -2496,7 +2525,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                         failure.reason._tag === "Unsupported" ? { _tag: "NotSent" } : record.dispatch
                       )
                       : timedOut()
-                  )
+                  ),
+                  Effect.andThen(taken)
                 )
               }),
               more
@@ -2584,7 +2614,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 return () =>
                   record.timeout(record.dispatch._tag === "MayHaveBeenSent" ? Option.some(said) : Option.none())
               },
-              guardFill: (insert) => this.guardFill(operation, again.value.routed, record, insert)
+              guardFill: (events) => this.guardFill(operation, again.value.routed, record, events, send(again.value))
             }, record)
             if (done === "done") return { done: again.value.response }
             // The guard stopped the gesture before the page saw it: nothing happened, so check again
