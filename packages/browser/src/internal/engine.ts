@@ -1036,6 +1036,23 @@ export function engine(render: (root: SnapNode) => string) {
   let xmlSerializer: XMLSerializer | undefined
   /** `document.evaluate`'s result type, read once, like the methods above, so a replaced `XPathResult` can't change it. */
   const ORDERED_NODE_SNAPSHOT_TYPE = XPathResult.ORDERED_NODE_SNAPSHOT_TYPE
+  /** The window's listeners, through the methods taken above, so one the page puts on its window is never called. */
+  const listen = (type: string, listener: (event: any) => void, capture = false): void =>
+    dom.addEventListener(window, type, listener, capture)
+  const unlisten = (type: string, listener: (event: any) => void, capture = false): void =>
+    dom.removeEventListener(window, type, listener, capture)
+  /**
+   * Runs a setup that starts several things, such as an observer, listeners and a timer. One that throws partway
+   * releases what it had started, and its error goes on to the caller.
+   */
+  const setUp = (start: () => void, release: () => void): void => {
+    try {
+      start()
+    } catch (error) {
+      release()
+      throw error
+    }
+  }
   // The labelable elements, each with its own `labels` getter
   const nativeLabels = [
     HTMLButtonElement,
@@ -3771,11 +3788,11 @@ export function engine(render: (root: SnapNode) => string) {
     }
     const current: { readonly remove: () => void; blocked: string | null } = {
       remove: () => {
-        for (const type of GUARDED) removeEventListener(type, handler, true)
+        for (const type of GUARDED) unlisten(type, handler, true)
       },
       blocked: null
     }
-    for (const type of GUARDED) addEventListener(type, handler, true)
+    for (const type of GUARDED) listen(type, handler, true)
     guard = current
   }
 
@@ -3808,7 +3825,7 @@ export function engine(render: (root: SnapNode) => string) {
     const types = ["keydown", "keypress", "keyup", "beforeinput"]
     const current = {
       remove: () => {
-        for (const type of types) removeEventListener(type, handler, true)
+        for (const type of types) unlisten(type, handler, true)
       },
       blocked: null as string | null,
       unsafe: false,
@@ -3890,7 +3907,7 @@ export function engine(render: (root: SnapNode) => string) {
     current.blocked ??= blocker()
     // A preparation blocker sends no native input. Recheck through the ordinary action loop after focusing the frame,
     // whose handlers may replace the target or change readiness, before installing an insertion guard.
-    if (current.blocked === null) { for (const type of types) addEventListener(type, handler, true) }
+    if (current.blocked === null) { for (const type of types) listen(type, handler, true) }
     fillGuard = current
     return {
       _tag: "FillGuard" as const,
@@ -4856,24 +4873,26 @@ export function engine(render: (root: SnapNode) => string) {
       let done = false
       let cancelObservation: (() => void) | undefined
       let frame: number | undefined
+      let timer: number | undefined
       let last: { passed: boolean; observed: unknown } = { passed: false, observed: null }
       let provisional = false
       let changed = false
       let samples = 0
       // Each frame ends the round once its cap has passed: frames come on time where the cap timer may fire late
       const end = now() + Math.max(0, request.cap)
-      const finish = (error?: unknown) => {
-        if (done) return
+      const release = () => {
         done = true
         cancelObservation?.()
-        if (frame !== undefined) {
-          cancelFrame(frame)
-        }
-        clearTimer(timer)
+        if (frame !== undefined) cancelFrame(frame)
+        if (timer !== undefined) clearTimer(timer)
         if (request.token !== undefined) {
           viewportRounds?.delete(request.token)
           if (viewportRounds?.size === 0) viewportRounds = undefined
         }
+      }
+      const finish = (error?: unknown) => {
+        if (done) return
+        release()
         if (error !== undefined) reject(error)
         else resume({ _tag: "Expected", ...last, changed, ...(provisional ? { provisional } : {}) })
       }
@@ -4897,14 +4916,15 @@ export function engine(render: (root: SnapNode) => string) {
           }
         })
       }
-      // Registered before anything starts: a page without a Map throws here, with nothing to release
-      if (request.token !== undefined) {
-        const rounds = viewportRounds ?? new Map<string, () => void>()
-        rounds.set(request.token, finish)
-        viewportRounds = rounds
-      }
-      const timer = setTimer(finish, Math.max(0, request.cap))
-      sample()
+      setUp(() => {
+        if (request.token !== undefined) {
+          const rounds = viewportRounds ?? new Map<string, () => void>()
+          rounds.set(request.token, finish)
+          viewportRounds = rounds
+        }
+        timer = setTimer(finish, Math.max(0, request.cap))
+        sample()
+      }, release)
     })
 
   /**
@@ -4925,15 +4945,17 @@ export function engine(render: (root: SnapNode) => string) {
     return new Promise((resume, reject) => {
       let done = false
       let last = first
+      let observer: MutationObserver | undefined
       let frame: number | undefined
+      let timer: number | undefined
       // Each frame ends the round once its cap has passed: frames come on time where the cap timer may fire late
       const end = now() + request.cap
       const stop = () => {
         done = true
-        observer.disconnect()
-        for (const type of EVENTS) removeEventListener(type, recheck, true)
+        observer?.disconnect()
         if (frame !== undefined) cancelFrame(frame)
-        clearTimer(timer)
+        if (timer !== undefined) clearTimer(timer)
+        for (const type of EVENTS) unlisten(type, recheck, true)
       }
       const finish = (changed: boolean) => {
         if (done) return
@@ -4955,9 +4977,6 @@ export function engine(render: (root: SnapNode) => string) {
         if (last.passed) finish(true)
       }
       const EVENTS = ["input", "change", "focusin", "focusout"]
-      const observer = new MutationObserver(recheck)
-      observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true })
-      for (const type of EVENTS) addEventListener(type, recheck, true)
       const tick = () => {
         if (done) return
         recheck()
@@ -4965,8 +4984,13 @@ export function engine(render: (root: SnapNode) => string) {
         if (now() >= end) finish(true)
         else frame = onFrame(tick)
       }
-      frame = onFrame(tick)
-      const timer = setTimer(() => finish(true), request.cap)
+      setUp(() => {
+        observer = new MutationObserver(recheck)
+        observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true })
+        for (const type of EVENTS) listen(type, recheck, true)
+        frame = onFrame(tick)
+        timer = setTimer(() => finish(true), request.cap)
+      }, stop)
     })
   }
 
@@ -4993,37 +5017,42 @@ export function engine(render: (root: SnapNode) => string) {
       earlier.stop()
     }
     const EVENTS = signals === "all" ? ["input", "change", "focusin", "focusout"] : []
-    const unlisten = () => {
-      observer.disconnect()
-      for (const type of EVENTS) removeEventListener(type, noticed, true)
+    let observer: MutationObserver | undefined
+    let frame: number | undefined
+    let expiry: number | undefined
+    const release = () => {
+      observer?.disconnect()
       if (frame !== undefined) cancelFrame(frame)
+      for (const type of EVENTS) unlisten(type, noticed, true)
     }
-    // The signal is kept until a wait reads it or the watch is forgotten
-    const noticed = () => {
-      unlisten()
-      watch.changed = true
-      watch.waiter?.(true, true)
-    }
-    const observer = new MutationObserver(noticed)
-    if (signals !== "frames") {
-      observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true })
-    }
-    for (const type of EVENTS) addEventListener(type, noticed, true)
-    const frame = signals === "mutations" ? undefined : onFrame(noticed)
-    // A watch forgotten counts as changed: what happened since is unknown
-    const expiry = setTimer(() => {
-      unlisten()
-      watches.delete(token)
-      watch.waiter?.(true, true)
-    }, watchLifetime)
     const watch: Watch = {
       changed: false,
       waiter: undefined,
       stop: () => {
-        unlisten()
-        clearTimer(expiry)
+        release()
+        if (expiry !== undefined) clearTimer(expiry)
       }
     }
+    // The signal is kept until a wait reads it or the watch is forgotten
+    const noticed = () => {
+      release()
+      watch.changed = true
+      watch.waiter?.(true, true)
+    }
+    setUp(() => {
+      observer = new MutationObserver(noticed)
+      if (signals !== "frames") {
+        observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true })
+      }
+      for (const type of EVENTS) listen(type, noticed, true)
+      if (signals !== "mutations") frame = onFrame(noticed)
+      // A watch forgotten counts as changed: what happened since is unknown
+      expiry = setTimer(() => {
+        release()
+        watches.delete(token)
+        watch.waiter?.(true, true)
+      }, watchLifetime)
+    }, watch.stop)
     watches.set(token, watch)
     return token
   }
@@ -6146,11 +6175,11 @@ export function engine(render: (root: SnapNode) => string) {
       if (!stopped.roots.has(root)) {
         found = true
         const listener = () => stopAllAnimations()
-        root.addEventListener("transitionrun", listener)
-        root.addEventListener("animationstart", listener)
+        dom.addEventListener(root, "transitionrun", listener)
+        dom.addEventListener(root, "animationstart", listener)
         stopped.roots.set(root, () => {
-          root.removeEventListener("transitionrun", listener)
-          root.removeEventListener("animationstart", listener)
+          dom.removeEventListener(root, "transitionrun", listener)
+          dom.removeEventListener(root, "animationstart", listener)
         })
       }
       if (stopRootAnimations(root, stopped.cancelled)) found = true
@@ -6401,6 +6430,9 @@ export function engine(render: (root: SnapNode) => string) {
     clearTimer,
     onFrame,
     cancelFrame,
+    listen,
+    unlisten,
+    setUp,
     Map,
     MutationObserver,
     Promise
@@ -6495,7 +6527,8 @@ export const decodeCooperativeResponse = Schema.decodeUnknownEffect(Schema.fromJ
  * Each session owns its timers, frame callbacks, observer and references to action state.
  */
 function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooperativeHelpers"]>) {
-  const { now, setTimer, clearTimer, onFrame, cancelFrame, Map, MutationObserver, Promise } = helpers
+  const { now, setTimer, clearTimer, onFrame, cancelFrame, listen, unlisten, setUp, Map, MutationObserver, Promise } =
+    helpers
   type ActionState = ReturnType<typeof helpers.createAction>
   interface Session {
     readonly document: string
@@ -6539,8 +6572,8 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
   const disposed = { _tag: "Disposed" } as const
   const lifecycle = () => {
     const needed = sessions.size > 0 || terminals.size > 0
-    if (needed && !listening) addEventListener("pagehide", navigated)
-    else if (!needed && listening) removeEventListener("pagehide", navigated)
+    if (needed && !listening) listen("pagehide", navigated)
+    else if (!needed && listening) unlisten("pagehide", navigated)
     listening = needed
   }
   const forgetTerminal = (key: string) => {
@@ -6641,26 +6674,34 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
       let frame: number | undefined
       let observer: MutationObserver | undefined
       const events = ["input", "change", "focusin", "focusout", "hashchange", "popstate", "readystatechange"]
-      const finish = (ready: boolean) => {
-        if (done) return
+      const release = () => {
         done = true
+        session.stopWaiting = undefined
         if (frame !== undefined) cancelFrame(frame)
         observer?.disconnect()
-        if (mutations) { for (const type of events) removeEventListener(type, changed, true) }
-        session.stopWaiting = undefined
+        if (mutations) { for (const type of events) unlisten(type, changed, true) }
+      }
+      const finish = (ready: boolean) => {
+        if (done) return
+        release()
         resume(ready)
       }
       const changed = () => finish(true)
       session.stopWaiting = () => finish(false)
-      frame = onFrame(() => {
-        if (session.state !== undefined) session.state.frames++
-        finish(true)
+      setUp(() => {
+        frame = onFrame(() => {
+          if (session.state !== undefined) session.state.frames++
+          finish(true)
+        })
+        if (mutations) {
+          observer = new MutationObserver(changed)
+          observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true })
+          for (const type of events) listen(type, changed, true)
+        }
+      }, () => {
+        release()
+        remove(session)
       })
-      if (mutations) {
-        observer = new MutationObserver(changed)
-        observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true })
-        for (const type of events) addEventListener(type, changed, true)
-      }
     })
   /** Waits, or releases the session where the wait can't be made, as on a page that has no Promise. */
   const wait = (session: Session, mutations: boolean): Promise<boolean> => {
