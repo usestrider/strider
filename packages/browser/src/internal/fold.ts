@@ -822,7 +822,7 @@ export const make = Effect.fnUntraced(function*(options: {
             closed: yield* Deferred.make<Target.CloseReason>(),
             input: yield* Semaphore.make(1),
             inputState: Input.make(),
-            started: yield* cell(0),
+            documentStarts: yield* cell(0),
             frameRefs: { numbers: new Map(), last: 0 },
             navigated: Events.navigated(),
             events: {
@@ -929,8 +929,8 @@ export const make = Effect.fnUntraced(function*(options: {
               frame: fact.navigable,
               url: fact.url
             })
-            yield* update(page.value.started, (count) => count + 1)
             if (!fact.sameDocument) {
+              yield* update(page.value.documentStarts, (count) => count + 1)
               navigatingPages.set(fact.navigation, page.value)
               yield* update(page.value.state, (state) => ({
                 ...state,

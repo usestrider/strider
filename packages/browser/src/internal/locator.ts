@@ -1921,9 +1921,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             target = point.value
           }
           const events = gesture(state, ready.point!, target)
-          // The navigations the page had started before the input: Chromium reports one the input starts before
-          // it answers the input
-          const started = yield* owner.page.started.get
+          // The navigations to a new document the page had started before the input: Chromium reports one the input
+          // starts before it answers the input
+          const started = yield* owner.page.documentStarts.get
           yield* io.send(events, target === undefined ? [] : [target.frame ?? this.owner.page.id])
           const last = events.findLast((event): event is Extract<Adapter.InputEvent, { _tag: "Mouse" }> =>
             event._tag === "Mouse"
@@ -2081,11 +2081,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
 
   /**
    * Removes the guard action `id` armed in a document, once its gesture is sent: the element that stopped the gesture,
-   * if one did, or nothing once the page or one of its frames starts a navigation after `started`, how many it had
-   * started before the input. A gesture the guard stopped had its default prevented, so it navigated nowhere.
+   * if one did, or nothing once the page or one of its frames starts a navigation to a new document after `started`,
+   * how many it had started before the input. A gesture the guard stopped had its default prevented, so it navigated
+   * nowhere. A navigation within the document doesn't end the wait: the page can make one from a move the guard lets
+   * through, and the browser still answers the removal.
    *
-   * Chromium answers no command to a page while one of its navigations waits for its response, the removal among
-   * them, so a link whose server never answers would hold the gesture to its deadline. The removal runs apart from
+   * Chromium answers no command to a page while a navigation to a new document waits for its response, the removal
+   * among them, so a link whose server never answers would hold the gesture to its deadline. The removal runs apart from
    * the action, until the browser answers it or the document ends, and removes only this action's guard, so arriving
    * late it leaves a later action's in place.
    */
@@ -2096,7 +2098,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         Operation.detached,
         Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true })
       )
-      const navigated = page.started.changes.pipe(
+      const navigated = page.documentStarts.changes.pipe(
         Stream.filter((count) => count > started),
         Stream.runHead,
         Effect.as(Option.none<string>())
@@ -2229,7 +2231,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         readonly attempt: object
         /**
          * Removes the guard the round armed once the gesture is sent: what stopped it, if anything did, or nothing
-         * once the page starts a navigation after `started`, how many it had started before the input.
+         * once the page starts a navigation to a new document after `started`, how many it had started before the input.
          */
         readonly disarmSent: (started: number) => Effect.Effect<Option.Option<string>>
         /**

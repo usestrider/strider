@@ -471,10 +471,11 @@ export interface PageEntry {
    */
   readonly inputState: Input.State
   /**
-   * How many navigations the page and its frames have started: a gesture waits for its guard's removal only until
-   * one starts after its input.
+   * How many navigations to a new document the page and its frames have started, ended ones included: a gesture waits
+   * for its guard's removal only until one starts after its input. One within the document, such as a `pushState` or
+   * a link to a fragment, isn't counted, since the browser still answers the removal during it.
    */
-  readonly started: Readable<number>
+  readonly documentStarts: Readable<number>
   /** The numbers its snapshots prefix a frame document's refs with (`FrameRefs`). */
   readonly frameRefs: FrameRefs
   /** Where its main frame last committed a new document, among the events the fold publishes. */
