@@ -1261,6 +1261,39 @@ export const engine = (backend: Backend) =>
               assert.strictEqual((response as { _tag: string })._tag, "Disposed")
             }
           }), timeout)
+        it.effect("cooperative start releases its session when a missing Promise stops its first wait", () =>
+          Effect.gen(function*() {
+            const { call } = yield* open(
+              backend,
+              "<button>Go</button>",
+              `() => {
+                (${trackCooperativeResources})()
+                Object.defineProperty(globalThis, "Promise", { value: undefined, configurable: true })
+              }`
+            )
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              const request = {
+                op: "act", steps: [{ _tag: "Css", selector: "button" }], apply: false, cap: 2000,
+                checks: ${JSON.stringify({ ...all, stable: 0 })}, action: { _tag: "Focus" }
+              }
+              const kept = globalThis[Symbol.for("@usestrider/browser/constructors")]?.Promise !== undefined
+              let outcome
+              try {
+                outcome = (await command({ command: "start", budget: 2000, request }))._tag
+                await command({ command: "cancel" })
+              } catch (error) {
+                outcome = String(error)
+              }
+              const left = Object.values(globalThis.engineTestResources).map((set) => set.size)
+              return JSON.stringify({ kept, outcome, left })
+            `
+            )
+            if (result.kept) assert.strictEqual(result.outcome, "Check")
+            else assert.include(result.outcome, "The page has no Promise")
+            assert.deepStrictEqual(result.left, [0, 0, 0, 0])
+          }), timeout)
         it.effect("cooperative cancellation and deadline expiry release observers, frames, timers and listeners", () =>
           Effect.gen(function*() {
             const { call } = yield* open(backend, "<div id=\"done\" hidden>Done</div>", trackCooperativeResources)
