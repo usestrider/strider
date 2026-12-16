@@ -5,6 +5,7 @@
 import { assert } from "@effect/vitest"
 import { Browser, type ConsoleMessage } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
+import * as Option from "effect/Option"
 
 /** A capability's status in the browser's table; a name the table lacks fails the test. */
 export const status = Effect.fnUntraced(function*(name: string) {
@@ -36,6 +37,17 @@ export const consoleMethodReads: Readonly<
 }
 
 /**
+ * Whether a backend reports a request the browser blocks itself before sending it, such as a script the page's
+ * content security policy forbids or an HTTPS page's script over plain HTTP: Chromium reports it as failed, with the
+ * block's reason, while Firefox and stock WebKit send no network event for it, only a console message.
+ */
+export const reportsBlockedRequests: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: false,
+  WebKit: false
+}
+
+/**
  * The message each backend that names a dialog's kind reports for a `beforeunload` prompt, which is the browser's own
  * text and not the page's: Chromium reports none, and Firefox a fixed one.
  */
@@ -43,6 +55,35 @@ export const beforeUnloadMessage: Readonly<Record<string, string>> = {
   Chromium: "",
   "Chromium attached": "",
   Firefox: "This page is asking you to confirm that you want to leave — information you’ve entered may not be saved."
+}
+
+/**
+ * The stack of an Error made in a thenable an evaluation on a blank page returned, with its caller's frames.
+ */
+export const thenableRejectionStack: Readonly<Record<"Chromium" | "Firefox" | "WebKit", Option.Option<string>>> = {
+  Chromium: Option.some("Error: boom\n    at late (<anonymous>:3:28)\n    at Object.then (<anonymous>:2:37)"),
+  Firefox: Option.some("Error: boom\n    at late (about:blank:3:28)\n    at then (about:blank:2:37)"),
+  WebKit: Option.some("Error: boom\n    at late\n    at then")
+}
+
+/**
+ * What a stack writes for the URL of evaluated code that names no source URL, on a page at `url`: Firefox gives the
+ * page's. Stock WebKit's frames of it have no place to write one in (`evaluationStackPositions`).
+ */
+export const evaluationFrameUrl: Readonly<Record<"Chromium" | "Firefox" | "WebKit", (url: string) => string>> = {
+  Chromium: () => "<anonymous>",
+  Firefox: (url) => url,
+  WebKit: () => "<anonymous>"
+}
+
+/**
+ * Whether an evaluation's thrown Error has lines and columns in its stack for the evaluated code: stock WebKit's
+ * names only its functions, and gives a position only to a frame of a script with a URL.
+ */
+export const evaluationStackPositions: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
 }
 
 /** Native upload metadata supplied by the pinned browsers, independently of transferred File construction. */
@@ -68,6 +109,16 @@ export const fetchesSiteIcon: Readonly<Record<"Chromium" | "Firefox" | "WebKit",
   Chromium: true,
   Firefox: true,
   WebKit: false
+}
+
+/**
+ * Whether a request a route continues with changed headers sends the context's cookies as they are when it goes:
+ * Firefox attaches none of its store's to the headers given, so it sends the ones it chose when the request paused.
+ */
+export const continueSendsCurrentCookies: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: false,
+  WebKit: true
 }
 
 /**
@@ -106,6 +157,16 @@ export const endsUnloadablePageNavigation: Readonly<Record<"Chromium" | "Firefox
  */
 export const keepsCutOffDocumentBody: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
   Chromium: false,
+  Firefox: false,
+  WebKit: true
+}
+
+/**
+ * Whether a backend keeps the body of a response served from the browser's cache: Firefox keeps none, and
+ * `network.getData` has no data for it, though a collector covers the page.
+ */
+export const keepsCachedResponseBody: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
   Firefox: false,
   WebKit: true
 }
@@ -169,10 +230,89 @@ export const requestCausesInPart: Readonly<Record<string, "other" | "noColumn">>
 }
 
 /**
+ * Whether a backend reports a CORS preflight as a request of its own: stock WebKit sends the `OPTIONS` request but
+ * reports none, so its `requests.cause` is partial.
+ */
+export const preflightReported: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
+}
+
+/**
+ * Where a frame's name in the frame tree comes from: Chromium reports the frame's `window.name` at each of its
+ * navigations, starting from its element's `name`, or its `id` where it has none; stock WebKit reports the element's
+ * `name`, or its `id`, and not a `window.name` set since; Firefox reports no frame's name.
+ */
+export const frameNameSource: Readonly<Record<"Chromium" | "Firefox" | "WebKit", "window" | "element" | "none">> = {
+  Chromium: "window",
+  Firefox: "none",
+  WebKit: "element"
+}
+
+/**
+ * Whether a cross-site iframe with an `id` and no `name` is named by its `id`: Chromium runs such a frame in a process
+ * of its own, which reports only the frame's `window.name`.
+ */
+export const crossSiteFrameNamedById: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: false,
+  Firefox: false,
+  WebKit: true
+}
+
+/**
  * Whether a reload past the cache asks for a fresh copy (`cache-control: no-cache`) of what a frame of the page
  * loads: stock WebKit fetches it again without that header.
  */
 export const reloadAsksFramesForFresh: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
+}
+
+/**
+ * Whether a declared viewport gives `window.screen` its size: Firefox and stock WebKit leave the screen at the real
+ * window's.
+ */
+export const screenFollowsViewport: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: false,
+  WebKit: false
+}
+
+/**
+ * Whether the dialog policy answers an alert a script raises in a popup it has just opened, which shares the
+ * opener's process: stock WebKit's inspector answers nothing for a process whose alert is open, so the popup is
+ * never set up or paired with its Automation window, the only place its dialogs can be seen, and the alert stays
+ * open while the opener's script waits on it.
+ */
+export const answersAlertInSameProcessPopup: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
+}
+
+/**
+ * Whether an option inside a listbox select (`size` above 1) is visible, so an action can click it: stock WebKit
+ * gives such an option no box of its own, so it is never visible there.
+ */
+export const listboxOptionsVisible: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
+}
+
+/**
+ * Whether a guarded `fill` (a non-input, non-textarea element in a `designMode` document) in an unbootstrapped initial
+ * document with undo history completes when earlier capture listeners hide both `beforeinput` and `input` via a saved
+ * `Event.prototype.stopImmediatePropagation` and close the page during the fill: on stock WebKit, `execCommand` returns
+ * `true` even when `beforeinput` is canceled and Strider shares the main world, so no JavaScript-observable state can
+ * distinguish an accepted insertion from a canceled handler that rewrites the text and closes the page, and Strider
+ * conservatively fails with `TargetGone`.
+ */
+export const confirmsGuardedFillHiddenBySavedEventMethod: Readonly<
+  Record<"Chromium" | "Firefox" | "WebKit", boolean>
+> = {
   Chromium: true,
   Firefox: true,
   WebKit: false

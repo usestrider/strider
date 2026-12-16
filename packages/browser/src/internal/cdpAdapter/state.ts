@@ -11,12 +11,14 @@ import type * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
+import type * as Fetch from "../../cdp/Fetch.ts"
 import type * as Input from "../../cdp/Input.ts"
 import type * as Network from "../../cdp/Network.ts"
 import type * as Dialog from "../../Dialog.ts"
 import type * as Download from "../../Download.ts"
 import type * as NetworkConnection from "../../NetworkConnection.ts"
 import type * as NetworkRequest from "../../NetworkRequest.ts"
+import type * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import type * as UserContext from "../../UserContext.ts"
 import type * as Adapter from "../adapter.ts"
@@ -24,7 +26,10 @@ import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as Groups from "../objectGroups.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
+import type * as Sizes from "../requestSizes.ts"
+import type * as Timing from "../requestTiming.ts"
 import * as Retired from "../retired.ts"
+import * as WorldNames from "../worldNames.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -34,16 +39,16 @@ export type ContextGate = (
   page: PageEntry | undefined,
   waiting: boolean,
   adopted: boolean
-) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | import("../../protocol/Protocol.ts").ProtocolError>
+) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | Protocol.ProtocolError>
 export type WorkerGate = (
   state: State,
   target: TargetEntry,
   waiting: boolean
-) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | import("../../protocol/Protocol.ts").ProtocolError>
+) => Effect.Effect<ProtocolClient.Synced, Adapter.AdapterError | Protocol.ProtocolError>
 
 export class ContextEntry {
-  declare requestSizes?: Map<string, import("../requestSizes.ts").Collector> | undefined
-  declare requestTiming?: Map<string, import("../requestTiming.ts").Collector> | undefined
+  declare requestSizes?: Map<string, Sizes.Collector> | undefined
+  declare requestTiming?: Map<string, Timing.Collector> | undefined
   declare proxy?: Adapter.ProxyOptions | undefined
   declare readonly id: UserContext.Id
   /** CDP's id; the default context's too, once a page in it reports it. */
@@ -146,7 +151,7 @@ export interface TargetEntry {
   cacheConfirmation?:
     | {
       readonly disabled: boolean
-      readonly fiber: Fiber.Fiber<void, import("../../protocol/Protocol.ts").ProtocolError>
+      readonly fiber: Fiber.Fiber<void, Protocol.ProtocolError>
     }
     | undefined
   /** Each init script bundle's identifier in Chromium, by its key, written under `scriptLock`. */
@@ -194,6 +199,11 @@ export interface PageEntry {
    */
   closeRequested: L1Target.PageClosed | undefined
   ended: boolean
+  /**
+   * One screenshot of the page at a time, since Chromium applies a capture's clip to the whole page: taken before its
+   * layout metrics, and once sent, held until the capture settles or the page's main document is replaced.
+   */
+  captureLock?: Semaphore.Semaphore | undefined
 }
 
 export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
@@ -220,6 +230,10 @@ export interface DocumentEntry {
   loaderId: string | undefined
   url: string
   generation: number
+  /** How far the document has loaded, as its lifecycle events reported; `document.open()` starts it over. */
+  readiness: "interactive" | "complete" | undefined
+  /** The frame's initial `about:blank`, which a page opened to load a URL shows until that URL commits. */
+  readonly initialBlank: boolean
   readonly realms: Set<RealmEntry>
 }
 
@@ -241,10 +255,13 @@ export const closingReason = (state: State, page: PageEntry): L1Target.CloseReas
     ? new L1Target.PageClosed({ by: "userContextRemoved" })
     : page.closeRequested ?? state.browserEnd)
 
-/** Why a realm's page is closing, once a close command or its context's removal closes it. */
+/**
+ * Why a realm's page is closing, once a close command or its context's removal closes it, or why it ended, as a
+ * crashed page ends before the sessions under it do.
+ */
 export const closingOf = (state: State, realm: RealmEntry) => (): L1Target.CloseReason | undefined => {
   const page = realm.frame?.page ?? realm.target.page
-  return page === undefined ? state.browserEnd : closingReason(state, page)
+  return page === undefined ? state.browserEnd : closingReason(state, page) ?? state.endedPages.get(page.id)
 }
 
 /** Why a realm ends when the browser destroys it: its page's reason while the page closes, else `RealmDestroyed`. */
@@ -262,20 +279,37 @@ export interface NavigationEntry extends Kit.NavigationNode {
   status: number | undefined
   /** Whether the document request's latest hop has had its response; a redirect starts a hop with none. */
   responded: boolean
+  /** Whether `Network.requestWillBeSent` announced the document request, which a navigation blocked before it has none. */
+  announced: boolean
   failed: string | undefined
 }
 
 /** A hop's headers as the network sent or received them, from an `ExtraInfo` event. */
 export interface ExtraInfo {
   readonly statusCode?: number | undefined
+  /** The status line's reason phrase, from the raw headers' text, which Chromium gives only for HTTP/1. */
+  readonly statusText?: string | undefined
   readonly phase: "request" | "response"
   readonly headers: Network.Headers
+  /** The response's status line and header lines as received, over HTTP/1. */
+  readonly headersText?: string | undefined
+}
+
+/**
+ * The status and headers a route gave a response, each `undefined` where it left the response's own. Chromium's
+ * `ExtraInfo` gives the network's, and its response event leaves out cookies (QUIRKS.md, Q158).
+ */
+export interface Answer {
+  readonly status: number | undefined
+  readonly headers: Readonly<Record<string, string>> | undefined
 }
 
 /** Shared by a Fetch pause and its Network hop, even when the pause comes first. */
 export interface Attribution {
   readonly target: TargetEntry
   fulfilled: boolean
+  /** What a route fulfilled the response with, or changed of it, which its response event reports. */
+  answered?: Answer | undefined
   fetchId?: string | undefined
   /** The target whose session received the pause with `fetchId`: a dedicated worker's, or its page's. */
   pausedOn?: TargetEntry | undefined
@@ -308,15 +342,35 @@ export const dropPending = (state: State, key: string, targetClosed = false) => 
   state.pendingAttribution.delete(key)
 }
 
+/** A CORS preflight waiting for the request it precedes (`State.awaitingInitiator`). */
+export interface AwaitingInitiator {
+  readonly target: TargetEntry
+  /** The `Network` id of the request it precedes. */
+  readonly initiator: string
+  /** Its events that came meanwhile, its request event first, to apply in their order once that request comes. */
+  readonly events: Array<() => void>
+}
+
 export interface RequestEntry {
   readonly id: NetworkRequest.Id
-  readonly target: TargetEntry
+  /**
+   * The target whose session answers for the request's body: the one that sent it or, for a frame's document
+   * request, the target that owns the frame now (`handOver`): the out-of-process frame's own once it attaches, and
+   * the parent's again if it rejoins the parent's process. Events of the request on a session it moved from still
+   * find it until it ends (`RequestTable`).
+   */
+  target: TargetEntry
   readonly requestId: string
   redirects: number
   hop: NetworkRequest.HopId
   url: string
   readonly frame: FrameEntry | undefined
   readonly navigation: NavigationEntry | undefined
+  /**
+   * The dedicated worker that sent it, when its events come on its page's session instead: Chromium reports a
+   * worker's CORS preflight there.
+   */
+  readonly worker?: TargetEntry | undefined
   /** How its latest hop started, from its `Network.requestWillBeSent`, which a paused hop's snapshot reads. */
   cause?: Option.Option<NetworkRequest.Cause> | undefined
   /** Completes when the last hop finishes loading, or fails with the browser's error text. */
@@ -335,12 +389,19 @@ export interface RequestEntry {
    * route, and not a 304's revalidation: only then are its byte counts its own.
    */
   network: boolean
+  /** What the current hop's response said of its bytes as it arrived, for the counts at its end. */
+  framing?: Sizes.CdpFraming | undefined
   /** The current hop's route attribution, shared with its Fetch pauses. */
   attribution: Attribution
   /** What the `Network` domain calls it: `Fetch` calls a `fetch()` an `XHR`. */
   readonly resourceType: NetworkRequest.ResourceType
   /** The current hop's headers as received, from `responseReceivedExtraInfo` (QUIRKS.md, Q158). */
-  received: Network.Headers | undefined
+  received: ReadonlyArray<NetworkRequest.HeaderField> | undefined
+  /**
+   * The current hop's status as the server sent it, from `responseReceivedExtraInfo`: a revalidated response's 304,
+   * where the response event gives the cached response's status.
+   */
+  receivedStatus: { readonly code: number; readonly text: string } | undefined
   /** The current hop's headers as the request event gave them, and whether the headers sent were reported. */
   requestHeaders: Network.Headers
   sentReported: boolean
@@ -355,15 +416,27 @@ export interface RequestEntry {
    */
   readonly owed: Array<{ readonly hop: NetworkRequest.HopId; readonly phase: ExtraInfo["phase"] }>
   /**
+   * The `ExtraInfo` its response says will follow may never come, so a document's response waits for it no longer
+   * than its load (`mayMissExtraInfo`).
+   */
+  extraInfoUnsure?: boolean | undefined
+  /**
    * Each hop's request body: whether it had one, and its bytes as the event carried them, kept where a body
    * collection covers the page (Q164).
    */
   readonly sentBodies: Array<{ readonly hasBody: boolean; readonly carried: Option.Option<Uint8Array> }>
   /**
    * A response that said `hasExtraInfo`, held until its `ExtraInfo` arrives, with the facts that came after it
-   * (QUIRKS.md, Q158).
+   * (QUIRKS.md, Q158). A document's also takes its place before its navigation's commit or end (`place`), where
+   * every later fact waits for it, for as long as its frame lasts. `State.held` lists every held response.
    */
-  held: { readonly response: Network.Response; readonly after: Array<() => void> } | undefined
+  held:
+    | {
+      readonly response: Network.Response
+      readonly after: Array<() => void>
+      place: { readonly frame: FrameEntry; readonly fill: (first: () => void) => void } | undefined
+    }
+    | undefined
 }
 
 export type ObligationEntry =
@@ -384,6 +457,17 @@ export type ObligationEntry =
     readonly headers: Readonly<Record<string, string>>
     /** For a later hop of a redirect chain: the header change an earlier hop's continue made, which it carries. */
     readonly carried: Kit.HeaderChange | undefined
+    /**
+     * At the response phase, the response as `Fetch.requestPaused` gave it, which a continue that changes only
+     * its status or only its headers sends the rest of: Chromium takes both or neither.
+     */
+    readonly response:
+      | {
+        readonly status: number
+        readonly statusText: string
+        readonly headers: ReadonlyArray<Fetch.HeaderEntry>
+      }
+      | undefined
   }
   | {
     readonly _tag: "Prompt"
@@ -391,13 +475,23 @@ export type ObligationEntry =
     readonly prompt: Dialog.PromptId
     readonly target: TargetEntry
     readonly beforeUnload: boolean
+    /**
+     * The frame whose document opened the prompt, when the adapter knows it. Chromium reports every prompt on the
+     * page's session, but the frame's renderer, out of process or not, is the one that answers `beforeunload`.
+     */
+    readonly frame: FrameEntry | undefined
+    /**
+     * The target whose session owned `frame` as the prompt opened: the renderer that answers its `beforeunload`. A
+     * frame's owner can change after, as when an out-of-process frame's session ends and its parent takes it over.
+     */
+    readonly renderer: TargetEntry | undefined
   }
   | {
     readonly _tag: "FileChooser"
     readonly id: Adapter.ObligationId
     readonly target: TargetEntry
     readonly document: DocumentEntry | undefined
-    readonly backendNodeId: number | undefined
+    readonly backendNodeId: number
   }
 
 export interface DownloadEntry {
@@ -442,6 +536,8 @@ export interface State extends Kit.Ending {
   readonly captures: Set<CaptureGuard>
   readonly options: Adapter.ConnectOptions
   readonly ids: Kit.Ids
+  /** The names this connection gives its isolated worlds on the wire. */
+  readonly worlds: WorldNames.WorldNames
   readonly buffer: Kit.FactBuffer
   readonly control: ProtocolClient.FoldControl
   /** The browser's session, once the client is made: the fold never needs it. */
@@ -471,14 +567,23 @@ export interface State extends Kit.Ending {
   readonly realmsByContext: Map<string, RealmEntry>
   readonly realmsByUnique: Map<string, RealmEntry>
   readonly navigations: Map<string, NavigationEntry>
-  readonly requests: Map<string, RequestEntry>
+  readonly requests: RequestTable
   readonly hops: Map<NetworkRequest.HopId, RequestEntry>
+  /** The requests whose response is held (`RequestEntry.held`), which `releaseHeld` reports when its wait ends. */
+  readonly held: Set<RequestEntry>
   /** Retires a finished request by its key: finished requests stay answerable while there is room (Q177). */
   readonly retire: (key: string) => void
   /** A Fetch pause preceding its Network request shares this hop record until the request arrives or ends. */
   readonly pendingAttribution: Map<string, Attribution>
+  /**
+   * CORS preflights whose request event came before that of the request they precede, by the preflight's request
+   * key, each until that request comes or the preflight's target ends.
+   */
+  readonly awaitingInitiator: Map<string, AwaitingInitiator>
   /** How many bodies each session is streaming, whose `Network.dataReceived` events are kept for them. */
   readonly streaming: Map<ProtocolClient.Session, number>
+  /** Commits a frame's document body stream waits for, by loader id, until the document commits or its request ends. */
+  readonly commits: Map<string, Deferred.Deferred<void>>
   /**
    * The pages whose response bodies a collection streams, and the contexts whose service and shared workers' it
    * does, whose `Network.dataReceived` events are counted (`streamOwner`).
@@ -557,7 +662,8 @@ export interface State extends Kit.Ending {
   readonly workerContexts: Map<TargetEntry, ContextEntry>
   /** Targets attached now existed before the connection: they are adopted. */
   attachedAtConnect: boolean
-  defaultUserAgent: string
+  /** The service and shared workers attached at connect, whose first syncs the connect waits for. */
+  readonly connectWorkers: Array<ProtocolClient.Session>
   /** Whether a launch gave the whole browser a proxy, which a context created without one must not take. */
   launchProxy: boolean
 }
@@ -573,7 +679,7 @@ export const make = (options: {
   readonly root: () => ProtocolClient.Session
   readonly release: (state: State, request: RequestEntry) => void
 }): State => {
-  const requests = new Map<string, RequestEntry>()
+  const requests = new RequestTable()
   const hops = new Map<NetworkRequest.HopId, RequestEntry>()
   const state: State = {
     handlers: options.handlers,
@@ -581,6 +687,7 @@ export const make = (options: {
     captures: new Set(),
     options: options.connect,
     ids: options.ids,
+    worlds: WorldNames.make(),
     buffer: options.buffer,
     control: options.control,
     root: options.root,
@@ -603,6 +710,7 @@ export const make = (options: {
     navigations: new Map(),
     requests,
     hops,
+    held: new Set(),
     retire: Retired.make((key: string) => {
       const request = requests.get(key)
       if (request === undefined) return
@@ -612,7 +720,9 @@ export const make = (options: {
       for (let hop = 0; hop <= request.redirects; hop++) hops.delete(state.ids.hop(request.id, hop))
     }),
     pendingAttribution: new Map(),
+    awaitingInitiator: new Map(),
     streaming: new Map(),
+    commits: new Map(),
     bodyStreams: new Set(),
     credentialsAttempted: new Map(),
     earlyHeaders: new Map(),
@@ -637,7 +747,7 @@ export const make = (options: {
     escapeCanceled: new Set(),
     workerContexts: new Map(),
     attachedAtConnect: true,
-    defaultUserAgent: "",
+    connectWorkers: [],
     launchProxy: false
   }
   return state
@@ -671,6 +781,57 @@ export const contextKey = (target: TargetEntry, contextId: number) => `${target.
 export const requestKey = (target: TargetEntry, requestId: string) => `${target.session.key ?? ""}|${requestId}`
 
 /**
+ * The adapter's requests by key (`requestKey`). A request moved to another session (`move`) keeps the keys it had
+ * as aliases, so an event of its on a session it left still finds it: Chromium can report a frame's document
+ * request on the parent's session after handing it to the frame's own, as a load the frame's removal aborted. An
+ * alias answers while the request is in the table under its key, and goes with it. Iterating the table visits each
+ * request once, under its key.
+ */
+export class RequestTable extends Map<string, RequestEntry> {
+  readonly #aliases = new Map<string, RequestEntry>()
+
+  override get(key: string): RequestEntry | undefined {
+    const own = super.get(key)
+    if (own !== undefined) return own
+    const aliased = this.#aliases.get(key)
+    if (aliased === undefined) return undefined
+    if (super.get(requestKey(aliased.target, aliased.requestId)) === aliased) return aliased
+    this.#aliases.delete(key)
+    return undefined
+  }
+
+  override has(key: string): boolean {
+    return this.get(key) !== undefined
+  }
+
+  /** Forgets a request by its key or an alias, with every alias it has. */
+  override delete(key: string): boolean {
+    const request = this.get(key)
+    if (request === undefined) return false
+    super.delete(requestKey(request.target, request.requestId))
+    for (const [alias, each] of this.#aliases) {
+      if (each === request) this.#aliases.delete(alias)
+    }
+    return true
+  }
+
+  override clear(): void {
+    super.clear()
+    this.#aliases.clear()
+  }
+
+  /** Moves a request to `target`'s session; the key it had stays an alias of it. */
+  move(request: RequestEntry, target: TargetEntry): void {
+    const from = requestKey(request.target, request.requestId)
+    super.delete(from)
+    request.target = target
+    super.set(requestKey(target, request.requestId), request)
+    this.#aliases.delete(requestKey(target, request.requestId))
+    this.#aliases.set(from, request)
+  }
+}
+
+/**
  * What a request's `Network` id is unique within for credentials: its page, whose own and whose dedicated
  * workers' requests share ids, or the target itself when it has none.
  */
@@ -693,6 +854,7 @@ export const requestInitiator = (
   request:
     | {
       readonly target?: TargetEntry | undefined
+      readonly worker?: TargetEntry | undefined
       readonly frame: FrameEntry | undefined
       readonly navigation: NavigationEntry | undefined
     }
@@ -702,7 +864,7 @@ export const requestInitiator = (
   if (request?.frame !== undefined) {
     return { _tag: "Document", navigable: request.frame.id, navigation: Option.fromUndefinedOr(request.navigation?.id) }
   }
-  const sentOn = request?.target ?? target
+  const sentOn = request?.worker ?? request?.target ?? target
   if (sentOn.realm !== undefined) {
     return {
       _tag: "Worker",
@@ -718,8 +880,9 @@ export const requestInitiator = (
 /**
  * The request a pause on `target` names by its `Network` id: the target's own; or, for a pause on a page's or
  * frame's session, one of its page's dedicated workers'. Chromium pauses a dedicated worker's request on its
- * page's session, under the worker's `Network` id. A pause on a worker resolves only on that worker. The first
- * worker found to have the id answers.
+ * page's session, under the worker's `Network` id, and reports a worker's CORS preflight there too, naming the
+ * worker's request it precedes. A pause on a worker resolves only on that worker. The first worker found to have
+ * the id answers.
  */
 export const requestOfPause = (state: State, target: TargetEntry, networkId: string): RequestEntry | undefined => {
   const own = state.requests.get(requestKey(target, networkId))

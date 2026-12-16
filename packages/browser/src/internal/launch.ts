@@ -11,13 +11,16 @@ import * as Option from "effect/Option"
 import * as ChildProcess from "effect/process/ChildProcess"
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Stream from "effect/Stream"
+import { readFileSync } from "node:fs"
 import * as Browser from "../Browser.ts"
 import * as Diagnostics from "../Diagnostics.ts"
 import * as Ledger from "../Ledger.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
+import type * as Protocol from "../protocol/Protocol.ts"
 import * as Reason from "../Reason.ts"
 import { now } from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as EndpointSource from "./endpointSource.ts"
 import * as Operation from "./operation.ts"
 import * as Paths from "./paths.ts"
 import * as Spans from "./spans.ts"
@@ -59,6 +62,16 @@ export const fail = (reason: Browser.BrowserErrorReason, step: string) =>
 
 /** Fails a launch whose browser refused the connection. */
 export const refused = (hint: string) => fail(new Browser.ConnectionFailed({ stage: "refused", hint }), "connect")
+
+/**
+ * Fails a connection whose protocol handshake failed, with `advice` after why. For an endpoint that came from a
+ * variable, why is Strider's own words, since the browser's can quote the endpoint.
+ */
+export const handshakeFailed = (error: Protocol.ProtocolError, advice = "") =>
+  Effect.flatMap(EndpointSource.Variable, (variable) => {
+    const why = variable === undefined ? error.message : EndpointSource.handshakeFailure(variable, error)
+    return fail(new Browser.ConnectionFailed({ stage: "handshake", hint: `${why}${advice}` }), "connect")
+  })
 
 /** Fails a launch given what it can't take. */
 export const invalidInput = (
@@ -120,6 +133,67 @@ export const executable = Effect.fnUntraced(function*(executablePath: string | u
   )
 })
 
+/**
+ * Switches a launch manages itself, which the caller's arguments can't also name: the browser would read only one
+ * copy, so the caller's would be dropped or the launch's own replaced without a word.
+ */
+export interface OwnedSwitches {
+  /** Each switch as the browser reads it, with its dashes, such as `--user-data-dir`. */
+  readonly switches: ReadonlyArray<string>
+  /** What the switches set, such as "the profile directory". */
+  readonly sets: string
+  /** The launch option that sets it instead. */
+  readonly option: string
+}
+
+/** How a browser reads its command line, as far as finding a switch in it needs. */
+export interface CommandLine {
+  /** Whether the browser reads a switch in any case, as Firefox does. */
+  readonly ignoreCase: boolean
+  /** Whether the browser trims ASCII whitespace from an argument before reading it, as Chromium does. */
+  readonly trims: boolean
+  /** Whether every `--` ends the switches, so each argument after it is an operand, never a switch. */
+  readonly terminator: boolean
+  readonly owned: ReadonlyArray<OwnedSwitches>
+}
+
+/** Arguments a launch passes, under the launch option they came from. */
+export interface Arguments {
+  readonly input: string
+  readonly args: ReadonlyArray<string> | undefined
+}
+
+const asciiWhitespace = /^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g
+
+/**
+ * Checks the arguments a launch takes from its caller before anything starts, in the order the launch passes them,
+ * refusing a switch the launch manages itself, whether alone, with its value as the next argument, or as
+ * `switch=value`. Every argument spelled as such a switch is refused, even where the browser would read it as the
+ * value of the option before it, such as a cookie file named `--profile-dir`: which options take the next argument
+ * as their value isn't read. Such a value passes joined to its option with `=` (`--cookies-file=--profile-dir`),
+ * which the browser reads as one argument. Every argument after a terminator is an operand and not checked.
+ */
+export const checkArgs = (inputs: ReadonlyArray<Arguments>, commandLine: CommandLine) => {
+  const same = (a: string, b: string) => commandLine.ignoreCase ? a.toLowerCase() === b.toLowerCase() : a === b
+  for (const { args, input } of inputs) {
+    for (const raw of args ?? []) {
+      const arg = commandLine.trims ? raw.replace(asciiWhitespace, "") : raw
+      if (commandLine.terminator && arg === "--") return Effect.void
+      const name = arg.split("=", 1)[0]!
+      for (const { option, sets, switches } of commandLine.owned) {
+        if (switches.some((owned) => same(owned, name))) {
+          return invalidInput({
+            input,
+            expected: `no ${switches.join(" or ")} switch: the launch manages ${sets}`,
+            hint: `${JSON.stringify(raw)} names ${sets}, which the launch manages; use the ${option} option instead`
+          }, "check the arguments")
+        }
+      }
+    }
+  }
+  return Effect.void
+}
+
 /** Where a launch's profile lives: a directory the caller keeps, or where its temporary one is made. */
 export interface ProfileLocation {
   readonly userDataDir?: string | undefined
@@ -152,13 +226,28 @@ export const checkProfileLocation = (location: ProfileLocation) => {
 }
 
 /**
- * A profile directory: the caller's, or a temporary one, made in `temporaryDirectory` or the system's temporary
- * directory, and deleted after the browser exits.
+ * A profile directory: the caller's, made with its parents if it's missing, a relative one as an absolute path from
+ * the working directory; or a temporary one, made in `temporaryDirectory` or the system's temporary directory, and
+ * deleted after the browser exits.
  */
 export const profileDirectory = Effect.fnUntraced(function*(location: ProfileLocation, prefix: string) {
   yield* checkProfileLocation(location)
   const fs = yield* FileSystem.FileSystem
-  if (location.userDataDir !== undefined) return location.userDataDir
+  const { userDataDir } = location
+  if (userDataDir !== undefined) {
+    return yield* fs.makeDirectory(userDataDir, { recursive: true }).pipe(
+      Effect.flatMap(() => isAbsolute(userDataDir) ? Effect.succeed(userDataDir) : fs.realPath(userDataDir)),
+      Effect.catch((error) =>
+        fail(
+          new Browser.ConnectionFailed({
+            stage: "refused",
+            hint: `Couldn't create the profile directory ${JSON.stringify(userDataDir)}: ${error.message}`
+          }),
+          "create the profile"
+        )
+      )
+    )
+  }
   // In the ledger while it exists: the finalizer that forgets it runs after the one that removes it
   const ledger = yield* Ledger.CurrentLedger
   let made: string | undefined
@@ -247,29 +336,122 @@ const signalGroup = (pid: number, signal: NodeJS.Signals | 0): "sent" | "gone" |
   }
 }
 
+/** The name of the executable of Chromium's crash handler. */
+const crashHandler = "chrome_crashpad_handler"
+
+/**
+ * A process's group and when it started, in clock ticks since the system did, from the text of its
+ * `/proc/<pid>/stat`; `undefined` if the text doesn't say. The start time tells the process from a later one that was
+ * given the same pid.
+ */
+const statOf = (text: string) => {
+  // The third field follows the command, which may itself hold spaces and parentheses
+  const fields = text.slice(text.lastIndexOf(")") + 2).split(" ")
+  const group = fields[2]
+  const start = fields[19]
+  return group === undefined || start === undefined ? undefined : { group: Number(group), start }
+}
+
+/** The pid of the process tracing one, 0 if none is, from the text of its `/proc/<pid>/status`. */
+const tracerOf = (text: string) => Number(/^TracerPid:\s+(\d+)$/m.exec(text)?.[1] ?? 0)
+
+/** A file's text, read without yielding, or nothing if it can't be read, as when its process has exited. */
+const readNow = (file: string) => {
+  try {
+    return readFileSync(file, "utf8")
+  } catch {
+    return ""
+  }
+}
+
+/**
+ * On Linux, ends each Chromium crash handler that traces a process of the group `pgid` leads. The handler runs
+ * outside the group. When a renderer exits while the handler attaches to its threads, the two can wait for each other
+ * forever: the kernel holds the renderer's last thread until the handler has reaped the others, and the handler waits
+ * for that thread. No signal to the group ends that, and the handler's end frees the group at once.
+ *
+ * A handler is found only as the tracer `/proc` names for a process of the group. Its own `stat` must name another
+ * group, and its executable must be the crash handler's; one whose files can't be read is left alone. Any of these
+ * processes can exit between two reads, and its pid go to another process, so the last step before the signal reads
+ * three files again, without yielding: the group process's `status`, which must still name that pid as its tracer,
+ * then its `stat` and the tracer's, which must each give the group and start time read before.
+ *
+ * These are separate reads, not one snapshot, and the processes run on between them. The handler can detach after the
+ * `status` is read, with both groups and start times still matching, and is then signaled though it no longer traces
+ * the process. Node can signal a process only by its pid, so a handler that exits after the last read, and whose pid
+ * is reused at once, would pass the signal on to the process that got the pid.
+ */
+const endCrashHandlers = Effect.fnUntraced(function*(fs: FileSystem.FileSystem, pgid: number) {
+  // A process can exit between the listing and a read
+  const read = (file: string) => fs.readFileString(file).pipe(Effect.orElseSucceed(() => ""))
+  const pids = (yield* fs.readDirectory("/proc")).filter((name) => /^\d+$/.test(name))
+  const found = yield* Effect.forEach(pids, (pid) =>
+    Effect.gen(function*() {
+      const stat = statOf(yield* read(`/proc/${pid}/stat`))
+      if (stat?.group !== pgid) return undefined
+      return { pid, start: stat.start, tracer: tracerOf(yield* read(`/proc/${pid}/status`)) }
+    }), { concurrency: 16 })
+  const ended = new Set<number>()
+  for (const member of found) {
+    if (member === undefined || member.tracer === 0 || ended.has(member.tracer)) continue
+    const { pid, start, tracer } = member
+    const handler = statOf(yield* read(`/proc/${tracer}/stat`))
+    if (handler === undefined || handler.group === pgid) continue
+    const executable = yield* fs.readLink(`/proc/${tracer}/exe`).pipe(Effect.orElseSucceed(() => ""))
+    // Linux adds the suffix once the file is replaced, as by an update while the browser runs
+    if (executable.replace(/ \(deleted\)$/, "").split("/").at(-1) !== crashHandler) continue
+    // Nothing may yield from here to the signal
+    if (tracerOf(readNow(`/proc/${pid}/status`)) !== tracer) continue
+    const memberNow = statOf(readNow(`/proc/${pid}/stat`))
+    if (memberNow?.group !== pgid || memberNow.start !== start) continue
+    const handlerNow = statOf(readNow(`/proc/${tracer}/stat`))
+    if (handlerNow?.group !== handler.group || handlerNow.start !== handler.start) continue
+    try {
+      process.kill(tracer, "SIGKILL")
+      ended.add(tracer)
+    } catch {
+      // Exited since, or not ours to signal
+    }
+  }
+})
+
+/** How many checks find a group that isn't empty before its tracers are looked for, about 15 ms after the first. */
+const checksBeforeTracers = 4
+
 /**
  * Once the browser itself has exited cleanly, ends what is left of its process group, such as Chromium's zygotes,
  * which outlive it by about a millisecond. The child-process release that runs next signals the group of a process
  * that exited too, but then checks every 10 ms whether it has emptied, so every close would wait up to 10 ms for
- * processes already gone. This signals the group and checks it at 1 ms, backing off to 10 ms. Once it has seen the
- * group gone, it unreferences the handle, which makes the release skip the group: a group id that is gone may be
- * reused by an unrelated group, which must never be signaled. A group not seen gone within five seconds on the
- * browser's clock is left to the release, which then signals it and kills it after its own `forceKillAfter`, so a
- * group that won't empty takes this five seconds more. A browser still running, one that exited with an error or
- * by a signal, and Windows are left to the release as they were.
+ * processes already gone. This signals the group and checks it at 1 ms, backing off to 10 ms. On Linux, a group still
+ * there at the fourth check may be held by Chromium's crash handler, which is then ended (`endCrashHandlers`). The
+ * handler is looked for again each time the count of checks doubles, since it can attach later, and never for a group
+ * that empties sooner. Once it has seen the group gone, it unreferences the handle, which makes the release skip the
+ * group: a group id that is gone may be reused by an unrelated group, which must never be signaled. A group not seen
+ * gone within five seconds on the browser's clock is left to the release, which then signals it and kills it after its
+ * own `forceKillAfter`, so a group that won't empty takes this five seconds more. A browser still running, one that
+ * exited with an error or by a signal, and Windows are left to the release as they were.
  */
-const emptyGroup: (handle: ChildProcessSpawner.ChildProcessHandle) => Effect.Effect<void> = Effect.fnUntraced(
-  function*(handle: ChildProcessSpawner.ChildProcessHandle) {
+const emptyGroup: (
+  handle: ChildProcessSpawner.ChildProcessHandle,
+  fs: FileSystem.FileSystem
+) => Effect.Effect<void> = Effect.fnUntraced(
+  function*(handle: ChildProcessSpawner.ChildProcessHandle, fs: FileSystem.FileSystem) {
     if (process.platform === "win32" || (yield* handle.isRunning)) return
     const code = yield* Effect.option(handle.exitCode)
     if (Option.getOrUndefined(code) !== 0) return
     const pid = Number(handle.pid)
     let result = signalGroup(pid, "SIGTERM")
     let interval = 1
+    let checks = 0
+    let lookAt = checksBeforeTracers
     while (result === "sent") {
       yield* BrowserClock.sleep(interval)
       interval = Math.min(interval * 2, 10)
       result = signalGroup(pid, 0)
+      if (process.platform === "linux" && result === "sent" && ++checks === lookAt) {
+        lookAt *= 2
+        yield* Effect.ignore(endCrashHandlers(fs, pid))
+      }
     }
     if (result === "gone") yield* Effect.asVoid(handle.unref)
   },
@@ -280,8 +462,8 @@ const emptyGroup: (handle: ChildProcessSpawner.ChildProcessHandle) => Effect.Eff
  * Starts the browser in the scope. Closing the scope terminates it, killing it after `forceKillAfter` if it
  * hasn't exited. This raw process release sends a signal immediately; a connected Chromium or Firefox layer first
  * asks the browser to close and waits for it to exit (`closeGracefully`), with its own five-second budget. A
- * browser that has exited cleanly by then has what is left of its process group ended first (`emptyGroup`). Core dumps are
- * off unless `coreDumps` is true (see `command`).
+ * browser that has exited cleanly by then has what is left of its process group ended first, and on Linux a crash
+ * handler of Chromium's that holds it (`emptyGroup`). Core dumps are off unless `coreDumps` is true (see `command`).
  */
 export const spawn = Effect.fnUntraced(function*(
   executable: string,
@@ -296,6 +478,7 @@ export const spawn = Effect.fnUntraced(function*(
     readonly coreDumps?: boolean | undefined
   }
 ) {
+  const fs = yield* FileSystem.FileSystem
   // In the ledger while it runs, known by the profile its command line names
   const ledger = yield* Ledger.CurrentLedger
   let launched: Ledger.Item | undefined
@@ -325,7 +508,7 @@ export const spawn = Effect.fnUntraced(function*(
     )
   )
   // Runs before the process release, which `ChildProcess.make` registered just before it
-  yield* Effect.addFinalizer(() => emptyGroup(handle))
+  yield* Effect.addFinalizer(() => emptyGroup(handle, fs))
   launched = { _tag: "Browser", pid: Number(handle.pid), executable, profile: userDataDir }
   yield* ledger.add(launched)
   let tail = ""
@@ -419,7 +602,7 @@ export const notReady = Effect.fnUntraced(function*(
     new Browser.ProcessExited({
       code: Option.map(code, (code) => code as number),
       stderrTail,
-      hint: `The browser exited before it was ready; its stderr is in stderrTail. ${description}`
+      hint: `The message ends with the browser's last lines of standard error. ${description}`
     }),
     "connect"
   )

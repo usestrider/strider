@@ -102,312 +102,676 @@ export const descriptors = {
     "viewport": { "width": 375, "height": 667, "deviceScaleFactor": 2, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone SE landscape": {
     "viewport": { "width": 667, "height": 375, "deviceScaleFactor": 2, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone XR": {
     "viewport": { "width": 414, "height": 896, "deviceScaleFactor": 2, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone XR landscape": {
     "viewport": { "width": 896, "height": 414, "deviceScaleFactor": 2, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 12 Pro": {
     "viewport": { "width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 12 Pro landscape": {
     "viewport": { "width": 844, "height": 390, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 14": {
     "viewport": { "width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 14 landscape": {
     "viewport": { "width": 844, "height": 390, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 14 Plus": {
     "viewport": { "width": 428, "height": 926, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 14 Plus landscape": {
     "viewport": { "width": 926, "height": 428, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 14 Pro": {
     "viewport": { "width": 393, "height": 852, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 14 Pro landscape": {
     "viewport": { "width": 852, "height": 393, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 14 Pro Max": {
     "viewport": { "width": 430, "height": 932, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 14 Pro Max landscape": {
     "viewport": { "width": 932, "height": 430, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 15": {
     "viewport": { "width": 393, "height": 852, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 15 landscape": {
     "viewport": { "width": 852, "height": 393, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 15 Plus": {
     "viewport": { "width": 430, "height": 932, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 15 Plus landscape": {
     "viewport": { "width": 932, "height": 430, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 15 Pro": {
     "viewport": { "width": 393, "height": 852, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 15 Pro landscape": {
     "viewport": { "width": 852, "height": 393, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 15 Pro Max": {
     "viewport": { "width": 430, "height": 932, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 15 Pro Max landscape": {
     "viewport": { "width": 932, "height": 430, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 16e": {
     "viewport": { "width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 16e landscape": {
     "viewport": { "width": 844, "height": 390, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 16": {
     "viewport": { "width": 393, "height": 852, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 16 landscape": {
     "viewport": { "width": 852, "height": 393, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 16 Plus": {
     "viewport": { "width": 430, "height": 932, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 16 Plus landscape": {
     "viewport": { "width": 932, "height": 430, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 16 Pro": {
     "viewport": { "width": 402, "height": 874, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 16 Pro landscape": {
     "viewport": { "width": 874, "height": 402, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 16 Pro Max": {
     "viewport": { "width": 440, "height": 956, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "iPhone 16 Pro Max landscape": {
     "viewport": { "width": 956, "height": 440, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPhone",
+      "mobile": true
+    },
     "touch": true
   },
   "Pixel 7": {
     "viewport": { "width": 412, "height": 915, "deviceScaleFactor": 2.625, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "13",
+      "architecture": "",
+      "model": "Pixel 7",
+      "mobile": true
+    },
     "touch": true
   },
   "Pixel 7 landscape": {
     "viewport": { "width": 915, "height": 412, "deviceScaleFactor": 2.625, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "13",
+      "architecture": "",
+      "model": "Pixel 7",
+      "mobile": true
+    },
     "touch": true
   },
   "Pixel 8": {
     "viewport": { "width": 412, "height": 915, "deviceScaleFactor": 2.625, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "14",
+      "architecture": "",
+      "model": "Pixel 8",
+      "mobile": true
+    },
     "touch": true
   },
   "Pixel 8 landscape": {
     "viewport": { "width": 915, "height": 412, "deviceScaleFactor": 2.625, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "14",
+      "architecture": "",
+      "model": "Pixel 8",
+      "mobile": true
+    },
     "touch": true
   },
   "Pixel 8 Pro": {
     "viewport": { "width": 448, "height": 997, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "14",
+      "architecture": "",
+      "model": "Pixel 8 Pro",
+      "mobile": true
+    },
     "touch": true
   },
   "Pixel 8 Pro landscape": {
     "viewport": { "width": 997, "height": 448, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "14",
+      "architecture": "",
+      "model": "Pixel 8 Pro",
+      "mobile": true
+    },
     "touch": true
   },
   "Pixel 8a": {
     "viewport": { "width": 412, "height": 915, "deviceScaleFactor": 2.625, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 14; Pixel 8a) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "14",
+      "architecture": "",
+      "model": "Pixel 8a",
+      "mobile": true
+    },
     "touch": true
   },
   "Pixel 8a landscape": {
     "viewport": { "width": 915, "height": 412, "deviceScaleFactor": 2.625, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 14; Pixel 8a) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "14",
+      "architecture": "",
+      "model": "Pixel 8a",
+      "mobile": true
+    },
     "touch": true
   },
   "Pixel 9": {
     "viewport": { "width": 412, "height": 924, "deviceScaleFactor": 2.625, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 14; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "14",
+      "architecture": "",
+      "model": "Pixel 9",
+      "mobile": true
+    },
     "touch": true
   },
   "Pixel 9 landscape": {
     "viewport": { "width": 924, "height": 412, "deviceScaleFactor": 2.625, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 14; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "14",
+      "architecture": "",
+      "model": "Pixel 9",
+      "mobile": true
+    },
     "touch": true
   },
   "Pixel 9 Pro": {
     "viewport": { "width": 427, "height": 952, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 14; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "14",
+      "architecture": "",
+      "model": "Pixel 9 Pro",
+      "mobile": true
+    },
     "touch": true
   },
   "Pixel 9 Pro landscape": {
     "viewport": { "width": 952, "height": 427, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 14; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "14",
+      "architecture": "",
+      "model": "Pixel 9 Pro",
+      "mobile": true
+    },
     "touch": true
   },
   "Pixel 9 Pro XL": {
     "viewport": { "width": 448, "height": 997, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 14; Pixel 9 Pro XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "14",
+      "architecture": "",
+      "model": "Pixel 9 Pro XL",
+      "mobile": true
+    },
     "touch": true
   },
   "Pixel 9 Pro XL landscape": {
     "viewport": { "width": 997, "height": 448, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 14; Pixel 9 Pro XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "14",
+      "architecture": "",
+      "model": "Pixel 9 Pro XL",
+      "mobile": true
+    },
     "touch": true
   },
   "Pixel 10": {
     "viewport": { "width": 412, "height": 924, "deviceScaleFactor": 2.625, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "16",
+      "architecture": "",
+      "model": "Pixel 10",
+      "mobile": true
+    },
     "touch": true
   },
   "Pixel 10 landscape": {
     "viewport": { "width": 924, "height": 412, "deviceScaleFactor": 2.625, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "16",
+      "architecture": "",
+      "model": "Pixel 10",
+      "mobile": true
+    },
     "touch": true
   },
   "Samsung Galaxy S8+": {
     "viewport": { "width": 360, "height": 740, "deviceScaleFactor": 4, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 8.0.0; SM-G955U Build/R16NW) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "8.0.0",
+      "architecture": "",
+      "model": "SM-G955U",
+      "mobile": true
+    },
     "touch": true
   },
   "Samsung Galaxy S8+ landscape": {
     "viewport": { "width": 740, "height": 360, "deviceScaleFactor": 4, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 8.0.0; SM-G955U Build/R16NW) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "8.0.0",
+      "architecture": "",
+      "model": "SM-G955U",
+      "mobile": true
+    },
     "touch": true
   },
   "Samsung Galaxy S20 Ultra": {
     "viewport": { "width": 412, "height": 915, "deviceScaleFactor": 3.5, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 13; SM-G981B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "13",
+      "architecture": "",
+      "model": "SM-G981B",
+      "mobile": true
+    },
     "touch": true
   },
   "Samsung Galaxy S20 Ultra landscape": {
     "viewport": { "width": 915, "height": 412, "deviceScaleFactor": 3.5, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 13; SM-G981B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "13",
+      "architecture": "",
+      "model": "SM-G981B",
+      "mobile": true
+    },
     "touch": true
   },
   "Surface Pro 7": {
@@ -426,24 +790,52 @@ export const descriptors = {
     "viewport": { "width": 768, "height": 1024, "deviceScaleFactor": 2, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPad; CPU OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPad",
+      "mobile": true
+    },
     "touch": true
   },
   "iPad Mini landscape": {
     "viewport": { "width": 1024, "height": 768, "deviceScaleFactor": 2, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (iPad; CPU OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPad",
+      "mobile": true
+    },
     "touch": true
   },
   "iPad Pro 13": {
     "viewport": { "width": 1032, "height": 1376, "deviceScaleFactor": 2, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPad",
+      "mobile": true
+    },
     "touch": true
   },
   "iPad Pro 13 landscape": {
     "viewport": { "width": 1376, "height": 1032, "deviceScaleFactor": 2, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15",
+    "clientHints": {
+      "platform": "iOS",
+      "platformVersion": "18.5",
+      "architecture": "",
+      "model": "iPad",
+      "mobile": true
+    },
     "touch": true
   },
   "Surface Pro 10": {
@@ -462,84 +854,182 @@ export const descriptors = {
     "viewport": { "width": 540, "height": 720, "deviceScaleFactor": 2.5, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 11.0; Surface Duo) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "11.0",
+      "architecture": "",
+      "model": "Surface Duo",
+      "mobile": true
+    },
     "touch": true
   },
   "Surface Duo landscape": {
     "viewport": { "width": 720, "height": 540, "deviceScaleFactor": 2.5, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 11.0; Surface Duo) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "11.0",
+      "architecture": "",
+      "model": "Surface Duo",
+      "mobile": true
+    },
     "touch": true
   },
   "Samsung Galaxy A55": {
     "viewport": { "width": 360, "height": 800, "deviceScaleFactor": 2.25, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 14; SM-A556B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "14",
+      "architecture": "",
+      "model": "SM-A556B",
+      "mobile": true
+    },
     "touch": true
   },
   "Samsung Galaxy A55 landscape": {
     "viewport": { "width": 800, "height": 360, "deviceScaleFactor": 2.25, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 14; SM-A556B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "14",
+      "architecture": "",
+      "model": "SM-A556B",
+      "mobile": true
+    },
     "touch": true
   },
   "Pixel 9 Pro Fold": {
     "viewport": { "width": 412, "height": 922, "deviceScaleFactor": 2.625, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 14; Pixel 9 Pro Fold) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "14",
+      "architecture": "",
+      "model": "Pixel 9 Pro Fold",
+      "mobile": true
+    },
     "touch": true
   },
   "Pixel 9 Pro Fold landscape": {
     "viewport": { "width": 922, "height": 412, "deviceScaleFactor": 2.625, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 14; Pixel 9 Pro Fold) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "14",
+      "architecture": "",
+      "model": "Pixel 9 Pro Fold",
+      "mobile": true
+    },
     "touch": true
   },
   "Galaxy Z Fold 6": {
     "viewport": { "width": 412, "height": 968, "deviceScaleFactor": 2.625, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 14; SM-F956U) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "14",
+      "architecture": "",
+      "model": "SM-F956U",
+      "mobile": true
+    },
     "touch": true
   },
   "Galaxy Z Fold 6 landscape": {
     "viewport": { "width": 968, "height": 412, "deviceScaleFactor": 2.625, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 14; SM-F956U) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "14",
+      "architecture": "",
+      "model": "SM-F956U",
+      "mobile": true
+    },
     "touch": true
   },
   "Galaxy Z Fold 5": {
     "viewport": { "width": 344, "height": 882, "deviceScaleFactor": 2.625, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "10.0",
+      "architecture": "",
+      "model": "SM-F946U",
+      "mobile": true
+    },
     "touch": true
   },
   "Galaxy Z Fold 5 landscape": {
     "viewport": { "width": 882, "height": 344, "deviceScaleFactor": 2.625, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "10.0",
+      "architecture": "",
+      "model": "SM-F946U",
+      "mobile": true
+    },
     "touch": true
   },
   "Asus Zenbook Fold": {
     "viewport": { "width": 853, "height": 1280, "deviceScaleFactor": 1.5, "mobile": false },
     "userAgent":
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36",
+    "clientHints": {
+      "platform": "Windows",
+      "platformVersion": "11.0",
+      "architecture": "",
+      "model": "UX9702AA",
+      "mobile": false
+    },
     "touch": true
   },
   "Asus Zenbook Fold landscape": {
     "viewport": { "width": 1280, "height": 853, "deviceScaleFactor": 1.5, "mobile": false },
     "userAgent":
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36",
+    "clientHints": {
+      "platform": "Windows",
+      "platformVersion": "11.0",
+      "architecture": "",
+      "model": "UX9702AA",
+      "mobile": false
+    },
     "touch": true
   },
   "Samsung Galaxy A51/71": {
     "viewport": { "width": 412, "height": 914, "deviceScaleFactor": 2.625, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 8.0.0; SM-G955U Build/R16NW) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "8.0.0",
+      "architecture": "",
+      "model": "SM-G955U",
+      "mobile": true
+    },
     "touch": true
   },
   "Samsung Galaxy A51/71 landscape": {
     "viewport": { "width": 914, "height": 412, "deviceScaleFactor": 2.625, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 8.0.0; SM-G955U Build/R16NW) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "8.0.0",
+      "architecture": "",
+      "model": "SM-G955U",
+      "mobile": true
+    },
     "touch": true
   },
   "Nest Hub Max": {
@@ -552,24 +1042,52 @@ export const descriptors = {
     "viewport": { "width": 712, "height": 1138, "deviceScaleFactor": 2.25, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 8.1.0; SM-T837A) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "8.1.0",
+      "architecture": "",
+      "model": "SM-T837A",
+      "mobile": false
+    },
     "touch": true
   },
   "Galaxy Tab S4 landscape": {
     "viewport": { "width": 1138, "height": 712, "deviceScaleFactor": 2.25, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 8.1.0; SM-T837A) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "8.1.0",
+      "architecture": "",
+      "model": "SM-T837A",
+      "mobile": false
+    },
     "touch": true
   },
   "JioPhone 2": {
     "viewport": { "width": 240, "height": 320, "deviceScaleFactor": 1, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Mobile; LYF/F300B/LYF-F300B-001-01-15-130718-i;Android; rv:48.0) Gecko/48.0 Firefox/48.0 KAIOS/2.5",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "",
+      "architecture": "",
+      "model": "LYF/F300B/LYF-F300B-001-01-15-130718-i",
+      "mobile": true
+    },
     "touch": true
   },
   "JioPhone 2 landscape": {
     "viewport": { "width": 320, "height": 240, "deviceScaleFactor": 1, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Mobile; LYF/F300B/LYF-F300B-001-01-15-130718-i;Android; rv:48.0) Gecko/48.0 Firefox/48.0 KAIOS/2.5",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "",
+      "architecture": "",
+      "model": "LYF/F300B/LYF-F300B-001-01-15-130718-i",
+      "mobile": true
+    },
     "touch": true
   },
   "Laptop with touch": {
@@ -582,36 +1100,78 @@ export const descriptors = {
     "viewport": { "width": 360, "height": 640, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 6.0.1; Moto G (4)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "6.0.1",
+      "architecture": "",
+      "model": "Moto G (4)",
+      "mobile": true
+    },
     "touch": true
   },
   "Moto G4 landscape": {
     "viewport": { "width": 640, "height": 360, "deviceScaleFactor": 3, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 6.0.1; Moto G (4)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "6.0.1",
+      "architecture": "",
+      "model": "Moto G (4)",
+      "mobile": true
+    },
     "touch": true
   },
   "Moto G Power": {
     "viewport": { "width": 412, "height": 823, "deviceScaleFactor": 1.75, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "11",
+      "architecture": "",
+      "model": "moto g power (2022)",
+      "mobile": true
+    },
     "touch": true
   },
   "Moto G Power landscape": {
     "viewport": { "width": 823, "height": 412, "deviceScaleFactor": 1.75, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "11",
+      "architecture": "",
+      "model": "moto g power (2022)",
+      "mobile": true
+    },
     "touch": true
   },
   "Facebook on Android": {
     "viewport": { "width": 412, "height": 892, "deviceScaleFactor": 3.5, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 12; Pixel 6 Build/SQ3A.220705.004; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/155.0.0.0 Mobile Safari/537.36 [FB_IAB/FB4A;FBAV/407.0.0.0.65;]",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "12",
+      "architecture": "",
+      "model": "Pixel 6",
+      "mobile": true
+    },
     "touch": true
   },
   "Facebook on Android landscape": {
     "viewport": { "width": 892, "height": 412, "deviceScaleFactor": 3.5, "mobile": true },
     "userAgent":
       "Mozilla/5.0 (Linux; Android 12; Pixel 6 Build/SQ3A.220705.004; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/155.0.0.0 Mobile Safari/537.36 [FB_IAB/FB4A;FBAV/407.0.0.0.65;]",
+    "clientHints": {
+      "platform": "Android",
+      "platformVersion": "12",
+      "architecture": "",
+      "model": "Pixel 6",
+      "mobile": true
+    },
     "touch": true
   }
 } as const satisfies Record<Name, unknown>
