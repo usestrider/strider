@@ -164,7 +164,10 @@ export type Initiator = typeof Initiator.Type
  *   first, with lines and columns 1-based as `ConsoleMessage.StackFrame` has them. It's empty where the browser
  *   gives no stack. On stock WebKit, the innermost frame is the native function the script called, such as
  *   `fetch`, with no URL.
- * - `Preflight`: the browser sent it as a CORS preflight for another request.
+ * - `Preflight`: the browser sent it as a CORS preflight for another request. On Chromium, a preflight's request and
+ *   response can arrive after the request it precedes has been answered; to observe one, subscribe with
+ *   `NetworkRequest.next` or `NetworkResponse.next` before starting the request rather than reading `history` once it
+ *   answers.
  * - `Other`: anything else, such as a navigation or a request the browser made of its own accord, and every
  *   request on Firefox, which reports the cause of none.
  *

@@ -291,3 +291,19 @@ export const listboxOptionsVisible: Readonly<Record<"Chromium" | "Firefox" | "We
   Firefox: true,
   WebKit: false
 }
+
+/**
+ * Whether a guarded `fill` (a non-input, non-textarea element in a `designMode` document) in an unbootstrapped initial
+ * document with undo history completes when earlier capture listeners hide both `beforeinput` and `input` via a saved
+ * `Event.prototype.stopImmediatePropagation` and close the page during the fill: on stock WebKit, `execCommand` returns
+ * `true` even when `beforeinput` is canceled and Strider shares the main world, so no JavaScript-observable state can
+ * distinguish an accepted insertion from a canceled handler that rewrites the text and closes the page, and Strider
+ * conservatively fails with `TargetGone`.
+ */
+export const confirmsGuardedFillHiddenBySavedEventMethod: Readonly<
+  Record<"Chromium" | "Firefox" | "WebKit", boolean>
+> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
+}

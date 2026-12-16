@@ -458,6 +458,12 @@ export type Request =
   }
   | { readonly op: "fillDisarm" }
   /**
+   * Waits for what the fill guard armed next makes of the input sent through it, answering as soon as it is known:
+   * from the input's own event, before a page that its handler closes is gone, and otherwise at `fillDisarm`. Sent
+   * before `fillGuard`, so it is waiting when the input arrives.
+   */
+  | { readonly op: "fillWatch" }
+  /**
    * Inserts text with the editing command in this document's focused element, after a cancelable `beforeinput`
    * when `beforeInput` is set; answers `InFrame` when the focus is in a frame's document instead.
    */
@@ -733,6 +739,16 @@ export const Response = Schema.Union([
     blocked: Schema.NullOr(Schema.String),
     unsafe: Schema.Boolean,
     accepted: Schema.Boolean,
+    /**
+     * Whether the browser's input went through: the document's `input` event came, or a key's release with no
+     * `beforeinput` canceled. Absent for input the engine inserts itself, which `Inserted` answers for.
+     */
+    taken: Schema.optionalKey(Schema.Boolean),
+    /**
+     * Whether the page is closing, as once a handler has called `window.close()`: its end is coming, though this
+     * answer can be read first.
+     */
+    closing: Schema.optionalKey(Schema.Boolean),
     /** Given an identity, whether the iframe guarded has it: the same iframe, holding the same frame. */
     held: Schema.optionalKey(Schema.Boolean)
   }),
@@ -871,6 +887,29 @@ export const keepConstructors =
   `(() => { const key = Symbol.for("@usestrider/browser/constructors"); if (Object.hasOwn(globalThis, key)) return; ` +
   `const kept = {}; for (const name of ${JSON.stringify(constructorNames)}) kept[name] = globalThis[name]; ` +
   `Object.defineProperty(globalThis, key, { value: Object.freeze(kept) }) })();`
+
+/**
+ * A script that keeps the window's `closed` and `Event.prototype.defaultPrevented` getters for an engine that shares
+ * the page's world. On bootstrapped documents (`early: true`, run before page scripts), it also registers early
+ * capture listeners for `beforeinput` and `input` through `EventTarget.prototype.addEventListener` so an earlier page
+ * listener that consumes them cannot hide them from the fill guard. On initial documents snapshotted after page
+ * scripts may have run (`early: false`), it only captures those descriptors with a no-op observer. It runs once per
+ * window.
+ */
+export const keepWindow = (early: boolean): string =>
+  `(() => { try { const key = Symbol.for("@usestrider/browser/window"); if (Object.hasOwn(globalThis, key)) return; ` +
+  `const closed = Object.getOwnPropertyDescriptor(globalThis, "closed")?.get; ` +
+  `const defaultPrevented = typeof Event === "function" && Event.prototype != null ? Object.getOwnPropertyDescriptor(Event.prototype, "defaultPrevented")?.get : undefined; ` +
+  (early
+    ? `let observer = null; ` +
+      `const add = typeof EventTarget === "function" && EventTarget.prototype != null ? EventTarget.prototype.addEventListener : undefined; ` +
+      `if (typeof add === "function") { ` +
+      `Reflect.apply(add, globalThis, ["beforeinput", (event) => { if (observer !== null && event.isTrusted) observer(true, event) }, true]); ` +
+      `Reflect.apply(add, globalThis, ["input", (event) => { if (observer !== null && event.isTrusted) observer(false, event) }, true]); ` +
+      `} ` +
+      `Object.defineProperty(globalThis, key, { value: Object.freeze({ early: true, closed, defaultPrevented, observe: (fn) => { observer = fn } }) }) `
+    : `Object.defineProperty(globalThis, key, { value: Object.freeze({ early: false, closed, defaultPrevented, observe: () => {} }) }) `) +
+  `} catch {} })();`
 
 /** The engine. Self-contained: its source is evaluated in the page, with `renderText`'s. */
 export function engine(render: (root: SnapNode) => string) {
@@ -1035,6 +1074,7 @@ export function engine(render: (root: SnapNode) => string) {
     designMode: getter(Document.prototype, "designMode"),
     readyState: getter(Document.prototype, "readyState"),
     execCommand: method(Document.prototype, "execCommand"),
+    queryCommandEnabled: method(Document.prototype, "queryCommandEnabled"),
     createRange: method(Document.prototype, "createRange"),
     getElementById: method(Document.prototype, "getElementById"),
     elementFromPoint: method(Document.prototype, "elementFromPoint"),
@@ -1056,6 +1096,91 @@ export function engine(render: (root: SnapNode) => string) {
     dom.addEventListener(window, type, listener, capture)
   const unlisten = (type: string, listener: (event: any) => void, capture = false): void =>
     dom.removeEventListener(window, type, listener, capture)
+  const windowEvent = Object.getOwnPropertyDescriptor(globalThis, "event")?.get
+  /** The event a listener of the window is handling now, the page's own listeners included, where the browser says. */
+  const currentEvent = (): Event | undefined => windowEvent === undefined ? undefined : call(windowEvent, window, [])
+  const fnToString = Function.prototype.toString
+  const isNativeClosedGetter = (getter: unknown): getter is () => boolean => {
+    if (typeof getter !== "function") return false
+    try {
+      return /^function (?:get )?closed\(\) \{\s*\[native code\]\s*\}$/.test(call(fnToString, getter, []))
+    } catch {
+      return false
+    }
+  }
+  const keptWindow = (globalThis as any)[Symbol.for("@usestrider/browser/window")] as
+    | {
+      readonly early: boolean
+      readonly closed: (() => boolean) | undefined
+      readonly defaultPrevented: (() => boolean) | undefined
+      readonly observe: (fn: ((beforeInput: boolean, event: Event) => void) | null) => void
+    }
+    | undefined
+  const windowClosed = (() => {
+    if (keptWindow?.early === true && keptWindow.closed !== undefined) return keptWindow.closed
+    const own = keptWindow?.closed ?? Object.getOwnPropertyDescriptor(globalThis, "closed")?.get
+    if (isNativeClosedGetter(own)) return own
+    // A dynamically created same-origin iframe or a popup opened from a same-origin opener whose own `closed` was
+    // already replaced can borrow the native getter kept before scripts ran in its top window or opener
+    for (const other of [window.top, window.opener]) {
+      if (other === null || other === window) continue
+      try {
+        const candidate = (other as any)[Symbol.for("@usestrider/browser/window")]
+        if (candidate?.early === true && typeof candidate.closed === "function") {
+          return candidate.closed as () => boolean
+        }
+      } catch {}
+    }
+    return undefined
+  })()
+  const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor
+  const defineProperty = Object.defineProperty
+  const eventDefaultPrevented = keptWindow?.defaultPrevented ??
+    getOwnPropertyDescriptor(Event.prototype, "defaultPrevented")?.get
+  const defaultPrevented = (event: Event): boolean =>
+    eventDefaultPrevented === undefined ? event.defaultPrevented : call(eventDefaultPrevented, event, []) === true
+  const eventType = getOwnPropertyDescriptor(Event.prototype, "type")?.get as (() => string) | undefined
+  const readEventType = (event: Event): string => eventType === undefined ? event.type : call(eventType, event, [])
+  const withStopImmediateObservation = <A>(
+    onEvent: (event: Event, type: "beforeinput" | "input") => void,
+    run: () => A
+  ): A => {
+    const proto = Event.prototype
+    const descriptor = getOwnPropertyDescriptor(proto, "stopImmediatePropagation")
+    const original = descriptor?.value
+    if (descriptor?.configurable !== true || typeof original !== "function") return run()
+    const wrapped = function stopImmediatePropagation(this: unknown, ...args: Array<unknown>) {
+      try {
+        if (this instanceof Event && this.isTrusted) {
+          const type = readEventType(this)
+          if (type === "beforeinput" || type === "input") onEvent(this, type)
+        }
+      } catch {}
+      return call(original, this, args)
+    }
+    defineProperty(proto, "stopImmediatePropagation", {
+      ...descriptor,
+      value: wrapped
+    })
+    try {
+      return run()
+    } finally {
+      const current = getOwnPropertyDescriptor(proto, "stopImmediatePropagation")
+      if (current?.value === wrapped && current.configurable) {
+        defineProperty(proto, "stopImmediatePropagation", descriptor)
+      }
+    }
+  }
+  /** Whether the page has begun to close. A frame removed from its page has no top window, and says nothing of it. */
+  const pageClosing = (): boolean => {
+    const page = window.top
+    if (windowClosed === undefined || page === null) return false
+    try {
+      return call(windowClosed, page, []) === true
+    } catch {
+      return false
+    }
+  }
   /**
    * Runs a setup that starts several things, such as an observer, listeners and a timer. One that throws partway
    * releases what it had started, and its error goes on to the caller.
@@ -4247,38 +4372,90 @@ export function engine(render: (root: SnapNode) => string) {
     unsafe: boolean
     accepted: boolean
     inserting: boolean
+    taken: boolean
+    begin: () => void
     check: () => string | null
+    noteBefore: (event: Event) => void
+    noteInput: (event: Event) => void
+    canceled: (undoBefore: boolean) => boolean
   } | null = null
-  const fillDisarm = () => {
-    const current = fillGuard
+  type FillReport = Extract<Response, { _tag: "FillGuard" }>
+  let fillWatch: ((report: FillReport) => void) | null = null
+  const fillReport = (): FillReport => ({
+    _tag: "FillGuard",
+    blocked: fillGuard?.blocked ?? null,
+    unsafe: fillGuard?.unsafe ?? false,
+    accepted: fillGuard?.accepted ?? false,
+    taken: fillGuard?.taken ?? false,
+    closing: pageClosing()
+  })
+  /** Answers the wait on the guard, if there is one, with what it has seen. */
+  const settleFill = () => {
+    const settle = fillWatch
+    fillWatch = null
+    settle?.(fillReport())
+  }
+  const watchFill = (): Promise<FillReport> => {
+    settleFill()
+    return new Promise((resolve) => {
+      fillWatch = resolve
+    })
+  }
+  const dropFill = () => {
+    fillGuard?.remove()
     fillGuard = null
-    current?.remove()
-    return {
-      _tag: "FillGuard" as const,
-      blocked: current?.blocked ?? null,
-      unsafe: current?.unsafe ?? false,
-      accepted: current?.accepted ?? false
-    }
+  }
+  const fillDisarm = (): FillReport => {
+    settleFill()
+    const report = fillReport()
+    dropFill()
+    return report
   }
   const armFill = (steps: ReadonlyArray<Step>, ancestor: boolean, identity: string | undefined) => {
-    fillDisarm()
+    dropFill()
     const matches = resolve(steps)
     const element = matches.length === 1 ? matches[0]! : null
     const types = ["keydown", "keypress", "keyup", "beforeinput"]
     const current = {
       remove: () => {
+        if (!ancestor) keptWindow?.observe(null)
         for (const type of types) unlisten(type, handler, true)
+        unlisten("input", noteInput, true)
+        changes?.disconnect()
       },
       blocked: null as string | null,
       unsafe: false,
       accepted: false,
       inserting: false,
+      taken: false,
+      // Resets per-command event tracking right before an in-page editing command runs
+      begin: () => {
+        current.accepted = true
+        current.inserting = true
+        beforeInputs.length = 0
+        current.taken = false
+      },
       // At an insertion the engine makes itself: an ancestor's focus must still be on the guarded frame, as the
       // trusted events a native insertion sends would show it
       check: (): string | null => {
         if (!ancestor) return blocker()
         const active = deepActive()
         return active === element ? null : active === null ? "another document" : describe(active)
+      },
+      noteBefore: (event: Event) => {
+        if (!beforeInputs.includes(event)) beforeInputs.push(event)
+      },
+      noteInput: (event: Event) => {
+        if (!beforeCanceled()) took(event)
+      },
+      // Whether the editing command's insertion was stopped, once the command has returned
+      canceled: (undoBefore: boolean): boolean => {
+        if (beforeInputs.length > 0) return beforeCanceled()
+        if (current.taken) return false
+        // An earlier listener stopped `beforeinput` before it got here. WebKit's editing command pushes an undo step
+        // iff `beforeinput` was not canceled, regardless of what the text is or what a canceled handler mutated
+        if (!undoBefore) return !dom.queryCommandEnabled(document, "undo")
+        return true
       }
     }
     const blocker = (): string | null => {
@@ -4314,8 +4491,22 @@ export function engine(render: (root: SnapNode) => string) {
         ? null :
         "the selection left the target"
     }
+    const beforeInputs: Array<Event> = []
+    const beforeCanceled = (): boolean => beforeInputs.some((event) => defaultPrevented(event))
+    let changes: MutationObserver | undefined
+    const took = (event: Event) => {
+      if (!event.isTrusted || current.blocked !== null) return
+      current.taken = true
+      settleFill()
+    }
+    const noteInput = (event: Event) => current.noteInput(event)
     const handler = (event: Event) => {
-      if (!event.isTrusted || (event.type === "keyup" && current.blocked === null)) return
+      if (!event.isTrusted) return
+      if (event.type === "keyup" && current.blocked === null) {
+        // A key that changed nothing fires no `input`: its release says the browser is done with it
+        if (!beforeCanceled()) took(event)
+        return
+      }
       const recipient = event.composedPath()[0]
       const elsewhere = ancestor ?
         (recipient instanceof Element ? describe(recipient) : "another document")
@@ -4326,14 +4517,18 @@ export function engine(render: (root: SnapNode) => string) {
       const blocked = current.blocked ?? elsewhere ?? blocker()
       if (blocked === null) {
         current.accepted = true
-        if (event.type === "beforeinput") current.inserting = true
+        if (event.type === "beforeinput") {
+          current.inserting = true
+          current.noteBefore(event)
+        }
         return
       }
       // Cancellation must be confirmed locally; the host also combines accepted input across documents.
       if (current.blocked === null && !event.cancelable) current.unsafe = true
       event.preventDefault()
       event.stopImmediatePropagation()
-      if (event.defaultPrevented) current.blocked = blocked
+      if (defaultPrevented(event)) current.blocked = blocked
+      settleFill()
     }
     if (ancestor) {
       if (!(element instanceof HTMLIFrameElement || element instanceof HTMLFrameElement)) {
@@ -4349,7 +4544,29 @@ export function engine(render: (root: SnapNode) => string) {
     current.blocked ??= blocker()
     // A preparation blocker sends no native input. Recheck through the ordinary action loop after focusing the frame,
     // whose handlers may replace the target or change readiness, before installing an insertion guard.
-    if (current.blocked === null) { for (const type of types) listen(type, handler, true) }
+    if (current.blocked === null) {
+      if (!ancestor && element !== null) {
+        keptWindow?.observe((beforeInput, event) => {
+          if (beforeInput) current.noteBefore(event)
+          else current.noteInput(event)
+        })
+        // Where no early capture listener ran before the page's scripts (isolated worlds, or a popup's first document),
+        // observe mutations solely to detect `input` while it is the window's current event
+        if (keptWindow?.early !== true) {
+          changes = new MutationObserver(() => {
+            const event = currentEvent()
+            if (event instanceof Event && readEventType(event) === "input") current.noteInput(event)
+          })
+          changes.observe(dom.getRootNode(element), {
+            subtree: true,
+            childList: true,
+            characterData: true
+          })
+        }
+      }
+      for (const type of types) listen(type, handler, true)
+      listen("input", noteInput, true)
+    }
     fillGuard = current
     return {
       _tag: "FillGuard" as const,
@@ -4392,11 +4609,22 @@ export function engine(render: (root: SnapNode) => string) {
       // Its handlers may have moved the focus or the selection
       if (blocked()) return { _tag: "Inserted", inserted: false, declined: true }
     }
-    if (guard !== null) {
-      guard.accepted = true
-      guard.inserting = true
-    }
-    return { _tag: "Inserted", inserted: dom.execCommand(document, "insertText", false, text), declined: false }
+    if (guard !== null) guard.begin()
+    const undoBefore = guard !== null && !beforeInput && dom.queryCommandEnabled(document, "undo")
+    const inserted = guard !== null && !beforeInput && keptWindow?.early !== true
+      ? withStopImmediateObservation(
+        (event, type) => {
+          if (type === "beforeinput") guard.noteBefore(event)
+          else guard.noteInput(event)
+        },
+        () => dom.execCommand(document, "insertText", false, text)
+      )
+      : dom.execCommand(document, "insertText", false, text)
+    // WebKit's command dispatches `beforeinput` itself, where the guard or the page may stop the text, and answers true
+    // all the same
+    const stopped = guard !== null &&
+      (guard.blocked !== null || (inserted && !beforeInput && guard.canceled(undoBefore)))
+    return { _tag: "Inserted", inserted: inserted && !stopped, declined: stopped }
   }
 
   // Actions
@@ -6787,6 +7015,8 @@ export function engine(render: (root: SnapNode) => string) {
           return JSON.stringify(armFill(request.steps, request.ancestor, request.identity) satisfies Response)
         case "fillDisarm":
           return JSON.stringify(fillDisarm() satisfies Response)
+        case "fillWatch":
+          return JSON.stringify(await watchFill() satisfies Response)
         case "insert":
           return JSON.stringify(insert(request.text, request.beforeInput) satisfies Response)
         case "disarm":

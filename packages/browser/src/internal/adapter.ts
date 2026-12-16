@@ -1299,6 +1299,16 @@ export interface AdapterConnection {
    * browser sent before its reply has been folded into the model. A navigable already gone needs no command.
    */
   readonly settled: (navigable: Target.NavigableId) => Effect.Effect<void>
+  /**
+   * Calls a function in a realm. `Gone` when the realm had ended, in which case nothing is sent, or when it ends
+   * under the call. An answer to a call by value stands though its page closed before the adapter read it, whichever
+   * the browser sent first (Firefox reports the realm's end before the answer), so a call that closed its own page
+   * succeeds where the browser answers it. A call whose answer misses the command's deadline fails with that
+   * `NoReply`, its page closed or not, since nothing said whether it ran. A call that returns a handle ends with its
+   * realm, and so does a call whose realm a navigation ended. On stock WebKit, an answer still to come is waited for
+   * only when a script closed the page, and a value that holds nodes, which go with the realm and take more commands
+   * in it to read, ends with the realm however the page closed.
+   */
   readonly evaluate: (realm: Target.RealmId, call: EvaluationCall) => Effect.Effect<RemoteResult, AdapterError>
   /**
    * Releases handles: a group given whole in one command (CDP's and WebKit's `Runtime.releaseObjectGroup`), the
@@ -1338,6 +1348,13 @@ export interface AdapterConnection {
   readonly geometry: (node: NodeBinding, kind: Geometry.Kind) => Effect.Effect<Geometry.Result, AdapterError>
 
   // Obligations and declarations
+  /**
+   * Sends a decision for an obligation. A `Dismiss` of a `beforeunload` prompt returns once the browser has ended the
+   * close or navigation the prompt held, so the page takes the next one, whichever of the page's frames opened it.
+   * How a backend knows that is its own. Chromium's waits on the session of the renderer that opened the prompt, and
+   * fails with the frame's `Gone` if that frame is removed or that session ends before the renderer has answered,
+   * since neither ends the attempt as refused. Firefox's answers the prompt on its browsing context.
+   */
   readonly resolve: (obligation: ObligationId, decision: Decision) => Effect.Effect<void, AdapterError>
   /** Registers a declaration for the scope: applied to every target in scope before this returns, and to new targets before their scripts run. */
   readonly declare: (
@@ -1382,8 +1399,11 @@ export interface AdapterConnection {
   ) => Effect.Effect<Stream.Stream<ScreencastFrame, AdapterError>, AdapterError, Scope.Scope>
   /**
    * Records a page to a video file while the scope lives, in the options' directory or else where its context's
-   * downloads go (on WebKit, its video directory): what it returns
-   * completes with the file's path once the scope has closed and the browser has written it (`capability.video`).
+   * downloads go (on WebKit, its video directory): what it returns completes with the file's path once the
+   * recording has stopped and the file is written, or fails with `BackendFailure` when no file with a frame could
+   * be written (`capability.video`). A recording stops when the scope closes, or before then when its page ends;
+   * on Firefox, also when the connection closes the browser, which would otherwise exit leaving the file empty. A
+   * connection that ends before the recording stops fails it.
    */
   readonly video: (
     page: Target.NavigableId,

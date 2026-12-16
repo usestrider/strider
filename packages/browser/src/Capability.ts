@@ -230,8 +230,11 @@ export interface VideoOptions {
  */
 export interface VideoRecording {
   /**
-   * The finished file when recording ends. A writer failure fails this effect with `BackendFailure`.
-   * So does a finished file that can't be moved to `path`, with where it stays as the reason's `file`.
+   * The finished file when recording ends: when the recording's scope closes, or before then when its page closes
+   * or the browser is closed. A writer failure, a recording that ended before its first frame, a browser that
+   * ended before the recording stopped, or one that reported an error finishing the file, fails this effect with
+   * `BackendFailure`. So does a finished file that can't be moved to `path`, with where it stays as the reason's
+   * `file`.
    */
   readonly file: Effect.Effect<FilePath.Local, CapabilityError | Target.TargetGone | Deadline.Timeout>
 }
@@ -284,9 +287,15 @@ export const Screencast: Capability<ScreencastControl> = make("Screencast")
  * until the next frame or recording end. Closing its scope or ending its page/session closes input and waits
  * for a started writer to finish, for up to `Deadline.DefaultBudget` (30 seconds unless set) on the browser
  * clock, as read when the capability is acquired: wrap the acquisition in `Deadline.withDefaultBudget` to give a
- * slow encoder longer. A recording closed before its first image, as of a static page, still writes a file: it
- * takes the page's picture within the same budget, shown from start to stop. It fails with `BackendFailure` when
- * none arrives in time or the page closed first, and a capture that fails keeps its error.
+ * slow encoder longer. On Chromium and WebKit, a recording closed before its first image, as of a static page,
+ * still writes a file: it takes the page's picture within the same budget, shown from start to stop. It fails with
+ * `BackendFailure` when none arrives in time or the page closed first, and a capture that fails keeps its error.
+ * Firefox finishes its file itself when the recording stops: when its scope closes, its page closes, or Strider
+ * closes the browser, whichever comes first. Firefox leaves the file's duration at zero, so Strider writes it in
+ * then; the file has no seek index. A Firefox recording that stopped before its first frame fails with
+ * `BackendFailure` and its file is removed; one whose browser ended before it stopped, as in a crash, or that
+ * Firefox reports an error finishing, fails the same way. So does one of a popup that closes before its recording
+ * stops, whose frames Firefox doesn't write.
  *
  * **Gotchas**
  *

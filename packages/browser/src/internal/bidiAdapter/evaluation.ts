@@ -607,11 +607,15 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
     }))
   const disown = (handles: Array<Script.Handle>, target: Script.Realm) =>
     state.buffer.start(Operation.detached(state.send(Script.disown({ handles, target: { realm: target } }))))
-  // Firefox may never answer an awaited promise in a destroyed realm. End the call
-  // through the model lifecycle; interrupting send preserves protocol late-reply cleanup.
-  // For an initial call, wait on `currentRegained(realm).ended` so already-running promises survive `regainWindow`
-  // and calls rejected before execution wait for Firefox's `no such frame` reply; `settle` keeps waiting on
-  // `realm.ended` and is never marked `unsent` because the caller's function has already run.
+  // Firefox may never answer an awaited promise in a realm that a navigation destroyed: the realm's end ends the
+  // call, and interrupting send preserves protocol late-reply cleanup. A page that closes is different: Firefox
+  // reports the realm's end first, then answers every call it was sent, with the result of one that ran, as when the
+  // call's own handler closed the page, or with `NoSuchFrame` for one that didn't finish. Only that answer says
+  // whether the call ran, so a call by value waits for it until the command's deadline; a handle goes with its realm,
+  // so a call that returns one ends with the realm either way. For an initial call, wait on
+  // `currentRegained(realm).ended` so already-running promises survive `regainWindow` and calls rejected before
+  // execution wait for Firefox's `no such frame` reply; `settle` keeps waiting on `realm.ended` and is never marked
+  // `unsent` because the caller's function has already run.
   const send = (
     functionDeclaration: string,
     args: ReadonlyArray<Script.LocalValue>,
@@ -650,14 +654,14 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
             Effect.andThen(Effect.suspend(() => {
               const live = initial ? currentRegained(realm) : realm
               const closing = closingOf(state, live)()
-              const failure = live.ended
+              const failure = error.reason._tag !== "NoReply" && (
+                  live.ended || missing || error.reason._tag === "SessionEnded" ||
+                  (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchObject")
+                )
                 ? Kit.gone(
                   { _tag: "Realm", id: realm.id },
                   live.endedWith ?? closing ?? new L1Target.RealmDestroyed({})
                 )
-                : missing || error.reason._tag === "SessionEnded" ||
-                    (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchObject")
-                ? Kit.gone({ _tag: "Realm", id: realm.id }, closing ?? new L1Target.RealmDestroyed({}))
                 : Kit.protocolError(error)
               const unexecuted = initial &&
                 error.reason._tag === "Rejected" &&
@@ -674,12 +678,14 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
         state.buffer.waitFor(() => (initial ? currentRegained(realm) : realm).ended ? true : undefined).pipe(
           Effect.flatMap(() => {
             const live = initial ? currentRegained(realm) : realm
-            return Effect.fail(
-              Kit.gone(
-                { _tag: "Realm", id: realm.id },
-                live.endedWith ?? closingOf(state, live)() ?? new L1Target.RealmDestroyed({})
+            return !keep && live.endedWith?._tag === "PageClosed"
+              ? Effect.never
+              : Effect.fail(
+                Kit.gone(
+                  { _tag: "Realm", id: realm.id },
+                  live.endedWith ?? closingOf(state, live)() ?? new L1Target.RealmDestroyed({})
+                )
               )
-            )
           })
         )
       )

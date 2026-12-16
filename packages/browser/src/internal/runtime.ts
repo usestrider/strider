@@ -1145,7 +1145,8 @@ export const send = (
 
 /**
  * Sends a request to one document of a page's, such as the guard's `disarm` to the document it was armed in:
- * `None` when the document has ended. A dialog nothing will decide fails it at once, as it does `send`.
+ * `None` when the document has ended, which `onGone` hears of, or when it is there and its engine is missing or
+ * answered with something other than text. A dialog nothing will decide fails it at once, as it does `send`.
  */
 export const sendToDocument = (
   runtime: Runtime,
@@ -1157,7 +1158,9 @@ export const sendToDocument = (
    * Whether a request whose realm went after it was sent may be sent again, as `None`. A request that may have
    * changed the page, such as an insertion, isn't: it fails instead.
    */
-  replay = true
+  replay = true,
+  // Called when the document or its realm was gone, so `None` is not a live document's missing engine or malformed answer
+  onGone?: () => void
 ): Effect.Effect<Option.Option<Engine.Response>, SendFailure> =>
   Effect.raceFirst(
     Effect.suspend(() =>
@@ -1171,7 +1174,7 @@ export const sendToDocument = (
           undefined,
           replay,
           engineRealm(runtime, document),
-          undefined,
+          onGone,
           request.op === "insert",
           request.op === "act" && request.apply && Engine.focusesInRound(request.action)
         ).pipe(
@@ -1181,7 +1184,10 @@ export const sendToDocument = (
               : Effect.succeedNone
           )
         )
-        : Effect.succeedNone
+        : Effect.sync(() => {
+          onGone?.()
+          return Option.none()
+        })
     ),
     promptBlocked(page)
   )
@@ -1202,9 +1208,9 @@ export const insertsInPage = (
  * Inserts text through the page's editing command, in the document that has focus, the deepest across frames,
  * for a backend whose protocol has no command to insert text (`Adapter.textInsertion`). With `beforeInput`, the
  * engine first dispatches the cancelable `beforeinput` the browser leaves out of the command, and inserts nothing
- * when the page cancels it. Succeeds with `false` when the editing command inserted nothing, as where the focus
- * isn't in an editable element, or the focused frame went before the text reached it; a page's cancelled
- * `beforeinput` or an armed fill guard's refusal is `true`, since the page decided it.
+ * when the page cancels it. Succeeds with `"nothing"` when the editing command inserted nothing, as where the focus
+ * isn't in an editable element, or the focused frame went before the text reached it, and with `"declined"` when a
+ * page's cancelled `beforeinput` or an armed fill guard stopped the text before the command ran.
  */
 export const insertText = (
   runtime: Runtime,
@@ -1212,7 +1218,7 @@ export const insertText = (
   text: string,
   beforeInput: boolean,
   id: Diagnostics.OperationId
-): Effect.Effect<boolean, SendFailure> =>
+): Effect.Effect<"inserted" | "declined" | "nothing", SendFailure> =>
   Effect.gen(function*() {
     const { at } = yield* Operation.budget
     let document = (yield* openState(page, id)).document.id
@@ -1228,8 +1234,10 @@ export const insertText = (
         continue
       }
       const response = answer.value
-      if (response._tag === "Inserted") return response.inserted || response.declined
-      if (response._tag !== "InFrame") return false
+      if (response._tag === "Inserted") {
+        return response.inserted ? "inserted" : response.declined ? "declined" : "nothing"
+      }
+      if (response._tag !== "InFrame") return "nothing"
       const found = yield* elementIn(
         runtime,
         document,
@@ -1240,12 +1248,12 @@ export const insertText = (
         null,
         id
       )
-      if (Option.isNone(found) || found.value._tag !== "Found") return false
+      if (Option.isNone(found) || found.value._tag !== "Found") return "nothing"
       const frame = yield* runtime.model.adapter.contentFrame(found.value.node).pipe(
         Effect.mapError((error) => fromAdapter(error, id, runtime.backend))
       )
       const next = Option.isNone(frame) ? Option.none() : yield* runtime.model.documentOf(frame.value)
-      if (Option.isNone(next)) return false
+      if (Option.isNone(next)) return "nothing"
       document = next.value
     }
   })
@@ -1434,3 +1442,83 @@ export const pageEnded = (page: Model.PageEntry) =>
       Effect.flatMap(Operation.currentDiagnostics, (diagnostics) =>
         Effect.fail(new Target.TargetGone({ target: { _tag: "Page", id: page.id }, reason, diagnostics })))
   )
+
+/**
+ * An action's calls that may change its page: the one in flight, which the page's end waits for (`pageEndedAfter`),
+ * and the last input call's outcome.
+ */
+export interface InputInFlight {
+  /**
+   * Runs an input call, marking it in flight until it settles. It succeeds with whether its input was taken:
+   * `false` for an insertion stopped before any text went in. `more` says the action has more input to send after
+   * it, so its success doesn't deliver the action's input.
+   */
+  readonly track: <E, R>(effect: Effect.Effect<boolean, E, R>, more: boolean) => Effect.Effect<void, E, R>
+  /**
+   * Runs a call that applies the action in the page and sends no input, marking it in flight until it settles. Its
+   * own answer says whether the action happened, so it leaves `delivered` as it was.
+   */
+  readonly during: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+  readonly settled: Effect.Effect<void>
+  /** The page never saw the last call's input: a guard stopped it. */
+  readonly stopped: () => void
+  /**
+   * Whether the browser took the action's input: its last call took it, with no more to send. An earlier call's
+   * success says nothing of a later one. `undefined` when the action made no input call.
+   */
+  readonly delivered: () => boolean | undefined
+}
+
+export const inputInFlight = (): InputInFlight => {
+  let current: Deferred.Deferred<void> | undefined
+  let delivered: boolean | undefined
+  const during = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+    Effect.suspend(() => {
+      const settled = Deferred.makeUnsafe<void>()
+      current = settled
+      return Effect.ensuring(
+        effect,
+        Effect.suspend(() => {
+          if (current === settled) current = undefined
+          return Deferred.succeed(settled, undefined)
+        })
+      )
+    })
+  return {
+    during,
+    delivered: () => delivered,
+    stopped: () => {
+      if (delivered !== undefined) delivered = false
+    },
+    track: (effect, more) =>
+      Effect.suspend(() => {
+        delivered = false
+        return during(Effect.map(effect, (taken) => {
+          delivered = taken && !more
+        }))
+      }),
+    settled: Effect.suspend(() => current === undefined ? Effect.void : Deferred.await(current))
+  }
+}
+
+/**
+ * The page's end, as `pageEnded`, for an action that may close its own page: once its call in flight, if any, has
+ * settled, so that call answers whether the browser took the input, or the page the change, before the page went.
+ */
+export const pageEndedAfter = (page: Model.PageEntry, input: InputInFlight) =>
+  Deferred.await(page.closed).pipe(Effect.andThen(input.settled), Effect.andThen(pageEnded(page)))
+
+/**
+ * An action's own page ending once the browser took all of the action's input, as `delivered` says, which completes
+ * the action: its input may have closed the page, and what it would read after is gone with it. Any other failure
+ * stays the action's, as does the page's end before the browser took the input.
+ */
+export const completesOnOwnClose =
+  (page: Model.PageEntry, delivered: () => boolean) =>
+  <E, R>(effect: Effect.Effect<void, E, R>): Effect.Effect<void, E, R> =>
+    Effect.catchIf(
+      effect,
+      (failure) =>
+        Target.isTargetGone(failure) && failure.target._tag === "Page" && failure.target.id === page.id && delivered(),
+      () => Effect.void
+    )
