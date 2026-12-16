@@ -578,8 +578,8 @@ const gate = Effect.fnUntraced(
 
 // A service worker waiting for the debugger hasn't started, and answers `Runtime.enable` only once it has
 // (recorded): the domains are enabled and the worker resumed in one go, in that order, before any reply. A service
-// worker started again on its session is resumed by `Inspector.targetReloadedAfterCrash` (`register`), without
-// this gate, whose setup the session keeps.
+// worker started again on its session is re-armed and resumed by `Inspector.targetReloadedAfterCrash` (`register`),
+// without this gate, whose other setup the session keeps.
 const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry, waiting: boolean) {
   const on = Protocol.on(target.session)
   // A dedicated worker that gets init scripts pauses before its first script, where its global is whole: one
@@ -612,14 +612,9 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     Network.enable({}).pipe(on),
     // A service worker reports its version turning redundant through a binding (`watchRedundant`). It pauses before
     // its script, where the watch is installed ahead of the script's own listeners. One attached without waiting for
-    // the debugger pauses there too when its script hasn't run yet (recorded on Chromium 155).
-    ...(service
-      ? [
-        Runtime.addBinding({ name: redundantBinding }).pipe(on),
-        Debugger.enable({}).pipe(on),
-        Debugger.setInstrumentationBreakpoint({ instrumentation: "beforeScriptExecution" }).pipe(on)
-      ]
-      : []),
+    // the debugger pauses there too when its script hasn't run yet, and these setup commands answer without blocking
+    // even on a busy worker (recorded on Chromium 155).
+    ...(service ? armRedundancyWatch(target.session) : []),
     // Sent before the resume, so a worker this one starts at once is held for its own gate
     ...(target.kind === "worker" ? [autoAttach.pipe(on)] : []),
     ...(pageless(target)
@@ -630,14 +625,31 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     concurrency: "unbounded",
     discard: true
   }).pipe(Effect.ensuring(written), Effect.ignore)
-  // A worker already running when attached has run its script: the watch goes in after the script's listeners. The
-  // evaluation itself pauses at the breakpoint, where the watch goes in, unless the worker's script paused first. One
-  // whose global has no version yet hasn't started its script, and keeps the breakpoint until it does.
-  if (service && !waiting && (yield* watch(target))) {
-    yield* Debugger.disable().pipe(on, Effect.ignore)
-  }
-  return { through: 0, apply: Effect.void } satisfies ProtocolClient.Synced
+  // A worker already running when attached has run its script: the watch goes in from `Synced.after`, once the sync
+  // finishes and the session is unheld, so `FoldControl.settled` never waits on an evaluation (which deadlocks with
+  // held `Debugger.paused` on an idle worker and blocks on a busy one). The evaluation pauses at the breakpoint,
+  // where the watch goes in, unless the worker's script paused first. One whose global has no version yet hasn't
+  // started its script, and keeps the breakpoint until it does.
+  return {
+    through: 0,
+    apply: Effect.void,
+    after: service && !waiting
+      ? Effect.suspend(() => target.watched === true ? Effect.succeed(true) : watch(target)).pipe(
+        Effect.flatMap((done) => done ? Debugger.disable().pipe(on, Effect.ignore) : Effect.void)
+      )
+      : undefined
+  } satisfies ProtocolClient.Synced
 })
+
+/** Arms a service worker's redundancy binding and pre-script breakpoint before its script runs. */
+const armRedundancyWatch = (session: ProtocolClient.Session) => {
+  const on = Protocol.on(session)
+  return [
+    Runtime.addBinding({ name: redundantBinding }).pipe(on),
+    Debugger.enable({}).pipe(on),
+    Debugger.setInstrumentationBreakpoint({ instrumentation: "beforeScriptExecution" }).pipe(on)
+  ]
+}
 
 // Chromium doesn't end a service worker while a session is attached to it, even once its version is redundant and
 // nothing can use it again, and it sends no protocol event when the version turns redundant (recorded on
@@ -684,7 +696,7 @@ const watch = (target: TargetEntry): Effect.Effect<boolean> =>
       return Effect.succeed(reply.result.value !== "pending")
     }),
     Effect.catch((error) =>
-      target.ended
+      target.ended || error.reason._tag === "SessionEnded"
         ? Effect.succeed(true)
         : Effect.logWarning(`The service worker ${target.targetId} has no redundancy watch`, error).pipe(
           Effect.as(true)
@@ -813,13 +825,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // The worker always goes on, and the breakpoint stays only while its global has no version yet
       if (target.kind === "service_worker") {
         state.buffer.later(
-          watch(target).pipe(Effect.flatMap((done) =>
-            Debugger.resume({}).pipe(
-              on,
-              Effect.ignore,
-              Effect.andThen(done ? Debugger.disable().pipe(on) : Effect.void)
+          Effect.suspend(() => target.watched === true ? Effect.succeed(true) : watch(target)).pipe(
+            Effect.flatMap((done) =>
+              Debugger.resume({}).pipe(
+                on,
+                Effect.ignore,
+                Effect.andThen(done ? Debugger.disable().pipe(on) : Effect.void)
+              )
             )
-          ))
+          )
         )
         return
       }
@@ -856,11 +870,18 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     // A service worker that stopped, as `ServiceWorker.stopWorker` stops one, starts again on the session that
     // holds it, with no new attach: `Inspector.targetCrashed`, then this event, then its old realm cleared and a new
-    // one created. It waits for the debugger as a new worker does, so it is resumed after the flush without
-    // holding the already-live session. The rest of its gate's setup holds across the restart: the session's
-    // domains stay enabled, its interception and overrides stay written (recorded on Chromium 155). A shared worker
+    // one created. It waits for the debugger as a new worker does, so the redundancy breakpoint is re-armed and the
+    // worker resumed after the flush without holding the already-live session (the `Debugger` domain was disabled
+    // after its first start). The rest of its gate's setup holds across the restart: the session's domains and
+    // bindings stay enabled, its interception and overrides stay written (recorded on Chromium 155). A shared worker
     // that ends detaches, and one started again is a new target
     .on(Inspector.targetReloadedAfterCrash, (_params, { state, target }) => {
       if (target?.kind !== "service_worker") return
-      state.buffer.later(resume(target.session, true))
+      target.watched = undefined
+      state.buffer.later(
+        Effect.all([
+          ...armRedundancyWatch(target.session),
+          resume(target.session, true)
+        ], { concurrency: "unbounded", discard: true })
+      )
     })
