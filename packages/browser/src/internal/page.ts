@@ -348,12 +348,15 @@ export const evaluateIn = <E, B, R>(
     return yield* Effect.gen(function*() {
       const tried = new Set<Target.RealmId>()
       let lastFailure: Evaluation.Failure | undefined = undefined
+      let serialized: { readonly values: ReadonlyArray<Adapter.LocalValue>; readonly hasHandles: boolean } | undefined =
+        undefined
       while (true) {
         const found = yield* target.realm(world, id, budget.at)
         const realm = found.realm
         document = found.document
         if (tried.has(realm)) return yield* Effect.fail(lastFailure!)
-        const { hasHandles, values } = yield* Evaluation.toLocalWithHandles(args, realm)
+        serialized ??= yield* Evaluation.toLocalWithHandles(args, realm)
+        const { hasHandles, values } = serialized
         const group = yield* Evaluation.groupFor(runtime, realm, result)
         // The call is on its way: a deadline after it can't say the function didn't run
         const attempted = yield* Evaluation.call(runtime, {

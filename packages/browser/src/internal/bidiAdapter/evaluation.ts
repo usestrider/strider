@@ -611,11 +611,15 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
   // call, and interrupting send preserves protocol late-reply cleanup. A page that closes is different: Firefox
   // reports the realm's end first, then answers every call it was sent, with the result of one that ran, as when the
   // call's own handler closed the page, or with `NoSuchFrame` for one that didn't finish. Only that answer says
-  // whether the call ran, so a call by value waits for it until the command's deadline; a handle goes with its realm,
-  // so a call that returns one ends with the realm either way. For an initial call, wait on
-  // `currentRegained(realm).ended` so already-running promises survive `regainWindow` and calls rejected before
-  // execution wait for Firefox's `no such frame` reply; `settle` keeps waiting on `realm.ended` and is never marked
-  // `unsent` because the caller's function has already run.
+  // whether the call ran, so a call by value waits for it until the command's deadline; a handle (whether an object
+  // or a primitive JSHandle) is bound to its owning realm, so a call that returns one always watches `realm.ended`
+  // and ends with `realm` (including on `regainWindow`), never returning a handle for a retired realm. Only an
+  // initial by-value call (`initial && !keep`) follows `currentRegained(realm).ended` across `regainWindow` so
+  // already-running promises (including primitive answers) survive same-document download recovery; `settle`
+  // (`!initial`) always watches `realm.ended` and is never marked `unsent` because the caller's function has already
+  // run. Racing `state.send` against `waitFor` before running `drainObserved` on `NoSuchFrame` lets an initial
+  // pre-execution `NoSuchFrame` rejection (by value or handle) fold `regainWindow` and report `unsent` without
+  // `realm.ended` interrupting the error path.
   const send = (
     functionDeclaration: string,
     args: ReadonlyArray<Script.LocalValue>,
@@ -624,17 +628,39 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
     receiver: Script.LocalValue | undefined,
     initial: boolean
   ) =>
-    state.send(Script.callFunction({
-      functionDeclaration,
-      awaitPromise: call.awaitPromise,
-      target: { realm: realm.bidi },
-      arguments: [...args],
-      ...(receiver === undefined ? {} : { this: receiver }),
-      resultOwnership: owned ? "root" : "none",
-      serializationOptions: { maxObjectDepth: depth, maxDomDepth: 0 },
-      userActivation: call.userActivation
-    })).pipe(
-      Effect.catch((error) => {
+    Effect.raceFirst(
+      state.send(Script.callFunction({
+        functionDeclaration,
+        awaitPromise: call.awaitPromise,
+        target: { realm: realm.bidi },
+        arguments: [...args],
+        ...(receiver === undefined ? {} : { this: receiver }),
+        resultOwnership: owned ? "root" : "none",
+        serializationOptions: { maxObjectDepth: depth, maxDomDepth: 0 },
+        userActivation: call.userActivation
+      })).pipe(
+        Effect.map((reply) => ({ _tag: "Reply" as const, reply })),
+        Effect.catch((error) => Effect.succeed({ _tag: "ProtocolError" as const, error }))
+      ),
+      state.buffer.waitFor(() => (initial && !keep ? currentRegained(realm) : realm).ended ? true : undefined).pipe(
+        Effect.flatMap(() => {
+          const watch = initial && !keep ? currentRegained(realm) : realm
+          return !keep && watch.endedWith?._tag === "PageClosed"
+            ? Effect.never
+            : Effect.succeed({
+              _tag: "RealmEnded" as const,
+              error: Kit.gone(
+                { _tag: "Realm", id: realm.id },
+                watch.endedWith ?? closingOf(state, watch)() ?? new L1Target.RealmDestroyed({})
+              )
+            })
+        })
+      )
+    ).pipe(
+      Effect.flatMap((outcome) => {
+        if (outcome._tag === "Reply") return Effect.succeed(outcome.reply)
+        if (outcome._tag === "RealmEnded") return Effect.fail(outcome.error)
+        const error = outcome.error
         // callFunction targets this exact realm. Firefox can reject it before sending realmDestroyed, and the realm
         // ends then, with its page's or the browser's reason while either closes. The reply bypasses the fold worker, so
         // the events received before it are folded first: one may be the window's new realm, which takes its workers.
@@ -652,7 +678,7 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
           )
           : Effect.void).pipe(
             Effect.andThen(Effect.suspend(() => {
-              const live = initial ? currentRegained(realm) : realm
+              const live = initial && !keep ? currentRegained(realm) : realm
               const closing = closingOf(state, live)()
               const failure = error.reason._tag !== "NoReply" && (
                   live.ended || missing || error.reason._tag === "SessionEnded" ||
@@ -663,32 +689,19 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
                   live.endedWith ?? closing ?? new L1Target.RealmDestroyed({})
                 )
                 : Kit.protocolError(error)
+              const recovered = initial ? currentRegained(realm) : realm
+              const recoveredClosing = closingOf(state, recovered)()
               const unexecuted = initial &&
                 error.reason._tag === "Rejected" &&
                 error.reason.reason === "NoSuchFrame" &&
                 !error.reason.description.includes("DiscardedBrowsingContext") &&
-                state.regainedIds.get(realm.id) === live &&
-                !live.ended &&
-                closing === undefined
+                state.regainedIds.get(realm.id) === recovered &&
+                !recovered.ended &&
+                recoveredClosing === undefined
               return Effect.fail(unexecuted ? Adapter.unsent(failure) : failure)
             }))
           )
-      }),
-      Effect.raceFirst(
-        state.buffer.waitFor(() => (initial ? currentRegained(realm) : realm).ended ? true : undefined).pipe(
-          Effect.flatMap(() => {
-            const live = initial ? currentRegained(realm) : realm
-            return !keep && live.endedWith?._tag === "PageClosed"
-              ? Effect.never
-              : Effect.fail(
-                Kit.gone(
-                  { _tag: "Realm", id: realm.id },
-                  live.endedWith ?? closingOf(state, live)() ?? new L1Target.RealmDestroyed({})
-                )
-              )
-          })
-        )
-      )
+      })
     )
   // `depth` is the one the reply was serialized with
   const resultOf = (
@@ -746,11 +759,23 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
   const depth = keep ? 0 : valueDepth
   if (!call.awaitPromise) {
     const reply = yield* send(call.functionDeclaration, args, keep, depth, undefined, true)
+    if (keep && realm.ended && reply.type === "success") {
+      if ("handle" in reply.result && reply.result.handle !== undefined) {
+        disown([reply.result.handle], reply.realm)
+      }
+      return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
+    }
     return resultOf(reply, keep, depth, keep ? yield* stackOf(reply) : Option.none())
   }
   // Firefox has awaited a native promise. What it returned may still be a thenable, which only an object or a
   // function can be: that is read through a handle, and settled by a second call.
   const reply = yield* send(call.functionDeclaration, args, true, 0, undefined, true)
+  if (keep && realm.ended && reply.type === "success") {
+    if ("handle" in reply.result && reply.result.handle !== undefined) {
+      disown([reply.result.handle], reply.realm)
+    }
+    return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
+  }
   const first = reply.type === "success" ? reply.result : undefined
   if (
     first === undefined || first.type === "symbol" || !("handle" in first) || first.handle === undefined
@@ -763,6 +788,15 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
   return yield* Effect.gen(function*() {
     const settled = yield* send(settle, [], true, depth, { handle }, false)
     if (settled.type === "success") {
+      if (keep && realm.ended) {
+        if (
+          "handle" in settled.result && settled.result.handle !== undefined &&
+          !handles.includes(settled.result.handle)
+        ) {
+          handles.push(settled.result.handle)
+        }
+        return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
+      }
       if (!keep && "handle" in settled.result && settled.result.handle !== undefined) {
         handles.push(settled.result.handle)
         // `toRemote` knows a built-in browser object by its having no handle, as a value that isn't owned has none

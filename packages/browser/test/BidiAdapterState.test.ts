@@ -2753,7 +2753,7 @@ describe("BidiAdapter state", () => {
   }
 
   it.effect(
-    "fails an initial handle R1 call immediately with PageClosed (not unsent) when recovered R2's page closes",
+    "fails an initial handle R1 call immediately with RealmDestroyed (not unsent) when regainWindow retires R1 -> R2",
     () =>
       Effect.gen(function*() {
         const browser = yield* makeBrowser
@@ -2775,27 +2775,163 @@ describe("BidiAdapter state", () => {
         event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
         event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
         yield* state.buffer.flush
-        yield* Effect.yieldNow
-        assert.isUndefined(running.pollUnsafe(), "handle call must stay alive across regainWindow")
 
-        Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
-        yield* state.buffer.flush
         const settled = yield* Fiber.join(running).pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
-        assert(Option.isSome(settled), "handle call must fail immediately when recovered R2's page closes")
+        assert(Option.isSome(settled), "handle call must fail immediately when regainWindow retires R1")
         assert(settled.value._tag === "Failure")
         assert.strictEqual(settled.value.failure.reason._tag, "Gone")
         if (settled.value.failure.reason._tag === "Gone") {
           assert.deepStrictEqual(settled.value.failure.reason.target, { _tag: "Realm", id: realm.id })
-          assert.deepStrictEqual(settled.value.failure.reason.reason, new Target.PageClosed({ by: "command" }))
+          assert.strictEqual(settled.value.failure.reason.reason._tag, "RealmDestroyed")
         }
         assert.isUndefined(settled.value.failure.unsent)
 
         yield* browser.receive({
-          type: "error",
+          type: "success",
           id: sent.id,
-          error: "no such frame",
-          message: "BrowsingContext does no longer exist"
+          result: { type: "success", realm: realm.bidi, result: { type: "number", value: 42 } }
         })
+      })
+  )
+
+  for (
+    const scenario of [
+      { name: "sync primitive", awaitPromise: false, kind: "primitive" },
+      { name: "sync object", awaitPromise: false, kind: "object" },
+      { name: "awaited primitive", awaitPromise: true, kind: "primitive" },
+      { name: "awaited object before settle", awaitPromise: true, kind: "object" },
+      { name: "awaited object after settle", awaitPromise: true, kind: "settled" }
+    ] as const
+  ) {
+    it.effect(
+      `rejects a handle R1 success reply (${scenario.name}) after realm.ended without unsent and disowns root handles`,
+      () =>
+        Effect.gen(function*() {
+          const disowned: Array<{ readonly handles: ReadonlyArray<string>; readonly realm: string }> = []
+          const disownDone = yield* Deferred.make<void>()
+          let calls = 0
+          let triggerRegain: (() => void) | undefined
+          const root = {
+            key: undefined,
+            send: (command: Protocol.Command<string, unknown, unknown>) => {
+              if (command.method === "script.disown") {
+                const params = command.params as { handles: ReadonlyArray<string>; target: { realm: string } }
+                disowned.push({ handles: params.handles, realm: params.target.realm })
+                return Deferred.succeed(disownDone, undefined).pipe(Effect.as({}))
+              }
+              if (command.method !== "script.callFunction") return Effect.succeed({})
+              calls++
+              if (scenario.kind === "settled" && calls === 1) {
+                return Effect.succeed({
+                  type: "success",
+                  realm: "R1",
+                  result: { type: "object", handle: "H1" }
+                })
+              }
+              return Effect.sync(() => {
+                triggerRegain?.()
+                if (scenario.kind === "primitive") {
+                  return { type: "success", realm: "R1", result: { type: "number", value: 42 } }
+                }
+                return {
+                  type: "success",
+                  realm: "R1",
+                  result: { type: "object", handle: scenario.kind === "settled" ? "H2" : "H1" }
+                }
+              })
+            },
+            drainObserved: Effect.void
+          } as unknown as ProtocolClient.Session
+          const { page, realm, state } = yield* withPage({}, {}, root)
+          const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+          const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+          triggerRegain = () => {
+            const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+            event("browsingContext.navigationStarted", dl)
+            event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+            event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+          }
+
+          const error = yield* Evaluation.evaluate(state, realm.id, {
+            functionDeclaration: "() => 42",
+            arguments: [],
+            awaitPromise: scenario.awaitPromise,
+            result: "handle",
+            userActivation: false
+          }).pipe(Effect.flip)
+
+          assert.strictEqual(error.reason._tag, "Gone")
+          if (error.reason._tag === "Gone") {
+            assert.deepStrictEqual(error.reason.target, { _tag: "Realm", id: realm.id })
+            assert.strictEqual(error.reason.reason._tag, "RealmDestroyed")
+          }
+          assert.isUndefined(error.unsent)
+          assert.strictEqual(state.handles.size, 0, "no handle may be retained for a retired realm")
+
+          if (scenario.kind === "primitive") {
+            yield* Effect.yieldNow
+            assert.deepStrictEqual(disowned, [])
+            assert.strictEqual(calls, 1)
+          } else if (scenario.kind === "object") {
+            yield* Deferred.await(disownDone)
+            assert.deepStrictEqual(disowned, [{ handles: ["H1"], realm: "R1" }])
+            assert.strictEqual(calls, 1)
+          } else {
+            yield* Deferred.await(disownDone)
+            assert.deepStrictEqual(disowned, [{ handles: ["H1", "H2"], realm: "R1" }])
+            assert.strictEqual(calls, 2)
+          }
+        })
+    )
+  }
+
+  it.effect(
+    "marks an initial handle R1 NoSuchFrame rejection as unsent when drainObserved folds regainWindow",
+    () =>
+      Effect.gen(function*() {
+        let triggerRegain: Effect.Effect<void> | undefined
+        const root = {
+          key: undefined,
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            command.method === "script.callFunction"
+              ? Effect.fail(
+                new Protocol.ProtocolError({
+                  reason: new Protocol.Rejected({
+                    method: "script.callFunction",
+                    reason: "NoSuchFrame",
+                    code: "no such frame",
+                    description: "Realm with id R1 not found"
+                  })
+                })
+              )
+              : Effect.succeed({}),
+          drainObserved: Effect.suspend(() => triggerRegain ?? Effect.void)
+        } as unknown as ProtocolClient.Session
+        const { page, realm, state } = yield* withPage({}, {}, root)
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        triggerRegain = Effect.gen(function*() {
+          const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+          event("browsingContext.navigationStarted", dl)
+          event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+          event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+          yield* state.buffer.flush
+        })
+
+        const error = yield* Evaluation.evaluate(state, realm.id, {
+          functionDeclaration: "() => ({ a: 1 })",
+          arguments: [],
+          awaitPromise: true,
+          result: "handle",
+          userActivation: false
+        }).pipe(Effect.flip)
+
+        assert.strictEqual(error.reason._tag, "Gone")
+        if (error.reason._tag === "Gone") {
+          assert.deepStrictEqual(error.reason.target, { _tag: "Realm", id: realm.id })
+          assert.strictEqual(error.reason.reason._tag, "RealmDestroyed")
+        }
+        assert.strictEqual(error.unsent, true)
       })
   )
 
