@@ -745,6 +745,16 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
                 const workers = yield* page.context.workers
                 assert.strictEqual(workers.length, 1)
                 assert.isTrue(yield* workers[0]!.evaluate(() => (self as unknown as { imported: boolean }).imported))
+                // The restarted worker still ends once unregistered and no longer controlling a page
+                yield* page.evaluateInMainWorld(async () => {
+                  const registration = await navigator.serviceWorker.getRegistration()
+                  await registration!.unregister()
+                })
+                yield* page.goto("about:blank")
+                assert(
+                  Option.isSome(yield* workers[0]!.closed.pipe(Effect.timeoutOption("5 seconds"))),
+                  "the restarted unregistered service worker is still running"
+                )
               }).pipe(
                 Effect.provide(
                   Chromium.layer({
