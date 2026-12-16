@@ -1065,6 +1065,83 @@ describe("CDP operations during held fact delivery", () => {
         assert.deepStrictEqual(sent, ["mousePressed", "mouseReleased"])
       })
     ).pipe(onTestClock, Effect.scoped))
+
+  for (const held of [false, true]) {
+    it.effect(
+      `leaves singleClick unacknowledged when dispatchInput succeeds (${held ? "after held fact flushes" : "unheld"})`,
+      () =>
+        withProtocolScheduler((drain) =>
+          Effect.gen(function*() {
+            const { state, page } = yield* withPage()
+            const input = Input.make()
+            const click = Input.click(input, { x: 10, y: 20 }, "left", 1)
+            if (held) {
+              const releaseFacts = state.buffer.hold()
+              const dispatching = yield* CdpInput.dispatchInput(state, page.id, click).pipe(Effect.forkChild)
+              yield* drain
+              assert.isUndefined(dispatching.pollUnsafe())
+              releaseFacts(() => {})
+              yield* state.buffer.flush
+              yield* Fiber.join(dispatching)
+            } else {
+              yield* CdpInput.dispatchInput(state, page.id, click)
+            }
+            assert.isFalse(Input.isAcknowledged(click))
+            Input.uncertain(input, "rejected release", click)
+            assert.isTrue(Option.isSome(input.broken))
+          })
+        ).pipe(Effect.scoped)
+    )
+
+    it.effect(
+      `leaves general-path events unacknowledged when dispatchInput succeeds (${held ? "after held fact flushes" : "unheld"})`,
+      () =>
+        withProtocolScheduler((drain) =>
+          Effect.gen(function*() {
+            const { state, page } = yield* withPage()
+            const input = Input.make()
+            const press = Input.press(input, { key: "a", code: "KeyA", text: "a" })
+            if (held) {
+              const releaseFacts = state.buffer.hold()
+              const dispatching = yield* CdpInput.dispatchInput(state, page.id, press).pipe(Effect.forkChild)
+              yield* drain
+              assert.isUndefined(dispatching.pollUnsafe())
+              releaseFacts(() => {})
+              yield* state.buffer.flush
+              yield* Fiber.join(dispatching)
+            } else {
+              yield* CdpInput.dispatchInput(state, page.id, press)
+            }
+            assert.isFalse(Input.isAcknowledged(press))
+            Input.uncertain(input, "rejected release", press)
+            assert.isTrue(Option.isSome(input.broken))
+          })
+        ).pipe(Effect.scoped)
+    )
+  }
+
+  for (const path of ["singleClick", "general"] as const) {
+    it.effect(`marks ${path} events acknowledged when post-dispatch delivery wait is interrupted`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const { state, page } = yield* withPage()
+          const releaseFacts = state.buffer.hold()
+          const input = Input.make()
+          const events = path === "singleClick"
+            ? Input.click(input, { x: 10, y: 20 }, "left", 1)
+            : Input.press(input, { key: "a", code: "KeyA", text: "a" })
+          const dispatching = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.forkChild)
+          yield* drain
+          assert.isUndefined(dispatching.pollUnsafe())
+          yield* Fiber.interrupt(dispatching)
+          assert.isTrue(Input.isAcknowledged(events))
+          Input.uncertain(input, "interrupted delivery wait", events)
+          assert.isTrue(Option.isNone(input.broken))
+          releaseFacts(() => {})
+          yield* state.buffer.flush
+        })
+      ).pipe(Effect.scoped))
+  }
 })
 
 describe("CDP click cleanup", () => {
