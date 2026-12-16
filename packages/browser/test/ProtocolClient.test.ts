@@ -1178,6 +1178,208 @@ describe("ProtocolClient", () => {
       assert.deepStrictEqual(atEnd, [1, 2])
     }))
 
+  it.effect("runs Synced.after only after apply and held-event replay unhold the session", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const snapshot = yield* Deferred.make<void>()
+      const order: Array<string> = []
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+        fold: (control) => ({
+          events: new Map<string, Protocol.EventDef<string, any>>([
+            [Page.loadEventFired.method, Page.loadEventFired],
+            [Target.attachedToTarget.method, Target.attachedToTarget]
+          ]),
+          apply: (_session, method, params) =>
+            Effect.sync(() => {
+              if (method === Target.attachedToTarget.method) {
+                const session = control.session("S1" as Protocol.SessionKey)!
+                control.sync(
+                  session,
+                  Deferred.await(snapshot).pipe(
+                    Effect.as({
+                      through: 0,
+                      apply: Effect.sync(() => {
+                        order.push("snapshot")
+                      }),
+                      after: Effect.sync(() => {
+                        order.push("after")
+                      }).pipe(Effect.andThen(session.send(Page.enable()).pipe(Effect.ignore)))
+                    })
+                  )
+                )
+              } else order.push(String((params as Page.LoadEventFiredParams).timestamp))
+            }),
+          lost: () => Effect.void,
+          ended: () => Effect.void
+        })
+      })
+      yield* attach(browser, client, "S1")
+      yield* load(browser, 1)
+      yield* browser.delivered
+      assert.deepStrictEqual(order, [])
+      const pending = yield* client.root.send(Page.enable()).pipe(Effect.forkChild)
+      const rootCommand = yield* browser.next
+      yield* Deferred.succeed(snapshot, undefined)
+      const afterCommand = yield* browser.next
+      assert.strictEqual(afterCommand.sessionId, "S1")
+      assert.strictEqual(afterCommand.method, "Page.enable")
+      assert.deepStrictEqual(order, ["snapshot", "1", "after"])
+      // An event triggered by `after` must fold immediately on the unheld session, before the root reply returns
+      yield* load(browser, 2)
+      yield* browser.receive({ id: afterCommand.id, sessionId: "S1", result: {} })
+      yield* browser.receive({ id: rootCommand.id, result: {} })
+      yield* Fiber.join(pending)
+      assert.deepStrictEqual(order, ["snapshot", "1", "after", "2"])
+    }))
+
+  it.effect("waits to run Synced.after across overlapping syncs and resyncs from replay integrity loss", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const first = yield* Deferred.make<void>()
+      const second = yield* Deferred.make<void>()
+      const resync = yield* Deferred.make<void>()
+      const lost = yield* Deferred.make<void>()
+      const after1 = yield* Deferred.make<void>()
+      const after2 = yield* Deferred.make<void>()
+      const events: Array<string> = []
+      let control!: ProtocolClient.FoldControl
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+        fold: (value) => {
+          control = value
+          return {
+            events: new Map<string, Protocol.EventDef<string, any>>([
+              [Page.loadEventFired.method, Page.loadEventFired],
+              [Target.attachedToTarget.method, Target.attachedToTarget]
+            ]),
+            apply: (_session, method, params) =>
+              Effect.sync(() => {
+                if (method === Target.attachedToTarget.method) {
+                  const session = control.session("S1" as Protocol.SessionKey)!
+                  control.sync(
+                    session,
+                    Deferred.await(first).pipe(
+                      Effect.as({
+                        through: 0,
+                        apply: Effect.sync(() => void events.push("apply-1")),
+                        after: Effect.sync(() => void events.push("after-1")).pipe(
+                          Effect.andThen(Deferred.succeed(after1, undefined)),
+                          Effect.asVoid
+                        )
+                      })
+                    )
+                  )
+                  control.sync(
+                    session,
+                    Deferred.await(second).pipe(
+                      Effect.as({
+                        through: 0,
+                        apply: Effect.sync(() => void events.push("apply-2")),
+                        after: Effect.sync(() => void events.push("after-2")).pipe(
+                          Effect.andThen(Deferred.succeed(after2, undefined)),
+                          Effect.asVoid
+                        )
+                      })
+                    )
+                  )
+                } else events.push(String((params as Page.LoadEventFiredParams).timestamp))
+              }),
+            lost: (session) =>
+              Effect.sync(() => {
+                events.push("lost")
+                control.sync(
+                  session,
+                  Deferred.await(resync).pipe(
+                    Effect.as({ through: 0, apply: Effect.sync(() => void events.push("apply-resync")) })
+                  )
+                )
+              }).pipe(Effect.andThen(Deferred.succeed(lost, undefined)), Effect.asVoid),
+            ended: () => Effect.void
+          }
+        }
+      })
+      const session = yield* attach(browser, client, "S1")
+      yield* load(browser, 1)
+      yield* load(browser, "bad")
+      yield* load(browser, 2)
+      yield* browser.delivered
+      // First overlapping sync hits integrity loss on "bad" during replay, which starts a resync
+      yield* Deferred.succeed(first, undefined)
+      yield* Deferred.await(lost)
+      yield* control.run(Effect.void)
+      assert.deepStrictEqual(events, ["apply-1", "1", "lost"])
+      // Second overlapping sync completes while the resync is still pending: neither `after` may run yet
+      yield* Deferred.succeed(second, undefined)
+      yield* control.run(Effect.void)
+      assert.deepStrictEqual(events, ["apply-1", "1", "lost", "apply-2", "1", "2"])
+      // Once the resync finishes and the session unholds, both queued `after` effects run in order
+      yield* Deferred.succeed(resync, undefined)
+      yield* control.settled(session)
+      yield* Deferred.await(after1)
+      yield* Deferred.await(after2)
+      assert.deepStrictEqual(
+        events,
+        ["apply-1", "1", "lost", "apply-2", "1", "2", "apply-resync", "1", "2", "after-1", "after-2"]
+      )
+    }))
+
+  for (const cause of ["ended", "failed"] as const) {
+    it.effect(`does not run Synced.after when the session ${cause} during the sync`, () =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const first = yield* Deferred.make<void>()
+        const second = yield* Deferred.make<void, string>()
+        let afterRan = false
+        let control!: ProtocolClient.FoldControl
+        const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+          fold: (value) => {
+            control = value
+            return {
+              events: new Map([[Target.attachedToTarget.method, Target.attachedToTarget]]),
+              apply: () =>
+                Effect.sync(() => {
+                  const session = control.session("S1" as Protocol.SessionKey)!
+                  control.sync(
+                    session,
+                    Deferred.await(first).pipe(
+                      Effect.as({
+                        through: 0,
+                        apply: Effect.void,
+                        after: Effect.sync(() => {
+                          afterRan = true
+                        })
+                      })
+                    )
+                  )
+                  if (cause === "failed") {
+                    control.sync(
+                      session,
+                      Deferred.await(second).pipe(Effect.as({ through: 0, apply: Effect.void }))
+                    )
+                  }
+                }),
+              lost: () => Effect.void,
+              ended: () => Effect.void
+            }
+          }
+        })
+        const session = yield* attach(browser, client, "S1")
+        if (cause === "ended") {
+          yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1", targetId: "T-S1" } })
+          yield* browser.delivered
+          yield* control.run(Effect.void)
+          yield* Deferred.succeed(first, undefined)
+          assert.strictEqual((yield* session.ended).why, "detached")
+        } else {
+          yield* Deferred.succeed(first, undefined)
+          yield* control.run(Effect.void)
+          yield* Deferred.fail(second, "sync failed")
+          assert.strictEqual((yield* session.ended).why, "modelUnavailable")
+        }
+        yield* Effect.yieldNow
+        assert.isFalse(afterRan)
+      }))
+  }
+
   it.effect("waits in drainObserved until the fold has processed what was received", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser

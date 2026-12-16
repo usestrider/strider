@@ -5420,4 +5420,250 @@ describe("CDP paused cross-site iframe initialization", () => {
         assert.strictEqual(committed.at(-1)?.url, crossSiteUrl)
       })
     ))
+
+  it.effect("resumes a paused iframe when its gate setup fails", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const ready = yield* Deferred.make<void>()
+      const resumed = yield* Deferred.make<void>()
+      const pageUrl = "http://127.0.0.1:52990/main"
+      const reply = (command: Sent, result: object = {}) =>
+        browser.receive({ id: command.id, sessionId: command.sessionId, result })
+      yield* Effect.gen(function*() {
+        while (true) {
+          const command = yield* browser.next
+          if (command.method === "Page.getFrameTree" && command.sessionId === "S2") {
+            yield* browser.receive({
+              id: command.id,
+              sessionId: "S2",
+              error: { code: -32000, message: "frame tree failed" }
+            })
+            continue
+          }
+          if (command.method === "Runtime.runIfWaitingForDebugger" && command.sessionId === "S2") {
+            yield* Deferred.succeed(resumed, undefined)
+            yield* reply(command)
+            continue
+          }
+          const result = command.method === "Browser.getVersion"
+            ? {
+              protocolVersion: "1.3",
+              product: "Chrome/155.0.8059.79",
+              revision: "test",
+              userAgent: "HeadlessChrome",
+              jsVersion: "test"
+            }
+            : command.method === "Target.getBrowserContexts"
+            ? { browserContextIds: [] }
+            : command.method === "Page.getFrameTree"
+            ? {
+              frameTree: {
+                frame: {
+                  id: "T1",
+                  loaderId: "L1",
+                  url: pageUrl,
+                  securityOrigin: "http://127.0.0.1:52990",
+                  mimeType: "text/html"
+                }
+              }
+            }
+            : command.method === "Page.addScriptToEvaluateOnNewDocument"
+            ? { identifier: `script-${command.id}` }
+            : {}
+          yield* reply(command, result)
+        }
+      }).pipe(Effect.forkScoped)
+      yield* CdpAdapter.connect(browser.transport, {
+        ownership: "launched",
+        sink: (fact) => fact._tag === "PageReady" ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid) : Effect.void
+      })
+      yield* browser.receive({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "S1",
+          targetInfo: { targetId: "T1", type: "page", title: "", url: pageUrl, attached: true },
+          waitingForDebugger: false
+        }
+      })
+      yield* Deferred.await(ready)
+      yield* browser.receive({
+        sessionId: "S1",
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "S2",
+          targetInfo: {
+            targetId: "F2",
+            type: "iframe",
+            title: "",
+            url: "",
+            attached: true,
+            parentFrameId: "T1"
+          },
+          waitingForDebugger: true
+        }
+      })
+      yield* Deferred.await(resumed)
+      yield* browser.lose("test complete")
+    }).pipe(Effect.scoped))
+
+  it.effect("resumes a paused other target after its session unholds", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const resumed = yield* Deferred.make<Sent>()
+      const pageAdded = yield* Deferred.make<void>()
+      const reply = (command: Sent, result: object = {}) =>
+        browser.receive({ id: command.id, sessionId: command.sessionId, result })
+      yield* Effect.gen(function*() {
+        while (true) {
+          const command = yield* browser.next
+          if (command.method === "Runtime.runIfWaitingForDebugger" && command.sessionId === "OTHER") {
+            yield* Deferred.succeed(resumed, command)
+            continue
+          }
+          const result = command.method === "Browser.getVersion"
+            ? {
+              protocolVersion: "1.3",
+              product: "Chrome/155.0.8059.79",
+              revision: "test",
+              userAgent: "HeadlessChrome",
+              jsVersion: "test"
+            }
+            : command.method === "Target.getBrowserContexts"
+            ? { browserContextIds: [] }
+            : {}
+          yield* reply(command, result)
+        }
+      }).pipe(Effect.forkScoped)
+      yield* CdpAdapter.connect(browser.transport, {
+        ownership: "launched",
+        sink: (fact) =>
+          fact._tag === "PageAdded" ? Deferred.succeed(pageAdded, undefined).pipe(Effect.asVoid) : Effect.void
+      })
+      yield* browser.receive({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "OTHER",
+          targetInfo: { targetId: "O1", type: "other", title: "", url: "", attached: true },
+          waitingForDebugger: true
+        }
+      })
+      const resumeCommand = yield* Deferred.await(resumed)
+      // An event on the "other" session folds immediately while `runIfWaitingForDebugger` is still unanswered
+      yield* browser.receive({
+        sessionId: "OTHER",
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "P1",
+          targetInfo: { targetId: "T1", type: "page", title: "", url: "about:blank", attached: true },
+          waitingForDebugger: false
+        }
+      })
+      yield* Deferred.await(pageAdded)
+      yield* reply(resumeCommand)
+      yield* browser.lose("test complete")
+    }).pipe(Effect.scoped))
+
+  it.effect("resumes a restarted service worker without holding subsequent events", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const initialRealm = yield* Deferred.make<Extract<Adapter.Fact, { _tag: "RealmAdded" }>["realm"]>()
+      const restartedRealm = yield* Deferred.make<Extract<Adapter.Fact, { _tag: "RealmAdded" }>["realm"]>()
+      const cleared = yield* Deferred.make<void>()
+      const secondResume = yield* Deferred.make<Sent>()
+      let resumes = 0
+      const reply = (command: Sent, result: object = {}) =>
+        browser.receive({ id: command.id, sessionId: command.sessionId, result })
+      yield* Effect.gen(function*() {
+        while (true) {
+          const command = yield* browser.next
+          if (command.method === "Runtime.runIfWaitingForDebugger" && command.sessionId === "SW") {
+            resumes++
+            if (resumes === 2) {
+              // Hold the restart resume reply so any holding on "SW" would block the new realm below
+              yield* Deferred.succeed(secondResume, command)
+              continue
+            }
+          }
+          const result = command.method === "Browser.getVersion"
+            ? {
+              protocolVersion: "1.3",
+              product: "Chrome/155.0.8059.79",
+              revision: "test",
+              userAgent: "HeadlessChrome",
+              jsVersion: "test"
+            }
+            : command.method === "Target.getBrowserContexts"
+            ? { browserContextIds: [] }
+            : {}
+          yield* reply(command, result)
+        }
+      }).pipe(Effect.forkScoped)
+      let firstRealm: Extract<Adapter.Fact, { _tag: "RealmAdded" }>["realm"] | undefined
+      yield* CdpAdapter.connect(browser.transport, {
+        ownership: "launched",
+        sink: (fact) => {
+          if (fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Service") {
+            if (firstRealm === undefined) {
+              firstRealm = fact.realm
+              return Deferred.succeed(initialRealm, fact.realm).pipe(Effect.asVoid)
+            }
+            return Deferred.succeed(restartedRealm, fact.realm).pipe(Effect.asVoid)
+          }
+          if (fact._tag === "RealmRemoved" && fact.realm === firstRealm) {
+            return Deferred.succeed(cleared, undefined).pipe(Effect.asVoid)
+          }
+          return Effect.void
+        }
+      })
+      yield* browser.receive({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "SW",
+          targetInfo: {
+            targetId: "W1",
+            type: "service_worker",
+            title: "",
+            url: "https://worker.test/sw.js",
+            attached: true,
+            browserContextId: "default"
+          },
+          waitingForDebugger: true
+        }
+      })
+      yield* browser.receive({
+        sessionId: "SW",
+        method: "Runtime.executionContextCreated",
+        params: {
+          context: {
+            id: 1,
+            origin: "https://worker.test",
+            name: "",
+            uniqueId: "sw-1"
+          }
+        }
+      })
+      const first = yield* Deferred.await(initialRealm)
+      yield* browser.receive({ sessionId: "SW", method: "Inspector.targetCrashed", params: {} })
+      yield* browser.receive({ sessionId: "SW", method: "Inspector.targetReloadedAfterCrash", params: {} })
+      const resumeCommand = yield* Deferred.await(secondResume)
+      // Events emitted while the restart resume reply is still outstanding must fold immediately
+      yield* browser.receive({ sessionId: "SW", method: "Runtime.executionContextsCleared", params: {} })
+      yield* browser.receive({
+        sessionId: "SW",
+        method: "Runtime.executionContextCreated",
+        params: {
+          context: {
+            id: 2,
+            origin: "https://worker.test",
+            name: "",
+            uniqueId: "sw-2"
+          }
+        }
+      })
+      yield* Deferred.await(cleared)
+      const second = yield* Deferred.await(restartedRealm)
+      assert.notStrictEqual(second, first)
+      yield* reply(resumeCommand)
+      yield* browser.lose("test complete")
+    }).pipe(Effect.scoped))
 })
