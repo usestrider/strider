@@ -908,6 +908,376 @@ describe("BidiAdapter state", () => {
       }, { frames: [Option.none()], exceptions: [Option.some(recovered.id)] })
     }))
 
+  it.effect("deduplicates paired logs and exceptions while the old window is still live and the replacement is pending", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      startWorker(handlers, state, "first", realm.bidi)
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "no-content",
+        url: "http://example.test/204",
+        timestamp: 2
+      })
+      event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+
+      const log = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "live overlap" }],
+        text: "live overlap",
+        timestamp: 3
+      }
+      const error = { type: "javascript", level: "error", text: "Error: live overlap", timestamp: 4 }
+      event("log.entryAdded", { ...log, source: { realm: realm.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...log, source: { realm: "same-window", context: page.bidi } })
+      event("log.entryAdded", { ...error, source: { realm: "same-window", context: page.bidi } })
+      event("log.entryAdded", { ...error, source: { realm: realm.bidi, context: page.bidi } })
+
+      Tree.endNavigation(state, state.navigations.get("no-content")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* state.buffer.flush
+      const recovered = state.realms.get("same-window")!
+      assert.strictEqual(recovered.heldRegain.size, 0)
+      assert.deepStrictEqual({
+        consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+          text: fact.message.text,
+          realm: fact.realm,
+          frame: fact.message.frame
+        })),
+        exceptions: facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => ({
+          message: fact.exception.message,
+          realm: fact.realm
+        }))
+      }, {
+        consoles: [{ text: "live overlap", realm: Option.some(realm.id), frame: Option.none() }],
+        exceptions: [{ message: "live overlap", realm: Option.some(realm.id) }]
+      })
+    }))
+
+  it.effect("deduplicates across live overlap followed by displacement before window recovery", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      startWorker(handlers, state, "first", realm.bidi)
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "no-content",
+        url: "http://example.test/204",
+        timestamp: 2
+      })
+      event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+      const old = { realm: realm.bidi, context: page.bidi }
+      const next = { realm: "same-window", context: page.bidi }
+
+      // Entry #1 while R1 is still live in document.realms
+      const log1 = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "while-live" }],
+        text: "while-live",
+        timestamp: 3
+      }
+      const err1 = { type: "javascript", level: "error", text: "Error: while-live", timestamp: 4 }
+      event("log.entryAdded", { ...log1, source: old })
+      event("log.entryAdded", { ...log1, source: next })
+      event("log.entryAdded", { ...err1, source: next })
+      event("log.entryAdded", { ...err1, source: old })
+
+      // Displace R1 via NoSuchFrame, then entry #2 arrives under both IDs
+      yield* rejectCall(state, realm.id)
+      const log2 = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "while-displaced" }],
+        text: "while-displaced",
+        timestamp: 5
+      }
+      const err2 = { type: "javascript", level: "error", text: "Error: while-displaced", timestamp: 6 }
+      event("log.entryAdded", { ...log2, source: old })
+      event("log.entryAdded", { ...log2, source: next })
+      event("log.entryAdded", { ...err2, source: next })
+      event("log.entryAdded", { ...err2, source: old })
+
+      Tree.endNavigation(state, state.navigations.get("no-content")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* state.buffer.flush
+      const recovered = state.realms.get("same-window")!
+      assert.deepStrictEqual({
+        consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+          text: fact.message.text,
+          realm: fact.realm,
+          frame: fact.message.frame
+        })),
+        exceptions: facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => ({
+          message: fact.exception.message,
+          realm: fact.realm
+        }))
+      }, {
+        consoles: [
+          { text: "while-live", realm: Option.some(realm.id), frame: Option.none() },
+          { text: "while-displaced", realm: Option.some(recovered.id), frame: Option.none() }
+        ],
+        exceptions: [
+          { message: "while-live", realm: Option.some(realm.id) },
+          { message: "while-displaced", realm: Option.some(recovered.id) }
+        ]
+      })
+    }))
+
+  it.effect("keeps console frame on a displaced window without workers and suppresses it only while a worker is alive", () =>
+    Effect.gen(function*() {
+      // (a) Displaced window with no workers at all keeps Option.some(page.id)
+      const noWorkers = yield* withPage({}, noSuchFrameCall)
+      const handlersA = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const eventA = (method: string, params: unknown) => handlersA.apply(method, params, { state: noWorkers.state })
+      const downloadA = {
+        context: noWorkers.page.bidi,
+        navigation: "download",
+        url: "http://example.test/file",
+        timestamp: 1
+      }
+      eventA("browsingContext.navigationStarted", downloadA)
+      eventA("browsingContext.downloadWillBegin", { ...downloadA, download: "D1", suggestedFilename: "file.txt" })
+      eventA("browsingContext.navigationStarted", {
+        context: noWorkers.page.bidi,
+        navigation: "no-content",
+        url: "http://example.test/204",
+        timestamp: 2
+      })
+      eventA("script.realmCreated", {
+        realm: "same-window",
+        context: noWorkers.page.bidi,
+        type: "window",
+        origin: "null"
+      })
+      yield* rejectCall(noWorkers.state, noWorkers.realm.id)
+      const pageOnlyLog = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "page-only" }],
+        text: "page-only",
+        timestamp: 3
+      }
+      eventA("log.entryAdded", {
+        ...pageOnlyLog,
+        source: { realm: noWorkers.realm.bidi, context: noWorkers.page.bidi }
+      })
+      eventA("log.entryAdded", { ...pageOnlyLog, source: { realm: "same-window", context: noWorkers.page.bidi } })
+      Tree.endNavigation(noWorkers.state, noWorkers.state.navigations.get("no-content")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* noWorkers.state.buffer.flush
+      assert.deepStrictEqual(
+        noWorkers.facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => fact.message.frame),
+        [Option.some(noWorkers.page.id)]
+      )
+
+      // (b) Log before worker starts keeps Option.some(page.id); log while worker is alive gets Option.none()
+      // even if that worker ends before regainWindow
+      const mixed = yield* withPage({}, noSuchFrameCall)
+      const handlersB = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const eventB = (method: string, params: unknown) => handlersB.apply(method, params, { state: mixed.state })
+      const downloadB = {
+        context: mixed.page.bidi,
+        navigation: "download",
+        url: "http://example.test/file",
+        timestamp: 1
+      }
+      eventB("browsingContext.navigationStarted", downloadB)
+      eventB("browsingContext.downloadWillBegin", { ...downloadB, download: "D2", suggestedFilename: "file.txt" })
+      eventB("browsingContext.navigationStarted", {
+        context: mixed.page.bidi,
+        navigation: "no-content",
+        url: "http://example.test/204",
+        timestamp: 2
+      })
+      eventB("script.realmCreated", {
+        realm: "same-window",
+        context: mixed.page.bidi,
+        type: "window",
+        origin: "null"
+      })
+      yield* rejectCall(mixed.state, mixed.realm.id)
+      const beforeWorker = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "before-worker" }],
+        text: "before-worker",
+        timestamp: 3
+      }
+      eventB("log.entryAdded", { ...beforeWorker, source: { realm: mixed.realm.bidi, context: mixed.page.bidi } })
+      eventB("log.entryAdded", { ...beforeWorker, source: { realm: "same-window", context: mixed.page.bidi } })
+
+      startWorker(handlersB, mixed.state, "transient", mixed.realm.bidi)
+      const duringWorker = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "during-worker" }],
+        text: "during-worker",
+        timestamp: 4
+      }
+      eventB("log.entryAdded", { ...duringWorker, source: { realm: mixed.realm.bidi, context: mixed.page.bidi } })
+      eventB("log.entryAdded", { ...duringWorker, source: { realm: "same-window", context: mixed.page.bidi } })
+
+      // Worker ends before regainWindow runs
+      eventB("script.realmDestroyed", { realm: "transient" })
+      Tree.endNavigation(mixed.state, mixed.state.navigations.get("no-content")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* mixed.state.buffer.flush
+      assert.deepStrictEqual(
+        mixed.facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+          text: fact.message.text,
+          frame: fact.message.frame
+        })),
+        [
+          { text: "before-worker", frame: Option.some(mixed.page.id) },
+          { text: "during-worker", frame: Option.none() }
+        ]
+      )
+    }))
+
+  it.effect("deduplicates logs across chained download displacements and clears console frame on the final realm", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      startWorker(handlers, state, "w1", realm.bidi)
+
+      // First download recovery: R1 -> R2
+      const download1 = { context: page.bidi, navigation: "download-1", url: "http://example.test/file1", timestamp: 1 }
+      event("browsingContext.navigationStarted", download1)
+      event("browsingContext.downloadWillBegin", { ...download1, download: "D1", suggestedFilename: "file1.txt" })
+      event("script.realmCreated", { realm: "same-window-1", context: page.bidi, type: "window", origin: "null" })
+      const second = state.realms.get("same-window-1")!
+
+      // Second download + held 204 + displacement of R2 while R3 is pending
+      const download2 = { context: page.bidi, navigation: "download-2", url: "http://example.test/file2", timestamp: 2 }
+      event("browsingContext.navigationStarted", download2)
+      event("browsingContext.downloadWillBegin", { ...download2, download: "D2", suggestedFilename: "file2.txt" })
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "no-content",
+        url: "http://example.test/204",
+        timestamp: 3
+      })
+      event("script.realmCreated", { realm: "same-window-2", context: page.bidi, type: "window", origin: "null" })
+      yield* rejectCall(state, second.id)
+
+      const log = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "chained" }],
+        text: "chained",
+        timestamp: 4
+      }
+      const err = { type: "javascript", level: "error", text: "Error: chained", timestamp: 5 }
+      for (const bidi of [realm.bidi, second.bidi, "same-window-2"]) {
+        event("log.entryAdded", { ...log, source: { realm: bidi, context: page.bidi } })
+        event("log.entryAdded", { ...err, source: { realm: bidi, context: page.bidi } })
+      }
+
+      Tree.endNavigation(state, state.navigations.get("no-content")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* state.buffer.flush
+      const third = state.realms.get("same-window-2")!
+      assert.deepStrictEqual({
+        consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+          realm: fact.realm,
+          frame: fact.message.frame
+        })),
+        exceptions: facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => fact.realm)
+      }, {
+        consoles: [{ realm: Option.some(third.id), frame: Option.none() }],
+        exceptions: [Option.some(third.id)]
+      })
+    }))
+
+  it.effect("keeps all held logs and preserves frame on a real navigation commit even when the old document had workers", () =>
+    Effect.gen(function*() {
+      for (const displaceOld of [false, true]) {
+        const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        startWorker(handlers, state, "old-worker", realm.bidi)
+
+        event("browsingContext.navigationStarted", {
+          context: page.bidi,
+          navigation: "nav-next",
+          url: "about:blank",
+          timestamp: 1
+        })
+        event("script.realmCreated", { realm: "next-doc-realm", context: page.bidi, type: "window", origin: "null" })
+        if (displaceOld) yield* rejectCall(state, realm.id)
+
+        const pending = state.realms.get("next-doc-realm")!
+        const log = {
+          type: "console",
+          level: "info",
+          method: "log",
+          args: [{ type: "string", value: "from-new-doc" }],
+          text: "from-new-doc",
+          timestamp: 2
+        }
+        const err = { type: "javascript", level: "error", text: "Error: from-new-doc", timestamp: 3 }
+        event("log.entryAdded", { ...log, source: { realm: pending.bidi, context: page.bidi } })
+        event("log.entryAdded", { ...err, source: { realm: pending.bidi, context: page.bidi } })
+        assert.isTrue(pending.heldRegain.size > 0, "regain metadata is staged while pending")
+
+        event("browsingContext.navigationCommitted", {
+          context: page.bidi,
+          navigation: "nav-next",
+          url: "about:blank",
+          timestamp: 4
+        })
+        yield* state.buffer.flush
+        assert.strictEqual(pending.heldRegain.size, 0, "commit clears regain metadata")
+        assert.deepStrictEqual({
+          consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
+            text: fact.message.text,
+            realm: fact.realm,
+            frame: fact.message.frame
+          })),
+          exceptions: facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => ({
+            message: fact.exception.message,
+            realm: fact.realm
+          }))
+        }, {
+          consoles: [{ text: "from-new-doc", realm: Option.some(pending.id), frame: Option.some(page.id) }],
+          exceptions: [{ message: "from-new-doc", realm: Option.some(pending.id) }]
+        })
+      }
+    }))
+
   it.effect("clears owner aliases when the recovered window ends so a late worker stays unassociated", () =>
     Effect.gen(function*() {
       const { facts, page, realm, state } = yield* withPage()

@@ -235,9 +235,7 @@ const recordHeldRegain = (realm: RealmEntry, fact: Adapter.Fact): void => {
     Array.from(document.realms).some((current) =>
       !current.ended && current.origin === realm.origin && current.workers.size > 0
     ) ||
-    Array.from(document.displaced).some((displaced) =>
-      displaced.origin === realm.origin && displaced.workers.size > 0
-    )
+    Array.from(document.displaced).some((displaced) => displaced.origin === realm.origin && displaced.workers.size > 0)
   )
   if (duplicate || suppressFrame) realm.heldRegain.set(fact, { duplicate, suppressFrame })
 }
