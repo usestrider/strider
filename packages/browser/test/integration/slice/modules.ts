@@ -2086,6 +2086,36 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         timeout
       )
 
+      if (name === "Firefox") {
+        it.effect(
+          "reports a pre-download exception once when later console traffic fills the replay history",
+          () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const page = yield* SharedContext.newPage
+              yield* page.setContent("<p>written in place</p>")
+              const thrown = yield* UncaughtException.next(page, { message: "before console burst" })
+              yield* page.evaluateInMainWorld(() => {
+                setTimeout(() => {
+                  throw new Error("before console burst")
+                })
+              })
+              yield* thrown
+              // Firefox still replays the exception after this many distinct console entries.
+              yield* page.evaluateInMainWorld(() => {
+                for (let i = 0; i < 2048; i++) console.log(i)
+              })
+              const history = UncaughtException.history(page, { message: "before console burst" })
+              assert.strictEqual((yield* history).entries.length, 1)
+              const download = yield* page.goto(`${origin}/download`, { accept: ["download"] })
+              assert.strictEqual(download._tag, "BecameDownload")
+              yield* page.evaluateInMainWorld(() => document.title)
+              assert.strictEqual((yield* history).entries.length, 1)
+            }),
+          timeout
+        )
+      }
+
       // On Firefox, the download gives a page still in its initial about:blank a new realm for the same window
       it.effect("keeps a page's dedicated worker when goto becomes a download", () =>
         Effect.gen(function*() {
