@@ -31,7 +31,7 @@ import {
   placement,
   type RealmEntry,
   realmOf,
-  sameWorld,
+  recordEmittedLog,
   type State
 } from "./state.ts"
 import { addWindowRealm, displaceRealm, endDisplaced, regainWindow, removeRealm } from "./tree.ts"
@@ -242,8 +242,8 @@ const logPairKey = (
   ])
 
 /**
- * Drops a late post-recovery copy on a live realm when its paired entry was already emitted by the retired realm
- * before `regainWindow`: true when a pending count was consumed.
+ * Drops a late post-recovery replay or paired copy on a live realm when its entry was already emitted for the
+ * document before `regainWindow`: true when a pending count was consumed.
  */
 const consumeRegainedLogDedupe = (realm: RealmEntry, key: string): boolean => {
   const remaining = realm.regainedLogDedupe.get(key)
@@ -254,29 +254,22 @@ const consumeRegainedLogDedupe = (realm: RealmEntry, key: string): boolean => {
 }
 
 /**
- * Records that a live realm of the current document actually emitted an entry while a matching same-origin same-world
- * replacement realm was pending, so `regainWindow` drops the paired copy when it is held or arrives after recovery.
+ * Records that a live realm of the current document actually emitted a console or javascript entry, so a later
+ * `regainWindow` drops both cached pre-download replays and overlapping paired copies on the replacement realm.
  */
-const recordPendingLogDedupe = (realm: RealmEntry, key: string): void => {
-  const navigable = realm.navigable
-  const document = navigable?.document
-  if (
-    document === undefined || !document.realms.has(realm) ||
-    !navigable!.pendingRealms.some((pending) =>
-      !pending.ended && pending.origin === realm.origin && sameWorld(pending.world, realm.world)
-    )
-  ) return
-  const existing = document.pendingLogDedupe.get(key)
-  if (existing !== undefined) existing.count++
-  else document.pendingLogDedupe.set(key, { origin: realm.origin, world: realm.world, count: 1 })
+const recordLiveEmittedLog = (realm: RealmEntry, key: string): void => {
+  const document = realm.navigable?.document
+  if (document === undefined || !document.realms.has(realm)) return
+  recordEmittedLog(document, realm.origin, realm.world, key)
 }
 
 /**
  * Records per-held-fact metadata for a log or exception buffered while a window realm is pending. Applied only if
  * `regainWindow` later adopts the realm into the current document (a real navigation `commit` clears and ignores it):
- * - `key`: pair key reconciled against `document.pendingLogDedupe` so `regainWindow` drops this held copy only when a
- *   matching live realm actually emitted its paired copy (handling either wire order across displacement and recovery).
- * - `suppressFrame`: a dedicated worker was alive on the same origin (owned by this realm, a live realm, or a
+ * - `key`: pair key reconciled against a snapshot of `document.emittedLogs` so `regainWindow` drops this held copy
+ *   only when a live realm of the document actually emitted it (covering both pre-download cached replays and paired
+ *   emissions in either wire order across displacement and recovery).
+ * - `suppressFrame`: a dedicated worker was alive on the same origin (owned by this pending realm, a live realm, or a
  *   displaced realm of the document), so a pending main-world console message's frame is unknown (`Option.none()`).
  */
 const recordHeldRegain = (realm: RealmEntry, fact: Adapter.Fact, key: string): void => {
@@ -419,11 +412,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Log.entryAdded, (params, { state }) => {
       const realm = state.realms.get(params.source.realm)
-      // After a download gives the same window a new realm id, Firefox 158 emits every subsequent console and
-      // javascript entry twice (in either order): once for the retired or displaced id (or an earlier alias) and once
-      // for the replacement window realm. Drop copies addressed to retired/displaced ids here; while both realms are
-      // alive, live emissions record their pair key in `document.pendingLogDedupe` and `regainWindow` reconciles
-      // held and post-recovery copies against what was actually emitted.
+      // When a download gives the same window a new realm id, Firefox 158 both replays cached pre-download console
+      // and javascript entries (with their original millisecond timestamps and stack frames) under the replacement
+      // realm id and emits every subsequent entry twice (in either order): once for the retired or displaced id (or
+      // an earlier alias) and once for the replacement window realm. Drop copies addressed to retired/displaced ids
+      // here; live realms record every emitted entry in bounded FIFO `document.emittedLogs`, and `regainWindow`
+      // reconciles held copies against a snapshot of `document.emittedLogs` and transfers any remaining counts to the
+      // recovered realms' `regainedLogDedupe` so post-recovery replays and late paired copies are dropped once.
       if (
         realm === undefined &&
         (state.realmAliases.has(params.source.realm) || state.displacedRealms.has(params.source.realm))
@@ -445,7 +440,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const key = logPairKey(realm.origin, realm.world, params, text)
         if (!realm.pending) {
           if (consumeRegainedLogDedupe(realm, key)) return
-          recordPendingLogDedupe(realm, key)
+          recordLiveEmittedLog(realm, key)
         }
         // Only where a subscriber asked for them does a message keep its arguments: BiDi gives them by value, with no
         // handle to own, and a node by its shared id
@@ -482,7 +477,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const key = realm === undefined ? undefined : logPairKey(realm.origin, realm.world, params, text)
         if (realm !== undefined && !realm.pending) {
           if (consumeRegainedLogDedupe(realm, key!)) return
-          recordPendingLogDedupe(realm, key!)
+          recordLiveEmittedLog(realm, key!)
         }
         // A thrown value that isn't an Error, such as a string, reads as an Error whose message is the value
         const primitive = text.startsWith(uncaughtValue)

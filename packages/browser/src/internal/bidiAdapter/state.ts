@@ -165,12 +165,14 @@ export interface DocumentEntry {
   /** Realms retired by `NoSuchFrame` while a same-origin replacement main realm was pending. */
   readonly displaced: Set<DisplacedRealm>
   /**
-   * Counts of log and exception entries already emitted by live realms of this document while a matching same-origin
-   * same-world replacement realm was pending, keyed by `logPairKey`. Reconciled by `regainWindow` against held
-   * copies (with any leftover count transferred to the recovered realm's `regainedLogDedupe`) and never consulted on
-   * a new document `commit`.
+   * Bounded FIFO counts of console and javascript log entries actually emitted by live realms of this document, keyed
+   * by `logPairKey`. Captures both pre-download entries (which Firefox 158 replays from its console/error caches when
+   * a download gives the same window a new realm id) and subsequent live emissions while a replacement realm is
+   * pending. Snapshotted and reconciled by `regainWindow` against held copies (with any leftover count transferred to
+   * matching recovered realms' `regainedLogDedupe`), retained across `regainWindow` and transient pending-realm
+   * removals, cleared only on `commit` and `removeNavigable`, and never consulted on a new document `commit`.
    */
-  readonly pendingLogDedupe: Map<string, { readonly origin: string; readonly world: Adapter.World; count: number }>
+  readonly emittedLogs: Map<string, { readonly origin: string; readonly world: Adapter.World; count: number }>
   /** Whether a main realm of this document was displaced (replacement evidence on commit). */
   displacedMain: boolean
   hadMainRealm: boolean
@@ -196,9 +198,9 @@ export interface RealmEntry extends Kit.RealmNode {
    */
   readonly heldRegain: Map<Adapter.Fact, { readonly key: string; readonly suppressFrame: boolean }>
   /**
-   * Counts of log and exception entries emitted by a retired realm before `regainWindow` whose paired copy on this
-   * recovered realm had not yet arrived, keyed by `logPairKey`. Checked on live emission so late post-recovery copies
-   * are dropped once, and cleared on displacement or removal.
+   * Counts of log and exception entries already emitted for the document before `regainWindow` whose replayed or
+   * paired copy on this recovered realm had not yet arrived, keyed by `logPairKey`. Checked on live emission so late
+   * post-recovery replays or paired copies are dropped once, and cleared on displacement or removal.
    */
   readonly regainedLogDedupe: Map<string, number>
   readonly world: Adapter.World
@@ -552,6 +554,34 @@ export interface Event {
 
 export const sameWorld = (a: Adapter.World, b: Adapter.World): boolean =>
   a._tag === b._tag && (a._tag === "Main" || (b._tag === "Isolated" && a.name === b.name))
+
+/**
+ * Maximum distinct keys retained in `document.emittedLogs` (FIFO): strictly larger than Firefox's 1000-event
+ * `ConsoleAPIStorage` + 250-event `nsConsoleService` caches replayed when a download creates a replacement realm.
+ */
+export const maxEmittedLogs = 2048
+
+/**
+ * Records that an entry with `key` was actually emitted for `document` under `(origin, world)`, bounding distinct
+ * keys FIFO to `maxEmittedLogs`.
+ */
+export const recordEmittedLog = (
+  document: DocumentEntry,
+  origin: string,
+  world: Adapter.World,
+  key: string
+): void => {
+  const existing = document.emittedLogs.get(key)
+  if (existing !== undefined) {
+    existing.count++
+    return
+  }
+  document.emittedLogs.set(key, { origin, world, count: 1 })
+  if (document.emittedLogs.size > maxEmittedLogs) {
+    const oldest = document.emittedLogs.keys().next().value
+    if (oldest !== undefined) document.emittedLogs.delete(oldest)
+  }
+}
 
 export const navigableOf = (state: State, context: string | null | undefined) =>
   context === null || context === undefined ? undefined : state.navigables.get(context)
