@@ -24,6 +24,7 @@ import {
   type ContextEntry,
   type DisplacedRealm,
   type DocumentEntry,
+  type EmittedLogEntry,
   type NavigableEntry,
   type NavigationEntry,
   type RealmEntry,
@@ -328,7 +329,8 @@ export const removeNavigable = (
     state.touchCapture.delete(navigable.id)
     state.pointerIn.delete(navigable.id)
     if (navigable.document !== undefined) {
-      navigable.document.emittedLogs.clear()
+      navigable.document.emittedLogs.console.clear()
+      navigable.document.emittedLogs.javascript.clear()
       endDocumentDisplaced(state, navigable.document, reason)
       for (const realm of Array.from(navigable.document.realms)) removeRealm(state, realm, reason)
       state.documents.delete(navigable.document.id)
@@ -374,7 +376,7 @@ export const commit = (
     navigation,
     realms: new Set(),
     displaced: new Set(),
-    emittedLogs: new Map(),
+    emittedLogs: { console: new Map(), javascript: new Map() },
     displacedMain: false,
     hadMainRealm: false,
     interactive: false,
@@ -395,7 +397,8 @@ export const commit = (
     evidence
   })
   if (old !== undefined) {
-    old.emittedLogs.clear()
+    old.emittedLogs.console.clear()
+    old.emittedLogs.javascript.clear()
     state.documents.delete(old.id)
     navigable.past.set(old.url, old.id)
     const displacedMain = old.displacedMain || Array.from(old.displaced).some((displaced) => displaced.main)
@@ -506,17 +509,17 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
     for (const bidi of displaced.bidis) recordAlias(bidi)
   }
   document.displacedMain = false
-  // Reconcile facts held while these replacement realms were pending for the same window against a snapshot of what
-  // live realms of this document already emitted (`document.emittedLogs`, covering both pre-download cached replays
-  // and live overlapping emissions): drop held copies matched by the budget, keep unmatched copies (clearing `frame`
-  // on main-world console messages logged while a dedicated worker was alive on the same origin, and recording each
-  // newly emitted held copy in `document.emittedLogs` for any subsequent chained download), and transfer remaining
-  // budget counts to matching recovered realms' `regainedLogDedupe` so post-recovery replays and late paired copies
-  // are dropped once. Keep `document.emittedLogs` intact across recovery. Only `regainWindow` applies this; `commit`
-  // keeps new-document held facts and frames untouched.
-  const budget = new Map(
-    Array.from(document.emittedLogs, ([key, entry]) => [key, { ...entry }])
-  )
+  // Reconcile facts held while these replacement realms were pending for the same window against a snapshot of both
+  // independent emitted-log caches (`document.emittedLogs.console` and `document.emittedLogs.javascript`, covering
+  // both pre-download cached replays and live overlapping emissions): drop held copies matched by the budget, keep
+  // unmatched copies (clearing `frame` on main-world console messages logged while a dedicated worker was alive on the
+  // same origin, and recording each newly emitted held copy in its own cache bucket for any subsequent chained
+  // download), and transfer remaining budget counts to matching recovered realms' `regainedLogDedupe` so post-recovery
+  // replays and late paired copies are dropped once. Keep both `document.emittedLogs` caches intact across recovery.
+  // Only `regainWindow` applies this; `commit` keeps new-document held facts and frames untouched.
+  const budget = new Map<string, EmittedLogEntry>()
+  for (const [key, entry] of document.emittedLogs.console) budget.set(key, { ...entry })
+  for (const [key, entry] of document.emittedLogs.javascript) budget.set(key, { ...entry })
   for (const realm of realms) {
     if (realm.heldRegain.size > 0) {
       let write = 0
@@ -529,7 +532,7 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
             else seen.count--
             continue
           }
-          recordEmittedLog(document, realm.origin, realm.world, meta.key)
+          recordEmittedLog(document, meta.kind, realm.origin, realm.world, meta.key)
         }
         realm.held[write++] = meta?.suppressFrame && fact._tag === "ConsoleMessage" && Option.isSome(fact.message.frame)
           ? { ...fact, message: new ConsoleMessage.ConsoleMessage({ ...fact.message, frame: Option.none() }) }

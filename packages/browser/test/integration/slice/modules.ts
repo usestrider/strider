@@ -2107,7 +2107,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               })
               const history = UncaughtException.history(page, { message: "before console burst" })
               assert.strictEqual((yield* history).entries.length, 1)
-              const download = yield* page.goto(`${origin}/download`, { accept: ["download"] })
+              const download = yield* page.goto(`${origin}/download`, { accept: ["download"], waitUntil: "commit" })
               assert.strictEqual(download._tag, "BecameDownload")
               yield* page.evaluateInMainWorld(() => document.title)
               assert.strictEqual((yield* history).entries.length, 1)
