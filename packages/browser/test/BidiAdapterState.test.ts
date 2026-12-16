@@ -859,6 +859,54 @@ describe("BidiAdapter state", () => {
       assert.strictEqual(Option.getOrUndefined(exceptions[0]!.realm), recovered.id)
     }))
 
+  it.effect("reports a displaced window's exception once and leaves its worker's console frame unknown", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      startWorker(handlers, state, "first", realm.bidi)
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "no-content",
+        url: "http://example.test/204",
+        timestamp: 2
+      })
+      event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+      yield* rejectCall(state, realm.id)
+      startWorker(handlers, state, "second", realm.bidi)
+
+      // Firefox 158 reports each entry under both window IDs while the 204 response is held.
+      const log = {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "from worker" }],
+        text: "from worker",
+        timestamp: 3
+      }
+      const old = { realm: realm.bidi, context: page.bidi }
+      const next = { realm: "same-window", context: page.bidi }
+      event("log.entryAdded", { ...log, source: old })
+      event("log.entryAdded", { ...log, source: next })
+      const error = { type: "javascript", level: "error", text: "Error: from page", timestamp: 4 }
+      event("log.entryAdded", { ...error, source: next })
+      event("log.entryAdded", { ...error, source: old })
+      Tree.endNavigation(state, state.navigations.get("no-content")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* state.buffer.flush
+      const recovered = state.realms.get("same-window")!
+      assert.deepStrictEqual({
+        frames: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => fact.message.frame),
+        exceptions: facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => fact.realm)
+      }, { frames: [Option.none()], exceptions: [Option.some(recovered.id)] })
+    }))
+
   it.effect("clears owner aliases when the recovered window ends so a late worker stays unassociated", () =>
     Effect.gen(function*() {
       const { facts, page, realm, state } = yield* withPage()
