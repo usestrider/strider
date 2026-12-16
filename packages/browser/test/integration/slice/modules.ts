@@ -2126,6 +2126,33 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
       )
 
       if (name === "Firefox") {
+        it.effect("does not return a handle bound to a retired realm after a download", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.setContent("<p>written in place</p>")
+            const ready = yield* ConsoleMessage.next(page, { text: "waiting for download" })
+            const pending = yield* Effect.forkScoped(
+              page.evaluateHandleInMainWorld(() =>
+                new Promise<number>((resolve) => {
+                  window.addEventListener("finish", () => resolve(42), { once: true })
+                  console.log("waiting for download")
+                })
+              ).pipe(Effect.result)
+            )
+            yield* ready
+            yield* page.goto(`${origin}/download`, { accept: ["download"], waitUntil: "commit" })
+            yield* page.evaluateInMainWorld(() => window.dispatchEvent(new Event("finish")))
+            const result = yield* Fiber.join(pending)
+            if (result._tag === "Failure") {
+              assert.strictEqual(result.failure._tag, "TargetGone")
+            } else {
+              const read = yield* result.success.evaluate((value) => value).pipe(Effect.result)
+              assert.strictEqual(read._tag, "Success", "the returned handle must still be usable")
+              if (read._tag === "Success") assert.strictEqual(read.success, 42)
+            }
+          }), timeout)
+
         it.effect(
           "reports a pre-download exception once when later console traffic fills the replay history",
           () =>

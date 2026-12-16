@@ -198,6 +198,36 @@ describe("evaluateIn unsent realm retry", () => {
       })
   )
 
+  it.effect("preserves the serialized arguments when retrying an unsent evaluation", () =>
+    Effect.gen(function*() {
+      const first = "R1" as Target.RealmId
+      const recovered = "R2" as Target.RealmId
+      const attempts: Array<ReadonlyArray<Adapter.LocalValue>> = []
+      let reads = 0
+      const argument = {
+        get sequence() {
+          return ++reads
+        }
+      }
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* page.evaluate((value) => value.sequence, argument)
+      })).pipe(
+        Effect.provide(layer(
+          () => Effect.succeed(attempts.length === 0 ? first : recovered),
+          (realm, call) => {
+            attempts.push(call.arguments)
+            return realm === first
+              ? Effect.fail(realmGone(realm, true))
+              : Effect.succeed({ _tag: "Value", value: { type: "number", value: 1 } })
+          }
+        ))
+      )
+      assert.lengthOf(attempts, 2)
+      assert.deepStrictEqual(attempts[1], attempts[0])
+      assert.strictEqual(reads, 1)
+    }))
+
   it.effect("does not retry when args contain a direct, nested, or primitive JSHandle (failing with TargetGone)", () =>
     Effect.gen(function*() {
       const r1 = "R1" as Target.RealmId
