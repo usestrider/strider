@@ -2329,7 +2329,7 @@ describe("WebKit launcher", () => {
         readonly missingProcfsAlive?: boolean | undefined
         readonly vanishesAfterConnectBeforeExitEvent?: boolean | undefined
       },
-      connect: Effect.Effect<void> = Effect.void,
+      connect: Effect.Effect<void, never, Scope.Scope> = Effect.void,
       timeout = "200 millis",
       around: <A, E, R>(start: Effect.Effect<A, E, R>) => Effect.Effect<unknown, E, R> = (start) => start
     ) {
@@ -2946,6 +2946,30 @@ describe("WebKit launcher", () => {
         const error = Option.getOrThrow(Exit.findErrorOption(exit))
         assert(!Deadline.isTimeout(error), "WebKit's known process exit became Timeout while draining stderr")
         assert(error.reason._tag === "ProcessExited")
+        assert.deepStrictEqual(error.reason.code, Option.some(1))
+        assert.include(error.reason.stderrTail, "MiniBrowser startup failed")
+      }))
+
+    it.effect("reports a WebKit exit observed while its rejected connection is closing", () =>
+      Effect.gen(function*() {
+        const result = yield* scriptedLaunch(
+          () => ({ held: true, vanishesAfterConnectBeforeExitEvent: true }),
+          Effect.addFinalizer(() => BrowserClock.sleep(350)),
+          "10 seconds",
+          (start) =>
+            Effect.flatMap(Operation.record, (record) => Launch.bound(record, start)).pipe(
+              Operation.named("Browser.launch"),
+              Deadline.within("200 millis"),
+              Effect.exit
+            )
+        )
+        assert.deepStrictEqual(result.closed, result.ports)
+        assert.deepStrictEqual(result.stopped, [0])
+        assert(result.exit._tag === "Success")
+        const exit = result.exit.value as Exit.Exit<unknown, Launch.LaunchError | Deadline.Timeout>
+        assert(Exit.isFailure(exit))
+        const error = Option.getOrThrow(Exit.findErrorOption(exit))
+        assert(error._tag === "BrowserError" && error.reason._tag === "ProcessExited", error.message)
         assert.deepStrictEqual(error.reason.code, Option.some(1))
         assert.include(error.reason.stderrTail, "MiniBrowser startup failed")
       }))
