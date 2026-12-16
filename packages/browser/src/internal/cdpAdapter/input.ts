@@ -150,7 +150,7 @@ const watchDragStart = Effect.fnUntraced(
     const realm = yield* realmOf(state, id)
     const generation = document.generation
     if (watching.get(realm) === generation) return
-    yield* Evaluation.evaluate(
+    yield* Evaluation.evaluateNow(
       state,
       id,
       dragCall(
@@ -525,6 +525,7 @@ export const dispatchInput = Effect.fnUntraced(
           })
         )
       )
+      Gestures.acknowledged(events)
       yield* Responses.waitDelivered(state, "Input.dispatchMouseEvent")
       return
     }
@@ -697,7 +698,10 @@ export const dispatchInput = Effect.fnUntraced(
           break
       }
     }
-    if (events.length > 0) yield* Responses.waitDelivered(state, "Input.dispatchInput")
+    if (events.length > 0) {
+      Gestures.acknowledged(events)
+      yield* Responses.waitDelivered(state, "Input.dispatchInput")
+    }
   }
 )
 
@@ -711,7 +715,7 @@ export const contentFrame = Effect.fnUntraced(function*(state: State, node: Adap
   const frame = frameOf(state, described.node.frameId)
   if (frame === undefined) return Option.none()
   yield* Responses.waitDelivered(state, "DOM.describeNode")
-  return Option.some(frame.id)
+  return frame.removed ? Option.none() : Option.some(frame.id)
 })
 
 export const setInputFiles = Effect.fnUntraced(

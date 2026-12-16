@@ -41,6 +41,7 @@ import {
   placement,
   placementOf,
   realmEnd,
+  type RealmEntry,
   realmOf,
   type State
 } from "./state.ts"
@@ -443,14 +444,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
 
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────
 
+const matchesWorld = (realm: RealmEntry, world: Adapter.World): boolean =>
+  realm.world._tag === world._tag &&
+  (world._tag === "Main" || (realm.world._tag === "Isolated" && realm.world.name === world.name))
+
 /** Finds or creates a document's realm without waiting for held facts to reach the model. */
 export const ensureRealm = Effect.fnUntraced(function*(state: State, id: L1Target.DocumentId, world: Adapter.World) {
   const document = yield* documentOf(state, id)
-  const find = () =>
-    [...document.realms].find((realm) =>
-      !realm.ended && realm.world._tag === world._tag &&
-      (world._tag === "Main" || (realm.world._tag === "Isolated" && realm.world.name === world.name))
-    )
+  const find = () => [...document.realms].find((realm) => !realm.ended && matchesWorld(realm, world))
   const replaced = () => Kit.gone({ _tag: "Document", id }, new L1Target.DocumentReplaced({}))
   if (world._tag === "Main") {
     // The main world's realm is reported a moment after the document commits: wait for it, or the document's end
@@ -474,7 +475,7 @@ export const ensureRealm = Effect.fnUntraced(function*(state: State, id: L1Targe
   const created = state.realmsByContext.get(contextKey(frame.owner, executionContextId as number))
   // The creation is addressed to the frame, not the document: a commit meanwhile makes the new realm the
   // replacement's, which is not the realm asked for, and the requested document is gone.
-  if (created === undefined || !state.documents.has(id) || !document.realms.has(created)) {
+  if (created === undefined || created.ended || !state.documents.has(id) || !document.realms.has(created)) {
     return yield* Effect.fail(replaced())
   }
   return created.id
@@ -486,10 +487,20 @@ export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.Docu
     state,
     world._tag === "Main" ? "Runtime.executionContextCreated" : "Page.createIsolatedWorld"
   )
-  return found
+  const document = yield* documentOf(state, id)
+  const entry = yield* realmOf(state, found)
+  if (!document.realms.has(entry) || !matchesWorld(entry, world)) {
+    return yield* Effect.fail(Kit.gone({ _tag: "Document", id }, new L1Target.DocumentReplaced({})))
+  }
+  return entry.id
 })
 
-export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.RealmId, call: Adapter.EvaluationCall) {
+const runEvaluate = Effect.fnUntraced(function*(
+  state: State,
+  id: L1Target.RealmId,
+  call: Adapter.EvaluationCall,
+  waitForDelivery: boolean
+) {
   // A dedicated worker's evaluations wait until its script has loaded or it has ended (`workerGate` in
   // targets.ts); the operation's deadline bounds the wait, and an ended worker's realm is gone when looked up again
   const held = (yield* realmOf(state, id)).target.scriptLoaded
@@ -632,29 +643,25 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
             )
           )
         )
-      if (call.result === "value" && call.releaseResult === true) {
+      if (call.result === "handle" || (call.result === "value" && call.releaseResult === true)) {
         if (reply.result.objectId !== undefined) resultIds.add(reply.result.objectId)
         const exception = reply.exceptionDetails?.exception?.objectId
         if (exception !== undefined) resultIds.add(exception)
       }
-      if (state.buffer.hasPending()) {
+      if (waitForDelivery && state.buffer.hasPending()) {
         // Any facts folded before the reply that a held document response kept back must reach the model before the
-        // evaluation returns. Track a handle's remote object temporarily in `resultIds` so a deadline or interruption
-        // releases it through `handoff` without registering it in `state.handles`.
-        const temporary: Array<string> = []
-        if (call.result === "handle") {
-          if (reply.result.objectId !== undefined && !resultIds.has(reply.result.objectId)) {
-            resultIds.add(reply.result.objectId)
-            temporary.push(reply.result.objectId)
-          }
-          const exception = reply.exceptionDetails?.exception?.objectId
-          if (exception !== undefined && !resultIds.has(exception)) {
-            resultIds.add(exception)
-            temporary.push(exception)
-          }
-        }
+        // evaluation returns. Handle objects stay in `resultIds` until ownership transfers below, so a deadline,
+        // interruption, or realm end releases any un-handed object through `handoff` without registering a handle.
         yield* Responses.waitDelivered(state, "Runtime.callFunctionOn", { at, timeout }).pipe(restore)
-        for (const objectId of temporary) resultIds.delete(objectId)
+      }
+      const transferred = reply.exceptionDetails !== undefined
+        ? reply.exceptionDetails.exception?.objectId
+        : reply.result.objectId
+      if (call.result === "handle" && transferred !== undefined) {
+        if (realm.ended || !state.realms.has(id)) {
+          return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
+        }
+        resultIds.delete(transferred)
       }
       const documentOf = (loaderId: string) => state.documentsByLoader.get(loaderId)?.id
       const value = (object: Runtime.RemoteObject): Adapter.RemoteValue => {
@@ -695,6 +702,13 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
     )
   )
 })
+
+/** Evaluates in a realm without waiting for held facts to reach the model; for adapter-internal callers. */
+export const evaluateNow = (state: State, id: L1Target.RealmId, call: Adapter.EvaluationCall) =>
+  runEvaluate(state, id, call, false)
+
+export const evaluate = (state: State, id: L1Target.RealmId, call: Adapter.EvaluationCall) =>
+  runEvaluate(state, id, call, true)
 
 /**
  * The kind of an object an `idOnly` call holds, which CDP gives as a type and a subtype (`object`, `array`), as a

@@ -228,6 +228,18 @@ export interface Handover {
 }
 
 const handovers = new WeakMap<ReadonlyArray<Adapter.InputEvent>, Handover>()
+const acknowledgedEvents = new WeakSet<ReadonlyArray<Adapter.InputEvent>>()
+
+/**
+ * The browser has accepted every event in `events`: any failure after this point happened after dispatch, such as
+ * waiting for held facts to reach the model, so only presses or lifts still open at the end of `events` stay owed.
+ */
+export const acknowledged = (events: ReadonlyArray<Adapter.InputEvent>): void => {
+  acknowledgedEvents.add(events)
+}
+
+/** Whether the browser accepted every event in `events` before any later failure. */
+export const isAcknowledged = (events: ReadonlyArray<Adapter.InputEvent>): boolean => acknowledgedEvents.has(events)
 
 /**
  * An adapter that owes the release of what a gesture's events pressed, because the dispatch failed or was cut short,
@@ -272,7 +284,70 @@ export const uncertain = (state: State, description: string, events: ReadonlyArr
     })
     return
   }
+  if (acknowledgedEvents.has(events)) {
+    recordAcknowledged(state, description, events)
+    return
+  }
   record(state, description, events)
+}
+
+const recordAcknowledged = (state: State, description: string, events: ReadonlyArray<Adapter.InputEvent>): void => {
+  const release: Array<Owed> = []
+  const lifted: Array<Adapter.InputEvent & { readonly _tag: "Key" }> = []
+  const wasLifted = new Set<string>()
+  const held: ReadonlySet<string> = state.buttons
+  for (const event of events) {
+    if (event._tag === "Mouse" && event.button !== "none") {
+      if (event.type === "down") {
+        if (held.has(event.button) || release.some((each) => each._tag === "Mouse" && each.button === event.button)) {
+          continue
+        }
+        release.push({
+          _tag: "Mouse",
+          type: "up",
+          button: event.button,
+          x: event.x,
+          y: event.y,
+          clickCount: event.clickCount
+        })
+      } else if (event.type === "up") {
+        const index = release.findIndex((each) => each._tag === "Mouse" && each.button === event.button)
+        if (index >= 0) release.splice(index, 1)
+      }
+    } else if (event._tag === "Key") {
+      if (event.type === "up") {
+        const index = release.findIndex((each) => each._tag === "Key" && each.code === event.code)
+        if (index >= 0) {
+          release.splice(index, 1)
+        } else if (lifts.has(event) || wasLifted.has(event.code)) {
+          wasLifted.add(event.code)
+          if (!lifted.some((each) => each.code === event.code)) lifted.push(event)
+        }
+      } else {
+        const liftedIndex = lifted.findIndex((each) => each.code === event.code)
+        if (liftedIndex >= 0) {
+          lifted.splice(liftedIndex, 1)
+        } else if (
+          !state.keys.some((each) => each.code === event.code) &&
+          !release.some((each) => each._tag === "Key" && each.code === event.code)
+        ) {
+          release.push({ _tag: "Key", type: "up", key: event.key, code: event.code })
+        }
+      }
+    }
+  }
+  const pressAgain = lifted.reverse().map((event): Owed => ({
+    _tag: "Key",
+    type: "down",
+    key: event.key,
+    code: event.code
+  }))
+  if (release.length === 0 && pressAgain.length === 0) return
+  const earlier = Option.isSome(state.broken) ? state.broken.value.release : []
+  state.broken = Option.some({
+    description: Option.isSome(state.broken) ? state.broken.value.description : description,
+    release: [...earlier, ...release.reverse(), ...pressAgain]
+  })
 }
 
 const record = (state: State, description: string, events: ReadonlyArray<Adapter.InputEvent>): void => {

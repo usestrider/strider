@@ -4,6 +4,7 @@
  * `beforeunload`), and the `Browser` domain's downloads.
  */
 import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
@@ -155,8 +156,14 @@ export const createUserContext = Effect.fnUntraced(function*(state: State, optio
     }).pipe(Protocol.on(state.root()))
   )
   // From the reply on, every failure, including interruption, removes the context under a fresh budget
-  const id = yield* initializeContext(state, browserContextId, options).pipe(Effect.uninterruptible)
-  yield* state.buffer.delivered
+  const id = yield* Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function*() {
+      const created = yield* initializeContext(state, browserContextId, options)
+      yield* waitCreationDelivered(state, "Target.createBrowserContext", rollback(state, created), restore)
+      return created
+    })
+  )
+  yield* contextOf(state, id)
   return id
 })
 
@@ -199,6 +206,42 @@ const initializeContext = Effect.fnUntraced(function*(
 /** The rollback's budget, fresh: the creation's own may have passed. */
 const rollbackMillis = 5000
 
+const abandonedFailure = Effect.fnUntraced(function*(method: string) {
+  const deadline = yield* ProtocolClient.CommandDeadline
+  const timeout = Option.isSome(deadline)
+    ? Duration.millis(yield* BrowserClock.left(deadline.value))
+    : yield* Protocol.CommandTimeout
+  return yield* Effect.fail(Kit.protocolError(
+    new Protocol.ProtocolError({ reason: new Protocol.NoReply({ method, timeout }) })
+  ))
+})
+
+/**
+ * Waits for held facts to reach the model after a creation has acquired its browser resource, racing the wait
+ * against `ProtocolClient.CreationAbandoned`. On timeout, interruption, or abandonment, runs `cleanup` immediately
+ * so the resource does not outlive its caller behind an unrelated hold.
+ */
+const waitCreationDelivered = Effect.fnUntraced(function*(
+  state: State,
+  method: string,
+  cleanup: Effect.Effect<void>,
+  restore: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+) {
+  if (!state.buffer.hasPending()) return
+  const abandoned = yield* ProtocolClient.CreationAbandoned
+  const wait = Option.isNone(abandoned)
+    ? Responses.waitDelivered(state, method)
+    : Effect.suspend(() =>
+      Deferred.isDoneUnsafe(abandoned.value)
+        ? abandonedFailure(method)
+        : Effect.raceFirst(
+          Responses.waitDelivered(state, method),
+          Deferred.await(abandoned.value).pipe(Effect.andThen(abandonedFailure(method)))
+        )
+    )
+  yield* restore(wait).pipe(Effect.onExit((exit) => Exit.isFailure(exit) ? cleanup : Effect.void))
+})
+
 /**
  * Removes a context whose initialization failed. When the removal can't be confirmed, the context is released: the
  * connection no longer creates it, so it is listed as one it observes.
@@ -216,6 +259,23 @@ const rollback = (state: State, id: UserContext.Id) =>
     yield* Effect.logWarning(`CDP context ${id} initialization rollback could not confirm removal`)
     // Delivered in the connection's scope, so the rollback's budget doesn't wait on the fold
     state.buffer.start(state.buffer.run(() => state.buffer.emit({ _tag: "UserContextReleased", context: id })))
+  }))
+
+/** Removes a page whose post-ready delivery wait failed, was interrupted, or was abandoned. */
+const rollbackPage = (state: State, id: L1Target.NavigableId) =>
+  Operation.detached(Effect.gen(function*() {
+    const at = yield* BrowserClock.after(rollbackMillis)
+    const closed = yield* closePage(state, id, { runBeforeUnload: false }).pipe(
+      Effect.provideService(ProtocolClient.CommandDeadline, Option.some(at)),
+      BrowserClock.until(at),
+      Effect.map(Option.isSome),
+      Effect.catchIf(
+        (error) => error.reason._tag === "Gone",
+        () => Effect.succeed(true)
+      ),
+      Effect.catch(() => Effect.succeed(false))
+    )
+    if (!closed) yield* Effect.logWarning(`CDP page ${id} creation rollback could not confirm close`)
   }))
 
 export const removeUserContext = Effect.fnUntraced(function*(state: State, id: UserContext.Id) {
@@ -315,7 +375,10 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
     return yield* Effect.fail(Kit.gone({ _tag: "Browser" }, new L1Target.Vanished({})))
   }
   yield* Deferred.await(page.ready)
-  yield* state.buffer.delivered
+  yield* Effect.uninterruptibleMask((restore) =>
+    waitCreationDelivered(state, "Target.createTarget", rollbackPage(state, page.id), restore)
+  )
+  yield* pageNow(state, page.id)
   return page.id
 })
 
