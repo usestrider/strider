@@ -1586,8 +1586,9 @@ type ActionEffect = Effect.Effect<void, LocatorError | Target.TargetGone | Deadl
  * An action whose page closes before the browser takes its input fails with `TargetGone`. Once its input is sent,
  * the page closing is what that input did: a click on a button that calls `window.close()` when released
  * completes, and the page reports its close. This holds for `click`, `dblclick`, `tap`, `hover`, `dragTo`,
- * `check`, `uncheck`, `fill`, `clear`, `press`, and `pressSequentially`. `selectOption`, which returns the values
- * it selected, fails with `TargetGone` when its page closes.
+ * `check`, `uncheck`, `fill`, `clear`, `press`, and `pressSequentially`, subject to the browser limits noted on
+ * individual actions. `selectOption`, which returns the values it selected, fails with `TargetGone` when its page
+ * closes.
  *
  * **Example** (Filling and submitting a form)
  *
@@ -2067,6 +2068,13 @@ export interface Locator extends ReadonlyLocator {
    *   `beforeinput` isn't a failure while the page stays open. The check has limits: Chromium's command reports nothing, and stock WebKit's
    *   can report an insertion into an element that took none, as one a `beforeinput` handler made uneditable, so
    *   there such a fill succeeds with the element unchanged.
+   * - On stock WebKit, for a guarded fill (a non-input, non-textarea element in a `designMode` document) in an
+   *   unbootstrapped initial document (such as an initial `window.open()` popup before navigation) that already has
+   *   undo history, if earlier capture listeners hide both `beforeinput` and `input` via a saved or
+   *   non-configurable (or non-function/accessor) `Event.prototype.stopImmediatePropagation` and the page closes
+   *   during the fill, Strider cannot confirm that the browser rather than a canceled handler wrote the text and
+   *   fails the fill with `TargetGone` and the page's close reason rather than misreporting a canceled fill as
+   *   success.
    * - An input whose value isn't typed (`date`, `time`, `color`, `range`, and their kin) has it set from that
    *   world, with `input` then `change` dispatched. Equivalent browser serialization is accepted, such as
    *   lowercase color hex or omitted zero seconds. A malformed value, or a range value changed by clamping

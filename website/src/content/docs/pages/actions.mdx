@@ -159,7 +159,12 @@ which returns the values it selected, fails with `TargetGone` when its page clos
 closes before the browser takes all of its input ([Errors](/docs/errors)). In a field that `clear` empties by pressing
 Delete, such as a text input, `input` fires before the key's release: when an `input` handler closes the page, `clear`
 completes on Chromium, and fails with `TargetGone` on Firefox and stock WebKit, though the contents were deleted. A
-field whose value `clear` sets directly, such as a date input, presses no key, and `clear` completes on all three.
+field whose value `clear` sets directly, such as a date input, presses no key, and `clear` completes on all three. On
+stock WebKit, a guarded `fill` (a non-input, non-textarea element in a `designMode` document) in an unbootstrapped
+initial document (such as an initial `window.open()` popup before navigation) that already has undo history also fails
+with `TargetGone` and the page's close reason if earlier capture listeners hide both `beforeinput` and `input` via a
+saved or non-configurable (or non-function/accessor) `Event.prototype.stopImmediatePropagation` and the page closes
+during the fill, since Strider cannot confirm that the browser rather than a canceled handler wrote the text.
 
 Unchecking a checked native radio fails with `WrongElement` before input, including with
 `uncheck({ trial: true })`. Check another radio in the group instead. An already-unchecked native

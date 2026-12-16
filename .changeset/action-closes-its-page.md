@@ -11,4 +11,9 @@ values it selected, fails with `TargetGone`. An action whose page closes before 
 such as a click whose press closes the page on Firefox and stock WebKit, fails with `TargetGone` and the page's close
 reason instead of a protocol error. So does a `clear` that presses Delete, as in a text input, when an `input`
 handler closes the page on those two browsers, since the deletion fires `input` before the key's release; on Chromium
-it completes. A `clear` that sets the value directly, as in a date input, completes on all three.
+it completes. A `clear` that sets the value directly, as in a date input, completes on all three. On stock WebKit, a
+guarded `fill` (a non-input, non-textarea element in a `designMode` document) in an unbootstrapped initial document
+(such as an initial `window.open()` popup before navigation) that already has undo history still fails with `TargetGone`
+and the page's close reason if earlier capture listeners hide both `beforeinput` and `input` via a saved or
+non-configurable (or non-function/accessor) `Event.prototype.stopImmediatePropagation` and the page closes during the
+fill.
