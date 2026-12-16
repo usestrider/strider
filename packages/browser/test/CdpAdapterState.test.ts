@@ -23,6 +23,7 @@ import type * as CdpRuntime from "../src/cdp/Runtime.ts"
 import * as Deadline from "../src/Deadline.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
+import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Capture from "../src/internal/cdpAdapter/capture.ts"
 import * as Contexts from "../src/internal/cdpAdapter/contexts.ts"
@@ -52,6 +53,7 @@ import * as Protocol from "../src/protocol/Protocol.ts"
 import * as Target from "../src/Target.ts"
 import { viewportTap } from "./integration/viewportProbe.ts"
 import { makeBrowser } from "./utils/FakeBrowser.ts"
+import { onTestClock, withProtocolScheduler } from "./utils/ProtocolScheduler.ts"
 
 const session = {
   key: "S1",
@@ -440,6 +442,198 @@ describe("CDP viewport diagnostics", () => {
       assert.strictEqual(document.realms.size, 0)
       assert.strictEqual(state.realms.size, 0)
     }).pipe(Effect.scoped))
+})
+
+describe("CDP operations during held fact delivery", () => {
+  const documentRealm = Effect.fnUntraced(function*(wire: ProtocolClient.Session) {
+    const { state, page, target } = yield* withPage(wire)
+    const frame = state.frames.get("T1")!
+    const document = Tree.commit(
+      state,
+      frame,
+      { loaderId: "top", url: "about:blank", origin: "null" },
+      () => ({ _tag: "InitialBlank" }),
+      undefined,
+      "initial frame tree"
+    )
+    const realm = Tree.addRealm(state, {
+      uniqueId: "utility",
+      contextId: 1,
+      target,
+      frame,
+      world: CdpInput.utilityWorld,
+      origin: "null"
+    })
+    document.realms.add(realm)
+    yield* state.buffer.flush
+    return { state, page, realm, document }
+  })
+
+  it.effect("keeps a destroyed realm's handles retired when delivery resumes", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const wire = {
+          ...session,
+          send: (command: { method: string }) =>
+            Effect.succeed(
+              command.method === "Runtime.callFunctionOn"
+                ? { result: { type: "object", objectId: "object" } }
+                : {}
+            )
+        } as unknown as ProtocolClient.Session
+        const { state, realm } = yield* documentRealm(wire)
+        const release = state.buffer.hold()
+        const evaluating = yield* Evaluation.evaluate(state, realm.id, {
+          functionDeclaration: "() => ({})",
+          arguments: [],
+          awaitPromise: true,
+          result: "handle",
+          userActivation: false,
+          group: "handles"
+        }).pipe(Effect.exit, Effect.forkChild)
+        yield* drain
+        assert.isUndefined(evaluating.pollUnsafe())
+        Tree.removeRealm(state, realm, new Target.RealmDestroyed({}))
+        release(() => {})
+        yield* state.buffer.flush
+        const result = yield* Fiber.join(evaluating)
+        assert.strictEqual(state.handles.size, 0)
+        assert.strictEqual(state.groups.size, 0)
+        assert.isTrue(Exit.isFailure(result))
+      })
+    ).pipe(Effect.scoped))
+
+  it.effect("refuses a realm lookup whose document was replaced during delivery", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { state, document, realm } = yield* documentRealm(session)
+        const release = state.buffer.hold()
+        const finding = yield* Evaluation.realm(state, document.id, CdpInput.utilityWorld).pipe(
+          Effect.exit,
+          Effect.forkChild
+        )
+        yield* drain
+        assert.isUndefined(finding.pollUnsafe())
+        const url = "https://example.test"
+        const navigation = Tree.startNavigation(state, document.frame, "next", url, "crossDocument", false)
+        Tree.removeRealm(state, realm, new Target.RealmDestroyed({}))
+        Tree.commit(
+          state,
+          document.frame,
+          { loaderId: "next", url, origin: url },
+          () => ({ _tag: "Navigation", navigation: navigation.id }),
+          navigation,
+          "frame navigated"
+        )
+        release(() => {})
+        yield* state.buffer.flush
+        const result = yield* Fiber.join(finding)
+        assert.isTrue(Exit.isFailure(result), "the requested document and realm have both ended")
+      })
+    ).pipe(Effect.scoped))
+
+  it.effect("sends a drag's held move before waiting for delivery", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const commands: Array<string> = []
+        const wire = {
+          ...session,
+          send: (command: { method: string }) =>
+            Effect.sync(() => {
+              commands.push(command.method)
+              return command.method.startsWith("Runtime.")
+                ? { result: { type: "undefined" } }
+                : {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page } = yield* documentRealm(wire)
+        const release = state.buffer.hold()
+        const input = Input.make()
+        input.buttons.add("left")
+        const moving = yield* CdpInput.dispatchInput(state, page.id, Input.move(input, { x: 20, y: 10 }, 1))
+          .pipe(Effect.forkChild)
+        yield* drain
+        assert.include(commands, "Runtime.callFunctionOn")
+        const moved = commands.includes("Input.dispatchMouseEvent")
+        release(() => {})
+        yield* state.buffer.flush
+        yield* Fiber.join(moving)
+        assert.isTrue(moved, "the drag listener must allow the move through before delivery")
+      })
+    ).pipe(Effect.scoped))
+
+  it.effect("keeps an acknowledged click release out of recovery after delivery times out", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const sent: Array<string> = []
+        const wire = {
+          ...session,
+          sendOrdered: (commands: ReadonlyArray<{ params: { type: string } }>, onWritten?: () => void) =>
+            Effect.sync(() => {
+              sent.push(...commands.map((command) => command.params.type))
+              onWritten?.()
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page } = yield* withPage(wire)
+        const release = state.buffer.hold()
+        const input = Input.make()
+        const click = Input.click(input, { x: 10, y: 20 }, "left", 1)
+        const clicking = yield* CdpInput.dispatchInput(state, page.id, click).pipe(
+          Effect.provideService(Protocol.CommandTimeout, Duration.seconds(1)),
+          Effect.flip,
+          Effect.forkChild
+        )
+        yield* drain
+        assert.deepStrictEqual(sent, ["mouseMoved", "mousePressed", "mouseReleased"])
+        yield* TestClock.adjust("1 second")
+        const error = yield* Fiber.join(clicking)
+        Input.uncertain(input, error.message, click)
+        release(() => {})
+        yield* state.buffer.flush
+        const releases: Array<Adapter.InputEvent> = []
+        yield* Input.recover(input, (events) => Effect.sync(() => void releases.push(...events)))
+        assert.deepStrictEqual(releases, [])
+      })
+    ).pipe(onTestClock, Effect.scoped))
+
+  it.effect("disposes an already created context at timeout while other facts remain held", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const commands: Array<string> = []
+        const wire = {
+          ...session,
+          send: (command: { method: string }) =>
+            Effect.sync(() => {
+              commands.push(command.method)
+              return command.method === "Target.createBrowserContext" ? { browserContextId: "created" } : {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state } = yield* withPage(wire)
+        const adapter = BoundedAdapter.make({
+          createUserContext: (options) => Contexts.createUserContext(state, options),
+          removeUserContext: (id) => Contexts.removeUserContext(state, id)
+        } as Adapter.AdapterConnection)
+        const release = state.buffer.hold()
+        const creating = yield* adapter.createUserContext({ proxy: Option.none(), acceptInsecureCerts: false }).pipe(
+          Operation.named("Browser.newContext"),
+          Deadline.within("1 second"),
+          Effect.flip,
+          Effect.forkChild
+        )
+        yield* drain
+        assert.isTrue(state.contextsByCdp.has("created"))
+        yield* TestClock.adjust("1 second")
+        const error = yield* Fiber.join(creating)
+        assert.isTrue(Deadline.isTimeout(error))
+        yield* drain
+        const disposed = commands.includes("Target.disposeBrowserContext")
+        release(() => {})
+        yield* state.buffer.flush
+        yield* drain
+        assert.include(commands, "Target.disposeBrowserContext")
+        assert.isTrue(disposed, "the browser has already confirmed the creation and can dispose it")
+      })
+    ).pipe(onTestClock, Effect.scoped))
 })
 
 describe("CDP click cleanup", () => {

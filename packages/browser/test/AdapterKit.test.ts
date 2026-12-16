@@ -28,6 +28,7 @@ import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Target from "../src/Target.ts"
 import { makeBrowser } from "./utils/FakeBrowser.ts"
+import { withProtocolScheduler } from "./utils/ProtocolScheduler.ts"
 
 /** A client's control whose `run` runs `before` first, as events received ahead of it would be folded. */
 const control = (before: () => void = () => {}): ProtocolClient.FoldControl => ({
@@ -381,6 +382,33 @@ describe("AdapterKit", () => {
         yield* Fiber.join(flushing)
         assert.isFalse(buffer.hasPending())
       }).pipe(Effect.scoped))
+
+    it.effect("completes delivery of earlier facts while the sink is busy with a later fact", () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const entered = yield* Deferred.make<void>()
+          const finish = yield* Deferred.make<void>()
+          const ids = Kit.makeIds()
+          const later: Adapter.Fact = { _tag: "PageReady", page: ids.navigable() }
+          const buffer = yield* Kit.makeFactBuffer((fact) =>
+            fact === later
+              ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(finish)))
+              : Effect.void
+          )
+          const release = buffer.hold()
+          const waiting = yield* Effect.forkChild(buffer.delivered, { startImmediately: true })
+          buffer.emit(later)
+          release(() => buffer.emit({ _tag: "PageReady", page: ids.navigable() }))
+          const flushing = yield* Effect.forkChild(buffer.flush)
+          yield* Deferred.await(entered)
+          yield* drain
+          const earlierDelivered = waiting.pollUnsafe()
+          yield* Deferred.succeed(finish, undefined)
+          yield* Fiber.join(flushing)
+          yield* Fiber.join(waiting)
+          assert.isDefined(earlierDelivered)
+        })
+      ).pipe(Effect.scoped))
 
     it.effect("removes a delivery waiter cleanly when interrupted before the hold releases", () =>
       Effect.gen(function*() {
