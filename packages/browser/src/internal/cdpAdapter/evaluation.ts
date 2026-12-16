@@ -518,25 +518,28 @@ const runEvaluate = Effect.fnUntraced(function*(
   const nodes = new Map<string, string>()
   const resultIds = new Set<string>()
   let cleanup: Fiber.Fiber<void> | undefined
+  const releaseObjects = (ids: ReadonlySet<string>): Effect.Effect<Fiber.Fiber<void> | undefined> =>
+    Effect.suspend(() => {
+      // A closing connection owns teardown of its realms; never start unowned work or wait here.
+      if (ids.size === 0 || state.cleanupScope.state._tag === "Closed") return Effect.succeed(undefined)
+      const work = Effect.forEach(
+        ids,
+        (objectId) => Runtime.releaseObject({ objectId: objectId as Runtime.RemoteObjectId }).pipe(on, Effect.ignore),
+        { discard: true }
+      ).pipe(
+        Operation.detached,
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.void
+            : Effect.logWarning("CDP evaluation object cleanup failed", cause)
+        ),
+        Effect.interruptible
+      )
+      return Effect.forkIn(work, state.cleanupScope, { startImmediately: true })
+    })
   const handoff = Effect.suspend(() => {
     const ids = new Set([...nodes.values(), ...resultIds])
-    // A closing connection owns teardown of its realms; never start unowned work or wait here.
-    if (ids.size === 0 || state.cleanupScope.state._tag === "Closed") return Effect.void
-    const work = Effect.forEach(
-      ids,
-      (objectId) => Runtime.releaseObject({ objectId: objectId as Runtime.RemoteObjectId }).pipe(on, Effect.ignore),
-      { discard: true }
-    ).pipe(
-      Operation.detached,
-      Effect.catchCause((cause) =>
-        Cause.hasInterruptsOnly(cause)
-          ? Effect.void
-          : Effect.logWarning("CDP evaluation object cleanup failed", cause)
-      ),
-      Effect.interruptible
-    )
-    return work.pipe(
-      Effect.forkIn(state.cleanupScope, { startImmediately: true }),
+    return releaseObjects(ids).pipe(
       Effect.tap((fiber) =>
         Effect.sync(() => {
           cleanup = fiber
@@ -654,50 +657,63 @@ const runEvaluate = Effect.fnUntraced(function*(
         // interruption, or realm end releases any un-handed object through `handoff` without registering a handle.
         yield* Responses.waitDelivered(state, "Runtime.callFunctionOn", { at, timeout }).pipe(restore)
       }
-      const transferred = reply.exceptionDetails !== undefined
-        ? reply.exceptionDetails.exception?.objectId
-        : reply.result.objectId
-      if (call.result === "handle" && transferred !== undefined) {
+      const transferred = call.result === "handle"
+        ? reply.exceptionDetails !== undefined
+          ? reply.exceptionDetails.exception?.objectId
+          : reply.result.objectId
+        : undefined
+      if (transferred !== undefined) {
         if (realm.ended || !state.realms.has(id)) {
           return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
         }
         resultIds.delete(transferred)
       }
-      const documentOf = (loaderId: string) => state.documentsByLoader.get(loaderId)?.id
-      const value = (object: Runtime.RemoteObject): Adapter.RemoteValue => {
-        const serialized = object.deepSerializedValue ?? shallow(object)
-        if (call.result === "handle" && object.objectId !== undefined) {
-          const handle = state.ids.handle()
-          state.handles.set(handle, { target: realm.target, realm, objectId: object.objectId, group: call.group })
-          if (call.group !== undefined) Groups.join(state.groups, call.group, handle)
-          const held = withHandle(
-            toRemoteValue(object.deepSerializedValue ?? { type: heldType(object) }, documentOf),
-            handle
-          )
-          // `idOnly` serializes no node: its description names it, for the handle's preview
-          return held.type === "node" && held.value === undefined
-            ? { ...held, value: Adapter.describedNode(object.description) }
-            : held
-        }
-        return toRemoteValue(serialized, documentOf)
-      }
-      if (reply.exceptionDetails !== undefined) {
-        const details = reply.exceptionDetails
-        return {
-          _tag: "Exception",
-          text: details.exception?.description ?? details.text,
-          exception: details.exception === undefined ? { type: "undefined" } : value(details.exception),
-          stack: Option.fromUndefinedOr(details.exception?.description)
-        } satisfies Adapter.RemoteResult
-      }
-      return { _tag: "Value", value: value(reply.result) } satisfies Adapter.RemoteResult
+      return { reply, transferred }
     }).pipe(
-      // Ownership transfers while masked; the caller's finalizer never waits for the browser.
+      // Un-handed objects are released while masked; the caller's finalizer never waits for the browser.
       Effect.ensuring(handoff),
-      Effect.flatMap((result) =>
-        cleanup === undefined
-          ? Effect.succeed(result)
-          : restore(Fiber.await(cleanup)).pipe(Effect.as(result))
+      Effect.flatMap(({ reply, transferred }) =>
+        Effect.gen(function*() {
+          if (cleanup !== undefined) {
+            yield* restore(Fiber.await(cleanup)).pipe(
+              Effect.onInterrupt(() =>
+                transferred === undefined ? Effect.void : Effect.asVoid(releaseObjects(new Set([transferred])))
+              )
+            )
+          }
+          if (transferred !== undefined && (realm.ended || !state.realms.has(id))) {
+            yield* releaseObjects(new Set([transferred]))
+            return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
+          }
+          const documentOf = (loaderId: string) => state.documentsByLoader.get(loaderId)?.id
+          const value = (object: Runtime.RemoteObject): Adapter.RemoteValue => {
+            const serialized = object.deepSerializedValue ?? shallow(object)
+            if (call.result === "handle" && object.objectId !== undefined) {
+              const handle = state.ids.handle()
+              state.handles.set(handle, { target: realm.target, realm, objectId: object.objectId, group: call.group })
+              if (call.group !== undefined) Groups.join(state.groups, call.group, handle)
+              const held = withHandle(
+                toRemoteValue(object.deepSerializedValue ?? { type: heldType(object) }, documentOf),
+                handle
+              )
+              // `idOnly` serializes no node: its description names it, for the handle's preview
+              return held.type === "node" && held.value === undefined
+                ? { ...held, value: Adapter.describedNode(object.description) }
+                : held
+            }
+            return toRemoteValue(serialized, documentOf)
+          }
+          if (reply.exceptionDetails !== undefined) {
+            const details = reply.exceptionDetails
+            return {
+              _tag: "Exception",
+              text: details.exception?.description ?? details.text,
+              exception: details.exception === undefined ? { type: "undefined" } : value(details.exception),
+              stack: Option.fromUndefinedOr(details.exception?.description)
+            } satisfies Adapter.RemoteResult
+          }
+          return { _tag: "Value", value: value(reply.result) } satisfies Adapter.RemoteResult
+        })
       )
     )
   )
