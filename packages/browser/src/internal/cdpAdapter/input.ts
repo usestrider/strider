@@ -5,6 +5,7 @@
  * Escape canceling one; and the elements input acts on by binding: an iframe's frame, a file input's files.
  */
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as DOM from "../../cdp/DOM.ts"
@@ -446,6 +447,13 @@ const pageEnd = (state: State, page: PageEntry, ended: Protocol.SessionEnded): L
     ? new L1Target.ModelUnavailable({})
     : closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" }))
 
+// Marks `events` acknowledged only when the post-dispatch delivery wait fails or is interrupted, never when
+// `dispatchInput` succeeds, so a successful dispatch leaves no stale acknowledgment on `events`.
+const waitInputDelivered = (state: State, method: string, events: ReadonlyArray<Adapter.InputEvent>) =>
+  Responses.waitDelivered(state, method).pipe(
+    Effect.onExit((exit) => Exit.isFailure(exit) ? Effect.sync(() => Gestures.acknowledged(events)) : Effect.void)
+  )
+
 /**
  * Input in the page's coordinates goes on the page's session; pages with child frames keep sequential
  * acknowledgments. Pointer input aimed into frames of one out-of-process session goes on that session, in its own
@@ -565,8 +573,7 @@ export const dispatchInput = Effect.fnUntraced(
           })
         )
       )
-      Gestures.acknowledged(events)
-      yield* Responses.waitDelivered(state, "Input.dispatchMouseEvent")
+      yield* waitInputDelivered(state, "Input.dispatchMouseEvent", events)
       return
     }
     let written = false
@@ -746,8 +753,7 @@ export const dispatchInput = Effect.fnUntraced(
       }
     }
     if (events.length > 0) {
-      Gestures.acknowledged(events)
-      yield* Responses.waitDelivered(state, "Input.dispatchInput")
+      yield* waitInputDelivered(state, "Input.dispatchInput", events)
     }
   }
 )
