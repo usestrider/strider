@@ -321,8 +321,9 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
     }
 
     const settle = (ingest: Ingest) => {
-      for (const done of ingest.settles) Deferred.doneUnsafe(done, Effect.void)
+      const settles = ingest.settles
       ingest.settles = []
+      for (const done of settles) Deferred.doneUnsafe(done, Effect.void)
     }
 
     // The fold hears of the end first, as of any event; then subscribers and waiters do.
@@ -446,19 +447,28 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       return { value: decoded.success, codec: fold.events.get(event.method)!.Params }
     })
 
-    // A sync is done in the worker: once none is left, an end that waited is delivered, any `Synced.after`
-    // effects are forked if the session is still live and unheld, and what waits for the session to settle stops
-    // waiting.
+    // A sync is done in the worker: once none is left, an end that waited is delivered, waiters registered before
+    // post-sync work are snapshotted, and queued `Synced.after` effects are shifted and forked one at a time while
+    // the session remains live, unheld, and without a new sync. Queued effects are cleared only if the session ended
+    // (staying queued while held for a later recovery sync), and only the snapshotted waiters are completed so a
+    // waiter registered inside `after` for a newly started sync waits for that sync.
     const syncDone = Effect.fnUntraced(function*(ingest: Ingest) {
       ingest.syncs--
       if (ingest.syncs > 0) return
       if (ingest.endAfterSync !== undefined) yield* finish(ingest, ingest.endAfterSync)
-      const after = ingest.afterSync
-      ingest.afterSync = []
-      if (!ingest.finished && ingest.ending === undefined && !ingest.holding) {
-        for (const effect of after) run(effect)
+      const settles = ingest.settles
+      ingest.settles = []
+      while (
+        !ingest.finished &&
+        ingest.ending === undefined &&
+        !ingest.holding &&
+        ingest.syncs === 0 &&
+        ingest.afterSync.length > 0
+      ) {
+        run(ingest.afterSync.shift()!)
       }
-      settle(ingest)
+      if (ingest.finished || ingest.ending !== undefined) ingest.afterSync = []
+      for (const done of settles) Deferred.doneUnsafe(done, Effect.void)
     })
 
     const process = Effect.fnUntraced(function*(work: Work) {
