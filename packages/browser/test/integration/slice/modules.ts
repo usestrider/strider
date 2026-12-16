@@ -2089,7 +2089,6 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
       // On Firefox, the download gives a page still in its initial about:blank a new realm for the same window
       it.effect("keeps a page's dedicated worker when goto becomes a download", () =>
         Effect.gen(function*() {
-          if (yield* refused("downloads", (page) => Download.next(page))) return
           const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage

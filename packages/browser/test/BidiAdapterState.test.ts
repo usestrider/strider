@@ -688,6 +688,272 @@ describe("BidiAdapter state", () => {
       }))
   }
 
+  const noSuchFrameCall = {
+    "script.callFunction": () =>
+      new Protocol.ProtocolError({
+        reason: new Protocol.Rejected({
+          method: "script.callFunction",
+          reason: "NoSuchFrame",
+          code: "no such frame",
+          description: "Realm with id R1 not found"
+        })
+      })
+  }
+
+  const rejectCall = (state: State.State, realm: Target.RealmId) =>
+    Evaluation.evaluate(state, realm, {
+      functionDeclaration: "() => document.URL",
+      arguments: [],
+      awaitPromise: true,
+      result: "value",
+      userActivation: false
+    }).pipe(Effect.flip)
+
+  it.effect("ends a displaced realm's workers and withholds old sandboxes when an opaque-origin navigation commits", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      event("script.realmCreated", {
+        realm: "old-tools",
+        context: page.bidi,
+        type: "window",
+        origin: "null",
+        sandbox: "tools"
+      })
+      const oldTools = state.realms.get("old-tools")!
+      startWorker(handlers, state, "worker", realm.bidi)
+      startWorker(handlers, state, "nested", "worker")
+      const worker = state.realms.get("worker")!
+      const nested = state.realms.get("nested")!
+      const nav = { context: page.bidi, navigation: "N1", url: "data:text/html,next", timestamp: 1 }
+      event("browsingContext.navigationStarted", nav)
+      event("script.realmCreated", { realm: "destination", context: page.bidi, type: "window", origin: "null" })
+      yield* rejectCall(state, realm.id)
+      assert.isTrue(realm.ended)
+      assert.isFalse(worker.ended, "worker stays open while the navigation is unresolved")
+      assert.isTrue(state.displacedRealms.has(realm.bidi))
+
+      event("browsingContext.navigationCommitted", nav)
+      // Late destruction events for the displaced realm or its workers must be no-ops.
+      event("script.realmDestroyed", { realm: realm.bidi })
+      event("script.realmDestroyed", { realm: "worker" })
+      yield* state.buffer.flush
+      assert.isTrue(worker.ended)
+      assert.isTrue(nested.ended)
+      assert.isEmpty([...state.displacedRealms.keys()])
+      assert.isFalse(page.document!.realms.has(oldTools), "old sandbox must not be reused")
+      assert.strictEqual(
+        yield* Evaluation.realm(state, page.document!.id, { _tag: "Main" }),
+        state.realms.get("destination")!.id
+      )
+      assert.deepStrictEqual(
+        facts.flatMap((fact) =>
+          fact._tag === "RealmRemoved" && (fact.realm === worker.id || fact.realm === nested.id)
+            ? [[fact.realm, fact.reason]]
+            : []
+        ),
+        [[nested.id, new Target.RealmDestroyed({})], [worker.id, new Target.RealmDestroyed({})]]
+      )
+    }))
+
+  it.effect("ends a displaced realm's worker on explicit realmDestroyed and blocks window recovery", () =>
+    Effect.gen(function*() {
+      const { document, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      startWorker(handlers, state, "worker", realm.bidi)
+      const worker = state.realms.get("worker")!
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "N1",
+        url: "http://127.0.0.1/204",
+        timestamp: 1
+      })
+      event("script.realmCreated", { realm: "next", context: page.bidi, type: "window", origin: "null" })
+      yield* rejectCall(state, realm.id)
+      assert.isFalse(worker.ended)
+      assert.isTrue(state.displacedRealms.has(realm.bidi))
+
+      event("script.realmDestroyed", { realm: realm.bidi })
+      assert.isTrue(worker.ended)
+      assert.isEmpty([...state.displacedRealms.keys()])
+
+      // Once Firefox explicitly destroyed the old realm, a 204 must not adopt the pending realm as the same window.
+      Tree.endNavigation(state, state.navigations.get("N1")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      assert.strictEqual(page.pendingRealms[0], state.realms.get("next"))
+      assert.isEmpty([...document.realms])
+    }))
+
+  it.effect("ends a displaced realm's worker with the navigable's reason on removeNavigable", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      startWorker(handlers, state, "worker", realm.bidi)
+      const worker = state.realms.get("worker")!
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "N1",
+        url: "http://127.0.0.1/next",
+        timestamp: 1
+      })
+      event("script.realmCreated", { realm: "next", context: page.bidi, type: "window", origin: "null" })
+      yield* rejectCall(state, realm.id)
+      assert.isFalse(worker.ended)
+
+      event("browsingContext.contextDestroyed", {
+        context: page.bidi,
+        url: "about:blank",
+        userContext: "default",
+        originalOpener: null,
+        children: null
+      })
+      yield* state.buffer.flush
+      assert.isTrue(worker.ended)
+      assert.isEmpty([...state.displacedRealms.keys()])
+      assert.strictEqual(state.workerPages.size, 0)
+      assert.deepStrictEqual(
+        facts.flatMap((fact) => fact._tag === "RealmRemoved" && fact.realm === worker.id ? [fact.reason] : []),
+        [new Target.PageClosed({ by: "script" })]
+      )
+    }))
+
+  it.effect("ends a displaced realm's worker when every pending same-origin main realm is destroyed before commit", () =>
+    Effect.gen(function*() {
+      const { page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      event("script.realmCreated", {
+        realm: "old-tools",
+        context: page.bidi,
+        type: "window",
+        origin: "null",
+        sandbox: "tools"
+      })
+      const oldTools = state.realms.get("old-tools")!
+      startWorker(handlers, state, "worker", realm.bidi)
+      const worker = state.realms.get("worker")!
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "N1",
+        url: "http://127.0.0.1/next",
+        timestamp: 1
+      })
+      event("script.realmCreated", { realm: "next", context: page.bidi, type: "window", origin: "null" })
+      yield* rejectCall(state, realm.id)
+      assert.isFalse(worker.ended)
+
+      event("script.realmDestroyed", { realm: "next" })
+      assert.isTrue(worker.ended, "displaced worker must not be stranded once no pending same-origin main remains")
+      assert.isEmpty([...state.displacedRealms.keys()])
+
+      // A later commit with no pending realms still treats the displaced main realm as replacement evidence.
+      const committed = Tree.commit(
+        state,
+        page,
+        "http://127.0.0.1/next",
+        "http://127.0.0.1",
+        { _tag: "Navigation", navigation: state.navigations.get("N1")!.id },
+        "N1",
+        "test"
+      )
+      assert.isFalse(committed.realms.has(oldTools))
+    }))
+
+  for (const mode of ["no workers", "displaced worker ended first"] as const) {
+    it.effect(`recovers a displaced window after a 204 when ${mode}`, () =>
+      Effect.gen(function*() {
+        const { document, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+        const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        let worker: State.RealmEntry | undefined
+        if (mode === "displaced worker ended first") {
+          startWorker(handlers, state, "worker", realm.bidi)
+          worker = state.realms.get("worker")!
+        }
+        event("browsingContext.navigationStarted", {
+          context: page.bidi,
+          navigation: "N1",
+          url: "http://127.0.0.1/204",
+          timestamp: 1
+        })
+        event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+        yield* rejectCall(state, realm.id)
+        if (worker !== undefined) {
+          event("script.realmDestroyed", { realm: worker.bidi })
+          assert.isTrue(worker.ended)
+        }
+        Tree.endNavigation(state, state.navigations.get("N1")!, {
+          _tag: "NoContent",
+          status: 204,
+          response: Option.none()
+        }, "bidi:network.fetchError")
+        const regained = state.realms.get("same-window")!
+        assert.strictEqual(yield* Evaluation.realm(state, document.id, { _tag: "Main" }), regained.id)
+        assert.strictEqual(regained.workers.size, 0)
+        assert.isEmpty([...state.displacedRealms.keys()])
+      }))
+  }
+
+  for (const traversalOutcome of ["no such history entry", "same-document fragment"] as const) {
+    it.effect(`reconsiders regainWindow when a traversal ends in ${traversalOutcome}`, () =>
+      Effect.gen(function*() {
+        const sent = yield* Deferred.make<void>()
+        const reply = yield* Deferred.make<void>()
+        const { document, page, realm, state } = yield* withPage({
+          "browsingContext.traverseHistory": Deferred.succeed(sent, undefined).pipe(
+            Effect.andThen(Deferred.await(reply)),
+            Effect.andThen(
+              traversalOutcome === "same-document fragment"
+                ? Effect.succeed({})
+                : Effect.fail(
+                  new Protocol.ProtocolError({
+                    reason: new Protocol.Rejected({
+                      method: "browsingContext.traverseHistory",
+                      reason: "Unrecognized",
+                      code: "no such history entry",
+                      description: "No history entry"
+                    })
+                  })
+                )
+            )
+          )
+        })
+        const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        startWorker(handlers, state, "worker", realm.bidi)
+        const worker = state.realms.get("worker")!
+        const traversal = yield* Navigation.traverse(state, page.id, -1).pipe(Effect.forkChild)
+        yield* Deferred.await(sent)
+        event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+        assert.isTrue(state.realms.get("same-window")!.pending, "held while traversal is in flight")
+        if (traversalOutcome === "same-document fragment") {
+          event("browsingContext.fragmentNavigated", {
+            context: page.bidi,
+            navigation: "N-frag",
+            url: "about:blank#prev",
+            timestamp: 1
+          })
+          // Still held until traverseHistory replies and clears traversalCommands.
+          assert.isTrue(state.realms.get("same-window")!.pending)
+        }
+        yield* Deferred.succeed(reply, undefined)
+        yield* Fiber.join(traversal)
+        assert.isFalse(worker.ended)
+        assert.strictEqual(
+          yield* Evaluation.realm(state, document.id, { _tag: "Main" }),
+          state.realms.get("same-window")!.id
+        )
+        event("script.realmDestroyed", { realm: "same-window" })
+        assert.isTrue(worker.ended)
+      }))
+  }
+
   it.effect("folds a window's new realm before a call to the old one, rejected after it, ends that", () =>
     Effect.gen(function*() {
       let fold = () => {}
