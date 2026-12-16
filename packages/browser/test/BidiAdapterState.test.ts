@@ -709,6 +709,47 @@ describe("BidiAdapter state", () => {
       userActivation: false
     }).pipe(Effect.flip)
 
+  for (const timing of ["while the window is displaced", "after the window recovers"] as const) {
+    it.effect(`attributes a new worker to its page when Firefox names the old window ${timing}`, () =>
+      Effect.gen(function*() {
+        const { page, realm, state } = yield* withPage({}, noSuchFrameCall)
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+        event("browsingContext.navigationStarted", download)
+        event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+        if (timing === "while the window is displaced") {
+          event("browsingContext.navigationStarted", {
+            context: page.bidi,
+            navigation: "second",
+            url: "http://example.test/204",
+            timestamp: 2
+          })
+        }
+        event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+        if (timing === "while the window is displaced") yield* rejectCall(state, realm.id)
+
+        // Firefox still uses the first realm ID in owners, even for a worker created by evaluating in the new realm.
+        startWorker(handlers, state, "late", realm.bidi)
+        startWorker(handlers, state, "nested", "late")
+        const late = state.realms.get("late")!
+        const nested = state.realms.get("nested")!
+        assert.strictEqual(state.workerPages.get(late)?.id, page.id)
+        assert.strictEqual(state.workerPages.get(nested)?.id, page.id)
+        if (timing === "while the window is displaced") {
+          Tree.endNavigation(state, state.navigations.get("second")!, {
+            _tag: "NoContent",
+            status: 204,
+            response: Option.none()
+          }, "bidi:network.fetchError")
+        }
+        assert.isFalse(late.ended)
+        event("script.realmDestroyed", { realm: "same-window" })
+        assert.isTrue(late.ended)
+        assert.isTrue(nested.ended)
+      }))
+  }
+
   it.effect("ends a displaced realm's workers and withholds old sandboxes when an opaque-origin navigation commits", () =>
     Effect.gen(function*() {
       const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
@@ -1035,6 +1076,45 @@ describe("BidiAdapter state", () => {
       }, { state })
       handlers.apply("script.realmDestroyed", { realm: realm.bidi }, { state })
       assert.isTrue(worker.ended, "the old document's worker cannot belong to the destination")
+    }))
+
+  it.effect("keeps a destination realm pending when the caller interrupts an unanswered navigate", () =>
+    Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const { page, realm, state } = yield* withPage({
+        "browsingContext.navigate": Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
+      })
+      const handlers = Network.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const origin = "http://example.test"
+      const first = { context: page.bidi, navigation: "first", url: origin + "/first", timestamp: 1 }
+      event("browsingContext.navigationStarted", first)
+      event("script.realmDestroyed", { realm: realm.bidi })
+      event("browsingContext.navigationCommitted", first)
+      event("script.realmCreated", { context: page.bidi, realm: "old", type: "window", origin })
+      startWorker(handlers, state, "worker", "old")
+      const worker = state.realms.get("worker")!
+
+      const url = origin + "/second"
+      const command = yield* Navigation.navigate(state, page.id, url, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(sent)
+      const navigation = { context: page.bidi, navigation: "second", url, timestamp: 2 }
+      // Firefox can report a document request before the navigation start. Unsubscribing from the reply
+      // cancels the caller's wait; the browser can still commit that document.
+      event("network.beforeRequestSent", {
+        ...navigation,
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      })
+      event("script.realmCreated", { context: page.bidi, realm: "destination", type: "window", origin })
+      yield* Fiber.interrupt(command)
+      event("browsingContext.navigationCommitted", navigation)
+      event("script.realmDestroyed", { realm: "old" })
+      assert.isTrue(worker.ended, "the destination cannot inherit the old document's worker")
     }))
 
   it.effect("holds another origin's main realm for the next document", () =>
