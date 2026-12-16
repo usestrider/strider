@@ -36,6 +36,7 @@ import {
   commit,
   endCacheHold,
   endNavigation,
+  regainWindow,
   releaseCacheHold,
   restoreCache,
   settleCache,
@@ -513,6 +514,7 @@ const sendNavigation = (
         navigable.commandEnds.delete(id)
         commandSettled(state, navigable, id)
         resolveTerminals(state, navigable)
+        if (!navigable.removed) regainWindow(state, navigable)
       }))
     )
   })
@@ -691,12 +693,14 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
   const release = (noHistory: boolean) =>
     state.buffer.run(() => {
       Kit.unexpect(navigable.expected, navigation)
-      if (navigable.restoring !== restoration) return
-      // Only this rejection proves the command did not traverse. Do not clear ambiguity that
-      // already existed, or disregard a navigation the browser positively announced.
-      if (noHistory && ![...navigable.navigations.values()].some((entry) => entry.id === navigation)) {
-        navigable.restoring = undefined
-      } else cancelRestoration(navigable)
+      if (navigable.restoring === restoration) {
+        // Only this rejection proves the command did not traverse. Do not clear ambiguity that
+        // already existed, or disregard a navigation the browser positively announced.
+        if (noHistory && ![...navigable.navigations.values()].some((entry) => entry.id === navigation)) {
+          navigable.restoring = undefined
+        } else cancelRestoration(navigable)
+      }
+      if (!navigable.removed) regainWindow(state, navigable)
     })
   return yield* Effect.gen(function*() {
     const exit = yield* Effect.exit(
@@ -724,7 +728,10 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     }
     let realm: RealmEntry | undefined
     yield* state.buffer.run(() => {
-      if (navigable.restoring !== restoration) return
+      if (navigable.restoring !== restoration) {
+        if (!navigable.removed) regainWindow(state, navigable)
+        return
+      }
       const entry = [...navigable.navigations.values()].find((pending) => pending.id === navigation)
       if (
         ambiguous || navigable.removed || (entry === undefined

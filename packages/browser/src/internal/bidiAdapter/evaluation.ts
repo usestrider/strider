@@ -23,6 +23,7 @@ import * as WorldNames from "../worldNames.ts"
 import { confirmFrameRemoval } from "./contexts.ts"
 import {
   closingOf,
+  closingReason,
   documentOf,
   type Event,
   navigableById,
@@ -32,7 +33,7 @@ import {
   realmOf,
   type State
 } from "./state.ts"
-import { addWindowRealm, regainWindow, removeRealm } from "./tree.ts"
+import { addWindowRealm, displaceRealm, endDisplaced, regainWindow, removeRealm } from "./tree.ts"
 
 // ── Remote values ─────────────────────────────────────────────────────────────────────────────────────────
 
@@ -306,6 +307,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           closing === undefined && realm.world._tag === "Main" && !realm.pending &&
           realm.navigable?.parent !== undefined
         ) state.buffer.later(confirmFrameRemoval(state, realm.navigable))
+        return
+      }
+      const displaced = state.displacedRealms.get(params.realm)
+      if (displaced !== undefined) {
+        const navigable = displaced.document.navigable
+        const closing = closingReason(state, navigable.page)
+        endDisplaced(state, displaced, closing ?? new L1Target.RealmDestroyed({}))
+        if (closing === undefined && displaced.main && navigable.parent !== undefined) {
+          state.buffer.later(confirmFrameRemoval(state, navigable))
+        }
       }
     })
     .on(Log.entryAdded, (params, { state }) => {
@@ -485,14 +496,18 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       Effect.catch((error) => {
         // callFunction targets this exact realm. Firefox can reject it before sending realmDestroyed, and the realm
         // ends then, with its page's or the browser's reason while either closes. The reply bypasses the fold worker, so
-        // the events received before it are folded first: one may be the window's new realm, which takes its workers
+        // the events received before it are folded first: one may be the window's new realm, which takes its workers.
+        // If a same-origin main realm is still held pending for an in-flight navigation, retiring this realm displaces
+        // it rather than ending its workers yet, so a navigation that keeps the document can still hand them over.
         const missing = error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame"
         return (missing
           ? Effect.andThen(
             state.root().drainObserved,
-            state.buffer.run(() =>
-              removeRealm(state, realm, closingOf(state, realm)() ?? new L1Target.RealmDestroyed({}))
-            )
+            state.buffer.run(() => {
+              const closing = closingOf(state, realm)()
+              if (closing === undefined && displaceRealm(state, realm)) return
+              removeRealm(state, realm, closing ?? new L1Target.RealmDestroyed({}))
+            })
           )
           : Effect.void).pipe(
             Effect.andThen(Effect.suspend(() => Effect.fail(Kit.realmFailure(realm, closingOf(state, realm))(error))))

@@ -130,6 +130,22 @@ export interface CacheHold {
   document: L1Target.DocumentId | undefined
 }
 
+/**
+ * A document's realm retired by a `NoSuchFrame` rejection while a live same-origin main realm was held pending for an
+ * in-flight navigation. Its dedicated workers stay open until that navigation resolves: handed to the new main realm
+ * if the document stays (`regainWindow`), or ended on commit, navigable removal, explicit `script.realmDestroyed`, or
+ * when no pending same-origin main realm remains.
+ */
+export interface DisplacedRealm {
+  readonly bidi: Script.Realm
+  readonly document: DocumentEntry
+  readonly origin: string
+  /** Whether the displaced realm was its document's main-world realm. */
+  readonly main: boolean
+  /** The dedicated workers it owned that haven't ended. */
+  readonly workers: Set<RealmEntry>
+}
+
 export interface DocumentEntry {
   readonly id: L1Target.DocumentId
   readonly navigable: NavigableEntry
@@ -141,6 +157,10 @@ export interface DocumentEntry {
   /** Correlated wire identities and their start bounds, retained for this document's readiness. */
   navigationStarts?: ReadonlyMap<string, number> | undefined
   readonly realms: Set<RealmEntry>
+  /** Realms retired by `NoSuchFrame` while a same-origin replacement main realm was pending. */
+  readonly displaced: Set<DisplacedRealm>
+  /** Whether a main realm of this document was displaced (replacement evidence on commit). */
+  displacedMain: boolean
   hadMainRealm: boolean
   /** Reported parsed, since it was committed or last opened again. */
   interactive: boolean
@@ -152,6 +172,8 @@ export interface RealmEntry extends Kit.RealmNode {
   readonly navigable: NavigableEntry | undefined
   /** A dedicated worker's owner, which it ends with: the realm that started it, or its window's under a new id. */
   owner?: RealmEntry | undefined
+  /** A displaced owner holding this worker open until an in-flight navigation resolves. */
+  displacedOwner?: DisplacedRealm | undefined
   /** The dedicated workers it owns that haven't ended. */
   readonly workers: Set<RealmEntry>
   readonly world: Adapter.World
@@ -179,7 +201,7 @@ export interface NavigationEntry extends Kit.NavigationNode {
   fetchFailed?: string | undefined
   /** Its document request was aborted. */
   documentAborted?: boolean | undefined
-  /** It ended as a download or with no content, which leaves the page's document in place. */
+  /** It ended as a download, with no content, or in the same document, which leaves the page's document in place. */
   keptDocument?: boolean | undefined
   /** Its identity committed the error page of an earlier navigation, whose document it is. */
   committedOthersErrorPage?: boolean | undefined
@@ -338,6 +360,8 @@ export interface State extends Kit.Ending {
   readonly captures: Set<CaptureGuard>
   readonly realms: Map<string, RealmEntry>
   readonly realmsById: Map<L1Target.RealmId, RealmEntry>
+  /** Realms displaced on `NoSuchFrame` during an in-flight navigation, indexed by BiDi realm id. */
+  readonly displacedRealms: Map<Script.Realm, DisplacedRealm>
   /** The page of each dedicated worker, from its owner. */
   readonly workerPages: Map<RealmEntry, NavigableEntry>
   /**
@@ -449,6 +473,7 @@ export const make = (options: {
     captures: new Set(),
     realms: new Map(),
     realmsById: new Map(),
+    displacedRealms: new Map(),
     workerPages: new Map(),
     realmEnds: new Set(),
     navigations: new Map(),

@@ -21,6 +21,7 @@ import { applyCache } from "./declare.ts"
 import type {
   CacheHold,
   ContextEntry,
+  DisplacedRealm,
   DocumentEntry,
   NavigableEntry,
   NavigationEntry,
@@ -135,6 +136,61 @@ const finishRestoration = (navigable: NavigableEntry) => {
   navigable.restoring = undefined
 }
 
+/** Ends a displaced realm's deferred workers with `reason` and forgets the displaced entry. */
+export const endDisplaced = (state: State, displaced: DisplacedRealm, reason: L1Target.CloseReason): void => {
+  state.displacedRealms.delete(displaced.bidi)
+  displaced.document.displaced.delete(displaced)
+  for (const worker of Array.from(displaced.workers)) {
+    worker.displacedOwner = undefined
+    removeRealm(state, worker, reason)
+  }
+  displaced.workers.clear()
+}
+
+const endDocumentDisplaced = (state: State, document: DocumentEntry, reason: L1Target.CloseReason): void => {
+  for (const displaced of Array.from(document.displaced)) endDisplaced(state, displaced, reason)
+}
+
+/**
+ * Retires an unended realm of its navigable's current document when a `NoSuchFrame` rejection arrives while a live
+ * same-origin main realm is held pending for an in-flight navigation: true when it did. The realm itself leaves
+ * `state.realms` and `document.realms`, but its dedicated workers stay open on the document until the navigation
+ * resolves (handed to the new main realm by `regainWindow` if the document stays, or ended on commit, navigable
+ * removal, explicit `script.realmDestroyed`, or when no pending same-origin main realm remains).
+ */
+export const displaceRealm = (state: State, realm: RealmEntry): boolean => {
+  if (realm.ended) return false
+  const navigable = realm.navigable
+  if (navigable === undefined || navigable.removed) return false
+  const document = navigable.document
+  if (document === undefined || !document.realms.has(realm)) return false
+  const main = realm.world._tag === "Main"
+  if (!main && realm.workers.size === 0) return false
+  if (
+    !navigable.pendingRealms.some((pending) =>
+      !pending.ended && pending.world._tag === "Main" && pending.origin === realm.origin
+    )
+  ) return false
+  const workers = new Set(realm.workers)
+  const displaced: DisplacedRealm = {
+    bidi: realm.bidi,
+    document,
+    origin: realm.origin,
+    main,
+    workers
+  }
+  for (const worker of workers) {
+    worker.owner = undefined
+    worker.displacedOwner = displaced
+  }
+  realm.workers.clear()
+  document.displaced.add(displaced)
+  if (main) document.displacedMain = true
+  state.displacedRealms.set(realm.bidi, displaced)
+  removeRealm(state, realm, new L1Target.RealmDestroyed({}))
+  return true
+}
+
 /**
  * Removes a realm; one still pending, created and destroyed before its document committed, is never reported. The
  * dedicated workers it started, and theirs, end first, for its reason: they can't outlive it, and Firefox can send no
@@ -145,14 +201,28 @@ export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.Cl
   Kit.removeRealm(state.buffer, realm, reason, (realm) => {
     for (const worker of Array.from(realm.workers)) removeRealm(state, worker, reason)
     realm.owner?.workers.delete(realm)
+    realm.displacedOwner?.workers.delete(realm)
+    realm.displacedOwner = undefined
     state.realms.delete(realm.bidi)
     state.realmsById.delete(realm.id)
     state.workerPages.delete(realm)
     realm.navigable?.document?.realms.delete(realm)
     const pending = realm.navigable?.pendingRealms.indexOf(realm) ?? -1
     if (pending >= 0) {
-      cancelRestoration(realm.navigable!)
-      realm.navigable!.pendingRealms.splice(pending, 1)
+      const navigable = realm.navigable!
+      cancelRestoration(navigable)
+      navigable.pendingRealms.splice(pending, 1)
+      if (realm.world._tag === "Main" && navigable.document !== undefined && navigable.document.displaced.size > 0) {
+        for (const displaced of Array.from(navigable.document.displaced)) {
+          if (
+            !navigable.pendingRealms.some((other) =>
+              !other.ended && other.world._tag === "Main" && other.origin === displaced.origin
+            )
+          ) {
+            endDisplaced(state, displaced, reason)
+          }
+        }
+      }
     }
     for (const ended of state.realmEnds) ended(realm, reason)
   })
@@ -188,7 +258,7 @@ export const endNavigation = (
     const commandEnd = navigation.navigable.commandEnds.get(navigation.id)
     if (commandEnd !== undefined) Deferred.doneUnsafe(commandEnd, Effect.void)
     navigation.starts.clear()
-    if (outcome._tag === "Download" || outcome._tag === "NoContent") {
+    if (outcome._tag === "Download" || outcome._tag === "NoContent" || outcome._tag === "SameDocument") {
       navigation.keptDocument = true
       // The window's new realm after an earlier download can have come while this one was in flight
       regainWindow(state, navigation.navigable)
@@ -238,6 +308,7 @@ export const removeNavigable = (
     state.touchCapture.delete(navigable.id)
     state.pointerIn.delete(navigable.id)
     if (navigable.document !== undefined) {
+      endDocumentDisplaced(state, navigable.document, reason)
       for (const realm of Array.from(navigable.document.realms)) removeRealm(state, realm, reason)
       state.documents.delete(navigable.document.id)
     }
@@ -281,6 +352,8 @@ export const commit = (
     generation: 0,
     navigation,
     realms: new Set(),
+    displaced: new Set(),
+    displacedMain: false,
     hadMainRealm: false,
     interactive: false,
     complete: false
@@ -302,9 +375,11 @@ export const commit = (
   if (old !== undefined) {
     state.documents.delete(old.id)
     navigable.past.set(old.url, old.id)
-    // Pending realms prove replacement: old realms may remain live until after commit.
+    const displacedMain = old.displacedMain || Array.from(old.displaced).some((displaced) => displaced.main)
+    endDocumentDisplaced(state, old, new L1Target.RealmDestroyed({}))
+    // Pending realms or a displaced main realm prove replacement: old realms may remain live until after commit.
     // Without replacement evidence Firefox can reuse the initial about:blank's realms (probe 2).
-    const replacement = navigable.pendingRealms.some((realm) => !realm.ended)
+    const replacement = navigable.pendingRealms.some((realm) => !realm.ended) || displacedMain
     for (const realm of old.realms) {
       if (realm.ended || replacement) continue
       document.realms.add(realm)
@@ -337,24 +412,33 @@ export const addWindowRealm = (state: State, realm: RealmEntry, document: Docume
  * under a new id rather than the next document's: true when it did. After a page still in its initial about:blank, such
  * as one written there, starts a download, Firefox reports a new main realm for the same document and window, with no
  * navigation committed and the old realms, which no longer answer, not reported destroyed until the window goes. The
- * old realms end here, and the dedicated workers they started, which still run, become the new realm's.
+ * old realms end here, and the dedicated workers they started (live or displaced), which still run, become the new
+ * realm's.
  *
- * A realm is taken as that only while nothing could commit another document: no navigation in flight or expected, no
- * traversal or failed navigation that may still commit one, and the old main realm's origin. A command still unanswered
- * whose navigation became a download, or had no content, commits none: Firefox can send the realm before its reply.
+ * A realm is taken as that only while nothing could commit another document: no navigation in flight, expected,
+ * reply-bound, or failed with no error page yet, no pending terminal correlation, no traversal or restoration pending
+ * or ambiguous, a single live pending main realm (with any sandboxes of the same origin), and the same origin as the
+ * document's live or displaced main realm. A command still unanswered whose navigation became a download, had no
+ * content, or stayed in the same document commits none: Firefox can send the realm before its reply.
  */
 export const regainWindow = (state: State, navigable: NavigableEntry): boolean => {
+  if (navigable.removed) return false
   const document = navigable.document
   if (document === undefined) return false
   const current = Array.from(document.realms).find((realm) => realm.world._tag === "Main" && !realm.ended)
+  const displacedMain = current === undefined
+    ? Array.from(document.displaced).find((displaced) => displaced.main)
+    : undefined
+  const origin = current?.origin ?? displacedMain?.origin
   const mains = navigable.pendingRealms.filter((realm) => realm.world._tag === "Main" && !realm.ended)
   const main = mains[0]
   const navigations = [...navigable.navigations.values()]
   if (
-    current === undefined || main === undefined || mains.length > 1 ||
-    navigable.pendingRealms.some((realm) => realm.origin !== current.origin) ||
+    origin === undefined || main === undefined || mains.length > 1 ||
+    navigable.pendingRealms.some((realm) => realm.origin !== origin) ||
     navigable.restoring !== undefined || navigable.restorationAmbiguous ||
     navigable.traversalCommands.size > 0 || navigable.expected.list.length > 0 ||
+    navigable.commandNavigations.size > 0 ||
     navigable.pendingTerminals.length > 0 || navigable.failedNavigation !== undefined ||
     navigations.some((navigation) => !navigation.ended) ||
     [...navigable.navigationCommands].some((id) =>
@@ -370,6 +454,17 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
     old.workers.clear()
     removeRealm(state, old, new L1Target.RealmDestroyed({}))
   }
+  for (const displaced of Array.from(document.displaced)) {
+    state.displacedRealms.delete(displaced.bidi)
+    document.displaced.delete(displaced)
+    for (const worker of displaced.workers) {
+      worker.displacedOwner = undefined
+      worker.owner = main
+      main.workers.add(worker)
+    }
+    displaced.workers.clear()
+  }
+  document.displacedMain = false
   for (const realm of realms) addWindowRealm(state, realm, document)
   return true
 }
