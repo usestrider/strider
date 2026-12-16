@@ -212,6 +212,13 @@ const mockPrices = Effect.fn("mockPrices")(function*(page: Page.Page) {
 })
 ```
 
+**A CORS preflight's events can arrive after its request is answered.** Chromium reports a preflight on an independent
+protocol channel from the request it precedes, so its request and response may not be in
+[`history`](/docs/events/events#history) yet once that request answers. Subscribe with
+[`NetworkRequest.next`](/docs/api/browser/NetworkRequest#next) or
+[`NetworkResponse.next`](/docs/api/browser/NetworkResponse#next) before starting the request when you need to observe
+the preflight.
+
 **A cut-off favicon request never ends.** A HAR marks it incomplete; [`inFlightAtStop: "wait"`](/docs/tools/recordings#har-files) waits until the
 deadline.
 
