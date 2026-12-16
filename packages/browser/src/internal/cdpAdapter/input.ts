@@ -146,7 +146,7 @@ const dragCall = (functionDeclaration: string): Adapter.EvaluationCall => ({
  */
 const watchDragStart = Effect.fnUntraced(
   function*(state: State, document: DocumentEntry) {
-    const id = yield* Evaluation.realm(state, document.id, utilityWorld)
+    const id = yield* Evaluation.ensureRealm(state, document.id, utilityWorld)
     const realm = yield* realmOf(state, id)
     const generation = document.generation
     if (watching.get(realm) === generation) return
@@ -175,7 +175,7 @@ const watchDragStart = Effect.fnUntraced(
  */
 const dragStarted = Effect.fnUntraced(
   function*(state: State, document: DocumentEntry) {
-    const id = yield* Evaluation.realm(state, document.id, utilityWorld)
+    const id = yield* Evaluation.ensureRealm(state, document.id, utilityWorld)
     const realm = yield* realmOf(state, id)
     const on = Protocol.on(realm.target.session)
     // A context destroyed meanwhile is a realm that is gone, as an evaluation in it would report
@@ -343,7 +343,7 @@ const frameBoxes = Effect.fnUntraced(function*(state: State, page: PageEntry, ta
     const root = roots.length === 1 ? roots[0]! : undefined
     if (root?.document === undefined) return undefined
     const children = [...state.frames.values()].filter((each) => each.parent === root).length
-    const realm = yield* realmOf(state, yield* Evaluation.realm(state, root.document.id, utilityWorld))
+    const realm = yield* realmOf(state, yield* Evaluation.ensureRealm(state, root.document.id, utilityWorld))
     const { result } = yield* Kit.protocol(
       Runtime.evaluate({
         expression: frameBoxesExpression,

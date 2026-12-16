@@ -22,6 +22,7 @@ import * as Condition from "../src/Condition.ts"
 import * as Deadline from "../src/Deadline.ts"
 import * as Expect from "../src/Expect.ts"
 import * as Adapter from "../src/internal/adapter.ts"
+import * as Kit from "../src/internal/adapterKit.ts"
 import * as BidiWire from "../src/internal/bidiWire.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
@@ -1234,7 +1235,8 @@ describe("ProtocolClient", () => {
       const rootFrame = { page, owner: pageTarget, parent: undefined }
       const parentFrame = { page, owner: parentTarget, parent: rootFrame }
       const frames = new Map<string, unknown>([["T-S1", rootFrame], ["T-S2", parentFrame]])
-      const state = { ids: {}, pages: new Map([[id, page]]), frames } as unknown as CdpState
+      const buffer = yield* Kit.makeFactBuffer(() => Effect.void)
+      const state = { ids: {}, buffer, pages: new Map([[id, page]]), frames } as unknown as CdpState
       addNested = () =>
         frames.set("T-S3", {
           page,
@@ -1325,8 +1327,10 @@ describe("ProtocolClient", () => {
       }
       const document = { id: "document-1", frame: rootFrame, realms: new Set([realm]) }
       rootFrame.document = document
+      const buffer = yield* Kit.makeFactBuffer(() => Effect.void)
       const state = {
         ids: {},
+        buffer,
         pages: new Map([[id, page]]),
         frames: new Map<string, unknown>([["T-S1", rootFrame], ["T-S2", childFrame]]),
         documents: new Map([["document-1", document]]),
