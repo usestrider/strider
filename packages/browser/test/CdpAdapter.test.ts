@@ -5150,3 +5150,274 @@ describe("CDP navigation of a tab attached while it loads", () => {
       })
     ))
 })
+
+describe("CDP paused cross-site iframe initialization", () => {
+  // Replays the recorded cross-site OOPIF sequence where Chromium commits, swaps, loads and answers the parent
+  // page's awaiting evaluation in one burst upon receiving `Runtime.runIfWaitingForDebugger` on the iframe session.
+  it.effect("commits the cross-site document before the parent page's awaiting evaluation returns", () =>
+    withProtocolScheduler(() =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const ready = yield* Deferred.make<Extract<Adapter.Fact, { _tag: "PageReady" }>["page"]>()
+        const pageRealm = yield* Deferred.make<Extract<Adapter.Fact, { _tag: "RealmAdded" }>["realm"]>()
+        const heldEval = yield* Deferred.make<Sent>()
+        const facts: Array<Adapter.Fact> = []
+        let child: Extract<Adapter.Fact, { _tag: "FrameAdded" }>["frame"] | undefined
+        const pageUrl = "http://127.0.0.1:52990/fixture?html=%3Cp%3Emain%3C%2Fp%3E"
+        const crossSiteUrl = "http://localhost:52990/fixture?html=%3Cp%3Ecross%20site%3C%2Fp%3E"
+        const reply = (command: Sent, result: object = {}) =>
+          browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (command.method === "Runtime.callFunctionOn" && command.sessionId === "S1") {
+              yield* Deferred.succeed(heldEval, command)
+              continue
+            }
+            if (command.method === "Runtime.enable" && command.sessionId === "S1") {
+              yield* browser.receive({
+                sessionId: "S1",
+                method: "Runtime.executionContextCreated",
+                params: {
+                  context: {
+                    id: 1,
+                    origin: "http://127.0.0.1:52990",
+                    name: "",
+                    uniqueId: "main-1",
+                    auxData: { isDefault: true, type: "default", frameId: "T1" }
+                  }
+                }
+              })
+              yield* reply(command)
+              continue
+            }
+            if (command.method === "Page.setLifecycleEventsEnabled" && command.sessionId === "S2") {
+              yield* browser.receive({
+                sessionId: "S2",
+                method: "Page.lifecycleEvent",
+                params: { frameId: "F2", loaderId: "INITIAL_F2", name: "commit", timestamp: 100.01 }
+              })
+              yield* browser.receive({
+                sessionId: "S2",
+                method: "Page.lifecycleEvent",
+                params: { frameId: "F2", loaderId: "INITIAL_F2", name: "DOMContentLoaded", timestamp: 100.02 }
+              })
+              yield* reply(command)
+              continue
+            }
+            if (command.method === "Runtime.runIfWaitingForDebugger" && command.sessionId === "S2") {
+              const pendingEval = yield* Deferred.await(heldEval)
+              // Deliver commit, swap, resume reply, load lifecycle, and parent evaluation reply in one burst.
+              yield* browser.receive({
+                sessionId: "S2",
+                method: "Page.frameNavigated",
+                params: {
+                  frame: {
+                    id: "F2",
+                    parentId: "T1",
+                    loaderId: "L2",
+                    url: crossSiteUrl,
+                    securityOrigin: "http://localhost:52990",
+                    mimeType: "text/html"
+                  },
+                  type: "Navigation"
+                }
+              })
+              yield* browser.receive({
+                sessionId: "S1",
+                method: "Page.frameDetached",
+                params: { frameId: "F2", reason: "swap" }
+              })
+              yield* reply(command)
+              yield* browser.receive({
+                sessionId: "S2",
+                method: "Page.loadEventFired",
+                params: { timestamp: 100.2 }
+              })
+              yield* browser.receive({
+                sessionId: "S2",
+                method: "Page.lifecycleEvent",
+                params: { frameId: "F2", loaderId: "L2", name: "load", timestamp: 100.2 }
+              })
+              yield* browser.receive({
+                sessionId: "S2",
+                method: "Page.frameStoppedLoading",
+                params: { frameId: "F2" }
+              })
+              yield* reply(pendingEval, { result: { type: "undefined" } })
+              continue
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Page.getFrameTree" && command.sessionId === "S1"
+              ? {
+                frameTree: {
+                  frame: {
+                    id: "T1",
+                    loaderId: "L1",
+                    url: pageUrl,
+                    securityOrigin: "http://127.0.0.1:52990",
+                    mimeType: "text/html"
+                  }
+                }
+              }
+              : command.method === "Page.getFrameTree" && command.sessionId === "S2"
+              ? {
+                frameTree: {
+                  frame: {
+                    id: "F2",
+                    parentId: "T1",
+                    loaderId: "INITIAL_F2",
+                    url: "",
+                    securityOrigin: "://",
+                    mimeType: ""
+                  }
+                }
+              }
+              : command.method === "Page.addScriptToEvaluateOnNewDocument"
+              ? { identifier: `script-${command.id}` }
+              : {}
+            yield* reply(command, result)
+          }
+        }).pipe(Effect.forkScoped)
+        const adapter = yield* CdpAdapter.connect(browser.transport, {
+          ownership: "launched",
+          sink: (fact) =>
+            Effect.suspend(() => {
+              facts.push(fact)
+              if (fact._tag === "PageReady") return Deferred.succeed(ready, fact.page).pipe(Effect.asVoid)
+              if (fact._tag === "RealmAdded" && fact.kind._tag === "Window") {
+                return Deferred.succeed(pageRealm, fact.realm).pipe(Effect.asVoid)
+              }
+              if (fact._tag === "FrameAdded") child = fact.frame
+              return Effect.void
+            })
+        })
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: { targetId: "T1", type: "page", title: "", url: pageUrl, attached: true },
+            waitingForDebugger: false
+          }
+        })
+        yield* Deferred.await(ready)
+        const realm = yield* Deferred.await(pageRealm)
+        const evaluating = yield* adapter.evaluate(realm, {
+          functionDeclaration: "async () => {}",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }).pipe(Effect.forkScoped)
+        yield* Deferred.await(heldEval)
+        // Cross-site iframe attach sequence on the page session while the parent's evaluation awaits its load.
+        yield* browser.receive({
+          sessionId: "S1",
+          method: "Page.frameAttached",
+          params: { frameId: "F2", parentFrameId: "T1" }
+        })
+        yield* browser.receive({
+          sessionId: "S1",
+          method: "Page.frameStartedNavigating",
+          params: {
+            frameId: "F2",
+            url: crossSiteUrl,
+            loaderId: "L2",
+            navigationType: "differentDocument"
+          }
+        })
+        yield* browser.receive({
+          sessionId: "S1",
+          method: "Network.requestWillBeSent",
+          params: {
+            requestId: "L2",
+            loaderId: "L2",
+            documentURL: crossSiteUrl,
+            request: {
+              url: crossSiteUrl,
+              method: "GET",
+              headers: {},
+              initialPriority: "High",
+              referrerPolicy: "strict-origin-when-cross-origin"
+            },
+            timestamp: 100.0,
+            wallTime: 1795492800.0,
+            initiator: { type: "other" },
+            type: "Document",
+            frameId: "F2"
+          }
+        })
+        yield* browser.receive({
+          sessionId: "S1",
+          method: "Network.responseReceived",
+          params: {
+            requestId: "L2",
+            loaderId: "L2",
+            timestamp: 100.005,
+            type: "Document",
+            response: {
+              url: crossSiteUrl,
+              status: 200,
+              statusText: "OK",
+              headers: { "content-type": "text/html" },
+              mimeType: "text/html",
+              charset: "utf-8",
+              connectionReused: false,
+              connectionId: 1,
+              encodedDataLength: 20,
+              securityState: "insecure"
+            },
+            hasExtraInfo: true,
+            frameId: "F2"
+          }
+        })
+        yield* browser.receive({
+          sessionId: "S1",
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S2",
+            targetInfo: {
+              targetId: "F2",
+              type: "iframe",
+              title: "",
+              url: "",
+              attached: true,
+              parentFrameId: "T1"
+            },
+            waitingForDebugger: true
+          }
+        })
+        yield* browser.receive({
+          sessionId: "S1",
+          method: "Network.responseReceivedExtraInfo",
+          params: {
+            requestId: "L2",
+            blockedCookies: [],
+            headers: { "content-type": "text/html" },
+            resourceIPAddressSpace: "Loopback",
+            statusCode: 200,
+            headersText: "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\r\n",
+            cookiePartitionKeyOpaque: false,
+            exemptedCookies: []
+          }
+        })
+        yield* Fiber.join(evaluating)
+        // Immediately after adapter.evaluate returns, the child frame's cross-site commit must already be applied.
+        assert.isDefined(child)
+        const committed = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "DocumentCommitted" }> =>
+          fact._tag === "DocumentCommitted" && fact.navigable === child
+        )
+        yield* browser.lose("test complete")
+        assert.strictEqual(committed.at(-1)?.url, crossSiteUrl)
+      })
+    ))
+})
