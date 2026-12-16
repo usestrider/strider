@@ -227,8 +227,9 @@ const crashingWebUiHosts = new Set(["apps", "extensions", "help", "history", "pa
 /**
  * The crashing WebUI host `url` names, in any spelling Chromium reads as one: any case, `chrome:` with any number
  * of slashes or backslashes, one `view-source:` prefix, tabs and newlines anywhere, surrounding spaces or controls,
- * userinfo, a port, valid or not, and a host that maps to one of them, as fullwidth or escaped letters and soft
- * hyphens do. A nested `view-source:` isn't one: Chromium opens `about:blank` for it.
+ * userinfo, a single trailing port, valid or not, and a host that maps to one of them, as fullwidth or escaped
+ * letters and soft hyphens do. A nested `view-source:` isn't one (Chromium opens `about:blank`), nor is an
+ * authority whose host still holds a colon or brackets after stripping that port (Chromium rejects it as invalid).
  */
 export const crashingWebUiHost = (url: string): string | undefined => {
   // The URL parser removes tabs and newlines anywhere, and trims controls and spaces at either end, of the URL and
@@ -238,9 +239,13 @@ export const crashingWebUiHost = (url: string): string | undefined => {
   if (rest.startsWith("view-source:")) rest = trim(rest.slice("view-source:".length))
   const authority = /^chrome:[/\\]*([^/\\?#]*)/.exec(rest)?.[1]
   if (authority === undefined) return undefined
-  // Chromium drops the port, even one that isn't a number, and maps the host as an HTTP URL's host is mapped:
-  // escapes decoded, then IDNA, which folds fullwidth letters and removes soft hyphens
-  const named = authority.slice(authority.lastIndexOf("@") + 1).split(":")[0]!
+  // Chromium splits a port at the last `:` after any `]` and drops it on `chrome:`, even when it isn't a number,
+  // then maps the remaining host as an HTTP URL's host: colons or brackets reject it, escapes decode, and IDNA
+  // folds fullwidth letters and removes soft hyphens
+  const hostport = authority.slice(authority.lastIndexOf("@") + 1)
+  const colon = hostport.lastIndexOf(":")
+  const named = colon > hostport.lastIndexOf("]") ? hostport.slice(0, colon) : hostport
+  if (/[:[\]]/.test(named)) return undefined
   let host: string
   try {
     host = new URL(`http://${named}/`).hostname
