@@ -115,6 +115,127 @@ describe("WebKit evaluation retirement", () => {
       assert.strictEqual(f.calls(), 1)
     }).pipe(Effect.scoped))
 
+  it.effect("keeps the insertion result when the page closes before its successful reply", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      const browser = yield* makeBrowser
+      const client = yield* ProtocolClient.make(browser.transport, WebKitWire.wire)
+      Object.assign(f.realm, { session: client.root })
+      const inserted = JSON.stringify({ _tag: "Inserted", inserted: true, declined: false })
+      const running = yield* Evaluation.evaluate(f.state, f.id, {
+        functionDeclaration: Engine.run,
+        arguments: [{
+          _tag: "Value",
+          value: {
+            type: "string",
+            value: JSON.stringify({
+              op: "insert",
+              text: "After",
+              beforeInput: false
+            })
+          }
+        }],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }).pipe(Effect.result, Effect.forkChild)
+      const sent = yield* browser.next
+      assert.strictEqual(sent.method, "Runtime.callFunctionOn")
+      Kit.removeRealm(f.buffer, f.realm, new Target.PageClosed({ by: "script" }), () => {})
+      yield* f.buffer.flush
+      yield* browser.receive({
+        id: sent.id,
+        result: {
+          result: {
+            type: "string",
+            value: JSON.stringify({
+              batch: 0,
+              value: { type: "string", value: inserted }
+            })
+          }
+        }
+      })
+      const result = yield* Fiber.join(running)
+      assert.strictEqual(result._tag, "Success")
+      if (result._tag === "Success") {
+        assert.deepStrictEqual(result.success, { _tag: "Value", value: { type: "string", value: inserted } })
+      }
+    }))
+
+  it.effect("fails a by-value node result when its page closes during batch release", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      const browser = yield* makeBrowser
+      const client = yield* ProtocolClient.make(browser.transport, WebKitWire.wire)
+      Object.assign(f.realm, { session: client.root })
+      const running = yield* Evaluation.evaluate(f.state, f.id, {
+        functionDeclaration: "() => document.body",
+        arguments: [],
+        result: "value",
+        awaitPromise: false,
+        userActivation: false
+      }).pipe(Effect.result, Effect.forkChild)
+      const call = yield* browser.next
+      yield* browser.receive({
+        id: call.id,
+        result: {
+          result: { type: "string", value: JSON.stringify({ batch: 1, value: { type: "node", nodeIndex: 0 } }) }
+        }
+      })
+      const batch = yield* browser.next
+      assert.strictEqual(batch.params?.functionDeclaration, Utility.takeNodes)
+      yield* browser.receive({ id: batch.id, result: { result: { type: "object", objectId: "batch" } } })
+      const read = yield* browser.next
+      assert.strictEqual(read.method, "Runtime.getProperties")
+      yield* browser.receive({
+        id: read.id,
+        result: { properties: [{ name: "0", value: { type: "object", subtype: "node", objectId: "body" } }] }
+      })
+      const release = yield* browser.next
+      assert.strictEqual(release.method, "Runtime.releaseObject")
+      Kit.removeRealm(f.buffer, f.realm, new Target.PageClosed({ by: "script" }), () => {})
+      yield* f.buffer.flush
+      const result = yield* Fiber.join(running)
+      assert.strictEqual(result._tag, "Failure")
+      if (result._tag === "Failure") assert.strictEqual(result.failure.reason._tag, "Gone")
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps the command timeout when a page its script closed never answers", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      const browser = yield* makeBrowser
+      const replyClock = yield* Effect.service(Clock.Clock)
+      const client = yield* ProtocolClient.make(browser.transport, WebKitWire.wire, { replyClock })
+      Object.assign(f.realm, { session: client.root })
+      const running = yield* f.run.pipe(Protocol.withCommandTimeout("100 millis"), Effect.flip, Effect.forkChild)
+      yield* browser.next
+      Kit.removeRealm(f.buffer, f.realm, new Target.PageClosed({ by: "script" }), () => {})
+      yield* f.buffer.flush
+      assert.isUndefined(running.pollUnsafe())
+      yield* TestClock.adjust("100 millis")
+      const failure = yield* Fiber.join(running)
+      assert.strictEqual(failure.reason._tag, "Protocol")
+      if (failure.reason._tag === "Protocol") assert.strictEqual(failure.reason.error.reason._tag, "NoReply")
+    }).pipe(Effect.scoped))
+
+  it.live("ends a pending call that returns a handle when its page's script closes the page", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      const fiber = yield* Evaluation.evaluate(f.state, f.id, {
+        functionDeclaration: "() => document",
+        arguments: [],
+        result: "handle",
+        awaitPromise: true,
+        userActivation: false
+      }).pipe(Effect.flip, Effect.forkChild)
+      yield* Deferred.await(f.sent)
+      Kit.removeRealm(f.buffer, f.realm, new Target.PageClosed({ by: "script" }), () => {})
+      yield* f.buffer.flush
+      const failure = yield* Fiber.join(fiber)
+      assert.strictEqual(failure.reason._tag, "Gone")
+      assert.strictEqual(f.interrupted(), 1)
+    }).pipe(Effect.scoped, Effect.timeout("1 second")))
+
   it.live("ends a pending caller evaluation on page closure without dispatching it again", () =>
     Effect.gen(function*() {
       const f = yield* fixture()

@@ -143,9 +143,11 @@ const writeBootstrap = Effect.fnUntraced(function*(state: State, target: TargetE
   if (main?.hostBridges !== undefined) {
     yield* HostBridge.prepare(state, target, main.hostBridges)
   }
-  // In every document of a launched browser's pages, before any script of the page's runs: the constructors the
-  // engine uses are kept for it, and the inputs whose choosers the browser cancels are queued
-  const source = (state.automation === undefined ? "" : Engine.keepConstructors + FileChooser.source) +
+  // In every bootstrapped document of a launched browser's pages, before any script of the page's runs: the
+  // constructors and window hooks the engine uses are kept for it, and the inputs whose choosers the browser cancels
+  // are queued
+  const source =
+    (state.automation === undefined ? "" : Engine.keepConstructors + Engine.keepWindow(true) + FileChooser.source) +
     (main?.source ?? "")
   return yield* Page.setBootstrapScript(source === "" ? {} : { source }).pipe(
     Protocol.on(target.session)

@@ -1583,6 +1583,13 @@ type ActionEffect = Effect.Effect<void, LocatorError | Target.TargetGone | Deadl
  * Each action checks that its element is ready, then dispatches at most once. Every action takes a trailing
  * `options`, whose `checks` override the documented checks.
  *
+ * An action whose page closes before the browser takes its input fails with `TargetGone`. Once its input is sent,
+ * the page closing is what that input did: a click on a button that calls `window.close()` when released
+ * completes, and the page reports its close. This holds for `click`, `dblclick`, `tap`, `hover`, `dragTo`,
+ * `check`, `uncheck`, `fill`, `clear`, `press`, and `pressSequentially`, subject to the browser limits noted on
+ * individual actions. `selectOption`, which returns the values it selected, fails with `TargetGone` when its page
+ * closes.
+ *
  * **Example** (Filling and submitting a form)
  *
  * ```ts import.meta.vitest
@@ -1724,6 +1731,11 @@ export interface Locator extends ReadonlyLocator {
    *
    * On stock WebKit, a `mousedown` handler that opens a dialog causes the browser to lose the `mouseup` and
    * `click` events, even though this operation can succeed.
+   *
+   * A click whose release closes the page completes, and the page reports its close. A click whose press closes the
+   * page fails with `TargetGone` on Firefox and stock WebKit, which close the page
+   * before the release reaches it. Chromium closes a window that a press closes only after the release, so the
+   * click completes there.
    *
    * A click that fails, or is cut short, after it may have pressed a button leaves that button's release to the next
    * gesture: when the browser didn't confirm the release, it is sent again before that gesture, which can deliver
@@ -1985,6 +1997,13 @@ export interface Locator extends ReadonlyLocator {
    * It's `fill("")`: the contents are selected and deleted with a key, or a value that isn't typed is set to empty.
    * Its focusing step runs as a user gesture, and it fails as `fill` does when the element doesn't keep the focus.
    *
+   * **Gotchas**
+   *
+   * In a field cleared by pressing Delete, the deletion fires `input` while the key is still down. When an `input`
+   * handler closes the page, `clear` completes on Chromium, and fails with `TargetGone` on Firefox and stock WebKit,
+   * where the page goes before the key's release, though the contents were deleted. A field whose value is set to empty
+   * directly, such as a date input, presses no key, and `clear` completes on all three.
+   *
    * **Example** (Removing a coupon code)
    *
    * ```ts import.meta.vitest
@@ -2049,9 +2068,16 @@ export interface Locator extends ReadonlyLocator {
    *   the focus, so with the `visible` check off it is filled.
    * - On Firefox and stock WebKit, which insert with the page's editing command, a fill fails with
    *   `BackendFailure` (`method: "insertText"`) when that command reports that it inserted nothing. A canceled
-   *   `beforeinput` isn't a failure. The check has limits: Chromium's command reports nothing, and stock WebKit's
+   *   `beforeinput` isn't a failure while the page stays open. The check has limits: Chromium's command reports nothing, and stock WebKit's
    *   can report an insertion into an element that took none, as one a `beforeinput` handler made uneditable, so
    *   there such a fill succeeds with the element unchanged.
+   * - On stock WebKit, for a guarded fill (a non-input, non-textarea element in a `designMode` document) in an
+   *   unbootstrapped initial document (such as an initial `window.open()` popup before navigation) that already has
+   *   undo history, if earlier capture listeners hide both `beforeinput` and `input` via a saved or
+   *   non-configurable (or non-function/accessor) `Event.prototype.stopImmediatePropagation` and the page closes
+   *   during the fill, Strider cannot confirm that the browser rather than a canceled handler wrote the text and
+   *   fails the fill with `TargetGone` and the page's close reason rather than misreporting a canceled fill as
+   *   success.
    * - An input whose value isn't typed (`date`, `time`, `color`, `range`, and their kin) has it set from that
    *   world, with `input` then `change` dispatched. Equivalent browser serialization is accepted, such as
    *   lowercase color hex or omitted zero seconds. A malformed value, or a range value changed by clamping

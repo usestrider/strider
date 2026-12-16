@@ -92,6 +92,242 @@ it.effect("runtime never reroutes an applying engine round after its realm ends"
     }).pipe(Effect.scoped, Effect.provide(layer))
   }).pipe(Effect.scoped))
 
+it.effect("runtime refuses insertion when its cached realm ends before the adapter sends it", () =>
+  Effect.gen(function*() {
+    let close: Effect.Effect<void, Adapter.AdapterError> = Effect.void
+    let attempts = 0
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        realm: () => Effect.succeed("insertion-realm" as Target.RealmId),
+        evaluate: Effect.fnUntraced(function*(_realm, call) {
+          if (call.functionDeclaration === Engine.install) {
+            return { _tag: "Value", value: { type: "string", value: "installed" } } as const
+          }
+          attempts++
+          // BiDi's realmOf refuses an ended cached realm before script.callFunction is sent.
+          // The page's removal can reach the model before that refusal reaches the runtime.
+          yield* close
+          return yield* Effect.fail(
+            new Adapter.AdapterError({
+              reason: {
+                _tag: "Gone",
+                target: { _tag: "Realm", id: "insertion-realm" as Target.RealmId },
+                reason: new Target.RealmDestroyed({})
+              }
+            })
+          )
+        })
+      })))
+    )
+    yield* Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const { entry, runtime } = Handles.page(page)
+      close = runtime.model.adapter.closePage(page.id, { runBeforeUnload: false }).pipe(Effect.orDie)
+      const result = yield* Effect.gen(function*() {
+        const record = yield* Operation.record
+        return yield* Runtime.insertText(runtime, entry, "new", false, record.id)
+      }).pipe(Operation.named("test.insertBeforeSend"), Effect.result)
+      assert.strictEqual(attempts, 1)
+      assert.strictEqual(result._tag, "Failure")
+      if (result._tag === "Failure") assert.strictEqual(result.failure._tag, "Gone")
+    }).pipe(Effect.scoped, Effect.provide(layer))
+  }).pipe(Effect.scoped))
+
+it.effect("pressSequentially preserves a later input refusal after an earlier character succeeded", () =>
+  Effect.gen(function*() {
+    let attempts = 0
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        realm: () => Effect.succeed("typing-realm" as Target.RealmId),
+        dispatchInput: Effect.fnUntraced(function*(page) {
+          if (++attempts === 1) return
+          yield* adapter.closePage(page, { runBeforeUnload: false })
+          return yield* Effect.fail(
+            new Adapter.AdapterError({
+              reason: {
+                _tag: "Gone",
+                target: { _tag: "Page", id: page },
+                reason: new Target.PageClosed({ by: "command" })
+              }
+            })
+          )
+        }),
+        evaluate: (_realm, call) =>
+          Effect.succeed({
+            _tag: "Value",
+            value: {
+              type: "string",
+              value: call.functionDeclaration === Engine.install ? "installed" : JSON.stringify({
+                _tag: "Ready",
+                element: "input#target",
+                scrolled: false,
+                point: null,
+                draggable: false,
+                checked: null,
+                fill: null,
+                selected: null
+              })
+            }
+          })
+      })))
+    )
+    yield* Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const result = yield* page.locator("#target").pressSequentially("ab").pipe(Effect.result)
+      assert.strictEqual(attempts, 2)
+      assert.strictEqual(result._tag, "Failure")
+      if (result._tag === "Failure") {
+        assert.strictEqual(result.failure._tag, "TargetGone")
+      }
+    }).pipe(Effect.scoped, Effect.provide(layer))
+  }).pipe(Effect.scoped))
+
+it.effect("pressSequentially fails when its page closes with characters still to send", () =>
+  Effect.gen(function*() {
+    let attempts = 0
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        realm: () => Effect.succeed("typing-realm" as Target.RealmId),
+        dispatchInput: Effect.fnUntraced(function*(page) {
+          attempts++
+          // The browser takes this character, whose handler closes the page
+          yield* adapter.closePage(page, { runBeforeUnload: false })
+        }),
+        evaluate: (_realm, call) =>
+          Effect.succeed({
+            _tag: "Value",
+            value: {
+              type: "string",
+              value: call.functionDeclaration === Engine.install ? "installed" : JSON.stringify({
+                _tag: "Ready",
+                element: "input#target",
+                scrolled: false,
+                point: null,
+                draggable: false,
+                checked: null,
+                fill: null,
+                selected: null
+              })
+            }
+          })
+      })))
+    )
+    yield* Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const result = yield* page.locator("#target").pressSequentially("ab", { delay: "1 second" }).pipe(Effect.result)
+      assert.strictEqual(attempts, 1)
+      assert.strictEqual(result._tag, "Failure")
+      if (result._tag === "Failure") {
+        assert.strictEqual(result.failure._tag, "TargetGone")
+      }
+    }).pipe(Effect.scoped, Effect.provide(layer))
+  }).pipe(Effect.scoped))
+
+it.effect("pressSequentially completes when its last character closes its page", () =>
+  Effect.gen(function*() {
+    let attempts = 0
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        realm: () => Effect.succeed("typing-realm" as Target.RealmId),
+        dispatchInput: Effect.fnUntraced(function*(page) {
+          attempts++
+          // The browser takes this character, whose handler closes the page
+          yield* adapter.closePage(page, { runBeforeUnload: false })
+        }),
+        evaluate: (_realm, call) =>
+          Effect.succeed({
+            _tag: "Value",
+            value: {
+              type: "string",
+              value: call.functionDeclaration === Engine.install ? "installed" : JSON.stringify({
+                _tag: "Ready",
+                element: "input#target",
+                scrolled: false,
+                point: null,
+                draggable: false,
+                checked: null,
+                fill: null,
+                selected: null
+              })
+            }
+          })
+      })))
+    )
+    yield* Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const result = yield* page.locator("#target").pressSequentially("a").pipe(Effect.result)
+      assert.strictEqual(attempts, 1)
+      assert.strictEqual(result._tag, "Success")
+    }).pipe(Effect.scoped, Effect.provide(layer))
+  }).pipe(Effect.scoped))
+
+it.effect("clear completes when a value set directly closes its page before the call answers", () =>
+  Effect.gen(function*() {
+    let applied = 0
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        realm: () => Effect.succeed("clearing-realm" as Target.RealmId),
+        evaluate: Effect.fnUntraced(function*(_realm, call) {
+          if (call.functionDeclaration === Engine.install) {
+            return { _tag: "Value", value: { type: "string", value: "installed" } } as const
+          }
+          if (JSON.stringify(call.arguments).includes("\\\"apply\\\":true")) {
+            applied++
+            // The field's `input` handler closes the page, whose end the browser reports before the call's answer
+            yield* close
+            for (let turn = 0; turn < 50; turn++) yield* Effect.yieldNow
+          }
+          return {
+            _tag: "Value",
+            value: {
+              type: "string",
+              value: JSON.stringify({
+                _tag: "Ready",
+                element: "input#target",
+                scrolled: false,
+                point: null,
+                draggable: false,
+                checked: null,
+                fill: "set",
+                selected: null
+              })
+            }
+          } as const
+        })
+      })))
+    )
+    let close: Effect.Effect<void> = Effect.void
+    yield* Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const { runtime } = Handles.page(page)
+      close = runtime.model.adapter.closePage(page.id, { runBeforeUnload: false }).pipe(Effect.orDie)
+      const result = yield* page.locator("#target").clear().pipe(Effect.result)
+      assert.strictEqual(applied, 1)
+      assert.strictEqual((yield* page.closed)._tag, "PageClosed")
+      assert.strictEqual(result._tag, "Success")
+    }).pipe(Effect.scoped, Effect.provide(layer))
+  }).pipe(Effect.scoped))
+
 for (const loss of ["realm", "engine"] as const) {
   it.effect(
     loss === "realm"
@@ -1202,6 +1438,284 @@ it.effect("does not acknowledge native fill while its insertion guard is still p
       assert(Deadline.isTimeout(error))
       assert.strictEqual(inputs, 0)
       assert.deepStrictEqual(error.diagnostics.dispatch, { _tag: "NotSent" })
+    })).pipe(Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+  }).pipe(Effect.scoped))
+
+it.effect("fails a guarded fill when its guard blocked insertion and the popup closes before disarm answers", () =>
+  Effect.gen(function*() {
+    const disarming = yield* Deferred.make<void>()
+    const answer = yield* Deferred.make<void>()
+    let inserts = 0
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        textInsertion: "beforeInputAndEditingCommand",
+        realm: () => Effect.succeed("fill-realm" as Target.RealmId),
+        evaluate: Effect.fnUntraced(function*(_realm, call) {
+          const value = (text: string) => ({ _tag: "Value", value: { type: "string", value: text } }) as const
+          if (call.functionDeclaration === Engine.install) return value("installed")
+          const argument = call.arguments[0]
+          assert(argument?._tag === "Value" && argument.value.type === "string")
+          const request = JSON.parse(argument.value.value) as Engine.Request
+          switch (request.op) {
+            case "act":
+              return value(JSON.stringify({
+                _tag: "Ready",
+                element: "p#target",
+                scrolled: false,
+                point: null,
+                draggable: false,
+                checked: null,
+                fill: request.apply ? "guarded" : null,
+                selected: null
+              }))
+            case "insert":
+              inserts++
+              return value(JSON.stringify({ _tag: "Inserted", inserted: false, declined: true }))
+            case "fillDisarm":
+              yield* Deferred.succeed(disarming, undefined)
+              yield* Deferred.await(answer)
+              return value(
+                JSON.stringify({ _tag: "FillGuard", blocked: "input#other", unsafe: false, accepted: false })
+              )
+            case "fillGuard":
+              return value(JSON.stringify({ _tag: "FillGuard", blocked: null, unsafe: false, accepted: false }))
+            default:
+              return assert.fail(request.op)
+          }
+        })
+      })))
+    )
+    yield* Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const fill = yield* page.locator("#target").fill("After").pipe(Effect.result, Effect.forkChild)
+      yield* Deferred.await(disarming)
+      yield* page.close()
+      yield* page.closed
+      // Let the action observe the close while the already-sent guard answer is still in flight.
+      yield* Effect.yieldNow
+      yield* Deferred.succeed(answer, undefined)
+      const result = yield* Fiber.join(fill)
+      assert.strictEqual(inserts, 1)
+      assert.strictEqual(result._tag, "Failure")
+      if (result._tag === "Failure") {
+        assert(Target.isTargetGone(result.failure))
+        assert.deepStrictEqual(result.failure.target, { _tag: "Page", id: page.id })
+      }
+    })).pipe(Effect.provide(layer))
+  }).pipe(Effect.scoped))
+
+for (
+  const guard of [
+    { state: "let the page cancel its insertion", blocked: null, accepted: false },
+    { state: "blocked its insertion", blocked: "the selection left the target", accepted: true }
+  ]
+) {
+  it.effect(`fails a guarded fill that ${guard.state} when disarm answers before its closing popup ends`, () =>
+    Effect.gen(function*() {
+      const disarmed = yield* Deferred.make<void>()
+      const layer = BrowserImpl.layer((sink) =>
+        Fake.connect([], {
+          info: new Browser.Info(Fake.info),
+          capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+        })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+          ...adapter,
+          textInsertion: "beforeInputAndEditingCommand",
+          realm: () => Effect.succeed("fill-realm" as Target.RealmId),
+          evaluate: Effect.fnUntraced(function*(_realm, call) {
+            const value = (text: string) => ({ _tag: "Value", value: { type: "string", value: text } }) as const
+            if (call.functionDeclaration === Engine.install) return value("installed")
+            const argument = call.arguments[0]
+            assert(argument?._tag === "Value" && argument.value.type === "string")
+            const request = JSON.parse(argument.value.value) as Engine.Request
+            switch (request.op) {
+              case "act":
+                return value(JSON.stringify({
+                  _tag: "Ready",
+                  element: "body",
+                  scrolled: false,
+                  point: null,
+                  draggable: false,
+                  checked: null,
+                  fill: request.apply ? "guarded" : null,
+                  selected: null
+                }))
+              case "insert":
+                return value(JSON.stringify({ _tag: "Inserted", inserted: false, declined: true }))
+              case "fillDisarm":
+                yield* Deferred.succeed(disarmed, undefined)
+                return value(JSON.stringify({
+                  _tag: "FillGuard",
+                  blocked: guard.blocked,
+                  unsafe: false,
+                  accepted: guard.accepted,
+                  closing: true
+                }))
+              case "fillGuard":
+                return value(JSON.stringify({ _tag: "FillGuard", blocked: null, unsafe: false, accepted: false }))
+              default:
+                return assert.fail(request.op)
+            }
+          })
+        })))
+      )
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const fill = yield* page.locator("body").fill("After").pipe(Effect.result, Effect.forkChild)
+        yield* Deferred.await(disarmed)
+        // The browser reports the close only after the guard's answer has been read
+        for (let turn = 0; turn < 50; turn++) yield* Effect.yieldNow
+        yield* page.close()
+        const result = yield* Fiber.join(fill)
+        assert.strictEqual(result._tag, "Failure")
+        if (result._tag === "Failure") {
+          assert(Target.isTargetGone(result.failure))
+          assert.deepStrictEqual(result.failure.target, { _tag: "Page", id: page.id })
+        }
+      })).pipe(Effect.provide(layer))
+    }).pipe(Effect.scoped))
+}
+
+it.effect("completes a delivered guarded fill without waiting for the page to end when disarm reports closing", () =>
+  Effect.gen(function*() {
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        textInsertion: "editingCommand",
+        realm: () => Effect.succeed("fill-realm" as Target.RealmId),
+        evaluate: Effect.fnUntraced(function*(_realm, call) {
+          const value = (text: string) => ({ _tag: "Value", value: { type: "string", value: text } }) as const
+          if (call.functionDeclaration === Engine.install) return value("installed")
+          const argument = call.arguments[0]
+          assert(argument?._tag === "Value" && argument.value.type === "string")
+          const request = JSON.parse(argument.value.value) as Engine.Request
+          switch (request.op) {
+            case "act":
+              return value(JSON.stringify({
+                _tag: "Ready",
+                element: "body",
+                scrolled: false,
+                point: null,
+                draggable: false,
+                checked: null,
+                fill: request.apply ? "guarded" : null,
+                selected: null
+              }))
+            case "insert":
+              return value(JSON.stringify({ _tag: "Inserted", inserted: true, declined: false }))
+            case "fillDisarm":
+              return value(JSON.stringify({
+                _tag: "FillGuard",
+                blocked: null,
+                unsafe: false,
+                accepted: true,
+                taken: true,
+                closing: true
+              }))
+            case "fillGuard":
+              return value(JSON.stringify({ _tag: "FillGuard", blocked: null, unsafe: false, accepted: false }))
+            default:
+              return assert.fail(request.op)
+          }
+        })
+      })))
+    )
+    yield* Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* page.locator("body").fill("After")
+      assert.strictEqual((yield* page.status)._tag, "Open")
+    })).pipe(Effect.provide(layer))
+  }).pipe(Effect.scoped))
+
+it.effect("rejects a live document whose fill guard engine is missing", () =>
+  Effect.gen(function*() {
+    const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+    const guarding = yield* Deferred.make<void>()
+    let inputs = 0
+    let finishedAt: number | undefined
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        realm: () => Effect.succeed("fill-realm" as Target.RealmId),
+        dispatchInput: () =>
+          Effect.sync(() => {
+            inputs++
+          }),
+        evaluate: Effect.fnUntraced(function*(_realm, call) {
+          if (call.functionDeclaration === Engine.install) {
+            return { _tag: "Value", value: { type: "string", value: "installed" } } as const
+          }
+          const argument = call.arguments[0]
+          assert(argument?._tag === "Value" && argument.value.type === "string")
+          const request = JSON.parse(argument.value.value) as Engine.Request
+          if (request.op === "fillGuard") {
+            return {
+              _tag: "Value",
+              value: {
+                type: "string",
+                value: JSON.stringify({ _tag: "FillGuard", blocked: null, unsafe: false, accepted: false })
+              }
+            } as const
+          }
+          if (request.op === "fillDisarm") {
+            yield* Deferred.succeed(guarding, undefined)
+            return { _tag: "Value", value: { type: "string", value: Engine.missing } } as const
+          }
+          assert(request.op === "act" && request.action._tag === "Fill")
+          return {
+            _tag: "Value",
+            value: {
+              type: "string",
+              value: JSON.stringify({
+                _tag: "Ready",
+                element: "p#target",
+                scrolled: false,
+                point: null,
+                draggable: false,
+                checked: null,
+                fill: request.apply ? "guarded" : null,
+                selected: null
+              })
+            }
+          } as const
+        })
+      })))
+    )
+    yield* Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const startedAt = clock.now()
+      const pending = yield* page.locator("#target").fill("new").pipe(
+        Deadline.within("1 second"),
+        Effect.flip,
+        Effect.tap(() =>
+          Effect.sync(() => {
+            finishedAt = clock.now()
+          })
+        ),
+        Effect.forkChild
+      )
+      yield* Deferred.await(guarding)
+      yield* TestClock.adjust("1 second")
+      const error = yield* Fiber.join(pending)
+      assert.strictEqual(inputs, 1)
+      assert.strictEqual(
+        finishedAt,
+        startedAt,
+        "a live engine's missing response must fail without waiting for document end"
+      )
+      assert.strictEqual(error._tag, "LocatorError")
+      if (error._tag === "LocatorError") {
+        assert.strictEqual(error.reason._tag, "BackendFailure")
+      }
     })).pipe(Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
   }).pipe(Effect.scoped))
 

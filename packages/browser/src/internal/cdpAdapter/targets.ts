@@ -5,12 +5,14 @@
  *   session auto-attaches its out-of-process frames and its workers. A launched browser pauses every new page
  *   before its scripts run; an attached one pauses only frames and workers of pages it attached to, so a user's
  *   tab is never paused (probe 22).
- * - **The gate** writes domain enablement, the frame tree snapshot, the lifecycle and Runtime replays, which
- *   follow the snapshot so they fold on top of it, auto-attachment and the declarations before resuming a paused
- *   target, then collects their replies. Waiting for renderer replies
- *   before resume deadlocks a popup in a new browsing context group. Resume also runs on failure. The gate
- *   never waits on another target: a paused popup blocks its opener. A page's dialogs fold while its gate waits,
- *   since a dialog holds back the renderer's replies until it closes.
+ * - **The gate** runs while a target is paused. For a paused page it writes domain enablement, the frame tree
+ *   snapshot, the lifecycle and Runtime replays (which follow the snapshot so they fold on top of it),
+ *   auto-attachment and the declarations before resuming the target, then collects their replies; waiting for
+ *   renderer replies before resume deadlocks a popup in a new browsing context group. For a paused out-of-process
+ *   iframe it collects the setup and frame-tree snapshot while still paused, then resumes in `Synced.after` once
+ *   the snapshot and held events have folded and the session is unheld, so post-resume events fold in wire order.
+ *   Resume also runs on failure. The gate never waits on another target: a paused popup blocks its opener. A
+ *   page's dialogs fold while its gate waits, since a dialog holds back the renderer's replies until it closes.
  */
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -217,8 +219,12 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       state.targets.set(session, newTarget(state, kind, info, session, undefined, undefined))
       state.control.sync(
         session,
-        resume(session, params.waitingForDebugger).pipe(
-          Effect.as({ through: 0, apply: Effect.void } satisfies ProtocolClient.Synced)
+        Effect.succeed(
+          {
+            through: 0,
+            apply: Effect.void,
+            after: params.waitingForDebugger ? resume(session, true) : undefined
+          } satisfies ProtocolClient.Synced
         )
       )
       return
@@ -527,10 +533,12 @@ const gate = Effect.fnUntraced(
       })
     ))
     // Only a page's setup is staged: queued and sent together with the resume. An iframe that is waiting for the
-    // debugger resumes only after its setup ends, so that setup must not await a reply from its renderer, which
-    // stays paused until then (a `Page.createIsolatedWorld` there hangs the page's load).
+    // debugger finishes its setup while still paused, then resumes in `Synced.after` once its snapshot and held
+    // events have folded and its session is unheld, so post-resume events fold in wire order rather than parking
+    // behind the sync. Its setup must not await a reply from its renderer, which stays paused until then (a
+    // `Page.createIsolatedWorld` there hangs the page's load).
     const staged = waiting && target.kind === "page"
-    return yield* snapshot(
+    const synced = yield* snapshot(
       state,
       target,
       page,
@@ -540,9 +548,10 @@ const gate = Effect.fnUntraced(
       release,
       waiting
     ).pipe(
-      staged ? Effect.onError(() => resumed ? Effect.void : release) : Effect.ensuring(release),
+      Effect.onError(() => resumed ? Effect.void : release),
       Effect.scoped
     )
+    return !staged && waiting ? { ...synced, after: release } : synced
   }
 )
 
@@ -604,7 +613,7 @@ export const webSocketGate: ContextGate = Effect.fnUntraced(
   function*(state, target, page, waiting, adopted) {
     const synced = yield* gate(state, target, page, waiting, adopted)
     return {
-      through: synced.through,
+      ...synced,
       apply: synced.apply.pipe(Effect.andThen(Effect.suspend(() => {
         HostBridge.flush(state, target)
         return state.buffer.flush
@@ -717,13 +726,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     // A service worker that stopped, as `ServiceWorker.stopWorker` stops one, starts again on the session that
     // holds it, with no new attach: `Inspector.targetCrashed`, then this event, then its old realm cleared and a new
-    // one created. It waits for the debugger as a new worker does, so it is resumed here. The rest of its gate's
-    // setup holds across the restart: the session's domains stay enabled, its interception and overrides stay
-    // written (recorded on Chromium 155). A shared worker that ends detaches, and one started again is a new target
+    // one created. It waits for the debugger as a new worker does, so it is resumed after the flush without
+    // holding the already-live session. The rest of its gate's setup holds across the restart: the session's
+    // domains stay enabled, its interception and overrides stay written (recorded on Chromium 155). A shared worker
+    // that ends detaches, and one started again is a new target
     .on(Inspector.targetReloadedAfterCrash, (_params, { state, target }) => {
       if (target?.kind !== "service_worker") return
-      state.control.sync(
-        target.session,
-        resume(target.session, true).pipe(Effect.as({ through: 0, apply: Effect.void } satisfies ProtocolClient.Synced))
-      )
+      state.buffer.later(resume(target.session, true))
     })

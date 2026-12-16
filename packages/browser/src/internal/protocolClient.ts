@@ -185,6 +185,11 @@ export interface Synced {
   readonly through: number
   /** Installs the snapshot into the model, in the worker, before the held events are folded. */
   readonly apply: Effect.Effect<void>
+  /**
+   * Runs in a fiber of its own once the session's snapshot and held events have folded and the session is unheld,
+   * after any overlapping syncs or resyncs settle, unless the session ended.
+   */
+  readonly after?: Effect.Effect<void> | undefined
 }
 
 /** What a fold may do to the client's sessions. */
@@ -196,7 +201,8 @@ export interface FoldControl {
    * its held events are folded first: on the snapshot, or on their own if the sync fails, unless folding them loses
    * integrity again, when the rest are dropped. A resync isn't started once the end is received, though a first sync
    * is. Overlapping syncs apply their snapshots as they complete, each with every held event after it folded on
-   * top. `live` selects events the
+   * top. Any `after` effect on `Synced` runs in a fiber of its own once the session's pending syncs and resyncs
+   * settle and it is unheld, unless the session ended. `live` selects events the
    * snapshot does not represent, whose decisions must be folded while syncing so the browser can produce the
    * snapshot. They are never replayed.
    */

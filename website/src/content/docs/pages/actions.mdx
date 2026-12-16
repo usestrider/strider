@@ -146,12 +146,25 @@ const closePanel = Effect.fn("closePanel")(function*(page: Page.Page) {
 ```
 
 On Firefox and stock WebKit, `fill` also fails with `BackendFailure` (`method: "insertText"`) when the page's
-editing command reports that it inserted nothing; a canceled `beforeinput` isn't a failure. Chromium's command
+editing command reports that it inserted nothing; a canceled `beforeinput` isn't a failure while the page stays open. Chromium's command
 reports nothing, and stock WebKit's can report an insertion into an element that took none, such as one a
 `beforeinput` handler made uneditable, so there such a fill succeeds with the element unchanged.
 
 An action sends its input at most once. If it fails after the input may have reached the page, the error's
 [`diagnostics.dispatch`](/docs/errors#diagnostics) says so.
+
+An action whose own input closes its page completes: a click on a button whose handler calls `window.close()`
+succeeds, and the page's `closed` reports the close. That holds for `click`, `dblclick`, `tap`, `hover`, `dragTo`, `check`, `uncheck`, `fill`, `clear`, `press`, and `pressSequentially`. `selectOption`,
+which returns the values it selected, fails with `TargetGone` when its page closes, as does any action whose page
+closes before the browser takes all of its input ([Errors](/docs/errors)). In a field that `clear` empties by pressing
+Delete, such as a text input, `input` fires before the key's release: when an `input` handler closes the page, `clear`
+completes on Chromium, and fails with `TargetGone` on Firefox and stock WebKit, though the contents were deleted. A
+field whose value `clear` sets directly, such as a date input, presses no key, and `clear` completes on all three. On
+stock WebKit, a guarded `fill` (a non-input, non-textarea element in a `designMode` document) in an unbootstrapped
+initial document (such as an initial `window.open()` popup before navigation) that already has undo history also fails
+with `TargetGone` and the page's close reason if earlier capture listeners hide both `beforeinput` and `input` via a
+saved or non-configurable (or non-function/accessor) `Event.prototype.stopImmediatePropagation` and the page closes
+during the fill, since Strider cannot confirm that the browser rather than a canceled handler wrote the text.
 
 Unchecking a checked native radio fails with `WrongElement` before input, including with
 `uncheck({ trial: true })`. Check another radio in the group instead. An already-unchecked native
