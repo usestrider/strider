@@ -167,7 +167,7 @@ other pages are.
 Discovering targets and attaching on `targetCreated` comes too late, so pausing per opener isn't possible.
 
 **On CDP, Strider stays attached to a service worker until its version is redundant.** Chromium never ends a
-service worker a session is attached to, and that session is what carries the worker's routes, network events,
+running service worker a session is attached to, and that session is what carries the worker's routes, network events,
 console, and evaluation. So the adapter keeps it while the worker can still be used, and detaches once the worker's
 own `statechange` reports it redundant (unregistered with no page left to control, or replaced by a newer version);
 Chromium then ends it, and `closed` follows its `Target.targetDestroyed`. Chromium sends no protocol event for the
