@@ -650,6 +650,42 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
       )
 
       it.effect(
+        "completes a fill when an initial popup consumes editing events through a saved method",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button onclick="openEditor()">Open</button><script>
+              function openEditor() {
+                const popup = window.open()
+                const doc = popup.document
+                doc.designMode = "on"
+                doc.body.focus()
+                doc.execCommand("insertText", false, "Before")
+                const stop = popup.Event.prototype.stopImmediatePropagation
+                popup.addEventListener("beforeinput", event => stop.call(event), true)
+                popup.addEventListener("input", event => {
+                  stop.call(event)
+                  document.title = doc.body.innerText
+                  popup.close()
+                }, true)
+              }
+              </script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              const popup = yield* openPopup(page)
+              yield* Effect.addFinalizer(() => popup.close().pipe(Effect.ignore))
+              const result = yield* popup.locator("body").fill("After").pipe(Effect.result)
+              assert.deepInclude(yield* popup.closed, { _tag: "PageClosed", by: "script" })
+              yield* page.pipe(Expect.toHaveTitle("After"))
+              assert.strictEqual(result._tag, "Success", String(result))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
         "completes guarded text and newline fills in an initial popup with undo history and restores stopImmediatePropagation",
         () =>
           Effect.gen(function*() {
