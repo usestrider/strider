@@ -299,6 +299,13 @@ export interface FactBuffer {
    * value.
    */
   readonly waitFor: <A>(check: () => A | undefined) => Effect.Effect<A>
+  /** Whether any emitted fact is still held or being delivered to the sink. */
+  readonly hasPending: () => boolean
+  /**
+   * Waits until every fact emitted so far has been delivered to the sink, returning at once when nothing is held or
+   * in flight.
+   */
+  readonly delivered: Effect.Effect<void>
   /**
    * Delivers the facts so far, wakes what they satisfy, and starts what `later` queued. Flushes deliver one at a
    * time: one that overlaps another waits for it, so it returns once the facts the other took are delivered too.
@@ -322,18 +329,24 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
     interface Mark {
       readonly start: Effect.Effect<unknown, unknown>
     }
-    type Entry = Adapter.Fact | Place | Mark
+    // A caller waiting for every fact emitted so far to be delivered
+    interface DeliveryWaiter {
+      readonly resume: () => void
+    }
+    type Entry = Adapter.Fact | Place | Mark | DeliveryWaiter
     const out: Array<Entry> = []
     // Where facts go: `out`, or a place being filled
     let into = out
+    let inFlight = false
     let queued: Array<Effect.Effect<unknown, unknown>> = []
     const waiters = new Set<() => void>()
     let control: ProtocolClient.FoldControl | undefined
     const emit = (fact: Adapter.Fact): void => void into.push(fact)
-    // The facts ready to deliver, in order, and the work marked among them, up to the first place not filled yet,
-    // which stays with what follows it
+    // The facts ready to deliver, in order, and the work and waiters marked among them, up to the first place not
+    // filled yet, which stays with what follows it
     const ready = () => {
       const starts: Array<Effect.Effect<unknown, unknown>> = []
+      const resumes: Array<() => void> = []
       let index = 0
       while (index < out.length) {
         const entry = out[index]!
@@ -341,26 +354,39 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
         else if ("start" in entry) {
           starts.push(entry.start)
           out.splice(index, 1)
+        } else if ("resume" in entry) {
+          resumes.push(entry.resume)
+          out.splice(index, 1)
         } else if (entry.facts === undefined) break
         else out.splice(index, 1, ...entry.facts)
       }
-      return { facts: out.splice(0, index) as Array<Adapter.Fact>, starts }
+      return { facts: out.splice(0, index) as Array<Adapter.Fact>, starts, resumes }
     }
     // One flush delivers at a time, so a flush that overlaps another, as one an operation runs beside the worker's
     // does, takes nothing and starts nothing until the facts before it are applied. What a flush wakes can flush in
     // turn, so it wakes it once the next may deliver.
     const delivering = Semaphore.makeUnsafe(1)
     const deliver = Effect.suspend(() => {
-      const { facts, starts } = ready()
-      return Effect.as(Effect.forEach(facts, sink, { discard: true }), starts)
+      const { facts, starts, resumes } = ready()
+      if (facts.length === 0) return Effect.succeed({ starts, resumes })
+      inFlight = true
+      return Effect.forEach(facts, sink, { discard: true }).pipe(
+        Effect.ensuring(Effect.sync(() => {
+          inFlight = false
+        })),
+        Effect.as({ starts, resumes })
+      )
     })
     // A flush waiting its turn has taken nothing, so its caller can still interrupt it. `withPermit` takes the turn and
     // registers its release in one step, so no interruption keeps the turn. Facts a flush took are in no other, so it
     // delivers them all, and once its turn is over starts what waits on them, even if its caller is interrupted.
     const flush = Effect.suspend(() => {
-      let delivered: ReadonlyArray<Effect.Effect<unknown, unknown>> | undefined
+      let delivered: {
+        readonly starts: ReadonlyArray<Effect.Effect<unknown, unknown>>
+        readonly resumes: ReadonlyArray<() => void>
+      } | undefined
       return deliver.pipe(
-        Effect.map((starts) => void (delivered = starts)),
+        Effect.map((result) => void (delivered = result)),
         Effect.uninterruptible,
         delivering.withPermit,
         Effect.ensuring(Effect.sync(() => {
@@ -369,9 +395,26 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
           const list = queued
           queued = []
           for (const effect of list) fork(Effect.ignore(effect))
-          for (const effect of delivered) fork(Effect.ignore(effect))
+          for (const effect of delivered.starts) fork(Effect.ignore(effect))
+          for (const resume of delivered.resumes) resume()
         }))
       )
+    })
+    const hasPending = () => out.length > 0 || inFlight
+    const delivered: Effect.Effect<void> = Effect.suspend(() => {
+      if (out.length === 0) return inFlight ? delivering.withPermit(Effect.void) : Effect.void
+      return Effect.callback<void>((resume) => {
+        if (out.length === 0) {
+          resume(inFlight ? delivering.withPermit(Effect.void) : Effect.void)
+          return
+        }
+        const entry: DeliveryWaiter = { resume: () => resume(Effect.void) }
+        out.push(entry)
+        return Effect.sync(() => {
+          const index = out.indexOf(entry)
+          if (index >= 0) out.splice(index, 1)
+        })
+      })
     })
     return {
       emit,
@@ -416,6 +459,8 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
           waiters.add(waiter)
           return Effect.sync(() => void waiters.delete(waiter))
         }),
+      hasPending,
+      delivered,
       flush,
       run: (facts) =>
         Effect.suspend(() => {

@@ -19,6 +19,7 @@ import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Evaluation from "./evaluation.ts"
 import { heldButton, keyCode, keyLocation, modifierBits } from "./mapping.ts"
+import * as Responses from "./responses.ts"
 import {
   closingOf,
   type DocumentEntry,
@@ -524,6 +525,7 @@ export const dispatchInput = Effect.fnUntraced(
           })
         )
       )
+      yield* Responses.waitDelivered(state, "Input.dispatchMouseEvent")
       return
     }
     let written = false
@@ -695,6 +697,7 @@ export const dispatchInput = Effect.fnUntraced(
           break
       }
     }
+    if (events.length > 0) yield* Responses.waitDelivered(state, "Input.dispatchInput")
   }
 )
 
@@ -705,13 +708,17 @@ export const contentFrame = Effect.fnUntraced(function*(state: State, node: Adap
       Protocol.on(document.frame.owner.session)
     )
   )
-  return Option.fromUndefinedOr(frameOf(state, described.node.frameId)?.id)
+  const frame = frameOf(state, described.node.frameId)
+  if (frame === undefined) return Option.none()
+  yield* Responses.waitDelivered(state, "DOM.describeNode")
+  return Option.some(frame.id)
 })
 
 export const setInputFiles = Effect.fnUntraced(
   function*(state: State, node: Adapter.NodeBinding, files: ReadonlyArray<string>) {
     const document = yield* documentOf(state, node.document)
     yield* setFileInputFiles(state, document, Number(node.binding), files)
+    yield* Responses.waitDelivered(state, "DOM.setFileInputFiles")
   }
 )
 
@@ -776,7 +783,7 @@ export const setFileInputFiles = Effect.fnUntraced(
     const set = DOM.setFileInputFiles({ files: [...files], backendNodeId: backendNodeId as DOM.BackendNodeId })
       .pipe(on)
     if (files.length === 0) return yield* Kit.protocol(set)
-    const realm = yield* realmOf(state, yield* Evaluation.realm(state, document.id, utilityWorld))
+    const realm = yield* realmOf(state, yield* Evaluation.ensureRealm(state, document.id, utilityWorld))
     const objectGroup = `__strider_files_${++fileInputGroups}`
     yield* Kit.protocol(
       Effect.gen(function*() {

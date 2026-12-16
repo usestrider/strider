@@ -25,6 +25,7 @@ import * as Proxy from "../proxy.ts"
 import * as Urls from "../urls.ts"
 import { applyDownloads, restoreContext } from "./declare.ts"
 import { whileSwapping } from "./navigation.ts"
+import * as Responses from "./responses.ts"
 import {
   ContextEntry,
   contextLock,
@@ -154,7 +155,9 @@ export const createUserContext = Effect.fnUntraced(function*(state: State, optio
     }).pipe(Protocol.on(state.root()))
   )
   // From the reply on, every failure, including interruption, removes the context under a fresh budget
-  return yield* initializeContext(state, browserContextId, options).pipe(Effect.uninterruptible)
+  const id = yield* initializeContext(state, browserContextId, options).pipe(Effect.uninterruptible)
+  yield* state.buffer.delivered
+  return id
 })
 
 /** Seeds a context Chromium just created, and removes it if that fails; its id, once it is ready. */
@@ -312,6 +315,7 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
     return yield* Effect.fail(Kit.gone({ _tag: "Browser" }, new L1Target.Vanished({})))
   }
   yield* Deferred.await(page.ready)
+  yield* state.buffer.delivered
   return page.id
 })
 
@@ -343,10 +347,11 @@ export const closePage = Effect.fnUntraced(
   }
 )
 
-export const activatePage = (state: State, id: L1Target.NavigableId) =>
-  pageOf(state, id).pipe(
-    Effect.flatMap((page) => Kit.protocol(Page.bringToFront().pipe(Protocol.on(page.target.session))))
-  )
+export const activatePage = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId) {
+  const page = yield* pageOf(state, id)
+  yield* Kit.protocol(Page.bringToFront().pipe(Protocol.on(page.target.session)))
+  yield* Responses.waitDelivered(state, "Page.bringToFront")
+})
 
 /**
  * Collects garbage on the page's session and on each of its out-of-process frames' sessions, since a frame out of

@@ -30,6 +30,7 @@ import * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
+import * as Responses from "./responses.ts"
 import {
   closingOf,
   contextKey,
@@ -442,7 +443,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
 
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────
 
-export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.DocumentId, world: Adapter.World) {
+/** Finds or creates a document's realm without waiting for held facts to reach the model. */
+export const ensureRealm = Effect.fnUntraced(function*(state: State, id: L1Target.DocumentId, world: Adapter.World) {
   const document = yield* documentOf(state, id)
   const find = () =>
     [...document.realms].find((realm) =>
@@ -476,6 +478,15 @@ export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.Docu
     return yield* Effect.fail(replaced())
   }
   return created.id
+})
+
+export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.DocumentId, world: Adapter.World) {
+  const found = yield* ensureRealm(state, id, world)
+  yield* Responses.waitDelivered(
+    state,
+    world._tag === "Main" ? "Runtime.executionContextCreated" : "Page.createIsolatedWorld"
+  )
+  return found
 })
 
 export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.RealmId, call: Adapter.EvaluationCall) {
@@ -626,6 +637,25 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
         const exception = reply.exceptionDetails?.exception?.objectId
         if (exception !== undefined) resultIds.add(exception)
       }
+      if (state.buffer.hasPending()) {
+        // Any facts folded before the reply that a held document response kept back must reach the model before the
+        // evaluation returns. Track a handle's remote object temporarily in `resultIds` so a deadline or interruption
+        // releases it through `handoff` without registering it in `state.handles`.
+        const temporary: Array<string> = []
+        if (call.result === "handle") {
+          if (reply.result.objectId !== undefined && !resultIds.has(reply.result.objectId)) {
+            resultIds.add(reply.result.objectId)
+            temporary.push(reply.result.objectId)
+          }
+          const exception = reply.exceptionDetails?.exception?.objectId
+          if (exception !== undefined && !resultIds.has(exception)) {
+            resultIds.add(exception)
+            temporary.push(exception)
+          }
+        }
+        yield* Responses.waitDelivered(state, "Runtime.callFunctionOn", { at, timeout }).pipe(restore)
+        for (const objectId of temporary) resultIds.delete(objectId)
+      }
       const documentOf = (loaderId: string) => state.documentsByLoader.get(loaderId)?.id
       const value = (object: Runtime.RemoteObject): Adapter.RemoteValue => {
         const serialized = object.deepSerializedValue ?? shallow(object)
@@ -725,10 +755,15 @@ export const releaseHandles = (state: State, list: ReadonlyArray<Adapter.HandleI
 
 /**
  * A round trip on the frame's session: `Runtime.getIsolateId` changes nothing, and once its reply is in, the
- * worker folds every event received before it, on any session of the connection.
+ * worker folds every event received before it, on any session of the connection, and waits for any held facts to
+ * reach the model.
  */
 export const settled = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId) {
   const frame = yield* Effect.option(frameById(state, id))
   if (Option.isSome(frame)) yield* Effect.ignore(Runtime.getIsolateId().pipe(Protocol.on(frame.value.owner.session)))
   yield* state.buffer.run(() => {})
+  if (!state.buffer.hasPending()) return
+  const deadline = yield* ProtocolClient.CommandDeadline
+  if (Option.isSome(deadline)) yield* state.buffer.delivered
+  else yield* Effect.ignore(Responses.waitDelivered(state, "Runtime.getIsolateId"))
 })
