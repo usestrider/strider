@@ -1217,24 +1217,24 @@ unusable entries and callbacks alive. This is a correctness rule, not an observa
 
 ## An action's own input may close its page
 
-An action races its page's end only until its input may have reached the browser; from then, the input's answer is
-the action's outcome. So a click whose release runs `window.close()` completes, and the page reports its close,
-while input the browser refused because its page had already gone (Firefox's `NoSuchFrame`, a CDP session that
-ended before the release was written) fails with `TargetGone` and the page's reason. Chromium never answers a
-release whose page it closes, so a release written before the page's session ended counts as delivered. Firefox
-answers a call into a page after reporting that the page closed, and stock WebKit's answer can be read after the
-page's end, so text inserted by such a call is delivered when that answer says it went in, never because the page
-closed: an insertion that a guard or the page's `beforeinput` stopped isn't delivered, and an answer that misses its
-deadline is the action's `Timeout`. A call that applies the action in the page without input, as clearing a date
-field does, is waited for the same way. Delivery is each input call's own: an action of several, as
-`pressSequentially` is, completes only once the last was taken, and fails when its page closes with characters still
-to send. The actions
-that complete this way are those that send input and return nothing: `click`, `dblclick`, `tap`, `hover`, `dragTo`,
-`check`, `uncheck`, `fill`, `clear`, `press`, and `pressSequentially`. `selectOption` returns the values it
-selected, which went with the page, so it fails with `TargetGone`. Rejected:
-failing every action whose page ends while it runs, which made a click that closes its own popup fail always on
-Firefox and now and then on Chromium, though the browser had taken all of its input; and treating any session end
-during a gesture as delivered, which would report a press the page closed before as a completed click.
+An action races its page's end only until its input may have reached the browser; from then, the input's answer is the
+action's outcome. So a click whose release runs `window.close()` completes, and the page reports its close, while
+input the browser refused because its page had already gone (Firefox's `NoSuchFrame`, a CDP session that ended before
+the release was written) fails with `TargetGone` and the page's reason. Chromium never answers a release whose page it
+closes, so a release written before the page's session ended counts as delivered. Firefox answers a call into a page
+after reporting that the page closed, and stock WebKit's answer can be read after the page's end, so text inserted by
+such a call is delivered when that answer says it went in, never because the page closed: an insertion that a guard or
+the page's `beforeinput` stopped isn't delivered, and an answer that misses its deadline is the action's `Timeout`. A
+call that applies the action in the page without input, as clearing a date field does, is waited for the same way. A
+guarded insertion whose page has begun to close, as its `window.closed` says, is settled by the page's end, since the
+guard can answer first. Delivery is each input call's own: an action of several, as `pressSequentially` is, completes
+only once the last was taken, and fails when its page closes with characters still to send. The actions that complete
+this way are those that send input and return nothing: `click`, `dblclick`, `tap`, `hover`, `dragTo`, `check`,
+`uncheck`, `fill`, `clear`, `press`, and `pressSequentially`. `selectOption` returns the values it selected, which
+went with the page, so it fails with `TargetGone`. Rejected: failing every action whose page ends while it runs, which
+made a click that closes its own popup fail always on Firefox and now and then on Chromium, though the browser had
+taken all of its input; and treating any session end during a gesture as delivered, which would report a press the
+page closed before as a completed click.
 
 ## Validation observation during toolkit clicks
 

@@ -2065,6 +2065,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           }
           if (guards.every((guard) => guard.blocked === null)) yield* send(events, [], false, taken)
           const answers = outcomes ?? (yield* disarm)
+          // A page whose own handler closed it can answer before the browser reports its end. The end settles the fill:
+          // it completes when the text went in, and fails with the page when a handler or a guard stopped the text
+          if (answers.some((guard) => guard.closing === true)) return yield* Runtime.pageEnded(page)
           const blocked = answers.find((guard) => guard.blocked !== null)?.blocked ?? null
           if (
             answers.some((guard) => guard.unsafe) || (blocked !== null && answers.some((guard) => guard.accepted))

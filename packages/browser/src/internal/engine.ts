@@ -739,6 +739,11 @@ export const Response = Schema.Union([
      * `beforeinput` canceled. Absent for input the engine inserts itself, which `Inserted` answers for.
      */
     taken: Schema.optionalKey(Schema.Boolean),
+    /**
+     * Whether the page is closing, as once a handler has called `window.close()`: its end is coming, though this
+     * answer can be read first.
+     */
+    closing: Schema.optionalKey(Schema.Boolean),
     /** Given an identity, whether the iframe guarded has it: the same iframe, holding the same frame. */
     held: Schema.optionalKey(Schema.Boolean)
   }),
@@ -1065,6 +1070,17 @@ export function engine(render: (root: SnapNode) => string) {
   const windowEvent = Object.getOwnPropertyDescriptor(globalThis, "event")?.get
   /** The event a listener of the window is handling now, the page's own listeners included, where the browser says. */
   const currentEvent = (): Event | undefined => windowEvent === undefined ? undefined : call(windowEvent, window, [])
+  const windowClosed = Object.getOwnPropertyDescriptor(globalThis, "closed")?.get
+  /** Whether the page has begun to close. A frame removed from its page has no top window, and says nothing of it. */
+  const pageClosing = (): boolean => {
+    const page = window.top
+    if (windowClosed === undefined || page === null) return false
+    try {
+      return call(windowClosed, page, []) === true
+    } catch {
+      return false
+    }
+  }
   /**
    * Runs a setup that starts several things, such as an observer, listeners and a timer. One that throws partway
    * releases what it had started, and its error goes on to the caller.
@@ -4265,7 +4281,8 @@ export function engine(render: (root: SnapNode) => string) {
     blocked: fillGuard?.blocked ?? null,
     unsafe: fillGuard?.unsafe ?? false,
     accepted: fillGuard?.accepted ?? false,
-    taken: fillGuard?.taken ?? false
+    taken: fillGuard?.taken ?? false,
+    closing: pageClosing()
   })
   /** Answers the wait on the guard, if there is one, with what it has seen. */
   const settleFill = () => {
