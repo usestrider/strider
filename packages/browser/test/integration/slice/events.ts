@@ -649,6 +649,117 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
         timeout
       )
 
+      it.effect(
+        "completes guarded text and newline fills in an initial popup with undo history and restores stopImmediatePropagation",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button onclick="openEditor()">Open</button><script>
+              let opened = 0
+              function openEditor() {
+                opened++
+                const popup = window.open()
+                const doc = popup.document
+                doc.designMode = "on"
+                doc.body.focus()
+                doc.execCommand("insertText", false, "Before")
+                if (opened === 1) {
+                  popup.addEventListener("beforeinput", (event) => {
+                    event.stopImmediatePropagation()
+                  }, true)
+                  popup.addEventListener("input", (event) => {
+                    event.stopImmediatePropagation()
+                    document.title = doc.body.innerText === "After" && doc.queryCommandEnabled("undo")
+                      ? "text inserted"
+                      : "unexpected text"
+                    popup.close()
+                  }, true)
+                  return
+                }
+                const proto = popup.Event.prototype
+                const original = Object.getOwnPropertyDescriptor(proto, "stopImmediatePropagation")
+                let mode = "text"
+                let threw = false
+                popup.__guardCheck = {
+                  setMode: (next) => { mode = next },
+                  threw: () => threw,
+                  restored: () => {
+                    const current = Object.getOwnPropertyDescriptor(proto, "stopImmediatePropagation")
+                    return current !== undefined &&
+                      current.value === original.value &&
+                      current.configurable === original.configurable &&
+                      current.enumerable === original.enumerable &&
+                      current.writable === original.writable
+                  }
+                }
+                popup.addEventListener("beforeinput", (event) => {
+                  event.stopImmediatePropagation()
+                  if (mode === "throw") {
+                    threw = true
+                    throw new Error("beforeinput listener failed")
+                  }
+                }, true)
+                popup.addEventListener("input", (event) => {
+                  event.stopImmediatePropagation()
+                  if (mode === "newline") {
+                    document.title = !doc.body.innerText.includes("Thrown") &&
+                        !doc.body.innerText.includes("During") &&
+                        doc.queryCommandEnabled("undo")
+                      ? "newline inserted"
+                      : "unexpected newline"
+                    popup.close()
+                  }
+                }, true)
+              }
+              </script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+
+              const first = yield* openPopup(page)
+              yield* Effect.addFinalizer(() => first.close().pipe(Effect.ignore))
+              const textResult = yield* first.locator("body").fill("After").pipe(Effect.result)
+              assert.deepInclude(yield* first.closed, { _tag: "PageClosed", by: "script" })
+              yield* page.pipe(Expect.toHaveTitle("text inserted"))
+              assert.strictEqual(textResult._tag, "Success", String(textResult))
+
+              yield* page.context.pages.waitFor((pages) => pages.every((other) => other.id === page.id))
+              const second = yield* openPopup(page)
+              yield* Effect.addFinalizer(() => second.close().pipe(Effect.ignore))
+
+              const duringResult = yield* second.locator("body").fill("During").pipe(Effect.result)
+              assert.strictEqual(duringResult._tag, "Success", String(duringResult))
+              assert.strictEqual(
+                yield* second.evaluateInMainWorld(() => (window as any).__guardCheck.restored()),
+                true
+              )
+
+              yield* second.evaluateInMainWorld(() => {
+                ;(window as any).__guardCheck.setMode("throw")
+              })
+              const throwResult = yield* second.locator("body").fill("Thrown").pipe(Effect.result)
+              assert.strictEqual(throwResult._tag, "Success", String(throwResult))
+              assert.deepStrictEqual(
+                yield* second.evaluateInMainWorld(() => ({
+                  threw: (window as any).__guardCheck.threw(),
+                  restored: (window as any).__guardCheck.restored()
+                })),
+                { threw: true, restored: true }
+              )
+
+              yield* second.evaluateInMainWorld(() => {
+                ;(window as any).__guardCheck.setMode("newline")
+              })
+              const newlineResult = yield* second.locator("body").fill("\n").pipe(Effect.result)
+              assert.deepInclude(yield* second.closed, { _tag: "PageClosed", by: "script" })
+              yield* page.pipe(Expect.toHaveTitle("newline inserted"))
+              assert.strictEqual(newlineResult._tag, "Success", String(newlineResult))
+            }))
+          }),
+        timeout
+      )
+
       it.effect("completes a date clear whose input closes its popup", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture((origin) =>
