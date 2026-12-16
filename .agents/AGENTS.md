@@ -170,10 +170,11 @@ and range in seconds per job, how its runs ended (only passed runs are timed), a
 scheduled nightly. The totals give what each job adds as minimum / median / maximum (a changed case counts its
 measured time less its nightly time; removed cases count their nightly time against it), the last scheduled nightly's
 elapsed time for the job and its aggregate file execution, and those plus the addition against 1200 s and 3300 s.
-"Partial" marks a sum that leaves out a case that wasn't measured or whose nightly time is unknown; such a sum, and a
-job whose nightly evidence is incomplete, get "no conclusion" instead of a comparison with the goal, and so does every
-total when a job's cases couldn't be listed or a touched case couldn't be selected. The list at the
-end says what couldn't be measured or read. A case run alone can carry setup a full run spreads over others, so read a
+"Partial" marks a sum that leaves out a case that wasn't measured or whose nightly time is unknown; such a sum, a
+total where fewer than the expected runs passed or were recorded, and a job whose nightly evidence is incomplete,
+get "no conclusion" instead of a comparison with the goal, and so does every total when a job's cases couldn't be
+listed or a touched case couldn't be selected. The list at the end says what couldn't be measured, recorded fewer
+runs than expected, or couldn't be read. A case run alone can carry setup a full run spreads over others, so read a
 small case's time as an upper bound. It never fails the run. It costs a planning job of about two minutes, and per
 measured job an install, then `cost_runs` times one Vitest start and browser startup for the new files together and
 one for each file with new or changed cases, plus the cases' time.
