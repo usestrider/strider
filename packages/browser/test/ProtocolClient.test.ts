@@ -1420,6 +1420,48 @@ describe("ProtocolClient", () => {
       }))
   }
 
+  it.effect("settled inside post-sync work waits for the new sync it just started", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const snapshot = yield* Deferred.make<void>()
+      const settled = yield* Deferred.make<void>()
+      let applied = false
+      let control!: ProtocolClient.FoldControl
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+        fold: (value) => {
+          control = value
+          return { events: new Map(), apply: () => Effect.void, lost: () => Effect.void, ended: () => Effect.void }
+        }
+      })
+      const session = yield* attach(browser, client, "S1")
+      control.sync(
+        session,
+        Effect.succeed({
+          through: 0,
+          apply: Effect.void,
+          after: Effect.gen(function*() {
+            control.sync(
+              session,
+              Deferred.await(snapshot).pipe(Effect.as({
+                through: 0,
+                apply: Effect.sync(() => {
+                  applied = true
+                })
+              }))
+            )
+            yield* control.settled(session)
+            yield* Deferred.succeed(settled, undefined)
+          })
+        })
+      )
+      yield* control.run(Effect.void)
+      yield* Effect.yieldNow
+      assert.isFalse(yield* Deferred.isDone(settled))
+      yield* Deferred.succeed(snapshot, undefined)
+      yield* Deferred.await(settled)
+      assert.isTrue(applied)
+    }))
+
   for (const cause of ["ended", "failed"] as const) {
     it.effect(`does not run Synced.after when the session ${cause} during the sync`, () =>
       Effect.gen(function*() {
