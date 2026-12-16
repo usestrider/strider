@@ -2107,9 +2107,25 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                   target.postMessage(value)
                 }), { slot, value })
             assert.strictEqual(yield* ask("worker", 1), 2)
+            const logged = yield* ConsoleMessage.next(page, { text: "before download" })
+            const thrown = yield* UncaughtException.next(page, { message: "before download" })
+            yield* page.evaluateInMainWorld(() => {
+              console.log("before download")
+              setTimeout(() => {
+                throw new Error("before download")
+              })
+            })
+            yield* logged
+            yield* thrown
             const navigation = yield* page.goto(`${origin}/download`, { accept: ["download"] })
             assert.strictEqual(navigation._tag, "BecameDownload")
             assert.strictEqual(yield* ask("worker", 2), 3)
+            const history = yield* ConsoleMessage.history(page, { text: "before download" })
+            const errors = yield* UncaughtException.history(page, { message: "before download" })
+            assert.deepStrictEqual({ messages: history.entries.length, exceptions: errors.entries.length }, {
+              messages: 1,
+              exceptions: 1
+            })
             assert.deepStrictEqual(yield* page.workers, [worker])
             const startedSecond = yield* BrowserWorker.next(page)
             yield* page.evaluateInMainWorld(() => {
