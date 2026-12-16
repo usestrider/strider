@@ -357,7 +357,9 @@ export const snapshot = Effect.fnUntraced(function*(
   // its constructors for the engine, before the page is ready for its caller
   const readyState = first
     ? yield* Runtime.evaluate({
-      expression: `${state.automation === undefined ? "" : Engine.keepConstructors} document.readyState`,
+      expression: `${
+        state.automation === undefined ? "" : Engine.keepConstructors + Engine.keepWindow(false)
+      } document.readyState`,
       returnByValue: true
     }).pipe(
       on,

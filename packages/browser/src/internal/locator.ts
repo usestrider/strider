@@ -1956,6 +1956,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     routed: Runtime.Routed,
     record: Operation.Record,
     events: ReadonlyArray<Adapter.InputEvent>,
+    delivered: () => boolean,
     send: (
       events: ReadonlyArray<Adapter.InputEvent>,
       lands: ReadonlyArray<Target.NavigableId>,
@@ -2065,13 +2066,15 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           }
           if (guards.every((guard) => guard.blocked === null)) yield* send(events, [], false, taken)
           const answers = outcomes ?? (yield* disarm)
-          // A page whose own handler closed it can answer before the browser reports its end. The end settles the fill:
-          // it completes when the text went in, and fails with the page when a handler or a guard stopped the text
-          if (answers.some((guard) => guard.closing === true)) return yield* Runtime.pageEnded(page)
           const blocked = answers.find((guard) => guard.blocked !== null)?.blocked ?? null
-          if (
-            answers.some((guard) => guard.unsafe) || (blocked !== null && answers.some((guard) => guard.accepted))
-          ) {
+          const failed = answers.some((guard) => guard.unsafe) ||
+            (blocked !== null && answers.some((guard) => guard.accepted))
+          // A page whose own handler closed it can answer before the browser reports its end. Once the text went in,
+          // the fill is done; when a handler or a guard stopped it, the page's end settles the fill with TargetGone
+          if (answers.some((guard) => guard.closing === true) && (!delivered() || blocked !== null || failed)) {
+            return yield* Runtime.pageEnded(page)
+          }
+          if (failed) {
             return yield* Effect.fail(this.error(
               operation,
               new Reason.BackendFailure({
@@ -2621,7 +2624,15 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 return () =>
                   record.timeout(record.dispatch._tag === "MayHaveBeenSent" ? Option.some(said) : Option.none())
               },
-              guardFill: (events) => this.guardFill(operation, again.value.routed, record, events, send(again.value))
+              guardFill: (events) =>
+                this.guardFill(
+                  operation,
+                  again.value.routed,
+                  record,
+                  events,
+                  () => input.delivered() === true,
+                  send(again.value)
+                )
             }, record)
             if (done === "done") return { done: again.value.response }
             // The guard stopped the gesture before the page saw it: nothing happened, so check again

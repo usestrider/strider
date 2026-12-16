@@ -1226,10 +1226,11 @@ after reporting that the page closed, and stock WebKit's answer can be read afte
 such a call is delivered when that answer says it went in, never because the page closed: an insertion that a guard or
 the page's `beforeinput` stopped isn't delivered, and an answer that misses its deadline is the action's `Timeout`. A
 call that applies the action in the page without input, as clearing a date field does, is waited for the same way. A
-guarded insertion whose page has begun to close, as its `window.closed` says, is settled by the page's end, since the
-guard can answer first. Delivery is each input call's own: an action of several, as `pressSequentially` is, completes
-only once the last was taken, and fails when its page closes with characters still to send. The actions that complete
-this way are those that send input and return nothing: `click`, `dblclick`, `tap`, `hover`, `dragTo`, `check`,
+guarded insertion that was stopped while its page has begun to close (read from the browser's own `window.closed`
+getter, kept before page scripts run where the engine shares the page's world) is settled by the page's end, since the
+guard can answer first; one whose text already went in completes without waiting for the page to end. Delivery is each
+input call's own: an action of several, as `pressSequentially` is, completes only once the last was taken, and fails
+when its page closes with characters still to send. The actions that complete this way are those that send input and return nothing: `click`, `dblclick`, `tap`, `hover`, `dragTo`, `check`,
 `uncheck`, `fill`, `clear`, `press`, and `pressSequentially`. `selectOption` returns the values it selected, which
 went with the page, so it fails with `TargetGone`. Rejected: failing every action whose page ends while it runs, which
 made a click that closes its own popup fail always on Firefox and now and then on Chromium, though the browser had

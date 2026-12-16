@@ -1579,6 +1579,60 @@ for (
     }).pipe(Effect.scoped))
 }
 
+it.effect("completes a delivered guarded fill without waiting for the page to end when disarm reports closing", () =>
+  Effect.gen(function*() {
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        textInsertion: "editingCommand",
+        realm: () => Effect.succeed("fill-realm" as Target.RealmId),
+        evaluate: Effect.fnUntraced(function*(_realm, call) {
+          const value = (text: string) => ({ _tag: "Value", value: { type: "string", value: text } }) as const
+          if (call.functionDeclaration === Engine.install) return value("installed")
+          const argument = call.arguments[0]
+          assert(argument?._tag === "Value" && argument.value.type === "string")
+          const request = JSON.parse(argument.value.value) as Engine.Request
+          switch (request.op) {
+            case "act":
+              return value(JSON.stringify({
+                _tag: "Ready",
+                element: "body",
+                scrolled: false,
+                point: null,
+                draggable: false,
+                checked: null,
+                fill: request.apply ? "guarded" : null,
+                selected: null
+              }))
+            case "insert":
+              return value(JSON.stringify({ _tag: "Inserted", inserted: true, declined: false }))
+            case "fillDisarm":
+              return value(JSON.stringify({
+                _tag: "FillGuard",
+                blocked: null,
+                unsafe: false,
+                accepted: true,
+                taken: true,
+                closing: true
+              }))
+            case "fillGuard":
+              return value(JSON.stringify({ _tag: "FillGuard", blocked: null, unsafe: false, accepted: false }))
+            default:
+              return assert.fail(request.op)
+          }
+        })
+      })))
+    )
+    yield* Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* page.locator("body").fill("After")
+      assert.strictEqual((yield* page.status)._tag, "Open")
+    })).pipe(Effect.provide(layer))
+  }).pipe(Effect.scoped))
+
 it.effect("rejects a live document whose fill guard engine is missing", () =>
   Effect.gen(function*() {
     const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
