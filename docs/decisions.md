@@ -1227,7 +1227,9 @@ such a call is delivered when that answer says it went in, never because the pag
 the page's `beforeinput` stopped isn't delivered, and an answer that misses its deadline is the action's `Timeout`. A
 call that applies the action in the page without input, as clearing a date field does, is waited for the same way. A
 guarded insertion that was stopped while its page has begun to close (read from the browser's own `window.closed`
-getter, kept before page scripts run where the engine shares the page's world) is settled by the page's end, since the
+getter—where the engine shares the page's world, kept before page scripts run on bootstrapped documents, and on initial
+documents snapshotted after page scripts either verified native or borrowed from a same-origin top window or opener,
+never calling a page-defined getter) is settled by the page's end, since the
 guard can answer first; one whose text already went in completes without waiting for the page to end. Delivery is each
 input call's own: an action of several, as `pressSequentially` is, completes only once the last was taken, and fails
 when its page closes with characters still to send. The actions that complete this way are those that send input and return nothing: `click`, `dblclick`, `tap`, `hover`, `dragTo`, `check`,

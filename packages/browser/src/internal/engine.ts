@@ -884,21 +884,27 @@ export const keepConstructors =
   `Object.defineProperty(globalThis, key, { value: Object.freeze(kept) }) })();`
 
 /**
- * A script that keeps the window's own `closed` and `Event.prototype.defaultPrevented` getters and registers early
- * capture listeners for `beforeinput` and `input`, for an engine that shares the page's world. Run before any script
- * of the page's, so a custom `window.closed` getter or an earlier capture listener that consumes those events cannot
- * hide them from the fill guard. It runs once per window.
+ * A script that keeps the window's `closed` and `Event.prototype.defaultPrevented` getters for an engine that shares
+ * the page's world. On bootstrapped documents (`early: true`, run before page scripts), it also registers early
+ * capture listeners for `beforeinput` and `input` through `EventTarget.prototype.addEventListener` so an earlier page
+ * listener that consumes them cannot hide them from the fill guard. On initial documents snapshotted after page
+ * scripts may have run (`early: false`), it only captures those descriptors with a no-op observer. It runs once per
+ * window.
  */
 export const keepWindow = (early: boolean): string =>
-  `(() => { const key = Symbol.for("@usestrider/browser/window"); if (Object.hasOwn(globalThis, key)) return; ` +
+  `(() => { try { const key = Symbol.for("@usestrider/browser/window"); if (Object.hasOwn(globalThis, key)) return; ` +
   `const closed = Object.getOwnPropertyDescriptor(globalThis, "closed")?.get; ` +
-  `const defaultPrevented = typeof Event === "function" ? Object.getOwnPropertyDescriptor(Event.prototype, "defaultPrevented")?.get : undefined; ` +
-  `let observer = null; ` +
-  `if (typeof globalThis.addEventListener === "function") { ` +
-  `globalThis.addEventListener("beforeinput", (event) => { if (observer !== null && event.isTrusted) observer(true, event) }, true); ` +
-  `globalThis.addEventListener("input", (event) => { if (observer !== null && event.isTrusted) observer(false, event) }, true); ` +
-  `} ` +
-  `Object.defineProperty(globalThis, key, { value: Object.freeze({ early: ${early}, closed, defaultPrevented, observe: (fn) => { observer = fn } }) }) })();`
+  `const defaultPrevented = typeof Event === "function" && Event.prototype != null ? Object.getOwnPropertyDescriptor(Event.prototype, "defaultPrevented")?.get : undefined; ` +
+  (early
+    ? `let observer = null; ` +
+      `const add = typeof EventTarget === "function" && EventTarget.prototype != null ? EventTarget.prototype.addEventListener : undefined; ` +
+      `if (typeof add === "function") { ` +
+      `Reflect.apply(add, globalThis, ["beforeinput", (event) => { if (observer !== null && event.isTrusted) observer(true, event) }, true]); ` +
+      `Reflect.apply(add, globalThis, ["input", (event) => { if (observer !== null && event.isTrusted) observer(false, event) }, true]); ` +
+      `} ` +
+      `Object.defineProperty(globalThis, key, { value: Object.freeze({ early: true, closed, defaultPrevented, observe: (fn) => { observer = fn } }) }) `
+    : `Object.defineProperty(globalThis, key, { value: Object.freeze({ early: false, closed, defaultPrevented, observe: () => {} }) }) `) +
+  `} catch {} })();`
 
 /** The engine. Self-contained: its source is evaluated in the page, with `renderText`'s. */
 export function engine(render: (root: SnapNode) => string) {
@@ -1122,10 +1128,44 @@ export function engine(render: (root: SnapNode) => string) {
     }
     return undefined
   })()
+  const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor
+  const defineProperty = Object.defineProperty
   const eventDefaultPrevented = keptWindow?.defaultPrevented ??
-    Object.getOwnPropertyDescriptor(Event.prototype, "defaultPrevented")?.get
+    getOwnPropertyDescriptor(Event.prototype, "defaultPrevented")?.get
   const defaultPrevented = (event: Event): boolean =>
     eventDefaultPrevented === undefined ? event.defaultPrevented : call(eventDefaultPrevented, event, []) === true
+  const eventType = getOwnPropertyDescriptor(Event.prototype, "type")?.get as (() => string) | undefined
+  const readEventType = (event: Event): string => eventType === undefined ? event.type : call(eventType, event, [])
+  const withStopImmediateObservation = <A>(
+    onEvent: (event: Event, type: "beforeinput" | "input") => void,
+    run: () => A
+  ): A => {
+    const proto = Event.prototype
+    const descriptor = getOwnPropertyDescriptor(proto, "stopImmediatePropagation")
+    const original = descriptor?.value
+    if (descriptor?.configurable !== true || typeof original !== "function") return run()
+    const wrapped = function stopImmediatePropagation(this: unknown, ...args: Array<unknown>) {
+      try {
+        if (this instanceof Event && this.isTrusted) {
+          const type = readEventType(this)
+          if (type === "beforeinput" || type === "input") onEvent(this, type)
+        }
+      } catch {}
+      return call(original, this, args)
+    }
+    defineProperty(proto, "stopImmediatePropagation", {
+      ...descriptor,
+      value: wrapped
+    })
+    try {
+      return run()
+    } finally {
+      const current = getOwnPropertyDescriptor(proto, "stopImmediatePropagation")
+      if (current?.value === wrapped && current.configurable) {
+        defineProperty(proto, "stopImmediatePropagation", descriptor)
+      }
+    }
+  }
   /** Whether the page has begun to close. A frame removed from its page has no top window, and says nothing of it. */
   const pageClosing = (): boolean => {
     const page = window.top
@@ -4328,7 +4368,9 @@ export function engine(render: (root: SnapNode) => string) {
     taken: boolean
     begin: () => void
     check: () => string | null
-    canceled: (text: string, undoBefore: boolean) => boolean
+    noteBefore: (event: Event) => void
+    noteInput: (event: Event) => void
+    canceled: (undoBefore: boolean) => boolean
   } | null = null
   type FillReport = Extract<Response, { _tag: "FillGuard" }>
   let fillWatch: ((report: FillReport) => void) | null = null
@@ -4371,7 +4413,7 @@ export function engine(render: (root: SnapNode) => string) {
       remove: () => {
         if (!ancestor) keptWindow?.observe(null)
         for (const type of types) unlisten(type, handler, true)
-        unlisten("input", took, true)
+        unlisten("input", noteInput, true)
         changes?.disconnect()
       },
       blocked: null as string | null,
@@ -4383,7 +4425,7 @@ export function engine(render: (root: SnapNode) => string) {
       begin: () => {
         current.accepted = true
         current.inserting = true
-        before = null
+        beforeInputs.length = 0
         current.taken = false
       },
       // At an insertion the engine makes itself: an ancestor's focus must still be on the guarded frame, as the
@@ -4393,52 +4435,21 @@ export function engine(render: (root: SnapNode) => string) {
         const active = deepActive()
         return active === element ? null : active === null ? "another document" : describe(active)
       },
+      noteBefore: (event: Event) => {
+        if (!beforeInputs.includes(event)) beforeInputs.push(event)
+      },
+      noteInput: (event: Event) => {
+        if (!beforeCanceled()) took(event)
+      },
       // Whether the editing command's insertion was stopped, once the command has returned
-      canceled: (text: string, undoBefore: boolean): boolean => {
-        if (before !== null) return defaultPrevented(before)
+      canceled: (undoBefore: boolean): boolean => {
+        if (beforeInputs.length > 0) return beforeCanceled()
         if (current.taken) return false
         // An earlier listener stopped `beforeinput` before it got here. WebKit's editing command pushes an undo step
         // iff `beforeinput` was not canceled, regardless of what the text is or what a canceled handler mutated
         if (!undoBefore) return !dom.queryCommandEnabled(document, "undo")
-        return !wrote(text, changes?.takeRecords() ?? [])
+        return true
       }
-    }
-    // Whether WebKit's editing command is what changed the document when an earlier listener consumed both events and
-    // undo was already enabled: after clearing the selection, it writes a non-empty line into an empty text node
-    // (`oldValue === ""`), or, for newline-only text, inserts a `<br>` per line
-    const wrote = (text: string, records: ReadonlyArray<MutationRecord>): boolean => {
-      // The command writes some spaces as no-break ones
-      const spaced = (value: string) => value.replace(/\s/g, " ")
-      const normalized = text.replace(/\r\n?/g, "\n")
-      const lines = normalized.split("\n")
-      const line = lines.find((each) => each !== "")
-      if (line === undefined) {
-        let breaks = 0
-        for (let index = 0; index < records.length; index++) {
-          const record = records[index]!
-          if (record.type === "childList") {
-            for (const node of record.addedNodes) {
-              if (node instanceof Element && dom.localName(node) === "br") breaks++
-            }
-          } else if (record.type === "characterData" && record.oldValue === "") {
-            const next = records.slice(index + 1).find((each) =>
-              each.type === "characterData" && each.target === record.target
-            )
-            const left = next === undefined ? (record.target as CharacterData).data : next.oldValue!
-            if (left === normalized) return true
-          }
-        }
-        return breaks >= lines.length
-      }
-      return records.some((record, index) => {
-        if (record.type !== "characterData" || record.oldValue !== "") return false
-        // What this change left: the node may have changed again since
-        const next = records.slice(index + 1).find((each) =>
-          each.type === "characterData" && each.target === record.target
-        )
-        const left = next === undefined ? (record.target as CharacterData).data : next.oldValue!
-        return spaced(left) === spaced(line)
-      })
     }
     const blocker = (): string | null => {
       // Ancestors should receive no insertion event: correct input reaches the target document instead.
@@ -4473,18 +4484,20 @@ export function engine(render: (root: SnapNode) => string) {
         ? null :
         "the selection left the target"
     }
-    let before: Event | null = null
+    const beforeInputs: Array<Event> = []
+    const beforeCanceled = (): boolean => beforeInputs.some((event) => defaultPrevented(event))
     let changes: MutationObserver | undefined
     const took = (event: Event) => {
       if (!event.isTrusted || current.blocked !== null) return
       current.taken = true
       settleFill()
     }
+    const noteInput = (event: Event) => current.noteInput(event)
     const handler = (event: Event) => {
       if (!event.isTrusted) return
       if (event.type === "keyup" && current.blocked === null) {
         // A key that changed nothing fires no `input`: its release says the browser is done with it
-        if (before === null || !defaultPrevented(before)) took(event)
+        if (!beforeCanceled()) took(event)
         return
       }
       const recipient = event.composedPath()[0]
@@ -4499,7 +4512,7 @@ export function engine(render: (root: SnapNode) => string) {
         current.accepted = true
         if (event.type === "beforeinput") {
           current.inserting = true
-          before ??= event
+          current.noteBefore(event)
         }
         return
       }
@@ -4527,30 +4540,25 @@ export function engine(render: (root: SnapNode) => string) {
     if (current.blocked === null) {
       if (!ancestor && element !== null) {
         keptWindow?.observe((beforeInput, event) => {
-          if (beforeInput) {
-            if (before === null) before = event
-          } else if (before === null || !defaultPrevented(before)) {
-            took(event)
-          }
+          if (beforeInput) current.noteBefore(event)
+          else current.noteInput(event)
         })
         // Where no early capture listener ran before the page's scripts (isolated worlds, or a popup's first document),
-        // observe mutations so `input` is detected while it is the window's current event and WebKit's editing command
-        // can be distinguished from a canceled handler's own mutations
+        // observe mutations solely to detect `input` while it is the window's current event
         if (keptWindow?.early !== true) {
           changes = new MutationObserver(() => {
             const event = currentEvent()
-            if (event?.type === "input") took(event)
+            if (event instanceof Event && readEventType(event) === "input") current.noteInput(event)
           })
           changes.observe(dom.getRootNode(element), {
             subtree: true,
             childList: true,
-            characterData: true,
-            characterDataOldValue: true
+            characterData: true
           })
         }
       }
       for (const type of types) listen(type, handler, true)
-      listen("input", took, true)
+      listen("input", noteInput, true)
     }
     fillGuard = current
     return {
@@ -4596,11 +4604,19 @@ export function engine(render: (root: SnapNode) => string) {
     }
     if (guard !== null) guard.begin()
     const undoBefore = guard !== null && !beforeInput && dom.queryCommandEnabled(document, "undo")
-    const inserted = dom.execCommand(document, "insertText", false, text)
+    const inserted = guard !== null && !beforeInput && keptWindow?.early !== true
+      ? withStopImmediateObservation(
+        (event, type) => {
+          if (type === "beforeinput") guard.noteBefore(event)
+          else guard.noteInput(event)
+        },
+        () => dom.execCommand(document, "insertText", false, text)
+      )
+      : dom.execCommand(document, "insertText", false, text)
     // WebKit's command dispatches `beforeinput` itself, where the guard or the page may stop the text, and answers true
     // all the same
     const stopped = guard !== null &&
-      (guard.blocked !== null || (inserted && !beforeInput && guard.canceled(text, undoBefore)))
+      (guard.blocked !== null || (inserted && !beforeInput && guard.canceled(undoBefore)))
     return { _tag: "Inserted", inserted: inserted && !stopped, declined: stopped }
   }
 
