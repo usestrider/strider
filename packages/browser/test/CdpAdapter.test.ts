@@ -131,6 +131,212 @@ describe("CDP undecided pause recovery", () => {
         assert.strictEqual(openedBeforeAnotherEvent, 1)
       })
     ).pipe(Effect.scoped))
+
+  it.effect("flushes Fetch.continueRequest on worker integrity loss after the route is removed", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const facts: Array<Adapter.Fact> = []
+        const commands: Array<Sent> = []
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            commands.push(command)
+            yield* browser.receive({
+              id: command.id,
+              sessionId: command.sessionId,
+              result: command.method === "Browser.getVersion"
+                ? {
+                  protocolVersion: "1.3",
+                  product: "Chrome/155.0.8059.79",
+                  revision: "test",
+                  userAgent: "HeadlessChrome",
+                  jsVersion: "test"
+                }
+                : command.method === "Target.getBrowserContexts"
+                ? { browserContextIds: [], defaultBrowserContextId: "default" }
+                : {}
+            })
+          }
+        }).pipe(Effect.forkScoped)
+        const adapter = yield* CdpAdapter.connect(browser.transport, {
+          ownership: "launched",
+          sink: (fact) =>
+            Effect.sync(() => {
+              facts.push(fact)
+            })
+        })
+        const routeScope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(routeScope, Exit.void))
+        yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+          _tag: "Intercept",
+          patterns: ["*"],
+          phases: ["request"]
+        }).pipe(Scope.provide(routeScope))
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "SW",
+            targetInfo: {
+              targetId: "worker",
+              type: "service_worker",
+              title: "",
+              url: "https://worker.test/sw.js",
+              attached: true,
+              browserContextId: "default"
+            },
+            waitingForDebugger: true
+          }
+        })
+        yield* drain
+        yield* browser.receive({
+          sessionId: "SW",
+          method: "Fetch.requestPaused",
+          params: {
+            requestId: "F1",
+            networkId: "R1",
+            frameId: "T1",
+            resourceType: "Fetch",
+            request: {
+              url: "https://worker.test/favicon.ico",
+              method: "GET",
+              headers: {},
+              initialPriority: "High",
+              referrerPolicy: "strict-origin-when-cross-origin"
+            }
+          }
+        })
+        yield* drain
+        assert.strictEqual(facts.filter((fact) => fact._tag === "ObligationOpened").length, 0)
+        assert.isFalse(
+          commands.some((command) =>
+            command.sessionId === "SW" && command.method === "Fetch.continueRequest" &&
+            command.params?.requestId === "F1"
+          )
+        )
+        yield* Scope.close(routeScope, Exit.void)
+        yield* drain
+        // Schema-decode failure enters the same integrity-loss hook as dropped queued events.
+        yield* browser.receive({ sessionId: "SW", method: "Network.requestWillBeSent", params: {} })
+        yield* drain
+        assert.strictEqual(facts.filter((fact) => fact._tag === "ObligationOpened").length, 0)
+        assert.isTrue(
+          commands.some((command) =>
+            command.sessionId === "SW" && command.method === "Fetch.continueRequest" &&
+            command.params?.requestId === "F1"
+          )
+        )
+      })
+    ).pipe(Effect.scoped))
+
+  it.effect("publishes a parent-held route when its dedicated worker loses events without another browser event", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const facts: Array<Adapter.Fact> = []
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            yield* browser.receive({
+              id: command.id,
+              sessionId: command.sessionId,
+              result: command.method === "Browser.getVersion"
+                ? {
+                  protocolVersion: "1.3",
+                  product: "Chrome/155.0.8059.79",
+                  revision: "test",
+                  userAgent: "HeadlessChrome",
+                  jsVersion: "test"
+                }
+                : command.method === "Target.getBrowserContexts"
+                ? { browserContextIds: [], defaultBrowserContextId: "default" }
+                : command.method === "Page.getFrameTree"
+                ? {
+                  frameTree: {
+                    frame: {
+                      id: "T1",
+                      loaderId: "L1",
+                      url: "https://page.test/",
+                      domainAndRegistry: "page.test",
+                      securityOrigin: "https://page.test",
+                      mimeType: "text/html"
+                    }
+                  }
+                }
+                : {}
+            })
+          }
+        }).pipe(Effect.forkScoped)
+        const adapter = yield* CdpAdapter.connect(browser.transport, {
+          ownership: "launched",
+          sink: (fact) =>
+            Effect.sync(() => {
+              facts.push(fact)
+            })
+        })
+        yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+          _tag: "Intercept",
+          patterns: ["*"],
+          phases: ["request"]
+        })
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "P1",
+            targetInfo: {
+              targetId: "T1",
+              type: "page",
+              title: "",
+              url: "https://page.test/",
+              attached: true,
+              browserContextId: "default"
+            },
+            waitingForDebugger: false
+          }
+        })
+        yield* drain
+        yield* browser.receive({
+          sessionId: "P1",
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "W1",
+            targetInfo: {
+              targetId: "worker-1",
+              type: "worker",
+              title: "",
+              url: "https://page.test/worker.js",
+              attached: true,
+              parentFrameId: "T1"
+            },
+            waitingForDebugger: true
+          }
+        })
+        yield* drain
+        yield* browser.receive({
+          sessionId: "P1",
+          method: "Fetch.requestPaused",
+          params: {
+            requestId: "F1",
+            networkId: "R1",
+            frameId: "T1",
+            resourceType: "Fetch",
+            request: {
+              url: "https://page.test/favicon.ico",
+              method: "GET",
+              headers: {},
+              initialPriority: "High",
+              referrerPolicy: "strict-origin-when-cross-origin"
+            }
+          }
+        })
+        yield* drain
+        assert.strictEqual(facts.filter((fact) => fact._tag === "ObligationOpened").length, 0)
+        // Schema-decode failure enters the same integrity-loss hook as dropped queued events.
+        yield* browser.receive({ sessionId: "W1", method: "Network.requestWillBeSent", params: {} })
+        yield* drain
+        assert.strictEqual(facts.filter((fact) => fact._tag === "ObligationOpened").length, 1)
+      })
+    ).pipe(Effect.scoped))
 })
 
 describe("CDP paused worker initialization", () => {
