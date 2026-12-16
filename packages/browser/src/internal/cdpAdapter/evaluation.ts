@@ -770,7 +770,9 @@ export const releaseHandles = (state: State, list: ReadonlyArray<Adapter.HandleI
 /**
  * A round trip on the frame's session: `Runtime.getIsolateId` changes nothing, and once its reply is in, the
  * worker folds every event received before it, on any session of the connection, and waits for any held facts to
- * reach the model.
+ * reach the model. Because `settled` has error type `never`, inside an operation `boundedAdapter.ts` interrupts the
+ * delivery wait at the active operation's deadline (`ProtocolClient.CommandDeadline`); outside an operation, the wait
+ * runs under `Protocol.CommandTimeout` and ignores expiry so it still returns cleanly.
  */
 export const settled = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId) {
   const frame = yield* Effect.option(frameById(state, id))
