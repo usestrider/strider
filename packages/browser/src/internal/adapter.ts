@@ -1072,8 +1072,9 @@ export type AdapterErrorReason =
   | { readonly _tag: "Protocol"; readonly error: Protocol.ProtocolError }
 
 /**
- * An adapter operation's failure. `unsent` marks an input write that failed before any of its input was written,
- * so there is nothing of it to release.
+ * An adapter operation's failure. `unsent` marks an operation that failed before reaching the page, such as an input
+ * write before any input was written or an evaluation targeting a realm already replaced before execution, so there is
+ * nothing of it to release and a handle-free retry cannot duplicate side effects.
  */
 export class AdapterError extends Data.TaggedError("AdapterError")<{
   readonly reason: AdapterErrorReason
@@ -1101,7 +1102,7 @@ export class AdapterError extends Data.TaggedError("AdapterError")<{
   }
 }
 
-/** The error, marked as an input write's failure before any of its input was written. */
+/** The error, marked as a failure before the operation reached the page. */
 export const unsent = (error: AdapterError): AdapterError => new AdapterError({ reason: error.reason, unsent: true })
 
 /**

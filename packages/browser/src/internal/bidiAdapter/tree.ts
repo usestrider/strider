@@ -183,11 +183,17 @@ export const displaceRealm = (state: State, realm: RealmEntry): boolean => {
     if (state.realmAliases.get(alias) === realm) state.realmAliases.delete(alias)
   }
   realm.aliases.clear()
+  const ids = new Set<L1Target.RealmId>([realm.id, ...realm.aliasIds])
+  for (const id of realm.aliasIds) {
+    if (state.regainedIds.get(id) === realm) state.regainedIds.delete(id)
+  }
+  realm.aliasIds.clear()
   realm.regainedLogDedupe.clear()
   const workers = new Set(realm.workers)
   const displaced: DisplacedRealm = {
     bidi: realm.bidi,
     bidis,
+    ids,
     document,
     origin: realm.origin,
     main,
@@ -220,6 +226,10 @@ export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.Cl
       if (state.realmAliases.get(alias) === realm) state.realmAliases.delete(alias)
     }
     realm.aliases.clear()
+    for (const id of realm.aliasIds) {
+      if (state.regainedIds.get(id) === realm) state.regainedIds.delete(id)
+    }
+    realm.aliasIds.clear()
     realm.owner?.workers.delete(realm)
     realm.displacedOwner?.workers.delete(realm)
     realm.displacedOwner = undefined
@@ -407,6 +417,10 @@ export const commit = (
     // Without replacement evidence Firefox can reuse the initial about:blank's realms (probe 2).
     const replacement = navigable.pendingRealms.some((realm) => !realm.ended) || displacedMain
     for (const realm of old.realms) {
+      for (const id of realm.aliasIds) {
+        if (state.regainedIds.get(id) === realm) state.regainedIds.delete(id)
+      }
+      realm.aliasIds.clear()
       if (realm.ended || replacement) continue
       document.realms.add(realm)
       if (realm.world._tag === "Main") document.hadMainRealm = true
@@ -481,19 +495,31 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
     main.aliases.add(bidi)
     state.realmAliases.set(bidi, main)
   }
+  const recordRegainedId = (id: L1Target.RealmId) => {
+    if (id === main.id) return
+    main.aliasIds.add(id)
+    state.regainedIds.set(id, main)
+  }
   for (const old of Array.from(document.realms)) {
     const aliases = [old.bidi, ...old.aliases]
     for (const alias of old.aliases) {
       if (state.realmAliases.get(alias) === old) state.realmAliases.delete(alias)
     }
     old.aliases.clear()
+    const aliasIds = [old.id, ...old.aliasIds]
+    for (const id of old.aliasIds) {
+      if (state.regainedIds.get(id) === old) state.regainedIds.delete(id)
+    }
+    old.aliasIds.clear()
     for (const worker of old.workers) {
       worker.owner = main
       main.workers.add(worker)
     }
     old.workers.clear()
+    if (old !== main) old.regainedBy = main
     removeRealm(state, old, new L1Target.RealmDestroyed({}))
     for (const alias of aliases) recordAlias(alias)
+    for (const id of aliasIds) recordRegainedId(id)
   }
   for (const displaced of Array.from(document.displaced)) {
     for (const bidi of displaced.bidis) {
@@ -507,6 +533,7 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
     }
     displaced.workers.clear()
     for (const bidi of displaced.bidis) recordAlias(bidi)
+    for (const id of displaced.ids) recordRegainedId(id)
   }
   document.displacedMain = false
   // Reconcile facts held while these replacement realms were pending for the same window against a snapshot of both

@@ -128,6 +128,7 @@ const withPage = Effect.fnUntraced(function*(
     id: state.ids.realm(),
     bidi: "R1" as Script.Realm,
     aliases: new Set(),
+    aliasIds: new Set(),
     navigable: page,
     world: { _tag: "Main" },
     origin: "null",
@@ -2084,6 +2085,444 @@ describe("BidiAdapter state", () => {
         consoles: [{ realm: Option.some(third.id), frame: Option.none() }],
         exceptions: [Option.some(third.id)]
       })
+    }))
+
+  it.effect(
+    "keeps in-flight evaluations on R1 and sandbox S1 alive across chained regainWindow until NoSuchFrame marks them unsent",
+    () =>
+      Effect.gen(function*() {
+        const sentMain = yield* Deferred.make<void>()
+        const sentSandbox = yield* Deferred.make<void>()
+        const replyMain = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+        const replySandbox = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+        const root = {
+          key: undefined,
+          send: (command: Protocol.Command<string, unknown, unknown>) => {
+            if (command.method !== "script.callFunction") return Effect.succeed({})
+            const target = (command.params as { target: { realm: string } }).target.realm
+            if (target === "R1") {
+              return Deferred.succeed(sentMain, undefined).pipe(Effect.andThen(Deferred.await(replyMain)))
+            }
+            if (target === "S1") {
+              return Deferred.succeed(sentSandbox, undefined).pipe(Effect.andThen(Deferred.await(replySandbox)))
+            }
+            return Effect.succeed({ type: "success", realm: target, result: { type: "undefined" } })
+          },
+          drainObserved: Effect.void
+        } as unknown as ProtocolClient.Session
+        const { page, realm, state } = yield* withPage({}, {}, root)
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        event("script.realmCreated", {
+          realm: "S1",
+          context: page.bidi,
+          type: "window",
+          origin: "null",
+          sandbox: WorldNames.wire(state.worlds, "__strider_isolated__")
+        })
+        const sandbox = state.realms.get("S1")!
+        const call: Adapter.EvaluationCall = {
+          functionDeclaration: "() => 1",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }
+        const mainFiber = yield* Effect.forkChild(Evaluation.evaluate(state, realm.id, call), {
+          startImmediately: true
+        })
+        const sandboxFiber = yield* Effect.forkChild(Evaluation.evaluate(state, sandbox.id, call), {
+          startImmediately: true
+        })
+        yield* Deferred.await(sentMain)
+        yield* Deferred.await(sentSandbox)
+
+        // First recovery: R1/S1 -> R2
+        const dl1 = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+        event("browsingContext.navigationStarted", dl1)
+        event("browsingContext.downloadWillBegin", { ...dl1, download: "D1", suggestedFilename: "f1.txt" })
+        event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+        assert.isUndefined(mainFiber.pollUnsafe(), "R1 call must wait for wire reply across R1 -> R2")
+        assert.isUndefined(sandboxFiber.pollUnsafe(), "S1 call must wait for wire reply across S1 -> R2")
+
+        // Chained second recovery: R2 -> R3
+        const dl2 = { context: page.bidi, navigation: "dl-2", url: "http://example.test/f2", timestamp: 2 }
+        event("browsingContext.navigationStarted", dl2)
+        event("browsingContext.downloadWillBegin", { ...dl2, download: "D2", suggestedFilename: "f2.txt" })
+        event("script.realmCreated", { realm: "R3", context: page.bidi, type: "window", origin: "null" })
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+        assert.isUndefined(mainFiber.pollUnsafe(), "R1 call must stay alive across chained R2 -> R3")
+        assert.isUndefined(sandboxFiber.pollUnsafe(), "S1 call must stay alive across chained R2 -> R3")
+
+        const missing = (id: string) =>
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({
+              method: "script.callFunction",
+              reason: "NoSuchFrame",
+              code: "no such frame",
+              description: `Realm with id ${id} not found`
+            })
+          })
+        yield* Deferred.fail(replyMain, missing("R1"))
+        yield* Deferred.fail(replySandbox, missing("S1"))
+        const mainError = yield* Fiber.join(mainFiber).pipe(Effect.flip)
+        const sandboxError = yield* Fiber.join(sandboxFiber).pipe(Effect.flip)
+        for (const [error, id] of [[mainError, realm.id], [sandboxError, sandbox.id]] as const) {
+          assert.strictEqual(error.reason._tag, "Gone")
+          if (error.reason._tag === "Gone") {
+            assert.deepStrictEqual(error.reason.target, { _tag: "Realm", id })
+            assert.strictEqual(error.reason.reason._tag, "RealmDestroyed")
+          }
+          assert.strictEqual(error.unsent, true)
+        }
+      })
+  )
+
+  it.effect("marks post-regainWindow evaluate lookups on retired realm ids as unsent without sending a command", () =>
+    Effect.gen(function*() {
+      const { commands, page, realm, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      event("script.realmCreated", {
+        realm: "S1",
+        context: page.bidi,
+        type: "window",
+        origin: "null",
+        sandbox: WorldNames.wire(state.worlds, "__strider_isolated__")
+      })
+      const sandbox = state.realms.get("S1")!
+      const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+      event("browsingContext.navigationStarted", dl)
+      event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+      event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+      yield* state.buffer.flush
+      const before = commands.length
+      const call: Adapter.EvaluationCall = {
+        functionDeclaration: "() => 1",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }
+      for (const id of [realm.id, sandbox.id]) {
+        const error = yield* Evaluation.evaluate(state, id, call).pipe(Effect.flip)
+        assert.strictEqual(error.reason._tag, "Gone")
+        if (error.reason._tag === "Gone") {
+          assert.deepStrictEqual(error.reason.target, { _tag: "Realm", id })
+          assert.strictEqual(error.reason.reason._tag, "RealmDestroyed")
+        }
+        assert.strictEqual(error.unsent, true)
+      }
+      assert.strictEqual(commands.length, before, "realmOf miss must not send script.callFunction")
+    }))
+
+  it.effect("lets already-running evaluations on R1 and S1 resolve with a primitive after regainWindow", () =>
+    Effect.gen(function*() {
+      const sentMain = yield* Deferred.make<void>()
+      const sentSandbox = yield* Deferred.make<void>()
+      const replyMain = yield* Deferred.make<Script.EvaluateResult>()
+      const replySandbox = yield* Deferred.make<Script.EvaluateResult>()
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          if (command.method !== "script.callFunction") return Effect.succeed({})
+          const target = (command.params as { target: { realm: string } }).target.realm
+          if (target === "R1") {
+            return Deferred.succeed(sentMain, undefined).pipe(Effect.andThen(Deferred.await(replyMain)))
+          }
+          if (target === "S1") {
+            return Deferred.succeed(sentSandbox, undefined).pipe(Effect.andThen(Deferred.await(replySandbox)))
+          }
+          return Effect.succeed({ type: "success", realm: target, result: { type: "undefined" } })
+        },
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { page, realm, state } = yield* withPage({}, {}, root)
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      event("script.realmCreated", {
+        realm: "S1",
+        context: page.bidi,
+        type: "window",
+        origin: "null",
+        sandbox: WorldNames.wire(state.worlds, "__strider_isolated__")
+      })
+      const sandbox = state.realms.get("S1")!
+      const call: Adapter.EvaluationCall = {
+        functionDeclaration: "() => new Promise(() => {})",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }
+      const mainFiber = yield* Effect.forkChild(Evaluation.evaluate(state, realm.id, call), {
+        startImmediately: true
+      })
+      const sandboxFiber = yield* Effect.forkChild(Evaluation.evaluate(state, sandbox.id, call), {
+        startImmediately: true
+      })
+      yield* Deferred.await(sentMain)
+      yield* Deferred.await(sentSandbox)
+
+      const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+      event("browsingContext.navigationStarted", dl)
+      event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+      event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+
+      yield* Deferred.succeed(replyMain, {
+        type: "success",
+        realm: "R1" as Script.Realm,
+        result: { type: "number", value: 42 }
+      })
+      yield* Deferred.succeed(replySandbox, {
+        type: "success",
+        realm: "S1" as Script.Realm,
+        result: { type: "string", value: "alive" }
+      })
+      assert.deepStrictEqual(yield* Fiber.join(mainFiber), {
+        _tag: "Value",
+        value: { type: "number", value: 42 }
+      })
+      assert.deepStrictEqual(yield* Fiber.join(sandboxFiber), {
+        _tag: "Value",
+        value: { type: "string", value: "alive" }
+      })
+    }))
+
+  it.effect("wakes a pending R1 evaluation immediately with PageClosed (not unsent) when recovered R2 closes", () =>
+    Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          command.method === "script.callFunction"
+            ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
+            : Effect.succeed({}),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { page, realm, state } = yield* withPage({}, {}, root)
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const fiber = yield* Effect.forkChild(
+        Evaluation.evaluate(state, realm.id, {
+          functionDeclaration: "() => new Promise(() => {})",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }),
+        { startImmediately: true }
+      )
+      yield* Deferred.await(sent)
+
+      const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+      event("browsingContext.navigationStarted", dl)
+      event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+      event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      assert.isUndefined(fiber.pollUnsafe())
+
+      Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
+      yield* state.buffer.flush
+      const error = yield* Fiber.join(fiber).pipe(Effect.flip)
+      assert.strictEqual(error.reason._tag, "Gone")
+      if (error.reason._tag === "Gone") {
+        assert.deepStrictEqual(error.reason.target, { _tag: "Realm", id: realm.id })
+        assert.strictEqual(error.reason.reason._tag, "PageClosed")
+      }
+      assert.isUndefined(error.unsent)
+    }))
+
+  it.effect("never marks DiscardedBrowsingContextError or settle-phase NoSuchFrame rejections as unsent", () =>
+    Effect.gen(function*() {
+      // (a) Initial callFunction rejected with DiscardedBrowsingContextError after regainWindow
+      const sentDiscarded = yield* Deferred.make<void>()
+      const replyDiscarded = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+      const rootA = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          command.method === "script.callFunction"
+            ? Deferred.succeed(sentDiscarded, undefined).pipe(Effect.andThen(Deferred.await(replyDiscarded)))
+            : Effect.succeed({}),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const worldA = yield* withPage({}, {}, rootA)
+      const handlersA = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const eventA = (method: string, params: unknown) => handlersA.apply(method, params, { state: worldA.state })
+      const fiberA = yield* Effect.forkChild(
+        Evaluation.evaluate(worldA.state, worldA.realm.id, {
+          functionDeclaration: "() => window.close()",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }),
+        { startImmediately: true }
+      )
+      yield* Deferred.await(sentDiscarded)
+      const dlA = { context: worldA.page.bidi, navigation: "dl-a", url: "http://example.test/f1", timestamp: 1 }
+      eventA("browsingContext.navigationStarted", dlA)
+      eventA("browsingContext.downloadWillBegin", { ...dlA, download: "D1", suggestedFilename: "f1.txt" })
+      eventA("script.realmCreated", { realm: "R2", context: worldA.page.bidi, type: "window", origin: "null" })
+      yield* worldA.state.buffer.flush
+      yield* Deferred.fail(
+        replyDiscarded,
+        new Protocol.ProtocolError({
+          reason: new Protocol.Rejected({
+            method: "script.callFunction",
+            reason: "NoSuchFrame",
+            code: "no such frame",
+            description: "DiscardedBrowsingContextError: BrowsingContext does no longer exist"
+          })
+        })
+      )
+      const errorA = yield* Fiber.join(fiberA).pipe(Effect.flip)
+      assert.strictEqual(errorA.reason._tag, "Gone")
+      assert.isUndefined(errorA.unsent)
+
+      // (b) settle-phase NoSuchFrame after the initial call already returned an object handle on R1
+      let calls = 0
+      let triggerRegain: (() => void) | undefined
+      const rootB = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          if (command.method !== "script.callFunction") return Effect.succeed({})
+          calls++
+          if (calls === 1) {
+            return Effect.succeed({
+              type: "success",
+              realm: "R1",
+              result: { type: "object", handle: "H1" }
+            })
+          }
+          // Second call is `settle`: simulate regainWindow folding during drainObserved on NoSuchFrame
+          return Effect.fail(
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: "script.callFunction",
+                reason: "NoSuchFrame",
+                code: "no such frame",
+                description: "Realm with id R1 not found"
+              })
+            })
+          )
+        },
+        drainObserved: Effect.sync(() => {
+          triggerRegain?.()
+        })
+      } as unknown as ProtocolClient.Session
+      const worldB = yield* withPage({}, {}, rootB)
+      const handlersB = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const eventB = (method: string, params: unknown) => handlersB.apply(method, params, { state: worldB.state })
+      triggerRegain = () => {
+        const dlB = { context: worldB.page.bidi, navigation: "dl-b", url: "http://example.test/f2", timestamp: 1 }
+        eventB("browsingContext.navigationStarted", dlB)
+        eventB("browsingContext.downloadWillBegin", { ...dlB, download: "D2", suggestedFilename: "f2.txt" })
+        eventB("script.realmCreated", { realm: "R2", context: worldB.page.bidi, type: "window", origin: "null" })
+      }
+      const errorB = yield* Evaluation.evaluate(worldB.state, worldB.realm.id, {
+        functionDeclaration: "() => ({ a: 1 })",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }).pipe(Effect.flip)
+      assert.strictEqual(calls, 2)
+      assert.strictEqual(errorB.reason._tag, "Gone")
+      assert.isUndefined(errorB.unsent, "settle failure must never be marked unsent")
+    }))
+
+  it.effect("cleans up state.regainedIds on removeRealm, displaceRealm, commit, and removeNavigable", () =>
+    Effect.gen(function*() {
+      const setupRecovered = Effect.fnUntraced(function*() {
+        const world = yield* withPage({}, noSuchFrameCall)
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state: world.state })
+        event("script.realmCreated", {
+          realm: "S1",
+          context: world.page.bidi,
+          type: "window",
+          origin: "null",
+          sandbox: WorldNames.wire(world.state.worlds, "__strider_isolated__")
+        })
+        const s1 = world.state.realms.get("S1")!
+        const dl = { context: world.page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+        event("browsingContext.navigationStarted", dl)
+        event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+        event("script.realmCreated", { realm: "R2", context: world.page.bidi, type: "window", origin: "null" })
+        yield* world.state.buffer.flush
+        const r2 = world.state.realms.get("R2")!
+        assert.strictEqual(world.state.regainedIds.get(world.realm.id), r2)
+        assert.strictEqual(world.state.regainedIds.get(s1.id), r2)
+        return { ...world, event, s1, r2 }
+      })
+
+      // 1. removeRealm clears state.regainedIds and aliasIds
+      const a = yield* setupRecovered()
+      Tree.removeRealm(a.state, a.r2, new Target.RealmDestroyed({}))
+      assert.strictEqual(a.state.regainedIds.size, 0)
+      assert.strictEqual(a.r2.aliasIds.size, 0)
+      assert.isUndefined((yield* State.realmOf(a.state, a.realm.id).pipe(Effect.flip)).unsent)
+
+      // 2. displaceRealm clears state.regainedIds while displaced and carries ids onto R3 if recovered
+      const b = yield* setupRecovered()
+      b.event("browsingContext.navigationStarted", {
+        context: b.page.bidi,
+        navigation: "nav-204",
+        url: "http://example.test/204",
+        timestamp: 2
+      })
+      b.event("script.realmCreated", { realm: "R3", context: b.page.bidi, type: "window", origin: "null" })
+      assert.isTrue(Tree.displaceRealm(b.state, b.r2))
+      assert.strictEqual(b.state.regainedIds.size, 0)
+      assert.strictEqual(b.r2.aliasIds.size, 0)
+      assert.isUndefined((yield* State.realmOf(b.state, b.realm.id).pipe(Effect.flip)).unsent)
+      Tree.endNavigation(b.state, b.state.navigations.get("nav-204")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* b.state.buffer.flush
+      const r3 = b.state.realms.get("R3")!
+      assert.strictEqual(b.state.regainedIds.get(b.realm.id), r3)
+      assert.strictEqual(b.state.regainedIds.get(b.s1.id), r3)
+      assert.strictEqual(b.state.regainedIds.get(b.r2.id), r3)
+
+      // 3. commit clears state.regainedIds even when R2 is still awaiting delayed realmDestroyed or reused
+      for (const withPendingReplacement of [true, false]) {
+        const c = yield* setupRecovered()
+        c.event("browsingContext.navigationStarted", {
+          context: c.page.bidi,
+          navigation: "nav-next",
+          url: "about:blank",
+          timestamp: 2
+        })
+        if (withPendingReplacement) {
+          c.event("script.realmCreated", { realm: "R3", context: c.page.bidi, type: "window", origin: "null" })
+        }
+        c.event("browsingContext.navigationCommitted", {
+          context: c.page.bidi,
+          navigation: "nav-next",
+          url: "about:blank",
+          timestamp: 3
+        })
+        yield* c.state.buffer.flush
+        assert.strictEqual(c.state.regainedIds.size, 0)
+        assert.strictEqual(c.r2.aliasIds.size, 0)
+        assert.isUndefined((yield* State.realmOf(c.state, c.realm.id).pipe(Effect.flip)).unsent)
+      }
+
+      // 4. removeNavigable clears state.regainedIds
+      const d = yield* setupRecovered()
+      Tree.removeNavigable(d.state, d.page, new Target.PageClosed({ by: "command" }), "test")
+      assert.strictEqual(d.state.regainedIds.size, 0)
+      assert.strictEqual(d.r2.aliasIds.size, 0)
     }))
 
   it.effect("keeps all held logs and preserves frame on a real navigation commit even when the old document had workers", () =>
@@ -6484,6 +6923,7 @@ describe("BidiAdapter state", () => {
         id: state.ids.realm(),
         bidi: "R2" as Script.Realm,
         aliases: new Set(),
+        aliasIds: new Set(),
         navigable: page,
         world: { _tag: "Main" },
         origin: "null",
@@ -7716,6 +8156,7 @@ it.effect("retires a Firefox missing realm without a handler error and reclaims 
       id: state.ids.realm(),
       bidi: "R2" as Script.Realm,
       aliases: new Set(),
+      aliasIds: new Set(),
       held: [],
       workers: new Set(),
       heldRegain: new Map(),

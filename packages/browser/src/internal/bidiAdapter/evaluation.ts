@@ -303,6 +303,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           id: state.ids.realm(),
           bidi: params.realm,
           aliases: new Set(),
+          aliasIds: new Set(),
           navigable,
           world: sandbox === undefined ? { _tag: "Main" } : { _tag: "Isolated", name: sandbox },
           origin: params.origin,
@@ -348,6 +349,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         id: state.ids.realm(),
         bidi: params.realm,
         aliases: new Set(),
+        aliasIds: new Set(),
         navigable: undefined,
         owner,
         displacedOwner,
@@ -578,6 +580,15 @@ const settle = `(() => {
   }).settle
 })()`
 
+/** Follows `regainedBy` replacements to the live recovered main realm for the same window, if any. */
+const currentRegained = (realm: RealmEntry): RealmEntry => {
+  let current = realm
+  while (current.regainedBy !== undefined && current.regainedBy !== current) {
+    current = current.regainedBy
+  }
+  return current
+}
+
 export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.RealmId, call: Adapter.EvaluationCall) {
   const realm = yield* realmOf(state, id)
   const keep = call.result === "handle"
@@ -598,12 +609,16 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
     state.buffer.start(Operation.detached(state.send(Script.disown({ handles, target: { realm: target } }))))
   // Firefox may never answer an awaited promise in a destroyed realm. End the call
   // through the model lifecycle; interrupting send preserves protocol late-reply cleanup.
+  // For an initial call, wait on `currentRegained(realm).ended` so already-running promises survive `regainWindow`
+  // and calls rejected before execution wait for Firefox's `no such frame` reply; `settle` keeps waiting on
+  // `realm.ended` and is never marked `unsent` because the caller's function has already run.
   const send = (
     functionDeclaration: string,
     args: ReadonlyArray<Script.LocalValue>,
     owned: boolean,
     depth: number,
-    receiver?: Script.LocalValue
+    receiver: Script.LocalValue | undefined,
+    initial: boolean
   ) =>
     state.send(Script.callFunction({
       functionDeclaration,
@@ -632,12 +647,35 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
             })
           )
           : Effect.void).pipe(
-            Effect.andThen(Effect.suspend(() => Effect.fail(Kit.realmFailure(realm, closingOf(state, realm))(error))))
+            Effect.andThen(Effect.suspend(() => {
+              const live = currentRegained(realm)
+              const failure = live !== realm && live.ended
+                ? Kit.gone(
+                  { _tag: "Realm", id: realm.id },
+                  live.endedWith ?? closingOf(state, live)() ?? new L1Target.RealmDestroyed({})
+                )
+                : Kit.realmFailure(realm, closingOf(state, live))(error)
+              const unexecuted = initial &&
+                error.reason._tag === "Rejected" &&
+                error.reason.reason === "NoSuchFrame" &&
+                !error.reason.description.includes("DiscardedBrowsingContext") &&
+                realm.regainedBy !== undefined &&
+                !live.ended
+              return Effect.fail(unexecuted ? Adapter.unsent(failure) : failure)
+            }))
           )
       }),
       Effect.raceFirst(
-        state.buffer.waitFor(() => realm.ended ? true : undefined).pipe(
-          Effect.flatMap(() => Effect.fail(Kit.realmGone(realm, closingOf(state, realm))))
+        state.buffer.waitFor(() => (initial ? currentRegained(realm) : realm).ended ? true : undefined).pipe(
+          Effect.flatMap(() => {
+            const live = initial ? currentRegained(realm) : realm
+            return Effect.fail(
+              Kit.gone(
+                { _tag: "Realm", id: realm.id },
+                live.endedWith ?? closingOf(state, live)() ?? new L1Target.RealmDestroyed({})
+              )
+            )
+          })
         )
       )
     )
@@ -696,12 +734,12 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
   })
   const depth = keep ? 0 : valueDepth
   if (!call.awaitPromise) {
-    const reply = yield* send(call.functionDeclaration, args, keep, depth)
+    const reply = yield* send(call.functionDeclaration, args, keep, depth, undefined, true)
     return resultOf(reply, keep, depth, keep ? yield* stackOf(reply) : Option.none())
   }
   // Firefox has awaited a native promise. What it returned may still be a thenable, which only an object or a
   // function can be: that is read through a handle, and settled by a second call.
-  const reply = yield* send(call.functionDeclaration, args, true, 0)
+  const reply = yield* send(call.functionDeclaration, args, true, 0, undefined, true)
   const first = reply.type === "success" ? reply.result : undefined
   if (
     first === undefined || first.type === "symbol" || !("handle" in first) || first.handle === undefined
@@ -712,7 +750,7 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
   // The second call's reply is owned for the Error it may hold; a value's handle goes with the first's, in one command
   const handles = [handle]
   return yield* Effect.gen(function*() {
-    const settled = yield* send(settle, [], true, depth, { handle })
+    const settled = yield* send(settle, [], true, depth, { handle }, false)
     if (settled.type === "success") {
       if (!keep && "handle" in settled.result && settled.result.handle !== undefined) {
         handles.push(settled.result.handle)

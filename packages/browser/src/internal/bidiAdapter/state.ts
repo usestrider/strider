@@ -22,7 +22,7 @@ import type * as PageNavigation from "../../PageNavigation.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import type * as UserContext from "../../UserContext.ts"
-import type * as Adapter from "../adapter.ts"
+import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
@@ -143,6 +143,8 @@ export interface DisplacedRealm {
   readonly bidi: Script.Realm
   /** This realm's own BiDi id plus any prior aliases it carried, indexed in `state.displacedRealms`. */
   readonly bidis: Set<Script.Realm>
+  /** This realm's own L1 id plus any prior retired L1 ids it carried, handed to `state.regainedIds` on recovery. */
+  readonly ids: Set<L1Target.RealmId>
   readonly document: DocumentEntry
   readonly origin: string
   /** Whether the displaced realm was its document's main-world realm. */
@@ -198,6 +200,10 @@ export interface RealmEntry extends Kit.RealmNode {
   readonly bidi: Script.Realm
   /** Prior BiDi realm ids of the same window retired by `regainWindow`, which Firefox still names as worker owners. */
   readonly aliases: Set<Script.Realm>
+  /** Prior L1 realm ids of the same window retired by `regainWindow`, indexed in `state.regainedIds` while live. */
+  readonly aliasIds: Set<L1Target.RealmId>
+  /** The recovered main realm that replaced this realm via `regainWindow`, if any. */
+  regainedBy?: RealmEntry | undefined
   readonly navigable: NavigableEntry | undefined
   /** A dedicated worker's owner, which it ends with: the realm that started it, or its window's under a new id. */
   owner?: RealmEntry | undefined
@@ -405,6 +411,8 @@ export interface State extends Kit.Ending {
   readonly realmsById: Map<L1Target.RealmId, RealmEntry>
   /** Retired BiDi realm ids aliased onto their recovered live window realm (`regainWindow`), cleared when it ends. */
   readonly realmAliases: Map<Script.Realm, RealmEntry>
+  /** Retired L1 realm ids whose window was recovered by `regainWindow`, mapped to their live replacement realm. */
+  readonly regainedIds: Map<L1Target.RealmId, RealmEntry>
   /** Realms displaced on `NoSuchFrame` during an in-flight navigation, indexed by BiDi realm id and any prior aliases. */
   readonly displacedRealms: Map<Script.Realm, DisplacedRealm>
   /** The page of each dedicated worker, from its owner. */
@@ -519,6 +527,7 @@ export const make = (options: {
     realms: new Map(),
     realmsById: new Map(),
     realmAliases: new Map(),
+    regainedIds: new Map(),
     displacedRealms: new Map(),
     workerPages: new Map(),
     realmEnds: new Set(),
@@ -688,7 +697,11 @@ export const realmOf = (state: State, id: L1Target.RealmId): Effect.Effect<Realm
     state.ids,
     state.realmsById,
     id,
-    () => Kit.gone({ _tag: "Realm", id }, new L1Target.RealmDestroyed({})),
+    () => {
+      const error = Kit.gone({ _tag: "Realm", id }, new L1Target.RealmDestroyed({}))
+      const recovered = state.regainedIds.get(id)
+      return recovered !== undefined && !recovered.ended ? Adapter.unsent(error) : error
+    },
     (realm) => !realm.ended
   )
 

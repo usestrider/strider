@@ -296,6 +296,38 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      it.effect(
+        "evaluates immediately after a link-click download from a setContent page",
+        () =>
+          Effect.gen(function*() {
+            if (yield* refused("downloads", (page) => Download.next(page))) return
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.setContent(
+                `<a href="${origin}/download">Export</a><script>window.__marker = "alive"</script>`
+              )
+              const pending = yield* Download.next(page)
+              yield* page.getByText("Export").click()
+              const download = yield* pending
+              assert.strictEqual(
+                yield* page.evaluate(() => document.querySelector("a")?.textContent),
+                "Export"
+              )
+              assert.strictEqual(
+                yield* page.evaluateInMainWorld(() => (globalThis as { __marker?: string }).__marker),
+                "alive"
+              )
+              const handle = yield* page.evaluateHandleInMainWorld(() => ({
+                marker: (globalThis as { __marker?: string }).__marker
+              }))
+              assert.strictEqual(yield* handle.evaluate((value) => value.marker), "alive")
+              yield* download.finished
+            }))
+          }),
+        timeout
+      )
+
       // A page opened to load an attachment downloads it instead: the download is the opener's, where the link was
       // clicked or the script ran. A popup that loaded a page of its own keeps the downloads it starts.
       it.effect(
