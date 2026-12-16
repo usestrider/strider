@@ -291,7 +291,14 @@ const toAdapter = (
         // Several cookies in one record, a line each, which the adapters send as separate headers
         const cookies = web.headers.getSetCookie()
         if (cookies.length > 0) headers["set-cookie"] = cookies.join("\n")
-        return { _tag: "Fulfill", status, statusText, headers, body: yield* bytesOf(web) }
+        const body = yield* bytesOf(web)
+        // No browser sizes a fulfilled body itself, and Effect sizes only its text and byte array bodies
+        if (body.length > 0 && headers["content-length"] === undefined) {
+          headers["content-length"] = String(body.length)
+        }
+        // A HEAD response keeps the length of the body it stands for, but never sends it
+        const head = paused.request.method === "HEAD"
+        return { _tag: "Fulfill", status, statusText, headers, body: head ? new Uint8Array() : body }
       }
       case "Abort":
         return { _tag: "Fail", error: data.reason }
