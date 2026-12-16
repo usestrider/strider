@@ -698,8 +698,10 @@ export const realmOf = (state: State, id: L1Target.RealmId): Effect.Effect<Realm
     state.realmsById,
     id,
     () => {
-      const error = Kit.gone({ _tag: "Realm", id }, new L1Target.RealmDestroyed({}))
       const recovered = state.regainedIds.get(id)
+      const closing = recovered === undefined ? undefined : closingOf(state, recovered)()
+      if (closing !== undefined) return Kit.gone({ _tag: "Realm", id }, closing)
+      const error = Kit.gone({ _tag: "Realm", id }, new L1Target.RealmDestroyed({}))
       return recovered !== undefined && !recovered.ended ? Adapter.unsent(error) : error
     },
     (realm) => !realm.ended

@@ -648,19 +648,24 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
           )
           : Effect.void).pipe(
             Effect.andThen(Effect.suspend(() => {
-              const live = currentRegained(realm)
-              const failure = live !== realm && live.ended
+              const live = initial ? currentRegained(realm) : realm
+              const closing = closingOf(state, live)()
+              const failure = live.ended
                 ? Kit.gone(
                   { _tag: "Realm", id: realm.id },
-                  live.endedWith ?? closingOf(state, live)() ?? new L1Target.RealmDestroyed({})
+                  live.endedWith ?? closing ?? new L1Target.RealmDestroyed({})
                 )
-                : Kit.realmFailure(realm, closingOf(state, live))(error)
+                : missing || error.reason._tag === "SessionEnded" ||
+                    (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchObject")
+                ? Kit.gone({ _tag: "Realm", id: realm.id }, closing ?? new L1Target.RealmDestroyed({}))
+                : Kit.protocolError(error)
               const unexecuted = initial &&
                 error.reason._tag === "Rejected" &&
                 error.reason.reason === "NoSuchFrame" &&
                 !error.reason.description.includes("DiscardedBrowsingContext") &&
-                realm.regainedBy !== undefined &&
-                !live.ended
+                state.regainedIds.get(realm.id) === live &&
+                !live.ended &&
+                closing === undefined
               return Effect.fail(unexecuted ? Adapter.unsent(failure) : failure)
             }))
           )

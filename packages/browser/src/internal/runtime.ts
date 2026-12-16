@@ -384,10 +384,16 @@ const callInDocument = Effect.fnUntraced(function*(
     Effect.catch((error: Adapter.AdapterError | Deadline.Timeout) => {
       if (isMoved(error)) {
         onGone?.()
+        const unsent = !Deadline.isTimeout(error) && error.unsent === true
         return Cache.invalidate(runtime.engineRealms, document).pipe(
           Effect.andThen(
-            replay || !sent
-              ? Effect.succeed(Option.none<Adapter.RemoteResult>())
+            replay || !sent || unsent
+              ? !replay && sent && unsent
+                ? Effect.flatMap(Operation.current, (record) => {
+                  if (Option.isSome(record)) record.value.markNotSent()
+                  return Effect.succeed(Option.none<Adapter.RemoteResult>())
+                })
+                : Effect.succeed(Option.none<Adapter.RemoteResult>())
               : Effect.fail(fromAdapter(error, id, runtime.backend))
           )
         )
