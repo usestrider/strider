@@ -1663,8 +1663,24 @@ describe("CDP CORS preflight attribution", () => {
     frameId: undefined,
     response: { ...landedAs().response, url: `${origin}/data`, status: 204, statusText: "No Content" }
   }
+  const fetchAnswered = {
+    ...landedAs(),
+    requestId: "R1",
+    response: { ...landedAs().response, url: `${origin}/data`, status: 200, statusText: "OK" }
+  }
+  const preflightReceivedHeaders = {
+    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Headers": "x-probe"
+  }
   const preflightSent = (facts: ReadonlyArray<Adapter.Fact>) =>
     facts.flatMap((fact) => fact._tag === "RequestSent" && fact.request.method === "OPTIONS" ? [fact.request] : [])
+  const hopTags = (facts: ReadonlyArray<Adapter.Fact>, hop: Request.HopId) =>
+    facts.flatMap((fact) => {
+      if (fact._tag === "RequestSent" && fact.request.hop === hop) return [fact._tag]
+      if (fact._tag === "ResponseReceived" && fact.response.hop === hop) return [fact._tag]
+      if (fact._tag === "RequestFinished" && fact.hop === hop) return [fact._tag]
+      return []
+    })
 
   for (const paused of [false, true]) {
     it.effect(`gives a page's preflight the frame of the fetch it precedes${paused ? ", a route's pause first" : ""}`, () =>
@@ -1906,6 +1922,112 @@ describe("CDP CORS preflight attribution", () => {
       const response = facts.find((fact) => fact._tag === "ResponseReceived" && fact.response.hop === request.hop)
       assert(response !== undefined && response._tag === "ResponseReceived")
       assert.strictEqual(response.response.status, 204)
+    }).pipe(Effect.scoped))
+
+  it.effect("attributes a preflight whose request and response arrive after its fetch finishes and retires", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target, received: 0 }
+      // Chromium can deliver preflight ExtraInfo early and finish the renderer's fetch before the network service
+      // reports the preflight's requestWillBeSent, responseReceived, and loadingFinished.
+      handlers.apply("Network.requestWillBeSent", fetch, event)
+      handlers.apply(
+        "Network.requestWillBeSentExtraInfo",
+        { ...sentAs({ "Access-Control-Request-Headers": "x-probe" }), requestId: "P1" },
+        event
+      )
+      handlers.apply(
+        "Network.responseReceivedExtraInfo",
+        { ...received(204, preflightReceivedHeaders), requestId: "P1" },
+        event
+      )
+      handlers.apply("Network.responseReceived", fetchAnswered, event)
+      handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 1, encodedDataLength: 2 }, event)
+      handlers.apply("Network.requestWillBeSentExtraInfo", sentAs({ "x-probe": "1" }), event)
+      handlers.apply("Network.responseReceivedExtraInfo", received(200, { "Content-Type": "application/json" }), event)
+      yield* state.buffer.flush
+      const fetchEntry = state.requests.get(State.requestKey(target, "R1"))
+      assert.isDefined(fetchEntry, "the retired fetch stays in the bounded index")
+      assert.isTrue(Deferred.isDoneUnsafe(fetchEntry.finished))
+      assert.deepStrictEqual(hopTags(facts, fetchEntry.hop), ["RequestSent", "ResponseReceived", "RequestFinished"])
+      assert.lengthOf(preflightSent(facts), 0, "no preflight has been reported yet")
+      assert.strictEqual(state.earlyHeaders.size, 1, "preflight ExtraInfo waits in earlyHeaders")
+
+      handlers.apply("Network.requestWillBeSent", preflight, event)
+      handlers.apply("Network.responseReceived", answered, event)
+      handlers.apply("Network.loadingFinished", { requestId: "P1", timestamp: 2, encodedDataLength: 0 }, event)
+      yield* state.buffer.flush
+      const requests = preflightSent(facts)
+      assert.lengthOf(requests, 1, "the late preflight is published once")
+      const request = requests[0]!
+      assert.deepStrictEqual(request.initiator, {
+        _tag: "Document",
+        navigable: page.id,
+        navigation: Option.none()
+      })
+      assert.deepStrictEqual(request.cause, Option.some<Request.Cause>({ _tag: "Preflight" }))
+      const response = facts.find((fact) => fact._tag === "ResponseReceived" && fact.response.hop === request.hop)
+      assert(response !== undefined && response._tag === "ResponseReceived", "its response is reported")
+      assert.strictEqual(response.response.status, 204)
+      assert.strictEqual(response.response.headers["access-control-allow-origin"], origin)
+      assert.strictEqual(response.response.headers["access-control-allow-headers"], "x-probe")
+      assert.deepStrictEqual(hopTags(facts, request.hop), ["RequestSent", "ResponseReceived", "RequestFinished"])
+      assert.strictEqual(state.earlyHeaders.size, 0, "earlyHeaders is drained")
+      assert.strictEqual(state.awaitingInitiator.size, 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("publishes a preflight's response and finish when they arrive after its fetch completes", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target, received: 0 }
+      // Chromium can report the preflight's requestWillBeSent and ExtraInfo early, finish the fetch, and only
+      // deliver the preflight's responseReceived and loadingFinished afterward.
+      handlers.apply("Network.requestWillBeSent", fetch, event)
+      handlers.apply("Network.requestWillBeSent", preflight, event)
+      handlers.apply(
+        "Network.requestWillBeSentExtraInfo",
+        { ...sentAs({ "Access-Control-Request-Headers": "x-probe" }), requestId: "P1" },
+        event
+      )
+      handlers.apply(
+        "Network.responseReceivedExtraInfo",
+        { ...received(204, preflightReceivedHeaders), requestId: "P1" },
+        event
+      )
+      handlers.apply("Network.requestWillBeSentExtraInfo", sentAs({ "x-probe": "1" }), event)
+      handlers.apply("Network.responseReceivedExtraInfo", received(200, { "Content-Type": "application/json" }), event)
+      handlers.apply("Network.responseReceived", fetchAnswered, event)
+      handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 1, encodedDataLength: 2 }, event)
+      yield* state.buffer.flush
+      const fetchEntry = state.requests.get(State.requestKey(target, "R1"))
+      assert.isDefined(fetchEntry)
+      assert.deepStrictEqual(hopTags(facts, fetchEntry.hop), ["RequestSent", "ResponseReceived", "RequestFinished"])
+      const [request] = preflightSent(facts)
+      assert.isDefined(request, "the preflight request is already attributed")
+      assert.deepStrictEqual(request.initiator, {
+        _tag: "Document",
+        navigable: page.id,
+        navigation: Option.none()
+      })
+      assert.deepStrictEqual(request.cause, Option.some<Request.Cause>({ _tag: "Preflight" }))
+      assert.isUndefined(
+        facts.find((fact) => fact._tag === "ResponseReceived" && fact.response.hop === request.hop),
+        "the preflight response has not arrived yet"
+      )
+
+      handlers.apply("Network.responseReceived", answered, event)
+      handlers.apply("Network.loadingFinished", { requestId: "P1", timestamp: 2, encodedDataLength: 0 }, event)
+      yield* state.buffer.flush
+      const response = facts.find((fact) => fact._tag === "ResponseReceived" && fact.response.hop === request.hop)
+      assert(response !== undefined && response._tag === "ResponseReceived", "its late response is reported")
+      assert.strictEqual(response.response.status, 204)
+      assert.strictEqual(response.response.headers["access-control-allow-origin"], origin)
+      assert.strictEqual(response.response.headers["access-control-allow-headers"], "x-probe")
+      assert.deepStrictEqual(hopTags(facts, request.hop), ["RequestSent", "ResponseReceived", "RequestFinished"])
+      assert.strictEqual(state.earlyHeaders.size, 0)
+      assert.strictEqual(state.awaitingInitiator.size, 0)
     }).pipe(Effect.scoped))
 })
 
