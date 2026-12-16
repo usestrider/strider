@@ -141,7 +141,8 @@ once, in full, the first time a feature needs it.
 
 **A target's initialization gate never waits on another target.** A paused popup blocks its opener: `window.open`
 doesn't return until the popup resumes, and the opener's commands get no reply. Waiting on an opener, or on any other
-target, deadlocks until a timeout. Targets Strider doesn't control that attach paused are resumed at once.
+target, deadlocks until a timeout. Targets Strider doesn't control that attach paused wait on no setup commands or other
+targets; on CDP, they resume via `Synced.after` as soon as their empty initial sync unholds the session.
 
 **Paused CDP pages write their declarations before resume without waiting for renderer replies.** A page in a new
 browsing context group may need its first response before Chromium creates the renderer. Its initial sync therefore
