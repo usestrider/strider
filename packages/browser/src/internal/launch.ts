@@ -599,9 +599,10 @@ export const waiting = (what: string): Effect.Effect<void> =>
   })
 
 /**
- * Runs `self`, a launch, as the operation `record` until its deadline. A launch whose browser exited before then,
- * still collecting its stderr when the deadline passes, fails with that exit, its stderr as collected by then; any
- * other fails with the operation's `Timeout`, its hint naming the wait it stopped in.
+ * Runs `self`, a launch, as the operation `record` until its deadline. If the launch noted a known failure through
+ * `decide` before the deadline passes — such as a browser exit still collecting its stderr, or an ownership or access
+ * refusal while waiting for exit — it fails with that failure instead; any other fails with the operation's `Timeout`,
+ * its hint naming the wait it stopped in.
  */
 export const bound = <A, E, R>(
   record: Operation.Record,

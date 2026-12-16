@@ -224,7 +224,6 @@ describe("DevToolsActivePort", () => {
   })
 })
 
-/** A scoped process-platform stub for fake launchers; no production override or public bypass. */
 /** A launch's failure outside any operation, which is never a deadline's `Timeout`. */
 const launchError = <E>(error: E): Exclude<E, Deadline.Timeout> => {
   assert(!Deadline.isTimeout(error), "a launch outside any operation ended with a deadline's Timeout")
@@ -237,6 +236,7 @@ const flipLaunch = <A, E, R>(self: Effect.Effect<A, E, R>) => Effect.map(Effect.
 /** `Exit.findErrorOption` for a launch outside any operation. */
 const launchErrorOf = <A, E>(exit: Exit.Exit<A, E>) => Option.map(Exit.findErrorOption(exit), launchError)
 
+/** A scoped process-platform stub for fake launchers; no production override or public bypass. */
 const onPlatform = (platform: NodeJS.Platform) => <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.acquireUseRelease(
     Effect.sync(() => {
