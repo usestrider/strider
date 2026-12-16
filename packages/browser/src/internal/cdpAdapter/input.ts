@@ -506,6 +506,7 @@ export const dispatchInput = Effect.fnUntraced(
     // session, as a release whose handler closes the page does. Chromium never replies to such a command, so the
     // write is the evidence it was delivered
     let lastWritten = false
+    let terminal = false
     const write = <M extends string, P>(
       command: Protocol.Command<M, P, void>,
       session: ProtocolClient.Session,
@@ -515,7 +516,13 @@ export const dispatchInput = Effect.fnUntraced(
         ? session.sendOrdered([command], () => {
           lastWritten = true
         }).pipe(
-          Effect.catchIf((error) => lastWritten && error.reason._tag === "SessionEnded", () => Effect.void),
+          Effect.catchIf(
+            (error) => lastWritten && error.reason._tag === "SessionEnded",
+            () =>
+              Effect.sync(() => {
+                terminal = true
+              })
+          ),
           protocol(session)
         )
         : protocol(session)(Protocol.on(command, session))
@@ -539,7 +546,13 @@ export const dispatchInput = Effect.fnUntraced(
       const release = sent.target.session.sendOrdered([mouseCommand(click[2], sent)], () => {
         releaseWritten = true
       }).pipe(
-        Effect.catchIf((error) => releaseWritten && error.reason._tag === "SessionEnded", () => Effect.void),
+        Effect.catchIf(
+          (error) => releaseWritten && error.reason._tag === "SessionEnded",
+          () =>
+            Effect.sync(() => {
+              terminal = true
+            })
+        ),
         protocol(sent.target.session)
       )
       yield* Effect.gen(function*() {
@@ -573,7 +586,9 @@ export const dispatchInput = Effect.fnUntraced(
           })
         )
       )
-      yield* waitInputDelivered(state, "Input.dispatchMouseEvent", events)
+      if (!terminal && !page.ended) {
+        yield* waitInputDelivered(state, "Input.dispatchMouseEvent", events)
+      }
       return
     }
     let written = false
@@ -752,7 +767,7 @@ export const dispatchInput = Effect.fnUntraced(
           break
       }
     }
-    if (events.length > 0) {
+    if (events.length > 0 && !terminal && !page.ended) {
       yield* waitInputDelivered(state, "Input.dispatchInput", events)
     }
   }
