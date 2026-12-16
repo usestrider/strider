@@ -483,6 +483,103 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
         timeout
       )
 
+      it.effect(
+        "fails a guarded fill when an editor updates its existing text after canceling beforeinput and closes its popup",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture((origin) =>
+              opener(
+                "Open",
+                fixtureUrl(
+                  origin,
+                  `<body>Before<script>
+                  document.designMode = "on"
+                  window.addEventListener("input", () => { opener.document.title = "text inserted" })
+                  window.addEventListener("beforeinput", (event) => {
+                    opener.document.title = "insertion canceled"
+                    event.preventDefault()
+                    event.stopImmediatePropagation()
+                    document.body.firstChild.appendData("After")
+                    getSelection().collapseToEnd()
+                    window.close()
+                  }, true)
+                </script></body>`
+                )
+              )
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              const popup = yield* openPopup(page)
+              const result = yield* popup.locator("body").fill("After").pipe(Effect.result)
+              const reason = yield* popup.closed
+              assert.deepInclude(reason, { _tag: "PageClosed", by: "script" })
+              yield* page.pipe(Expect.toHaveTitle("insertion canceled"))
+              assert.strictEqual(result._tag, "Failure")
+              if (result._tag === "Failure") {
+                assert(Target.isTargetGone(result.failure))
+                assert.deepStrictEqual(result.failure.target, { _tag: "Page", id: popup.id })
+                assert.deepStrictEqual(result.failure.reason, reason)
+              }
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "completes a guarded fill of a newline whose listeners consume its events and close its popup",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture((origin) =>
+              opener(
+                "Open",
+                fixtureUrl(
+                  origin,
+                  `<body>Before<script>
+                  document.designMode = "on"
+                  window.addEventListener("beforeinput", (event) => event.stopImmediatePropagation(), true)
+                  window.addEventListener("input", (event) => {
+                    event.stopImmediatePropagation()
+                    opener.document.title = document.body.innerText.includes("Before") ? "original text" : "newline inserted"
+                    getSelection().collapse(document.body, 0)
+                    window.close()
+                  }, true)
+                </script></body>`
+                )
+              )
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              const popup = yield* openPopup(page)
+              const result = yield* popup.locator("body").fill("\n").pipe(Effect.result)
+              assert.deepInclude(yield* popup.closed, { _tag: "PageClosed", by: "script" })
+              yield* page.pipe(Expect.toHaveTitle("newline inserted"))
+              assert.strictEqual(result._tag, "Success")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("completes a guarded fill on an open page with a custom closed getter", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<body>Before<script>
+            document.designMode = "on"
+            Object.defineProperty(window, "closed", { configurable: true, get: () => true })
+            window.oninput = () => { document.title = document.body.innerText }
+            </script></body>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const result = yield* page.locator("body").fill("After").pipe(Deadline.within("2 seconds"), Effect.result)
+            assert.strictEqual((yield* page.status)._tag, "Open")
+            yield* page.pipe(Expect.toHaveTitle("After"))
+            assert.strictEqual(result._tag, "Success", String(result))
+          }))
+        }), timeout)
+
       it.effect("completes a date clear whose input closes its popup", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture((origin) =>
