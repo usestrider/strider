@@ -1298,6 +1298,16 @@ export interface AdapterConnection {
    * browser sent before its reply has been folded into the model. A navigable already gone needs no command.
    */
   readonly settled: (navigable: Target.NavigableId) => Effect.Effect<void>
+  /**
+   * Calls a function in a realm. `Gone` when the realm had ended, in which case nothing is sent, or when it ends
+   * under the call. An answer to a call by value stands though its page closed before the adapter read it, whichever
+   * the browser sent first (Firefox reports the realm's end before the answer), so a call that closed its own page
+   * succeeds where the browser answers it. A call whose answer misses the command's deadline fails with that
+   * `NoReply`, its page closed or not, since nothing said whether it ran. A call that returns a handle ends with its
+   * realm, and so does a call whose realm a navigation ended. On stock WebKit, an answer still to come is waited for
+   * only when a script closed the page, and a value that holds nodes, which go with the realm and take more commands
+   * in it to read, ends with the realm however the page closed.
+   */
   readonly evaluate: (realm: Target.RealmId, call: EvaluationCall) => Effect.Effect<RemoteResult, AdapterError>
   /**
    * Releases handles: a group given whole in one command (CDP's and WebKit's `Runtime.releaseObjectGroup`), the

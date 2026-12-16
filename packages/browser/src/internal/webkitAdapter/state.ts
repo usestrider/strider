@@ -149,8 +149,12 @@ export interface RealmEntry extends Kit.RealmNode {
 
 /** Why a realm's page is closing, once a close command or its context's removal closes it. */
 export const closingOf = (state: State, realm: RealmEntry) => (): L1Target.CloseReason | undefined =>
-  realm.target.page.closing ??
-    (realm.target.page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
+  closingReason(state, realm.target.page)
+
+/** Why a page is closing, as far as the adapter knows: by command, with its context, or with the browser. */
+export const closingReason = (state: State, page: PageEntry): L1Target.CloseReason | undefined =>
+  page.closing ??
+    (page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
 
 export interface NavigationEntry extends Kit.NavigationNode {
   readonly frame: FrameEntry
