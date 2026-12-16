@@ -626,6 +626,68 @@ describe("BidiAdapter state", () => {
       }))
   }
 
+  for (const outcome of ["a fragment navigation", "a 204 response"] as const) {
+    it.effect(`keeps the window and its worker when a download listener starts a goto ending in ${outcome}`, () =>
+      Effect.gen(function*() {
+        const sent = yield* Deferred.make<void>()
+        const { document, page, realm, state } = yield* withPage({
+          "browsingContext.navigate": Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
+        }, {
+          "script.callFunction": () =>
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: "script.callFunction",
+                reason: "NoSuchFrame",
+                code: "no such frame",
+                description: "Realm with id R1 not found"
+              })
+            })
+        })
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        startWorker(handlers, state, "worker", realm.bidi)
+        const worker = state.realms.get("worker")!
+        const first = { context: page.bidi, navigation: "N1", url: "http://127.0.0.1/download", timestamp: 1 }
+        event("browsingContext.navigationStarted", first)
+        event("browsingContext.downloadWillBegin", { ...first, download: "D1", suggestedFilename: "file.txt" })
+
+        // A Download.next listener starts a second goto before the adapter folds the window's new realm.
+        const url = outcome === "a fragment navigation" ? "about:blank#second" : "http://127.0.0.1/204"
+        const second = yield* Navigation.navigate(state, page.id, url, {
+          referrer: Option.none(),
+          referrerPolicy: Option.none()
+        }).pipe(Effect.forkChild)
+        yield* Deferred.await(sent)
+        event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+        const navigation = { context: page.bidi, navigation: "N2", url, timestamp: 2 }
+        if (outcome === "a fragment navigation") {
+          event("browsingContext.fragmentNavigated", navigation)
+        } else {
+          event("browsingContext.navigationStarted", navigation)
+          yield* Evaluation.evaluate(state, realm.id, {
+            functionDeclaration: "() => document.URL",
+            arguments: [],
+            awaitPromise: true,
+            result: "value",
+            userActivation: false
+          }).pipe(Effect.flip)
+          Tree.endNavigation(state, state.navigations.get("N2")!, {
+            _tag: "NoContent",
+            status: 204,
+            response: Option.none()
+          }, "bidi:network.fetchError")
+        }
+        yield* Fiber.join(second)
+        assert.isFalse(worker.ended, "the window kept its dedicated worker")
+        assert.strictEqual(
+          yield* Evaluation.realm(state, document.id, { _tag: "Main" }),
+          state.realms.get("same-window")!.id
+        )
+        event("script.realmDestroyed", { realm: "same-window" })
+        assert.isTrue(worker.ended)
+      }))
+  }
+
   it.effect("folds a window's new realm before a call to the old one, rejected after it, ends that", () =>
     Effect.gen(function*() {
       let fold = () => {}
@@ -682,6 +744,31 @@ describe("BidiAdapter state", () => {
       yield* state.buffer.flush
       assert.isFalse(realm.ended)
       assert.strictEqual(page.pendingRealms[0], state.realms.get("next"))
+    }))
+
+  it.effect("ends the old window's worker when a reply-bound navigation commits before its start was seen", () =>
+    Effect.gen(function*() {
+      const url = "data:text/html,next"
+      const { page, realm, state } = yield* withPage({ "browsingContext.navigate": { navigation: "N1", url } })
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      startWorker(handlers, state, "worker", realm.bidi)
+      const worker = state.realms.get("worker")!
+      yield* Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+      // The command has replied with the navigation's id. Neither document's opaque origin identifies its window.
+      handlers.apply("script.realmCreated", {
+        realm: "destination",
+        context: page.bidi,
+        type: "window",
+        origin: "null"
+      }, { state })
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "N1",
+        url,
+        timestamp: 1
+      }, { state })
+      handlers.apply("script.realmDestroyed", { realm: realm.bidi }, { state })
+      assert.isTrue(worker.ended, "the old document's worker cannot belong to the destination")
     }))
 
   it.effect("holds another origin's main realm for the next document", () =>
