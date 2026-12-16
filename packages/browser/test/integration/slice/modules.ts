@@ -2086,6 +2086,38 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         timeout
       )
 
+      // On Firefox, the download gives a page still in its initial about:blank a new realm for the same window
+      it.effect("keeps a page's dedicated worker when goto becomes a download", () =>
+        Effect.gen(function*() {
+          if (yield* refused("downloads", (page) => Download.next(page))) return
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.setContent("<p>written in place</p>")
+            const started = yield* BrowserWorker.next(page)
+            yield* page.evaluateInMainWorld(() => {
+              const source = new Blob(["onmessage = (event) => postMessage(event.data + 1)"])
+              Object.assign(window, { worker: new Worker(URL.createObjectURL(source)) })
+            })
+            const worker = yield* started
+            const ask = (value: number) =>
+              page.evaluateInMainWorld((value) =>
+                new Promise<number>((resolve) => {
+                  const { worker } = window as unknown as { readonly worker: Worker }
+                  worker.onmessage = (event) => resolve(event.data)
+                  worker.postMessage(value)
+                }), value)
+            assert.strictEqual(yield* ask(1), 2)
+            const navigation = yield* page.goto(`${origin}/download`, { accept: ["download"] })
+            assert.strictEqual(navigation._tag, "BecameDownload")
+            assert.strictEqual(yield* ask(2), 3)
+            assert.deepStrictEqual(yield* page.workers, [worker])
+            yield* page.goto(fixtureUrl(origin, "<p>next</p>"))
+            assert.isEmpty(yield* page.workers)
+            yield* worker.closed
+          }))
+        }), timeout)
+
       it.effect("keeps the new document's worker through same-document navigation", () =>
         Effect.gen(function*() {
           const served = yield* site

@@ -132,7 +132,8 @@ const withPage = Effect.fnUntraced(function*(
     origin: "null",
     ended: false,
     pending: false,
-    held: []
+    held: [],
+    workers: new Set()
   }
   state.realms.set(realm.bidi, realm)
   state.realmsById.set(realm.id, realm)
@@ -576,6 +577,93 @@ describe("BidiAdapter state", () => {
       assert.isFalse(worker.ended, "the download left the worker running")
       handlers.apply("script.realmDestroyed", { realm: "same-window" }, { state })
       assert.isTrue(worker.ended, "the worker ends with the surviving window")
+    }))
+
+  for (const outcome of ["a download", "no content"] as const) {
+    it.effect(`takes a window's new realm that came during a navigation that ended as ${outcome}`, () =>
+      Effect.gen(function*() {
+        const { document, page, realm, state } = yield* withPage()
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        startWorker(handlers, state, "worker", realm.bidi)
+        const worker = state.realms.get("worker")!
+        const start = (navigation: string, url: string, timestamp: number) => {
+          const params = { context: page.bidi, navigation, url, timestamp }
+          handlers.apply("browsingContext.navigationStarted", params, { state })
+          return params
+        }
+        const download = (params: ReturnType<typeof start>) =>
+          handlers.apply("browsingContext.downloadWillBegin", {
+            ...params,
+            download: params.navigation,
+            suggestedFilename: "file.txt"
+          }, { state })
+        download(start("N1", "http://127.0.0.1/download", 1))
+        const second = start("N2", "http://127.0.0.1/second", 2)
+        handlers.apply("script.realmCreated", {
+          realm: "same-window",
+          context: page.bidi,
+          type: "window",
+          origin: "null"
+        }, { state })
+        const next = state.realms.get("same-window")!
+        assert.isTrue(next.pending, "the second navigation could commit the realm's document")
+        if (outcome === "a download") download(second)
+        else {
+          Tree.endNavigation(
+            state,
+            state.navigations.get("N2")!,
+            { _tag: "NoContent", status: 204, response: Option.none() },
+            "test"
+          )
+        }
+        assert.isEmpty(page.pendingRealms)
+        assert.deepStrictEqual([...document.realms], [next])
+        assert.isTrue(realm.ended)
+        assert.isFalse(worker.ended)
+        assert.strictEqual(worker.owner, next)
+        handlers.apply("script.realmDestroyed", { realm: "same-window" }, { state })
+        assert.isTrue(worker.ended)
+      }))
+  }
+
+  it.effect("folds a window's new realm before a call to the old one, rejected after it, ends that", () =>
+    Effect.gen(function*() {
+      let fold = () => {}
+      const root = {
+        key: undefined,
+        send: () =>
+          Effect.fail(
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: "script.callFunction",
+                reason: "NoSuchFrame",
+                code: "no such frame",
+                description: "Realm with id R1 not found"
+              })
+            })
+          ),
+        drainObserved: Effect.sync(() => fold())
+      } as unknown as ProtocolClient.Session
+      const { document, page, realm, state } = yield* withPage({}, {}, root)
+      const handlers = Evaluation.register(Kit.handlers<State.Event>())
+      startWorker(handlers, state, "worker", realm.bidi)
+      fold = () =>
+        handlers.apply("script.realmCreated", {
+          realm: "same-window",
+          context: page.bidi,
+          type: "window",
+          origin: "null"
+        }, { state })
+      yield* Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "() => document.URL",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }).pipe(Effect.flip)
+      assert.isTrue(realm.ended)
+      assert.deepStrictEqual([...document.realms], [state.realms.get("same-window")!])
+      assert.isFalse(state.realms.get("worker")!.ended)
     }))
 
   it.effect("holds a main realm for the next document while a navigation is in flight", () =>
@@ -4444,7 +4532,8 @@ describe("BidiAdapter state", () => {
         origin: "null",
         ended: false,
         pending: true,
-        held: []
+        held: [],
+        workers: new Set()
       }
       state.realms.set(pending.bidi, pending)
       state.realmsById.set(pending.id, pending)
@@ -5659,10 +5748,17 @@ it.effect("retires a Firefox missing realm without a handler error and reclaims 
           }
           if (params.functionDeclaration.includes("\"reason\":\"constructor admission\"")) rejected++
           return Effect.succeed({ type: "success", realm: params.target.realm, result: { type: "undefined" } })
-        })
+        }),
+      drainObserved: Effect.void
     } as unknown as ProtocolClient.Session
     const { state, realm, facts } = yield* withPage({}, {}, root)
-    const replacement: State.RealmEntry = { ...realm, id: state.ids.realm(), bidi: "R2" as Script.Realm, held: [] }
+    const replacement: State.RealmEntry = {
+      ...realm,
+      id: state.ids.realm(),
+      bidi: "R2" as Script.Realm,
+      held: [],
+      workers: new Set()
+    }
     state.realms.set(replacement.bidi, replacement)
     state.realmsById.set(replacement.id, replacement)
     yield* webSocketHarness(
