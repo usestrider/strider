@@ -1462,6 +1462,61 @@ describe("ProtocolClient", () => {
       assert.isTrue(applied)
     }))
 
+  it.effect("resolves a pre-existing settled waiter even if post-sync work starts a follow-up sync", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const first = yield* Deferred.make<void>()
+      const followUp = yield* Deferred.make<void>()
+      const followUpStarted = yield* Deferred.make<void>()
+      const afterSettled = yield* Deferred.make<void>()
+      let followUpApplied = false
+      let control!: ProtocolClient.FoldControl
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+        fold: (value) => {
+          control = value
+          return { events: new Map(), apply: () => Effect.void, lost: () => Effect.void, ended: () => Effect.void }
+        }
+      })
+      const session = yield* attach(browser, client, "S1")
+      control.sync(
+        session,
+        Deferred.await(first).pipe(
+          Effect.as({
+            through: 0,
+            apply: Effect.void,
+            after: Effect.gen(function*() {
+              control.sync(
+                session,
+                Deferred.await(followUp).pipe(
+                  Effect.as({
+                    through: 0,
+                    apply: Effect.sync(() => {
+                      followUpApplied = true
+                    })
+                  })
+                )
+              )
+              yield* Deferred.succeed(followUpStarted, undefined)
+              yield* control.settled(session)
+              yield* Deferred.succeed(afterSettled, undefined)
+            })
+          })
+        )
+      )
+      const preExisting = yield* control.settled(session).pipe(Effect.forkChild)
+      yield* Effect.yieldNow
+      assert.isUndefined(preExisting.pollUnsafe())
+      yield* Deferred.succeed(first, undefined)
+      yield* Fiber.join(preExisting)
+      yield* Deferred.await(followUpStarted)
+      yield* Effect.yieldNow
+      assert.isFalse(followUpApplied)
+      assert.isFalse(yield* Deferred.isDone(afterSettled))
+      yield* Deferred.succeed(followUp, undefined)
+      yield* Deferred.await(afterSettled)
+      assert.isTrue(followUpApplied)
+    }))
+
   for (const cause of ["ended", "failed"] as const) {
     it.effect(`does not run Synced.after when the session ${cause} during the sync`, () =>
       Effect.gen(function*() {
