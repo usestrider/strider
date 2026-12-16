@@ -296,6 +296,38 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      it.effect(
+        "evaluates immediately after a link-click download from a setContent page",
+        () =>
+          Effect.gen(function*() {
+            if (yield* refused("downloads", (page) => Download.next(page))) return
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.setContent(
+                `<a href="${origin}/download">Export</a><script>window.__marker = "alive"</script>`
+              )
+              const pending = yield* Download.next(page)
+              yield* page.getByText("Export").click()
+              const download = yield* pending
+              assert.strictEqual(
+                yield* page.evaluate(() => document.querySelector("a")?.textContent),
+                "Export"
+              )
+              assert.strictEqual(
+                yield* page.evaluateInMainWorld(() => (globalThis as { __marker?: string }).__marker),
+                "alive"
+              )
+              const handle = yield* page.evaluateHandleInMainWorld(() => ({
+                marker: (globalThis as { __marker?: string }).__marker
+              }))
+              assert.strictEqual(yield* handle.evaluate((value) => value.marker), "alive")
+              yield* download.finished
+            }))
+          }),
+        timeout
+      )
+
       // A page opened to load an attachment downloads it instead: the download is the opener's, where the link was
       // clicked or the script ran. A popup that loaded a page of its own keeps the downloads it starts.
       it.effect(
@@ -2068,6 +2100,147 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           timeout
         )
       }
+
+      it.effect(
+        "ends a cross-site frame's dedicated worker when the frame is removed",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const started = yield* BrowserWorker.next(page)
+              const ran = yield* ConsoleMessage.next(page.context, { text: "from the worker" })
+              const inner = fixtureUrl(served.crossSite, "<script>window.worker = new Worker('/worker.js')</script>")
+              yield* page.goto(fixtureUrl(served.origin, `<iframe id="inner" src="${inner}"></iframe>`))
+              const worker = yield* started
+              yield* ran
+              yield* page.evaluateInMainWorld(() => document.getElementById("inner")!.remove())
+              const reason = yield* worker.closed.pipe(Effect.timeoutOption("3 seconds"))
+              assert.deepStrictEqual(
+                { listed: (yield* page.workers).length, closed: Option.isSome(reason) },
+                { listed: 0, closed: true }
+              )
+            }))
+          }),
+        timeout
+      )
+
+      if (name === "Firefox") {
+        it.effect("does not return a handle bound to a retired realm after a download", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.setContent("<p>written in place</p>")
+            const ready = yield* ConsoleMessage.next(page, { text: "waiting for download" })
+            const pending = yield* Effect.forkScoped(
+              page.evaluateHandleInMainWorld(() =>
+                new Promise<number>((resolve) => {
+                  window.addEventListener("finish", () => resolve(42), { once: true })
+                  console.log("waiting for download")
+                })
+              ).pipe(Effect.result)
+            )
+            yield* ready
+            yield* page.goto(`${origin}/download`, { accept: ["download"], waitUntil: "commit" })
+            yield* page.evaluateInMainWorld(() => window.dispatchEvent(new Event("finish")))
+            const result = yield* Fiber.join(pending)
+            if (result._tag === "Failure") {
+              assert.strictEqual(result.failure._tag, "TargetGone")
+            } else {
+              const read = yield* result.success.evaluate((value) => value).pipe(Effect.result)
+              assert.strictEqual(read._tag, "Success", "the returned handle must still be usable")
+              if (read._tag === "Success") assert.strictEqual(read.success, 42)
+            }
+          }), timeout)
+
+        it.effect(
+          "reports a pre-download exception once when later console traffic fills the replay history",
+          () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const page = yield* SharedContext.newPage
+              yield* page.setContent("<p>written in place</p>")
+              const thrown = yield* UncaughtException.next(page, { message: "before console burst" })
+              yield* page.evaluateInMainWorld(() => {
+                setTimeout(() => {
+                  throw new Error("before console burst")
+                })
+              })
+              yield* thrown
+              // Firefox still replays the exception after this many distinct console entries.
+              yield* page.evaluateInMainWorld(() => {
+                for (let i = 0; i < 2048; i++) console.log(i)
+              })
+              const history = UncaughtException.history(page, { message: "before console burst" })
+              assert.strictEqual((yield* history).entries.length, 1)
+              const download = yield* page.goto(`${origin}/download`, { accept: ["download"], waitUntil: "commit" })
+              assert.strictEqual(download._tag, "BecameDownload")
+              yield* page.evaluateInMainWorld(() => document.title)
+              assert.strictEqual((yield* history).entries.length, 1)
+            }),
+          timeout
+        )
+      }
+
+      // On Firefox, the download gives a page still in its initial about:blank a new realm for the same window
+      it.effect("keeps a page's dedicated worker when goto becomes a download", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.setContent("<p>written in place</p>")
+            const started = yield* BrowserWorker.next(page)
+            yield* page.evaluateInMainWorld(() => {
+              const source = new Blob(["onmessage = (event) => postMessage(event.data + 1)"])
+              Object.assign(window, { worker: new Worker(URL.createObjectURL(source)) })
+            })
+            const worker = yield* started
+            const ask = (slot: "worker" | "second", value: number) =>
+              page.evaluateInMainWorld(({ slot, value }) =>
+                new Promise<number>((resolve) => {
+                  const target = (window as unknown as Record<string, Worker>)[slot]!
+                  target.onmessage = (event) => resolve(event.data)
+                  target.postMessage(value)
+                }), { slot, value })
+            assert.strictEqual(yield* ask("worker", 1), 2)
+            const logged = yield* ConsoleMessage.next(page, { text: "before download" })
+            const thrown = yield* UncaughtException.next(page, { message: "before download" })
+            yield* page.evaluateInMainWorld(() => {
+              console.log("before download")
+              setTimeout(() => {
+                throw new Error("before download")
+              })
+            })
+            yield* logged
+            yield* thrown
+            const navigation = yield* page.goto(`${origin}/download`, { accept: ["download"] })
+            assert.strictEqual(navigation._tag, "BecameDownload")
+            assert.strictEqual(yield* ask("worker", 2), 3)
+            const history = yield* ConsoleMessage.history(page, { text: "before download" })
+            const errors = yield* UncaughtException.history(page, { message: "before download" })
+            assert.deepStrictEqual({ messages: history.entries.length, exceptions: errors.entries.length }, {
+              messages: 1,
+              exceptions: 1
+            })
+            assert.deepStrictEqual(yield* page.workers, [worker])
+            const startedSecond = yield* BrowserWorker.next(page)
+            yield* page.evaluateInMainWorld(() => {
+              const source = new Blob(["onmessage = (event) => postMessage(event.data + 10)"])
+              Object.assign(window, { second: new Worker(URL.createObjectURL(source)) })
+            })
+            const second = yield* startedSecond
+            assert.strictEqual(yield* ask("worker", 3), 4)
+            assert.strictEqual(yield* ask("second", 3), 13)
+            const listed = yield* page.workers
+            assert.strictEqual(listed.length, 2)
+            assert.isTrue(listed.includes(worker), "the worker started before the download")
+            assert.isTrue(listed.includes(second), "the worker started after the download")
+            yield* page.goto(fixtureUrl(origin, "<p>next</p>"))
+            assert.isEmpty(yield* page.workers)
+            yield* worker.closed
+            yield* second.closed
+          }))
+        }), timeout)
 
       it.effect("keeps the new document's worker through same-document navigation", () =>
         Effect.gen(function*() {
