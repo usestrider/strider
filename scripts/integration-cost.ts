@@ -22,11 +22,20 @@ import {
   statSync,
   writeFileSync
 } from "node:fs"
+import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
-import { parseAst } from "rolldown/parseAst"
+import type { parseAst as ParseAst } from "rolldown/parseAst"
 import { fetchEvidence, jobs, type Snapshot, summarize } from "./integration-budget.ts"
+
+let cachedParseAst: typeof ParseAst | undefined
+const loadParseAst = (): typeof ParseAst => {
+  if (cachedParseAst === undefined) {
+    cachedParseAst = (createRequire(import.meta.url)("rolldown/parseAst") as { parseAst: typeof ParseAst }).parseAst
+  }
+  return cachedParseAst
+}
 
 export type Job = typeof jobs[number]
 export const marker = "<!-- integration-cost -->"
@@ -53,7 +62,10 @@ export interface Plan {
   targets: Array<Target>
   removed: Array<Listed>
   notes: Array<string>
-  /** Whether every job was listed at both commits: an empty plan that isn't complete is no evidence of no changes. */
+  /**
+   * Whether every job was listed at both commits and every touched file and call was selected (no unparsed files or
+   * touched calls without a literal title): an empty plan that isn't complete is no evidence of no changes.
+   */
   complete: boolean
 }
 
@@ -96,27 +108,28 @@ const titleText = (text: string, interpolated: boolean): string =>
     ? text.split("%%").map((part) => part.split(placeholder).map(escape).join(".*")).join("%")
     : escape(text)
 
-/** A registration's title as a pattern source, when it's a literal: a string, or a template with `.+` for each substitution. */
+/** A registration's title as a pattern source, when it's a literal: a string, or a template with `.*` for each substitution. */
 const titleOf = (node: Node | undefined, interpolated: boolean): string | undefined => {
   if (node?.type === "Literal" && typeof node.value === "string") return titleText(node.value, interpolated)
   if (node?.type === "TemplateLiteral" && node.quasis.every((q) => q.value.cooked != null)) {
-    return node.quasis.map((q) => titleText(q.value.cooked!, interpolated)).join(".+")
+    return node.quasis.map((q) => titleText(q.value.cooked!, interpolated)).join(".*")
   }
   return undefined
 }
 
-/** A test or suite registration in a file: its lines, and its title as a pattern source when it's a literal. */
+/** A test or suite registration in a file: its lines, character offsets, and title as a pattern source when it's a literal. */
 export interface TestCall {
   kind: "test" | "suite"
   start: number
   end: number
+  span: [number, number]
   title: string | undefined
   /** The suites the call is registered in, outermost first. */
   suites: Array<TestCall>
 }
 
-type Node = ReturnType<typeof parseAst>["body"][number] | Expression
-type Expression = Extract<ReturnType<typeof parseAst>["body"][number], { type: "ExpressionStatement" }>["expression"]
+type Node = ReturnType<typeof ParseAst>["body"][number] | Expression
+type Expression = Extract<ReturnType<typeof ParseAst>["body"][number], { type: "ExpressionStatement" }>["expression"]
 
 /**
  * A call's registration, read from its callee: `it`, `test`, `describe`, `suite` or `layer`, with any members and
@@ -144,7 +157,7 @@ const registration = (call: Expression & { type: "CallExpression" }) => {
  * suites are the registrations it's nested in.
  */
 export function testCalls(source: string): Array<TestCall> {
-  const ast = parseAst(source, { lang: "ts" })
+  const ast = loadParseAst()(source, { lang: "ts" })
   const starts = [0]
   for (let i = source.indexOf("\n"); i !== -1; i = source.indexOf("\n", i + 1)) starts.push(i + 1)
   const lineAt = (offset: number) => {
@@ -174,6 +187,7 @@ export function testCalls(source: string): Array<TestCall> {
           kind: found.suite ? "suite" : "test",
           start: lineAt(n.start),
           end: lineAt(n.end - 1),
+          span: [n.start, n.end],
           title: titleOf(n.arguments[0] as Node | undefined, found.interpolated),
           suites
         }
@@ -183,16 +197,22 @@ export function testCalls(source: string): Array<TestCall> {
     }
     for (const [key, child] of Object.entries(n)) {
       if (key === "callee" && n.type === "CallExpression") visit(child, suites, true)
-      else visit(child, key === "arguments" ? inner : suites, false)
+      else if (
+        key === "object" && n.type === "MemberExpression" && curried && !n.computed && n.property.type === "Identifier"
+      ) {
+        visit(child, suites, true)
+      } else visit(child, key === "arguments" ? inner : suites, false)
     }
   }
   visit(ast.body, [], false)
-  return calls.sort((a, b) => a.start - b.start || b.end - a.end)
+  return calls.sort((a, b) => a.span[0] - b.span[0] || b.span[1] - a.span[1])
 }
 
 /** The relative imports and re-exports of a module, resolved against its file. */
 export function imports(file: string, source: string): Array<string> {
-  let ast: ReturnType<typeof parseAst>
+  if (source === "") return []
+  const parseAst = loadParseAst()
+  let ast: ReturnType<typeof ParseAst>
   try {
     ast = parseAst(source, { lang: "ts" })
   } catch {
@@ -226,6 +246,7 @@ export function touchedCalls(
   for (const [file, ranges] of diff) {
     const source = read(file)
     if (source === undefined || !/\.[cm]?[jt]s$/.test(file)) continue
+    loadParseAst()
     let calls: Array<TestCall>
     try {
       calls = testCalls(source)
@@ -234,7 +255,8 @@ export function touchedCalls(
       continue
     }
     const within = (inner: TestCall, outer: TestCall) =>
-      outer !== inner && outer.start <= inner.start && outer.end >= inner.end
+      outer.span[0] <= inner.span[0] && outer.span[1] >= inner.span[1] &&
+      (outer.span[0] < inner.span[0] || outer.span[1] > inner.span[1])
     const touched = calls.filter((call) =>
       call.kind === "test" && ranges.some(([a, b]) => a <= call.end && b >= call.start)
     )
@@ -446,6 +468,11 @@ export function renderReport({ plan, runs, measured, nightly, notes }: ReportInp
     ""
   ]
   const all = [...notes, ...plan.notes]
+  const label = (target: Target) =>
+    target.name === undefined
+      ? `\`${short(target.file)}\` (whole file)`
+      : `${target.name} (\`${short(target.file)}\`)`
+  const recorded = (m: Measured) => Object.values(m.outcomes).reduce((a, b) => a + b, 0)
   if (measured.length > 0) {
     lines.push(
       "| Job | Case or file | | Median s | Range s | Runs | Nightly s |",
@@ -453,9 +480,7 @@ export function renderReport({ plan, runs, measured, nightly, notes }: ReportInp
     )
     for (const m of measured) {
       const r = spread(m.seconds)
-      const what = m.target.name === undefined
-        ? `\`${short(m.target.file)}\` (whole file)`
-        : `${m.target.name} (\`${short(m.target.file)}\`)`
+      const what = label(m.target)
       const ran = Object.entries(m.outcomes).map(([outcome, n]) => `${n} ${outcome}`).join(", ") || "not run"
       const before = m.target.kind === "changed" ? (m.nightly === undefined ? "unknown" : s(m.nightly)) : ""
       lines.push(
@@ -463,6 +488,12 @@ export function renderReport({ plan, runs, measured, nightly, notes }: ReportInp
           r ? range(r) : "—"
         } | ${ran} | ${before} |`
       )
+      const count = recorded(m)
+      if (count < runs) {
+        all.push(
+          `${m.target.job}: ${what} recorded ${count} of ${runs} expected ${runs === 1 ? "run" : "runs"}.`
+        )
+      }
     }
     lines.push("")
   }
@@ -487,16 +518,21 @@ export function renderReport({ plan, runs, measured, nightly, notes }: ReportInp
       median: 0,
       max: 0
     })
-  const perJob = new Map<Job, { added: Spread; removed: number; partial: boolean }>()
+  const targetKey = (t: Target) => JSON.stringify([t.job, t.file, t.name ?? null, t.kind])
+  const perJob = new Map<Job, { added: Spread; removed: number; partial: boolean; incomplete: boolean }>()
   for (const job of jobs) {
+    const planned = plan.targets.filter((t) => t.job === job)
     const mine = measured.filter((m) => m.target.job === job)
     const gone = removed.filter((c) => c.job === job)
-    if (mine.length === 0 && gone.length === 0) continue
+    if (planned.length === 0 && mine.length === 0 && gone.length === 0) continue
+    const measuredKeys = new Set(mine.map((m) => targetKey(m.target)))
+    const missingTarget = planned.some((t) => !measuredKeys.has(targetKey(t)))
     const spreads = mine.map(added)
     perJob.set(job, {
       added: total(spreads.filter((x): x is Spread => x !== undefined)),
       removed: gone.reduce((n, c) => n + (c.seconds ?? 0), 0),
-      partial: spreads.some((x) => x === undefined) || gone.some((c) => c.seconds === undefined)
+      partial: missingTarget || spreads.some((x) => x === undefined) || gone.some((c) => c.seconds === undefined),
+      incomplete: !(runs >= 1) || mine.some((m) => recorded(m) < runs || m.seconds.length < runs)
     })
   }
   if (perJob.size > 0) {
@@ -512,11 +548,12 @@ export function renderReport({ plan, runs, measured, nightly, notes }: ReportInp
       } | With this change s | Goal |`,
       "| --- | ---: | ---: | ---: | ---: | --- |"
     )
-    const sum = { added: { min: 0, median: 0, max: 0 }, removed: 0, partial: false }
+    const sum = { added: { min: 0, median: 0, max: 0 }, removed: 0, partial: false, incomplete: false }
     for (const [job, t] of perJob) {
       sum.added = total([sum.added, t.added])
       sum.removed += t.removed
       sum.partial ||= t.partial
+      sum.incomplete ||= t.incomplete
       const before = nightly?.elapsed[job]
       const low = before === undefined ? undefined : before + t.added.min - t.removed
       const high = before === undefined ? undefined : before + t.added.max - t.removed
@@ -533,6 +570,8 @@ export function renderReport({ plan, runs, measured, nightly, notes }: ReportInp
             goals.job,
             t.partial
               ? "partial sum"
+              : t.incomplete
+              ? "incomplete measurements"
               : !plan.complete
               ? "selection incomplete"
               : nightly?.issues[job]
@@ -558,6 +597,8 @@ export function renderReport({ plan, runs, measured, nightly, notes }: ReportInp
           goals.aggregate,
           sum.partial
             ? "partial sum"
+            : sum.incomplete
+            ? "incomplete measurements"
             : !plan.complete
             ? "selection incomplete"
             : Object.keys(nightly?.issues ?? {}).length > 0
@@ -566,7 +607,7 @@ export function renderReport({ plan, runs, measured, nightly, notes }: ReportInp
         )
       } |`,
       "",
-      "A job's nightly time is its GitHub elapsed time, setup included; the aggregate is file execution summed over the four jobs. A changed case adds its measured time less its nightly time. A sum marked partial leaves out a case that wasn't measured, or whose nightly time is unknown, so it isn't compared with the goal; nor is a job whose nightly evidence is incomplete, nor any total when a job couldn't be listed or a changed case couldn't be selected.",
+      "A job's nightly time is its GitHub elapsed time, setup included; the aggregate is file execution summed over the four jobs. A changed case adds its measured time less its nightly time. A sum marked partial leaves out a case that wasn't measured, or whose nightly time is unknown, so it isn't compared with the goal; nor is a total when fewer than the expected runs passed or were recorded, nor a job whose nightly evidence is incomplete, nor any total when a job couldn't be listed or a changed case couldn't be selected.",
       ""
     )
   }

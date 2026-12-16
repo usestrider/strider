@@ -68,7 +68,7 @@ describe("integration cost", () => {
         ["test", 9, 9],
         ["test", 10, 10]
       ])
-      assert.deepStrictEqual(calls.map((c) => c.title), [".+ slice", "clicks a button", "reads .+ title", undefined])
+      assert.deepStrictEqual(calls.map((c) => c.title), [".* slice", "clicks a button", "reads .* title", undefined])
     })
 
     it("takes the innermost touched call, and reports a touched one without a literal title", () => {
@@ -281,6 +281,36 @@ describe("integration cost", () => {
       const cases: Array<Listed> = [{ job: "firefox", file: "case.ts", name: "counts 1" }]
       const selected = selection(new Map([["case.ts", [[1, 1]]]]), () => source, cases, cases)
       assert.deepStrictEqual(selected.targets, [{ ...cases[0]!, kind: "changed" }])
+    })
+
+    it("selects a changed effect case through a member after skipIf without registering the inner call", () => {
+      const source = "it.skipIf(cond).effect(\"clicks\", () => changed())"
+      const cases: Array<Listed> = [{ job: "firefox", file: "case.ts", name: "clicks" }]
+      const selected = selection(new Map([["case.ts", [[1, 1]]]]), () => source, cases, cases)
+      assert.deepStrictEqual(selected.targets, [{ ...cases[0]!, kind: "changed" }])
+      assert.isTrue(selected.complete)
+      assert.deepStrictEqual(selected.notes, [])
+    })
+
+    it("selects both sibling tests on the same line, and only the inner one when nested on one line", () => {
+      const siblings = "it(\"first\", () => a()); it(\"second\", () => b())"
+      const siblingCases: Array<Listed> = [
+        { job: "firefox", file: "case.ts", name: "first" },
+        { job: "firefox", file: "case.ts", name: "second" }
+      ]
+      assert.deepStrictEqual(
+        selection(new Map([["case.ts", [[1, 1]]]]), () => siblings, siblingCases, siblingCases).targets,
+        siblingCases.map((c) => ({ ...c, kind: "changed" }))
+      )
+      const nested = "it(\"outer\", () => { it(\"inner\", () => changed()) })"
+      const nestedCases: Array<Listed> = [
+        { job: "firefox", file: "case.ts", name: "outer" },
+        { job: "firefox", file: "case.ts", name: "inner" }
+      ]
+      assert.deepStrictEqual(
+        selection(new Map([["case.ts", [[1, 1]]]]), () => nested, nestedCases, nestedCases).targets,
+        [{ ...nestedCases[1]!, kind: "changed" }]
+      )
     })
 
     it("selects an each registration's cases by its placeholders", () => {
@@ -522,6 +552,68 @@ describe("integration cost", () => {
       assert.include(report, "no conclusion")
     })
 
+    it("preserves samples and withholds goal verdicts when a repetition fails", () => {
+      const report = renderReport({
+        plan: { ...plan, targets: [plan.targets[0]!], removed: [], notes: [] },
+        runs: 3,
+        measured: [{
+          target: plan.targets[0]!,
+          seconds: [1, 2],
+          outcomes: { passed: 2, failed: 1 },
+          nightly: undefined
+        }],
+        nightly: { ...nightly, issues: {} },
+        notes: []
+      })
+      assert.include(
+        report,
+        "| firefox | a > one (`integration/a.ts`) | new | 1.50 | 1.00–2.00 | 2 passed, 1 failed |  |"
+      )
+      assert.include(
+        report,
+        "| firefox | 1.00 / 1.50 / 2.00 | 0.00 | 1000.00 | 1001.00–1002.00 | no conclusion (incomplete measurements) |"
+      )
+      assert.include(
+        report,
+        "| **Aggregate file execution** | 1.00 / 1.50 / 2.00 | 0.00 | 3290.00 | 3291.00–3292.00 | no conclusion (incomplete measurements) |"
+      )
+      assert.notInclude(report, "under goal")
+      assert.notInclude(report, "Not measured or unavailable:")
+    })
+
+    it("notes missing recorded runs and marks a job partial when planned targets are absent from measured", () => {
+      const missingRuns = renderReport({
+        plan: { ...plan, targets: [plan.targets[0]!], removed: [], notes: [] },
+        runs: 3,
+        measured: [{ target: plan.targets[0]!, seconds: [1], outcomes: { passed: 1 }, nightly: undefined }],
+        nightly: { ...nightly, issues: {} },
+        notes: []
+      })
+      assert.include(missingRuns, "Not measured or unavailable:")
+      assert.include(missingRuns, "- firefox: a > one (`integration/a.ts`) recorded 1 of 3 expected runs.")
+      assert.include(
+        missingRuns,
+        "| firefox | 1.00 / 1.00 / 1.00 | 0.00 | 1000.00 | 1001.00 | no conclusion (incomplete measurements) |"
+      )
+
+      const missingTarget = renderReport({
+        plan: { ...plan, targets: [plan.targets[0]!, plan.targets[1]!], removed: [], notes: [] },
+        runs: 3,
+        measured: [measured[0]!],
+        nightly: { ...nightly, issues: {} },
+        notes: []
+      })
+      assert.include(
+        missingTarget,
+        "| firefox (partial) | 1.00 / 2.00 / 3.00 | 0.00 | 1000.00 | 1001.00–1003.00 | no conclusion (partial sum) |"
+      )
+      assert.include(
+        missingTarget,
+        "| **Aggregate file execution** (partial) | 1.00 / 2.00 / 3.00 | 0.00 | 3290.00 | 3291.00–3293.00 | no conclusion (partial sum) |"
+      )
+      assert.notInclude(missingTarget, "under goal")
+    })
+
     it("says when the nightly's totals are unavailable", () => {
       const report = renderReport({
         plan,
@@ -552,6 +644,51 @@ describe("integration cost", () => {
         }
       )
       assert.strictEqual(result.status, 0, result.stderr)
+    } finally {
+      rmSync(checkout, { recursive: true, force: true })
+    }
+  })
+
+  it("surfaces a missing parser as a load error instead of a syntax error during selection", () => {
+    const checkout = mkdtempSync(join(tmpdir(), "integration-cost-parser-"))
+    try {
+      writeFileSync(join(checkout, "package.json"), JSON.stringify({ type: "module" }))
+      for (const file of ["integration-cost.ts", "integration-budget.ts"]) {
+        copyFileSync(new URL(`../../../scripts/${file}`, import.meta.url), join(checkout, file))
+      }
+      const env = { ...process.env, NODE_PATH: "" }
+      const emptyImports = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "--eval",
+          "import { imports } from \"./integration-cost.ts\"; if (imports(\"a.ts\", \"\").length !== 0) process.exit(2)"
+        ],
+        { cwd: checkout, env, encoding: "utf8" }
+      )
+      assert.strictEqual(emptyImports.status, 0, emptyImports.stderr)
+      const parseAttempt = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "--eval",
+          "import { touchedCalls } from \"./integration-cost.ts\"; touchedCalls(new Map([[\"a.ts\", [[1, 1]]]]), () => \"it('a', () => {})\")"
+        ],
+        { cwd: checkout, env, encoding: "utf8" }
+      )
+      assert.notStrictEqual(parseAttempt.status, 0)
+      assert.include(parseAttempt.stderr, "rolldown/parseAst")
+      const importAttempt = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "--eval",
+          "import { imports } from \"./integration-cost.ts\"; imports(\"a.ts\", \"import './b.ts'\")"
+        ],
+        { cwd: checkout, env, encoding: "utf8" }
+      )
+      assert.notStrictEqual(importAttempt.status, 0)
+      assert.include(importAttempt.stderr, "rolldown/parseAst")
     } finally {
       rmSync(checkout, { recursive: true, force: true })
     }
