@@ -19,6 +19,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { selfSigned, site, tlsSite } from "./adapter/harness.ts"
 import { proxy } from "./adapter/proxy.ts"
+import { ProxyPorts } from "./adapter/proxyPorts.ts"
 import { socks } from "./adapter/socks.ts"
 import { chromium, firefox, webkitgtk } from "./browsers.ts"
 import { chromiumAttachable, firefoxAttachable } from "./slice/attaching.ts"
@@ -84,7 +85,8 @@ for (
   ] as const
 ) {
   describe(`${name} public proxy`, () => {
-    layer(backend.pipe(Layer.provide(services)), { excludeTestServices: true })((it) => {
+    // Every case's proxy keeps its address while this browser lives: Firefox keeps proxy credentials by address.
+    layer(Layer.merge(backend.pipe(Layer.provide(services)), ProxyPorts.layer), { excludeTestServices: true })((it) => {
       it.effect(
         "routes isolated contexts through different proxies, bypasses hosts and cleans up",
         () =>
@@ -107,9 +109,6 @@ for (
               assert.isFalse(a.requests.some((request) => request.url.endsWith("/excluded")))
               const direct = yield* Browser.newPage()
               yield* direct.goto(`${served.origin}/direct`)
-              // Loopback destinations always remain direct, including on WebKit's process environment.
-              yield* first.goto(`${served.crossSite}/loopback`)
-              assert.isFalse(a.requests.some((request) => request.url.endsWith("/loopback")))
               return first
             }))
             const error = yield* closed.goto(`${served.origin}/after-close`).pipe(Effect.flip)
@@ -118,6 +117,37 @@ for (
           }),
         60_000
       )
+
+      it.effect(
+        "routes loopback destinations through the proxy, and sends a bypassed one direct",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const local = yield* proxy()
+            const port = new URL(served.origin).port
+            const page = yield* Browser.newPage(options(local.address))
+            for (const host of ["localhost", "127.0.0.1", "[::1]", "sub.localhost"]) {
+              const url = `http://${host}:${port}/loopback`
+              // The proxy answers 502 for any host but proxy.test; only whether it was asked matters here
+              yield* page.goto(url).pipe(Deadline.within("5 seconds"), Effect.exit)
+              assert.isTrue(local.requests.some((request) => request.url === url), url)
+            }
+            const bypassed = yield* Browser.newPage(options(local.address, ["localhost"]))
+            yield* bypassed.goto(`http://localhost:${port}/bypassed-loopback`)
+            assert.isTrue(served.served.some((request) => request.path === "/bypassed-loopback"))
+            assert.isFalse(local.requests.some((request) => request.url.endsWith("/bypassed-loopback")))
+          }),
+        60_000
+      )
+
+      it.effect("routes a link-local destination through the proxy", () =>
+        Effect.gen(function*() {
+          const local = yield* proxy()
+          const page = yield* Browser.newPage(options(local.address))
+          // The proxy answers 502 for any host but proxy.test; a direct connection to the address has no route
+          yield* page.goto("http://169.254.3.4/link-local").pipe(Deadline.within("5 seconds"), Effect.exit)
+          assert.isTrue(local.requests.some((request) => request.url === "http://169.254.3.4/link-local"))
+        }), 60_000)
 
       it.effect("routes HTTPS through CONNECT and retains certificate verification", () =>
         Effect.gen(function*() {
@@ -361,7 +391,7 @@ for (
           Effect.gen(function*() {
             const served = yield* site
             const local = yield* proxy({ username: "proxy-user", password: "worker-proxy" })
-            const page = yield* Browser.newPage(options(local.address, [], "worker-proxy"))
+            const page = yield* Browser.newPage(options(local.address, ["127.0.0.1"], "worker-proxy"))
             const worker = `fetch(${
               JSON.stringify(`${served.origin.replace("127.0.0.1", "proxy.test")}/worker-request`)
             }, { mode: "no-cors" }).then(() => postMessage("proxied"), () => postMessage("failed"))`
@@ -565,7 +595,8 @@ for (
               )
             )
             yield* page.goto(`${served.origin}/socks5-loopback`)
-            assert.isFalse(local.requests.some((request) => request.host === "127.0.0.1"))
+            assert.isTrue(served.served.some((request) => request.path === "/socks5-loopback"))
+            assert.isTrue(local.requests.some((request) => request.host === "127.0.0.1"))
             yield* refused(
               options(`socks5://${local.address}`, [], "socks-secret"),
               "userContexts.proxy.socksCredentials"
@@ -588,7 +619,7 @@ for (
             local.requests.some((request) => request.version === "socks4a" && request.host === "proxy.test")
           )
           yield* page.goto(`${served.origin}/socks4-loopback`)
-          assert.isFalse(local.requests.some((request) => request.host === "127.0.0.1"))
+          assert.isTrue(local.requests.some((request) => request.host === "127.0.0.1"))
         }), 60_000)
 
       it.effect("bypasses a domain's subdomains for a leading-dot entry, or refuses it", () =>
@@ -652,6 +683,55 @@ for (
   })
 }
 
+describe("Chromium proxy implicit bypass replacement", () => {
+  layer(services, { excludeTestServices: true })((it) => {
+    for (const mode of ["context", "launch"] as const) {
+      it.effect(
+        `proxies every loopback form and IPv6 link-local through the ${mode} proxy`,
+        () =>
+          Effect.gen(function*() {
+            const local = yield* proxy()
+            const served = yield* site
+            const port = new URL(served.origin).port
+            yield* Effect.gen(function*() {
+              const page = mode === "context"
+                ? yield* Browser.newPage(options(local.address))
+                : yield* (yield* (yield* Browser.Browser).defaultContext.control).newPage
+              const direct: Array<string> = []
+              for (
+                const host of [
+                  "localhost",
+                  "sub.localhost",
+                  "127.0.0.2",
+                  "[::1]",
+                  "localhost.",
+                  "sub.localhost.",
+                  "[::ffff:127.0.0.1]"
+                ]
+              ) {
+                const url = new URL(`http://${host}:${port}/loopback`).href
+                yield* page.goto(url).pipe(Deadline.within("5 seconds"), Effect.exit)
+                if (!local.requests.some((request) => request.url === url)) direct.push(host)
+              }
+              for (const host of ["[fe80::1234]", "[febf::1234]"]) {
+                const url = `http://${host}/link-local`
+                yield* page.goto(url).pipe(Deadline.within("5 seconds"), Effect.exit)
+                assert.isTrue(local.requests.some((request) => request.url === url), url)
+              }
+              assert.deepStrictEqual(direct, [], "loopback destinations kept from the proxy")
+            }).pipe(Effect.provide(
+              Chromium.layer({
+                executablePath: chromium.executable,
+                ...(mode === "launch" ? { defaultContext: options(local.address) } : {})
+              }).pipe(Layer.provide(services))
+            ))
+          }),
+        60_000
+      )
+    }
+  })
+})
+
 describe("Chromium trusted TLS proxy", () => {
   layer(services, { excludeTestServices: true })((it) => {
     for (const authenticated of [false, true]) {
@@ -677,7 +757,7 @@ describe("Chromium trusted TLS proxy", () => {
                 local.requests.some((request) => request.url.endsWith("/trusted-proxy") && request.authenticated)
               )
               yield* page.goto(`${served.origin}/tls-proxy-loopback`)
-              assert.isFalse(local.requests.some((request) => request.url.endsWith("/tls-proxy-loopback")))
+              assert.isTrue(local.requests.some((request) => request.url.endsWith("/tls-proxy-loopback")))
               if (authenticated) {
                 const secure = yield* tlsSite
                 const combinedProxy = yield* proxy({ username: "proxy-user", password: "tls-secret" }, { tls })

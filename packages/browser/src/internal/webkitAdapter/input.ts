@@ -13,7 +13,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Keys from "../keys.ts"
 import type * as WebKitAutomation from "../webkitAutomation.ts"
 import { automationOf, pageHandleOf, processOfContext, resultOf, settleDialog } from "./automation.ts"
-import { answered, documentOf, type FrameEntry, pageOf, type State, targetOf } from "./state.ts"
+import { answered, closingReason, documentOf, type FrameEntry, pageOf, type State, targetOf } from "./state.ts"
 
 // ── Input ─────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -146,14 +146,24 @@ export const dispatchInputLaunched = Effect.fnUntraced(
       if (steps.length === 0) return Effect.void
       const sent = steps
       steps = []
-      return automationOf(
-        process,
-        Automation.performInteractionSequence({
-          handle,
-          inputSources: (["Keyboard", "Mouse", "Wheel"] as const).map(source),
-          steps: sent.map((states) => ({ states: states as unknown as Array<Automation.InputSourceState> }))
-        })
-      ).pipe(Effect.andThen(settleDialog(state, page, handle, process)))
+      return Automation.performInteractionSequence({
+        handle,
+        inputSources: (["Keyboard", "Mouse", "Wheel"] as const).map(source),
+        steps: sent.map((states) => ({ states: states as unknown as Array<Automation.InputSourceState> }))
+      }).pipe(
+        Protocol.on(process.automation),
+        // The sequence names only the page's window, so a window Automation no longer has is the page gone, as when
+        // a press whose handler closes the page leaves its release. The page's own end may not have been seen yet
+        Effect.mapError((error) =>
+          error.reason._tag === "Rejected" && error.reason.reason === "NoSuchTarget"
+            ? Kit.gone(
+              { _tag: "Page", id: page.id },
+              state.endedPages.get(page.id) ?? closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
+            )
+            : Kit.protocolError(error)
+        ),
+        Effect.andThen(settleDialog(state, page, handle, process))
+      )
     })
     for (const event of events) {
       switch (event._tag) {
@@ -216,7 +226,7 @@ export const dispatchInputLaunched = Effect.fnUntraced(
 // window mark (QUIRKS.md, Q228); page pairing remains separate (Q219)
 const mainFrameHandle = "" as Automation.FrameHandle
 /** The page's world of a frame's current document. */
-const pageWorldOf = (frame: FrameEntry) =>
+export const pageWorldOf = (frame: FrameEntry) =>
   [...(frame.document?.realms ?? [])].find((each) =>
     each.world._tag === "Main" && !each.ended && each.contextId !== undefined
   )
@@ -373,6 +383,18 @@ export const contentFrameLaunched = Effect.fnUntraced(function*(state: State, no
   if (Option.isNone(matched)) return Option.none<L1Target.NavigableId>()
   state.frameHandles.set(matched.value, child.value)
   return Option.some(matched.value.id)
+})
+
+/** Whether a node is in its document, where Automation can find it. */
+export const isConnectedLaunched = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {
+  const document = yield* documentOf(state, node.document)
+  const target = yield* targetOf(document.frame.page)
+  const { result } = yield* Runtime.callFunctionOn({
+    objectId: node.binding as Runtime.RemoteObjectId,
+    functionDeclaration: "function() { return this.isConnected }",
+    returnByValue: true
+  }).pipe(Protocol.on(target.session), Effect.mapError(Kit.protocolError))
+  return result.value === true
 })
 
 /**

@@ -21,6 +21,7 @@ const backend: Backend = {
   connect: Effect.fnUntraced(function*(sink) {
     const capture = NativeProbe.selected() ? yield* NativeProbe.prepare() : undefined
     const { launched, transport } = yield* ChromiumLauncher.launch({
+      startupWindow: true,
       executablePath: executable,
       ...(capture === undefined ? {} : { args: flags })
     })

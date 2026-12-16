@@ -21,7 +21,9 @@ const saveDraft = Effect.fn("saveDraft")(function*(page: Page.Page) {
 })
 ```
 
-A 404 or a 503 is `Finished`: it is a response, not a failure. Each redirect hop ends on its own. A `Failed`
+A 404 or a 503 is `Finished`: it is a response, not a failure. On Chromium, a page's document request whose 404 or
+503 has an empty body is the exception: it ends `Failed` with `net::ERR_HTTP_RESPONSE_CODE_FAILURE`, though the
+navigation commits with that response. Each redirect hop ends on its own. A `Failed`
 event carries the same [`NetworkRequest.Failure`](/docs/events/request-failures) as `NetworkRequest.failure`, and
 its `request` is the request as it was delivered, so the other request reads accept it.
 

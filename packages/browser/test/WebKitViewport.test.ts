@@ -394,7 +394,9 @@ describe("WebKit viewport confirmation", () => {
           description: "WindowNotFound"
         })
       })
-      const state = {} as Parameters<typeof WebKitAutomation.closeFailedPage>[0]
+      const state = { pageHandles: new Map() } as unknown as Parameters<
+        typeof WebKitAutomation.closeFailedPage
+      >[0]
       yield* WebKitAutomation.closeFailedPage(
         state,
         {} as State.ContextEntry,

@@ -13,6 +13,7 @@
  * - **Intercepts** are the union of every pattern in scope, per phase.
  */
 import * as Option from "effect/Option"
+import type * as NetworkRequest from "../NetworkRequest.ts"
 import type * as Target from "../Target.ts"
 import type * as UserContext from "../UserContext.ts"
 import type * as Adapter from "./adapter.ts"
@@ -107,6 +108,14 @@ export interface Registry {
    * where none keeps that kind (QUIRKS.md, Q160 and Q164).
    */
   readonly bodyLimit: (placement: Placement, body: "request" | "response") => Option.Option<number>
+  /**
+   * The collections in force whose responses' bodies leave out a resource type, which a backend that keeps a body
+   * for each collection releases for them once the response has ended.
+   */
+  readonly bodySkippers: (
+    placement: Placement,
+    resourceType: NetworkRequest.ResourceType
+  ) => ReadonlyArray<Adapter.RegistrationId>
   /** The largest response body a collection in force keeps whole, not streamed, or `None` where none does. */
   readonly heldBodyLimit: (placement: Placement) => Option.Option<number>
   /** Whether a collection in force streams a placement's response bodies. */
@@ -150,6 +159,11 @@ export const make = (): Registry => {
       }
       return limit
     },
+    bodySkippers: (placement, resourceType) =>
+      inScope(placement).filter((entry) =>
+        entry.declaration._tag === "BodyCollection" && entry.declaration.bodies.includes("response") &&
+        entry.declaration.skipResponses?.includes(resourceType) === true
+      ).map((entry) => entry.id),
     heldBodyLimit: (placement) => {
       let limit = Option.none<number>()
       for (const entry of inScope(placement)) {

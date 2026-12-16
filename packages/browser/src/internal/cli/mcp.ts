@@ -81,6 +81,8 @@ const startArgs = (name: string, given: Flags, pid: number): ReadonlyArray<strin
     ...option("firefox", given.firefox),
     ...option("webkit", given.webkit),
     ...option("attach", given.attach),
+    // The variable's name: the daemon reads the endpoint from the environment it shares with this process
+    ...option("attach-env", given.attachEnv),
     ...option("user-data-dir", given.userDataDir),
     ...option("state", given.state),
     ...option("fork", given.fork),
@@ -90,6 +92,8 @@ const startArgs = (name: string, given: Flags, pid: number): ReadonlyArray<strin
     ...(given.headed ? ["--headed"] : []),
     ...option("idle", given.idle),
     ...option("capture", given.capture),
+    ...option("ffmpeg", given.ffmpeg),
+    ...(given.allowVideo ? ["--allow-video"] : []),
     ...Object.entries(given.secret).flatMap(([secret, variable]) => ["--secret", `${secret}=${variable}`]),
     // The session ends with this process unless it is kept
     ...option("owner-pid", Option.orElse(given.ownerPid, () => given.keep ? Option.none() : Option.some(pid)))
