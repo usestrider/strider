@@ -521,6 +521,63 @@ describe("BidiAdapter state", () => {
       assert.isTrue(worker.ended)
     }))
 
+  it.effect("keeps a worker when a download gives its window a new realm before navigate replies", () =>
+    Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<void>()
+      const url = "http://127.0.0.1/download"
+      const { page, realm, state } = yield* withPage({
+        "browsingContext.navigate": Deferred.succeed(sent, undefined).pipe(
+          Effect.andThen(Deferred.await(reply)),
+          Effect.as({ navigation: "N1", url })
+        )
+      }, {
+        "script.callFunction": () =>
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({
+              method: "script.callFunction",
+              reason: "NoSuchFrame",
+              code: "no such frame",
+              description: "Realm with id R1 not found"
+            })
+          })
+      })
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      startWorker(handlers, state, "worker", realm.bidi)
+      const worker = state.realms.get("worker")!
+      const navigate = yield* Navigation.navigate(state, page.id, url, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(sent)
+      const navigation = { context: page.bidi, navigation: "N1", url, timestamp: 1 }
+      handlers.apply("browsingContext.navigationStarted", navigation, { state })
+      handlers.apply("browsingContext.downloadWillBegin", {
+        ...navigation,
+        download: "D1",
+        suggestedFilename: "file.txt"
+      }, { state })
+      handlers.apply("script.realmCreated", {
+        realm: "same-window",
+        context: page.bidi,
+        type: "window",
+        origin: "null"
+      }, { state })
+      yield* Deferred.succeed(reply, undefined)
+      yield* Fiber.join(navigate)
+      // Firefox rejects a call addressed to the old window id while the worker continues running.
+      yield* Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "() => document.URL",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }).pipe(Effect.flip)
+      assert.isFalse(worker.ended, "the download left the worker running")
+      handlers.apply("script.realmDestroyed", { realm: "same-window" }, { state })
+      assert.isTrue(worker.ended, "the worker ends with the surviving window")
+    }))
+
   it.effect("holds a main realm for the next document while a navigation is in flight", () =>
     Effect.gen(function*() {
       const { page, realm, state } = yield* withPage()
