@@ -2670,6 +2670,135 @@ describe("BidiAdapter state", () => {
       assert.isUndefined(error.unsent)
     }))
 
+  for (const outcome of ["result", "refusal", "timeout"] as const) {
+    it.effect(
+      `waits for Firefox's late reply (${outcome}) on a by-value R1 call when recovered R2's page closes`,
+      () =>
+        Effect.gen(function*() {
+          const browser = yield* makeBrowser
+          const replyClock = yield* Effect.service(Clock.Clock)
+          const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, { replyClock })
+          const { page, realm, state } = yield* withPage({}, {}, client.root)
+          const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+          const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+          const evaluate = Evaluation.evaluate(state, realm.id, {
+            functionDeclaration: "() => { window.close(); return 'ran' }",
+            arguments: [],
+            awaitPromise: true,
+            result: "value",
+            userActivation: false
+          })
+          const running = yield* (outcome === "timeout"
+            ? evaluate.pipe(Protocol.withCommandTimeout("100 millis"))
+            : evaluate).pipe(Effect.result, Effect.forkChild)
+          const sent = yield* browser.next
+
+          const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+          event("browsingContext.navigationStarted", dl)
+          event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+          event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+          yield* state.buffer.flush
+          yield* Effect.yieldNow
+          assert.isUndefined(running.pollUnsafe(), "call must stay alive across regainWindow")
+
+          Tree.removeNavigable(state, page, new Target.PageClosed({ by: "script" }), "test")
+          yield* state.buffer.flush
+          yield* Effect.yieldNow
+          assert.isUndefined(running.pollUnsafe(), "by-value call must wait for Firefox's late reply after PageClosed")
+
+          if (outcome === "result") {
+            yield* browser.receive({
+              type: "success",
+              id: sent.id,
+              result: { type: "success", realm: realm.bidi, result: { type: "string", value: "ran" } }
+            })
+            const settled = yield* Fiber.join(running).pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
+            assert(Option.isSome(settled), "the browser's late result must resolve the call")
+            assert(settled.value._tag === "Success")
+            assert.deepStrictEqual(settled.value.success, { _tag: "Value", value: { type: "string", value: "ran" } })
+          } else if (outcome === "refusal") {
+            yield* browser.receive({
+              type: "error",
+              id: sent.id,
+              error: "no such frame",
+              message: "BrowsingContext does no longer exist"
+            })
+            const settled = yield* Fiber.join(running).pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
+            assert(Option.isSome(settled), "the browser's late refusal must fail the call")
+            assert(settled.value._tag === "Failure")
+            assert.strictEqual(settled.value.failure.reason._tag, "Gone")
+            if (settled.value.failure.reason._tag === "Gone") {
+              assert.deepStrictEqual(settled.value.failure.reason.target, { _tag: "Realm", id: realm.id })
+              assert.deepStrictEqual(settled.value.failure.reason.reason, new Target.PageClosed({ by: "script" }))
+            }
+            assert.isUndefined(settled.value.failure.unsent)
+          } else {
+            yield* TestClock.adjust("100 millis")
+            const settled = yield* Fiber.join(running)
+            yield* browser.receive({
+              type: "error",
+              id: sent.id,
+              error: "no such frame",
+              message: "BrowsingContext does no longer exist"
+            })
+            assert(settled._tag === "Failure")
+            assert.strictEqual(settled.failure.reason._tag, "Protocol")
+            if (settled.failure.reason._tag === "Protocol") {
+              assert.strictEqual(settled.failure.reason.error.reason._tag, "NoReply")
+            }
+            assert.isUndefined(settled.failure.unsent)
+          }
+        })
+    )
+  }
+
+  it.effect(
+    "fails an initial handle R1 call immediately with PageClosed (not unsent) when recovered R2's page closes",
+    () =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire)
+        const { page, realm, state } = yield* withPage({}, {}, client.root)
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const running = yield* Evaluation.evaluate(state, realm.id, {
+          functionDeclaration: "() => new Promise(() => {})",
+          arguments: [],
+          awaitPromise: true,
+          result: "handle",
+          userActivation: false
+        }).pipe(Effect.result, Effect.forkChild)
+        const sent = yield* browser.next
+
+        const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+        event("browsingContext.navigationStarted", dl)
+        event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+        event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+        assert.isUndefined(running.pollUnsafe(), "handle call must stay alive across regainWindow")
+
+        Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
+        yield* state.buffer.flush
+        const settled = yield* Fiber.join(running).pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
+        assert(Option.isSome(settled), "handle call must fail immediately when recovered R2's page closes")
+        assert(settled.value._tag === "Failure")
+        assert.strictEqual(settled.value.failure.reason._tag, "Gone")
+        if (settled.value.failure.reason._tag === "Gone") {
+          assert.deepStrictEqual(settled.value.failure.reason.target, { _tag: "Realm", id: realm.id })
+          assert.deepStrictEqual(settled.value.failure.reason.reason, new Target.PageClosed({ by: "command" }))
+        }
+        assert.isUndefined(settled.value.failure.unsent)
+
+        yield* browser.receive({
+          type: "error",
+          id: sent.id,
+          error: "no such frame",
+          message: "BrowsingContext does no longer exist"
+        })
+      })
+  )
+
   it.effect("never marks DiscardedBrowsingContextError or settle-phase NoSuchFrame rejections as unsent", () =>
     Effect.gen(function*() {
       // (a) Initial callFunction rejected with DiscardedBrowsingContextError after regainWindow
