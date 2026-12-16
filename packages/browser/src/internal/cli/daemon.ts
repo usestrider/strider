@@ -957,7 +957,7 @@ ${expressionSource}
         )
       }, ({ path }) => videoCommand("recording", (page) => startVideo(getDaemon(), page, path))).pipe(
         Command.withDescription(
-          "Record the page to a WebM file until video stop, release, the page closing, or the session stopping; in Firefox, a page that closes first leaves no video. Chromium and WebKit need start --ffmpeg"
+          "Record the page to a WebM file until video stop, release, the page closing, or the session stopping; in Firefox, a popup that closes first leaves no video. Chromium and WebKit need start --ffmpeg"
         )
       ),
       Command.make("stop", {}, () =>
@@ -1115,16 +1115,10 @@ const startVideo = Effect.fnUntraced(function*(daemon: Daemon, name: string, giv
     name,
     page: found.page,
     path,
-    record: Effect.map(held.pipe(Effect.andThen(found.page.capability(Capability.Video, { path }))), (recording) =>
-      // Firefox writes nothing to the file of a page that closes while it's recorded, and answers with its path
-      Effect.tap(recording.file, (file) =>
-        Effect.flatMap(fs.stat(file), (info) =>
-          info.size > BigInt(0) ? Effect.void : Effect.fail(
-            new CommandFailed({
-              error: "VideoFailed",
-              message: `the browser left ${file} empty, as Firefox does when the page closes before video stop`
-            })
-          ))))
+    record: Effect.map(
+      held.pipe(Effect.andThen(found.page.capability(Capability.Video, { path }))),
+      (recording) => recording.file
+    )
   }).pipe(
     Effect.mapError((error) => {
       const failure = failedWith(error)

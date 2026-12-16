@@ -3,6 +3,7 @@
  * ended gets `Gone`, never `Foreign`; a handle it doesn't hold fails as `Gone` rather than being sent empty; and
  * base64 the browser sent that doesn't decode fails rather than giving empty bytes.
  */
+import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
 import { Browser, type WebSocketRoute } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
@@ -11,6 +12,7 @@ import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as FileSystem from "effect/FileSystem"
 import * as Headers from "effect/http/Headers"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
@@ -19,6 +21,9 @@ import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import * as BrowsingContext from "../src/bidi-protocol/BrowsingContext.ts"
 import * as Script from "../src/bidi-protocol/Script.ts"
 import * as Deadline from "../src/Deadline.ts"
@@ -158,6 +163,238 @@ const errorNavigation = (
 }
 
 describe("BidiAdapter state", () => {
+  it.effect("keeps a stopped recording when the connection ends during the file read", () =>
+    Effect.gen(function*() {
+      const reading = yield* Deferred.make<void>()
+      const resume = yield* Deferred.make<void>()
+      const { state: original, page } = yield* withPage({
+        "browsingContext.startScreencast": { screencast: "video" },
+        "browsingContext.stopScreencast": { path: "/video.webm" }
+      })
+      const state = {
+        ...original,
+        fileSystem: FileSystem.makeNoop({
+          stream: () =>
+            Stream.fromEffect(Effect.gen(function*() {
+              yield* Deferred.succeed(reading, undefined)
+              yield* Deferred.await(resume)
+              return readFileSync(new URL("./fixtures/firefox-video-with-frames.webm", import.meta.url))
+            }))
+        })
+      }
+      const file = yield* Capture.video(state, page.id, {
+        directory: Option.some("/"),
+        size: Option.none(),
+        fps: Option.none()
+      })
+      const stop = yield* Capture.stopScreencasts(state).pipe(Effect.forkChild)
+      yield* Deferred.await(reading)
+      Capture.screencastsLost(state)
+      yield* Deferred.succeed(resume, undefined)
+      yield* Fiber.join(stop)
+      assert.deepStrictEqual(yield* Effect.exit(file), Exit.succeed("/video.webm"))
+    }))
+
+  it.effect("does not mistake a TrackUID for a frame in a header-only recording", () =>
+    Effect.gen(function*() {
+      // Firefox 158 output from stopping before the first frame. TrackUID is a four-byte integer, not an
+      // element ID: choosing this valid UID must not make a file with no Cluster look like it has a frame.
+      const header = readFileSync(new URL("./fixtures/firefox-video-no-frame.webm", import.meta.url))
+      assert.deepStrictEqual(Array.from(header.subarray(176, 179)), [0x73, 0xc5, 0x84])
+      header.set([0x1f, 0x43, 0xb6, 0x75], 179)
+      const { state: original, page } = yield* withPage({
+        "browsingContext.startScreencast": { screencast: "video" },
+        "browsingContext.stopScreencast": { path: "/video.webm" }
+      })
+      const state = {
+        ...original,
+        fileSystem: FileSystem.makeNoop({
+          stream: () => Stream.succeed(header),
+          remove: () => Effect.void
+        })
+      }
+      const file = yield* Capture.video(state, page.id, {
+        directory: Option.some("/"),
+        size: Option.none(),
+        fps: Option.none()
+      })
+      yield* Capture.stopScreencasts(state)
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(file)))
+    }))
+
+  it.effect("rejects a screencast stop that reports an encoder error", () =>
+    Effect.gen(function*() {
+      const { state: original, page } = yield* withPage({
+        "browsingContext.startScreencast": { screencast: "video" },
+        "browsingContext.stopScreencast": { path: "/video.webm", error: "Encoder failed" }
+      })
+      const state = {
+        ...original,
+        fileSystem: FileSystem.makeNoop({
+          stream: () =>
+            Stream.succeed(readFileSync(new URL("./fixtures/firefox-video-with-frames.webm", import.meta.url)))
+        })
+      }
+      const file = yield* Capture.video(state, page.id, {
+        directory: Option.some("/"),
+        size: Option.none(),
+        fps: Option.none()
+      })
+      yield* Capture.stopScreencasts(state)
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(file)))
+    }))
+
+  describe("the duration of a Firefox recording", () => {
+    const frames = readFileSync(new URL("./fixtures/firefox-video-with-frames.webm", import.meta.url))
+    /** Where the fixture's Duration element starts, and its data: a float of eight zero bytes. */
+    const durationElement = 86
+    const durationData = 89
+    assert.deepStrictEqual(
+      Array.from(frames.subarray(durationElement, durationData + 8)),
+      [0x44, 0x89, 0x88, 0, 0, 0, 0, 0, 0, 0, 0]
+    )
+
+    /** `frames` with its 11-byte Duration element replaced by as many bytes. */
+    const withInfo = (replacement: ReadonlyArray<number>) => {
+      assert.strictEqual(replacement.length, 11)
+      const bytes = Uint8Array.from(frames)
+      bytes.set(replacement, durationElement)
+      return bytes
+    }
+
+    /** What a recording leaves of `bytes`, written as Firefox's file before its stop is answered. */
+    const recorded = Effect.fnUntraced(function*(
+      bytes: Uint8Array,
+      options: {
+        readonly fps?: number
+        readonly wrap?: (fs: FileSystem.FileSystem) => FileSystem.FileSystem
+      } = {}
+    ) {
+      const directory = yield* Effect.acquireRelease(
+        Effect.sync(() => mkdtempSync(join(tmpdir(), "strider-webm-"))),
+        (made) => Effect.sync(() => rmSync(made, { recursive: true, force: true }))
+      )
+      const path = join(directory, "video.webm")
+      writeFileSync(path, bytes)
+      const { state: original, page } = yield* withPage({
+        "browsingContext.startScreencast": { screencast: "video" },
+        "browsingContext.stopScreencast": { path }
+      })
+      const fileSystem = yield* FileSystem.FileSystem
+      const state = { ...original, fileSystem: options.wrap?.(fileSystem) ?? fileSystem }
+      const file = yield* Capture.video(state, page.id, {
+        directory: Option.some(directory),
+        size: Option.none(),
+        fps: Option.fromUndefinedOr(options.fps)
+      })
+      yield* Capture.stopScreencasts(state)
+      assert.deepStrictEqual(yield* Effect.exit(file), Exit.succeed(path))
+      return Uint8Array.from(readFileSync(path))
+    }, Effect.provide(NodeServices.layer))
+
+    /** Asserts that `after` is `before` but for its Duration, and gives that. */
+    const duration = (before: Uint8Array, after: Uint8Array, width: 4 | 8 = 8) => {
+      const view = new DataView(after.buffer, after.byteOffset + durationData, width)
+      const value = width === 4 ? view.getFloat32(0) : view.getFloat64(0)
+      const restored = Uint8Array.from(after)
+      restored.set(before.subarray(durationData, durationData + width), durationData)
+      assert.deepStrictEqual(restored, Uint8Array.from(before))
+      return value
+    }
+
+    it.effect("is the last frame's time and the interval before it, in place of Firefox's zero", () =>
+      Effect.gen(function*() {
+        // The last two frames are at 762 and 801 ms
+        assert.strictEqual(duration(frames, yield* recorded(frames)), 840)
+      }))
+
+    it.effect("keeps a 4-byte Duration's width", () =>
+      Effect.gen(function*() {
+        const bytes = withInfo([0x44, 0x89, 0x84, 0, 0, 0, 0, 0xec, 0x82, 0, 0])
+        assert.strictEqual(duration(bytes, yield* recorded(bytes), 4), 840)
+      }))
+
+    it.effect("ends with a last frame's own BlockDuration, at its signed time in its Cluster", () =>
+      Effect.gen(function*() {
+        // A Cluster of unknown size at 1000 ms
+        const cluster = [0x1f, 0x43, 0xb6, 0x75, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xe7, 0x82, 0x03, 0xe8]
+        // A BlockGroup of a Block 50 ms before it, and a BlockDuration of 10 ms
+        const group = [0xa0, 0x8a, 0xa1, 0x85, 0x81, 0xff, 0xce, 0x00, 0x00, 0x9b, 0x81, 0x0a]
+        const bytes = Uint8Array.from([...frames, ...cluster, ...group])
+        assert.strictEqual(duration(bytes, yield* recorded(bytes)), 960)
+      }))
+
+    it.effect("preserves an existing positive Duration from the muxer", () =>
+      Effect.gen(function*() {
+        const bytes = Uint8Array.from(frames)
+        new DataView(bytes.buffer).setFloat64(durationData, 900)
+        assert.strictEqual(duration(bytes, yield* recorded(bytes)), 900)
+      }))
+
+    it.effect("uses a BlockDuration that precedes its Block in the same group", () =>
+      Effect.gen(function*() {
+        const cluster = [0x1f, 0x43, 0xb6, 0x75, 0xff, 0xe7, 0x82, 0x03, 0xe8]
+        const group = [0xa0, 0x8a, 0x9b, 0x81, 0x0a, 0xa1, 0x85, 0x81, 0xff, 0xce, 0x00, 0x00]
+        const bytes = Uint8Array.from([...frames, ...cluster, ...group])
+        assert.strictEqual(duration(bytes, yield* recorded(bytes)), 960)
+      }))
+
+    it.effect("counts up to the last complete frame of a file that ends within one", () =>
+      Effect.gen(function*() {
+        // The last whole frames are at 740 and 762 ms
+        const bytes = frames.subarray(0, frames.length - 1)
+        assert.strictEqual(duration(bytes, yield* recorded(bytes)), 784)
+      }))
+
+    it.effect("is one frame at the recording's rate, or at 30 a second, for a single frame at 0", () =>
+      Effect.gen(function*() {
+        const bytes = frames.subarray(0, 1633)
+        assert.closeTo(duration(bytes, yield* recorded(bytes)), 1000 / 30, 1e-9)
+        assert.strictEqual(duration(bytes, yield* recorded(bytes, { fps: 25 })), 40)
+      }))
+
+    it.effect("leaves a file without a Duration it can overwrite as Firefox wrote it", () =>
+      Effect.gen(function*() {
+        const none = withInfo([0xec, 0x89, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        assert.deepStrictEqual(yield* recorded(none), none)
+        const narrow = withInfo([0x44, 0x89, 0x82, 0, 0, 0xec, 0x84, 0, 0, 0, 0])
+        assert.deepStrictEqual(yield* recorded(narrow), narrow)
+      }))
+
+    it.effect("leaves a file it can't walk to the end as Firefox wrote it", () =>
+      Effect.gen(function*() {
+        const bytes = Uint8Array.from([...frames, ...new Uint8Array(32)])
+        assert.deepStrictEqual(yield* recorded(bytes), bytes)
+      }))
+
+    it.effect("puts Firefox's bytes back when the write fails partway", () =>
+      Effect.gen(function*() {
+        let failed = false
+        const after = yield* recorded(frames, {
+          wrap: (fs) => ({
+            ...fs,
+            open: (path, options) =>
+              Effect.map(fs.open(path, options), (file) =>
+                new Proxy(file, {
+                  get: (target, key) => {
+                    if (key !== "writeAll" || failed) {
+                      const value = Reflect.get(target, key, target)
+                      return typeof value === "function" ? value.bind(target) : value
+                    }
+                    return (buffer: Uint8Array) =>
+                      Effect.suspend(() => {
+                        failed = true
+                        return Effect.andThen(target.writeAll(buffer.subarray(0, 4)), fs.access(`${path}.missing`))
+                      })
+                  }
+                }))
+          })
+        })
+        assert.isTrue(failed)
+        assert.deepStrictEqual(after, Uint8Array.from(frames))
+      }))
+  })
+
   it.effect("hides a window's blank tab when a tree rebuild precedes its create reply", () =>
     Effect.gen(function*() {
       const closed = yield* Deferred.make<void>()
