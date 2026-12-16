@@ -580,6 +580,75 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
           }))
         }), timeout)
 
+      it.effect(
+        "reports the parsed initial popup document when the page wraps event registration",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button onclick="openEditor()">Open</button><script>
+              function openEditor() {
+                const popup = window.open()
+                const listen = popup.addEventListener.bind(popup)
+                popup.addEventListener = (type, ...args) => {
+                  if (type === "beforeinput") throw new Error("unsupported listener")
+                  return listen(type, ...args)
+                }
+              }
+              </script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              const popup = yield* openPopup(page)
+              yield* Effect.addFinalizer(() => popup.close().pipe(Effect.orDie))
+              yield* popup.status.waitFor((status) => status._tag === "Open" && status.document.readiness !== "loading")
+                .pipe(Deadline.within("2 seconds"))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "fails a guarded fill when a popup editor with undo history cancels and rewrites its text",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button onclick="openEditor()">Open</button><script>
+              function openEditor() {
+                const popup = window.open()
+                const doc = popup.document
+                doc.designMode = "on"
+                doc.body.focus()
+                doc.execCommand("insertText", false, "Before")
+                popup.addEventListener("input", () => { document.title = "input fired" }, true)
+                popup.addEventListener("beforeinput", event => {
+                  event.preventDefault()
+                  event.stopImmediatePropagation()
+                  const text = doc.body.firstChild
+                  text.data = ""
+                  text.appendData("After")
+                  document.title = doc.queryCommandEnabled("undo") ? "canceled with undo" : "no undo"
+                  popup.close()
+                }, true)
+              }
+              </script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              const popup = yield* openPopup(page)
+              const result = yield* popup.locator("body").fill("After").pipe(Effect.result)
+              const reason = yield* popup.closed
+              yield* page.pipe(Expect.toHaveTitle("canceled with undo"))
+              assert(result._tag === "Failure", String(result))
+              assert(Target.isTargetGone(result.failure))
+              assert.deepStrictEqual(result.failure.target, { _tag: "Page", id: popup.id })
+              assert.deepStrictEqual(result.failure.reason, reason)
+            }))
+          }),
+        timeout
+      )
+
       it.effect("completes a date clear whose input closes its popup", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture((origin) =>
