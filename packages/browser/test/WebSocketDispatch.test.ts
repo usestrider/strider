@@ -152,7 +152,7 @@ it("does not probe popup-replay deduplication during ordinary CDP context dispat
       origin: "https://example.com",
       auxData: { frameId: "frame", isDefault: true }
     }
-  }, { state, target })
+  }, { state, target, received: 0 })
   assert.strictEqual(state.realmsByUnique.size, 1)
   assert.strictEqual(facts[0]?._tag, "RealmAdded")
 })
@@ -183,7 +183,7 @@ it.effect("preserves a WebSocket target's realm identity when a known execution 
       realmsByContext: new Map(),
       realmsByUnique: new Map()
     } as unknown as CdpState.State
-    target.event = { state, target, handlers }
+    target.event = { state, target, received: 0, handlers }
     yield* CdpBridge.prepare(state, target, [{
       name: "binding",
       token: "token",

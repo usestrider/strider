@@ -235,4 +235,15 @@ describe("Browser.contexts", () => {
         )
       ))
     )))
+
+  it.effect("refuses a relative downloads directory when the browser's layer has no Path to resolve it with", () =>
+    Effect.gen(function*() {
+      const error = yield* Effect.scoped(Browser.newContext({ downloads: { directory: "downloads" } })).pipe(
+        Effect.flip
+      )
+      assert(UserContext.isUserContextError(error), String(error))
+      assert(error.reason._tag === "InvalidInput", String(error))
+      assert.strictEqual(error.reason.input, "downloads")
+      assert.include(error.reason.hint, "without Effect's Path")
+    }).pipe(Effect.provide(Browser.layerTest(""))))
 })

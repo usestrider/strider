@@ -16,9 +16,8 @@
  */
 import * as Data from "effect/Data"
 import type * as Effect from "effect/Effect"
-import type * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
-import * as Redacted from "effect/Redacted"
+import type * as Redacted from "effect/Redacted"
 import type * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
 import type * as SubscriptionRef from "effect/SubscriptionRef"
@@ -42,6 +41,7 @@ import type * as UncaughtException from "../UncaughtException.ts"
 import type * as Url from "../Url.ts"
 import type * as UserContext from "../UserContext.ts"
 import type * as WebAuthn from "../WebAuthn.ts"
+import type * as WebSocketRoute from "../WebSocketRoute.ts"
 import * as BrowserClock from "./browserClock.ts"
 import type * as Geometry from "./geometry.ts"
 
@@ -279,6 +279,10 @@ export type Fact =
     readonly navigable: Target.NavigableId
     readonly url: Url.Url
     readonly origin: string
+    /**
+     * The frame's name as the backend reports it with the document: `None` when it reports none, or an empty one.
+     */
+    readonly name: Option.Option<string>
     readonly createdBy: DocumentCreatedBy
     /** The document it replaced, which ended with `DocumentReplaced`. */
     readonly replaced: Option.Option<Target.DocumentId>
@@ -325,6 +329,11 @@ export type Fact =
     readonly navigable: Target.NavigableId
     readonly url: Url.Url
     readonly initiatedAs: InitiatedAs
+    /**
+     * Whether it keeps the navigable's document, as a fragment, history API, or same-document traversal does; a
+     * traversal or any other navigation that loads a new document is `false`.
+     */
+    readonly sameDocument: boolean
   }
   | {
     readonly _tag: "NavigationEnded"
@@ -338,7 +347,15 @@ export type Fact =
     readonly document: Target.DocumentId
     readonly navigation: PageNavigation.Id
   }
-  | { readonly _tag: "RequestSent"; readonly request: NetworkRequest.NetworkRequest }
+  | {
+    readonly _tag: "RequestSent"
+    readonly request: NetworkRequest.NetworkRequest
+    /**
+     * The context of a request whose initiator names no frame or realm but that the backend knows to be the
+     * context's, as stock WebKit's download of a service worker's script: its events reach the context alone.
+     */
+    readonly context?: UserContext.Id | undefined
+  }
   /**
    * A hop named before its request event, as when a Fetch pause comes before it: the hop's `RequestSent` follows,
    * or its `HopWithdrawn` if the request event never comes.
@@ -354,8 +371,15 @@ export type Fact =
     readonly hop: NetworkRequest.HopId
     /** The response's bytes as transferred, headers and all; `None` where the backend doesn't report them. */
     readonly transferBytes: Option.Option<number>
-    /** The response body's bytes as transferred, before decoding; `None` where the backend doesn't report them. */
+    /**
+     * The response body's own length, content-coded, without transfer framing; `None` where the backend doesn't
+     * report it.
+     */
     readonly bodyBytes: Option.Option<number>
+    /** The request's header block as sent, in bytes; `None` where the backend doesn't report it. */
+    readonly requestHeadersBytes: Option.Option<number>
+    /** The response's header block as received, in bytes; `None` where the backend doesn't report it. */
+    readonly responseHeadersBytes: Option.Option<number>
     /** The response's protocol, where the backend says it only as the response ends (WebKit). */
     readonly httpVersion?: string | undefined
     /** The server's address, where the backend says it only as the response ends (WebKit). */
@@ -372,12 +396,17 @@ export type Fact =
     readonly _tag: "HopHeaders"
     readonly hop: NetworkRequest.HopId
     readonly phase: "request" | "response"
-    readonly headers: Headers.Headers
+    /** The header fields in order, a name sent more than once once for each time. */
+    readonly fields: ReadonlyArray<NetworkRequest.HeaderField>
   }
   | {
     readonly _tag: "RequestFailed"
     readonly hop: NetworkRequest.HopId
     readonly error: string
+    /** The request's header block as sent, in bytes, where the backend reported it before the hop failed. */
+    readonly requestHeadersBytes: Option.Option<number>
+    /** The response's header block as received, in bytes, where the backend reported it before the hop failed. */
+    readonly responseHeadersBytes: Option.Option<number>
     readonly canceled: boolean
     readonly at: MonotonicInstant.MonotonicInstant
   }
@@ -507,6 +536,7 @@ export type RemoteValue =
       | "typedarray"
       | "arraybuffer"
       | "window"
+      | "platformobject"
     readonly handle?: HandleId | undefined
   }
 
@@ -537,7 +567,8 @@ export const describedNode = (
 
 /**
  * An argument for an evaluation: a value to serialize, a handle the caller holds, or a node by its binding,
- * resolved in the realm called, whichever world it came from.
+ * resolved in the realm called, whichever world it came from. A remote value nested in a value that carries a
+ * handle crosses as that handle, as BiDi's `script.LocalValue` takes a remote reference at any depth.
  */
 export type LocalValue =
   | { readonly _tag: "Value"; readonly value: RemoteValue }
@@ -593,7 +624,21 @@ export type Override =
     readonly deviceScaleFactor: number
     readonly mobile: boolean
   }
-  | { readonly _tag: "UserAgent"; readonly userAgent: string; readonly platform: Option.Option<string> }
+  | {
+    readonly _tag: "UserAgent"
+    readonly userAgent: string
+    readonly platform: Option.Option<string>
+    /** The user-agent client hints that describe it; CDP's alone. */
+    readonly clientHints: Option.Option<
+      {
+        readonly platform: string
+        readonly platformVersion: string
+        readonly architecture: string
+        readonly model: string
+        readonly mobile: boolean
+      }
+    >
+  }
   | { readonly _tag: "Locale"; readonly locale: string }
   | { readonly _tag: "TimeZone"; readonly timeZone: string }
   | {
@@ -636,7 +681,7 @@ export interface HostBridge {
   readonly receive: (
     realm: Target.RealmId,
     payload: Effect.Effect<string, AdapterError>,
-    origin: import("../WebSocketRoute.ts").Initiator,
+    origin: WebSocketRoute.Initiator,
     // On true, ownership of release transfers to the host, even if fetch never starts.
     // isAlive reads the originating adapter realm entry, never a replacement entry.
     ownership: { readonly isAlive: () => boolean; readonly release?: Effect.Effect<void> | undefined }
@@ -710,6 +755,11 @@ export type Declaration =
     readonly bodies: ReadonlyArray<"request" | "response">
     /** Bytes kept per body, at most; larger ones aren't kept. */
     readonly maxBytes: number
+    /**
+     * Requests whose response bodies this collection doesn't want, by resource type, such as a trace's scripts.
+     * A backend that can tell keeps none of theirs for this collection; another collection may still keep them.
+     */
+    readonly skipResponses?: ReadonlyArray<NetworkRequest.ResourceType> | undefined
     /** Reserve native encoding overhead for decoded request-byte subscriptions; legacy collectors keep their encoded limit. */
     readonly decodedRequestBytes?: true | undefined
     /**
@@ -739,16 +789,24 @@ export type Decision =
       readonly body?: Uint8Array | undefined
     }>
   }
+  /**
+   * The request is answered with this response, never reaching the server. Without a `statusText`, or with an
+   * empty one, the adapter sends the status's standard reason phrase, or `Unknown` for an unassigned status
+   * (`statusPhrases.ts`): Firefox and WebKit would report an empty one, and Chromium refuses a status it has
+   * no phrase for.
+   */
   | {
     readonly _tag: "Fulfill"
     readonly status: number
+    readonly statusText?: string | undefined
     readonly headers: Readonly<Record<string, string>>
     readonly body: Uint8Array
   }
   /**
    * A response paused at the response phase continues with its status or headers replaced, and its body as the
    * server sent it (`interception.responseHeaders`, Q93). Several cookies are one `set-cookie` value,
-   * a line each.
+   * a line each. A changed status is sent with its standard reason phrase, as a fulfilled one without a status
+   * text is.
    */
   | {
     readonly _tag: "ContinueResponse"
@@ -939,6 +997,11 @@ export interface UserContextOptions {
   /** The loopback port of the context's client certificate proxy, which its HTTPS traffic must go through. */
   readonly certificateProxy?: Option.Option<number> | undefined
   readonly acceptInsecureCerts: boolean
+  /**
+   * A `Downloads` declaration for the context follows its creation, before any page can open in it, so the backend
+   * need not set the context's download behavior as it creates it.
+   */
+  readonly downloadsDeclared?: boolean | undefined
 }
 
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
@@ -1043,8 +1106,8 @@ export const unsent = (error: AdapterError): AdapterError => new AdapterError({ 
 
 /**
  * An adapter error for a protocol failure. A command the browser doesn't implement is `Unsupported`, named by
- * its method, as every missing capability is; a time zone the browser refuses is `InvalidInput` naming
- * `timezone`; anything else is `Protocol`.
+ * its method, as every missing capability is, with the browser's own description as its hint where it gave one;
+ * a time zone the browser refuses is `InvalidInput` naming `timezone`; anything else is `Protocol`.
  */
 export const protocolError = (error: Protocol.ProtocolError): AdapterError =>
   new AdapterError({
@@ -1052,7 +1115,9 @@ export const protocolError = (error: Protocol.ProtocolError): AdapterError =>
       ? {
         _tag: "Unsupported",
         capability: error.reason.method,
-        hint: "This browser doesn't implement it"
+        hint: error.reason.description === undefined || error.reason.description === ""
+          ? "This browser doesn't implement it"
+          : error.reason.description
       }
       : refusedTimeZone(error.reason)
       ? new Reason.InvalidInput({
@@ -1142,6 +1207,17 @@ export interface AdapterConnection {
    */
   readonly pauseScope: PauseScope
   /**
+   * Whether a request continued with new headers or a new body goes with the `Cookie` it had when it paused, which
+   * the adapter sends again. Elsewhere the browser attaches its store's as the request goes, so the paused request's
+   * isn't evidence of the one sent.
+   */
+  readonly continueKeepsCookie: boolean
+  /**
+   * The focus a context Strider creates has when its options name none: `"emulated"` where the backend can open its
+   * pages as tabs that keep rendering behind one another, `"system"` elsewhere.
+   */
+  readonly defaultFocus: "system" | "emulated"
+  /**
    * Whether the protocol reports a `document.open()` in a page, ordered after the old document's readiness and
    * before its replacement's, so `setContent` can wait for the replacement's readiness in the model. Where it
    * doesn't, `setContent` waits on a listener it registers from its own world, which runs with the page's scripts
@@ -1184,8 +1260,8 @@ export interface AdapterConnection {
   /** Creates a page and waits until it is ready: initialized, with the declarations in force. */
   readonly createPage: (context: UserContext.Id) => Effect.Effect<Target.NavigableId, AdapterError>
   /**
-   * Closes a page, returning once the browser has answered, or once the command is sent where the reply waits on a
-   * beforeunload prompt; its end is the page's fact, which L1 waits for.
+   * Closes a page, returning once the browser has answered; with `runBeforeUnload`, a backend whose reply waits on
+   * the beforeunload prompt returns once the command is sent. Its end is the page's fact, which L1 waits for.
    */
   readonly closePage: (page: Target.NavigableId, options: ClosePage) => Effect.Effect<void, AdapterError>
   /** Reads the viewport declaration in force, without measuring the browser window. */
@@ -1222,6 +1298,16 @@ export interface AdapterConnection {
    * browser sent before its reply has been folded into the model. A navigable already gone needs no command.
    */
   readonly settled: (navigable: Target.NavigableId) => Effect.Effect<void>
+  /**
+   * Calls a function in a realm. `Gone` when the realm had ended, in which case nothing is sent, or when it ends
+   * under the call. An answer to a call by value stands though its page closed before the adapter read it, whichever
+   * the browser sent first (Firefox reports the realm's end before the answer), so a call that closed its own page
+   * succeeds where the browser answers it. A call whose answer misses the command's deadline fails with that
+   * `NoReply`, its page closed or not, since nothing said whether it ran. A call that returns a handle ends with its
+   * realm, and so does a call whose realm a navigation ended. On stock WebKit, an answer still to come is waited for
+   * only when a script closed the page, and a value that holds nodes, which go with the realm and take more commands
+   * in it to read, ends with the realm however the page closed.
+   */
   readonly evaluate: (realm: Target.RealmId, call: EvaluationCall) => Effect.Effect<RemoteResult, AdapterError>
   /**
    * Releases handles: a group given whole in one command (CDP's and WebKit's `Runtime.releaseObjectGroup`), the
@@ -1261,6 +1347,13 @@ export interface AdapterConnection {
   readonly geometry: (node: NodeBinding, kind: Geometry.Kind) => Effect.Effect<Geometry.Result, AdapterError>
 
   // Obligations and declarations
+  /**
+   * Sends a decision for an obligation. A `Dismiss` of a `beforeunload` prompt returns once the browser has ended the
+   * close or navigation the prompt held, so the page takes the next one, whichever of the page's frames opened it.
+   * How a backend knows that is its own. Chromium's waits on the session of the renderer that opened the prompt, and
+   * fails with the frame's `Gone` if that frame is removed or that session ends before the renderer has answered,
+   * since neither ends the attempt as refused. Firefox's answers the prompt on its browsing context.
+   */
   readonly resolve: (obligation: ObligationId, decision: Decision) => Effect.Effect<void, AdapterError>
   /** Registers a declaration for the scope: applied to every target in scope before this returns, and to new targets before their scripts run. */
   readonly declare: (
@@ -1305,8 +1398,11 @@ export interface AdapterConnection {
   ) => Effect.Effect<Stream.Stream<ScreencastFrame, AdapterError>, AdapterError, Scope.Scope>
   /**
    * Records a page to a video file while the scope lives, in the options' directory or else where its context's
-   * downloads go (on WebKit, its video directory): what it returns
-   * completes with the file's path once the scope has closed and the browser has written it (`capability.video`).
+   * downloads go (on WebKit, its video directory): what it returns completes with the file's path once the
+   * recording has stopped and the file is written, or fails with `BackendFailure` when no file with a frame could
+   * be written (`capability.video`). A recording stops when the scope closes, or before then when its page ends;
+   * on Firefox, also when the connection closes the browser, which would otherwise exit leaving the file empty. A
+   * connection that ends before the recording stops fails it.
    */
   readonly video: (
     page: Target.NavigableId,
@@ -1338,7 +1434,14 @@ export interface AdapterConnection {
     context: UserContext.Id,
     options?: { readonly page: Target.NavigableId }
   ) => Effect.Effect<void, AdapterError>
-  /** Sets each permission to `setting`, for one origin or, with none, every origin. */
+  /**
+   * The permissions the browser sets for a name the Permissions API writes, each set on its own by
+   * `grantPermissions`: the name alone, unless the browser checks what it covers against several, as Chromium does
+   * `local-network-access`. Two names whose permissions meet set the same thing, so L1 decides which declaration
+   * wins by these.
+   */
+  readonly permissionNames: (name: string) => ReadonlyArray<string>
+  /** Sets each permission, as `permissionNames` writes them, to `setting`, for one origin or, with none, every origin. */
   readonly grantPermissions: (
     context: UserContext.Id,
     origin: Option.Option<string>,

@@ -8,6 +8,7 @@
  */
 import * as Deferred from "effect/Deferred"
 import type * as Effect from "effect/Effect"
+import type * as FileSystem from "effect/FileSystem"
 import type * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
@@ -18,6 +19,7 @@ import type * as Script from "../../bidi-protocol/Script.ts"
 import type * as Dialog from "../../Dialog.ts"
 import type * as Download from "../../Download.ts"
 import type * as NetworkRequest from "../../NetworkRequest.ts"
+import type * as NetworkResponse from "../../NetworkResponse.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
@@ -26,8 +28,11 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
+import type * as RequestSizes from "../requestSizes.ts"
 import * as Retired from "../retired.ts"
+import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
+import type * as Input from "./input.ts"
 import * as SystemAccess from "./systemAccess.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -108,6 +113,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
    * with the URLs of their hops: the navigation it starts takes them as its own.
    */
   readonly earlyDocumentRequests: Map<string, { readonly request: RequestEntry; readonly urls: Set<string> }>
+  /** Cross-document navigations started on it, counted, so an answer asked before one knows it may be stale. */
+  crossDocumentStarts: number
   /** The documents it had, by URL: what a restore from the back/forward cache restores. */
   readonly past: Map<string, L1Target.DocumentId>
   /**
@@ -137,6 +144,8 @@ export interface DocumentEntry {
   navigationStarts?: ReadonlyMap<string, number> | undefined
   readonly realms: Set<RealmEntry>
   hadMainRealm: boolean
+  /** Reported parsed, since it was committed or last opened again. */
+  interactive: boolean
   complete: boolean
 }
 
@@ -188,8 +197,23 @@ export interface RequestEntry {
   cause: Option.Option<NetworkRequest.Cause>
   /** The current hop's completion; a successor gets a fresh latch. */
   finished: Deferred.Deferred<void, string>
-  /** A route fulfilled it, which Firefox reports as an ordinary response. */
+  /**
+   * A route fulfilled the current hop, which Firefox reports as an ordinary response. A redirect it fulfilled is
+   * followed by a hop that goes to the network, so a successor starts unfulfilled.
+   */
   fulfilled: boolean
+  /** The current hop's header blocks, as its response's start counted them, for a hop that then fails. */
+  headerBytes: RequestSizes.HeaderBytes
+  /**
+   * The response a route's continue reports, from when the command is sent until the browser accepts it or its
+   * request goes on, whichever Strider learns first: completion can come before the command's reply.
+   */
+  answering?: NetworkResponse.NetworkResponse | undefined
+  /**
+   * Firefox's `fromCache` for the current hop's response, true for its cache and a service worker alike: a body it
+   * refuses for such a response is one it didn't keep from its cache.
+   */
+  fromCache: boolean
   /**
    * Each hop's request body size, `null` where Firefox doesn't say: a request's data is its first body, which a
    * hop that sent none still answers with (QUIRKS.md, Q183).
@@ -213,6 +237,11 @@ export type ObligationEntry =
     readonly url: string
     /** Whether it loads a document into a navigable, the only request Firefox sends on to a new URL intact. */
     readonly navigation: boolean
+    /**
+     * At the response phase, the response as the network gave it, reported once the route decides, with what the
+     * route continued it with.
+     */
+    readonly response: NetworkResponse.NetworkResponse | undefined
   }
   | {
     readonly _tag: "Prompt"
@@ -249,12 +278,29 @@ export interface DownloadEntry {
   readonly folder: string | undefined
 }
 
+/** A running screencast: a video recording whose file Firefox finishes only when it is stopped. */
+export interface ScreencastEntry {
+  /** Its page's browsing context. */
+  readonly context: BrowsingContext.BrowsingContext
+  /** Stops it, once: a later call waits for the first one's result. */
+  readonly stop: Effect.Effect<void>
+  /** Fails its file with `error` unless it has settled: the connection ended before it was stopped. */
+  readonly lost: (error: Adapter.AdapterError) => void
+}
+
 export interface HandleEntry {
   readonly handle: Script.Handle
   readonly realm: Script.Realm
 }
 
 // ── The state ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/** A screenshot bound to its page's main document until its native reply (`captureGuard.ts`). */
+export interface CaptureGuard {
+  readonly page: L1Target.NavigableId
+  readonly document: L1Target.DocumentId | undefined
+  readonly replaced: (document: L1Target.DocumentId, received: number) => void
+}
 
 export interface State extends Kit.Ending {
   readonly proxyBindings: Map<string, {
@@ -266,6 +312,8 @@ export interface State extends Kit.Ending {
   readonly cleanupScope: Scope.Scope
   readonly options: Adapter.ConnectOptions
   readonly ids: Kit.Ids
+  /** The names this connection gives its sandboxes on the wire. */
+  readonly worlds: WorldNames.WorldNames
   readonly buffer: Kit.FactBuffer
   readonly control: ProtocolClient.FoldControl
   /** The connection's one session, once the client is made: the fold never needs it. */
@@ -283,9 +331,9 @@ export interface State extends Kit.Ending {
    * The context, and its origin and size, that a page's pointer input naming no frame went to when a button was
    * pressed, until every button is up; the mouse input between goes there too, while it lasts.
    */
-  readonly mouseCapture: Map<L1Target.NavigableId, import("./input.ts").PointerTarget>
+  readonly mouseCapture: Map<L1Target.NavigableId, Input.PointerTarget>
   /** The same for a touch, from its start until it ends or is canceled. */
-  readonly touchCapture: Map<L1Target.NavigableId, import("./input.ts").PointerTarget>
+  readonly touchCapture: Map<L1Target.NavigableId, Input.PointerTarget>
   /**
    * The context each page's last mouse event went to, until the page ends. The next one that goes to another first
    * moves the pointer out of each frame of another origin it leaves, and into each it enters (`crossFrames`).
@@ -304,10 +352,17 @@ export interface State extends Kit.Ending {
   /** Why each page that ended did, for an operation that names it after. */
   readonly endedPages: Map<L1Target.NavigableId, L1Target.CloseReason>
   readonly documents: Map<L1Target.DocumentId, DocumentEntry>
+  /** The screenshots in flight, each bound to its page's document. */
+  readonly captures: Set<CaptureGuard>
   readonly realms: Map<string, RealmEntry>
   readonly realmsById: Map<L1Target.RealmId, RealmEntry>
   /** The page of each dedicated worker, from its owner. */
   readonly workerPages: Map<RealmEntry, NavigableEntry>
+  /**
+   * What follows each realm the adapter ends, however it ends, with the reason it ended: a host bridge's
+   * consumers, which Firefox doesn't always tell with `script.realmDestroyed`.
+   */
+  readonly realmEnds: Set<(realm: RealmEntry, reason: L1Target.CloseReason) => void>
   readonly navigations: Map<string, NavigationEntry>
   readonly requests: Map<string, RequestEntry>
   readonly hops: Map<NetworkRequest.HopId, RequestEntry>
@@ -328,6 +383,10 @@ export interface State extends Kit.Ending {
   readonly collectors: Map<Adapter.RegistrationId, Network.Collector>
   /** A request data collector for each intercept with a request phase, so a route can read a body. */
   readonly requestCollectors: Map<Adapter.RegistrationId, Network.Collector>
+  /** The screencasts recording, until each is stopped: closing the browser stops them first. */
+  readonly screencasts: Set<ScreencastEntry>
+  /** What a launched browser's files, such as a recording's, are read through. */
+  readonly fileSystem: FileSystem.FileSystem | undefined
   /** Permissions granted or denied, by context, as `[origin, name]` JSON: BiDi has no reset, so they are set back. */
   readonly granted: Map<UserContext.Id, Set<string>>
   /**
@@ -379,6 +438,7 @@ export const make = (options: {
   readonly buffer: Kit.FactBuffer
   readonly control: ProtocolClient.FoldControl
   readonly root: () => ProtocolClient.Session
+  readonly fileSystem?: FileSystem.FileSystem | undefined
 }): State => {
   const requests = new Map<string, RequestEntry>()
   const hops = new Map<NetworkRequest.HopId, RequestEntry>()
@@ -392,6 +452,7 @@ export const make = (options: {
     cleanupScope: options.cleanupScope,
     options: options.connect,
     ids: options.ids,
+    worlds: WorldNames.make(),
     buffer: options.buffer,
     control: options.control,
     root: options.root,
@@ -408,9 +469,11 @@ export const make = (options: {
     pointerIn: new Map(),
     endedPages: new Map(),
     documents: new Map(),
+    captures: new Set(),
     realms: new Map(),
     realmsById: new Map(),
     workerPages: new Map(),
+    realmEnds: new Set(),
     navigations: new Map(),
     requests,
     hops,
@@ -438,6 +501,8 @@ export const make = (options: {
     carryLock: Semaphore.makeUnsafe(1),
     collectors: new Map(),
     requestCollectors: new Map(),
+    screencasts: new Set(),
+    fileSystem: options.fileSystem,
     granted: new Map(),
     preloads: [],
     unconfirmedPreloads: [],
