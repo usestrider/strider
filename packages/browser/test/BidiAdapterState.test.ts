@@ -134,7 +134,8 @@ const withPage = Effect.fnUntraced(function*(
     ended: false,
     pending: false,
     held: [],
-    workers: new Set()
+    workers: new Set(),
+    heldRegain: new Map()
   }
   state.realms.set(realm.bidi, realm)
   state.realmsById.set(realm.id, realm)
@@ -5255,7 +5256,8 @@ describe("BidiAdapter state", () => {
         ended: false,
         pending: true,
         held: [],
-        workers: new Set()
+        workers: new Set(),
+        heldRegain: new Map()
       }
       state.realms.set(pending.bidi, pending)
       state.realmsById.set(pending.id, pending)
@@ -6480,7 +6482,8 @@ it.effect("retires a Firefox missing realm without a handler error and reclaims 
       bidi: "R2" as Script.Realm,
       aliases: new Set(),
       held: [],
-      workers: new Set()
+      workers: new Set(),
+      heldRegain: new Map()
     }
     state.realms.set(replacement.bidi, replacement)
     state.realmsById.set(replacement.id, replacement)

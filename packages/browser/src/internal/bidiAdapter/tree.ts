@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import type * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
+import * as ConsoleMessage from "../../ConsoleMessage.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
 import * as L1Target from "../../Target.ts"
 import type * as Adapter from "../adapter.ts"
@@ -208,6 +209,7 @@ export const displaceRealm = (state: State, realm: RealmEntry): boolean => {
  */
 export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.CloseReason): void =>
   Kit.removeRealm(state.buffer, realm, reason, (realm) => {
+    realm.heldRegain.clear()
     for (const worker of Array.from(realm.workers)) removeRealm(state, worker, reason)
     for (const alias of realm.aliases) {
       if (state.realmAliases.get(alias) === realm) state.realmAliases.delete(alias)
@@ -410,6 +412,7 @@ export const commit = (
 
 /** Reports a window's realm as its document's, then what it logged while it was pending. */
 export const addWindowRealm = (state: State, realm: RealmEntry, document: DocumentEntry) => {
+  realm.heldRegain.clear()
   document.realms.add(realm)
   if (realm.world._tag === "Main") document.hadMainRealm = true
   state.buffer.announce(realm, {
@@ -495,7 +498,25 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
     for (const bidi of displaced.bidis) recordAlias(bidi)
   }
   document.displacedMain = false
-  for (const realm of realms) addWindowRealm(state, realm, document)
+  // Reconcile facts held while these replacement realms were pending for the same window: drop duplicates that a
+  // live same-origin same-world realm already emitted, and clear `frame` on held main-world console messages logged
+  // while a dedicated worker was alive on the same origin. Only `regainWindow` applies this; `commit` keeps new-document
+  // held facts untouched.
+  for (const realm of realms) {
+    if (realm.heldRegain.size > 0) {
+      let write = 0
+      for (const fact of realm.held) {
+        const meta = realm.heldRegain.get(fact)
+        if (meta?.duplicate) continue
+        realm.held[write++] = meta?.suppressFrame && fact._tag === "ConsoleMessage" && Option.isSome(fact.message.frame)
+          ? { ...fact, message: new ConsoleMessage.ConsoleMessage({ ...fact.message, frame: Option.none() }) }
+          : fact
+      }
+      realm.held.length = write
+      realm.heldRegain.clear()
+    }
+    addWindowRealm(state, realm, document)
+  }
   return true
 }
 

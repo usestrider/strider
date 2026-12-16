@@ -212,6 +212,36 @@ const introduced = / line \d+ > \w+$/
 const ownUrl = <F extends { readonly url: string }>(frame: F): F =>
   introduced.test(frame.url) ? { ...frame, url: "" } : frame
 
+const sameWorld = (a: Adapter.World, b: Adapter.World): boolean =>
+  a._tag === b._tag && (a._tag === "Main" || (b._tag === "Isolated" && a.name === b.name))
+
+/**
+ * Records per-held-fact metadata for a log or exception buffered while a window realm is pending. Applied only if
+ * `regainWindow` later adopts the realm into the current document (a real navigation `commit` clears and ignores it):
+ * - `duplicate`: an unended same-origin same-world realm was still live in the document and already emitted Firefox's
+ *   paired copy, so `regainWindow` drops this copy.
+ * - `suppressFrame`: a dedicated worker was alive on the same origin (owned by this realm, a live realm, or a
+ *   displaced realm of the document), so a pending main-world console message's frame is unknown (`Option.none()`).
+ */
+const recordHeldRegain = (realm: RealmEntry, fact: Adapter.Fact): void => {
+  if (!realm.pending) return
+  const document = realm.navigable?.document
+  if (document === undefined) return
+  const duplicate = Array.from(document.realms).some((current) =>
+    !current.ended && current.origin === realm.origin && sameWorld(current.world, realm.world)
+  )
+  const suppressFrame = fact._tag === "ConsoleMessage" && realm.world._tag === "Main" && (
+    realm.workers.size > 0 ||
+    Array.from(document.realms).some((current) =>
+      !current.ended && current.origin === realm.origin && current.workers.size > 0
+    ) ||
+    Array.from(document.displaced).some((displaced) =>
+      displaced.origin === realm.origin && displaced.workers.size > 0
+    )
+  )
+  if (duplicate || suppressFrame) realm.heldRegain.set(fact, { duplicate, suppressFrame })
+}
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Script.realmCreated, (params, { state }) => {
@@ -232,7 +262,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           ended: false,
           pending: false,
           held: [],
-          workers: new Set()
+          workers: new Set(),
+          heldRegain: new Map()
         }
         state.realms.set(realm.bidi, realm)
         state.realmsById.set(realm.id, realm)
@@ -277,7 +308,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         ended: false,
         pending: false,
         held: [],
-        workers: new Set()
+        workers: new Set(),
+        heldRegain: new Map()
       }
       owner?.workers.add(realm)
       displacedOwner?.workers.add(realm)
@@ -335,10 +367,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Log.entryAdded, (params, { state }) => {
       const realm = state.realms.get(params.source.realm)
       // After a download gives the same window a new realm id, Firefox 158 emits every subsequent console and
-      // javascript entry twice: once for the retired alias and once for the recovered live realm. Drop the alias
-      // copy so messages and exceptions are delivered once under the live realm (whose `frameOf` still suppresses
-      // the frame while `realm.workers.size > 0`).
-      if (realm === undefined && state.realmAliases.has(params.source.realm)) return
+      // javascript entry twice: once for the retired or displaced id (or an earlier alias) and once for the
+      // replacement window realm. Drop the retired/displaced copy so messages and exceptions are delivered once under
+      // the replacement realm (whose `frameOf`, or `regainWindow` for held entries, suppresses the frame while a
+      // dedicated worker is alive).
+      if (
+        realm === undefined &&
+        (state.realmAliases.has(params.source.realm) || state.displacedRealms.has(params.source.realm))
+      ) return
       const navigable = navigableOf(state, params.source.context)
       // BiDi's frames name no script. Firefox names code run by `eval` or `Function` by the script that ran it
       // (`https://example.com/ line 1 > eval`), which is not the code's own URL, and an evaluation's code by the
@@ -360,7 +396,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             release: () => Effect.void
           }
           : undefined
-        state.buffer.emitFrom(realm, {
+        const fact: Adapter.Fact = {
           _tag: "ConsoleMessage",
           realm: Option.some(realm.id),
           args,
@@ -377,7 +413,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             timestamp: EpochTime.fromMillis(params.timestamp),
             at: Adapter.now()
           })
-        })
+        }
+        recordHeldRegain(realm, fact)
+        state.buffer.emitFrom(realm, fact)
         return
       }
       if (params.type === "javascript") {
@@ -413,7 +451,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           })
         }
         if (realm === undefined) state.buffer.emit(fact)
-        else state.buffer.emitFrom(realm, fact)
+        else {
+          recordHeldRegain(realm, fact)
+          state.buffer.emitFrom(realm, fact)
+        }
       }
     })
 

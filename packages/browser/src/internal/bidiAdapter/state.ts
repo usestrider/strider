@@ -183,6 +183,11 @@ export interface RealmEntry extends Kit.RealmNode {
   displacedOwner?: DisplacedRealm | undefined
   /** The dedicated workers it owns that haven't ended. */
   readonly workers: Set<RealmEntry>
+  /**
+   * Per-held-fact regain metadata recorded while this realm is pending, applied only when `regainWindow` adopts
+   * it into the current document (never on a new document `commit`), and cleared on announcement or removal.
+   */
+  readonly heldRegain: Map<Adapter.Fact, { readonly duplicate: boolean; readonly suppressFrame: boolean }>
   readonly world: Adapter.World
   readonly origin: string
 }
