@@ -1628,6 +1628,11 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               const page = yield* SharedContext.newPage
               yield* page.goto(url, { waitUntil: "load" })
               const answered = yield* NetworkResponse.next(page, { method: "GET", url: `${api}/data` })
+              // Chromium reports CORS preflights on an independent pipe, so their request and response events can
+              // arrive after the fetch they precede is answered; await the preflight response before reading history.
+              const preflightAnswered = preflightReported[name]
+                ? yield* NetworkResponse.next(page, { method: "OPTIONS", url: `${api}/data` })
+                : undefined
               const fetched = yield* page.evaluateInMainWorld(
                 (target: string) => fetch(target, { headers: { "x-probe": "1" } }).then((response) => response.text()),
                 `${api}/data`
@@ -1635,6 +1640,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               assert.strictEqual(fetched, "{}", "the preflight passed and the fetch was answered")
               assert.deepStrictEqual(sent, ["OPTIONS", "GET"], "the browser sent a preflight")
               const response = yield* answered
+              const awaitedPreflight = preflightAnswered === undefined ? undefined : yield* preflightAnswered
               const requests = (yield* NetworkRequest.history(page, { url: `${api}/data` })).entries
               const responses = (yield* NetworkResponse.history(page, { url: `${api}/data` })).entries
               const methods = requests.map((request) => request.method)
@@ -1656,6 +1662,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               const preflightResponse = responses.find((entry) => entry.hop === preflight.hop)
               assert.isDefined(preflightResponse, "its response is in the page's responses")
               assert.strictEqual(preflightResponse.status, 204)
+              assert.deepStrictEqual(awaitedPreflight, preflightResponse)
             }))
           }),
         timeout
