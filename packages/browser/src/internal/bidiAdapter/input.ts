@@ -475,10 +475,16 @@ export const setFilesError =
       return Kit.unsupported("upload.folders", "WebDriver BiDi's input.setFiles takes files only")
     }
     if (description.includes("NS_ERROR_FILE_NOT_FOUND")) {
-      // "Failed to add file <path> ([Exception… NS_ERROR_FILE_NOT_FOUND …])": the given path it names exactly, since
-      // one path can begin with another
-      const path = files.find((file) => description.startsWith(`Failed to add file ${file} (`)) ??
-        /^Failed to add file (.+?) \(\[Exception/s.exec(description)?.[1]
+      // "Failed to add file <path> ([Exception… NS_ERROR_FILE_NOT_FOUND …])": extract the path before the exception
+      // first, then fall back to the longest given path that matches the prefix
+      const path = /^Failed to add file (.+) \(\[Exception/s.exec(description)?.[1] ??
+        files.reduce<string | undefined>(
+          (best, file) =>
+            description.startsWith(`Failed to add file ${file} (`) && (best === undefined || file.length > best.length)
+              ? file
+              : best,
+          undefined
+        )
       if (path !== undefined) {
         return new Adapter.AdapterError({
           reason: { _tag: "FileUnreadable", path, hint: "The browser found no file at that path" }
