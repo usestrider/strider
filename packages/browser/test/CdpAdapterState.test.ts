@@ -1522,6 +1522,52 @@ describe("CdpAdapter headers of a document response", () => {
       ).pipe(onTestClock, Effect.scoped))
   }
 
+  it.effect("completes terminal input on SessionEnded before Targets.ended marks the page ended", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const fixture = yield* pendingDocument()
+        const reason = new Protocol.SessionEnded({ why: "detached" })
+        const second: ProtocolClient.Session = {
+          ...session,
+          key: "S2" as Protocol.SessionKey,
+          sendOrdered: (_commands, onWritten) =>
+            onWritten === undefined
+              ? Effect.void
+              : Effect.sync(onWritten).pipe(
+                Effect.andThen(Effect.fail(new Protocol.ProtocolError({ reason })))
+              )
+        }
+        const state = { ...fixture.state, control: { ...control, session: () => second } }
+        Targets.register(Kit.handlers<State.Event>()).apply("Target.attachedToTarget", {
+          sessionId: second.key,
+          waitingForDebugger: false,
+          targetInfo: { targetId: "T2", type: "page", title: "", url: "about:blank", attached: true }
+        }, { state, target: undefined, received: 0 })
+        const page = state.targets.get(second)!.page!
+        yield* Deferred.succeed(page.ready, undefined)
+        yield* Deferred.succeed(page.treeRead, undefined)
+        fixture.commit()
+        yield* state.buffer.flush
+        const input = Input.make()
+        for (
+          const events of [
+            Input.click(input, { x: 10, y: 20 }, "left", 1),
+            Input.press(input, { key: "a", code: "KeyA", text: "a" })
+          ]
+        ) {
+          const dispatch = yield* CdpInput.dispatchInput(state, page.id, events).pipe(
+            Effect.provideService(Protocol.CommandTimeout, Duration.seconds(1)),
+            Effect.forkChild
+          )
+          yield* drain
+          assert.isFalse(page.ended)
+          const exit = dispatch.pollUnsafe()
+          assert.isDefined(exit)
+          assert.isTrue(Exit.isSuccess(exit))
+        }
+      })
+    ).pipe(onTestClock, Effect.scoped))
+
   it.effect("delivers a page crash before ending its session while another page awaits response headers", () =>
     Effect.gen(function*() {
       const fixture = yield* pendingDocument()
