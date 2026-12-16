@@ -2525,6 +2525,200 @@ describe("BidiAdapter state", () => {
       assert.strictEqual(d.r2.aliasIds.size, 0)
     }))
 
+  it.effect("keeps Protocol(NoReply) on an already-running R1 evaluation after regainWindow while R2 is live", () =>
+    Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          command.method === "script.callFunction"
+            ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+            : Effect.succeed({}),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { page, realm, state } = yield* withPage({}, {}, root)
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const fiber = yield* Effect.forkChild(
+        Evaluation.evaluate(state, realm.id, {
+          functionDeclaration: "() => new Promise(() => {})",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }),
+        { startImmediately: true }
+      )
+      yield* Deferred.await(sent)
+
+      const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+      event("browsingContext.navigationStarted", dl)
+      event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+      event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      assert.isTrue(realm.ended)
+      assert.isFalse(state.realms.get("R2")!.ended)
+      assert.isUndefined(fiber.pollUnsafe())
+
+      yield* Deferred.fail(
+        reply,
+        new Protocol.ProtocolError({
+          reason: new Protocol.NoReply({ method: "script.callFunction", timeout: Duration.seconds(1) })
+        })
+      )
+      const error = yield* Fiber.join(fiber).pipe(Effect.flip)
+      assert.strictEqual(error.reason._tag, "Protocol")
+      if (error.reason._tag === "Protocol") {
+        assert.strictEqual(error.reason.error.reason._tag, "NoReply")
+      }
+      assert.isUndefined(error.unsent)
+    }))
+
+  it.effect("never marks an in-flight R1 NoSuchFrame as unsent after commit while R2 is still live", () =>
+    Effect.gen(function*() {
+      for (const withPendingReplacement of [true, false]) {
+        const sent = yield* Deferred.make<void>()
+        const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+        const root = {
+          key: undefined,
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            command.method === "script.callFunction"
+              ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+              : Effect.succeed({}),
+          drainObserved: Effect.void
+        } as unknown as ProtocolClient.Session
+        const { page, realm, state } = yield* withPage({}, {}, root)
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const fiber = yield* Effect.forkChild(
+          Evaluation.evaluate(state, realm.id, {
+            functionDeclaration: "() => 1",
+            arguments: [],
+            awaitPromise: true,
+            result: "value",
+            userActivation: false
+          }),
+          { startImmediately: true }
+        )
+        yield* Deferred.await(sent)
+
+        const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+        event("browsingContext.navigationStarted", dl)
+        event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+        event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+        yield* state.buffer.flush
+        const r2 = state.realms.get("R2")!
+
+        event("browsingContext.navigationStarted", {
+          context: page.bidi,
+          navigation: "nav-next",
+          url: "about:blank",
+          timestamp: 2
+        })
+        if (withPendingReplacement) {
+          event("script.realmCreated", { realm: "R3", context: page.bidi, type: "window", origin: "null" })
+        }
+        event("browsingContext.navigationCommitted", {
+          context: page.bidi,
+          navigation: "nav-next",
+          url: "about:blank",
+          timestamp: 3
+        })
+        yield* state.buffer.flush
+        assert.isFalse(r2.ended)
+        assert.strictEqual(state.regainedIds.size, 0)
+
+        yield* Deferred.fail(
+          reply,
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({
+              method: "script.callFunction",
+              reason: "NoSuchFrame",
+              code: "no such frame",
+              description: "Realm with id R1 not found"
+            })
+          })
+        )
+        const error = yield* Fiber.join(fiber).pipe(Effect.flip)
+        assert.strictEqual(error.reason._tag, "Gone")
+        if (error.reason._tag === "Gone") {
+          assert.deepStrictEqual(error.reason.target, { _tag: "Realm", id: realm.id })
+          assert.strictEqual(error.reason.reason._tag, "RealmDestroyed")
+        }
+        assert.isUndefined(error.unsent)
+      }
+    }))
+
+  it.effect(
+    "reports PageClosed without unsent for realmOf and in-flight R1 NoSuchFrame while R2's page is closing",
+    () =>
+      Effect.gen(function*() {
+        const sent = yield* Deferred.make<void>()
+        const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+        const root = {
+          key: undefined,
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            command.method === "script.callFunction"
+              ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+              : Effect.succeed({}),
+          drainObserved: Effect.void
+        } as unknown as ProtocolClient.Session
+        const { page, realm, state } = yield* withPage({}, {}, root)
+        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const fiber = yield* Effect.forkChild(
+          Evaluation.evaluate(state, realm.id, {
+            functionDeclaration: "() => 1",
+            arguments: [],
+            awaitPromise: true,
+            result: "value",
+            userActivation: false
+          }),
+          { startImmediately: true }
+        )
+        yield* Deferred.await(sent)
+
+        const dl = { context: page.bidi, navigation: "dl-1", url: "http://example.test/f1", timestamp: 1 }
+        event("browsingContext.navigationStarted", dl)
+        event("browsingContext.downloadWillBegin", { ...dl, download: "D1", suggestedFilename: "f1.txt" })
+        event("script.realmCreated", { realm: "R2", context: page.bidi, type: "window", origin: "null" })
+        yield* state.buffer.flush
+        const r2 = state.realms.get("R2")!
+        assert.isFalse(r2.ended)
+
+        page.closing = new Target.PageClosed({ by: "command" })
+
+        const lookupError = yield* State.realmOf(state, realm.id).pipe(Effect.flip)
+        assert.strictEqual(lookupError.reason._tag, "Gone")
+        if (lookupError.reason._tag === "Gone") {
+          assert.deepStrictEqual(lookupError.reason.target, { _tag: "Realm", id: realm.id })
+          assert.strictEqual(lookupError.reason.reason._tag, "PageClosed")
+        }
+        assert.isUndefined(lookupError.unsent)
+
+        yield* Deferred.fail(
+          reply,
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({
+              method: "script.callFunction",
+              reason: "NoSuchFrame",
+              code: "no such frame",
+              description: "Realm with id R1 not found"
+            })
+          })
+        )
+        const callError = yield* Fiber.join(fiber).pipe(Effect.flip)
+        assert.strictEqual(callError.reason._tag, "Gone")
+        if (callError.reason._tag === "Gone") {
+          assert.deepStrictEqual(callError.reason.target, { _tag: "Realm", id: realm.id })
+          assert.strictEqual(callError.reason.reason._tag, "PageClosed")
+        }
+        assert.isUndefined(callError.unsent)
+      })
+  )
+
   it.effect("keeps all held logs and preserves frame on a real navigation commit even when the old document had workers", () =>
     Effect.gen(function*() {
       for (const displaceOld of [false, true]) {
