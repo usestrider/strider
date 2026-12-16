@@ -31,6 +31,7 @@ import {
   placement,
   type RealmEntry,
   realmOf,
+  sameWorld,
   type State
 } from "./state.ts"
 import { addWindowRealm, displaceRealm, endDisplaced, regainWindow, removeRealm } from "./tree.ts"
@@ -212,24 +213,76 @@ const introduced = / line \d+ > \w+$/
 const ownUrl = <F extends { readonly url: string }>(frame: F): F =>
   introduced.test(frame.url) ? { ...frame, url: "" } : frame
 
-const sameWorld = (a: Adapter.World, b: Adapter.World): boolean =>
-  a._tag === b._tag && (a._tag === "Main" || (b._tag === "Isolated" && a.name === b.name))
+/**
+ * Pair reconciliation key for Firefox 158's duplicated `log.entryAdded` events across the old and replacement realms
+ * of the same window: combines realm origin and world with the wire fields verified byte-for-byte identical across
+ * both copies (`type`, `level`, `method`, rendered/raw text, millisecond `timestamp`, and `stackTrace` call frames).
+ */
+const logPairKey = (
+  origin: string,
+  world: Adapter.World,
+  params: Log.Entry,
+  text: string
+): string =>
+  JSON.stringify([
+    origin,
+    world._tag,
+    world._tag === "Isolated" ? world.name : "",
+    params.type,
+    params.level,
+    "method" in params ? params.method : "",
+    text,
+    params.timestamp,
+    params.stackTrace?.callFrames.map((frame) => [
+      frame.url,
+      frame.functionName,
+      frame.lineNumber,
+      frame.columnNumber
+    ]) ?? []
+  ])
+
+/**
+ * Drops a late post-recovery copy on a live realm when its paired entry was already emitted by the retired realm
+ * before `regainWindow`: true when a pending count was consumed.
+ */
+const consumeRegainedLogDedupe = (realm: RealmEntry, key: string): boolean => {
+  const remaining = realm.regainedLogDedupe.get(key)
+  if (remaining === undefined || remaining <= 0) return false
+  if (remaining === 1) realm.regainedLogDedupe.delete(key)
+  else realm.regainedLogDedupe.set(key, remaining - 1)
+  return true
+}
+
+/**
+ * Records that a live realm of the current document actually emitted an entry while a matching same-origin same-world
+ * replacement realm was pending, so `regainWindow` drops the paired copy when it is held or arrives after recovery.
+ */
+const recordPendingLogDedupe = (realm: RealmEntry, key: string): void => {
+  const navigable = realm.navigable
+  const document = navigable?.document
+  if (
+    document === undefined || !document.realms.has(realm) ||
+    !navigable!.pendingRealms.some((pending) =>
+      !pending.ended && pending.origin === realm.origin && sameWorld(pending.world, realm.world)
+    )
+  ) return
+  const existing = document.pendingLogDedupe.get(key)
+  if (existing !== undefined) existing.count++
+  else document.pendingLogDedupe.set(key, { origin: realm.origin, world: realm.world, count: 1 })
+}
 
 /**
  * Records per-held-fact metadata for a log or exception buffered while a window realm is pending. Applied only if
  * `regainWindow` later adopts the realm into the current document (a real navigation `commit` clears and ignores it):
- * - `duplicate`: an unended same-origin same-world realm was still live in the document and already emitted Firefox's
- *   paired copy, so `regainWindow` drops this copy.
+ * - `key`: pair key reconciled against `document.pendingLogDedupe` so `regainWindow` drops this held copy only when a
+ *   matching live realm actually emitted its paired copy (handling either wire order across displacement and recovery).
  * - `suppressFrame`: a dedicated worker was alive on the same origin (owned by this realm, a live realm, or a
  *   displaced realm of the document), so a pending main-world console message's frame is unknown (`Option.none()`).
  */
-const recordHeldRegain = (realm: RealmEntry, fact: Adapter.Fact): void => {
+const recordHeldRegain = (realm: RealmEntry, fact: Adapter.Fact, key: string): void => {
   if (!realm.pending) return
   const document = realm.navigable?.document
   if (document === undefined) return
-  const duplicate = Array.from(document.realms).some((current) =>
-    !current.ended && current.origin === realm.origin && sameWorld(current.world, realm.world)
-  )
   const suppressFrame = fact._tag === "ConsoleMessage" && realm.world._tag === "Main" && (
     realm.workers.size > 0 ||
     Array.from(document.realms).some((current) =>
@@ -237,7 +290,7 @@ const recordHeldRegain = (realm: RealmEntry, fact: Adapter.Fact): void => {
     ) ||
     Array.from(document.displaced).some((displaced) => displaced.origin === realm.origin && displaced.workers.size > 0)
   )
-  if (duplicate || suppressFrame) realm.heldRegain.set(fact, { duplicate, suppressFrame })
+  realm.heldRegain.set(fact, { key, suppressFrame })
 }
 
 export const register = (handlers: Kit.Handlers<Event>) =>
@@ -261,7 +314,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           pending: false,
           held: [],
           workers: new Set(),
-          heldRegain: new Map()
+          heldRegain: new Map(),
+          regainedLogDedupe: new Map()
         }
         state.realms.set(realm.bidi, realm)
         state.realmsById.set(realm.id, realm)
@@ -307,7 +361,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         pending: false,
         held: [],
         workers: new Set(),
-        heldRegain: new Map()
+        heldRegain: new Map(),
+        regainedLogDedupe: new Map()
       }
       owner?.workers.add(realm)
       displacedOwner?.workers.add(realm)
@@ -365,10 +420,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Log.entryAdded, (params, { state }) => {
       const realm = state.realms.get(params.source.realm)
       // After a download gives the same window a new realm id, Firefox 158 emits every subsequent console and
-      // javascript entry twice: once for the retired or displaced id (or an earlier alias) and once for the
-      // replacement window realm. Drop the retired/displaced copy so messages and exceptions are delivered once under
-      // the replacement realm (whose `frameOf`, or `regainWindow` for held entries, suppresses the frame while a
-      // dedicated worker is alive).
+      // javascript entry twice (in either order): once for the retired or displaced id (or an earlier alias) and once
+      // for the replacement window realm. Drop copies addressed to retired/displaced ids here; while both realms are
+      // alive, live emissions record their pair key in `document.pendingLogDedupe` and `regainWindow` reconciles
+      // held and post-recovery copies against what was actually emitted.
       if (
         realm === undefined &&
         (state.realmAliases.has(params.source.realm) || state.displacedRealms.has(params.source.realm))
@@ -386,6 +441,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         : { _tag: "Page", page: "" as L1Target.NavigableId }
       if (params.type === "console") {
         if (realm === undefined) return
+        const text = textOf(params)
+        const key = logPairKey(realm.origin, realm.world, params, text)
+        if (!realm.pending) {
+          if (consumeRegainedLogDedupe(realm, key)) return
+          recordPendingLogDedupe(realm, key)
+        }
         // Only where a subscriber asked for them does a message keep its arguments: BiDi gives them by value, with no
         // handle to own, and a node by its shared id
         const args = navigable !== undefined && state.registry.consoleArguments(placement(navigable))
@@ -401,7 +462,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           message: new ConsoleMessage.ConsoleMessage({
             // The console method says what the page wrote; BiDi's level is coarser (`console.log` is `info`)
             level: Kit.consoleLevel("method" in params ? params.method : "log"),
-            text: textOf(params),
+            text,
             location,
             stackTrace,
             origin,
@@ -412,12 +473,17 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             at: Adapter.now()
           })
         }
-        recordHeldRegain(realm, fact)
+        recordHeldRegain(realm, fact, key)
         state.buffer.emitFrom(realm, fact)
         return
       }
       if (params.type === "javascript") {
         const text = params.text ?? ""
+        const key = realm === undefined ? undefined : logPairKey(realm.origin, realm.world, params, text)
+        if (realm !== undefined && !realm.pending) {
+          if (consumeRegainedLogDedupe(realm, key!)) return
+          recordPendingLogDedupe(realm, key!)
+        }
         // A thrown value that isn't an Error, such as a string, reads as an Error whose message is the value
         const primitive = text.startsWith(uncaughtValue)
         const colon = primitive ? -1 : text.indexOf(": ")
@@ -450,7 +516,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         }
         if (realm === undefined) state.buffer.emit(fact)
         else {
-          recordHeldRegain(realm, fact)
+          recordHeldRegain(realm, fact, key!)
           state.buffer.emitFrom(realm, fact)
         }
       }

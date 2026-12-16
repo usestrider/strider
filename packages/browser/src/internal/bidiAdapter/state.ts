@@ -164,6 +164,13 @@ export interface DocumentEntry {
   readonly realms: Set<RealmEntry>
   /** Realms retired by `NoSuchFrame` while a same-origin replacement main realm was pending. */
   readonly displaced: Set<DisplacedRealm>
+  /**
+   * Counts of log and exception entries already emitted by live realms of this document while a matching same-origin
+   * same-world replacement realm was pending, keyed by `logPairKey`. Reconciled by `regainWindow` against held
+   * copies (with any leftover count transferred to the recovered realm's `regainedLogDedupe`) and never consulted on
+   * a new document `commit`.
+   */
+  readonly pendingLogDedupe: Map<string, { readonly origin: string; readonly world: Adapter.World; count: number }>
   /** Whether a main realm of this document was displaced (replacement evidence on commit). */
   displacedMain: boolean
   hadMainRealm: boolean
@@ -187,7 +194,13 @@ export interface RealmEntry extends Kit.RealmNode {
    * Per-held-fact regain metadata recorded while this realm is pending, applied only when `regainWindow` adopts
    * it into the current document (never on a new document `commit`), and cleared on announcement or removal.
    */
-  readonly heldRegain: Map<Adapter.Fact, { readonly duplicate: boolean; readonly suppressFrame: boolean }>
+  readonly heldRegain: Map<Adapter.Fact, { readonly key: string; readonly suppressFrame: boolean }>
+  /**
+   * Counts of log and exception entries emitted by a retired realm before `regainWindow` whose paired copy on this
+   * recovered realm had not yet arrived, keyed by `logPairKey`. Checked on live emission so late post-recovery copies
+   * are dropped once, and cleared on displacement or removal.
+   */
+  readonly regainedLogDedupe: Map<string, number>
   readonly world: Adapter.World
   readonly origin: string
 }
@@ -536,6 +549,9 @@ export interface Event {
 }
 
 // ── Keys ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+export const sameWorld = (a: Adapter.World, b: Adapter.World): boolean =>
+  a._tag === b._tag && (a._tag === "Main" || (b._tag === "Isolated" && a.name === b.name))
 
 export const navigableOf = (state: State, context: string | null | undefined) =>
   context === null || context === undefined ? undefined : state.navigables.get(context)

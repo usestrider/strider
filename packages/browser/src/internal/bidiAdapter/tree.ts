@@ -19,15 +19,16 @@ import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache } from "./declare.ts"
-import type {
-  CacheHold,
-  ContextEntry,
-  DisplacedRealm,
-  DocumentEntry,
-  NavigableEntry,
-  NavigationEntry,
-  RealmEntry,
-  State
+import {
+  type CacheHold,
+  type ContextEntry,
+  type DisplacedRealm,
+  type DocumentEntry,
+  type NavigableEntry,
+  type NavigationEntry,
+  type RealmEntry,
+  sameWorld,
+  type State
 } from "./state.ts"
 import * as SystemAccess from "./systemAccess.ts"
 import * as Windows from "./windows.ts"
@@ -180,6 +181,7 @@ export const displaceRealm = (state: State, realm: RealmEntry): boolean => {
     if (state.realmAliases.get(alias) === realm) state.realmAliases.delete(alias)
   }
   realm.aliases.clear()
+  realm.regainedLogDedupe.clear()
   const workers = new Set(realm.workers)
   const displaced: DisplacedRealm = {
     bidi: realm.bidi,
@@ -210,6 +212,7 @@ export const displaceRealm = (state: State, realm: RealmEntry): boolean => {
 export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.CloseReason): void =>
   Kit.removeRealm(state.buffer, realm, reason, (realm) => {
     realm.heldRegain.clear()
+    realm.regainedLogDedupe.clear()
     for (const worker of Array.from(realm.workers)) removeRealm(state, worker, reason)
     for (const alias of realm.aliases) {
       if (state.realmAliases.get(alias) === realm) state.realmAliases.delete(alias)
@@ -227,8 +230,20 @@ export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.Cl
       const navigable = realm.navigable!
       cancelRestoration(navigable)
       navigable.pendingRealms.splice(pending, 1)
-      if (realm.world._tag === "Main" && navigable.document !== undefined && navigable.document.displaced.size > 0) {
-        for (const displaced of Array.from(navigable.document.displaced)) {
+      const document = navigable.document
+      if (document !== undefined && document.pendingLogDedupe.size > 0) {
+        for (const [key, entry] of document.pendingLogDedupe) {
+          if (
+            !navigable.pendingRealms.some((other) =>
+              !other.ended && other.origin === entry.origin && sameWorld(other.world, entry.world)
+            )
+          ) {
+            document.pendingLogDedupe.delete(key)
+          }
+        }
+      }
+      if (realm.world._tag === "Main" && document !== undefined && document.displaced.size > 0) {
+        for (const displaced of Array.from(document.displaced)) {
           if (
             !navigable.pendingRealms.some((other) =>
               !other.ended && other.world._tag === "Main" && other.origin === displaced.origin
@@ -323,6 +338,7 @@ export const removeNavigable = (
     state.touchCapture.delete(navigable.id)
     state.pointerIn.delete(navigable.id)
     if (navigable.document !== undefined) {
+      navigable.document.pendingLogDedupe.clear()
       endDocumentDisplaced(state, navigable.document, reason)
       for (const realm of Array.from(navigable.document.realms)) removeRealm(state, realm, reason)
       state.documents.delete(navigable.document.id)
@@ -368,6 +384,7 @@ export const commit = (
     navigation,
     realms: new Set(),
     displaced: new Set(),
+    pendingLogDedupe: new Map(),
     displacedMain: false,
     hadMainRealm: false,
     interactive: false,
@@ -388,6 +405,7 @@ export const commit = (
     evidence
   })
   if (old !== undefined) {
+    old.pendingLogDedupe.clear()
     state.documents.delete(old.id)
     navigable.past.set(old.url, old.id)
     const displacedMain = old.displacedMain || Array.from(old.displaced).some((displaced) => displaced.main)
@@ -498,16 +516,25 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
     for (const bidi of displaced.bidis) recordAlias(bidi)
   }
   document.displacedMain = false
-  // Reconcile facts held while these replacement realms were pending for the same window: drop duplicates that a
-  // live same-origin same-world realm already emitted, and clear `frame` on held main-world console messages logged
-  // while a dedicated worker was alive on the same origin. Only `regainWindow` applies this; `commit` keeps new-document
-  // held facts untouched.
+  // Reconcile facts held while these replacement realms were pending for the same window against what live realms
+  // actually emitted (`document.pendingLogDedupe`): drop held copies matched by a live emission, keep unmatched copies
+  // (clearing `frame` on main-world console messages logged while a dedicated worker was alive on the same origin),
+  // and transfer any leftover live-emission counts to the matching recovered realm's `regainedLogDedupe` so late
+  // post-recovery copies are dropped once. Only `regainWindow` applies this; `commit` keeps new-document held facts
+  // and frames untouched.
   for (const realm of realms) {
     if (realm.heldRegain.size > 0) {
       let write = 0
       for (const fact of realm.held) {
         const meta = realm.heldRegain.get(fact)
-        if (meta?.duplicate) continue
+        if (meta !== undefined) {
+          const seen = document.pendingLogDedupe.get(meta.key)
+          if (seen !== undefined && seen.count > 0) {
+            if (seen.count === 1) document.pendingLogDedupe.delete(meta.key)
+            else seen.count--
+            continue
+          }
+        }
         realm.held[write++] = meta?.suppressFrame && fact._tag === "ConsoleMessage" && Option.isSome(fact.message.frame)
           ? { ...fact, message: new ConsoleMessage.ConsoleMessage({ ...fact.message, frame: Option.none() }) }
           : fact
@@ -515,8 +542,18 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
       realm.held.length = write
       realm.heldRegain.clear()
     }
-    addWindowRealm(state, realm, document)
   }
+  for (const [key, entry] of document.pendingLogDedupe) {
+    if (entry.count <= 0) continue
+    const target = realms.find((realm) =>
+      !realm.ended && realm.origin === entry.origin && sameWorld(realm.world, entry.world)
+    )
+    if (target !== undefined) {
+      target.regainedLogDedupe.set(key, (target.regainedLogDedupe.get(key) ?? 0) + entry.count)
+    }
+  }
+  document.pendingLogDedupe.clear()
+  for (const realm of realms) addWindowRealm(state, realm, document)
   return true
 }
 
