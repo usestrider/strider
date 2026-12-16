@@ -152,6 +152,8 @@ export interface RealmEntry extends Kit.RealmNode {
   readonly navigable: NavigableEntry | undefined
   /** A dedicated worker's owner, which it ends with: the realm that started it, or its window's under a new id. */
   owner?: RealmEntry | undefined
+  /** The dedicated workers it owns that haven't ended. */
+  readonly workers: Set<RealmEntry>
   readonly world: Adapter.World
   readonly origin: string
 }
@@ -177,6 +179,8 @@ export interface NavigationEntry extends Kit.NavigationNode {
   fetchFailed?: string | undefined
   /** Its document request was aborted. */
   documentAborted?: boolean | undefined
+  /** It ended as a download or with no content, which leaves the page's document in place. */
+  keptDocument?: boolean | undefined
   /** Its identity committed the error page of an earlier navigation, whose document it is. */
   committedOthersErrorPage?: boolean | undefined
 }

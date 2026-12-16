@@ -500,6 +500,8 @@ export class Vanished extends Schema.Error<Vanished>("@usestrider/browser/Target
  * - No cause seen: `Vanished`, for a target Strider knows is gone but not why.
  * - Documents and realms: `DocumentReplaced`, `DocumentEvicted`, `DocumentDestroyed`, `DocumentUnloaded`,
  *   `RealmDestroyed`. A realm that ends with its page carries the page's reason instead, such as `PageClosed`.
+ *   A dedicated worker can take the reason its frame ended, as on Firefox, where a removed frame's worker ends with
+ *   `FrameDetached`; on Chromium and WebKit it ends with `RealmDestroyed`.
  * - Connections: `NetworkConnectionClosed`, for a WebSocket or EventSource the page or the server closed, and
  *   `NetworkConnectionFailed`, for a WebSocket that ended on an error, with the browser's message, and
  *   `NetworkConnectionUnobserved`, for a WebSocket whose page-script observation was removed while it was open. A

@@ -2,7 +2,7 @@
  * The navigable tree as BiDi reports it: user contexts, navigables, documents, realms and navigations, added and
  * ended, with the facts each change makes. Firefox creates a new document's realm before `navigationCommitted`, so
  * a replacement main realm and its sandboxes are held for the next commit, which excludes the old realms, unless
- * nothing could commit another document, when it replaces the old realms in the same document (`evaluation.ts`).
+ * nothing could commit another document, when it replaces the old realms in the same document (`regainWindow`).
  */
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -143,9 +143,8 @@ const finishRestoration = (navigable: NavigableEntry) => {
  */
 export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.CloseReason): void =>
   Kit.removeRealm(state.buffer, realm, reason, (realm) => {
-    for (const worker of Array.from(state.realms.values())) {
-      if (worker.owner === realm) removeRealm(state, worker, reason)
-    }
+    for (const worker of Array.from(realm.workers)) removeRealm(state, worker, reason)
+    realm.owner?.workers.delete(realm)
     state.realms.delete(realm.bidi)
     state.realmsById.delete(realm.id)
     state.workerPages.delete(realm)
@@ -189,6 +188,11 @@ export const endNavigation = (
     const commandEnd = navigation.navigable.commandEnds.get(navigation.id)
     if (commandEnd !== undefined) Deferred.doneUnsafe(commandEnd, Effect.void)
     navigation.starts.clear()
+    if (outcome._tag === "Download" || outcome._tag === "NoContent") {
+      navigation.keptDocument = true
+      // The window's new realm after an earlier download can have come while this one was in flight
+      regainWindow(state, navigation.navigable)
+    }
     // Outstanding commands and their unresolved terminal correlations still need this identity.
     if (navigation.navigable.navigationCommands.size > 0 || navigation.navigable.pendingTerminals.length > 0) return
     for (const [bidi, entry] of navigation.navigable.navigations) {
@@ -326,6 +330,48 @@ export const addWindowRealm = (state: State, realm: RealmEntry, document: Docume
     origin: realm.origin,
     kind: { _tag: "Window", navigable: document.navigable.id, document: document.id, world: realm.world }
   })
+}
+
+/**
+ * Takes a navigable's pending realms as its current document's, where its pending main realm is that document's window
+ * under a new id rather than the next document's: true when it did. After a page still in its initial about:blank, such
+ * as one written there, starts a download, Firefox reports a new main realm for the same document and window, with no
+ * navigation committed and the old realms, which no longer answer, not reported destroyed until the window goes. The
+ * old realms end here, and the dedicated workers they started, which still run, become the new realm's.
+ *
+ * A realm is taken as that only while nothing could commit another document: no navigation in flight or expected, no
+ * traversal or failed navigation that may still commit one, and the old main realm's origin. A command still unanswered
+ * whose navigation became a download, or had no content, commits none: Firefox can send the realm before its reply.
+ */
+export const regainWindow = (state: State, navigable: NavigableEntry): boolean => {
+  const document = navigable.document
+  if (document === undefined) return false
+  const current = Array.from(document.realms).find((realm) => realm.world._tag === "Main" && !realm.ended)
+  const mains = navigable.pendingRealms.filter((realm) => realm.world._tag === "Main" && !realm.ended)
+  const main = mains[0]
+  const navigations = [...navigable.navigations.values()]
+  if (
+    current === undefined || main === undefined || mains.length > 1 ||
+    navigable.pendingRealms.some((realm) => realm.origin !== current.origin) ||
+    navigable.restoring !== undefined || navigable.restorationAmbiguous ||
+    navigable.traversalCommands.size > 0 || navigable.expected.list.length > 0 ||
+    navigable.pendingTerminals.length > 0 || navigable.failedNavigation !== undefined ||
+    navigations.some((navigation) => !navigation.ended) ||
+    [...navigable.navigationCommands].some((id) =>
+      !navigations.some((navigation) => navigation.id === id && navigation.keptDocument === true)
+    )
+  ) return false
+  const realms = navigable.pendingRealms.splice(0)
+  for (const old of Array.from(document.realms)) {
+    for (const worker of old.workers) {
+      worker.owner = main
+      main.workers.add(worker)
+    }
+    old.workers.clear()
+    removeRealm(state, old, new L1Target.RealmDestroyed({}))
+  }
+  for (const realm of realms) addWindowRealm(state, realm, document)
+  return true
 }
 
 export const startNavigation = (

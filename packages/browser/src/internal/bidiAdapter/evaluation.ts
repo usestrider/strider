@@ -26,14 +26,13 @@ import {
   documentOf,
   type Event,
   navigableById,
-  type NavigableEntry,
   navigableOf,
   placement,
   type RealmEntry,
   realmOf,
   type State
 } from "./state.ts"
-import { addWindowRealm, removeRealm } from "./tree.ts"
+import { addWindowRealm, regainWindow, removeRealm } from "./tree.ts"
 
 // ── Remote values ─────────────────────────────────────────────────────────────────────────────────────────
 
@@ -199,32 +198,11 @@ const uncaughtValue = "uncaught exception: "
  * messages by its owner's window realm, so a window realm that owns a live dedicated worker can't say which wrote
  * one, and names none.
  */
-const frameOf = (state: State, realm: RealmEntry): Option.Option<L1Target.NavigableId> =>
+const frameOf = (realm: RealmEntry): Option.Option<L1Target.NavigableId> =>
   realm.navigable === undefined ||
-    Array.from(state.realms.values()).some((each) => each.owner === realm && !each.ended)
+    realm.workers.size > 0
     ? Option.none()
     : Option.some(realm.navigable.id)
-
-/**
- * Whether a main realm created for a navigable whose document already has one is that document's window under a new
- * id, rather than the next document's. After a link on a page written into its initial about:blank navigates to a
- * download, Firefox reports a new main realm for the same document and window, with no navigation committed and the
- * old realms never reported destroyed, though they no longer answer. Only a realm that arrives with nothing that could
- * commit another document is taken as that: no navigation in flight or expected, no traversal or failed navigation
- * that may still commit one, nothing held for the next document, and the old main realm's origin.
- */
-const regained = (navigable: NavigableEntry, realm: RealmEntry): boolean => {
-  const document = navigable.document
-  if (document === undefined) return false
-  const main = Array.from(document.realms).find((current) => current.world._tag === "Main" && !current.ended)
-  return main !== undefined && main.origin === realm.origin &&
-    navigable.pendingRealms.length === 0 &&
-    navigable.restoring === undefined && !navigable.restorationAmbiguous &&
-    navigable.traversalCommands.size === 0 && navigable.navigationCommands.size === 0 &&
-    navigable.expected.list.length === 0 && navigable.pendingTerminals.length === 0 &&
-    navigable.failedNavigation === undefined &&
-    ![...navigable.navigations.values()].some((navigation) => !navigation.ended)
-}
 
 /** The suffix Firefox gives the URL of code run by `eval`, `Function`, or the like. */
 const introduced = / line \d+ > \w+$/
@@ -251,25 +229,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           origin: params.origin,
           ended: false,
           pending: false,
-          held: []
+          held: [],
+          workers: new Set()
         }
         state.realms.set(realm.bidi, realm)
         state.realmsById.set(realm.id, realm)
         const document = navigable.document
-        if (
-          document !== undefined && realm.world._tag === "Main" && document.hadMainRealm && regained(navigable, realm)
-        ) {
-          // The same window under a new realm id: its document's realms, main and sandboxes, are gone, but the
-          // dedicated workers it started still run, and are the new realm's
-          for (const worker of state.realms.values()) {
-            if (worker.owner !== undefined && document.realms.has(worker.owner)) worker.owner = realm
-          }
-          for (const current of Array.from(document.realms)) {
-            removeRealm(state, current, new L1Target.RealmDestroyed({}))
-          }
-          addWindowRealm(state, realm, document)
-          return
-        }
         // A replacement main realm and its sandboxes belong to the next document. A duplicate sandbox
         // also proves replacement of that world, even if it arrives before the main realm.
         if (
@@ -280,8 +245,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             current.world.name === realm.world.name
           ))
         ) {
+          const alone = navigable.pendingRealms.length === 0
           realm.pending = true
           navigable.pendingRealms.push(realm)
+          // Unless it's the same window under a new realm id
+          if (alone && regainWindow(state, navigable)) return
           if (realm.world._tag === "Main") navigable.restoring?.arrived(realm)
         } else {
           addWindowRealm(state, realm, document)
@@ -298,8 +266,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         origin: params.origin,
         ended: false,
         pending: false,
-        held: []
+        held: [],
+        workers: new Set()
       }
+      owner?.workers.add(realm)
       state.realms.set(realm.bidi, realm)
       state.realmsById.set(realm.id, realm)
       // A dedicated worker belongs to its owner's page; BiDi names no context for shared and service workers
@@ -372,7 +342,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             location,
             stackTrace,
             origin,
-            frame: frameOf(state, realm),
+            frame: frameOf(realm),
             // The browser's own messages come as `javascript` entries, which read as uncaught exceptions
             source: { _tag: "Page", method: Kit.consoleMethod("method" in params ? params.method : undefined) },
             timestamp: EpochTime.fromMillis(params.timestamp),
@@ -514,11 +484,15 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
     })).pipe(
       Effect.catch((error) => {
         // callFunction targets this exact realm. Firefox can reject it before sending realmDestroyed, and the realm
-        // ends then, with its page's or the browser's reason while either closes
+        // ends then, with its page's or the browser's reason while either closes. The reply bypasses the fold worker, so
+        // the events received before it are folded first: one may be the window's new realm, which takes its workers
         const missing = error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame"
         return (missing
-          ? state.buffer.run(() =>
-            removeRealm(state, realm, closingOf(state, realm)() ?? new L1Target.RealmDestroyed({}))
+          ? Effect.andThen(
+            state.root().drainObserved,
+            state.buffer.run(() =>
+              removeRealm(state, realm, closingOf(state, realm)() ?? new L1Target.RealmDestroyed({}))
+            )
           )
           : Effect.void).pipe(
             Effect.andThen(Effect.suspend(() => Effect.fail(Kit.realmFailure(realm, closingOf(state, realm))(error))))
