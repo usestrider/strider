@@ -8,3 +8,5 @@ body's byte length. A response built with `HttpServerResponse.raw` or `stream` u
 gets none added, and a 204 or 205 response still has neither body nor `Content-Length`.
 The response to a `HEAD` request now keeps the `Content-Length` of its body, given or measured, and is sent
 without the body, which Chromium and WebKit used to pass on to the page.
+On WebKit, a route handler for a request held after the server's response now sees the request's method and
+headers, as its request event gave them and updated on each redirect, where it used to see `GET` with no headers.
