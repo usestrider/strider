@@ -30,14 +30,12 @@ describe("Firefox launch preferences", () => {
         Effect.gen(function*() {
           const fs = yield* FileSystem.FileSystem
           const profile = yield* fs.makeTempDirectoryScoped({ prefix: "strider-firefox-prefs-" })
-          const ratio = yield* devicePixelRatio.pipe(
-            Effect.provide(Firefox.layer({ executablePath: firefox.executable, userDataDir: profile, prefs }))
-          )
+          const { ratio, userJs } = yield* Effect.all({
+            ratio: devicePixelRatio,
+            userJs: fs.readFileString(`${profile}/user.js`)
+          }).pipe(Effect.provide(Firefox.layer({ executablePath: firefox.executable, userDataDir: profile, prefs })))
           assert.strictEqual(ratio, 1.5)
-          assert.include(
-            yield* fs.readFileString(`${profile}/user.js`),
-            `user_pref("layout.css.devPixelsPerPx", "1.5");`
-          )
+          assert.include(userJs, `user_pref("layout.css.devPixelsPerPx", "1.5");`)
         }).pipe(Effect.scoped), timeout)
     }
   )

@@ -20,6 +20,11 @@
  * declarations aren't globals there, as they are on Chromium and WebKit: assign to `window` to share something. A
  * function script's declarations are its own on every backend, since it runs as a call.
  *
+ * On Firefox a same-origin iframe's or popup's first document keeps the window of the blank `about:blank` document
+ * the frame starts with, and Firefox runs a script only in a new window, so the script runs once, in that blank
+ * document, reading its URL as `about:blank`. What it put on `window` carries over to the loaded document, but
+ * what it did to `document` doesn't, and the loaded document gets no run of its own (`initScripts.reusedWindow`).
+ *
  * @stability unstable
  * @since 0.1.0
  */

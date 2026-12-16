@@ -6,7 +6,19 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Dialog, Expect, Har, Locator, Page, Popup, Route, Target, UserContext } from "@usestrider/browser"
+import {
+  Browser,
+  Deadline,
+  Dialog,
+  Expect,
+  Har,
+  type Locator,
+  Page,
+  Popup,
+  Route,
+  Target,
+  type UserContext
+} from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Equal from "effect/Equal"
 import * as Exit from "effect/Exit"
@@ -65,7 +77,9 @@ export const chromiumAttachable = (
     // Headless Chromium takes one URL on its command line (QUIRKS.md): the second tab is opened through its endpoint
     yield* Launch.spawn(
       chromium.executable,
-      ChromiumLauncher.argsFor({ args: [first] }, dir, "port").filter((arg) => arg !== "about:blank"),
+      ChromiumLauncher.argsFor({ startupWindow: true, args: [first] }, dir, "port").filter((arg) =>
+        arg !== "about:blank"
+      ),
       dir,
       {}
     )
@@ -308,7 +322,8 @@ export const attaching = (
                   fixtureUrl(
                     origin,
                     `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "" })</script>`
-                  )
+                  ),
+                  { waitUntil: "load" }
                 )
                 yield* tab.activate
                 yield* tab.getByRole("button", { name: "Edit" }).click()
@@ -322,6 +337,53 @@ export const attaching = (
               yield* handler.handled.waitFor((count) =>
                 count === 1
               )
+            })).pipe(Effect.provide(attached))
+          }), timeout)
+
+        it.effect("keeps new pages visible after closing the attached browser's last tabs concurrently", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+            yield* Effect.scoped(Effect.gen(function*() {
+              const browser = yield* Browser.Browser
+              yield* byHeading(browser, "First")
+              yield* byHeading(browser, "Second")
+              const tabs = yield* Effect.forEach(yield* browser.pages, (page) =>
+                page.control)
+              yield* Effect.forEach(tabs, (tab) =>
+                tab.close(), { concurrency: "unbounded" })
+              assert.deepStrictEqual(yield* browser.pages, [])
+              const first = yield* Browser.newPage()
+              const second = yield* Browser.newPage()
+              // Each new page has its own window, so opening the second must not hide the first.
+              assert.strictEqual(
+                yield* first.evaluateInMainWorld(() =>
+                  document.visibilityState
+                ),
+                "visible"
+              )
+              assert.strictEqual(yield* second.evaluateInMainWorld(() => document.visibilityState), "visible")
+            })).pipe(Effect.provide(attached))
+          }), timeout)
+
+        it.effect("closes every tab of an attached browser, its last included, and opens and drives a new page", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+            yield* Effect.scoped(Effect.gen(function*() {
+              const browser = yield* Browser.Browser
+              yield* byHeading(browser, "First")
+              yield* byHeading(browser, "Second")
+              // Every tab the browser has: the second close takes its last one
+              for (const observed of yield* browser.pages) {
+                const tab = yield* observed.control
+                yield* tab.close()
+                assert.strictEqual((yield* observed.closed)._tag, "PageClosed")
+              }
+              assert.deepStrictEqual(yield* browser.pages, [])
+              const page = yield* Browser.newPage()
+              yield* page.goto(tabUrl(origin, "Third"))
+              yield* page.getByRole("heading").pipe(Expect.toHaveText("Third"))
             })).pipe(Effect.provide(attached))
           }), timeout)
 
@@ -526,6 +588,38 @@ export const attaching = (
             }).pipe(Effect.provide(attached))
           }), timeout)
 
+        it.effect("reports an already loaded page's documents complete when attaching, its child frame's too", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const loaded = fixtureUrl(
+              origin,
+              `<h1>Framed</h1><iframe id="child" src="${fixtureUrl(origin, "<p>child</p>")}"></iframe>`
+            )
+            const { layer: attached } = yield* start(loaded, tabUrl(origin, "Other"))
+            // The first client waits for the frame's content, so the next one attaches to documents already loaded
+            yield* Effect.gen(function*() {
+              const page = yield* byHeading(yield* Browser.Browser, "Framed")
+              yield* Effect.scoped(Effect.gen(function*() {
+                const reader = yield* page.inspect
+                yield* reader.frame(reader.locator("#child")).locator("p").pipe(Expect.toHaveText("child"))
+              }))
+            }).pipe(Effect.provide(attached))
+            yield* Effect.gen(function*() {
+              const page = yield* byHeading(yield* Browser.Browser, "Framed")
+              yield* page.status.waitFor((status) =>
+                status._tag === "Open" && status.document.readiness === "complete"
+              ).pipe(Deadline.within("1 second"))
+              yield* Effect.scoped(Effect.gen(function*() {
+                const reader = yield* page.inspect
+                const frame = yield* reader.frame(reader.locator("#child")).resolve
+                yield* frame.status.waitFor((status) =>
+                  status._tag === "Attached" && Option.isSome(status.document) &&
+                  status.document.value.readiness === "complete"
+                ).pipe(Deadline.within("1 second"))
+              }))
+            }).pipe(Effect.provide(attached))
+          }), timeout)
+
         if (name === "Chromium") {
           it.effect("lists an empty context another client created as observed when attaching", () =>
             Effect.gen(function*() {
@@ -546,6 +640,34 @@ export const attaching = (
                 assert.isDefined(seen)
                 assert.isFalse("newPage" in seen!)
                 assert.notStrictEqual(seen, created)
+              })).pipe(Effect.provide(attached))
+            }), timeout)
+        }
+
+        if (name === "Chromium") {
+          it.effect("keeps one connection's page.evaluate globals from another connected beside it", () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+              yield* Effect.scoped(Effect.gen(function*() {
+                const tab = yield* (yield* byHeading(yield* Browser.Browser, "First")).control
+                yield* tab.evaluate(() => {
+                  ;(globalThis as { foo?: number }).foo = 42
+                })
+                assert.strictEqual(
+                  yield* tab.evaluate(() =>
+                    (globalThis as { foo?: number }).foo
+                  ),
+                  42
+                )
+                // A second connection of its own, beside the first, on the same page
+                const seen = yield* Effect.scoped(Effect.gen(function*() {
+                  const reader = yield* (yield* byHeading(yield* Browser.Browser, "First")).inspect
+                  return yield* reader.evaluate(() =>
+                    (globalThis as { foo?: number }).foo
+                  )
+                })).pipe(Effect.provide(Layer.fresh(attached)))
+                assert.strictEqual(seen, undefined)
               })).pipe(Effect.provide(attached))
             }), timeout)
         }
