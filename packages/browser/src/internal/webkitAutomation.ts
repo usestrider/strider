@@ -411,19 +411,35 @@ const spawnProcess = Effect.fnUntraced(function*(
       startup.pid = Number(launched.handle.pid)
       startup.mark("spawned")
       let unavailable: string | undefined
+      let exited = false
       const unverified = (reason: string) =>
         `${reason} No child exit was observed before the launch deadline. ${ownershipGuidance}`
       // Ownership that can't be verified is known once seen: the launch then waits only for the child's exit, and
-      // fails with the refusal if its deadline passes first
+      // fails with the refusal if its deadline passes first. An exit already observed takes precedence.
       const unverifiable = (reason: string) =>
         Effect.suspend(() => {
           unavailable = reason
-          return Launch.decide(Effect.sync(() =>
-            startup.failure(
-              Launch.failure(new Browser.ConnectionFailed({ stage: "refused", hint: unverified(reason) }), "connect")
-            )
-          ))
+          return exited
+            ? Effect.void
+            : Launch.decide(Effect.sync(() =>
+              startup.failure(
+                Launch.failure(new Browser.ConnectionFailed({ stage: "refused", hint: unverified(reason) }), "connect")
+              )
+            ))
         })
+      const processExited = (
+        exit: Exit.Exit<ChildProcessSpawner.ExitCode, PlatformError.PlatformError>
+      ): Effect.Effect<Launch.LaunchError> =>
+        Effect.map(launched.stderrTail, (stderrTail) =>
+          Launch.failure(
+            new Browser.ProcessExited({
+              code: Exit.isSuccess(exit) ? Option.some(Number(exit.value)) : Option.none(),
+              stderrTail,
+              hint:
+                `The spawned process exited before inspector ownership was verified, and the message ends with its last lines of standard error. ${ownershipGuidance}`
+            }),
+            "connect"
+          ))
       const listener = inspectorListener(Number(launched.handle.pid), port).pipe(
         Effect.tapError((error) =>
           error._tag === "ProcfsReadFailed"
@@ -478,10 +494,23 @@ const spawnProcess = Effect.fnUntraced(function*(
         ),
         launched.stderrLine(new RegExp(`Failed to start remote inspector server on 127\\.0\\.0\\.1:${port}`)).pipe(
           Effect.flatMap((line) =>
-            Option.isSome(line) && unavailable === undefined ? Effect.succeed({ _tag: "Taken" as const }) : Effect.never
+            Option.isSome(line) && unavailable === undefined && !exited
+              ? Effect.succeed({ _tag: "Taken" as const })
+              : Effect.never
           )
         ),
-        launched.handle.exitCode.pipe(Effect.exit, Effect.map((exit) => ({ _tag: "Exited" as const, exit })))
+        launched.handle.exitCode.pipe(
+          Effect.exit,
+          Effect.flatMap((exit) => {
+            exited = true
+            const failure = processExited(exit)
+            // The exit is known as soon as it is observed, even if a rejected connection's close outlasts the
+            // launch deadline before the race returns
+            return Launch.decide(Effect.map(failure, (error) => startup.failure(error))).pipe(
+              Effect.as({ _tag: "Exited" as const, failure })
+            )
+          })
+        )
       ])
       switch (outcome._tag) {
         case "Connected":
@@ -489,21 +518,9 @@ const spawnProcess = Effect.fnUntraced(function*(
         case "Taken":
           return yield* Effect.fail(new PortTaken())
         case "Exited": {
-          const exited = Effect.map(launched.stderrTail, (stderrTail) =>
-            Launch.failure(
-              new Browser.ProcessExited({
-                code: Exit.isSuccess(outcome.exit) ? Option.some(Number(outcome.exit.value)) : Option.none(),
-                stderrTail,
-                hint:
-                  `The spawned process exited before inspector ownership was verified, and the message ends with its last lines of standard error. ${ownershipGuidance}`
-              }),
-              "connect"
-            ))
-          // The exit is known: if the launch's deadline passes while stderr drains, the launch fails with it
-          yield* Launch.decide(Effect.map(exited, (error) => startup.failure(error)))
           // Drain stderr if it closes, but descendants can keep it open. Neither case extends the launch deadline.
           yield* launched.stderrLine(/(?!)/).pipe(byDeadline(deadline), BrowserClock.onLive)
-          return yield* Effect.flatMap(exited, Effect.fail)
+          return yield* Effect.flatMap(outcome.failure, Effect.fail)
         }
         default: {
           const description = unverified(
