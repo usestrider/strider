@@ -538,6 +538,98 @@ describe("BidiAdapter state", () => {
       assert.isFalse(state.navigables.has("blank"), "the adapter's blank tab entered the model")
     }))
 
+  it.effect("does not add two spares when a popup closes during its owned window's spare creation", () =>
+    Effect.gen(function*() {
+      const requested = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      const secondStarted = yield* Deferred.make<void>()
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const popup = { ...info("C2"), originalOpener: "C1" as BrowsingContext.BrowsingContext }
+      const tabs = [info("C1"), popup]
+      let creates = 0
+      const world = yield* withPage({
+        "browsingContext.getTree": Effect.sync(() => ({ contexts: [...tabs] })),
+        "browsingContext.create": Effect.gen(function*() {
+          const context = `blank-${++creates}`
+          if (creates === 1) {
+            yield* Deferred.succeed(requested, undefined)
+            yield* Deferred.await(answer)
+          }
+          tabs.push(info(context))
+          return { context }
+        }),
+        "browsingContext.close": {}
+      })
+      const { state } = world
+      // An attached Firefox can open popups as tabs in their opener's window.
+      const opened = Tree.addNavigable(state, popup, false)!
+      Windows.of(state).pages.set("C1", undefined)
+      const first = yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      yield* Deferred.await(requested)
+      const second = yield* Effect.gen(function*() {
+        yield* Deferred.succeed(secondStarted, undefined)
+        yield* Contexts.closePage(state, opened.id, { runBeforeUnload: false })
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(secondStarted)
+      yield* Effect.yieldNow
+      yield* Deferred.succeed(answer, undefined)
+      yield* Fiber.join(first)
+      yield* Fiber.join(second)
+      assert.strictEqual(creates, 1, "one physical window must not acquire two reusable spare tabs")
+    }))
+
+  it.effect("does not add two spares when an owned window's page closes during its popup's tab count", () =>
+    Effect.gen(function*() {
+      const counting = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const popup = { ...info("C2"), originalOpener: "C1" as BrowsingContext.BrowsingContext }
+      const tabs = [info("C1"), popup]
+      let creates = 0
+      const world = yield* withPage({
+        "browsingContext.getTree": Effect.gen(function*() {
+          const contexts = [...tabs]
+          yield* Deferred.succeed(counting, undefined)
+          yield* Deferred.await(answer)
+          return { contexts }
+        }),
+        "browsingContext.create": Effect.sync(() => {
+          const context = `blank-${++creates}`
+          tabs.push(info(context))
+          return { context }
+        }),
+        "browsingContext.close": {}
+      })
+      const { state } = world
+      const opened = Tree.addNavigable(state, popup, false)!
+      Windows.of(state).pages.set("C1", undefined)
+      const first = yield* Contexts.closePage(state, opened.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      yield* Deferred.await(counting)
+      const second = yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      while (state.navigables.get("C1")!.closing === undefined) yield* Effect.yieldNow
+      yield* Deferred.succeed(answer, undefined)
+      yield* Fiber.join(first)
+      yield* Fiber.join(second)
+      assert.strictEqual(creates, 1, "one physical window must not acquire two reusable spare tabs")
+      assert.strictEqual(Windows.of(state).pages.get("C1"), "blank-1", "the owned page keeps its window")
+    }))
+
   it.effect("closes a window's blank tab whose creation is in flight as Strider disconnects", () =>
     Effect.gen(function*() {
       const requested = yield* Deferred.make<void>()
@@ -575,6 +667,8 @@ describe("BidiAdapter state", () => {
       const requested = yield* Deferred.make<void>()
       const answer = yield* Deferred.make<void>()
       const world = yield* withPage({
+        // The browser has another tab, so the page's close isn't of its last one
+        "browsingContext.getTree": { contexts: [{ context: "C1" }, { context: "other" }] },
         "browsingContext.close": Deferred.succeed(requested, undefined).pipe(Effect.andThen(Deferred.await(answer)))
       })
       const closing = yield* Effect.forkChild(
@@ -7165,6 +7259,275 @@ it.effect("keeps a reload whose start is folded after its null navigation reply"
     assert.strictEqual(ended[0].outcome._tag, "Committed")
     assert.isEmpty(state.cache.reloads)
   }))
+
+describe("BiDi response decisions", () => {
+  for (const mode of ["unrouted", "continued", "refused"] as const) {
+    it.effect(`reports one accepted response before completion when ${mode}`, () =>
+      Effect.gen(function*() {
+        let calls = 0
+        let complete = () => {}
+        const { facts, state } = yield* withPage({
+          "network.continueResponse": Effect.suspend(() => {
+            if (mode === "refused" && ++calls === 1) {
+              return Effect.fail(
+                new Protocol.ProtocolError({
+                  reason: new Protocol.Rejected({
+                    method: "network.continueResponse",
+                    reason: "InvalidArgument",
+                    code: "invalid argument",
+                    description: "Expected \"header\" name to be a valid HTTP token, got \"bad header\""
+                  })
+                })
+              )
+            }
+            // Completion can arrive before the continue command's reply.
+            complete()
+            return Effect.succeed({})
+          })
+        })
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const params = {
+          context: "C1",
+          userContext: "default",
+          navigation: null,
+          timestamp: 1,
+          redirectCount: 0,
+          isBlocked: false,
+          request: { request: "response", url: "http://site.test/json", method: "GET", headers: [], bodySize: 0 },
+          response: {
+            url: "http://site.test/json",
+            status: 200,
+            statusText: "OK",
+            protocol: "HTTP/1.1",
+            headers: [{ name: "x-test", value: { type: "string", value: "yes" } }],
+            fromCache: false,
+            bytesReceived: 0
+          }
+        }
+        complete = () => handlers.apply("network.responseCompleted", params, { state })
+        if (mode !== "unrouted") {
+          const registration = state.ids.registration()
+          state.intercepts.set(registration, {
+            registration,
+            bidi: "route" as State.InterceptEntry["bidi"],
+            scope: { _tag: "Browser" },
+            globs: [],
+            phases: ["response"]
+          })
+        }
+        handlers.apply("network.beforeRequestSent", params, { state })
+        handlers.apply("network.responseStarted", {
+          ...params,
+          isBlocked: mode !== "unrouted",
+          intercepts: ["route"]
+        }, { state })
+        if (mode === "unrouted") complete()
+        else {
+          const obligation = [...state.obligations.keys()][0]!
+          if (mode === "refused") {
+            const rejected = yield* Effect.exit(Obligations.resolve(state, obligation, {
+              _tag: "ContinueResponse",
+              status: Option.none(),
+              headers: Option.some({ "bad header": "value" })
+            }))
+            assert(Exit.isFailure(rejected))
+          }
+          yield* Obligations.resolve(state, obligation, { _tag: "Continue", overrides: Option.none() })
+        }
+        yield* state.buffer.flush
+        const reported = facts.filter((fact) => fact._tag === "ResponseReceived" || fact._tag === "RequestFinished")
+        assert.deepStrictEqual(reported.map((fact) => fact._tag), ["ResponseReceived", "RequestFinished"])
+        const response = reported[0]!
+        assert(response._tag === "ResponseReceived")
+        assert.deepStrictEqual(response.response.headers, Headers.fromInput({ "x-test": "yes" }))
+      }))
+  }
+})
+
+describe("BiDi pending response answer lifetime", () => {
+  for (
+    const ending of [
+      "completed",
+      "failed",
+      "page closed",
+      "context closed",
+      "redirected",
+      "reply before completion",
+      "completion before reply"
+    ] as const
+  ) {
+    it.effect(
+      ending === "redirected"
+        ? "keeps a redirect successor's pending answer when its predecessor's reply arrives"
+        : ending === "reply before completion" || ending === "completion before reply"
+        ? `reports an accepted answer once with ${ending}`
+        : `discards an unaccepted answer when ${ending} precedes a refusal`,
+      () =>
+        Effect.gen(function*() {
+          const sent = yield* Deferred.make<void>()
+          const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+          const nextSent = yield* Deferred.make<void>()
+          const nextReply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+          let calls = 0
+          const { facts, page, state } = yield* withPage({
+            "network.continueResponse": Effect.suspend(() =>
+              ++calls === 1
+                ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+                : Deferred.succeed(nextSent, undefined).pipe(Effect.andThen(Deferred.await(nextReply)))
+            )
+          })
+          // A removable user context, with a page of its own, for the context teardown path.
+          const context = { ...page.context, id: state.ids.userContext(), bidi: "owned" as State.ContextEntry["bidi"] }
+          state.contexts.set(context.id, context)
+          state.contextsByBidi.set(context.bidi, context)
+          const owned = Tree.addNavigable(state, {
+            context: "C2" as BrowsingContext.BrowsingContext,
+            userContext: context.bidi,
+            originalOpener: null,
+            url: "about:blank"
+          }, false)!
+          const registration = state.ids.registration()
+          state.intercepts.set(registration, {
+            registration,
+            bidi: "route" as State.InterceptEntry["bidi"],
+            scope: { _tag: "Browser" },
+            globs: [],
+            phases: ["response"]
+          })
+          const handlers = Network.register(Contexts.register(Kit.handlers<State.Event>()))
+          const params = {
+            context: owned.bidi,
+            userContext: context.bidi,
+            navigation: null,
+            timestamp: 1,
+            redirectCount: 0,
+            isBlocked: false,
+            request: { request: "pending", url: "http://site.test/json", method: "GET", headers: [], bodySize: 0 },
+            response: {
+              url: "http://site.test/json",
+              status: ending === "redirected" ? 302 : 200,
+              statusText: "OK",
+              protocol: "HTTP/1.1",
+              headers: ending === "redirected"
+                ? [{ name: "location", value: { type: "string", value: "/second" } }]
+                : [{ name: "x-test", value: { type: "string", value: "yes" } }],
+              fromCache: false,
+              bytesReceived: 0
+            }
+          }
+          handlers.apply("network.beforeRequestSent", params, { state })
+          handlers.apply("network.responseStarted", { ...params, isBlocked: true, intercepts: ["route"] }, { state })
+          const entry = state.requests.get("pending")!
+          const obligation = [...state.obligations.keys()][0]!
+          const resolving = yield* Obligations.resolve(state, obligation, {
+            _tag: "ContinueResponse",
+            status: Option.none(),
+            headers: Option.some(
+              ending === "redirected" ?
+                { location: "/second", "x-route": "one" }
+                : ending === "reply before completion" || ending === "completion before reply" ?
+                { "x-route": "one" }
+                : { "bad header": "value" }
+            )
+          }).pipe(Effect.exit, Effect.forkChild)
+          yield* Deferred.await(sent)
+          assert.isDefined(entry.answering)
+          if (ending === "reply before completion" || ending === "completion before reply") {
+            // A completion that precedes the reply reports the headers Firefox delivered, the route's. One that
+            // follows it keeps the original headers, so the route's can only come from the accepted answer.
+            const delivered = {
+              ...params,
+              response: { ...params.response, headers: [{ name: "x-route", value: { type: "string", value: "one" } }] }
+            }
+            if (ending === "completion before reply") {
+              handlers.apply("network.responseCompleted", delivered, { state })
+            }
+            yield* Deferred.succeed(reply, {})
+            assert(Exit.isSuccess(yield* Fiber.join(resolving)))
+            if (ending === "reply before completion") {
+              handlers.apply("network.responseCompleted", params, { state })
+            }
+            yield* state.buffer.flush
+            assert.isUndefined(entry.answering)
+            const ordered = facts.filter((fact) => fact._tag === "ResponseReceived" || fact._tag === "RequestFinished")
+            assert.deepStrictEqual(ordered.map((fact) => fact._tag), ["ResponseReceived", "RequestFinished"])
+            assert(ordered[0]?._tag === "ResponseReceived")
+            assert.deepStrictEqual(ordered[0].response.headers, Headers.fromInput({ "x-route": "one" }))
+            return
+          }
+          if (ending === "redirected") {
+            const next = {
+              ...params,
+              redirectCount: 1,
+              request: { ...params.request, url: "http://site.test/second" },
+              response: { ...params.response, status: 200, url: "http://site.test/second" }
+            }
+            handlers.apply("network.responseCompleted", params, { state })
+            handlers.apply("network.beforeRequestSent", next, { state })
+            handlers.apply("network.responseStarted", { ...next, isBlocked: true, intercepts: ["route"] }, { state })
+            const nextObligation = [...state.obligations.keys()].find((id) => id !== obligation)!
+            const nextResolving = yield* Obligations.resolve(state, nextObligation, {
+              _tag: "ContinueResponse",
+              status: Option.none(),
+              headers: Option.some({ "bad header": "value" })
+            }).pipe(Effect.exit, Effect.forkChild)
+            yield* Deferred.await(nextSent)
+            const candidate = entry.answering
+            yield* Deferred.succeed(reply, {})
+            assert(Exit.isSuccess(yield* Fiber.join(resolving)))
+            const afterPreviousReply = entry.answering
+            yield* Deferred.fail(
+              nextReply,
+              new Protocol.ProtocolError({
+                reason: new Protocol.Rejected({
+                  method: "network.continueResponse",
+                  reason: "InvalidArgument",
+                  code: "invalid argument",
+                  description: "Invalid header: bad header"
+                })
+              })
+            )
+            assert(Exit.isFailure(yield* Fiber.join(nextResolving)))
+            yield* state.buffer.flush
+            assert.strictEqual(afterPreviousReply, candidate)
+            assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
+            return
+          }
+          if (ending === "completed") handlers.apply("network.responseCompleted", params, { state })
+          else if (ending === "failed") {
+            handlers.apply("network.fetchError", { ...params, errorText: "NS_BINDING_ABORTED" }, { state })
+          } else if (ending === "page closed") {
+            handlers.apply("browsingContext.contextDestroyed", { context: owned.bidi }, { state })
+          } else yield* Contexts.removeUserContext(state, context.id)
+          yield* state.buffer.flush
+          // Teardown must discard the candidate without waiting for the outstanding command's reply.
+          const pendingAtEnd = entry.answering
+          yield* Deferred.fail(
+            reply,
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: "network.continueResponse",
+                reason: "InvalidArgument",
+                code: "invalid argument",
+                description: "Invalid header: bad header"
+              })
+            })
+          )
+          assert(Exit.isFailure(yield* Fiber.join(resolving)))
+          yield* state.buffer.flush
+          assert.isUndefined(pendingAtEnd)
+          assert.isUndefined(entry.answering)
+          const responses = facts.filter((fact) => fact._tag === "ResponseReceived")
+          if (ending === "completed") {
+            assert.strictEqual(responses.length, 1)
+            assert.deepStrictEqual(responses[0]!.response.headers, Headers.fromInput({ "x-test": "yes" }))
+            const ordered = facts.filter((fact) => fact._tag === "ResponseReceived" || fact._tag === "RequestFinished")
+            assert.deepStrictEqual(ordered.map((fact) => fact._tag), ["ResponseReceived", "RequestFinished"])
+          } else assert.deepStrictEqual(responses, [])
+        })
+    )
+  }
+})
 
 describe("Firefox capture document replacement", () => {
   for (const errorPage of [false, true]) {

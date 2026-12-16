@@ -92,7 +92,9 @@ closed page's window is kept for the next page in any user context, which opens 
 adapter keeps there, in the default user context, and never reports. Idle windows outlive the context whose page
 closed, because tests and scripts make a context per case: a pool per context is empty when the next context's first
 page comes. The browser keeps at most two, which close with the browser, or as Strider disconnects from a browser it
-didn't launch, so a headed Firefox shows up to two blank windows. Rejected on Firefox: a tab per page, which leaves
+didn't launch, so a headed Firefox shows up to two blank windows. A page's close that would take Firefox's last tab,
+which Firefox would answer without closing it, first adds such a blank tab, so that window is idle too; disconnecting
+leaves it if it is then the browser's last, which Firefox keeps. Rejected on Firefox: a tab per page, which leaves
 the pages behind it barely rendering; a pool per user context, for the reason above; a longer deadline for the calls
 that wait, which hides the wait.
 Rejected: emulated focus on every backend, which stock Firefox can't hold (it can't give two windows focus, even with
@@ -2687,6 +2689,18 @@ keeps it. Rejected: keeping the interceptor installed from each target's start w
 made a new route in force at once, the dialog case included, but gives up the saving on every Chromium page load; it
 stays only for worker targets, whose loaders no command is known to follow. Rejected too: refusing a route declared
 while a dialog is open, which would refuse a call that works today to close the same rare gap.
+
+## A timeout's message names only Strider's kinds of observation
+
+An error's message is all the toolkit and the CLI carry, so every reason's message includes its hint, and a
+`Timeout` with no hint ends with "last observed" and the kind of its `last` when the value's `_tag` is in the fixed
+set Strider's actions record (the readiness checks, such as `NotVisible`, and `InputBusy`), declared once and typed
+at every place the library records one. The tag alone decides, so a value recorded through `Operation.observe` with
+one of those tags is named too. Only the kind's name is shown, never the value's fields, and any other value, tagged
+or not, stays out of the message, so no capture preset has to mask it. A browser that exits at launch ends its
+message with its standard error's last 20 lines, which are the browser's output, not the page's. Rejected: rendering any `last`, which would put page
+content in every printed timeout and need the capture presets to mask it there too; and naming any `_tag`, which
+would print a caller's own tagged data as though Strider had observed it.
 
 ## aria-disabled counts only on roles that support it
 

@@ -20,6 +20,7 @@ import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 import * as Diagnostics from "./Diagnostics.ts"
 import * as BrowserClock from "./internal/browserClock.ts"
+import * as Observations from "./internal/observations.ts"
 import type * as MonotonicInstant from "./MonotonicInstant.ts"
 
 /**
@@ -206,7 +207,11 @@ const TimeoutTypeId = "~@usestrider/browser/Deadline/Timeout"
  * an event its filter accepts came before the wait subscribed, the hint names it after that; with a `where`, it says
  * the predicate wasn't checked against that event, since the predicate isn't run at the deadline. The
  * message ends with the hint when there is one, so the failure says what the operation waited on wherever it's
- * printed.
+ * printed. Without a hint, it ends with "last observed" and a kind when the `_tag` of `last`'s value is one of the
+ * fixed kinds Strider's actions record, such as `NotVisible`, `Inert`, or `InputBusy`. The tag alone decides, so a
+ * value recorded with `Operation.observe` is named too when it has one of those tags. Only the kind's name is shown,
+ * never the value's other fields, and any other value, tagged or not, stays out of the message and is read from
+ * `last`.
  *
  * `url` is the URL the operation was asked to load, such as `Page.goto`'s, and `None` for an operation that loads
  * none. A `Timeout` constructed without it, or decoded from data without it, such as one an earlier release
@@ -266,7 +271,10 @@ export class Timeout extends Schema.TaggedError<Timeout>(TimeoutTypeId)("Timeout
   override get message(): string {
     const phase = `${this.operation} timed out while ${this.phase}`
     const base = Option.isSome(this.url) ? `${phase}, navigating to "${this.url.value}"` : phase
-    return Option.isSome(this.hint) ? `${base}: ${this.hint.value}` : base
+    if (Option.isSome(this.hint)) return `${base}: ${this.hint.value}`
+    // Only a kind from Strider's fixed set is named, never a field: any other value can be page or user data
+    const kind = Option.match(this.last, { onNone: () => undefined, onSome: ({ value }) => Observations.kindOf(value) })
+    return kind === undefined ? base : `${base}: last observed ${kind}`
   }
 }
 

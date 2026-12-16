@@ -206,6 +206,7 @@ export const commit = (
     loaderId: snapshot.loaderId,
     url: snapshot.url,
     generation: 0,
+    readiness: undefined,
     initialBlank: cause._tag === "InitialBlank",
     realms: new Set()
   }

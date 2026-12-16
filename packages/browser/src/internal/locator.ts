@@ -19,12 +19,14 @@ import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Equal from "effect/Equal"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as Hash from "effect/Hash"
 import * as Inspectable from "effect/Inspectable"
 import * as Option from "effect/Option"
 import { pipeArguments } from "effect/Pipeable"
 import * as Redacted from "effect/Redacted"
 import type * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as AriaRole from "../AriaRole.ts"
 import * as Deadline from "../Deadline.ts"
@@ -1919,6 +1921,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             target = point.value
           }
           const events = gesture(state, ready.point!, target)
+          // The navigations to a new document the page had started before the input: Chromium reports one the input
+          // starts before it answers the input
+          const started = yield* owner.page.documentStarts.get
           yield* io.send(events, target === undefined ? [] : [target.frame ?? this.owner.page.id])
           const last = events.findLast((event): event is Extract<Adapter.InputEvent, { _tag: "Mouse" }> =>
             event._tag === "Mouse"
@@ -1929,7 +1934,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           if (!guard) {
             return "done" as const
           }
-          const blocked = yield* io.disarm
+          const blocked = yield* io.disarmSent(started)
           return Option.isSome(blocked)
             ? { retry: { _tag: "Intercepted", by: blocked.value } as Engine.NotReady }
             : "done" as const
@@ -2057,9 +2062,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     )
   }
 
-  /** Removes the guard an action armed in a document: the element that stopped the gesture, if one did. */
-  private disarm(document: Target.DocumentId, id: Diagnostics.OperationId) {
-    return Runtime.sendToDocument(this.owner.runtime, this.owner.page, document, { op: "disarm" }, id).pipe(
+  /**
+   * Removes the guard an action armed in a document, the one `guard` names: the element that stopped the gesture, if
+   * one did.
+   */
+  private disarm(document: Target.DocumentId, guard: Diagnostics.OperationId, id: Diagnostics.OperationId) {
+    return Runtime.sendToDocument(this.owner.runtime, this.owner.page, document, { op: "disarm", guard }, id).pipe(
       Effect.option,
       // A document that went with the gesture took its guard with it: nothing stopped it
       Effect.map((response) =>
@@ -2069,6 +2077,34 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           : Option.none<string>()
       )
     )
+  }
+
+  /**
+   * Removes the guard action `id` armed in a document, once its gesture is sent: the element that stopped the gesture,
+   * if one did, or nothing once the page or one of its frames starts a navigation to a new document after `started`,
+   * how many it had started before the input. A gesture the guard stopped had its default prevented, so it navigated
+   * nowhere. A navigation within the document doesn't end the wait: the page can make one from a move the guard lets
+   * through, and the browser still answers the removal.
+   *
+   * Chromium answers no command to a page while a navigation to a new document waits for its response, the removal
+   * among them, so a link whose server never answers would hold the gesture to its deadline. The removal runs apart from
+   * the action, until the browser answers it or the document ends, and removes only this action's guard, so arriving
+   * late it leaves a later action's in place.
+   */
+  private disarmSent(document: Target.DocumentId, id: Diagnostics.OperationId, started: number) {
+    const page = this.owner.page
+    return Effect.gen({ self: this }, function*() {
+      const removal = yield* this.disarm(document, id, id).pipe(
+        Operation.detached,
+        Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true })
+      )
+      const navigated = page.documentStarts.changes.pipe(
+        Stream.filter((count) => count > started),
+        Stream.runHead,
+        Effect.as(Option.none<string>())
+      )
+      return yield* Effect.raceFirst(Fiber.join(removal), navigated)
+    })
   }
 
   /**
@@ -2194,6 +2230,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         /** The attempt this input belongs to, which any further check of the action's shares. */
         readonly attempt: object
         /**
+         * Removes the guard the round armed once the gesture is sent: what stopped it, if anything did, or nothing
+         * once the page starts a navigation to a new document after `started`, how many it had started before the input.
+         */
+        readonly disarmSent: (started: number) => Effect.Effect<Option.Option<string>>
+        /**
          * Says what the input `perform` sends from here may have done, the hint of the action's timeout while it may
          * have reached the page, and returns that timeout, for `perform`'s own waits at the deadline to fail with.
          */
@@ -2243,7 +2284,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               steps: this.steps,
               checks,
               cap,
-              action,
+              // The guard a round arms takes the action's id, so only this action's removal takes it down
+              action: action._tag === "Point" && action.guard ? { ...action, guardId: id } : action,
               apply,
               ...(sample ? { sample: true } : {}),
               ...(stability === undefined ? {} : { stability }),
@@ -2496,7 +2538,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               record.markNotSent()
               return "again" as const
             }
-            const disarm = this.disarm(answer.routed.document, id)
+            const disarm = this.disarm(answer.routed.document, id, id)
             const again = yield* settle(answer).pipe(
               // A guard the round armed comes off when the point outside its frame wasn't ready
               Effect.tap((ready) =>
@@ -2529,6 +2571,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             const done = yield* perform(again.value.response, {
               send: send(again.value),
               disarm,
+              disarmSent: (started) => this.disarmSent(answer.routed.document, id, started),
               attempt,
               unconfirmed: (said) => {
                 unconfirmed = said
