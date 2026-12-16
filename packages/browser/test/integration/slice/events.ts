@@ -36,7 +36,11 @@ import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { TestClock } from "effect/testing"
 import { site } from "../adapter/harness.ts"
-import { answersAlertInSameProcessPopup, supports } from "./capabilities.ts"
+import {
+  answersAlertInSameProcessPopup,
+  confirmsGuardedFillHiddenBySavedEventMethod,
+  supports
+} from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -650,7 +654,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
       )
 
       it.effect(
-        "completes a fill when an initial popup consumes editing events through a saved method",
+        "settles a guarded fill when an initial popup hides editing events through a saved method",
         () =>
           Effect.gen(function*() {
             const { url } = yield* fixture(() =>
@@ -677,9 +681,21 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
               const popup = yield* openPopup(page)
               yield* Effect.addFinalizer(() => popup.close().pipe(Effect.ignore))
               const result = yield* popup.locator("body").fill("After").pipe(Effect.result)
-              assert.deepInclude(yield* popup.closed, { _tag: "PageClosed", by: "script" })
+              const reason = yield* popup.closed
+              assert.deepInclude(reason, { _tag: "PageClosed", by: "script" })
               yield* page.pipe(Expect.toHaveTitle("After"))
-              assert.strictEqual(result._tag, "Success", String(result))
+              if (
+                confirmsGuardedFillHiddenBySavedEventMethod[
+                  name as keyof typeof confirmsGuardedFillHiddenBySavedEventMethod
+                ] ?? true
+              ) {
+                assert.strictEqual(result._tag, "Success", String(result))
+              } else {
+                assert(result._tag === "Failure", String(result))
+                assert(Target.isTargetGone(result.failure))
+                assert.deepStrictEqual(result.failure.target, { _tag: "Page", id: popup.id })
+                assert.deepStrictEqual(result.failure.reason, reason)
+              }
             }))
           }),
         timeout
