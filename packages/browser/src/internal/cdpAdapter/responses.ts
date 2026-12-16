@@ -11,6 +11,7 @@ import * as NetworkResponse from "../../NetworkResponse.ts"
 import * as Adapter from "../adapter.ts"
 import * as HeaderFields from "../headerFields.ts"
 import * as Urls from "../urls.ts"
+import { fetchHeaders } from "./mapping.ts"
 import type { FrameEntry, NavigationEntry, RequestEntry, State } from "./state.ts"
 
 /** What answered, from the response's flags and what came before it. */
@@ -39,8 +40,10 @@ export const emitResponse = (state: State, request: RequestEntry, response: Netw
   if (request.navigation !== undefined && request.requestId === request.navigation.loaderId) {
     request.navigation.status = response.status
   }
-  // The status the server sent, where `ExtraInfo` said it: a revalidation's 304, not the cached response's status
-  const sent = request.receivedStatus
+  const answered = request.attribution.answered
+  // The status the server sent, where `ExtraInfo` said it: a revalidation's 304, not the cached response's status.
+  // One a route set is the response event's, as `ExtraInfo` still gives the server's
+  const sent = answered?.status === undefined ? request.receivedStatus : undefined
   const status = sent?.code ?? response.status
   state.buffer.emit({
     _tag: "ResponseReceived",
@@ -62,8 +65,13 @@ export const emitResponse = (state: State, request: RequestEntry, response: Netw
             validTo: Option.some(details.validTo)
           })
       ),
-      // The headers as received, where `ExtraInfo` said them: the main event leaves out cookies (Q158)
-      ...HeaderFields.of(request.received ?? HeaderFields.fieldsOf(response.headers)),
+      // The headers a route answered with, which the page got; else the headers as received, where `ExtraInfo`
+      // said them: the main event leaves out cookies, and `ExtraInfo` gives the network's, not a route's (Q158)
+      ...HeaderFields.of(
+        answered?.headers !== undefined
+          ? HeaderFields.fieldsOfList(fetchHeaders(answered.headers))
+          : request.received ?? HeaderFields.fieldsOf(response.headers)
+      ),
       servedBy: servedBy(request, response),
       at: Adapter.now()
     })

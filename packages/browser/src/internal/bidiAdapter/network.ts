@@ -16,7 +16,7 @@ import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
 import { bytesOf, fieldsOf, headersOf, resourceType } from "./mapping.ts"
-import { continued, pause, requestSnapshot } from "./obligations.ts"
+import { continued, pause, requestSnapshot, settled } from "./obligations.ts"
 import { type Event, navigableOf, placement, type RequestEntry, type State } from "./state.ts"
 import { endNavigation, startNavigation } from "./tree.ts"
 
@@ -33,10 +33,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         return
       }
       if (request !== undefined && params.redirectCount > request.redirects) {
+        // A redirect a route continued went on, so the browser took the route's answer
+        settled(state, request, request.answering)
         // The earlier hop's id stays, so a body read for it says it was a redirect (QUIRKS.md, Q39)
         const previous = request.finished
         request.finished = Deferred.makeUnsafe()
         request.terminalRedirect = false
+        request.fromCache = false
         request.headerBytes = Sizes.noHeaders
         request.fulfilled = false
         request.redirects = params.redirectCount
@@ -77,6 +80,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           finished: Deferred.makeUnsafe(),
           terminalRedirect: false,
           fulfilled: false,
+          fromCache: false,
           headerBytes: Sizes.noHeaders,
           bodySizes: []
         }
@@ -139,6 +143,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       request.terminalRedirect = [301, 302, 303, 307, 308].includes(params.response.status) &&
         headersOf(params.response.headers)["location"] === undefined
       if (request.navigation !== undefined) request.navigation.status = params.response.status
+      request.fromCache = params.response.fromCache
       const response = new NetworkResponse.NetworkResponse({
         hop: request.hop,
         url: Urls.reportedSent(params.response.url),
@@ -153,16 +158,22 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         servedBy: request.fulfilled ? "route" : params.response.fromCache ? "cacheOrServiceWorker" : "network",
         at: Adapter.now()
       })
-      state.buffer.emit({ _tag: "ResponseReceived", response })
-      if (params.isBlocked) {
+      // A response a route holds is reported once the browser accepts the route's decision, as the page gets it
+      const held = params.isBlocked &&
         pause(state, params, "response", requestSnapshot(params, request), Option.some(response))
-      }
+      if (!held) state.buffer.emit({ _tag: "ResponseReceived", response })
     })
     .on(Network.responseCompleted, (params, { state }) => {
       ;(state.contextsByBidi.get(params.userContext ?? "") ?? navigableOf(state, params.context)?.context)
         ?.proxyAttempts?.delete(params.request.request)
       const request = state.requests.get(params.request.request)
       if (request === undefined) return
+      // Completion can come before the reply to a route's continue: its response, as Firefox delivered it, comes first
+      settled(state, request, {
+        status: Math.min(599, Math.max(100, params.response.status || 200)) as NetworkResponse.StatusCode,
+        statusText: params.response.statusText,
+        ...HeaderFields.of(fieldsOf(params.response.headers))
+      })
       if (request.navigable?.context.requestSizes && !request.fulfilled) {
         state.buffer.emit({
           _tag: "HopSizes",
@@ -198,6 +209,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const request = state.requests.get(params.request.request)
       if (request === undefined) return
       sent(state, request, params)
+      // A route's continue still unanswered when the request fails reports no response
+      settled(state, request, undefined)
       state.buffer.emit({
         _tag: "RequestFailed",
         hop: request.hop,
@@ -285,6 +298,13 @@ const notCollected = (error: Parameters<typeof Kit.protocolError>[0]) =>
     )
     : Kit.protocolError(error)
 
+// Firefox keeps no data for a response it serves from its cache, though a collector covers it
+const notKept = () =>
+  Kit.unsupported(
+    "network.responseBody.fromCache",
+    "Firefox keeps no body for a response served from its cache"
+  )
+
 const terminalRedirect = () =>
   Kit.unsupported(
     "network.responseBody.terminalRedirect",
@@ -305,7 +325,7 @@ export const responseBody = Effect.fnUntraced(function*(state: State, hop: Netwo
   }
   if (request.terminalRedirect) return yield* Effect.fail(terminalRedirect())
   const result = yield* state.send(Network.getData({ dataType: "response", request: request.bidi })).pipe(
-    Effect.mapError(notCollected),
+    Effect.mapError((error) => request.fromCache && error.reason._tag === "Rejected" ? notKept() : notCollected(error)),
     Effect.result
   )
   // The native request id is reused: a successor can arrive while getData is in flight.

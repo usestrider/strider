@@ -190,6 +190,8 @@ export class SecurityDetails extends Schema.Class<SecurityDetails>(
  * - Firefox and WebKit can report a field sent more than once as one value already joined with `, `, which stays
  *   one field. WebKit's `Set-Cookie` is split back into a field per cookie, at each `, ` a `name=` follows.
  * - `servedBy` says what answered: the network, a cache, a service worker, or a route.
+ * - `headers` and `headerFields` are what the page received, `Set-Cookie` included. For a response a route
+ *   fulfilled, or continued with new headers, they are the route's.
  * - `statusText` is the status line's reason phrase as the browser reports it, empty for HTTP/2 and later.
  * - `httpVersion` is the protocol as the browser names it, such as `http/1.1` or `h2`. It's `None` where the
  *   browser doesn't report it with the response, as WebKit doesn't: it reports it only when the response ends.
@@ -469,6 +471,12 @@ export const withBodyLimit: {
  * cause `Deadline.Timeout`; close the scopes owning all response-body collection before navigating if preserving
  * the body is unnecessary. Navigation started by page scripts or input is outside this coordination.
  *
+ * **Gotchas**
+ *
+ * On Firefox, a response served from its cache has no body to read, such as a stylesheet a reload takes from the
+ * memory cache: reading it fails with `BodyUnavailable`, `why: "notCollected"`. Chromium and WebKit return the body
+ * of a response served from their cache.
+ *
  * **Example** (Waiting for the cart's response)
  *
  * ```ts import.meta.vitest
@@ -555,6 +563,12 @@ export const next: {
  *
  * On Firefox and WebKit, a textual body is the text the browser decoded, not always the bytes the server sent (see
  * `CapturedResponse`, `network.responseBody.textBytes`).
+ *
+ * **Gotchas**
+ *
+ * On Firefox, a response served from its cache has no body to read, such as a stylesheet a reload takes from the
+ * memory cache: reading it fails with `BodyUnavailable`, `why: "notCollected"`. Chromium and WebKit return the body
+ * of a response served from their cache.
  *
  * **Example** (Logging server errors)
  *
@@ -651,7 +665,8 @@ export const history = (
  *
  * **Details**
  *
- * - `notCollected`: no subscription asked for it.
+ * - `notCollected`: no subscription asked for it, or the browser kept none: Firefox keeps no body for a response
+ *   served from its cache.
  * - `evicted`: the browser discarded it, or too many requests were in flight for Strider to keep it, before it
  *   was read.
  * - `redirect`: redirect hops have no body.

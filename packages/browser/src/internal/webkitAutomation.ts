@@ -310,7 +310,7 @@ class Startup {
   mark(stage: keyof typeof startupStages): void {
     if (this[stage] !== undefined) return
     const at = this[stage] = BrowserClock.now()
-    this.operation?.observe(
+    this.operation?.observeValue(
       `WebKit startup ${startupStages[stage]}: attempt ${this.attempt}, port ${this.port}, PID ${this.pid}, ${
         ((at - this.began) / 1e6).toFixed(3)
       }ms`
@@ -477,7 +477,7 @@ const spawnProcess = Effect.fnUntraced(function*(
               code: Exit.isSuccess(outcome.exit) ? Option.some(Number(outcome.exit.value)) : Option.none(),
               stderrTail,
               hint:
-                `The spawned process exited before inspector ownership was verified; its stderr is in stderrTail. ${ownershipGuidance}`
+                `The spawned process exited before inspector ownership was verified, and the message ends with its last lines of standard error. ${ownershipGuidance}`
             }),
             "connect"
           )

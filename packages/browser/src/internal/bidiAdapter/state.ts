@@ -8,6 +8,7 @@
  */
 import * as Deferred from "effect/Deferred"
 import type * as Effect from "effect/Effect"
+import type * as FileSystem from "effect/FileSystem"
 import type * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
@@ -18,6 +19,7 @@ import type * as Script from "../../bidi-protocol/Script.ts"
 import type * as Dialog from "../../Dialog.ts"
 import type * as Download from "../../Download.ts"
 import type * as NetworkRequest from "../../NetworkRequest.ts"
+import type * as NetworkResponse from "../../NetworkResponse.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
@@ -203,6 +205,16 @@ export interface RequestEntry {
   /** The current hop's header blocks, as its response's start counted them, for a hop that then fails. */
   headerBytes: RequestSizes.HeaderBytes
   /**
+   * The response a route's continue reports, from when the command is sent until the browser accepts it or its
+   * request goes on, whichever Strider learns first: completion can come before the command's reply.
+   */
+  answering?: NetworkResponse.NetworkResponse | undefined
+  /**
+   * Firefox's `fromCache` for the current hop's response, true for its cache and a service worker alike: a body it
+   * refuses for such a response is one it didn't keep from its cache.
+   */
+  fromCache: boolean
+  /**
    * Each hop's request body size, `null` where Firefox doesn't say: a request's data is its first body, which a
    * hop that sent none still answers with (QUIRKS.md, Q183).
    */
@@ -225,6 +237,11 @@ export type ObligationEntry =
     readonly url: string
     /** Whether it loads a document into a navigable, the only request Firefox sends on to a new URL intact. */
     readonly navigation: boolean
+    /**
+     * At the response phase, the response as the network gave it, reported once the route decides, with what the
+     * route continued it with.
+     */
+    readonly response: NetworkResponse.NetworkResponse | undefined
   }
   | {
     readonly _tag: "Prompt"
@@ -259,6 +276,16 @@ export interface DownloadEntry {
   readonly timestamp: number
   /** The folder Strider told Firefox to put it in, if any. */
   readonly folder: string | undefined
+}
+
+/** A running screencast: a video recording whose file Firefox finishes only when it is stopped. */
+export interface ScreencastEntry {
+  /** Its page's browsing context. */
+  readonly context: BrowsingContext.BrowsingContext
+  /** Stops it, once: a later call waits for the first one's result. */
+  readonly stop: Effect.Effect<void>
+  /** Fails its file with `error` unless it has settled: the connection ended before it was stopped. */
+  readonly lost: (error: Adapter.AdapterError) => void
 }
 
 export interface HandleEntry {
@@ -356,6 +383,10 @@ export interface State extends Kit.Ending {
   readonly collectors: Map<Adapter.RegistrationId, Network.Collector>
   /** A request data collector for each intercept with a request phase, so a route can read a body. */
   readonly requestCollectors: Map<Adapter.RegistrationId, Network.Collector>
+  /** The screencasts recording, until each is stopped: closing the browser stops them first. */
+  readonly screencasts: Set<ScreencastEntry>
+  /** What a launched browser's files, such as a recording's, are read through. */
+  readonly fileSystem: FileSystem.FileSystem | undefined
   /** Permissions granted or denied, by context, as `[origin, name]` JSON: BiDi has no reset, so they are set back. */
   readonly granted: Map<UserContext.Id, Set<string>>
   /**
@@ -407,6 +438,7 @@ export const make = (options: {
   readonly buffer: Kit.FactBuffer
   readonly control: ProtocolClient.FoldControl
   readonly root: () => ProtocolClient.Session
+  readonly fileSystem?: FileSystem.FileSystem | undefined
 }): State => {
   const requests = new Map<string, RequestEntry>()
   const hops = new Map<NetworkRequest.HopId, RequestEntry>()
@@ -469,6 +501,8 @@ export const make = (options: {
     carryLock: Semaphore.makeUnsafe(1),
     collectors: new Map(),
     requestCollectors: new Map(),
+    screencasts: new Set(),
+    fileSystem: options.fileSystem,
     granted: new Map(),
     preloads: [],
     unconfirmedPreloads: [],

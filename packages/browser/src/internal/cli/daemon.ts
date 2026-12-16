@@ -957,7 +957,7 @@ ${expressionSource}
         )
       }, ({ path }) => videoCommand("recording", (page) => startVideo(getDaemon(), page, path))).pipe(
         Command.withDescription(
-          "Record the page to a WebM file until video stop, release, the page closing, or the session stopping; in Firefox, a page that closes first leaves no video. Chromium and WebKit need start --ffmpeg"
+          "Record the page to a WebM file until video stop, release, the page closing, or the session stopping; in Firefox, a popup that closes first leaves no video. Chromium and WebKit need start --ffmpeg"
         )
       ),
       Command.make("stop", {}, () =>
@@ -1048,7 +1048,8 @@ ${expressionSource}
   )
 }
 
-const failedWith = (error: unknown) =>
+/** A library error as a command fails with it: the toolkit's failure. A command's own failure stays as it is. */
+export const failedWith = (error: unknown) =>
   error instanceof CommandFailed ? error : new CommandFailed(ToolkitImpl.toFailure(error))
 
 /** The request's working directory, against which paths are resolved. */
@@ -1114,16 +1115,10 @@ const startVideo = Effect.fnUntraced(function*(daemon: Daemon, name: string, giv
     name,
     page: found.page,
     path,
-    record: Effect.map(held.pipe(Effect.andThen(found.page.capability(Capability.Video, { path }))), (recording) =>
-      // Firefox writes nothing to the file of a page that closes while it's recorded, and answers with its path
-      Effect.tap(recording.file, (file) =>
-        Effect.flatMap(fs.stat(file), (info) =>
-          info.size > BigInt(0) ? Effect.void : Effect.fail(
-            new CommandFailed({
-              error: "VideoFailed",
-              message: `the browser left ${file} empty, as Firefox does when the page closes before video stop`
-            })
-          ))))
+    record: Effect.map(
+      held.pipe(Effect.andThen(found.page.capability(Capability.Video, { path }))),
+      (recording) => recording.file
+    )
   }).pipe(
     Effect.mapError((error) => {
       const failure = failedWith(error)
@@ -1593,7 +1588,7 @@ const capture = (send: (line: Protocol.Output) => void): Console.Console => {
  * A command's exit code, from how it ended, and what to print about it: a failed command's tag and message, with
  * its module's code; effect/cli's own errors, which it printed, 2; an interruption 130; a defect 1.
  */
-const exitOf = (exit: Exit.Exit<unknown, unknown>): { readonly code: number; readonly message?: string } => {
+export const exitOf = (exit: Exit.Exit<unknown, unknown>): { readonly code: number; readonly message?: string } => {
   if (Exit.isSuccess(exit)) return { code: 0 }
   const error = Cause.findErrorOption(exit.cause)
   if (Option.isSome(error)) {

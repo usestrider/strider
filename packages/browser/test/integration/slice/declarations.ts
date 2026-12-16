@@ -13,6 +13,8 @@ import {
   Device,
   Expect,
   NetworkRequest,
+  NetworkRequestEnd,
+  NetworkResponse,
   Page,
   PageClock,
   Pixels,
@@ -1695,6 +1697,146 @@ export const declarations = (
             )
           }))
         }), timeout)
+
+      for (const change of ["status", "redirect status"] as const) {
+        it.effect(`preserves the unchanged part of a response with changed ${change}`, () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            const path = change === "status" ? "/json" : "/redirect"
+            yield* page.route(`${origin}${path}`, () =>
+              Route.continueWith({ status: change === "status" ? 203 : 307 }), { phase: "response" })
+            const response = yield* NetworkResponse.next(page, { url: `${origin}${path}` })
+            const delivered = yield* run(page, origin, `return fetch('${path}').then(r => [r.status, r.url])`)
+            assert.deepStrictEqual(delivered, [
+              change === "status" && name !== "WebKit" ? 203 : 200,
+              `${origin}${change === "status" ? "/json" : "/landed"}`
+            ])
+            const received = yield* response
+            assert.strictEqual(
+              received.status,
+              name === "WebKit"
+                ? change === "status" ? 200 : 302
+                : change === "status"
+                ? 203
+                : 307
+            )
+            assert.strictEqual(
+              received.headers[change === "status" ? "x-test" : "location"],
+              change === "status" ? "yes" : "/landed"
+            )
+          }), timeout)
+      }
+
+      for (const ending of ["route's scope closed", "page closed", "context closed", "aborted"] as const) {
+        it.effect(`settles a held response when ${ending}`, () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const scope = yield* Scope.make()
+            yield* Effect.addFinalizer(() =>
+              Scope.close(scope, Exit.void)
+            )
+            const page = ending === "context closed"
+              ? yield* Browser.newPage().pipe(Scope.provide(scope))
+              : yield* SharedContext.newPage.pipe(Scope.provide(scope))
+            yield* page.goto(`${origin}/hello`)
+            const entered = yield* Deferred.make<void>()
+            const routeScope = yield* Scope.make()
+            yield* Effect.addFinalizer(() =>
+              Scope.close(routeScope, Exit.void)
+            )
+            yield* page.route(`${origin}/json`, () =>
+              Deferred.succeed(entered, undefined).pipe(
+                Effect.andThen(ending === "aborted" ? Route.abort() : Effect.never)
+              ), { phase: "response" }).pipe(Scope.provide(routeScope))
+            const response = yield* NetworkResponse.next(page, { url: `${origin}/json` })
+            const received = yield* response.pipe(Effect.exit, Effect.forkChild)
+            const ended = yield* NetworkRequestEnd.next(page, { url: `${origin}/json` })
+            yield* page.evaluateInMainWorld(() => {
+              void fetch("/json").catch(() =>
+                undefined
+              )
+              return true
+            })
+            yield* Deferred.await(entered)
+            if (ending === "route's scope closed") {
+              // Interrupts the handler, which removing the route would let finish
+              yield* Scope.close(routeScope, Exit.void)
+              assert.strictEqual((yield* ended)._tag, "Finished")
+              const result = yield* Fiber.join(received)
+              assert(Exit.isSuccess(result))
+              assert.strictEqual(result.value.headers["x-test"], "yes")
+            } else if (ending === "aborted") {
+              // Stock WebKit refuses response-phase abort and continues the response unchanged.
+              assert.strictEqual((yield* ended)._tag, name === "WebKit" ? "Finished" : "Failed")
+              if (name === "WebKit") {
+                assert(Exit.isSuccess(yield* Fiber.join(received)))
+              }
+              yield* page.close()
+              if (name !== "WebKit") {
+                assert(Exit.isFailure(yield* Fiber.join(received)))
+              }
+            } else {
+              if (ending === "page closed") {
+                yield* page.close()
+              } else yield* Scope.close(scope, Exit.void)
+              assert(Exit.isFailure(yield* Fiber.join(received)))
+            }
+          }), timeout)
+      }
+
+      it.effect("reports only the original response when a response header change is refused", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.route(`${origin}/json*`, ({ response }) =>
+            Route.continueWith({ headers: Headers.set(response.headers, "bad header", "value") }), {
+            phase: "response"
+          })
+          const response = yield* NetworkResponse.next(page, { url: `${origin}/json` })
+          const result = yield* run(page, origin, `return fetch('/json').then(r => r.json())`)
+          assert.deepStrictEqual(result, { hello: "world" })
+          assert.strictEqual((yield* response).headers["bad header"], undefined)
+        }), timeout)
+
+      it.effect("reports the Set-Cookie a route fulfills a response with in its response event", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            // A context of its own: the browser stores the cookie
+            const page = yield* Browser.newPage()
+            yield* page.route(`${origin}/fulfilled-cookie`, () =>
+              Route.fulfill(
+                HttpServerResponse.text("ok", { headers: Headers.fromInput({ "set-cookie": "a=b" }) })
+              ))
+            const response = yield* NetworkResponse.next(page, { url: `${origin}/fulfilled-cookie` })
+            yield* run(page, origin, `return fetch('/fulfilled-cookie').then((r) => r.text())`)
+            assert.strictEqual((yield* response).headers["set-cookie"], "a=b")
+          }))
+        }), timeout)
+
+      it.effect(
+        "reports the Set-Cookie a route continues a response with in its response event, where the backend can",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              // A context of its own: the browser stores the cookie
+              const page = yield* Browser.newPage()
+              yield* page.route(
+                `${origin}/json*`,
+                ({ response }) =>
+                  Route.continueWith({ headers: Headers.set(response.headers, "set-cookie", "a=b") }),
+                { phase: "response" }
+              )
+              const response = yield* NetworkResponse.next(page, { url: `${origin}/json` })
+              yield* run(page, origin, `return fetch('/json').then((r) => r.text())`)
+              // WebKit can't send a paused response on changed (interception.responseHeaders): the default continues it
+              assert.strictEqual((yield* response).headers["set-cookie"], name === "WebKit" ? undefined : "a=b")
+            }))
+          }),
+        timeout
+      )
 
       // A changed status is sent with its own phrase and the response's headers, which Chromium needs both of
       it.effect("continues a response with only an unassigned status where the backend can", () =>

@@ -1581,13 +1581,13 @@ describe("strider", () => {
         const stopped = yield* native.run("-p", "main", "--json", "video", "stop")
         assert.strictEqual(stopped.code, 0, stopped.err)
         assertWebM(JSON.parse(stopped.out).files[0])
-        // It leaves the file of a page that closes first empty, which is no video
+        // It leaves the file of a popup that closes first empty, which is no video
         yield* openPopup(native.run, "main", "closing")
         assert.strictEqual((yield* native.run("-p", "closing", "video", "start")).code, 0)
         yield* closePopup(native.run, "closing")
         const empty = yield* native.run("-p", "closing", "video", "stop")
         assert.notStrictEqual(empty.code, 0, empty.out)
-        assert.include(empty.err, "empty")
+        assert.include(empty.err, "Firefox wrote no frame")
 
         // The session's stop must report a failure if the finished file cannot be placed at its destination.
         const blocked = path.join(env.XDG_RUNTIME_DIR, "strider", "native", "artifacts", "blocked.webm")
