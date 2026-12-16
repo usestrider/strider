@@ -963,6 +963,39 @@ describe("BidiAdapter state", () => {
       })
     }))
 
+  it.effect("keeps an exception when the old realm is displaced between Firefox's paired entries", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "no-content",
+        url: "http://example.test/204",
+        timestamp: 2
+      })
+      event("script.realmCreated", { realm: "replacement", context: page.bidi, type: "window", origin: "null" })
+
+      // Firefox 158 can send the replacement's exception first. The evaluation targets the old realm.
+      const error = { type: "javascript", level: "error", text: "Error: from page", timestamp: 3 }
+      event("log.entryAdded", { ...error, source: { realm: "replacement", context: page.bidi } })
+      yield* rejectCall(state, realm.id)
+      event("log.entryAdded", { ...error, source: { realm: realm.bidi, context: page.bidi } })
+      Tree.endNavigation(state, state.navigations.get("no-content")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => fact.exception.message),
+        ["from page"]
+      )
+    }))
+
   it.effect("deduplicates across live overlap followed by displacement before window recovery", () =>
     Effect.gen(function*() {
       const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
