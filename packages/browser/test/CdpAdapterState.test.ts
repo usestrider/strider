@@ -876,6 +876,87 @@ describe("CDP operations during held fact delivery", () => {
         }
       })
     ).pipe(onTestClock, Effect.scoped))
+
+  it.effect("retires an exception handle if evaluation is interrupted while releasing its other result", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const allowRelease = yield* Deferred.make<void>()
+        const released: Array<string> = []
+        const wire = {
+          ...session,
+          send: (command: { method: string; params?: { objectId?: string } }) => {
+            if (command.method === "Runtime.callFunctionOn") {
+              return Effect.succeed({
+                result: { type: "object", objectId: "result" },
+                exceptionDetails: { text: "Uncaught", exception: { type: "object", objectId: "exception" } }
+              })
+            }
+            const object = command.params?.objectId
+            if (command.method === "Runtime.releaseObject" && object !== undefined) {
+              released.push(object)
+              return Deferred.await(allowRelease).pipe(Effect.as({}))
+            }
+            return Effect.succeed({})
+          }
+        } as unknown as ProtocolClient.Session
+        const { state, realm } = yield* documentRealm(wire)
+        const evaluating = yield* Evaluation.evaluate(state, realm.id, {
+          functionDeclaration: "() => { throw new Error() }",
+          arguments: [],
+          awaitPromise: true,
+          result: "handle",
+          userActivation: false,
+          group: "handles"
+        }).pipe(Effect.forkChild)
+        yield* drain
+        assert.deepStrictEqual(released, ["result"])
+        assert.isUndefined(evaluating.pollUnsafe())
+        yield* Fiber.interrupt(evaluating)
+        yield* Deferred.succeed(allowRelease, undefined)
+        yield* drain
+        assert.strictEqual(state.handles.size, 0)
+        assert.strictEqual(state.groups.size, 0)
+        assert.sameMembers(released, ["result", "exception"])
+      })
+    ).pipe(Effect.scoped))
+
+  it.effect("sends an owed mouse release only once when its delivery wait also times out", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const sent: Array<string> = []
+        const wire = {
+          ...session,
+          send: (command: { method: string; params?: { type?: string } }) =>
+            Effect.sync(() => {
+              if (command.method === "Input.dispatchMouseEvent" && command.params?.type !== undefined) {
+                sent.push(command.params.type)
+              }
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page } = yield* withPage(wire)
+        const input = Input.make()
+        const releaseFacts = state.buffer.hold()
+        const dispatch = (events: ReadonlyArray<Adapter.InputEvent>) =>
+          CdpInput.dispatchInput(state, page.id, events).pipe(
+            Effect.provideService(Protocol.CommandTimeout, Duration.seconds(1))
+          )
+        const hold = [Input.buttonDown(input, "left")]
+        const holding = yield* dispatch(hold).pipe(Effect.flip, Effect.forkChild)
+        yield* drain
+        yield* TestClock.adjust("1 second")
+        Input.uncertain(input, (yield* Fiber.join(holding)).message, hold)
+        const recovering = yield* Input.recover(input, dispatch).pipe(Effect.forkChild)
+        yield* drain
+        assert.deepStrictEqual(sent, ["mousePressed", "mouseReleased"])
+        yield* TestClock.adjust("1 second")
+        yield* Fiber.join(recovering)
+        releaseFacts(() => {})
+        yield* state.buffer.flush
+        yield* Input.recover(input, dispatch)
+        assert.deepStrictEqual(sent, ["mousePressed", "mouseReleased"])
+      })
+    ).pipe(onTestClock, Effect.scoped))
 })
 
 describe("CDP click cleanup", () => {
