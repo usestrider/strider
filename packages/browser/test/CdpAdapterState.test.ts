@@ -61,6 +61,15 @@ const session = {
   // Through the fake's own `send`, which a test may replace; its replies come with no events before them
   sendSequenced(this: ProtocolClient.Session, command: Protocol.Command<string, unknown, unknown>) {
     return this.send(command).pipe(Effect.map((result) => ({ result, received: 0 })))
+  },
+  sendOrdered(
+    this: ProtocolClient.Session,
+    commands: ReadonlyArray<Protocol.Command<string, unknown, void>>,
+    onWritten?: (() => void) | undefined
+  ) {
+    return Effect.forEach(commands, (command) => this.send(command), { discard: true }).pipe(
+      Effect.tap(() => Effect.sync(() => onWritten?.()))
+    )
   }
 } as unknown as ProtocolClient.Session
 
