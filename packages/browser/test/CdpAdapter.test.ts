@@ -6,6 +6,7 @@ import {
   Deadline,
   NetworkConnection,
   NetworkRequest,
+  PageNavigation,
   Reason,
   Route,
   Trace,
@@ -5149,4 +5150,262 @@ describe("CDP navigation of a tab attached while it loads", () => {
         )
       })
     ))
+})
+
+describe("CDP evaluation returning while a document response waits for ExtraInfo", () => {
+  // Chromium sends Network.responseReceivedExtraInfo from the network service over an independent pipe, so a
+  // same-site child frame's ExtraInfo can arrive after Page.frameNavigated, Network.loadingFinished, and the
+  // Runtime.callFunctionOn reply that awaited frame.onload. Because the document's held response keeps
+  // DocumentCommitted and NavigationEnded behind an unfilled FactBuffer place, returning before delivery lets
+  // PageNavigation.history and page.frames observe the frame before the commit that evaluation awaited.
+  it.effect("holds evaluateInMainWorld until a child frame's held document commit and navigation reach the model", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const ready = yield* Deferred.make<void>()
+        const calls = yield* Queue.unbounded<Sent>()
+        const top = "http://127.0.0.1/top"
+        const first = "http://127.0.0.1/first"
+        const second = "http://127.0.0.1/second"
+        const reply = (command: Sent, result: object = {}) =>
+          browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        const send = (method: string, params: object) => browser.receive({ sessionId: "S1", method, params })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (command.method === "Runtime.callFunctionOn") {
+              yield* Queue.offer(calls, command)
+              continue
+            }
+            if (command.method === "Runtime.enable" && command.sessionId === "S1") {
+              yield* send("Runtime.executionContextCreated", {
+                context: {
+                  id: 1,
+                  origin: "http://127.0.0.1",
+                  name: "",
+                  uniqueId: "main-1",
+                  auxData: { isDefault: true, type: "default", frameId: "T1" }
+                }
+              })
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Page.getFrameTree"
+              ? {
+                frameTree: {
+                  frame: {
+                    id: "T1",
+                    loaderId: "TOP",
+                    url: top,
+                    securityOrigin: "http://127.0.0.1",
+                    mimeType: "text/html"
+                  }
+                }
+              }
+              : {}
+            yield* reply(command, result)
+          }
+        }).pipe(Effect.forkScoped)
+        const services = yield* Layer.build(BrowserImpl.layer((sink) =>
+          CdpAdapter.connect(browser.transport, {
+            ownership: "attached",
+            sink: Effect.fnUntraced(function*(fact) {
+              yield* sink(fact)
+              if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
+            })
+          })
+        ))
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: { targetId: "T1", type: "page", title: "", url: top, attached: true },
+            waitingForDebugger: false
+          }
+        })
+        yield* Deferred.await(ready)
+        const service = Context.get(services, Browser.Browser)
+        const observed = (yield* service.pages.waitFor((pages) => pages.length > 0))[0]!
+        const page = yield* observed.control
+
+        const deliverChildLoad = Effect.fnUntraced(function*(
+          call: Sent,
+          options: {
+            readonly attach: boolean
+            readonly loaderId: string
+            readonly url: string
+            readonly timestamp: number
+          }
+        ) {
+          if (options.attach) {
+            yield* send("Page.frameAttached", { frameId: "C1", parentFrameId: "T1" })
+          }
+          yield* send("Page.frameStartedNavigating", {
+            frameId: "C1",
+            url: options.url,
+            loaderId: options.loaderId,
+            navigationType: "differentDocument"
+          })
+          yield* send("Network.requestWillBeSent", {
+            requestId: options.loaderId,
+            loaderId: options.loaderId,
+            documentURL: options.url,
+            request: {
+              url: options.url,
+              method: "GET",
+              headers: { "User-Agent": "HeadlessChrome/155.0.0.0" },
+              mixedContentType: "none",
+              initialPriority: "VeryHigh",
+              referrerPolicy: "strict-origin-when-cross-origin",
+              isSameSite: true
+            },
+            timestamp: options.timestamp,
+            wallTime: 1795492800 + options.timestamp,
+            initiator: { type: "script" },
+            redirectHasExtraInfo: false,
+            type: "Document",
+            frameId: "C1",
+            hasUserGesture: false
+          })
+          yield* send("Network.responseReceived", {
+            requestId: options.loaderId,
+            loaderId: options.loaderId,
+            timestamp: options.timestamp + 0.01,
+            type: "Document",
+            response: {
+              url: options.url,
+              status: 200,
+              statusText: "OK",
+              headers: { "content-type": "text/html; charset=utf-8" },
+              mimeType: "text/html",
+              charset: "utf-8",
+              connectionReused: true,
+              connectionId: 1,
+              remoteIPAddress: "127.0.0.1",
+              remotePort: 80,
+              fromDiskCache: false,
+              fromServiceWorker: false,
+              fromPrefetchCache: false,
+              encodedDataLength: 100,
+              protocol: "http/1.1",
+              securityState: "insecure"
+            },
+            hasExtraInfo: true,
+            frameId: "C1"
+          })
+          yield* send("Page.frameNavigated", {
+            frame: {
+              id: "C1",
+              parentId: "T1",
+              loaderId: options.loaderId,
+              name: "",
+              url: options.url,
+              securityOrigin: "http://127.0.0.1",
+              mimeType: "text/html"
+            },
+            type: "Navigation"
+          })
+          yield* send("Network.loadingFinished", {
+            requestId: options.loaderId,
+            timestamp: options.timestamp + 0.02,
+            encodedDataLength: 120
+          })
+          yield* send("Page.lifecycleEvent", {
+            frameId: "C1",
+            loaderId: options.loaderId,
+            name: "DOMContentLoaded",
+            timestamp: options.timestamp + 0.021
+          })
+          yield* reply(call, { result: { type: "undefined" } })
+        })
+
+        const deliverExtraInfo = Effect.fnUntraced(function*(
+          requestId: string,
+          cookie: string,
+          requestTime: number
+        ) {
+          yield* send("Network.requestWillBeSentExtraInfo", {
+            requestId,
+            associatedCookies: [],
+            headers: { Host: "127.0.0.1", "User-Agent": "HeadlessChrome/155.0.0.0" },
+            connectTiming: { requestTime }
+          })
+          yield* send("Network.responseReceivedExtraInfo", {
+            requestId,
+            blockedCookies: [],
+            headers: { "content-type": "text/html; charset=utf-8", "set-cookie": cookie },
+            resourceIPAddressSpace: "Loopback",
+            statusCode: 200,
+            headersText: `HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\nset-cookie: ${cookie}\r\n\r\n`,
+            cookiePartitionKeyOpaque: false,
+            exemptedCookies: []
+          })
+        })
+
+        const eval1 = yield* page.evaluateInMainWorld(() => undefined).pipe(Effect.forkScoped)
+        const call1 = yield* Queue.take(calls)
+        yield* deliverChildLoad(call1, { attach: true, loaderId: "L1", url: first, timestamp: 100.1 })
+        yield* browser.delivered
+        yield* drain
+        const eval1ReturnedEarly = eval1.pollUnsafe() !== undefined
+        let before: number
+        let framesAfterFirst: ReadonlyArray<string>
+        if (eval1ReturnedEarly) {
+          yield* Fiber.join(eval1)
+          before = (yield* PageNavigation.history(page, { frames: "all" })).entries.length
+          framesAfterFirst = (yield* page.frames).children.map((child) => child.url)
+          yield* deliverExtraInfo("L1", "first=1", 100.1)
+          yield* browser.delivered
+          yield* drain
+        } else {
+          yield* deliverExtraInfo("L1", "first=1", 100.1)
+          yield* Fiber.join(eval1)
+          before = (yield* PageNavigation.history(page, { frames: "all" })).entries.length
+          framesAfterFirst = (yield* page.frames).children.map((child) => child.url)
+        }
+
+        const eval2 = yield* page.evaluateInMainWorld(() => undefined).pipe(Effect.forkScoped)
+        const call2 = yield* Queue.take(calls)
+        yield* deliverChildLoad(call2, { attach: false, loaderId: "L2", url: second, timestamp: 100.2 })
+        yield* browser.delivered
+        yield* drain
+        const eval2ReturnedEarly = eval2.pollUnsafe() !== undefined
+        let afterHistory: ReadonlyArray<PageNavigation.PageNavigation>
+        let framesAfterSecond: ReadonlyArray<string>
+        if (eval2ReturnedEarly) {
+          yield* Fiber.join(eval2)
+          afterHistory = (yield* PageNavigation.history(page, { frames: "all" })).entries
+          framesAfterSecond = (yield* page.frames).children.map((child) => child.url)
+          yield* deliverExtraInfo("L2", "second=2", 100.2)
+          yield* browser.delivered
+          yield* drain
+        } else {
+          yield* deliverExtraInfo("L2", "second=2", 100.2)
+          yield* Fiber.join(eval2)
+          afterHistory = (yield* PageNavigation.history(page, { frames: "all" })).entries
+          framesAfterSecond = (yield* page.frames).children.map((child) => child.url)
+        }
+        const after = afterHistory.slice(before)
+
+        assert.deepStrictEqual(after.map((entry) => entry.url), [second])
+        assert.isFalse(eval1ReturnedEarly, "first evaluation returned before its child frame's ExtraInfo arrived")
+        assert.isFalse(eval2ReturnedEarly, "second evaluation returned before its child frame's ExtraInfo arrived")
+        assert.deepStrictEqual(framesAfterFirst, [first])
+        assert.deepStrictEqual(framesAfterSecond, [second])
+        const cookies = afterHistory.map((entry) => {
+          assert(entry._tag === "Committed")
+          assert(Option.isSome(entry.response))
+          return entry.response.value.headers["set-cookie"]
+        })
+        assert.deepStrictEqual(cookies, ["first=1", "second=2"])
+      })
+    ).pipe(onTestClock))
 })
