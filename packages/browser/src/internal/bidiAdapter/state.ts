@@ -76,6 +76,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     readonly arrived: (realm: RealmEntry) => void
     /** Only events received before this reply may claim the same-document traversal. */
     readonly sameDocumentThrough?: number | undefined
+    /** Set when the traversal's own navigation ended in the same document. */
+    keptDocument?: boolean | undefined
   } | undefined
   /**
    * Set when a pending restoration is cancelled or its own navigation ends any way but in the same document, since that
@@ -132,12 +134,15 @@ export interface CacheHold {
 
 /**
  * A document's realm retired by a `NoSuchFrame` rejection while a live same-origin main realm was held pending for an
- * in-flight navigation. Its dedicated workers stay open until that navigation resolves: handed to the new main realm
- * if the document stays (`regainWindow`), or ended on commit, navigable removal, explicit `script.realmDestroyed`, or
- * when no pending same-origin main realm remains.
+ * in-flight navigation. Its dedicated workers — including any started while displaced that Firefox still attributes to
+ * the realm or an earlier alias — stay open until that navigation resolves: handed to the new main realm if the
+ * document stays (`regainWindow`), or ended on commit, navigable removal, explicit `script.realmDestroyed`, or when no
+ * pending same-origin main realm remains.
  */
 export interface DisplacedRealm {
   readonly bidi: Script.Realm
+  /** This realm's own BiDi id plus any prior aliases it carried, indexed in `state.displacedRealms`. */
+  readonly bidis: Set<Script.Realm>
   readonly document: DocumentEntry
   readonly origin: string
   /** Whether the displaced realm was its document's main-world realm. */
@@ -169,6 +174,8 @@ export interface DocumentEntry {
 
 export interface RealmEntry extends Kit.RealmNode {
   readonly bidi: Script.Realm
+  /** Prior BiDi realm ids of the same window retired by `regainWindow`, which Firefox still names as worker owners. */
+  readonly aliases: Set<Script.Realm>
   readonly navigable: NavigableEntry | undefined
   /** A dedicated worker's owner, which it ends with: the realm that started it, or its window's under a new id. */
   owner?: RealmEntry | undefined
@@ -360,7 +367,9 @@ export interface State extends Kit.Ending {
   readonly captures: Set<CaptureGuard>
   readonly realms: Map<string, RealmEntry>
   readonly realmsById: Map<L1Target.RealmId, RealmEntry>
-  /** Realms displaced on `NoSuchFrame` during an in-flight navigation, indexed by BiDi realm id. */
+  /** Retired BiDi realm ids aliased onto their recovered live window realm (`regainWindow`), cleared when it ends. */
+  readonly realmAliases: Map<Script.Realm, RealmEntry>
+  /** Realms displaced on `NoSuchFrame` during an in-flight navigation, indexed by BiDi realm id and any prior aliases. */
   readonly displacedRealms: Map<Script.Realm, DisplacedRealm>
   /** The page of each dedicated worker, from its owner. */
   readonly workerPages: Map<RealmEntry, NavigableEntry>
@@ -473,6 +482,7 @@ export const make = (options: {
     captures: new Set(),
     realms: new Map(),
     realmsById: new Map(),
+    realmAliases: new Map(),
     displacedRealms: new Map(),
     workerPages: new Map(),
     realmEnds: new Set(),

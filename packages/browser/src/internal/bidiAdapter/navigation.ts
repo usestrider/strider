@@ -450,6 +450,9 @@ const sendNavigation = (
     navigable.navigationCommands.add(id)
     const ended = Deferred.makeUnsafe<void>()
     navigable.commandEnds.set(id, ended)
+    // Reconsider `regainWindow` on cleanup only with positive evidence the command stayed on the current document
+    // without starting a cross-document navigation; never on interruption or a generic error reply.
+    let reconsiderRegain = false
     return Effect.raceFirst(command, Effect.as(Deferred.await(ended), undefined)).pipe(
       Effect.tap((reply) =>
         state.buffer.run(() => {
@@ -465,21 +468,29 @@ const sendNavigation = (
       Effect.tap((reply) =>
         noNavigation === undefined || reply === undefined || reply.navigation !== null || navigable.removed
           ? Effect.void
-          : Kit.neverStarted(state.buffer, {
-            drained: state.root().drainObserved,
-            expectations: navigable.expected,
-            navigable: navigable.id,
-            navigation: id,
-            url,
-            error: "the browser started no navigation",
-            evidence: noNavigation
-          })
+          : Effect.andThen(
+            Kit.neverStarted(state.buffer, {
+              drained: state.root().drainObserved,
+              expectations: navigable.expected,
+              navigable: navigable.id,
+              navigation: id,
+              url,
+              error: "the browser started no navigation",
+              evidence: noNavigation
+            }),
+            Effect.sync(() => {
+              reconsiderRegain = true
+            })
+          )
       ),
       Effect.as(id),
       Effect.catch((error) =>
         error.reason._tag === "Unsupported"
           ? Effect.andThen(
-            Effect.sync(() => Kit.unexpect(navigable.expected, id)),
+            state.buffer.run(() => {
+              Kit.unexpect(navigable.expected, id)
+              reconsiderRegain = true
+            }),
             Effect.fail(Kit.protocolError(error))
           )
           : Effect.as(
@@ -514,7 +525,7 @@ const sendNavigation = (
         navigable.commandEnds.delete(id)
         commandSettled(state, navigable, id)
         resolveTerminals(state, navigable)
-        if (!navigable.removed) regainWindow(state, navigable)
+        if (reconsiderRegain && !navigable.removed && !pending(navigable, id)) regainWindow(state, navigable)
       }))
     )
   })
@@ -651,6 +662,7 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
   const restoration = {
     navigation,
     sameDocumentThrough: undefined as number | undefined,
+    keptDocument: false,
     arrived: (realm: RealmEntry) => {
       if (replied) state.buffer.later(complete(realm))
     }
@@ -693,14 +705,14 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
   const release = (noHistory: boolean) =>
     state.buffer.run(() => {
       Kit.unexpect(navigable.expected, navigation)
+      // Only a `no such history entry` rejection with no announced navigation proves the command did not traverse.
+      const stayed = noHistory && ![...navigable.navigations.values()].some((entry) => entry.id === navigation)
       if (navigable.restoring === restoration) {
-        // Only this rejection proves the command did not traverse. Do not clear ambiguity that
-        // already existed, or disregard a navigation the browser positively announced.
-        if (noHistory && ![...navigable.navigations.values()].some((entry) => entry.id === navigation)) {
-          navigable.restoring = undefined
-        } else cancelRestoration(navigable)
+        // Do not clear ambiguity that already existed, or disregard a navigation the browser positively announced.
+        if (stayed) navigable.restoring = undefined
+        else cancelRestoration(navigable)
       }
-      if (!navigable.removed) regainWindow(state, navigable)
+      if (stayed && !navigable.removed) regainWindow(state, navigable)
     })
   return yield* Effect.gen(function*() {
     const exit = yield* Effect.exit(
@@ -729,7 +741,7 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     let realm: RealmEntry | undefined
     yield* state.buffer.run(() => {
       if (navigable.restoring !== restoration) {
-        if (!navigable.removed) regainWindow(state, navigable)
+        if (restoration.keptDocument && !navigable.removed) regainWindow(state, navigable)
         return
       }
       const entry = [...navigable.navigations.values()].find((pending) => pending.id === navigation)

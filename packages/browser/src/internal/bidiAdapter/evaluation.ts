@@ -225,6 +225,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const realm: RealmEntry = {
           id: state.ids.realm(),
           bidi: params.realm,
+          aliases: new Set(),
           navigable,
           world: sandbox === undefined ? { _tag: "Main" } : { _tag: "Isolated", name: sandbox },
           origin: params.origin,
@@ -257,12 +258,20 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         }
         return
       }
-      const owner = params.type === "dedicated-worker" ? state.realms.get(params.owners[0]) : undefined
+      // Firefox keeps naming the original window realm id in `owners` for new dedicated workers even after a download
+      // replaces or displaces that window realm. Resolve live realms, then recovered aliases, then displaced realms.
+      const ownerId = params.type === "dedicated-worker" ? params.owners[0] : undefined
+      const owner = ownerId === undefined ? undefined : state.realms.get(ownerId) ?? state.realmAliases.get(ownerId)
+      const displacedOwner = ownerId !== undefined && owner === undefined
+        ? state.displacedRealms.get(ownerId)
+        : undefined
       const realm: RealmEntry = {
         id: state.ids.realm(),
         bidi: params.realm,
+        aliases: new Set(),
         navigable: undefined,
         owner,
+        displacedOwner,
         world: { _tag: "Main" },
         origin: params.origin,
         ended: false,
@@ -271,10 +280,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         workers: new Set()
       }
       owner?.workers.add(realm)
+      displacedOwner?.workers.add(realm)
       state.realms.set(realm.bidi, realm)
       state.realmsById.set(realm.id, realm)
       // A dedicated worker belongs to its owner's page; BiDi names no context for shared and service workers
-      const page = owner === undefined ? undefined : owner.navigable?.page ?? state.workerPages.get(owner)
+      const page = owner !== undefined
+        ? owner.navigable?.page ?? state.workerPages.get(owner)
+        : displacedOwner?.document.navigable.page
       if (page !== undefined) state.workerPages.set(realm, page)
       state.buffer.emit({
         _tag: "RealmAdded",
@@ -310,7 +322,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         return
       }
       const displaced = state.displacedRealms.get(params.realm)
-      if (displaced !== undefined) {
+      // A delayed destruction for an older aliased id does not end a recovered or subsequently displaced realm.
+      if (displaced !== undefined && displaced.bidi === params.realm) {
         const navigable = displaced.document.navigable
         const closing = closingReason(state, navigable.page)
         endDisplaced(state, displaced, closing ?? new L1Target.RealmDestroyed({}))
@@ -321,6 +334,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Log.entryAdded, (params, { state }) => {
       const realm = state.realms.get(params.source.realm)
+      // After a download gives the same window a new realm id, Firefox 158 emits every subsequent console and
+      // javascript entry twice: once for the retired alias and once for the recovered live realm. Drop the alias
+      // copy so messages and exceptions are delivered once under the live realm (whose `frameOf` still suppresses
+      // the frame while `realm.workers.size > 0`).
+      if (realm === undefined && state.realmAliases.has(params.source.realm)) return
       const navigable = navigableOf(state, params.source.context)
       // BiDi's frames name no script. Firefox names code run by `eval` or `Function` by the script that ran it
       // (`https://example.com/ line 1 > eval`), which is not the code's own URL, and an evaluation's code by the

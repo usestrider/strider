@@ -132,13 +132,16 @@ export const cancelRestoration = (navigable: NavigableEntry) => {
  */
 const finishRestoration = (navigable: NavigableEntry) => {
   if (navigable.restoring === undefined) return
+  navigable.restoring.keptDocument = true
   Kit.unexpect(navigable.expected, navigable.restoring.navigation)
   navigable.restoring = undefined
 }
 
-/** Ends a displaced realm's deferred workers with `reason` and forgets the displaced entry. */
+/** Ends a displaced realm's deferred workers with `reason` and forgets the displaced entry and its aliases. */
 export const endDisplaced = (state: State, displaced: DisplacedRealm, reason: L1Target.CloseReason): void => {
-  state.displacedRealms.delete(displaced.bidi)
+  for (const bidi of displaced.bidis) {
+    if (state.displacedRealms.get(bidi) === displaced) state.displacedRealms.delete(bidi)
+  }
   displaced.document.displaced.delete(displaced)
   for (const worker of Array.from(displaced.workers)) {
     worker.displacedOwner = undefined
@@ -171,9 +174,15 @@ export const displaceRealm = (state: State, realm: RealmEntry): boolean => {
       !pending.ended && pending.world._tag === "Main" && pending.origin === realm.origin
     )
   ) return false
+  const bidis = new Set<Script.Realm>([realm.bidi, ...realm.aliases])
+  for (const alias of realm.aliases) {
+    if (state.realmAliases.get(alias) === realm) state.realmAliases.delete(alias)
+  }
+  realm.aliases.clear()
   const workers = new Set(realm.workers)
   const displaced: DisplacedRealm = {
     bidi: realm.bidi,
+    bidis,
     document,
     origin: realm.origin,
     main,
@@ -186,7 +195,7 @@ export const displaceRealm = (state: State, realm: RealmEntry): boolean => {
   realm.workers.clear()
   document.displaced.add(displaced)
   if (main) document.displacedMain = true
-  state.displacedRealms.set(realm.bidi, displaced)
+  for (const bidi of bidis) state.displacedRealms.set(bidi, displaced)
   removeRealm(state, realm, new L1Target.RealmDestroyed({}))
   return true
 }
@@ -200,6 +209,10 @@ export const displaceRealm = (state: State, realm: RealmEntry): boolean => {
 export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.CloseReason): void =>
   Kit.removeRealm(state.buffer, realm, reason, (realm) => {
     for (const worker of Array.from(realm.workers)) removeRealm(state, worker, reason)
+    for (const alias of realm.aliases) {
+      if (state.realmAliases.get(alias) === realm) state.realmAliases.delete(alias)
+    }
+    realm.aliases.clear()
     realm.owner?.workers.delete(realm)
     realm.displacedOwner?.workers.delete(realm)
     realm.displacedOwner = undefined
@@ -412,14 +425,16 @@ export const addWindowRealm = (state: State, realm: RealmEntry, document: Docume
  * under a new id rather than the next document's: true when it did. After a page still in its initial about:blank, such
  * as one written there, starts a download, Firefox reports a new main realm for the same document and window, with no
  * navigation committed and the old realms, which no longer answer, not reported destroyed until the window goes. The
- * old realms end here, and the dedicated workers they started (live or displaced), which still run, become the new
- * realm's.
+ * old realms end here, their BiDi ids (and any earlier aliases) stay aliased onto the new main realm for workers
+ * Firefox still attributes to them, and the dedicated workers they started (live or displaced), which still run, become
+ * the new realm's.
  *
  * A realm is taken as that only while nothing could commit another document: no navigation in flight, expected,
- * reply-bound, or failed with no error page yet, no pending terminal correlation, no traversal or restoration pending
- * or ambiguous, a single live pending main realm (with any sandboxes of the same origin), and the same origin as the
- * document's live or displaced main realm. A command still unanswered whose navigation became a download, had no
- * content, or stayed in the same document commits none: Firefox can send the realm before its reply.
+ * reply-bound, or failed with no error page yet, no unfinished early document request, no pending terminal correlation,
+ * no traversal or restoration pending or ambiguous, a single live pending main realm (with any sandboxes of the same
+ * origin), and the same origin as the document's live or displaced main realm. A command still unanswered whose
+ * navigation became a download, had no content, or stayed in the same document commits none: Firefox can send the realm
+ * before its reply.
  */
 export const regainWindow = (state: State, navigable: NavigableEntry): boolean => {
   if (navigable.removed) return false
@@ -440,22 +455,36 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
     navigable.traversalCommands.size > 0 || navigable.expected.list.length > 0 ||
     navigable.commandNavigations.size > 0 ||
     navigable.pendingTerminals.length > 0 || navigable.failedNavigation !== undefined ||
+    [...navigable.earlyDocumentRequests.values()].some((entry) => !Deferred.isDoneUnsafe(entry.request.finished)) ||
     navigations.some((navigation) => !navigation.ended) ||
     [...navigable.navigationCommands].some((id) =>
       !navigations.some((navigation) => navigation.id === id && navigation.keptDocument === true)
     )
   ) return false
   const realms = navigable.pendingRealms.splice(0)
+  const recordAlias = (bidi: Script.Realm) => {
+    if (bidi === main.bidi) return
+    main.aliases.add(bidi)
+    state.realmAliases.set(bidi, main)
+  }
   for (const old of Array.from(document.realms)) {
+    const aliases = [old.bidi, ...old.aliases]
+    for (const alias of old.aliases) {
+      if (state.realmAliases.get(alias) === old) state.realmAliases.delete(alias)
+    }
+    old.aliases.clear()
     for (const worker of old.workers) {
       worker.owner = main
       main.workers.add(worker)
     }
     old.workers.clear()
     removeRealm(state, old, new L1Target.RealmDestroyed({}))
+    for (const alias of aliases) recordAlias(alias)
   }
   for (const displaced of Array.from(document.displaced)) {
-    state.displacedRealms.delete(displaced.bidi)
+    for (const bidi of displaced.bidis) {
+      if (state.displacedRealms.get(bidi) === displaced) state.displacedRealms.delete(bidi)
+    }
     document.displaced.delete(displaced)
     for (const worker of displaced.workers) {
       worker.displacedOwner = undefined
@@ -463,6 +492,7 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
       main.workers.add(worker)
     }
     displaced.workers.clear()
+    for (const bidi of displaced.bidis) recordAlias(bidi)
   }
   document.displacedMain = false
   for (const realm of realms) addWindowRealm(state, realm, document)

@@ -127,6 +127,7 @@ const withPage = Effect.fnUntraced(function*(
   const realm: State.RealmEntry = {
     id: state.ids.realm(),
     bidi: "R1" as Script.Realm,
+    aliases: new Set(),
     navigable: page,
     world: { _tag: "Main" },
     origin: "null",
@@ -750,6 +751,141 @@ describe("BidiAdapter state", () => {
       }))
   }
 
+  it.effect("preserves older worker owner aliases across chained download displacements and recoveries", () =>
+    Effect.gen(function*() {
+      const { document, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const firstDownload = { context: page.bidi, navigation: "d1", url: "http://example.test/file1", timestamp: 1 }
+      event("browsingContext.navigationStarted", firstDownload)
+      event("browsingContext.downloadWillBegin", { ...firstDownload, download: "D1", suggestedFilename: "file1.txt" })
+      event("script.realmCreated", { realm: "same-window-1", context: page.bidi, type: "window", origin: "null" })
+      const firstRecovered = state.realms.get("same-window-1")!
+      assert.isTrue(firstRecovered.aliases.has(realm.bidi))
+      assert.strictEqual(state.realmAliases.get(realm.bidi), firstRecovered)
+
+      // A second download overlaps a 204 navigation and displaces the first recovered realm.
+      const secondDownload = { context: page.bidi, navigation: "d2", url: "http://example.test/file2", timestamp: 2 }
+      event("browsingContext.navigationStarted", secondDownload)
+      event("browsingContext.downloadWillBegin", { ...secondDownload, download: "D2", suggestedFilename: "file2.txt" })
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "n204",
+        url: "http://example.test/204",
+        timestamp: 3
+      })
+      event("script.realmCreated", { realm: "same-window-2", context: page.bidi, type: "window", origin: "null" })
+      yield* rejectCall(state, firstRecovered.id)
+
+      // A delayed destruction for the first alias must not end the currently displaced realm.
+      event("script.realmDestroyed", { realm: realm.bidi })
+      assert.isTrue(state.displacedRealms.has(firstRecovered.bidi))
+      assert.isTrue(state.displacedRealms.has(realm.bidi))
+
+      startWorker(handlers, state, "while-displaced", realm.bidi)
+      const whileDisplaced = state.realms.get("while-displaced")!
+      assert.strictEqual(state.workerPages.get(whileDisplaced)?.id, page.id)
+
+      Tree.endNavigation(state, state.navigations.get("n204")!, {
+        _tag: "NoContent",
+        status: 204,
+        response: Option.none()
+      }, "bidi:network.fetchError")
+      const secondRecovered = state.realms.get("same-window-2")!
+      assert.strictEqual(yield* Evaluation.realm(state, document.id, { _tag: "Main" }), secondRecovered.id)
+      assert.isTrue(secondRecovered.aliases.has(realm.bidi))
+      assert.isTrue(secondRecovered.aliases.has(firstRecovered.bidi))
+      assert.strictEqual(state.realmAliases.get(realm.bidi), secondRecovered)
+      assert.strictEqual(state.realmAliases.get(firstRecovered.bidi), secondRecovered)
+      assert.isEmpty([...state.displacedRealms.keys()])
+
+      startWorker(handlers, state, "after-first-alias", realm.bidi)
+      startWorker(handlers, state, "after-second-alias", firstRecovered.bidi)
+      const afterFirst = state.realms.get("after-first-alias")!
+      const afterSecond = state.realms.get("after-second-alias")!
+      assert.strictEqual(state.workerPages.get(afterFirst)?.id, page.id)
+      assert.strictEqual(state.workerPages.get(afterSecond)?.id, page.id)
+      assert.strictEqual(afterFirst.owner, secondRecovered)
+      assert.strictEqual(afterSecond.owner, secondRecovered)
+
+      event("script.realmDestroyed", { realm: "same-window-2" })
+      assert.isTrue(whileDisplaced.ended)
+      assert.isTrue(afterFirst.ended)
+      assert.isTrue(afterSecond.ended)
+      assert.isEmpty([...state.realmAliases.keys()])
+    }))
+
+  it.effect("ignores delayed realmDestroyed and duplicate log entries for an aliased old id after recovery", () =>
+    Effect.gen(function*() {
+      const { document, facts, page, realm, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+      const recovered = state.realms.get("same-window")!
+      startWorker(handlers, state, "late", realm.bidi)
+      const late = state.realms.get("late")!
+
+      // A delayed destruction for the aliased old id must leave the recovered window and its workers alive.
+      event("script.realmDestroyed", { realm: realm.bidi })
+      assert.isFalse(recovered.ended)
+      assert.isFalse(late.ended)
+      assert.isTrue(document.realms.has(recovered))
+
+      // Firefox emits both the retired alias and the recovered live realm for console and javascript log entries.
+      const baseLog = {
+        level: "info",
+        text: "from-worker",
+        timestamp: 10,
+        type: "console",
+        method: "log",
+        args: [{ type: "string", value: "from-worker" }]
+      }
+      event("log.entryAdded", { ...baseLog, source: { realm: realm.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...baseLog, source: { realm: recovered.bidi, context: page.bidi } })
+      const baseError = { level: "error", text: "Error: boom", timestamp: 11, type: "javascript" }
+      event("log.entryAdded", { ...baseError, source: { realm: realm.bidi, context: page.bidi } })
+      event("log.entryAdded", { ...baseError, source: { realm: recovered.bidi, context: page.bidi } })
+      yield* state.buffer.flush
+
+      const consoles = facts.filter((fact) => fact._tag === "ConsoleMessage")
+      assert.strictEqual(consoles.length, 1)
+      assert.strictEqual(Option.getOrUndefined(consoles[0]!.realm), recovered.id)
+      assert.isTrue(Option.isNone(consoles[0]!.message.frame), "frame stays suppressed while worker is live")
+      const exceptions = facts.filter((fact) => fact._tag === "UncaughtException")
+      assert.strictEqual(exceptions.length, 1)
+      assert.strictEqual(Option.getOrUndefined(exceptions[0]!.realm), recovered.id)
+    }))
+
+  it.effect("clears owner aliases when the recovered window ends so a late worker stays unassociated", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+      assert.isTrue(state.realmAliases.has(realm.bidi))
+
+      event("script.realmDestroyed", { realm: "same-window" })
+      assert.isEmpty([...state.realmAliases.keys()])
+
+      startWorker(handlers, state, "orphan", realm.bidi)
+      yield* state.buffer.flush
+      const orphan = state.realms.get("orphan")!
+      assert.isUndefined(orphan.owner)
+      assert.isUndefined(orphan.displacedOwner)
+      assert.isUndefined(state.workerPages.get(orphan))
+      const added = facts.findLast((fact) => fact._tag === "RealmAdded" && fact.realm === orphan.id)
+      assert(added?._tag === "RealmAdded" && added.kind._tag === "Worker" && added.kind.worker._tag === "Dedicated")
+      assert.isTrue(Option.isNone(added.kind.worker.owner))
+      assert.isTrue(Option.isNone(added.kind.page))
+      assert.isTrue(Option.isNone(added.kind.context))
+    }))
+
   it.effect("ends a displaced realm's workers and withholds old sandboxes when an opaque-origin navigation commits", () =>
     Effect.gen(function*() {
       const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
@@ -1115,6 +1251,110 @@ describe("BidiAdapter state", () => {
       event("browsingContext.navigationCommitted", navigation)
       event("script.realmDestroyed", { realm: "old" })
       assert.isTrue(worker.ended, "the destination cannot inherit the old document's worker")
+    }))
+
+  for (const requestState of ["unfinished", "finished"] as const) {
+    it.effect(
+      `handles an ${requestState} early document request when realmCreated arrives after navigate interruption`,
+      () =>
+        Effect.gen(function*() {
+          const sent = yield* Deferred.make<void>()
+          const { page, realm, state } = yield* withPage({
+            "browsingContext.navigate": Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
+          })
+          const handlers = Network.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+          const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+          const origin = "http://example.test"
+          const first = { context: page.bidi, navigation: "first", url: origin + "/first", timestamp: 1 }
+          event("browsingContext.navigationStarted", first)
+          event("script.realmDestroyed", { realm: realm.bidi })
+          event("browsingContext.navigationCommitted", first)
+          event("script.realmCreated", { context: page.bidi, realm: "old", type: "window", origin })
+          startWorker(handlers, state, "worker", "old")
+          const worker = state.realms.get("worker")!
+
+          const url = origin + "/second"
+          const command = yield* Navigation.navigate(state, page.id, url, {
+            referrer: Option.none(),
+            referrerPolicy: Option.none()
+          }).pipe(Effect.forkChild)
+          yield* Deferred.await(sent)
+          const navigation = { context: page.bidi, navigation: "second", url, timestamp: 2 }
+          event("network.beforeRequestSent", {
+            ...navigation,
+            redirectCount: 0,
+            isBlocked: false,
+            request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+          })
+          if (requestState === "finished") {
+            event("network.fetchError", {
+              ...navigation,
+              redirectCount: 0,
+              isBlocked: false,
+              request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 },
+              errorText: "NS_BINDING_ABORTED"
+            })
+            assert.isTrue(page.earlyDocumentRequests.has("second"), "finished entry stays until LRU retirement")
+          }
+          yield* Fiber.interrupt(command)
+          event("script.realmCreated", { context: page.bidi, realm: "next", type: "window", origin })
+          const next = state.realms.get("next")!
+          if (requestState === "unfinished") {
+            assert.isTrue(next.pending, "unfinished early document request must block regainWindow")
+            event("browsingContext.navigationCommitted", navigation)
+            event("script.realmDestroyed", { realm: "old" })
+            assert.isTrue(worker.ended, "the destination cannot inherit the old document's worker")
+          } else {
+            assert.isFalse(next.pending, "finished early document request must not stall regainWindow")
+            assert.isFalse(worker.ended)
+            assert.strictEqual(worker.owner, next)
+            event("script.realmDestroyed", { realm: "next" })
+            assert.isTrue(worker.ended)
+          }
+        })
+    )
+  }
+
+  it.effect("reconsiders regainWindow when reload replies with no navigation, never when traverse is interrupted", () =>
+    Effect.gen(function*() {
+      const reloadSent = yield* Deferred.make<void>()
+      const reloadReply = yield* Deferred.make<void>()
+      const traverseSent = yield* Deferred.make<void>()
+      const { document, page, realm, state } = yield* withPage({
+        "browsingContext.reload": Deferred.succeed(reloadSent, undefined).pipe(
+          Effect.andThen(Deferred.await(reloadReply)),
+          Effect.andThen(Effect.succeed({ navigation: null, url: "about:blank" }))
+        ),
+        "browsingContext.traverseHistory": Deferred.succeed(traverseSent, undefined).pipe(Effect.andThen(Effect.never))
+      })
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      startWorker(handlers, state, "worker", realm.bidi)
+      const worker = state.realms.get("worker")!
+
+      // A reload replying with navigation: null proves no navigation started and reconsiders regainWindow.
+      const reload = yield* Navigation.reload(state, page.id, { ignoreCache: false }).pipe(Effect.forkChild)
+      yield* Deferred.await(reloadSent)
+      event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+      assert.isTrue(state.realms.get("same-window")!.pending)
+      yield* Deferred.succeed(reloadReply, undefined)
+      yield* Fiber.join(reload)
+      const regained = state.realms.get("same-window")!
+      assert.strictEqual(yield* Evaluation.realm(state, document.id, { _tag: "Main" }), regained.id)
+      assert.isFalse(worker.ended)
+
+      // Interrupting a traversal whose restoration already finished must not reconsider regainWindow.
+      const traversal = yield* Navigation.traverse(state, page.id, -1).pipe(Effect.forkChild)
+      yield* Deferred.await(traverseSent)
+      event("browsingContext.fragmentNavigated", {
+        context: page.bidi,
+        navigation: "frag",
+        url: "about:blank#same",
+        timestamp: 1
+      })
+      event("script.realmCreated", { realm: "destination", context: page.bidi, type: "window", origin: "null" })
+      yield* Fiber.interrupt(traversal)
+      assert.isTrue(state.realms.get("destination")!.pending, "interrupted traversal must not adopt pending realm")
     }))
 
   it.effect("holds another origin's main realm for the next document", () =>
@@ -4960,6 +5200,7 @@ describe("BidiAdapter state", () => {
       const pending: State.RealmEntry = {
         id: state.ids.realm(),
         bidi: "R2" as Script.Realm,
+        aliases: new Set(),
         navigable: page,
         world: { _tag: "Main" },
         origin: "null",
@@ -6189,6 +6430,7 @@ it.effect("retires a Firefox missing realm without a handler error and reclaims 
       ...realm,
       id: state.ids.realm(),
       bidi: "R2" as Script.Realm,
+      aliases: new Set(),
       held: [],
       workers: new Set()
     }

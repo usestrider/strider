@@ -2099,21 +2099,34 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               Object.assign(window, { worker: new Worker(URL.createObjectURL(source)) })
             })
             const worker = yield* started
-            const ask = (value: number) =>
-              page.evaluateInMainWorld((value) =>
+            const ask = (slot: "worker" | "second", value: number) =>
+              page.evaluateInMainWorld(({ slot, value }) =>
                 new Promise<number>((resolve) => {
-                  const { worker } = window as unknown as { readonly worker: Worker }
-                  worker.onmessage = (event) => resolve(event.data)
-                  worker.postMessage(value)
-                }), value)
-            assert.strictEqual(yield* ask(1), 2)
+                  const target = (window as unknown as Record<string, Worker>)[slot]!
+                  target.onmessage = (event) => resolve(event.data)
+                  target.postMessage(value)
+                }), { slot, value })
+            assert.strictEqual(yield* ask("worker", 1), 2)
             const navigation = yield* page.goto(`${origin}/download`, { accept: ["download"] })
             assert.strictEqual(navigation._tag, "BecameDownload")
-            assert.strictEqual(yield* ask(2), 3)
+            assert.strictEqual(yield* ask("worker", 2), 3)
             assert.deepStrictEqual(yield* page.workers, [worker])
+            const startedSecond = yield* BrowserWorker.next(page)
+            yield* page.evaluateInMainWorld(() => {
+              const source = new Blob(["onmessage = (event) => postMessage(event.data + 10)"])
+              Object.assign(window, { second: new Worker(URL.createObjectURL(source)) })
+            })
+            const second = yield* startedSecond
+            assert.strictEqual(yield* ask("worker", 3), 4)
+            assert.strictEqual(yield* ask("second", 3), 13)
+            const listed = yield* page.workers
+            assert.strictEqual(listed.length, 2)
+            assert.isTrue(listed.includes(worker), "the worker started before the download")
+            assert.isTrue(listed.includes(second), "the worker started after the download")
             yield* page.goto(fixtureUrl(origin, "<p>next</p>"))
             assert.isEmpty(yield* page.workers)
             yield* worker.closed
+            yield* second.closed
           }))
         }), timeout)
 
