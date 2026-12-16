@@ -957,6 +957,105 @@ describe("CDP operations during held fact delivery", () => {
         assert.deepStrictEqual(sent, ["mousePressed", "mouseReleased"])
       })
     ).pipe(onTestClock, Effect.scoped))
+
+  it.effect("clears acknowledged Input.restore events on delivery timeout while keeping later owed events", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const sent: Array<string> = []
+        const wire = {
+          ...session,
+          send: (command: { method: string; params?: { type?: string; code?: string } }) =>
+            Effect.sync(() => {
+              if (command.method === "Input.dispatchMouseEvent" && command.params?.type !== undefined) {
+                sent.push(command.params.type)
+              } else if (command.method === "Input.dispatchKeyEvent" && command.params?.type !== undefined) {
+                sent.push(`${command.params.type}:${command.params.code ?? ""}`)
+              }
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page } = yield* withPage(wire)
+        const input = Input.make()
+        input.keys.push({ key: "Control", code: "ControlLeft", text: undefined })
+        const gesture = Input.click(input, { x: 10, y: 20 }, "left", 1, [])
+        Input.uncertain(input, "failed click", gesture)
+        const releaseFacts = state.buffer.hold()
+        const dispatch = (events: ReadonlyArray<Adapter.InputEvent>) =>
+          CdpInput.dispatchInput(state, page.id, events).pipe(
+            Effect.provideService(Protocol.CommandTimeout, Duration.seconds(1))
+          )
+        yield* Input.restore(input, gesture, dispatch)
+        yield* drain
+        assert.deepStrictEqual(sent, ["mouseReleased", "rawKeyDown:ControlLeft"])
+        Input.owe(input, "later release", [{ _tag: "Key", type: "up", key: "Shift", code: "ShiftLeft" }])
+        yield* TestClock.adjust("1 second")
+        yield* drain
+        yield* Input.settle(input)
+        assert.isTrue(Option.isSome(input.broken))
+        if (Option.isSome(input.broken)) {
+          assert.deepStrictEqual(input.broken.value.release, [
+            { _tag: "Key", type: "up", key: "Shift", code: "ShiftLeft" }
+          ])
+        }
+        releaseFacts(() => {})
+        yield* state.buffer.flush
+        const recovered = yield* Input.recover(input, dispatch)
+        assert.isTrue(Option.isNone(recovered))
+        assert.deepStrictEqual(sent, ["mouseReleased", "rawKeyDown:ControlLeft", "keyUp:ShiftLeft"])
+      })
+    ).pipe(onTestClock, Effect.scoped))
+
+  it.effect("preserves Deadline.Timeout from acknowledged Input.recover inside an operation while clearing broken state", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const sent: Array<string> = []
+        const wire = {
+          ...session,
+          send: (command: { method: string; params?: { type?: string } }) =>
+            Effect.sync(() => {
+              if (command.method === "Input.dispatchMouseEvent" && command.params?.type !== undefined) {
+                sent.push(command.params.type)
+              }
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page } = yield* withPage(wire)
+        const adapter = BoundedAdapter.make({
+          dispatchInput: (pageId, events, frame, lands) => CdpInput.dispatchInput(state, pageId, events, frame, lands)
+        } as Adapter.AdapterConnection)
+        const input = Input.make()
+        const releaseFacts = state.buffer.hold()
+        const hold = [Input.buttonDown(input, "left")]
+        const holding = yield* CdpInput.dispatchInput(state, page.id, hold).pipe(
+          Effect.provideService(Protocol.CommandTimeout, Duration.seconds(1)),
+          Effect.flip,
+          Effect.forkChild
+        )
+        yield* drain
+        yield* TestClock.adjust("1 second")
+        Input.uncertain(input, (yield* Fiber.join(holding)).message, hold)
+        const recovering = yield* Input.recover(input, (events) => adapter.dispatchInput(page.id, events)).pipe(
+          Operation.named("Mouse.click"),
+          Deadline.within("1 second"),
+          Effect.flip,
+          Effect.forkChild
+        )
+        yield* drain
+        assert.deepStrictEqual(sent, ["mousePressed", "mouseReleased"])
+        yield* TestClock.adjust("1 second")
+        const error = yield* Fiber.join(recovering)
+        assert.isTrue(Deadline.isTimeout(error))
+        assert.isTrue(Option.isNone(input.broken))
+        releaseFacts(() => {})
+        yield* state.buffer.flush
+        const next = yield* Input.recover(input, (events) => adapter.dispatchInput(page.id, events)).pipe(
+          Operation.named("Mouse.click"),
+          Deadline.within("1 second")
+        )
+        assert.isTrue(Option.isNone(next))
+        assert.deepStrictEqual(sent, ["mousePressed", "mouseReleased"])
+      })
+    ).pipe(onTestClock, Effect.scoped))
 })
 
 describe("CDP click cleanup", () => {
