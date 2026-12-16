@@ -252,8 +252,9 @@ const handovers = new WeakMap<ReadonlyArray<Adapter.InputEvent>, Handover>()
 const acknowledgedEvents = new WeakSet<ReadonlyArray<Adapter.InputEvent>>()
 
 /**
- * The browser has accepted every event in `events`: any failure after this point happened after dispatch, such as
- * waiting for held facts to reach the model, so only presses or lifts still open at the end of `events` stay owed.
+ * Records that the browser accepted every event in `events` before a post-dispatch delivery wait failed or was
+ * interrupted: `dispatchInput` calls this only on a post-dispatch delivery failure or interruption (never when
+ * `dispatchInput` succeeds), so only presses or lifts still open at the end of `events` stay owed.
  */
 export const acknowledged = (events: ReadonlyArray<Adapter.InputEvent>): void => {
   acknowledgedEvents.add(events)
