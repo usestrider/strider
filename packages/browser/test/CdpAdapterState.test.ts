@@ -1094,7 +1094,9 @@ describe("CDP operations during held fact delivery", () => {
     )
 
     it.effect(
-      `leaves general-path events unacknowledged when dispatchInput succeeds (${held ? "after held fact flushes" : "unheld"})`,
+      `leaves general-path events unacknowledged when dispatchInput succeeds (${
+        held ? "after held fact flushes" : "unheld"
+      })`,
       () =>
         withProtocolScheduler((drain) =>
           Effect.gen(function*() {
