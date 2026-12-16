@@ -1472,6 +1472,56 @@ describe("CdpAdapter headers of a document response", () => {
   const responses = (facts: ReadonlyArray<Adapter.Fact>) =>
     facts.flatMap((fact) => fact._tag === "ResponseReceived" ? [fact.response] : [])
 
+  for (const gesture of ["click", "press"] as const) {
+    it.effect(`completes a ${gesture} that closes its own page while another page awaits response headers`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const fixture = yield* pendingDocument()
+          const written = yield* Deferred.make<void>()
+          const reply = yield* Deferred.make<void, Protocol.ProtocolError>()
+          const second: ProtocolClient.Session = {
+            ...session,
+            key: "S2" as Protocol.SessionKey,
+            sendOrdered: (_commands, onWritten) => {
+              if (onWritten === undefined) return Effect.void
+              return Effect.sync(onWritten).pipe(
+                Effect.andThen(Deferred.succeed(written, undefined)),
+                Effect.andThen(Deferred.await(reply))
+              )
+            }
+          }
+          const state = { ...fixture.state, control: { ...control, session: () => second } }
+          Targets.register(Kit.handlers<State.Event>()).apply("Target.attachedToTarget", {
+            sessionId: second.key,
+            waitingForDebugger: false,
+            targetInfo: { targetId: "T2", type: "page", title: "", url: "about:blank", attached: true }
+          }, { state, target: undefined, received: 0 })
+          const page = state.targets.get(second)!.page!
+          yield* Deferred.succeed(page.ready, undefined)
+          yield* Deferred.succeed(page.treeRead, undefined)
+          yield* state.buffer.flush
+          const input = Input.make()
+          const events = gesture === "click"
+            ? Input.click(input, { x: 10, y: 20 }, "left", 1)
+            : Input.press(input, { key: "a", code: "KeyA", text: "a" })
+          const dispatch = yield* CdpInput.dispatchInput(state, page.id, events).pipe(
+            Effect.provideService(Protocol.CommandTimeout, Duration.seconds(1)),
+            Effect.forkChild
+          )
+          yield* Deferred.await(written)
+          fixture.commit()
+          const reason = new Protocol.SessionEnded({ why: "detached" })
+          Targets.ended(state, second, reason)
+          yield* state.buffer.flush
+          yield* Deferred.fail(reply, new Protocol.ProtocolError({ reason }))
+          yield* drain
+          assert.isTrue(page.ended)
+          yield* TestClock.adjust("1 second")
+          yield* Fiber.join(dispatch)
+        })
+      ).pipe(onTestClock, Effect.scoped))
+  }
+
   it.effect("delivers a page crash before ending its session while another page awaits response headers", () =>
     Effect.gen(function*() {
       const fixture = yield* pendingDocument()
