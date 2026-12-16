@@ -552,6 +552,33 @@ describe("integration cost", () => {
       assert.include(report, "no conclusion")
     })
 
+    it("does not describe requested repetitions as completed measurements", () => {
+      const report = renderReport({
+        plan: { ...plan, targets: [plan.targets[0]!], removed: [], notes: [] },
+        runs: 3,
+        measured: [{ target: plan.targets[0]!, seconds: [1], outcomes: { passed: 1 }, nightly: undefined }],
+        nightly,
+        notes: []
+      })
+      assert.include(report, "recorded 1 of 3 expected runs")
+      assert.notInclude(report, "measured 3 times each")
+    })
+
+    it("withholds removed-only goal verdicts for a fractional repetition count", () => {
+      const report = renderReport({
+        plan: { ...plan, targets: [], notes: [] },
+        runs: 1.5,
+        measured: [],
+        nightly: { ...nightly, issues: {} },
+        notes: []
+      })
+      const totals = report.split("\n").filter((row) =>
+        row.startsWith("| firefox |") || row.startsWith("| **Aggregate file execution**")
+      )
+      assert.lengthOf(totals, 2)
+      for (const row of totals) assert.include(row, "no conclusion")
+    })
+
     it("preserves samples and withholds goal verdicts when a repetition fails", () => {
       const report = renderReport({
         plan: { ...plan, targets: [plan.targets[0]!], removed: [], notes: [] },
