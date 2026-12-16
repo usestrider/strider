@@ -29,6 +29,7 @@ import * as Contexts from "../src/internal/cdpAdapter/contexts.ts"
 import * as Declare from "../src/internal/cdpAdapter/declare.ts"
 import * as Evaluation from "../src/internal/cdpAdapter/evaluation.ts"
 import * as CdpInput from "../src/internal/cdpAdapter/input.ts"
+import * as Navigation from "../src/internal/cdpAdapter/navigation.ts"
 import * as Network from "../src/internal/cdpAdapter/network.ts"
 import * as Obligations from "../src/internal/cdpAdapter/obligations.ts"
 import * as Responses from "../src/internal/cdpAdapter/responses.ts"
@@ -38,11 +39,13 @@ import * as Tree from "../src/internal/cdpAdapter/tree.ts"
 import * as CdpWire from "../src/internal/cdpWire.ts"
 import * as Cleanup from "../src/internal/declarationCleanup.ts"
 import * as Handoff from "../src/internal/handoff.ts"
+import * as HeaderFields from "../src/internal/headerFields.ts"
 import * as Ingestion from "../src/internal/ingestion.ts"
 import * as Input from "../src/internal/input.ts"
 import * as Groups from "../src/internal/objectGroups.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as Retired from "../src/internal/retired.ts"
 import * as Serialization from "../src/internal/serialization.ts"
 import * as Request from "../src/NetworkRequest.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
@@ -50,12 +53,21 @@ import * as Target from "../src/Target.ts"
 import { viewportTap } from "./integration/viewportProbe.ts"
 import { makeBrowser } from "./utils/FakeBrowser.ts"
 
-const session = { key: "S1", send: () => Effect.succeed({}) } as unknown as ProtocolClient.Session
+const session = {
+  key: "S1",
+  send: () => Effect.succeed({}),
+  // Through the fake's own `send`, which a test may replace; its replies come with no events before them
+  sendSequenced(this: ProtocolClient.Session, command: Protocol.Command<string, unknown, unknown>) {
+    return this.send(command).pipe(Effect.map((result) => ({ result, received: 0 })))
+  }
+} as unknown as ProtocolClient.Session
 
 const control: ProtocolClient.FoldControl = {
   sync: () => {},
+  settled: () => Effect.void,
   session: () => undefined,
   received: () => undefined,
+  end: () => {},
   run: (effect) => effect
 }
 
@@ -113,6 +125,288 @@ const withPage = Effect.fnUntraced(function*(protocolSession = session, requestT
   return { state, page, target, facts }
 })
 
+describe("CDP beforeunload refusal", () => {
+  /** A page with an out-of-process iframe whose `beforeunload` prompt is open, each session answering with `reply`. */
+  const iframePrompt = Effect.fnUntraced(function*(
+    reply: (key: string, method: string) => Effect.Effect<unknown, Protocol.ProtocolError>
+  ) {
+    const commands: Array<readonly [string, string]> = []
+    const recordingSession = (key: string): ProtocolClient.Session =>
+      ({
+        ...session,
+        key,
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.suspend(() => {
+            commands.push([key, command.method])
+            return reply(key, command.method)
+          })
+      }) as unknown as ProtocolClient.Session
+    const mainSession = recordingSession("main")
+    const childSession = recordingSession("child")
+    const { state, target, page } = yield* withPage(mainSession)
+    Object.assign(target, { page })
+    const child = { ...target, session: childSession, targetId: "F2", kind: "iframe" as const }
+    const frame = Tree.newFrame({
+      frameId: "F2",
+      id: state.ids.navigable(),
+      page,
+      parent: state.frames.get("T1")!,
+      owner: child
+    })
+    Object.assign(child, { frame })
+    state.frames.set("F2", frame)
+    state.navigables.set(frame.id, frame)
+    state.targets.set(mainSession, target)
+    state.targets.set(childSession, child)
+    state.targetsById.set("F2", child)
+    const handlers = Obligations.register(Kit.handlers<State.Event>())
+    // Chromium reports every dialog on the top-level session; frameId identifies its source renderer.
+    handlers.apply("Page.javascriptDialogOpening", {
+      url: "http://other.test/form",
+      frameId: "F2",
+      type: "beforeunload",
+      message: "",
+      hasBrowserHandler: true
+    }, { state, target, received: 0 })
+    const obligation = Array.from(state.obligations.values())[0]!
+    return { state, target, frame, childSession, commands, obligation }
+  })
+
+  const answer = (key: string, method: string) => Effect.succeed(method === "Runtime.getIsolateId" ? { id: key } : {})
+
+  const detached = new Protocol.SessionEnded({ why: "detached" })
+
+  it.effect("fails a refused close when the prompting frame is removed before its live renderer replies", () =>
+    Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<{ id: string }>()
+      const { state, page, target } = yield* withPage({
+        ...session,
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          command.method === "Runtime.getIsolateId"
+            ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+            : Effect.succeed({})
+      } as ProtocolClient.Session)
+      Object.assign(target, { page })
+      const handlers = Navigation.register(Obligations.register(Kit.handlers<State.Event>()))
+      const event = { state, target, received: 0 }
+      handlers.apply("Page.frameAttached", { frameId: "F2", parentFrameId: "T1" }, event)
+      const frame = state.frames.get("F2")!
+      handlers.apply("Page.javascriptDialogOpening", {
+        frameId: "F2",
+        url: "about:blank",
+        type: "beforeunload",
+        message: "",
+        hasBrowserHandler: true
+      }, event)
+      const obligation = Array.from(state.obligations.values())[0]!
+      const resolving = yield* Effect.forkChild(Obligations.resolve(state, obligation.id, { _tag: "Dismiss" }))
+      yield* Deferred.await(sent)
+      // Removing a same-process iframe leaves its page's session able to answer the isolate command.
+      handlers.apply("Page.frameDetached", { frameId: "F2", reason: "remove" }, event)
+      assert.isTrue(frame.removed)
+      assert.isFalse(target.ended)
+      yield* Deferred.succeed(reply, { id: "page-isolate" })
+      const result = yield* Fiber.await(resolving)
+      assert(Exit.isFailure(result), "the live page session confirmed a stay for a removed iframe")
+      assert.deepStrictEqual(Cause.squash(result.cause), Kit.ended({ _tag: "Frame", id: frame.id }))
+    }).pipe(Effect.scoped))
+
+  it.effect("orders an iframe refusal against the renderer that opened the prompt", () =>
+    Effect.gen(function*() {
+      const { state, commands, obligation } = yield* iframePrompt(answer)
+      yield* Obligations.resolve(state, obligation.id, { _tag: "Dismiss" })
+      assert.deepStrictEqual(commands, [
+        ["main", "Page.handleJavaScriptDialog"],
+        ["child", "Runtime.getIsolateId"]
+      ])
+    }).pipe(Effect.scoped))
+
+  it.effect("does not confirm a refused close through the parent after its iframe session ends", () =>
+    Effect.gen(function*() {
+      let childEnded = false
+      const { state, target, frame, childSession, obligation } = yield* iframePrompt((key, method) =>
+        key === "child" && childEnded
+          ? Effect.fail(new Protocol.ProtocolError({ reason: detached }))
+          : answer(key, method)
+      )
+      // Session teardown can precede frame removal. It is not the renderer's beforeunload answer.
+      childEnded = true
+      Targets.ended(state, childSession, detached)
+      assert.isFalse(frame.removed)
+      assert.strictEqual(frame.owner, target)
+      const result = yield* Effect.exit(Obligations.resolve(state, obligation.id, { _tag: "Dismiss" }))
+      assert.isTrue(Exit.isFailure(result), "a round trip to the parent cannot confirm the child's refusal")
+    }).pipe(Effect.scoped))
+
+  it.effect("fails a refused close with the frame's Gone when its iframe session ends before answering", () =>
+    Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<never, Protocol.ProtocolError>()
+      const { state, frame, obligation } = yield* iframePrompt((key, method) =>
+        key === "child"
+          ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+          : answer(key, method)
+      )
+      const resolving = yield* Effect.forkChild(Obligations.resolve(state, obligation.id, { _tag: "Dismiss" }))
+      yield* Deferred.await(sent)
+      // The pending command fails as the session ends, which can be before the adapter has folded the end
+      yield* Deferred.fail(reply, new Protocol.ProtocolError({ reason: detached }))
+      const error = yield* Effect.flip(Fiber.join(resolving))
+      assert.deepStrictEqual(error, Kit.ended({ _tag: "Frame", id: frame.id }))
+    }).pipe(Effect.scoped))
+
+  it.effect("fails a refused close with the protocol's error when its live iframe session rejects the command", () =>
+    Effect.gen(function*() {
+      const rejected = new Protocol.ProtocolError({
+        reason: new Protocol.Unsupported({ method: "Runtime.getIsolateId" })
+      })
+      const { state, obligation } = yield* iframePrompt((key, method) =>
+        key === "child" ? Effect.fail(rejected) : answer(key, method)
+      )
+      const error = yield* Effect.flip(Obligations.resolve(state, obligation.id, { _tag: "Dismiss" }))
+      assert.deepStrictEqual(error, Kit.protocolError(rejected))
+    }).pipe(Effect.scoped))
+})
+
+describe("CDP crash session cleanup", () => {
+  it.effect("keeps PageCrashed when a child worker's session ends with its page", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      const worker: State.TargetEntry = {
+        ...target,
+        page,
+        kind: "worker",
+        ownerFrameId: "T1",
+        session: { ...session, key: "worker" as Protocol.SessionKey }
+      }
+      state.targets.set(worker.session, worker)
+      const realm = Tree.addRealm(state, {
+        uniqueId: "worker-realm",
+        contextId: 1,
+        target: worker,
+        frame: undefined,
+        world: { _tag: "Main" },
+        origin: "https://example.test"
+      })
+      const failure = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "crashed" }) })
+      const failed = Kit.realmFailure(realm, State.closingOf(state, realm))
+      state.endedPages.set(state.ids.navigable(), new Target.PageCrashed({}))
+      const unrelated = failed(failure)
+      assert(unrelated.reason._tag === "Gone")
+      assert.strictEqual(unrelated.reason.reason._tag, "RealmDestroyed")
+      // The page end is delivered before the client's recursive session end reaches its children.
+      Tree.endPage(state, page, new Target.PageCrashed({}), "cdp:Inspector.targetCrashed")
+      yield* state.buffer.flush
+      assert.isFalse(realm.ended)
+      const beforeRemoval = failed(failure)
+      assert(beforeRemoval.reason._tag === "Gone")
+      assert.strictEqual(beforeRemoval.reason.reason._tag, "PageCrashed")
+      Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "crashed" }))
+      yield* state.buffer.flush
+      const removed = facts.find((fact) => fact._tag === "RealmRemoved" && fact.realm === realm.id)
+      assert(removed?._tag === "RealmRemoved")
+      assert.strictEqual(removed.reason._tag, "PageCrashed")
+      const error = failed(failure)
+      assert(error.reason._tag === "Gone")
+      assert.strictEqual(error.reason.reason._tag, "PageCrashed")
+    }).pipe(Effect.scoped))
+
+  // Chromium sends a service worker's session this event when the worker stops, and restarts it on that session
+  for (
+    const [kind, ends] of [["page", true], ["iframe", true], ["service_worker", false]] as const
+  ) {
+    it.effect(`${ends ? "ends" : "keeps"} a ${kind} session on Inspector.targetCrashed`, () =>
+      Effect.gen(function*() {
+        const fixture = yield* withPage()
+        const ended: Array<readonly [string | undefined, string]> = []
+        const state: State.State = {
+          ...fixture.state,
+          control: { ...control, end: (session, why) => void ended.push([session.key, why]) }
+        }
+        const target: State.TargetEntry = kind === "page" ? fixture.target : {
+          ...fixture.target,
+          kind,
+          targetId: "T2",
+          page: kind === "iframe" ? fixture.page : undefined,
+          session: { ...session, key: "S2" as Protocol.SessionKey }
+        }
+        state.targets.set(target.session, target)
+        const handlers = Kit.handlers<State.Event>()
+        Targets.register(handlers)
+        handlers.apply("Inspector.targetCrashed", {}, { state, target, received: 0 })
+        yield* state.buffer.flush
+        assert.deepStrictEqual(ended, ends ? [[target.session.key, "crashed"]] : [])
+      }).pipe(Effect.scoped))
+  }
+})
+
+it.effect("refuses a status-only response change when the response pause has only a network error", () =>
+  Effect.gen(function*() {
+    const { state, target } = yield* withPage()
+    const handlers = Obligations.register(Kit.handlers<State.Event>())
+    handlers.apply("Fetch.requestPaused", {
+      requestId: "F1",
+      networkId: "R1",
+      frameId: "T1",
+      resourceType: "Fetch",
+      request: sent(`${origin}/failed`).request,
+      responseErrorReason: "ConnectionRefused"
+    }, { state, target, received: 0 })
+    const obligation = [...state.obligations.values()][0]!
+    assert.strictEqual(obligation._tag, "PausedRequest")
+    const result = yield* Obligations.resolve(state, obligation.id, {
+      _tag: "ContinueResponse",
+      status: Option.some(430),
+      headers: Option.none()
+    }).pipe(Effect.exit)
+    assert.isTrue(Exit.isFailure(result), "a requested change must not silently resolve as an unchanged response")
+  }))
+
+describe("CDP adopted out-of-process frames", () => {
+  it.effect("keeps the adopted frame through target detach and re-attach", () =>
+    Effect.gen(function*() {
+      const fixture = yield* withPage()
+      let child = { ...session, key: "child-1" } as ProtocolClient.Session
+      const state = { ...fixture.state, control: { ...control, session: () => child } }
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      const attach = () =>
+        handlers.apply("Target.attachedToTarget", {
+          sessionId: child.key,
+          waitingForDebugger: false,
+          targetInfo: {
+            targetId: "child",
+            type: "iframe",
+            title: "",
+            url: "https://child.test/",
+            attached: true,
+            parentFrameId: "T1"
+          }
+        }, { state, target: fixture.target, received: 0 })
+      attach()
+      const frame = state.frames.get("child")!
+      const adopted = state.targets.get(child)!
+      assert.strictEqual(adopted.frame, frame)
+      assert.strictEqual(adopted.event.target, adopted)
+      assert.strictEqual(frame.owner, adopted)
+      assert.strictEqual(state.navigables.get(frame.id), frame)
+      assert.isTrue(state.frames.get("T1")!.children.has(frame))
+      Targets.ended(state, child, new Protocol.SessionEnded({ why: "detached" }))
+      assert.strictEqual(frame.owner, fixture.target)
+      assert.strictEqual(state.frames.get("child"), frame)
+      child = { ...session, key: "child-2" } as ProtocolClient.Session
+      attach()
+      const reattached = state.targets.get(child)!
+      assert.strictEqual(reattached.frame, frame)
+      assert.strictEqual(reattached.event.target, reattached)
+      assert.strictEqual(frame.owner, reattached)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(fixture.facts.filter((fact) => fact._tag === "FrameAdded"), [
+        { _tag: "FrameAdded", frame: frame.id, parent: fixture.page.id, page: fixture.page.id }
+      ])
+    }).pipe(Effect.scoped))
+})
+
 describe("CDP viewport diagnostics", () => {
   it.effect("creates no execution world, so no realm appears in the adapter", () =>
     Effect.gen(function*() {
@@ -149,6 +443,43 @@ describe("CDP viewport diagnostics", () => {
 })
 
 describe("CDP click cleanup", () => {
+  it.effect("keeps a captured child session ending as a protocol error while the page lives", () =>
+    Effect.gen(function*() {
+      const { state, page, target } = yield* withPage()
+      const ended = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
+      const child: State.TargetEntry = {
+        ...target,
+        kind: "iframe",
+        targetId: "child-target",
+        // The child's session ends before the release is written
+        session: {
+          ...session,
+          send: () => Effect.fail(ended),
+          sendOrdered: () => Effect.fail(ended)
+        } as ProtocolClient.Session
+      }
+      state.targets.set(child.session, child)
+      state.pressedOn.set(page.id, { target: child, x: 0, y: 0 })
+      const error = yield* CdpInput.dispatchInput(
+        state,
+        page.id,
+        [{
+          _tag: "Mouse",
+          type: "up",
+          x: 10,
+          y: 20,
+          button: "left",
+          buttons: 0,
+          clickCount: 1,
+          modifiers: { alt: false, control: false, meta: false, shift: false }
+        }],
+        undefined,
+        []
+      ).pipe(Effect.flip)
+      assert.strictEqual(error.reason._tag, "Protocol")
+      assert.isFalse(page.ended)
+    }).pipe(Effect.scoped))
+
   it.effect("releases a successful press when interruption arrives before release dispatch", () =>
     Effect.gen(function*() {
       const sent: Array<string> = []
@@ -244,6 +575,86 @@ const sent = (
   })
 })
 
+describe("CDP navigation failures without a request record", () => {
+  it.effect("ignores a failure from another session with the navigation's loader id", () =>
+    Effect.gen(function*() {
+      const { state, target } = yield* withPage()
+      const navigation = Tree.startNavigation(
+        state,
+        state.frames.get("T1")!,
+        "L1",
+        `${origin}/document`,
+        "crossDocument",
+        false
+      )
+      const other: State.TargetEntry = {
+        ...target,
+        targetId: "T2",
+        session: { ...session, key: "S2" as Protocol.SessionKey }
+      }
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      handlers.apply("Network.loadingFailed", {
+        requestId: "L1",
+        timestamp: 0,
+        type: "Document",
+        errorText: "net::ERR_BLOCKED_BY_CSP"
+      }, { state, target: other, received: 0 })
+      assert.isFalse(navigation.ended)
+      assert.isUndefined(navigation.failed)
+    }))
+
+  it.effect("does not reinterpret a retired request's late failure as an unreported document request", () =>
+    Effect.gen(function*() {
+      const { state, target } = yield* withPage()
+      const navigation = Tree.startNavigation(
+        state,
+        state.frames.get("T1")!,
+        "L1",
+        `${origin}/document`,
+        "crossDocument",
+        false
+      )
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target, received: 0 }
+      handlers.apply("Network.requestWillBeSent", {
+        ...sent(`${origin}/document`),
+        requestId: "L1",
+        type: "Document"
+      }, event)
+      handlers.apply("Network.loadingFailed", {
+        requestId: "L1",
+        timestamp: 0,
+        type: "Document",
+        errorText: "net::ERR_ABORTED",
+        canceled: true
+      }, event)
+      assert.isFalse(navigation.ended)
+      // The abort waits for navigation evidence while other finished requests fill the bounded request index.
+      for (let i = 0; i < 1000; i++) {
+        const requestId = `fetch-${i}`
+        handlers.apply("Network.requestWillBeSent", {
+          ...sent(`${origin}/data`),
+          requestId,
+          loaderId: ""
+        }, event)
+        handlers.apply("Network.loadingFinished", {
+          requestId,
+          timestamp: 1,
+          encodedDataLength: 0
+        }, event)
+      }
+      assert.isFalse(state.requests.has(State.requestKey(target, "L1")))
+      handlers.apply("Network.loadingFailed", {
+        requestId: "L1",
+        timestamp: 2,
+        type: "Document",
+        errorText: "net::ERR_FAILED"
+      }, event)
+      assert.isFalse(navigation.ended)
+      assert.strictEqual(navigation.failed, "net::ERR_ABORTED")
+    }))
+})
+
 const received = (statusCode: number, headers: Record<string, string>) => ({
   requestId: "R1",
   blockedCookies: [],
@@ -273,12 +684,503 @@ const landedAs = (served?: { readonly hasExtraInfo: boolean; readonly fromDiskCa
 
 const landed = landedAs()
 
+describe("CdpAdapter headers of a document response", () => {
+  const url = `${origin}/cookie`
+
+  // A document response awaiting ExtraInfo, with its commit left to the caller.
+  const pendingDocument = Effect.fnUntraced(function*(
+    child = false,
+    headers: Record<string, string> = { "content-type": "text/html" },
+    beforeResponse?: (state: State.State, target: State.TargetEntry) => void
+  ) {
+    const { facts, page, state, target: parentTarget } = yield* withPage()
+    const frameId = child ? "C1" : "T1"
+    const frame = child ? Tree.addFrame(state, frameId, state.frames.get("T1")!, parentTarget) : undefined
+    const target: State.TargetEntry = child
+      ? {
+        ...parentTarget,
+        kind: "iframe",
+        targetId: "C1",
+        session: { ...session, key: "S2" as Protocol.SessionKey },
+        page,
+        frame
+      }
+      : parentTarget
+    if (frame !== undefined) {
+      frame.owner = target
+      state.targets.set(target.session, target)
+      state.targetsById.set(target.targetId, target)
+    }
+    const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
+    const event = { state, target, received: 0 }
+    const apply = (method: string, params: unknown) => handlers.apply(method, params, event)
+    apply("Page.frameStartedNavigating", { frameId, url, loaderId: "L1", navigationType: "differentDocument" })
+    apply("Network.requestWillBeSent", {
+      ...sent(url),
+      frameId,
+      requestId: "L1",
+      documentURL: url,
+      initiator: { type: "other" },
+      type: "Document"
+    })
+    beforeResponse?.(state, target)
+    apply("Network.responseReceived", {
+      ...landed,
+      frameId,
+      requestId: "L1",
+      type: "Document",
+      response: { ...landed.response, url, headers, mimeType: "text/html" }
+    })
+    const commit = () =>
+      apply("Page.frameNavigated", {
+        frame: {
+          id: frameId,
+          loaderId: "L1",
+          url,
+          domainAndRegistry: "",
+          securityOrigin: origin,
+          mimeType: "text/html",
+          secureContextType: "InsecureScheme",
+          crossOriginIsolatedContextType: "NotIsolated",
+          gatedAPIFeatures: []
+        },
+        type: "Navigation"
+      })
+    yield* state.buffer.flush
+    return { apply, commit, facts, page, state, target }
+  })
+
+  const committedAhead = Effect.fnUntraced(function*(outOfProcess = false) {
+    const fixture = yield* pendingDocument()
+    if (outOfProcess) fixture.state.frames.get("T1")!.owner = { ...fixture.target, targetId: "C1" }
+    fixture.commit()
+    fixture.apply("Page.loadEventFired", { timestamp: 0 })
+    yield* fixture.state.buffer.flush
+    return fixture
+  })
+
+  const tags = (facts: ReadonlyArray<{ readonly _tag: string }>) =>
+    facts.map((fact) => fact._tag).filter((tag) =>
+      tag === "ResponseReceived" || tag === "DocumentCommitted" || tag === "NavigationEnded" ||
+      tag === "RequestFinished" || tag === "RequestFailed"
+    )
+
+  const responses = (facts: ReadonlyArray<Adapter.Fact>) =>
+    facts.flatMap((fact) => fact._tag === "ResponseReceived" ? [fact.response] : [])
+
+  it.effect("delivers a page crash before ending its session while another page awaits response headers", () =>
+    Effect.gen(function*() {
+      const fixture = yield* pendingDocument()
+      const second = { ...session, key: "S2" as Protocol.SessionKey }
+      const deliveredAtEnd: Array<boolean> = []
+      const crashDelivered = () =>
+        fixture.facts.some((fact) => fact._tag === "NavigableRemoved" && fact.reason._tag === "PageCrashed")
+      const state: State.State = {
+        ...fixture.state,
+        control: {
+          ...control,
+          session: () => second,
+          end: (ended) => {
+            if (ended === second) deliveredAtEnd.push(crashDelivered())
+          }
+        }
+      }
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      handlers.apply("Target.attachedToTarget", {
+        sessionId: second.key,
+        waitingForDebugger: false,
+        targetInfo: { targetId: "T2", type: "page", title: "", url: "about:blank", attached: true }
+      }, { state, target: undefined, received: 0 })
+      fixture.commit()
+      yield* state.buffer.flush
+      handlers.apply("Inspector.targetCrashed", {}, { state, target: state.targets.get(second)!, received: 0 })
+      yield* state.buffer.flush
+      fixture.apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "L1" })
+      fixture.apply("Network.responseReceivedExtraInfo", { ...received(200, {}), requestId: "L1" })
+      yield* state.buffer.flush
+      assert.isTrue(crashDelivered())
+      assert.deepStrictEqual(deliveredAtEnd, [true])
+    }).pipe(Effect.scoped))
+
+  it.effect("ends a crashed out-of-process frame's session while its own document awaits response headers", () =>
+    Effect.gen(function*() {
+      const fixture = yield* pendingDocument(true)
+      const ends: Array<ProtocolClient.Session> = []
+      const state: State.State = {
+        ...fixture.state,
+        control: { ...control, end: (ended) => void ends.push(ended) }
+      }
+      fixture.commit()
+      yield* state.buffer.flush
+      Targets.register(Kit.handlers<State.Event>())
+        .apply("Inspector.targetCrashed", {}, { state, target: fixture.target, received: 0 })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      assert.deepStrictEqual(ends, [fixture.target.session])
+    }).pipe(Effect.scoped))
+
+  // Chromium can send a document response's ExtraInfo, with its `Set-Cookie`, after the document commits: seen on
+  // macOS Chrome for Testing 155, where `responseReceivedExtraInfo` came 11 ms after `Page.frameNavigated`
+  it.effect("gives a document its Set-Cookie when the ExtraInfo comes after the commit", () =>
+    Effect.gen(function*() {
+      const { apply, facts, state } = yield* committedAhead()
+      // The commit and what follows it wait for the response
+      assert.deepStrictEqual(tags(facts), [])
+      apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "L1" })
+      apply("Network.responseReceivedExtraInfo", {
+        ...received(200, { "content-type": "text/html", "set-cookie": "flavor=oat; Path=/" }),
+        requestId: "L1"
+      })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+      assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], "flavor=oat; Path=/")
+    }).pipe(Effect.scoped))
+
+  it.effect("reports a held document response before its commit when its request fails", () =>
+    Effect.gen(function*() {
+      const { apply, facts, state } = yield* committedAhead()
+      apply("Network.loadingFailed", { requestId: "L1", timestamp: 0, type: "Document", errorText: "net::ERR_ABORTED" })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded", "RequestFailed"])
+      assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], undefined)
+    }).pipe(Effect.scoped))
+
+  it.effect("reports a held document response at once when its document commits in another session", () =>
+    Effect.gen(function*() {
+      // That session reports the ExtraInfo and the load's end, for a request it doesn't hold
+      const { facts } = yield* committedAhead(true)
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+    }).pipe(Effect.scoped))
+
+  const finished = { requestId: "L1", timestamp: 0, encodedDataLength: 20 }
+  const reported = ["ResponseReceived", "RequestFinished", "DocumentCommitted", "NavigationEnded"]
+
+  it.effect("holds a document response whose load finished before its commit until its ExtraInfo", () =>
+    Effect.gen(function*() {
+      const { apply, commit, facts, state } = yield* pendingDocument()
+      apply("Network.loadingFinished", finished)
+      commit()
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), [])
+      apply("Network.responseReceivedExtraInfo", {
+        ...received(200, { "content-type": "text/html", "set-cookie": "flavor=oat; Path=/" }),
+        requestId: "L1"
+      })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), reported)
+      assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], "flavor=oat; Path=/")
+    }).pipe(Effect.scoped))
+
+  // As macOS Chrome for Testing 155 sent them, the ExtraInfo 7 ms and 16 ms after the load's end
+  const repeated = [
+    {
+      name: "a field's three values in order",
+      field: "x-dup",
+      value: "v1, v2, v3",
+      response: { "Content-Type": "text/html", "X-DUP": "v3", "X-Dup": "v1", "x-dup": "v2" },
+      extra: {
+        headers: { "Content-Type": "text/html", "X-DUP": "v3", "X-Dup": "v1", "x-dup": "v2" },
+        headersText: "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-Dup: v1\r\nx-dup: v2\r\nX-DUP: v3\r\n\r\n"
+      }
+    },
+    {
+      name: "both Set-Cookie fields",
+      field: "set-cookie",
+      value: "a=b; Expires=Wed, 21 Oct 2037 07:28:00 GMT\nc=d",
+      response: { "Content-Type": "text/html" },
+      extra: {
+        headers: { "Content-Type": "text/html", "Set-Cookie": "a=b; Expires=Wed, 21 Oct 2037 07:28:00 GMT\nc=d" },
+        headersText:
+          "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: a=b; Expires=Wed, 21 Oct 2037 07:28:00 GMT\r\nSet-Cookie: c=d\r\n\r\n"
+      }
+    }
+  ]
+  for (const { extra, field, name, response, value } of repeated) {
+    for (const first of ["commit", "load"] as const) {
+      it.effect(`gives a document ${name} when its ExtraInfo comes after the load's end, the ${first} first`, () =>
+        Effect.gen(function*() {
+          const { apply, commit, facts, state } = yield* pendingDocument(false, response)
+          if (first === "commit") commit()
+          apply("Network.loadingFinished", finished)
+          if (first === "load") commit()
+          apply("Network.responseReceivedExtraInfo", { ...received(200, {}), ...extra, requestId: "L1" })
+          yield* state.buffer.flush
+          assert.deepStrictEqual(tags(facts), reported)
+          assert.strictEqual(responses(facts)[0]!.headers[field], value)
+        }).pipe(Effect.scoped))
+    }
+  }
+
+  // A reload's revalidation as macOS Chrome for Testing 155 sent it, the ExtraInfo 5 ms after the load's end
+  it.effect("reports a revalidated document's 304 when its ExtraInfo comes after its load's end", () =>
+    Effect.gen(function*() {
+      const { apply, commit, facts, state } = yield* pendingDocument()
+      commit()
+      apply("Network.loadingFinished", finished)
+      apply("Network.responseReceivedExtraInfo", {
+        ...received(304, {}),
+        headersText: "HTTP/1.1 304 Not Modified\r\n\r\n",
+        requestId: "L1"
+      })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), reported)
+      assert.strictEqual(responses(facts)[0]!.status, 304)
+      assert.strictEqual(responses(facts)[0]!.statusText, "Not Modified")
+    }).pipe(Effect.scoped))
+
+  // The load's end doesn't end the wait, so whatever else ends has to
+  const ends: ReadonlyArray<
+    readonly [string, (fixture: Effect.Success<ReturnType<typeof pendingDocument>>) => void]
+  > = [
+    ["frame is removed", ({ apply }) => apply("Page.frameDetached", { frameId: "C1", reason: "remove" })],
+    [
+      "session ends",
+      ({ state, target }) => Targets.ended(state, target.session, new Protocol.SessionEnded({ why: "detached" }))
+    ],
+    ["session loses events", ({ state, target }) => Targets.lost(state, target.session)],
+    [
+      "page ends",
+      ({ page, state }) => Tree.endPage(state, page, new Target.PageClosed({ by: "script" }), "test page end")
+    ],
+    ["request is evicted", ({ state }) => {
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+    }],
+    ["frame moves to another session", ({ state, target }) => {
+      const frame = state.frames.get("C1")!
+      frame.owner = { ...target, session: { ...session, key: "S3" as Protocol.SessionKey } }
+      Network.handOver(state, frame)
+    }]
+  ]
+  for (const [end, apply] of ends) {
+    it.effect(`releases a document response held past its load's end when its ${end}`, () =>
+      Effect.gen(function*() {
+        const fixture = yield* pendingDocument(true)
+        const { commit, facts, state } = fixture
+        commit()
+        fixture.apply("Network.loadingFinished", finished)
+        yield* state.buffer.flush
+        assert.deepStrictEqual(tags(facts), [])
+        apply(fixture)
+        state.buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true })
+        yield* state.buffer.flush
+        assert.deepStrictEqual(tags(facts), reported)
+        assert.strictEqual(facts.at(-1)?._tag, "UserContextAdded")
+        assert.strictEqual(state.held.size, 0)
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("finishes a document whose session lost events before its response was held", () =>
+    Effect.gen(function*() {
+      const { apply, commit, facts, state } = yield* pendingDocument(true, undefined, (state, target) => {
+        Targets.lost(state, target.session)
+      })
+      commit()
+      apply("Network.loadingFinished", finished)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), reported)
+    }).pipe(Effect.scoped))
+
+  // Chromium sends a frame's ExtraInfo to the session the frame has then, and drops it when that session hasn't
+  // enabled `Network` yet
+  for (const first of ["commit", "load"] as const) {
+    it.effect(`reports a document response at its load's end when its request changed session, the ${first} first`, () =>
+      Effect.gen(function*() {
+        const { commit, facts, state, target } = yield* pendingDocument(true)
+        const frame = state.frames.get("C1")!
+        frame.owner = { ...target, session: { ...session, key: "S3" as Protocol.SessionKey } }
+        Network.handOver(state, frame)
+        if (first === "commit") commit()
+        Network.register(Kit.handlers<State.Event>()).apply("Network.loadingFinished", finished, {
+          state,
+          target: frame.owner,
+          received: 0
+        })
+        if (first === "load") commit()
+        yield* state.buffer.flush
+        assert.deepStrictEqual(tags(facts), reported)
+      }).pipe(Effect.scoped))
+  }
+
+  const redirectedDocument = Effect.fnUntraced(function*() {
+    const { facts, state, target } = yield* withPage()
+    const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
+    const apply = (method: string, params: unknown) => handlers.apply(method, params, { state, target, received: 0 })
+    const document = { requestId: "L1", documentURL: url, initiator: { type: "other" }, type: "Document" }
+    apply("Page.frameStartedNavigating", {
+      frameId: "T1",
+      url,
+      loaderId: "L1",
+      navigationType: "differentDocument"
+    })
+    apply("Network.requestWillBeSent", { ...sent(`${origin}/redirect`), ...document })
+    const redirect = () => apply("Network.requestWillBeSent", { ...sent(url, { location: "/cookie" }), ...document })
+    const respond = (status = 200) =>
+      apply("Network.responseReceived", {
+        ...landed,
+        requestId: "L1",
+        type: "Document",
+        response: { ...landed.response, url, status, statusText: status === 200 ? "OK" : "Found" }
+      })
+    const commit = () =>
+      Tree.commit(
+        state,
+        state.frames.get("T1")!,
+        { loaderId: "L1", url, origin },
+        () => ({ _tag: "InitialBlank" }),
+        state.navigations.get("L1"),
+        "test commit"
+      )
+    const extraResponse = (status: number, headers: Record<string, string>) =>
+      apply("Network.responseReceivedExtraInfo", { ...received(status, headers), requestId: "L1" })
+    const finish = () => apply("Network.loadingFinished", finished)
+    return { apply, commit, extraResponse, facts, finish, redirect, respond, state }
+  })
+
+  // Chromium says a redirect it serves from a prefetch has ExtraInfo, which came for the prefetch's own request. When
+  // the next hop isn't served from it, as once that site's cookies changed, the hop's own is the first to come
+  for (const first of ["ExtraInfo", "load"] as const) {
+    it.effect(`reports a document response after a prefetched redirect at its load's end, the ${first} first`, () =>
+      Effect.gen(function*() {
+        const { apply, commit, facts, redirect, respond, state } = yield* redirectedDocument()
+        redirect()
+        respond()
+        commit()
+        const extra = () => {
+          apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "L1" })
+          apply("Network.responseReceivedExtraInfo", { ...received(200, {}), requestId: "L1" })
+        }
+        if (first === "ExtraInfo") extra()
+        apply("Network.loadingFinished", finished)
+        if (first === "load") extra()
+        yield* state.buffer.flush
+        assert.deepStrictEqual(responses(facts).map((response) => response.status), [302, 200])
+        assert.include(tags(facts), "DocumentCommitted")
+        assert.strictEqual(state.held.size, 0)
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("reports a terminal 302 with no Location after a prefetched 302 redirect", () =>
+    Effect.gen(function*() {
+      const { commit, extraResponse, facts, finish, redirect, respond, state } = yield* redirectedDocument()
+      redirect()
+      extraResponse(302, { "content-type": "text/html", "set-cookie": "final=yes" })
+      respond(302)
+      commit()
+      finish()
+      state.buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true })
+      yield* state.buffer.flush
+      assert.include(tags(facts), "DocumentCommitted")
+      assert.strictEqual(facts.at(-1)?._tag, "UserContextAdded")
+    }).pipe(Effect.scoped))
+
+  // Nothing says whether a redirected document's own ExtraInfo is still to come, so its load's end ends the wait
+  it.effect("reports a redirected document at its load's end with the headers it has, before its late ExtraInfo", () =>
+    Effect.gen(function*() {
+      const { commit, extraResponse, facts, finish, redirect, respond, state } = yield* redirectedDocument()
+      extraResponse(304, { etag: "\"redirect\"" })
+      redirect()
+      respond()
+      commit()
+      yield* state.buffer.flush
+      assert.notInclude(tags(facts), "DocumentCommitted")
+      finish()
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts).slice(-3), ["ResponseReceived", "RequestFinished", "DocumentCommitted"])
+      assert.strictEqual(responses(facts).at(-1)!.status, 200)
+      assert.strictEqual(responses(facts).at(-1)!.headers["set-cookie"], undefined)
+      extraResponse(200, { "set-cookie": "final=yes" })
+      yield* state.buffer.flush
+      assert.strictEqual(responses(facts).length, 2)
+    }).pipe(Effect.scoped))
+
+  it.effect("releases a held document response when its iframe session ends", () =>
+    Effect.gen(function*() {
+      const { commit, facts, state, target } = yield* pendingDocument(true)
+      commit()
+      yield* state.buffer.flush
+      // An out-of-process frame's session can end while its parent page remains alive.
+      Targets.ended(state, target.session, new Protocol.SessionEnded({ why: "detached" }))
+      state.buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+      assert.strictEqual(facts.at(-1)?._tag, "UserContextAdded")
+    }).pipe(Effect.scoped))
+
+  it.effect("releases a held document response when its frame is removed", () =>
+    Effect.gen(function*() {
+      const { apply, commit, facts, state } = yield* pendingDocument(true)
+      commit()
+      apply("Page.frameDetached", { frameId: "C1", reason: "remove" })
+      yield* state.buffer.flush
+      // Its document request hadn't finished loading, so the removal ends it as aborted
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded", "RequestFailed"])
+      assert.strictEqual(facts.at(-1)?._tag, "NavigableRemoved")
+    }).pipe(Effect.scoped))
+
+  it.effect("reports a held document response at once when its navigation becomes a download", () =>
+    Effect.gen(function*() {
+      const { facts, state, target } = yield* pendingDocument()
+      // The download's request leaves the frame, which may never see its ExtraInfo or its end
+      Contexts.register(Kit.handlers<State.Event>()).apply("Browser.downloadWillBegin", {
+        frameId: "T1",
+        guid: "G1",
+        url,
+        suggestedFilename: "cookie"
+      }, { state, target, received: 0 })
+      state.buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "NavigationEnded"])
+      assert.strictEqual(facts.at(-1)?._tag, "UserContextAdded")
+    }).pipe(Effect.scoped))
+
+  it.effect("releases a held document response when its session loses events", () =>
+    Effect.gen(function*() {
+      const { commit, facts, state, target } = yield* pendingDocument()
+      commit()
+      // What the session discarded may have been the response's ExtraInfo or its end
+      Targets.lost(state, target.session)
+      state.buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+      assert.strictEqual(facts.at(-1)?._tag, "UserContextAdded")
+    }).pipe(Effect.scoped))
+
+  it.effect("reports a held document response before its commit when its page ends", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* committedAhead()
+      Tree.endPage(state, page, new Target.PageClosed({ by: "script" }), "test page end")
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+      assert.strictEqual(facts.at(-1)?._tag, "NavigableRemoved")
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps a held document response and its commit waiting when its load finishes first", () =>
+    Effect.gen(function*() {
+      const { apply, facts, state } = yield* committedAhead()
+      apply("Network.loadingFinished", finished)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), [])
+      apply("Network.responseReceivedExtraInfo", {
+        ...received(200, { "content-type": "text/html", "set-cookie": "flavor=oat; Path=/" }),
+        requestId: "L1"
+      })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), reported)
+      assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], "flavor=oat; Path=/")
+      assert.isTrue(
+        facts.some((fact) =>
+          fact._tag === "HopHeaders" && HeaderFields.headersOf(fact.fields)["set-cookie"] === "flavor=oat; Path=/"
+        )
+      )
+    }).pipe(Effect.scoped))
+})
+
 describe("CDP events after a locally answered request", () => {
   it.effect("does not retain extra headers after dropping a request", () =>
     Effect.gen(function*() {
       const { state, target } = yield* withPage()
       const handlers = Network.register(Kit.handlers<State.Event>())
-      const event = { state, target }
+      const event = { state, target, received: 0 }
       handlers.apply("Network.requestWillBeSent", sent("data:text/plain,inline"), event)
       handlers.apply("Network.requestWillBeSentExtraInfo", sentAs({}), event)
       handlers.apply("Network.responseReceivedExtraInfo", received(200, {}), event)
@@ -290,7 +1192,7 @@ describe("CDP events after a locally answered request", () => {
     Effect.gen(function*() {
       const { facts, state, target } = yield* withPage()
       const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-      const event = { state, target }
+      const event = { state, target, received: 0 }
       const request = sent("data:text/plain,inline")
       handlers.apply("Network.requestWillBeSent", request, event)
       handlers.apply("Fetch.authRequired", {
@@ -310,12 +1212,14 @@ describe("CDP events after a locally answered request", () => {
 const play = Effect.fnUntraced(function*(order: ReadonlyArray<readonly [string, unknown]>) {
   const { facts, state, target } = yield* withPage()
   const handlers = Network.register(Kit.handlers<State.Event>())
-  for (const [method, params] of order) handlers.apply(method, params, { state, target })
+  for (const [method, params] of order) handlers.apply(method, params, { state, target, received: 0 })
   yield* state.buffer.flush
   const responses = facts.flatMap((fact) => fact._tag === "ResponseReceived" ? [fact.response] : [])
   const hopHeaders = (phase: "request" | "response", name: string) =>
     facts.flatMap((fact) =>
-      fact._tag === "HopHeaders" && fact.phase === phase ? [[fact.hop, fact.headers[name]] as const] : []
+      fact._tag === "HopHeaders" && fact.phase === phase
+        ? [[fact.hop, HeaderFields.headersOf(fact.fields)[name]] as const]
+        : []
     )
   return { responses, sent: hopHeaders("request", "cookie"), received: hopHeaders("response", "set-cookie") }
 })
@@ -515,7 +1419,7 @@ describe("CDP request attribution snapshots", () => {
       Effect.gen(function*() {
         const { state, target, facts } = yield* withPage()
         const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-        const event = { state, target }
+        const event = { state, target, received: 0 }
         const request = sent(`${origin}/auth`)
         const network = () => handlers.apply("Network.requestWillBeSent", request, event)
         const pause = () =>
@@ -582,14 +1486,14 @@ describe("CDP request attribution snapshots", () => {
         const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
         const initial = { ...sent(`${origin}/auth`), frameId: undefined }
         if (redirect) {
-          handlers.apply("Network.requestWillBeSent", initial, { state, target: worker })
+          handlers.apply("Network.requestWillBeSent", initial, { state, target: worker, received: 0 })
           handlers.apply("Fetch.requestPaused", {
             requestId: "F0",
             networkId: "R1",
             frameId: "T1",
             resourceType: "Fetch",
             request: initial.request
-          }, { state, target: parent })
+          }, { state, target: parent, received: 0 })
         }
         const request = redirect
           ? {
@@ -604,17 +1508,17 @@ describe("CDP request attribution snapshots", () => {
           resourceType: "Fetch",
           request: request.request,
           ...(redirect ? { redirectedRequestId: "F0" } : {})
-        }, { state, target: parent })
-        handlers.apply("Network.requestWillBeSent", request, { state, target: worker })
+        }, { state, target: parent, received: 0 })
+        handlers.apply("Network.requestWillBeSent", request, { state, target: worker, received: 0 })
         handlers.apply("Fetch.authRequired", {
           requestId: "F1",
           frameId: "T1",
           resourceType: "Fetch",
           request: request.request,
           authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
-        }, { state, target: parent })
+        }, { state, target: parent, received: 0 })
         yield* state.buffer.flush
-        const published = facts.filter((fact) => fact._tag === "RequestSent").at(-1)!
+        const published = facts.findLast((fact) => fact._tag === "RequestSent")!
         assert(published._tag === "RequestSent")
         const auth = facts.flatMap((fact) =>
           fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" && fact.subject.phase === "auth"
@@ -648,14 +1552,14 @@ describe("CDP request attribution snapshots", () => {
         state.targets.set(second.session, second)
         const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
         const request = { ...sent(`${origin}/auth`), frameId: undefined }
-        handlers.apply("Network.requestWillBeSent", request, { state, target: first })
+        handlers.apply("Network.requestWillBeSent", request, { state, target: first, received: 0 })
         handlers.apply("Fetch.requestPaused", {
           requestId: "F1",
           networkId: "R1",
           frameId: "T1",
           resourceType: "Fetch",
           request: request.request
-        }, { state, target: first })
+        }, { state, target: first, received: 0 })
         const found = identity === "Network"
           ? State.requestOfPause(state, second, "R1")
           : State.requestPausedAs(state, second, "F1")
@@ -704,17 +1608,17 @@ describe("CDP request attribution snapshots", () => {
         frameId: "T1",
         resourceType: "Fetch",
         request: request.request
-      }, { state, target: frame })
-      handlers.apply("Network.requestWillBeSent", request, { state, target: worker })
+      }, { state, target: frame, received: 0 })
+      handlers.apply("Network.requestWillBeSent", request, { state, target: worker, received: 0 })
       handlers.apply("Fetch.authRequired", {
         requestId: "F1",
         frameId: "T1",
         resourceType: "Fetch",
         request: request.request,
         authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
-      }, { state, target: frame })
+      }, { state, target: frame, received: 0 })
       yield* state.buffer.flush
-      const published = facts.filter((fact) => fact._tag === "RequestSent").at(-1)!
+      const published = facts.findLast((fact) => fact._tag === "RequestSent")!
       assert(published._tag === "RequestSent")
       const auth = facts.flatMap((fact) =>
         fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" && fact.subject.phase === "auth"
@@ -754,14 +1658,14 @@ describe("CDP request attribution snapshots", () => {
       })
       const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
       const request = { ...sent(`${origin}/worker-fetch`), frameId: undefined }
-      handlers.apply("Network.requestWillBeSent", request, { state, target: worker })
+      handlers.apply("Network.requestWillBeSent", request, { state, target: worker, received: 0 })
       handlers.apply("Fetch.requestPaused", {
         requestId: "F1",
         networkId: "R1",
         frameId: "",
         resourceType: "Fetch",
         request: request.request
-      }, { state, target: worker })
+      }, { state, target: worker, received: 0 })
       yield* state.buffer.flush
       const published = facts.find((fact) => fact._tag === "RequestSent")!
       assert(published._tag === "RequestSent")
@@ -770,6 +1674,397 @@ describe("CDP request attribution snapshots", () => {
       assert(paused._tag === "ObligationOpened" && paused.subject._tag === "PausedRequest")
       assert.deepStrictEqual(Request.frame(paused.subject.request), Option.some(iframe.id))
       assert.deepStrictEqual(paused.subject.request.initiator, published.request.initiator)
+    }).pipe(Effect.scoped))
+})
+
+describe("CDP CORS preflight attribution", () => {
+  // Chromium's preflight names no frame, only the request it precedes, under an id of its own
+  const fetch = {
+    ...sent(`${origin}/data`),
+    request: { url: `${origin}/data`, method: "GET", headers: { "x-probe": "1" } }
+  }
+  const preflight = {
+    ...fetch,
+    requestId: "P1",
+    loaderId: "",
+    request: { url: `${origin}/data`, method: "OPTIONS", headers: { "Access-Control-Request-Method": "GET" } },
+    initiator: { type: "preflight", requestId: "R1" },
+    type: "Other",
+    frameId: undefined
+  }
+  const answered = {
+    ...landedAs(),
+    requestId: "P1",
+    loaderId: "",
+    type: "Preflight",
+    frameId: undefined,
+    response: { ...landedAs().response, url: `${origin}/data`, status: 204, statusText: "No Content" }
+  }
+  const fetchAnswered = {
+    ...landedAs(),
+    requestId: "R1",
+    response: { ...landedAs().response, url: `${origin}/data`, status: 200, statusText: "OK" }
+  }
+  const preflightReceivedHeaders = {
+    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Headers": "x-probe"
+  }
+  const preflightSent = (facts: ReadonlyArray<Adapter.Fact>) =>
+    facts.flatMap((fact) => fact._tag === "RequestSent" && fact.request.method === "OPTIONS" ? [fact.request] : [])
+  const hopTags = (facts: ReadonlyArray<Adapter.Fact>, hop: Request.HopId) =>
+    facts.flatMap((fact) => {
+      if (fact._tag === "RequestSent" && fact.request.hop === hop) return [fact._tag]
+      if (fact._tag === "ResponseReceived" && fact.response.hop === hop) return [fact._tag]
+      if (fact._tag === "RequestFinished" && fact.hop === hop) return [fact._tag]
+      return []
+    })
+
+  for (const paused of [false, true]) {
+    it.effect(`gives a page's preflight the frame of the fetch it precedes${paused ? ", a route's pause first" : ""}`, () =>
+      Effect.gen(function*() {
+        const { state, target, page, facts } = yield* withPage()
+        if (paused) {
+          state.registry.add({ _tag: "Page", page: page.id }, {
+            _tag: "Intercept",
+            patterns: ["*"],
+            phases: ["request"]
+          }, state.ids.registration())
+        }
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const event = { state, target, received: 0 }
+        handlers.apply("Network.requestWillBeSent", fetch, event)
+        if (paused) {
+          handlers.apply("Fetch.requestPaused", {
+            requestId: "F1",
+            networkId: "P1",
+            frameId: "T1",
+            resourceType: "Preflight",
+            request: preflight.request
+          }, event)
+        }
+        handlers.apply("Network.requestWillBeSent", preflight, event)
+        handlers.apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "P1" }, event)
+        handlers.apply("Network.responseReceivedExtraInfo", { ...received(204, {}), requestId: "P1" }, event)
+        handlers.apply("Network.responseReceived", answered, event)
+        yield* state.buffer.flush
+        const [request] = preflightSent(facts)
+        assert(request !== undefined, "the preflight is reported")
+        assert.deepStrictEqual(request.initiator, {
+          _tag: "Document",
+          navigable: page.id,
+          navigation: Option.none()
+        })
+        assert.deepStrictEqual(request.cause, Option.some<Request.Cause>({ _tag: "Preflight" }))
+        const response = facts.find((fact) => fact._tag === "ResponseReceived" && fact.response.hop === request.hop)
+        assert(response !== undefined && response._tag === "ResponseReceived", "its response is reported")
+        assert.strictEqual(response.response.status, 204)
+        if (paused) {
+          const pause = facts.find((fact) => fact._tag === "ObligationOpened")!
+          assert(pause._tag === "ObligationOpened" && pause.subject._tag === "PausedRequest")
+          assert.strictEqual(pause.subject.request.hop, request.hop, "the route's pause joins the preflight")
+        }
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("attributes a preflight whose request event arrives before the fetch it names", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target, received: 0 }
+      // Chromium can deliver the preflight event before the fetch event it names.
+      handlers.apply("Network.requestWillBeSent", preflight, event)
+      handlers.apply("Network.requestWillBeSent", fetch, event)
+      handlers.apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "P1" }, event)
+      handlers.apply("Network.responseReceivedExtraInfo", { ...received(204, {}), requestId: "P1" }, event)
+      handlers.apply("Network.responseReceived", answered, event)
+      yield* state.buffer.flush
+      const requests = preflightSent(facts)
+      assert.lengthOf(requests, 1, "the preflight is published once")
+      const request = requests[0]!
+      assert.deepStrictEqual(request.initiator, {
+        _tag: "Document",
+        navigable: page.id,
+        navigation: Option.none()
+      })
+      assert.deepStrictEqual(request.cause, Option.some<Request.Cause>({ _tag: "Preflight" }))
+      const response = facts.find((fact) => fact._tag === "ResponseReceived" && fact.response.hop === request.hop)
+      assert(response !== undefined && response._tag === "ResponseReceived")
+      assert.strictEqual(response.response.status, 204)
+    }).pipe(Effect.scoped))
+
+  it.effect("publishes a held preflight before its buffered response and finish", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target, received: 0 }
+      handlers.apply("Network.requestWillBeSent", preflight, event)
+      handlers.apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "P1" }, event)
+      handlers.apply("Network.responseReceivedExtraInfo", { ...received(204, {}), requestId: "P1" }, event)
+      handlers.apply("Network.responseReceived", answered, event)
+      handlers.apply("Network.loadingFinished", { requestId: "P1", timestamp: 1, encodedDataLength: 0 }, event)
+      yield* state.buffer.flush
+      assert.lengthOf(facts, 0, "no preflight facts escape before its initiator is known")
+      handlers.apply("Network.requestWillBeSent", fetch, event)
+      yield* state.buffer.flush
+      const [request] = preflightSent(facts)
+      assert.isDefined(request)
+      assert.deepStrictEqual(request.initiator, {
+        _tag: "Document",
+        navigable: page.id,
+        navigation: Option.none()
+      })
+      assert.deepStrictEqual(
+        facts.flatMap((fact) => {
+          if (fact._tag === "RequestSent" && fact.request.hop === request.hop) return [fact._tag]
+          if (fact._tag === "ResponseReceived" && fact.response.hop === request.hop) return [fact._tag]
+          if (fact._tag === "RequestFinished" && fact.hop === request.hop) return [fact._tag]
+          return []
+        }),
+        ["RequestSent", "ResponseReceived", "RequestFinished"]
+      )
+      assert.strictEqual(state.awaitingInitiator.size, 0)
+      assert.strictEqual(state.earlyHeaders.size, 0)
+    }).pipe(Effect.scoped))
+
+  for (const end of ["target", "page"] as const) {
+    it.effect(`drops a worker preflight whose fetch never arrives when its ${end} closes`, () =>
+      Effect.gen(function*() {
+        const { state, target, page, facts } = yield* withPage()
+        const worker: State.TargetEntry = {
+          ...target,
+          page,
+          kind: "worker",
+          session: { ...session, key: "worker" as Protocol.SessionKey }
+        }
+        state.targets.set(worker.session, worker)
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const event = { state, target: worker, received: 0 }
+        handlers.apply("Network.requestWillBeSent", preflight, event)
+        handlers.apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "P1" }, event)
+        handlers.apply("Network.responseReceivedExtraInfo", { ...received(204, {}), requestId: "P1" }, event)
+        handlers.apply("Network.responseReceived", answered, event)
+        handlers.apply("Network.loadingFinished", { requestId: "P1", timestamp: 1, encodedDataLength: 0 }, event)
+        yield* state.buffer.flush
+        assert.lengthOf(facts, 0, "the request, response and finish remain unpublished")
+        assert.strictEqual(state.awaitingInitiator.size, 1)
+        assert.strictEqual(state.earlyHeaders.size, 1)
+        assert.strictEqual(state.requests.size, 0)
+        if (end === "target") {
+          Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+        } else {
+          Tree.endPage(state, page, new Target.PageClosed({ by: "command" }), "test")
+        }
+        yield* state.buffer.flush
+        assert.strictEqual(state.awaitingInitiator.size, 0)
+        assert.strictEqual(state.earlyHeaders.size, 0)
+        assert.strictEqual(state.requests.size, 0)
+        assert.lengthOf(preflightSent(facts), 0, "closure does not publish the orphaned preflight")
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("keeps a dedicated worker's preflight the worker's", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      const worker: State.TargetEntry = {
+        ...target,
+        page,
+        kind: "worker",
+        ownerFrameId: "T1",
+        session: { ...session, key: "worker" as Protocol.SessionKey }
+      }
+      state.targets.set(worker.session, worker)
+      worker.realm = Tree.addRealm(state, {
+        uniqueId: "worker-realm",
+        contextId: 1,
+        target: worker,
+        frame: undefined,
+        world: { _tag: "Main" },
+        origin
+      })
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target: worker, received: 0 }
+      handlers.apply("Network.requestWillBeSent", { ...fetch, frameId: undefined }, event)
+      handlers.apply("Network.requestWillBeSent", preflight, event)
+      yield* state.buffer.flush
+      const [request] = preflightSent(facts)
+      assert(request !== undefined, "the preflight is reported")
+      assert.deepStrictEqual(request.initiator, {
+        _tag: "Worker",
+        realm: worker.realm.id,
+        navigable: Option.some(page.id)
+      })
+    }).pipe(Effect.scoped))
+
+  it.effect("attributes a worker preflight reported on the page session to the worker", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      // The page's session, whose target names its page, as an attached page's does
+      const parent: State.TargetEntry = { ...target, page }
+      const worker: State.TargetEntry = {
+        ...target,
+        page,
+        kind: "worker",
+        ownerFrameId: "T1",
+        session: { ...session, key: "worker" as Protocol.SessionKey }
+      }
+      state.targets.set(worker.session, worker)
+      worker.realm = Tree.addRealm(state, {
+        uniqueId: "worker-realm",
+        contextId: 1,
+        target: worker,
+        frame: undefined,
+        world: { _tag: "Main" },
+        origin
+      })
+      state.registry.add({ _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: ["*"],
+        phases: ["request"]
+      }, state.ids.registration())
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const event = { state, target: worker, received: 0 }
+      handlers.apply("Network.requestWillBeSent", { ...fetch, frameId: undefined }, event)
+      // Chromium reports the fetch on the worker session, but its preflight and pause on the page session.
+      handlers.apply("Network.requestWillBeSent", preflight, { state, target: parent, received: 0 })
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "F1",
+        networkId: "P1",
+        frameId: "T1",
+        resourceType: "Other",
+        request: preflight.request
+      }, { state, target: parent, received: 0 })
+      handlers.apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "P1" }, {
+        state,
+        target: parent,
+        received: 0
+      })
+      handlers.apply("Network.responseReceivedExtraInfo", { ...received(204, {}), requestId: "P1" }, {
+        state,
+        target: parent,
+        received: 0
+      })
+      handlers.apply("Network.responseReceived", answered, { state, target: parent, received: 0 })
+      yield* state.buffer.flush
+      const [request] = preflightSent(facts)
+      assert(request !== undefined, "the preflight is reported")
+      assert.deepStrictEqual(request.initiator, {
+        _tag: "Worker",
+        realm: worker.realm.id,
+        navigable: Option.some(page.id)
+      })
+      const pause = facts.find((fact) => fact._tag === "ObligationOpened")!
+      assert(pause._tag === "ObligationOpened" && pause.subject._tag === "PausedRequest")
+      assert.deepStrictEqual(pause.subject.request.initiator, request.initiator)
+      assert.strictEqual(pause.subject.request.hop, request.hop)
+      const response = facts.find((fact) => fact._tag === "ResponseReceived" && fact.response.hop === request.hop)
+      assert(response !== undefined && response._tag === "ResponseReceived")
+      assert.strictEqual(response.response.status, 204)
+    }).pipe(Effect.scoped))
+
+  it.effect("attributes a preflight whose request and response arrive after its fetch finishes and retires", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target, received: 0 }
+      // Chromium can deliver preflight ExtraInfo early and finish the renderer's fetch before the network service
+      // reports the preflight's requestWillBeSent, responseReceived, and loadingFinished.
+      handlers.apply("Network.requestWillBeSent", fetch, event)
+      handlers.apply(
+        "Network.requestWillBeSentExtraInfo",
+        { ...sentAs({ "Access-Control-Request-Headers": "x-probe" }), requestId: "P1" },
+        event
+      )
+      handlers.apply(
+        "Network.responseReceivedExtraInfo",
+        { ...received(204, preflightReceivedHeaders), requestId: "P1" },
+        event
+      )
+      handlers.apply("Network.responseReceived", fetchAnswered, event)
+      handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 1, encodedDataLength: 2 }, event)
+      handlers.apply("Network.requestWillBeSentExtraInfo", sentAs({ "x-probe": "1" }), event)
+      handlers.apply("Network.responseReceivedExtraInfo", received(200, { "Content-Type": "application/json" }), event)
+      yield* state.buffer.flush
+      const fetchEntry = state.requests.get(State.requestKey(target, "R1"))
+      assert.isDefined(fetchEntry, "the retired fetch stays in the bounded index")
+      assert.isTrue(Deferred.isDoneUnsafe(fetchEntry.finished))
+      assert.deepStrictEqual(hopTags(facts, fetchEntry.hop), ["RequestSent", "ResponseReceived", "RequestFinished"])
+      assert.lengthOf(preflightSent(facts), 0, "no preflight has been reported yet")
+      assert.strictEqual(state.earlyHeaders.size, 1, "preflight ExtraInfo waits in earlyHeaders")
+
+      handlers.apply("Network.requestWillBeSent", preflight, event)
+      handlers.apply("Network.responseReceived", answered, event)
+      handlers.apply("Network.loadingFinished", { requestId: "P1", timestamp: 2, encodedDataLength: 0 }, event)
+      yield* state.buffer.flush
+      const requests = preflightSent(facts)
+      assert.lengthOf(requests, 1, "the late preflight is published once")
+      const request = requests[0]!
+      assert.deepStrictEqual(request.initiator, {
+        _tag: "Document",
+        navigable: page.id,
+        navigation: Option.none()
+      })
+      assert.deepStrictEqual(request.cause, Option.some<Request.Cause>({ _tag: "Preflight" }))
+      const response = facts.find((fact) => fact._tag === "ResponseReceived" && fact.response.hop === request.hop)
+      assert(response !== undefined && response._tag === "ResponseReceived", "its response is reported")
+      assert.strictEqual(response.response.status, 204)
+      assert.strictEqual(response.response.headers["access-control-allow-origin"], origin)
+      assert.strictEqual(response.response.headers["access-control-allow-headers"], "x-probe")
+      assert.deepStrictEqual(hopTags(facts, request.hop), ["RequestSent", "ResponseReceived", "RequestFinished"])
+      assert.strictEqual(state.earlyHeaders.size, 0, "earlyHeaders is drained")
+      assert.strictEqual(state.awaitingInitiator.size, 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("publishes a preflight's response and finish when they arrive after its fetch completes", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target, received: 0 }
+      // Chromium can report the preflight's requestWillBeSent and ExtraInfo early, finish the fetch, and only
+      // deliver the preflight's responseReceived and loadingFinished afterward.
+      handlers.apply("Network.requestWillBeSent", fetch, event)
+      handlers.apply("Network.requestWillBeSent", preflight, event)
+      handlers.apply(
+        "Network.requestWillBeSentExtraInfo",
+        { ...sentAs({ "Access-Control-Request-Headers": "x-probe" }), requestId: "P1" },
+        event
+      )
+      handlers.apply(
+        "Network.responseReceivedExtraInfo",
+        { ...received(204, preflightReceivedHeaders), requestId: "P1" },
+        event
+      )
+      handlers.apply("Network.requestWillBeSentExtraInfo", sentAs({ "x-probe": "1" }), event)
+      handlers.apply("Network.responseReceivedExtraInfo", received(200, { "Content-Type": "application/json" }), event)
+      handlers.apply("Network.responseReceived", fetchAnswered, event)
+      handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 1, encodedDataLength: 2 }, event)
+      yield* state.buffer.flush
+      const fetchEntry = state.requests.get(State.requestKey(target, "R1"))
+      assert.isDefined(fetchEntry)
+      assert.deepStrictEqual(hopTags(facts, fetchEntry.hop), ["RequestSent", "ResponseReceived", "RequestFinished"])
+      const [request] = preflightSent(facts)
+      assert.isDefined(request, "the preflight request is already attributed")
+      assert.deepStrictEqual(request.initiator, {
+        _tag: "Document",
+        navigable: page.id,
+        navigation: Option.none()
+      })
+      assert.deepStrictEqual(request.cause, Option.some<Request.Cause>({ _tag: "Preflight" }))
+      assert.isUndefined(
+        facts.find((fact) => fact._tag === "ResponseReceived" && fact.response.hop === request.hop),
+        "the preflight response has not arrived yet"
+      )
+
+      handlers.apply("Network.responseReceived", answered, event)
+      handlers.apply("Network.loadingFinished", { requestId: "P1", timestamp: 2, encodedDataLength: 0 }, event)
+      yield* state.buffer.flush
+      const response = facts.find((fact) => fact._tag === "ResponseReceived" && fact.response.hop === request.hop)
+      assert(response !== undefined && response._tag === "ResponseReceived", "its late response is reported")
+      assert.strictEqual(response.response.status, 204)
+      assert.strictEqual(response.response.headers["access-control-allow-origin"], origin)
+      assert.strictEqual(response.response.headers["access-control-allow-headers"], "x-probe")
+      assert.deepStrictEqual(hopTags(facts, request.hop), ["RequestSent", "ResponseReceived", "RequestFinished"])
+      assert.strictEqual(state.earlyHeaders.size, 0)
+      assert.strictEqual(state.awaitingInitiator.size, 0)
     }).pipe(Effect.scoped))
 })
 
@@ -947,7 +2242,7 @@ describe("CdpAdapter routed response source", () => {
         const target: State.TargetEntry = end === "session" ? { ...original, kind: "worker" } : original
         state.targets.set(session, target)
         const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-        const event = { state, target }
+        const event = { state, target, received: 0 }
         handlers.apply("Fetch.requestPaused", {
           requestId: "F1",
           networkId: "R1",
@@ -983,7 +2278,7 @@ describe("CdpAdapter routed response source", () => {
       Effect.gen(function*() {
         const { facts, state, target } = yield* withPage()
         const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-        const event = { state, target }
+        const event = { state, target, received: 0 }
         // The first hop matches no intercept pattern, so Fetch never pauses it; the next hop's pause comes before
         // Network announces that hop.
         handlers.apply("Network.requestWillBeSent", sent(`${origin}/redirect`), event)
@@ -1020,7 +2315,7 @@ describe("CdpAdapter routed response source", () => {
             Effect.gen(function*() {
               const { facts, state, target } = yield* withPage()
               const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-              const event = { state, target }
+              const event = { state, target, received: 0 }
               const url = `${origin}/${repeated ? "redirect" : "landed"}`
               const redirect = () =>
                 handlers.apply(
@@ -1065,7 +2360,7 @@ describe("CdpAdapter routed response source", () => {
       Effect.gen(function*() {
         const { facts, state, target } = yield* withPage()
         const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-        const event = { state, target }
+        const event = { state, target, received: 0 }
         // The first hop was never paused, so no Fetch id is known for it; Chromium names the request this hop
         // redirected from even so (comment #35's probe), which only a later hop has.
         handlers.apply("Network.requestWillBeSent", sent(`${origin}/redirect`), event)
@@ -1099,7 +2394,7 @@ describe("CdpAdapter routed response source", () => {
     Effect.gen(function*() {
       const { facts, state, target } = yield* withPage()
       const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-      const event = { state, target }
+      const event = { state, target, received: 0 }
       handlers.apply("Network.requestWillBeSent", sent(`${origin}/original`), event)
       handlers.apply("Fetch.requestPaused", {
         requestId: "F1",
@@ -1139,7 +2434,7 @@ describe("CdpAdapter routed response source", () => {
           const { facts, state, target: original, page } = yield* withPage()
           const target = first === "unwanted" ? { ...original, page } : original
           const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-          const event = { state, target }
+          const event = { state, target, received: 0 }
           if (first === "after") handlers.apply("Network.requestWillBeSent", sent(`${origin}/redirect`), event)
           const pause = (requestId: string, redirectedRequestId?: string) =>
             handlers.apply("Fetch.requestPaused", {
@@ -1190,7 +2485,7 @@ describe("CdpAdapter routed response source", () => {
     Effect.gen(function*() {
       const { facts, state, target } = yield* withPage()
       const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-      const event = { state, target }
+      const event = { state, target, received: 0 }
       const request = sent(`${origin}/redirect`)
       handlers.apply("Network.requestWillBeSent", request, event)
       handlers.apply("Fetch.requestPaused", {
@@ -1233,7 +2528,7 @@ describe("CdpAdapter routed response source", () => {
       Effect.gen(function*() {
         const { facts, state, target } = yield* withPage()
         const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-        const event = { state, target }
+        const event = { state, target, received: 0 }
         const request = sent(`${origin}/landed`)
         // The helper's target has no page attached, so the real pause handler accepts the interception
         // without requiring a declaration registry entry.
@@ -1275,7 +2570,7 @@ describe("CdpAdapter routed response source", () => {
         )
         handlers.apply("Network.responseReceived", landedAs({ hasExtraInfo: false, fromDiskCache: false }), event)
         yield* state.buffer.flush
-        const last = facts.filter((fact) => fact._tag === "ResponseReceived").at(-1)!
+        const last = facts.findLast((fact) => fact._tag === "ResponseReceived")!
         assert.strictEqual(last.response.servedBy, "network")
       }))
   }
@@ -1686,7 +2981,7 @@ describe("CDP restoration cleanup", () => {
         guid: "G1",
         url: "https://example.test/file",
         suggestedFilename: "file"
-      }, { state, target })
+      }, { state, target, received: 0 })
       yield* state.buffer.flush
       sent.length = 0
       yield* Contexts.removeUserContext(state, context.id)
@@ -1699,7 +2994,7 @@ describe("CDP restoration cleanup", () => {
         totalBytes: 15,
         receivedBytes: 15,
         state: "canceled"
-      }, { state, target })
+      }, { state, target, received: 0 })
       yield* state.buffer.flush
       yield* state.buffer.waitFor(() => state.contexts.has(context.id) ? undefined : true)
       const tags = facts.map((fact) => fact._tag)
@@ -1829,9 +3124,32 @@ describe("CDP restoration cleanup", () => {
         guid: "late",
         url: "https://example.test/file",
         suggestedFilename: "file"
-      }, { state, target })
+      }, { state, target, received: 0 })
       yield* state.buffer.flush
       assert.strictEqual(state.downloads.get("late")?.context, context, "retirement still needs download attribution")
+    })))
+
+  it.effect("leaves a new context's download behavior to the declaration that follows its creation", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const sent: Array<string> = []
+      const mock = {
+        ...session,
+        send: (command: { readonly method: string }) =>
+          Effect.sync(() => {
+            sent.push(command.method)
+            return command.method === "Target.createBrowserContext" ? { browserContextId: "created" } : {}
+          })
+      } as unknown as ProtocolClient.Session
+      const { state } = yield* withPage(mock)
+      sent.length = 0
+      yield* Contexts.createUserContext(state, {
+        proxy: Option.none(),
+        acceptInsecureCerts: false,
+        downloadsDeclared: true
+      })
+      assert.deepStrictEqual(sent, ["Target.createBrowserContext"])
+      yield* Contexts.createUserContext(state, { proxy: Option.none(), acceptInsecureCerts: false })
+      assert.deepStrictEqual(sent.slice(1), ["Target.createBrowserContext", "Browser.setDownloadBehavior"])
     })))
 
   it.effect("attributes a retired frame's download in a context created after browser-wide Allow", () =>
@@ -1866,7 +3184,7 @@ describe("CDP restoration cleanup", () => {
         guid: "later-download",
         url: "https://example.test/file",
         suggestedFilename: "file"
-      }, { state, target })
+      }, { state, target, received: 0 })
       yield* state.buffer.flush
       assert.strictEqual(state.downloads.get("later-download")?.context, context)
     })))
@@ -1933,7 +3251,7 @@ describe("CDP restoration cleanup", () => {
           guid: "G1",
           url: "https://example.test/file",
           suggestedFilename: "file"
-        }, { state, target })
+        }, { state, target, received: 0 })
         yield* state.buffer.flush
         sent.length = 0
         yield* Contexts.removeUserContext(state, context.id)
@@ -1946,7 +3264,7 @@ describe("CDP restoration cleanup", () => {
           totalBytes: 15,
           receivedBytes: 15,
           state: "canceled"
-        }, { state, target })
+        }, { state, target, received: 0 })
         yield* state.buffer.flush
         yield* state.buffer.waitFor(() => state.contexts.has(context.id) ? undefined : true)
         const tags = facts.map((fact) => fact._tag)
@@ -1971,7 +3289,7 @@ describe("CDP restoration cleanup", () => {
             })
           )
           : Effect.sync(() => {
-            if (command.method === "Fetch.enable" || command.method === "Page.setInterceptFileChooserDialog") {
+            if (command.method === "Fetch.disable" || command.method === "Page.setInterceptFileChooserDialog") {
               sent.push(command.method)
             }
             return {}
@@ -2009,7 +3327,7 @@ describe("CDP restoration cleanup", () => {
           yield* Scope.close(lifetime, Exit.void)
           assert.deepStrictEqual(
             sent.sort(),
-            skipped ? [] : ["Fetch.enable", "Page.setInterceptFileChooserDialog"]
+            skipped ? [] : ["Fetch.disable", "Page.setInterceptFileChooserDialog"]
           )
         }))
     )
@@ -2029,10 +3347,10 @@ describe("CDP restoration cleanup", () => {
       const exit = yield* Effect.exit(Contexts.removeUserContext(state, context.id))
       assert.isTrue(Exit.isFailure(exit))
       assert.notStrictEqual(target.intercepts, staleKey, "interception was applied again")
-      assert.deepStrictEqual(sent.sort(), ["Fetch.enable", "Page.setInterceptFileChooserDialog"])
+      assert.deepStrictEqual(sent.sort(), ["Fetch.disable", "Page.setInterceptFileChooserDialog"])
     })))
 
-  for (const rejected of ["Browser.setDownloadBehavior", "Fetch.enable"]) {
+  for (const rejected of ["Browser.setDownloadBehavior", "Fetch.disable"]) {
     it.effect(`restores independent declarations after refused disposal even when ${rejected} rejects`, () =>
       Effect.scoped(Effect.gen(function*() {
         const sent: Array<string> = []
@@ -2068,7 +3386,7 @@ describe("CDP restoration cleanup", () => {
         assert.isTrue(Exit.isFailure(exit))
         assert.include(sent, "Page.setInterceptFileChooserDialog", "file chooser retraction is independent")
         if (rejected === "Browser.setDownloadBehavior") {
-          assert.include(sent, "Fetch.enable", "interception retraction is independent of downloads")
+          assert.include(sent, "Fetch.disable", "interception retraction is independent of downloads")
         }
       })))
   }
@@ -2241,6 +3559,43 @@ describe("CDP cache confirmation", () => {
         yield* Fiber.join(first)
         yield* Fiber.join(second)
       }).pipe(Effect.ensuring(Deferred.succeed(reply, undefined)))
+    }))
+
+  // The browser may take in a committed document after it answered `Fetch.enable`: that document kept the loaders its
+  // commit carried, so the declaration enables again, until no document came in between
+  it.effect("enables interception again while the browser takes in a document after the reply", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      let received = 0
+      let commits = 2
+      const mock: ProtocolClient.Session = {
+        ...session,
+        start: () => Effect.succeed(Effect.void),
+        sendSequenced: (command: { readonly method: string }) =>
+          Effect.sync(() => {
+            sent.push(command.method)
+            received += 2
+            if (command.method === "Runtime.evaluate" && commits-- > 0) {
+              state.targets.get(mock)!.policyUpdated = received - 1
+            }
+            return { result: {}, received }
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page, target } = yield* withPage(mock)
+      state.targets.set(mock, { ...target, page })
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: ["*"],
+        phases: ["request"]
+      })
+      assert.deepStrictEqual(sent, [
+        "Fetch.enable",
+        "Runtime.evaluate",
+        "Fetch.enable",
+        "Runtime.evaluate",
+        "Fetch.enable",
+        "Runtime.evaluate"
+      ])
     }))
 })
 
@@ -2580,7 +3935,7 @@ it.effect("provides automatic credentials to a challenge that comes before the r
       frameId: "T1",
       resourceType: "Fetch",
       request: sent(`${origin}/auth`).request
-    }, { state, target })
+    }, { state, target, received: 0 })
     const challenge = (requestId: string) =>
       handlers.apply("Fetch.authRequired", {
         requestId,
@@ -2588,7 +3943,7 @@ it.effect("provides automatic credentials to a challenge that comes before the r
         resourceType: "Fetch",
         request: sent(`${origin}/${requestId === "F2" ? "redirected-auth" : "auth"}`).request,
         authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
-      }, { state, target })
+      }, { state, target, received: 0 })
     const decision = { _tag: "ProvideCredentials", username: "user", password: "secret", once: true } as const
     const answer = Effect.fnUntraced(function*(requestId = "F1") {
       challenge(requestId)
@@ -2596,7 +3951,7 @@ it.effect("provides automatic credentials to a challenge that comes before the r
         entry._tag === "PausedRequest" && entry.phase === "auth"
       )!
       yield* Obligations.resolve(state, obligation.id, decision)
-      return calls.filter((command) => command.method === "Fetch.continueWithAuth").at(-1)
+      return calls.findLast((command) => command.method === "Fetch.continueWithAuth")
     })
     assert.deepStrictEqual(yield* answer(), {
       method: "Fetch.continueWithAuth",
@@ -2605,7 +3960,7 @@ it.effect("provides automatic credentials to a challenge that comes before the r
         authChallengeResponse: { response: "ProvideCredentials", username: "user", password: Redacted.make("secret") }
       }
     }, "the first challenge gets the credentials though its Network event hasn't come")
-    handlers.apply("Network.requestWillBeSent", sent(`${origin}/auth`), { state, target })
+    handlers.apply("Network.requestWillBeSent", sent(`${origin}/auth`), { state, target, received: 0 })
     assert.deepStrictEqual(yield* answer(), {
       method: "Fetch.continueWithAuth",
       params: { requestId: "F1", authChallengeResponse: { response: "CancelAuth" } }
@@ -2618,7 +3973,7 @@ it.effect("provides automatic credentials to a challenge that comes before the r
       frameId: "T1",
       resourceType: "Fetch",
       request: sent(`${origin}/redirected-auth`).request
-    }, { state, target })
+    }, { state, target, received: 0 })
     assert.deepStrictEqual(yield* answer("F2"), {
       method: "Fetch.continueWithAuth",
       params: { requestId: "F2", authChallengeResponse: { response: "CancelAuth" } }
@@ -2630,13 +3985,13 @@ it.effect("provides automatic credentials to a challenge that comes before the r
         location: `${origin}/redirected-auth`,
         hasExtraInfo: false
       }),
-      { state, target }
+      { state, target, received: 0 }
     )
     assert.deepStrictEqual(yield* answer("F2"), {
       method: "Fetch.continueWithAuth",
       params: { requestId: "F2", authChallengeResponse: { response: "CancelAuth" } }
     }, "the redirect's Network event preserves the chain's attempt")
-    handlers.apply("Network.loadingFinished", { requestId: "R1", encodedDataLength: 0 }, { state, target })
+    handlers.apply("Network.loadingFinished", { requestId: "R1", encodedDataLength: 0 }, { state, target, received: 0 })
     assert.isFalse(state.credentialsAttempted.get(State.credentialsScope(target))?.has("R1") ?? false)
     yield* state.buffer.flush
   }))
@@ -2661,21 +4016,21 @@ it.effect("correlates parent-page Fetch authentication with its worker's Network
       session: { ...mock, key: "worker" as Protocol.SessionKey }
     }
     const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-    handlers.apply("Network.requestWillBeSent", sent(`${origin}/auth`), { state, target: worker })
+    handlers.apply("Network.requestWillBeSent", sent(`${origin}/auth`), { state, target: worker, received: 0 })
     handlers.apply("Fetch.requestPaused", {
       requestId: "F1",
       networkId: "R1",
       frameId: "T1",
       resourceType: "Fetch",
       request: sent(`${origin}/auth`).request
-    }, { state, target: parent })
+    }, { state, target: parent, received: 0 })
     handlers.apply("Fetch.authRequired", {
       requestId: "F1",
       frameId: "T1",
       resourceType: "Fetch",
       request: sent(`${origin}/auth`).request,
       authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
-    }, { state, target: parent })
+    }, { state, target: parent, received: 0 })
     const obligation = [...state.obligations.values()].find((entry) =>
       entry._tag === "PausedRequest" && entry.phase === "auth"
     )!
@@ -2685,7 +4040,7 @@ it.effect("correlates parent-page Fetch authentication with its worker's Network
       password: "secret",
       once: true
     })
-    assert.deepStrictEqual(calls.filter((command) => command.method === "Fetch.continueWithAuth").at(-1), {
+    assert.deepStrictEqual(calls.findLast((command) => command.method === "Fetch.continueWithAuth"), {
       method: "Fetch.continueWithAuth",
       params: {
         requestId: "F1",
@@ -2725,7 +4080,7 @@ it.effect("provides automatic credentials to a parent-page challenge before its 
       frameId: "T1",
       resourceType: "Fetch",
       request: sent(`${origin}/auth`).request
-    }, { state, target: parent })
+    }, { state, target: parent, received: 0 })
     const decision = { _tag: "ProvideCredentials", username: "user", password: "secret", once: true } as const
     const answer = Effect.fnUntraced(function*() {
       handlers.apply("Fetch.authRequired", {
@@ -2734,12 +4089,12 @@ it.effect("provides automatic credentials to a parent-page challenge before its 
         resourceType: "Fetch",
         request: sent(`${origin}/auth`).request,
         authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
-      }, { state, target: parent })
+      }, { state, target: parent, received: 0 })
       const obligation = [...state.obligations.values()].find((entry) =>
         entry._tag === "PausedRequest" && entry.phase === "auth"
       )!
       yield* Obligations.resolve(state, obligation.id, decision)
-      return calls.filter((command) => command.method === "Fetch.continueWithAuth").at(-1)
+      return calls.findLast((command) => command.method === "Fetch.continueWithAuth")
     })
     assert.deepStrictEqual(yield* answer(), {
       method: "Fetch.continueWithAuth",
@@ -2748,7 +4103,7 @@ it.effect("provides automatic credentials to a parent-page challenge before its 
         authChallengeResponse: { response: "ProvideCredentials", username: "user", password: Redacted.make("secret") }
       }
     }, "the first challenge gets the credentials though the worker's Network event hasn't come")
-    handlers.apply("Network.requestWillBeSent", sent(`${origin}/auth`), { state, target: worker })
+    handlers.apply("Network.requestWillBeSent", sent(`${origin}/auth`), { state, target: worker, received: 0 })
     assert.deepStrictEqual(yield* answer(), {
       method: "Fetch.continueWithAuth",
       params: { requestId: "F1", authChallengeResponse: { response: "CancelAuth" } }
@@ -2785,7 +4140,7 @@ it.effect("releases a worker credential attempt when its target ends while the p
       frameId: "T1",
       resourceType: "Fetch",
       request: sent(`${origin}/auth`).request
-    }, { state, target: parent })
+    }, { state, target: parent, received: 0 })
     const decision = { _tag: "ProvideCredentials", username: "user", password: "secret", once: true } as const
     const answer = Effect.fnUntraced(function*() {
       handlers.apply("Fetch.authRequired", {
@@ -2794,12 +4149,12 @@ it.effect("releases a worker credential attempt when its target ends while the p
         resourceType: "Fetch",
         request: sent(`${origin}/auth`).request,
         authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
-      }, { state, target: parent })
+      }, { state, target: parent, received: 0 })
       const obligation = [...state.obligations.values()].find((entry) =>
         entry._tag === "PausedRequest" && entry.phase === "auth"
       )!
       yield* Obligations.resolve(state, obligation.id, decision)
-      return calls.filter((command) => command.method === "Fetch.continueWithAuth").at(-1)
+      return calls.findLast((command) => command.method === "Fetch.continueWithAuth")
     })
     assert.deepStrictEqual(yield* answer(), {
       method: "Fetch.continueWithAuth",
@@ -2808,7 +4163,7 @@ it.effect("releases a worker credential attempt when its target ends while the p
         authChallengeResponse: { response: "ProvideCredentials", username: "user", password: Redacted.make("secret") }
       }
     }, "the first challenge gets the credentials though the worker's Network event hasn't come")
-    handlers.apply("Network.requestWillBeSent", sent(`${origin}/auth`), { state, target: worker })
+    handlers.apply("Network.requestWillBeSent", sent(`${origin}/auth`), { state, target: worker, received: 0 })
     assert.deepStrictEqual(yield* answer(), {
       method: "Fetch.continueWithAuth",
       params: { requestId: "F1", authChallengeResponse: { response: "CancelAuth" } }
@@ -2869,7 +4224,7 @@ describe("CDP proxy and website challenge separation", () => {
           resourceType: coverage === "document policy" ? "Document" : "Fetch",
           request: sent(`${origin}/auth`).request,
           authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
-        }, { state, target })
+        }, { state, target, received: 0 })
         assert.strictEqual(state.obligations.size, coverage === "none" ? 0 : 1)
         yield* state.buffer.flush
         if (coverage === "none") {
@@ -2903,18 +4258,19 @@ for (const terminal of ["Network.loadingFinished", "Network.loadingFailed"]) {
         frameId: "T1",
         resourceType: "Fetch",
         request
-      }, { state, target: worker })
+      }, { state, target: worker, received: 0 })
       handlers.apply("Fetch.authRequired", {
         requestId: "F1",
         frameId: "T1",
         resourceType: "Fetch",
         request,
         authChallenge: { source: "Proxy", origin: "http://proxy.test:8080", scheme: "basic", realm: "proxy" }
-      }, { state, target: worker })
+      }, { state, target: worker, received: 0 })
       assert.strictEqual(worker.proxyAuth?.size, 1)
       handlers.apply(terminal, { requestId: "R1", encodedDataLength: 0, errorText: "canceled" }, {
         state,
-        target: worker
+        target: worker,
+        received: 0
       })
       assert.strictEqual(worker.proxyAuth?.size, 0)
       yield* state.buffer.flush
@@ -3166,7 +4522,7 @@ describe("CdpAdapter evaluation in a context destroyed by a frame swap", () => {
             received: () => mock,
             released: () => {},
             end: () => {},
-            lost: () => false
+            lost: () => undefined
           })
           const ingest = ingestion.track(mock, false, 0)
           const at = yield* BrowserClock.after(100)
@@ -3725,7 +5081,7 @@ describe("CDP request body identity", () => {
         maxBytes: 100
       }, state.ids.registration())
       const handlers = Network.register(Kit.handlers<State.Event>())
-      const event = { state, target }
+      const event = { state, target, received: 0 }
       const params = sent(`${origin}/send`)
       handlers.apply("Network.requestWillBeSent", {
         ...params,
@@ -3736,6 +5092,7 @@ describe("CDP request body identity", () => {
         hop: entry.hop,
         method: "POST",
         url: `${origin}/send` as Request.NetworkRequest["url"],
+        headerFields: [],
         headers: Headers.empty,
         resourceType: "fetch",
         cause: Option.none(),
@@ -3769,12 +5126,13 @@ describe("CDP request body fallback completeness", () => {
       handlers.apply("Network.requestWillBeSent", {
         ...params,
         request: { ...params.request, method: "POST", hasPostData: true }
-      }, { state, target })
+      }, { state, target, received: 0 })
       const entry = [...state.requests.values()][0]!
       const snapshot = new Request.NetworkRequest({
         hop: entry.hop,
         method: "POST",
         url: `${origin}/send` as Request.NetworkRequest["url"],
+        headerFields: [],
         headers: Headers.empty,
         resourceType: "fetch",
         cause: Option.none(),
@@ -3795,7 +5153,7 @@ describe("CDP request timing opt-in dispatch", () => {
       Effect.gen(function*() {
         const { state, target, page, facts } = yield* withPage(session, enabled)
         const context = page.context
-        const event = { state, target }
+        const event = { state, target, received: 0 }
         const handlers = Network.register(Kit.handlers<State.Event>())
         handlers.apply(
           "Network.requestWillBeSent",
@@ -3835,7 +5193,7 @@ it.effect("bounds active native baselines and clears them when their frame close
         requestId: `timing-${i}`,
         timestamp: 10 + i,
         wallTime: 1000 + i
-      }, { state, target })
+      }, { state, target, received: 0 })
     }
     const store = page.context.requestTiming!
     assert.strictEqual(store.size, 1000)
@@ -3986,7 +5344,7 @@ describe("CDP request sizes opt-in", () => {
         const { state, target, page, facts } = yield* withPage(session, false, enabled)
         Object.assign(target, { page })
         const handlers = Network.register(Kit.handlers<State.Event>())
-        const event = { state, target }
+        const event = { state, target, received: 0 }
         handlers.apply("Network.requestWillBeSent", sent(`${origin}/landed`), event)
         assert.strictEqual(page.context.requestSizes?.size ?? 0, enabled ? 1 : 0)
         handlers.apply("Network.responseReceived", { ...landed, hasExtraInfo: false }, event)
@@ -4007,6 +5365,35 @@ describe("CDP request sizes opt-in", () => {
         assert.strictEqual(page.context.requestSizes?.size ?? 0, 0)
       }).pipe(Effect.scoped))
   }
+  for (const status of [200, 304]) {
+    it.effect(`counts a load that finishes before its response's ExtraInfo once that says it is the network's (${status})`, () =>
+      Effect.gen(function*() {
+        const { state, target, page, facts } = yield* withPage(session, false, true)
+        Object.assign(target, { page })
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const event = { state, target, received: 0 }
+        handlers.apply("Network.requestWillBeSent", sent(`${origin}/landed`), event)
+        handlers.apply("Network.responseReceived", { ...landed, hasExtraInfo: true }, event)
+        handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 11, encodedDataLength: 281 }, event)
+        yield* state.buffer.flush
+        assert.isFalse(facts.some((fact) => fact._tag === "HopSizes" || fact._tag === "RequestFinished"))
+        handlers.apply("Network.requestWillBeSentExtraInfo", sentAs({}), event)
+        handlers.apply("Network.responseReceivedExtraInfo", received(status, {}), event)
+        yield* state.buffer.flush
+        const observed = facts.flatMap((fact) => fact._tag === "HopSizes" ? [fact.sizes] : [])
+        const finished = facts.flatMap((fact) => fact._tag === "RequestFinished" ? [fact] : [])
+        assert.strictEqual(finished.length, 1)
+        if (status === 200) {
+          assert.strictEqual(observed.length, 1)
+          assert.deepStrictEqual(observed[0]!.responseTransferSize, Option.some(281))
+          assert.deepStrictEqual(finished[0]!.transferBytes, Option.some(281))
+        } else {
+          assert.strictEqual(observed.length, 0)
+          assert.deepStrictEqual(finished[0]!.transferBytes, Option.none())
+        }
+      }).pipe(Effect.scoped))
+  }
+
   it.effect("invalidates decoded counts on session loss while preserving other sessions", () =>
     Effect.gen(function*() {
       const { state, target, page, facts } = yield* withPage(session, false, true)
@@ -4027,7 +5414,7 @@ describe("CDP request sizes opt-in", () => {
       state.targets.set(siblingSession, sibling)
       const handlers = Network.register(Kit.handlers<State.Event>())
       for (const [owner, frameId] of [[target, "T1"], [sibling, "F2"]] as const) {
-        const event = { state, target: owner }
+        const event = { state, target: owner, received: 0 }
         handlers.apply("Network.requestWillBeSent", { ...sent(`${origin}/landed`), frameId }, event)
         handlers.apply("Network.responseReceived", { ...landed, frameId, hasExtraInfo: false }, event)
         handlers.apply("Network.dataReceived", {
@@ -4040,7 +5427,7 @@ describe("CDP request sizes opt-in", () => {
       // Both queue overflow and fold schema-decode failure enter this adapter loss hook.
       Targets.lost(state, session)
       for (const owner of [sibling, target]) {
-        const event = { state, target: owner }
+        const event = { state, target: owner, received: 0 }
         handlers.apply("Network.dataReceived", {
           requestId: "R1",
           timestamp: 2,
@@ -4074,7 +5461,7 @@ describe("CDP request sizes opt-in", () => {
       yield* Contexts.removeUserContext(state, context.id)
       assert.isTrue(context.disposed)
       const handlers = Network.register(Kit.handlers<State.Event>())
-      const event = { state, target }
+      const event = { state, target, received: 0 }
       handlers.apply("Network.requestWillBeSent", sent(`${origin}/landed`), event)
       const collectorsAfterRequest = context.requestSizes!.size
       handlers.apply("Network.responseReceived", { ...landed, hasExtraInfo: false }, event)
@@ -4099,7 +5486,8 @@ describe("CDP request sizes opt-in", () => {
       for (let i = 0; i <= 1000; i++) {
         handlers.apply("Network.requestWillBeSent", { ...sent(`${origin}/landed`), requestId: `size-${i}` }, {
           state,
-          target
+          target,
+          received: 0
         })
       }
       assert.strictEqual(page.context.requestSizes!.size, 1000)
@@ -4114,7 +5502,7 @@ for (const boundary of ["cache", "304", "late headers", "failure", "invalid chun
       const { state, target, page, facts } = yield* withPage(session, false, true)
       Object.assign(target, { page })
       const handlers = Network.register(Kit.handlers<State.Event>())
-      const event = { state, target }
+      const event = { state, target, received: 0 }
       handlers.apply("Network.requestWillBeSent", sent(`${origin}/landed`), event)
       handlers.apply(
         "Network.responseReceived",
@@ -4253,13 +5641,13 @@ it.effect("falls back for malformed network and paused request URLs", () =>
   Effect.gen(function*() {
     const { state, target, facts } = yield* withPage()
     const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-    handlers.apply("Network.requestWillBeSent", sent("not a URL"), { state, target })
+    handlers.apply("Network.requestWillBeSent", sent("not a URL"), { state, target, received: 0 })
     // An unattributed worker pause is surfaced without a page route registration.
     handlers.apply("Fetch.requestPaused", {
       requestId: "malformed",
       resourceType: "Fetch",
       request: sent("also not a URL").request
-    }, { state, target: { ...target, page: undefined, kind: "worker" } })
+    }, { state, target: { ...target, page: undefined, kind: "worker" }, received: 0 })
     yield* state.buffer.flush
     const request = facts.find((fact) => fact._tag === "RequestSent")
     assert.isDefined(request)
@@ -4277,6 +5665,7 @@ describe("CDP popup opener reservations", () => {
     const sessions = new Map<string, ProtocolClient.Session>()
     const localControl: ProtocolClient.FoldControl = {
       ...control,
+      settled: () => Effect.void,
       session: (key) => sessions.get(key),
       received: (key) => sessions.get(key)
     }
@@ -4301,7 +5690,7 @@ describe("CDP popup opener reservations", () => {
         sessionId: id,
         waitingForDebugger: false,
         targetInfo: { targetId: id, type: "page", title: "", url: "about:blank", attached: true, openerId }
-      }, { state, target: undefined })
+      }, { state, target: undefined, received: 0 })
       return state.targetsById.get(id)!.page!
     }
     return { state, handlers, attach, facts }
@@ -4337,7 +5726,8 @@ describe("CDP popup opener reservations", () => {
           } else {
             handlers.apply("Target.targetCrashed", { targetId: page.targetId, status: "crashed", errorCode: 1 }, {
               state,
-              target: undefined
+              target: undefined,
+              received: 0
             })
           }
         }
@@ -4361,6 +5751,173 @@ describe("CDP carried header lifetime", () => {
     }))
 })
 
+describe("CDP document handover authentication lifetime", () => {
+  it.effect("releases the parent's proxy record when the handed-over request finishes", () =>
+    Effect.gen(function*() {
+      const { state, page, target } = yield* withPage()
+      const frame = Tree.newFrame({
+        frameId: "F1",
+        id: state.ids.navigable(),
+        page,
+        parent: state.frames.get("T1")!,
+        owner: target
+      })
+      state.frames.set("F1", frame)
+      state.navigables.set(frame.id, frame)
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      handlers.apply("Network.requestWillBeSent", {
+        ...sent("http://localhost/child"),
+        type: "Document",
+        frameId: "F1"
+      }, { state, target, received: 0 })
+      target.proxyAuth = new Map([["fetch-id", { networkId: "R1", attempted: true }]])
+      const child: State.TargetEntry = {
+        ...target,
+        kind: "iframe",
+        targetId: "F1",
+        frame,
+        page,
+        session: { ...session, key: "child" } as ProtocolClient.Session,
+        proxyAuth: undefined
+      }
+      frame.owner = child
+      Network.handOver(state, frame)
+      handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 1, encodedDataLength: 10 }, {
+        state,
+        target: child,
+        received: 0
+      })
+      assert.strictEqual(target.proxyAuth.size, 0)
+    }))
+})
+
+describe("CDP document stream commit waits", () => {
+  const setup = Effect.fnUntraced(function*(child: boolean, crossSite = false) {
+    const commands: Array<string> = []
+    const wire = {
+      ...session,
+      send: (command: { method: string }) => {
+        commands.push(command.method)
+        return Effect.succeed(
+          command.method === "Network.getResponseBody"
+            ? { body: "body", base64Encoded: false }
+            : { bufferedData: btoa("body") }
+        )
+      }
+    } as unknown as ProtocolClient.Session
+    const { state, page, target } = yield* withPage(wire)
+    const frame = child
+      ? Tree.newFrame({
+        frameId: "F1",
+        id: state.ids.navigable(),
+        page,
+        parent: state.frames.get("T1")!,
+        owner: target
+      })
+      : state.frames.get("T1")!
+    state.frames.set(frame.frameId, frame)
+    state.navigables.set(frame.id, frame)
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    handlers.apply("Network.requestWillBeSent", {
+      ...sent(`${crossSite ? "http://localhost:8000" : origin}/document`),
+      type: "Document",
+      loaderId: "R1",
+      frameId: frame.frameId
+    }, { state, target, received: 0 })
+    const entry = [...state.requests.values()][0]!
+    const reading = yield* Network.responseBodyChunks(state, entry.hop).pipe(Stream.runHead, Effect.forkChild)
+    yield* TestClock.adjust("0 millis")
+    return { state, page, target, frame, handlers, reading, commands }
+  })
+
+  it.effect("does not wait for a commit for a page document", () =>
+    Effect.gen(function*() {
+      const { state, commands, reading } = yield* setup(false)
+      assert.deepStrictEqual(commands, ["Network.streamResourceContent"])
+      assert.strictEqual(state.commits.size, 0)
+      assert.isDefined(reading.pollUnsafe())
+    }))
+
+  // Whether a subframe's document request moves to another session is known only once it commits
+  it.effect("waits for the commit of a same-process iframe document", () =>
+    Effect.gen(function*() {
+      const { state, commands, reading } = yield* setup(true)
+      assert.deepStrictEqual(commands, [])
+      assert.strictEqual(state.commits.size, 1)
+      assert.isUndefined(reading.pollUnsafe())
+    }))
+
+  for (const terminal of ["aborted", "failure", "finished"] as const) {
+    it.effect(`ends a document commit wait on ${terminal}`, () =>
+      Effect.gen(function*() {
+        const { state, target, handlers, reading } = yield* setup(true, true)
+        assert.strictEqual(state.commits.size, 1)
+        if (terminal === "finished") {
+          handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 1, encodedDataLength: 4 }, {
+            state,
+            target,
+            received: 0
+          })
+        } else {
+          handlers.apply("Network.loadingFailed", {
+            requestId: "R1",
+            timestamp: 1,
+            type: "Document",
+            canceled: terminal !== "failure",
+            errorText: terminal === "failure" ? "net::ERR_CONNECTION_RESET" : "net::ERR_ABORTED"
+          }, { state, target, received: 0 })
+        }
+        yield* TestClock.adjust("0 millis")
+        assert.isDefined(reading.pollUnsafe())
+        assert.strictEqual(state.commits.size, 0)
+      }))
+  }
+
+  it.effect("ends a stream when removal aborts on the parent before the iframe target detaches", () =>
+    Effect.gen(function*() {
+      const { state, page, target, frame, handlers, reading } = yield* setup(true, true)
+      const child: State.TargetEntry = {
+        ...target,
+        kind: "iframe",
+        targetId: frame.frameId,
+        frame,
+        page,
+        session: { ...session, key: "iframe" } as ProtocolClient.Session
+      }
+      state.targets.set(child.session, child)
+      frame.owner = child
+      Network.handOver(state, frame)
+      // Chromium reports the aborted load on the parent before detaching the just-attached iframe target.
+      handlers.apply("Network.loadingFailed", {
+        requestId: "R1",
+        timestamp: 1,
+        type: "Document",
+        errorText: "net::ERR_ABORTED",
+        canceled: true
+      }, { state, target, received: 0 })
+      Targets.ended(state, child.session, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+      Tree.removeFrame(state, frame, new Target.FrameDetached({}), "cdp:Page.frameDetached")
+      yield* TestClock.adjust("0 millis")
+      assert.isDefined(reading.pollUnsafe(), "removing the frame must end the body stream")
+      assert.strictEqual(state.commits.size, 0)
+    }))
+
+  it.effect("releases a canceled reader's commit wait when the request later fails", () =>
+    Effect.gen(function*() {
+      const { state, target, handlers, reading } = yield* setup(true, true)
+      assert.strictEqual(state.commits.size, 1)
+      yield* Fiber.interrupt(reading)
+      handlers.apply("Network.loadingFailed", {
+        requestId: "R1",
+        timestamp: 1,
+        type: "Document",
+        errorText: "net::ERR_ABORTED",
+        canceled: true
+      }, { state, target, received: 0 })
+      assert.strictEqual(state.commits.size, 0)
+    }))
+})
+
 describe("CDP response body chunks", () => {
   for (const durable of [false, true]) {
     it.effect(`orders chunks racing the command reply and releases the listener (durable: ${durable})`, () =>
@@ -4377,7 +5934,7 @@ describe("CDP response body chunks", () => {
         const { state, target, page } = yield* withPage(wire)
         state.bodyStreams.add(page)
         const handlers = Network.register(Kit.handlers<State.Event>())
-        const event = { state, target }
+        const event = { state, target, received: 0 }
         handlers.apply("Network.requestWillBeSent", sent(`${origin}/landed`), event)
         const entry = [...state.requests.values()][0]!
         handlers.apply("Network.dataReceived", { requestId: "R1", dataLength: 5, encodedDataLength: 5 }, event)
@@ -4407,7 +5964,7 @@ describe("CDP response body chunks", () => {
       const { state, target, page } = yield* withPage(wire)
       state.bodyStreams.add(page)
       const handlers = Network.register(Kit.handlers<State.Event>())
-      handlers.apply("Network.requestWillBeSent", sent(`${origin}/landed`), { state, target })
+      handlers.apply("Network.requestWillBeSent", sent(`${origin}/landed`), { state, target, received: 0 })
       const entry = [...state.requests.values()][0]!
       yield* Network.responseBodyChunks(state, entry.hop).pipe(Stream.runHead)
       assert.strictEqual(entry.chunks, undefined)
@@ -4476,7 +6033,7 @@ it.effect("continues another pause while a shared worker script waits for its in
         frameId: "T1",
         resourceType: "Other",
         request: sent(`${origin}/${requestId}`).request
-      }, { state, target })
+      }, { state, target, received: 0 })
     }
     yield* state.buffer.flush
     yield* Deferred.await(otherContinued)
@@ -4513,7 +6070,7 @@ it.effect("does not attribute an extra Other pause received before the Fetch.ena
       frameId: "T1",
       resourceType: "Other",
       request: sent(`${origin}/favicon.ico`).request
-    }, { state, target })
+    }, { state, target, received: 0 })
     yield* state.buffer.flush
     yield* Deferred.succeed(reply, undefined)
     yield* Fiber.join(writing)
@@ -4561,7 +6118,7 @@ it.effect("keeps an extra Other pause unattributed when an earlier interception 
       frameId: "T1",
       resourceType: "Other",
       request: sent(`${origin}/favicon.ico`).request
-    }, { state, target })
+    }, { state, target, received: 0 })
     yield* state.buffer.flush
     yield* Deferred.succeed(secondReply, undefined)
     yield* Fiber.join(second)
@@ -4618,7 +6175,7 @@ it.effect("keeps an extra Other pause unattributed when an earlier interception 
       frameId: "T1",
       resourceType: "Other",
       request: sent(`${origin}/favicon.ico`).request
-    }, { state, target })
+    }, { state, target, received: 0 })
     yield* state.buffer.flush
     yield* Deferred.succeed(secondReply, undefined)
     yield* Fiber.join(second)
@@ -4661,7 +6218,7 @@ it.effect("carries redirected Other headers while an earlier worker-script patte
       frameId: "T1",
       resourceType: "Other",
       request: sent(`${origin}/original`).request
-    }, { state, target })
+    }, { state, target, received: 0 })
     yield* Obligations.resolve(state, [...state.obligations.keys()][0]!, {
       _tag: "Continue",
       overrides: Option.some({ headers: { "x-chain": "1" } })
@@ -4673,7 +6230,7 @@ it.effect("carries redirected Other headers while an earlier worker-script patte
       frameId: "T1",
       resourceType: "Other",
       request: { ...sent(`${origin}/redirect`).request, headers: {} }
-    }, { state, target })
+    }, { state, target, received: 0 })
     yield* state.buffer.flush
     const continued = yield* Deferred.await(redirected)
     yield* Deferred.succeed(firstReply, undefined)
@@ -4721,7 +6278,7 @@ it.effect("registers proxy authentication for an Other pause while an earlier wo
       frameId: "T1",
       resourceType: "Other",
       request: sent(`${origin}/beacon`).request
-    }, { state, target })
+    }, { state, target, received: 0 })
     yield* state.buffer.flush
     assert.deepStrictEqual(target.proxyAuth?.get("beacon"), { networkId: "beacon-network", attempted: false })
     yield* Deferred.succeed(firstReply, undefined)
