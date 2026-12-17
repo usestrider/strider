@@ -378,10 +378,10 @@ export type Source = typeof Source.Type
  *
  * Chromium sends an `Error`'s message and stack as one text, so on Chromium a line of the message that starts with
  * four spaces and `at ` can be lost, in two cases. A message whose own last lines are stack frames, as when it embeds
- * another error's stack, loses them: `console.log(new Error("failed\n    at load (app.js:1:2)"))` reads
+ * another error's stack, can lose them: `console.log(new Error("failed\n    at load (app.js:1:2)"))` reads
  * `Error: failed`. And Chromium and stock WebKit shorten a long `Error` inside a preview around 100 characters, ending
- * it with `…`; when Chromium cuts it partway through a line that starts with four spaces and `at `, that line is lost,
- * as it can't be told from a cut stack frame: `console.log([new Error("boom\n    at " + "x".repeat(200))])` reads
+ * it with `…`; when Chromium cuts it partway through a line that starts with four spaces and `at `, that line can be
+ * lost, as it can't be told from a cut stack frame: `console.log([new Error("boom\n    at " + "x".repeat(200))])` reads
  * `[Error: boom]`.
  *
  * **Example** (How long after navigating a page logged an error)
