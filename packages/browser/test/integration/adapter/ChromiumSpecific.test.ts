@@ -725,6 +725,18 @@ describe("Chromium adapter, CDP only", () => {
                 true
               ],
               [
+                `class E extends Error {}; E.prototype.message = "boom"; function leaf() { const e = new E(); Error.captureStackTrace(e, leaf); throw e } function rec(n) { (n ? rec : leaf)(n - 1) } rec(1)`,
+                "E",
+                "boom",
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "first\\n    at fake\\nlast"; const e = new E(); e.stack = {}; throw e`,
+                "E",
+                "first\n    at fake\nlast",
+                false
+              ],
+              [
                 `class E extends Error {}; E.prototype.message = "boom"; const rec = (n) => n > 0 ? rec(n - 1) : (() => { throw new E() })(); rec(5)`,
                 "E",
                 "boom",
