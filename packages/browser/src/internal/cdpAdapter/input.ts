@@ -35,6 +35,7 @@ import {
   pageOf,
   type PointerTarget,
   realmOf,
+  rendererGone,
   type State,
   type TargetEntry
 } from "./state.ts"
@@ -373,9 +374,9 @@ const pressTarget = (state: State, page: L1Target.NavigableId): PointerTarget | 
   captured(state, state.pressedOn, page)
 
 /**
- * Where a page's held input went, while its session is still attached. A session that ends while it holds the
- * pointer, as a frame's does when the frame is removed or navigates to another process, ends the capture, and the
- * input after goes by its point again.
+ * Where a page's held input went, while its session is still attached and its renderer is live. A session that ends
+ * or whose renderer crashes while it holds the pointer, as a frame's does when the frame is removed, crashes, or
+ * navigates to another process, ends the capture, and the input after goes by its point again.
  */
 const captured = (
   state: State,
@@ -384,7 +385,7 @@ const captured = (
 ): PointerTarget | undefined => {
   const held = capture.get(page)
   if (held === undefined) return undefined
-  if (state.targets.get(held.target.session) === held.target) return held
+  if (state.targets.get(held.target.session) === held.target && !rendererGone(held.target)) return held
   capture.delete(page)
   return undefined
 }
@@ -429,8 +430,8 @@ const leaveSessions = Effect.fnUntraced(function*(
   const staying = new Set(sessionsAbove(state, page, to).map((each) => each.targetId))
   for (const left of sessionsAbove(state, page, last)) {
     if (staying.has(left.targetId)) break
-    // A session that has ended took its frame's pointer state with it
-    if (state.targets.get(left.session) !== left) continue
+    // A session that has ended or whose renderer has crashed took its frame's pointer state with it
+    if (state.targets.get(left.session) !== left || rendererGone(left)) continue
     yield* Kit.protocol(
       Input.dispatchMouseEvent({ type: "mouseMoved", x: -1, y: -1, button: "none", buttons: 0, modifiers }).pipe(
         Protocol.on(left.session)

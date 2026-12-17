@@ -63,6 +63,19 @@ export interface Setup {
 
 type Send = <M extends string, P, A>(command: Protocol.Command<M, P, A>) => Effect.Effect<void, Protocol.ProtocolError>
 
+const crashedIframe = (target: TargetEntry) => target.kind === "iframe" && !target.ended && rendererGone(target)
+
+const crashedError = new Protocol.ProtocolError({
+  reason: new Protocol.SessionEnded({ why: "crashed" })
+})
+
+const liveRenderer = (target: TargetEntry): Send => (command) =>
+  Effect.suspend(() =>
+    crashedIframe(target)
+      ? Effect.fail(crashedError)
+      : command.pipe(Protocol.on(target.session), Effect.asVoid)
+  )
+
 /** A URL pattern no request matches: a scheme nothing uses, which keeps a worker's interceptor installed. */
 const nothing = "strider-intercepts-nothing:"
 
@@ -225,7 +238,7 @@ const applyOverride = (
   target: TargetEntry,
   kind: Adapter.Override["_tag"],
   effective: ReadonlyMap<Adapter.Override["_tag"], Adapter.Override>,
-  on: Send = (command) => command.pipe(Protocol.on(target.session), Effect.asVoid)
+  on: Send = liveRenderer(target)
 ): Effect.Effect<void, Protocol.ProtocolError> => {
   const session = target.session
   const override = effective.get(kind)
@@ -350,7 +363,14 @@ const sendCache = (target: TargetEntry, disabled: boolean, on: Send) =>
   Effect.suspend(() => {
     if (target.cacheDisabled !== "unknown" && disabled === (target.cacheDisabled ?? false)) return Effect.void
     target.cacheDisabled = disabled
-    return Network.setCacheDisabled({ cacheDisabled: disabled }).pipe(on)
+    return Network.setCacheDisabled({ cacheDisabled: disabled }).pipe(
+      on,
+      Effect.tapError(() =>
+        Effect.sync(() => {
+          target.cacheDisabled = "unknown"
+        })
+      )
+    )
   })
 
 /** Whether a dialog is open on the target: Chromium answers no command the target's renderer answers until it closes. */
@@ -388,6 +408,11 @@ const applyCache = (state: State, target: TargetEntry) => {
   return withOverrides(
     target,
     Effect.suspend(() => {
+      if (crashedIframe(target)) {
+        target.cacheDisabled = "unknown"
+        ;(target.missedOverrides ??= new Set()).add("CacheDisabled")
+        return Effect.succeed(Effect.void)
+      }
       const wanted = cacheDisabled(state, target, state.registry.overrides(placementOf(state, target)!))
       // A declaration that wants the value an unconfirmed command sent waits for that command's reply too
       const outstanding = target.cacheConfirmation
@@ -414,7 +439,7 @@ const applyCache = (state: State, target: TargetEntry) => {
                 Effect.sync(() => {
                   target.cacheDisabled = "unknown"
                   if (
-                    target.kind === "iframe" && !target.ended && rendererGone(target) &&
+                    crashedIframe(target) &&
                     error.reason._tag === "SessionEnded" && error.reason.why === "crashed"
                   ) {
                     ;(target.missedOverrides ??= new Set()).add("CacheDisabled")
@@ -489,27 +514,29 @@ const scriptNotFound = (error: Protocol.ProtocolError) =>
  * for its reply, so it is never staged: a new target's gate, a page with WebSocket routes included, starts with nothing
  * recorded or unconfirmed, and sends none.
  */
-const removeScript = (target: TargetEntry, identifier: string, key?: string) => {
-  const unconfirmed = target.unconfirmedScripts ??= new Set()
-  const settled = Effect.sync(() => {
-    unconfirmed.delete(identifier)
-    if (key !== undefined) target.scripts.delete(key)
-  })
-  return Page.removeScriptToEvaluateOnNewDocument({ identifier: identifier as Page.ScriptIdentifier }).pipe(
-    Protocol.on(target.session),
-    Effect.catchIf((error) => unconfirmed.has(identifier) && scriptNotFound(error), () => Effect.void),
-    Effect.onExit((exit) =>
-      Exit.isSuccess(exit)
-        ? settled
-        : unanswered(target, exit.cause)
-        ? Effect.sync(() => {
-          unconfirmed.add(identifier)
-          if (key !== undefined) target.scripts.delete(key)
-        })
-        : Effect.void
+const removeScript = (target: TargetEntry, identifier: string, key?: string) =>
+  Effect.suspend(() => {
+    if (crashedIframe(target)) return Effect.fail(crashedError)
+    const unconfirmed = target.unconfirmedScripts ??= new Set()
+    const settled = Effect.sync(() => {
+      unconfirmed.delete(identifier)
+      if (key !== undefined) target.scripts.delete(key)
+    })
+    return Page.removeScriptToEvaluateOnNewDocument({ identifier: identifier as Page.ScriptIdentifier }).pipe(
+      Protocol.on(target.session),
+      Effect.catchIf((error) => unconfirmed.has(identifier) && scriptNotFound(error), () => Effect.void),
+      Effect.onExit((exit) =>
+        Exit.isSuccess(exit)
+          ? settled
+          : unanswered(target, exit.cause)
+          ? Effect.sync(() => {
+            unconfirmed.add(identifier)
+            if (key !== undefined) target.scripts.delete(key)
+          })
+          : Effect.void
+      )
     )
-  )
-}
+  })
 
 const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEntry, page: PageEntry, setup?: Setup) {
   const bundles = state.registry.bundles(placement(page))
@@ -519,6 +546,7 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
   }
   for (const [key, bundle] of bundles) {
     if (bundle.hostBridges !== undefined) {
+      if (setup === undefined && crashedIframe(target)) return yield* Effect.fail(crashedError)
       // The bridge's bindings go before its capture script, which calls them; a paused page queues them with the
       // rest of its setup, so they reach the page before it resumes.
       const bindings = yield* HostBridge.prepare(state, target, bundle.hostBridges, setup === undefined)
@@ -531,6 +559,7 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
       ...(bundle.world._tag === "Isolated" ? { worldName: WorldNames.wire(state.worlds, bundle.world.name) } : {})
     })
     if (setup === undefined) {
+      if (crashedIframe(target)) return yield* Effect.fail(crashedError)
       const { identifier } = yield* command.pipe(Protocol.on(target.session))
       target.scripts.set(key, identifier)
     } else {
@@ -551,9 +580,10 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
  * took a document in with `Network.policyUpdated`, ordered with the reply on the session: one after the reply means
  * a document may have gone without, so the target gets the same command again, until a pass sees none.
  *
- * Skips the renderer round trip only when the latest desired state is disabled (`Fetch.disable`). When a newer
- * `Fetch.enable` has superseded this write and `Network.policyUpdated` arrived after its reply, returns `false` so
- * the caller re-syncs against the newer write instead of resending stale patterns.
+ * Skips the renderer round trip when the latest desired state is disabled (`Fetch.disable`) or when an out-of-process
+ * iframe's renderer has crashed. When a newer `Fetch.enable` has superseded this write and `Network.policyUpdated`
+ * arrived after its reply, returns `false` so the caller re-syncs against the newer write instead of resending stale
+ * patterns.
  */
 const interceptorInstalled = Effect.fnUntraced(function*(
   state: State,
@@ -563,6 +593,7 @@ const interceptorInstalled = Effect.fnUntraced(function*(
   disabled: () => boolean
 ) {
   const held = () =>
+    crashedIframe(target) ||
     dialogOpen(state, target) ||
     [...state.navigations.values()].some((navigation) => !navigation.sameDocument && navigation.frame.owner === target)
   while (true) {
@@ -779,7 +810,7 @@ const keepBodies = (
   state: State,
   target: TargetEntry,
   where: Declarations.Placement,
-  on: Send = (command) => command.pipe(Protocol.on(target.session), Effect.asVoid)
+  on: Send = liveRenderer(target)
 ) => {
   const owner = streamOwner(state, target)
   if (owner !== undefined) {
@@ -1050,7 +1081,7 @@ export const configureTarget = Effect.fnUntraced(
     // An out-of-process frame's chooser opens in its own target, which intercepts it as a page's does
     if (state.registry.fileChooser(placement(page)) && choosesFiles(target)) {
       const command = Page.setInterceptFileChooserDialog({ enabled: true })
-      yield* setup === undefined ? command.pipe(Protocol.on(target.session)) : setup.send(command)
+      yield* setup === undefined ? liveRenderer(target)(command) : setup.send(command)
     }
     if (setup === undefined) target.configured = true
   }
@@ -1177,7 +1208,7 @@ export const reconcileTarget = Effect.fnUntraced(function*(state: State, target:
   if (target.missedFileChooser || state.registry.fileChooser(placement(page))) {
     if (choosesFiles(target)) {
       yield* Page.setInterceptFileChooserDialog({ enabled: state.registry.fileChooser(placement(page)) }).pipe(
-        Protocol.on(target.session)
+        liveRenderer(target)
       )
     }
     target.missedFileChooser = undefined
@@ -1242,7 +1273,7 @@ const applyToTarget = (state: State, declaration: Adapter.Declaration, target: T
     case "FileChooser":
       return choosesFiles(target)
         ? Page.setInterceptFileChooserDialog({ enabled: state.registry.fileChooser(placement(page)) }).pipe(
-          Protocol.on(target.session)
+          liveRenderer(target)
         ) :
         Effect.void
     case "BodyCollection":
@@ -1308,7 +1339,7 @@ const applyDeclaration = (state: State, declaration: Adapter.Declaration, scope:
       return effect.pipe(
         Effect.catchIf(
           (error) =>
-            target.kind === "iframe" && !target.ended && rendererGone(target) &&
+            crashedIframe(target) &&
             error.reason._tag === "SessionEnded" && error.reason.why === "crashed",
           () => Effect.sync(() => noteMissed(target, declaration))
         )
@@ -1329,7 +1360,7 @@ const releaseDeclaration = (state: State, declaration: Adapter.Declaration, scop
       ? applyWhileCrashed(state, declaration, target)
       : applyToTarget(state, declaration, target)).pipe(
         Effect.tapError((error) =>
-          target.kind === "iframe" && !target.ended && rendererGone(target) &&
+          crashedIframe(target) &&
             error.reason._tag === "SessionEnded" && error.reason.why === "crashed"
             ? Effect.sync(() => noteMissed(target, declaration))
             : Effect.void
@@ -1406,9 +1437,9 @@ export const restoreContext = (state: State, context: ContextEntry) => {
             ? Page.setInterceptFileChooserDialog({
               enabled: state.registry.fileChooser(placement(target.page!))
             }).pipe(
-              Protocol.on(target.session),
+              liveRenderer(target),
               Effect.tapError((error) =>
-                target.kind === "iframe" && !target.ended && rendererGone(target) &&
+                crashedIframe(target) &&
                   error.reason._tag === "SessionEnded" && error.reason.why === "crashed"
                   ? Effect.sync(() => {
                     target.missedFileChooser = true
