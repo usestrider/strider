@@ -53,6 +53,7 @@ import {
   pageless,
   placement,
   rendererGone,
+  requestScope,
   settleUndecided,
   type State,
   type TargetEntry,
@@ -256,7 +257,10 @@ const interceptsWritten = (target: TargetEntry): void => {
 /** Drops per-target network, pause, and auth state and returns an out-of-process frame to its parent. */
 const dropTargetState = (state: State, target: TargetEntry) => {
   // Its requests' `ExtraInfo` and ends can't come now: their held responses go with the headers they have
-  releaseHeld(state, (request) => request.target === target)
+  releaseHeld(
+    state,
+    (request) => request.target === target || request.responder === target || requestScope(request.target) === target
+  )
   target.proxyAuth?.clear()
   // An out-of-process frame whose renderer crashed or detached moves back under its parent until it reloads
   const frame = target.kind === "iframe" ? target.frame : undefined
@@ -398,17 +402,27 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
 export const lost = (state: State, session: ProtocolClient.Session) => {
   // A resync cannot recover discarded chunks. Keep independent native totals, but never publish an undercount.
   for (const request of state.requests.values()) {
-    if (request.target.session !== session) continue
+    if (request.target.session !== session && request.responder?.session !== session) continue
     const sizes = request.frame?.page.context.requestSizes?.get(request.hop)
     if (sizes !== undefined) sizes.decoded = undefined
   }
   // A pause waiting for a request event that may have been discarded goes on as the page's request
   settleUndecided(state, session)
   // Nor can it say whether a held response's `ExtraInfo` or end was among what it discarded, so they go now
-  releaseHeld(state, (request) => request.target.session === session)
+  releaseHeld(
+    state,
+    (request) =>
+      request.target.session === session || request.responder?.session === session ||
+      requestScope(request.target).session === session
+  )
   // A response still to come may be promised an `ExtraInfo` that was discarded before it
   for (const request of state.requests.values()) {
-    if (request.target.session === session) mayMissExtraInfo(state, request)
+    if (
+      request.target.session === session || request.responder?.session === session ||
+      requestScope(request.target).session === session
+    ) {
+      mayMissExtraInfo(state, request)
+    }
   }
   const target = state.targets.get(session)
   if (target?.kind === "page" && target.page !== undefined) {

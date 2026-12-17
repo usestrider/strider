@@ -10932,3 +10932,45 @@ describe("Firefox capture document replacement", () => {
       assert.deepStrictEqual(Array.from(bytes), [0])
     }))
 })
+
+describe("BiDi uncaught exception stack", () => {
+  it.effect("writes stack headers from wire text, trimming only an empty-message suffix, and drops none with frames", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = Evaluation.register(Kit.handlers<State.Event>())
+      const frame = {
+        functionName: "f",
+        url: "https://example.test/app.js",
+        lineNumber: 2,
+        columnNumber: 4
+      }
+      const line = "    at f (https://example.test/app.js:3:5)"
+      const cases = [
+        { text: "Error: ", stackTrace: { callFrames: [frame] }, expected: Option.some(`Error\n${line}`) },
+        { text: "Error: foo: ", stackTrace: { callFrames: [frame] }, expected: Option.some(`Error: foo: \n${line}`) },
+        {
+          text: "uncaught exception: named",
+          stackTrace: { callFrames: [frame] },
+          expected: Option.some(`uncaught exception: named\n${line}`)
+        },
+        { text: "x", stackTrace: { callFrames: [frame] }, expected: Option.some(`x\n${line}`) },
+        { text: "Error: no frames", stackTrace: undefined, expected: Option.none() }
+      ]
+      for (const [index, entry] of cases.entries()) {
+        handlers.apply("log.entryAdded", {
+          type: "javascript",
+          level: "error",
+          text: entry.text,
+          timestamp: index + 1,
+          source: { realm: realm.bidi, context: page.bidi },
+          ...(entry.stackTrace === undefined ? {} : { stackTrace: entry.stackTrace })
+        }, { state })
+      }
+      yield* state.buffer.flush
+      const exceptions = facts.filter((fact) => fact._tag === "UncaughtException")
+      assert.strictEqual(exceptions.length, cases.length)
+      for (const [index, entry] of cases.entries()) {
+        assert.deepStrictEqual(exceptions[index]!.exception.stack, entry.expected, entry.text)
+      }
+    }))
+})

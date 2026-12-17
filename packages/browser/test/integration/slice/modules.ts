@@ -853,6 +853,17 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      // Whether the browser sends an uncaught exception's thrown value, which tells an Error from a string: partly
+      // means for a script of the page's own origin, not one from another origin served without CORS, nor a timer an
+      // evaluation started
+      const thrownValueSent = (withheld: boolean) =>
+        Effect.map(
+          status("exceptions.thrownValue"),
+          (found) => found === "supported" || (found === "partial" && !withheld)
+        )
+      // Firefox reports a thrown string on the wire as `uncaught exception: <value>`
+      const thrownStringHeader = (value: string) => name === "Firefox" ? `uncaught exception: ${value}` : value
+
       it.effect(
         "reports uncaught exceptions by message, with their kind where the backend knows it",
         () =>
@@ -885,10 +896,280 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               const history = yield* UncaughtException.history(page)
               Schema.encodeUnknownSync(Subscription.History(UncaughtException.UncaughtException))(history)
               assert.strictEqual(history.entries.length, 3)
+              // A thrown string has no `stack` property in the page, so none is reported where the browser sends the
+              // thrown value; where it doesn't, the stack is written from the frames under the value's text
+              if (yield* thrownValueSent(false)) {
+                assert.isTrue(
+                  Option.isNone(value.stack),
+                  `a thrown string has no stack: ${Option.getOrUndefined(value.stack)}`
+                )
+              } else {
+                const stack = Option.getOrThrow(value.stack)
+                assert.strictEqual(stack.split("\n    at ")[0], thrownStringHeader("a string"))
+                assert.include(stack, "\n    at ")
+              }
             }))
           }),
         timeout
       )
+
+      it.effect(
+        "reports a multiline thrown function as a non-Error where the browser sends its value",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => "<script>throw function example() {\n  return 1\n}</script>")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const thrown = yield* UncaughtException.next(page)
+              yield* page.goto(url)
+              const error = yield* thrown
+              assert.isNotEmpty(error.stackTrace)
+              if (yield* thrownValueSent(false)) {
+                assert.isTrue(Option.isNone(error.stack), Option.getOrUndefined(error.stack))
+              } else {
+                assert.include(Option.getOrThrow(error.stack), "\n    at ")
+              }
+            }))
+          }),
+        timeout
+      )
+
+      for (const world of ["isolated", "main"] as const) {
+        it.effect(
+          `reports the uncaught stack of a string thrown by a timer set in an evaluation in the ${world} world`,
+          () =>
+            Effect.gen(function*() {
+              const { url } = yield* fixture(() => "<p>timer</p>")
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.goto(url)
+                const thrown = yield* UncaughtException.next(page)
+                const run = () => {
+                  setTimeout(() => {
+                    throw "timer string"
+                  })
+                }
+                const evaluate = world === "main" ? page.evaluateInMainWorld(run) : page.evaluate(run)
+                if (world === "isolated" && !(yield* supports("isolatedWorlds"))) {
+                  const error = yield* Effect.flip(evaluate)
+                  assert.isTrue("reason" in error && error.reason._tag === "Unsupported")
+                  return
+                }
+                yield* evaluate
+                const error = yield* thrown
+                assert.isNotEmpty(error.stackTrace, "the browser reports the timer's throw frames")
+                if (yield* thrownValueSent(true)) {
+                  assert.isTrue(Option.isNone(error.stack), "a thrown string has no stack where its value is sent")
+                } else {
+                  const stack = Option.getOrThrow(error.stack)
+                  assert.strictEqual(stack.split("\n    at ")[0], thrownStringHeader("timer string"))
+                  assert.include(stack, "\n    at ")
+                }
+              }))
+            }),
+          timeout
+        )
+      }
+
+      // A script that throws through named functions from its top level, written as V8 writes a stack: `at fn (url:l:c)`
+      // for a named frame and `at url:l:c` for the top level's. Each frame's place is the browser's own: JavaScriptCore
+      // places a call after its callee, as `(` of `b()`, and a `new` past its closing parenthesis, where V8 places the
+      // callee and `new`
+      const chained = ["a()", "function a() {", "  b()", "}", "function b() {", `  throw new Error("chained")`, "}"]
+        .join("\n")
+      const chainedStack = (script: string) => {
+        const [thrown, called, top] = name === "WebKit" ? [29, 4, 2] : [9, 3, 1]
+        return [
+          "Error: chained",
+          `    at b (${script}:6:${thrown})`,
+          `    at a (${script}:3:${called})`,
+          `    at ${script}:1:${top}`
+        ].join("\n")
+      }
+
+      it.effect(
+        "writes an uncaught exception's stack in one format, with the top level's frame unnamed",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const script = `${served.origin}/script?js=${encodeURIComponent(chained)}`
+            const url = fixtureUrl(served.origin, `<script src="${script}"></script>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const thrown = yield* UncaughtException.next(page, { message: "chained" })
+              yield* page.goto(url)
+              const error = yield* thrown
+              assert.strictEqual(Option.getOrUndefined(error.stack), chainedStack(script))
+              // The top level's frame has no name on every backend, though JavaScriptCore calls it `global code`
+              assert.deepStrictEqual(error.stackTrace.map((frame) => frame.functionName), ["b", "a", ""])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "writes the stack of an exception a script from another origin throws, from its frames",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            // Another origin's script, with no CORS: Chromium sends its exception with frames but no exception object
+            const script = `${served.crossSite}/script?js=${encodeURIComponent(chained)}`
+            const url = fixtureUrl(served.origin, `<script src="${script}"></script>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const thrown = yield* UncaughtException.next(page, { message: "chained" })
+              yield* page.goto(url)
+              const error = yield* thrown
+              assert.isNotEmpty(error.stackTrace, "the exception has frames")
+              assert.strictEqual(Option.getOrUndefined(error.stack), chainedStack(script))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps a relative sourceURL name in an uncaught exception's stack",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const evalCode = [
+              "a()",
+              "function a() {",
+              `  throw new Error("named eval")`,
+              "}",
+              "//# sourceURL=myscript.js"
+            ].join("\n")
+            const scriptCode = [
+              "a()",
+              "function a() {",
+              `  throw new Error("named script")`,
+              "}",
+              "//# sourceURL=myscript.js"
+            ].join("\n")
+            const crossScript = `${served.crossSite}/script?js=${encodeURIComponent(scriptCode)}`
+            const url = fixtureUrl(served.origin, "<p>sourceURL</p>")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              // Timer started from page.evaluateInMainWorld hits Chromium's no-object fallback path, Firefox's
+              // v8Stack path, and stock WebKit's native `eval` frame handling.
+              const thrownEval = yield* UncaughtException.next(page, { message: "named eval" })
+              yield* page.evaluateInMainWorld((code: string) => {
+                setTimeout(() => {
+                  // oxlint-disable-next-line eslint/no-eval -- evaluates page-side sourceURL trigger
+                  globalThis.eval(code)
+                })
+              }, evalCode)
+              const fromEval = yield* thrownEval
+              assert.strictEqual(fromEval.stackTrace[0]?.functionName, "a")
+              assert.isTrue(Option.isNone(fromEval.stackTrace[0]!.url))
+              assert.isTrue(Option.isNone(fromEval.stackTrace[1]!.url))
+              const evalStack = Option.getOrThrow(fromEval.stack)
+              if (name === "WebKit") {
+                // Stock WebKit ignores `//# sourceURL=` comments and emits `[native code]` at 0:0 for `eval`
+                assert.isTrue(
+                  evalStack.startsWith(
+                    "Error: named eval\n    at a (<anonymous>:3:18)\n    at <anonymous>:1:2\n    at eval\n"
+                  ),
+                  `unexpected WebKit eval stack:\n${evalStack}`
+                )
+              } else {
+                const topEvalFrame = name === "Chromium" ? "    at eval (myscript.js:1:1)" : "    at myscript.js:1:1"
+                assert.isTrue(
+                  evalStack.startsWith(`Error: named eval\n    at a (myscript.js:3:9)\n${topEvalFrame}\n`),
+                  `unexpected ${name} eval stack:\n${evalStack}`
+                )
+              }
+
+              // Cross-origin script with a relative sourceURL also hits Chromium's no-object fallback path and leaves
+              // the script's top-level frame unnamed (`at myscript.js:1:1`) on both Chromium and Firefox.
+              const thrownScript = yield* UncaughtException.next(page, { message: "named script" })
+              yield* page.evaluateInMainWorld((src: string) => {
+                const tag = document.createElement("script")
+                tag.src = src
+                document.body.appendChild(tag)
+              }, crossScript)
+              const fromScript = yield* thrownScript
+              assert.deepStrictEqual(fromScript.stackTrace.map((frame) => frame.functionName), ["a", ""])
+              if (name === "WebKit") {
+                assert.strictEqual(
+                  Option.getOrUndefined(fromScript.stack),
+                  `Error: named script\n    at a (${crossScript}:3:34)\n    at ${crossScript}:1:2`
+                )
+              } else {
+                assert.isTrue(Option.isNone(fromScript.stackTrace[0]!.url))
+                assert.isTrue(Option.isNone(fromScript.stackTrace[1]!.url))
+                assert.strictEqual(
+                  Option.getOrUndefined(fromScript.stack),
+                  "Error: named script\n    at a (myscript.js:3:9)\n    at myscript.js:1:1"
+                )
+              }
+            }))
+          }),
+        timeout
+      )
+
+      for (const crossOrigin of [false, true]) {
+        for (
+          const sample of [
+            { title: "an empty Error", code: "throw new Error()", header: "Error" },
+            {
+              title: "an Error with a non-word name",
+              code: "const error = new Error(\"renamed\"); error.name = \"my-name\"; throw error",
+              header: "my-name: renamed"
+            },
+            {
+              title: "an Error with a multiline message",
+              code: "throw new Error(\"first\\nsecond\")",
+              header: "Error: first\nsecond"
+            },
+            {
+              title: "an Error named uncaught exception",
+              code: "const error = new Error(\"named\"); error.name = \"uncaught exception\"; throw error",
+              header: "uncaught exception: named"
+            },
+            {
+              title: "a string containing a colon",
+              code: "throw \"a: b\"",
+              header: thrownStringHeader("a: b"),
+              string: true
+            }
+          ]
+        ) {
+          it.effect(
+            `reports the uncaught stack for ${sample.title} from ${crossOrigin ? "another" : "the same"} origin`,
+            () =>
+              Effect.gen(function*() {
+                const served = yield* site
+                const script = `${crossOrigin ? served.crossSite : served.origin}/script?js=${
+                  encodeURIComponent(sample.code)
+                }`
+                const url = fixtureUrl(served.origin, `<script src="${script}"></script>`)
+                yield* Effect.scoped(Effect.gen(function*() {
+                  const page = yield* SharedContext.newPage
+                  const thrown = yield* UncaughtException.next(page)
+                  yield* page.goto(url)
+                  const error = yield* thrown
+                  assert.isNotEmpty(error.stackTrace, "the browser reports the throw's frames")
+                  if ("string" in sample && (yield* thrownValueSent(crossOrigin))) {
+                    assert.isTrue(Option.isNone(error.stack), "a thrown string has no stack")
+                  } else {
+                    // An Error, or a string where the browser doesn't send the thrown value, so that nothing tells
+                    // them apart: the stack is written from the frames, under the text the browser reports
+                    assert.isTrue(
+                      Option.isSome(error.stack),
+                      "an Error has a stack even without a usual name or message"
+                    )
+                    const stack = Option.getOrThrow(error.stack)
+                    assert.strictEqual(stack.split("\n    at ")[0], sample.header)
+                    assert.include(stack, `    at ${script}:1:`)
+                  }
+                }))
+              }),
+            timeout
+          )
+        }
+      }
 
       it.effect("locates a syntax error at its script's line", () =>
         Effect.gen(function*() {
@@ -1982,6 +2263,212 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             assert.strictEqual((yield* landed).status, 200)
           }))
         }), timeout)
+
+      it.effect(
+        "reports a dedicated worker's script response, with its body, on the page that started it",
+        () =>
+          Effect.gen(function*() {
+            const { origin, url } = yield* fixture(() => button("Work", "window.worker = new Worker('/worker.js')"))
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              const script = yield* NetworkResponse.next(page, {
+                url: `${origin}/worker.js`,
+                body: (message) => message.text
+              }).pipe(Deadline.within("5 seconds"))
+              yield* page.getByText("Work").click()
+              const response = yield* script
+              assert.strictEqual(response.status, 200)
+              assert.strictEqual(response.body, `console.log("from the worker"); postMessage("ready")`)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("reports the response a dedicated worker's redirected script lands on", () =>
+        Effect.gen(function*() {
+          const { origin, url } = yield* fixture(() =>
+            button("Work", "window.worker = new Worker('/redirect-to?to=/worker.js')")
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const hop = yield* NetworkResponse.next(page, { url: `${origin}/redirect-to?to=/worker.js` })
+              .pipe(Deadline.within("5 seconds"))
+            const landed = yield* NetworkResponse.next(page, { url: `${origin}/worker.js` })
+              .pipe(Deadline.within("5 seconds"))
+            yield* page.getByText("Work").click()
+            assert.strictEqual((yield* hop).status, 302)
+            assert.strictEqual((yield* landed).status, 200)
+          }))
+        }), timeout)
+
+      it.effect(
+        "reads a dedicated worker's script body after the worker closes, except on Chromium, which evicts it",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin, url } = yield* fixture(() =>
+              button("Work", "window.worker = new Worker('/worker.js')") +
+              button("Stop", "window.worker.terminate()")
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const started = yield* BrowserWorker.next(page)
+            const script = yield* NetworkResponse.next(page, {
+              url: `${origin}/worker.js`,
+              body: "stream"
+            }).pipe(Deadline.within("5 seconds"))
+            yield* page.getByText("Work").click()
+            const response = yield* script
+            const worker = yield* started
+            const hop = Option.getOrThrow(Handles.page(page).runtime.model.hop(response.hop))
+            yield* Deferred.await(hop.end).pipe(Deadline.within("5 seconds"))
+            yield* page.getByText("Stop").click()
+            yield* worker.closed
+            const read = yield* response.body.pipe(Stream.runCollect, Deadline.within("5 seconds"), Effect.exit)
+            if (name === "Chromium") {
+              // Chromium discards the script's body with the worker's session; the page's doesn't keep it
+              const error = yield* Effect.flip(read)
+              assert.strictEqual(error._tag, "ResponseError")
+              if (error._tag === "ResponseError") {
+                assert.deepInclude(error.reason, { _tag: "BodyUnavailable", why: "evicted" })
+              }
+            } else {
+              assert.strictEqual(
+                new TextDecoder().decode(Buffer.concat(Array.from(yield* read))),
+                `console.log("from the worker"); postMessage("ready")`
+              )
+            }
+          })),
+        timeout
+      )
+
+      it.effect(
+        "reports every hop of a dedicated worker's multi-hop script redirect",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const second = "/redirect-to?to=/worker.js"
+            const first = `/redirect-to?to=${encodeURIComponent(second)}`
+            const { origin, url } = yield* fixture(() => button("Work", `window.worker = new Worker('${first}')`))
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const links = yield* NetworkRequest.redirects(page)
+            const initial = yield* NetworkRequest.next(page, { url: `${origin}${first}` })
+            const landed = yield* NetworkResponse.next(page, {
+              url: `${origin}/worker.js`,
+              body: (message) => message.text
+            }).pipe(Deadline.within("5 seconds"))
+            yield* page.getByText("Work").click()
+            assert.strictEqual((yield* landed).status, 200)
+            const firstRequest = yield* initial
+            const secondRequest = Option.getOrThrow(yield* links.to(firstRequest))
+            assert.strictEqual(secondRequest.url, `${origin}${second}`)
+            const lastRequest = Option.getOrThrow(yield* links.to(secondRequest))
+            assert.strictEqual(lastRequest.url, `${origin}/worker.js`)
+            assert.isTrue(Option.isNone(yield* links.to(lastRequest)))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "reports a dedicated worker's redirect back to the same script URL",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin, url } = yield* fixture(() =>
+              button(
+                "Work",
+                "window.worker = new Worker('/redirect-worker-repeat.js'); window.worker.onmessage = () => document.title = 'ready'"
+              )
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            yield* page.getByText("Work").click()
+            yield* page.pipe(Expect.toHaveTitle("ready"))
+            const responses = yield* NetworkResponse.history(page, { url: `${origin}/redirect-worker-repeat.js` })
+            assert.deepStrictEqual(responses.entries.map((response) => response.status), [302, 200])
+          })),
+        timeout
+      )
+
+      it.effect(
+        "does not invent a redirect for a worker script's 300 response",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin, url } = yield* fixture(() =>
+              button(
+                "Work",
+                "const worker = new Worker('/worker-choices.js'); worker.onerror = () => document.title = 'blocked'"
+              )
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            yield* page.getByText("Work").click()
+            yield* page.pipe(Expect.toHaveTitle("blocked"))
+            const responses = yield* NetworkResponse.history(page, { url: `${origin}/worker-choices.js` })
+            assert.deepStrictEqual(responses.entries.map((response) => response.status), [300])
+            const requests = yield* NetworkRequest.history(page, { url: `${origin}/worker-choices.js` })
+            assert.strictEqual(requests.entries.length, 1)
+          })),
+        timeout
+      )
+
+      // Stock WebKit reports no response for the redirect a blocked worker script took
+      if (name !== "WebKit") {
+        it.effect(
+          "ends a dedicated worker's redirect hop when its cross-origin script is blocked",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { origin } = yield* fixture(() => "")
+              const foreign = origin.replace("127.0.0.1", "localhost")
+              const first = `/redirect-to?to=${encodeURIComponent(`${foreign}/worker.js`)}`
+              const page = yield* SharedContext.newPage
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  button(
+                    "Work",
+                    `const worker = new Worker('${first}'); worker.onerror = () => document.title = 'blocked'`
+                  )
+                )
+              )
+              const initial = yield* NetworkRequest.next(page, { url: `${origin}${first}` })
+              const redirect = yield* NetworkResponse.next(page, { url: `${origin}${first}` })
+                .pipe(Deadline.within("5 seconds"))
+              yield* page.getByText("Work").click()
+              yield* page.pipe(Expect.toHaveTitle("blocked"))
+              const request = yield* initial
+              const hop = Option.getOrThrow(Handles.page(page).runtime.model.hop(request.hop))
+              yield* Deferred.await(hop.end).pipe(Deadline.within("5 seconds"))
+              assert.strictEqual((yield* redirect).status, 302)
+            })),
+          timeout
+        )
+      }
+
+      it.effect(
+        "attributes a dedicated worker's script and fetch in an out-of-process iframe",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* fixture(() => "")
+            const foreign = origin.replace("127.0.0.1", "localhost")
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, "<title>parent</title>"))
+            const script = yield* NetworkResponse.next(page, {
+              url: `${foreign}/fetching-worker.js`,
+              body: (message) => message.text
+            }).pipe(Deadline.within("5 seconds"))
+            const fetched = yield* NetworkResponse.next(page, { url: `${foreign}/json?from=worker` })
+              .pipe(Deadline.within("5 seconds"))
+            yield* page.evaluateInMainWorld((url) => {
+              const frame = document.createElement("iframe")
+              frame.src = url
+              document.body.append(frame)
+            }, fixtureUrl(foreign, "<script>new Worker(\"/fetching-worker.js\")</script>"))
+            assert.strictEqual((yield* script).status, 200)
+            assert.strictEqual((yield* fetched).status, 200)
+          })),
+        timeout
+      )
 
       it.effect("says at once that an event stream's body never finishes", () =>
         Effect.gen(function*() {

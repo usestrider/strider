@@ -819,6 +819,30 @@ export interface V8Frame {
 }
 
 /**
+ * A wire's stack frames as `V8Frame`s, innermost first, with 1-based lines and columns: CDP's and BiDi's are 0-based
+ * (`base` 0), WebKit's 1-based. Non-empty URLs stay as sent so a relative `sourceURL` name (such as `myscript.js`) is
+ * preserved even where `stackFrames` leaves `url` empty; native or positionless frames (such as WebKit's
+ * `[native code]` at `0:0`) omit `line` and `column` so `v8Stack` writes only their name.
+ */
+export const v8Frames = (
+  frames: ReadonlyArray<WireFrame> | undefined,
+  base: 0 | 1
+): Array<V8Frame> =>
+  (frames ?? []).map((frame) => {
+    const line = frame.lineNumber + 1 - base
+    const column = frame.columnNumber + 1 - base
+    if (frame.url === "[native code]" || frame.url === "[wasm code]" || (line <= 0 && column <= 0)) {
+      return { functionName: frame.functionName, url: Option.none() }
+    }
+    return {
+      functionName: frame.functionName,
+      url: frame.url === "" ? Option.none() : Option.some(frame.url),
+      line,
+      column
+    }
+  })
+
+/**
  * A stack as V8 writes `error.stack`: the error's `header` (`Error: boom`), then a line a frame, innermost first:
  * `    at fn (url:line:column)`, or `    at url:line:column` for an unnamed function, with `<anonymous>` for a script
  * with no URL. A frame with no position writes only its name, `    at fn`, or `    at <anonymous>` when unnamed.
@@ -854,7 +878,6 @@ export const frameParts = (line: string): { readonly functionName: string; reado
     ? { functionName: line, place: "" }
     : { functionName: line.slice(0, at), place: line.slice(at + 1) }
 }
-
 /** An initiator as every wire sends one: its type, a parser's place in the document, and a script's stack. */
 export interface WireInitiator {
   readonly type?: string | undefined
