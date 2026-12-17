@@ -3471,6 +3471,39 @@ export const engine = (backend: Backend) =>
             assert.deepStrictEqual(snapshot.root.children, [])
           }), timeout)
 
+        it.effect("excludes options while the select skips rendering its content", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<select style="content-visibility:hidden"><option>Skipped</option></select>`
+            )
+            const options = send({ op: "count", steps: [role("option")] })
+            const skipped = count(yield* options)
+            yield* call(`() => { document.querySelector("select").style.contentVisibility = "visible" }`, [])
+            assert.deepStrictEqual([skipped, count(yield* options)], [0, 1])
+          }), timeout)
+
+        it.effect("a hidden select keeps its owned option out of the snapshot", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<section><select style="visibility:hidden" aria-owns="owned"></select></section>
+<div id="owned" role="option">External</div>`
+            )
+            const snapshot = send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "section" }],
+              interactivity: false,
+              depth: null
+            })
+            const hidden = yield* snapshot
+            yield* call(`() => { document.querySelector("select").style.visibility = "visible" }`, [])
+            const shown = yield* snapshot
+            assert(hidden._tag === "Snapshot" && shown._tag === "Snapshot")
+            assert.include(JSON.stringify(shown.root.children[0]?.children), '"External"')
+            assert.deepStrictEqual(hidden.root.children, [])
+          }), timeout)
+
         it.effect("matches role tokens ASCII case-insensitively", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
