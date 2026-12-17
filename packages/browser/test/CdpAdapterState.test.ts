@@ -2022,7 +2022,7 @@ describe("CDP crash session cleanup", () => {
               clickCount: 0,
               modifiers
             }],
-            { frame: frame.id, path: [{ frame: frame.id, origin: { x: 0, y: 0 } }] },
+            { frame: frame.id, origin: { x: 0, y: 0 }, path: [{ frame: frame.id, origin: { x: 0, y: 0 } }] },
             [frame.id]
           ).pipe(Effect.forkChild)
           yield* drain
