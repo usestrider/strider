@@ -222,8 +222,8 @@ export const publish = <A>(channel: Channel<A>, value: A, navigated?: Navigated 
 }
 
 /**
- * Empties a channel's log and forgets what it dropped. Its subscriptions and recordings keep their own queues, so
- * they are untouched.
+ * Empties a channel's log and forgets what it dropped. Its subscriptions keep their own queues and recordings keep
+ * their own retained records, so they are untouched.
  */
 export const clear = <A>(channel: Channel<A>): void => {
   channel.entries.length = 0
