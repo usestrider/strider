@@ -17,6 +17,7 @@ import type * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
 import type * as Browser from "../../../src/Browser.ts"
+import type * as Deadline from "../../../src/Deadline.ts"
 import type * as Adapter from "../../../src/internal/adapter.ts"
 import { openssl } from "../browsers.ts"
 
@@ -120,6 +121,11 @@ const routes: Record<string, Route> = {
   },
   // An error page: a commit with a status of 404
   "/missing": (_request, response) => html(response, `<title>missing</title><p>No such page</p>`, 404),
+  // An error status with an empty body, the `status` parameter's
+  "/empty-status": (request, response) => {
+    response.writeHead(Number(new URL(request.url ?? "/", "http://site").searchParams.get("status")))
+    response.end()
+  },
   "/204": (_request, response) => {
     response.writeHead(204)
     response.end()
@@ -193,6 +199,11 @@ const routes: Record<string, Route> = {
       response.end("postMessage(\"ready\")")
     }
   },
+  // A dedicated worker that starts `/worker.js` as a dedicated worker of its own
+  "/nesting-worker.js": (_request, response) => {
+    response.writeHead(200, { "content-type": "text/javascript" })
+    response.end(`self.nested = new Worker("/worker.js")`)
+  },
   // A dedicated worker that fetches `/json?from=worker` as it starts
   "/fetching-worker.js": (_request, response) => {
     response.writeHead(200, { "content-type": "text/javascript" })
@@ -234,6 +245,11 @@ const routes: Record<string, Route> = {
   "/headers": (request, response) => {
     response.writeHead(200, { "content-type": "application/json" })
     response.end(JSON.stringify(request.headers))
+  },
+  // Bytes that aren't UTF-8, typed as a script: a body a browser could decode as text
+  "/binary.js": (_request, response) => {
+    response.writeHead(200, { "content-type": "application/javascript" })
+    response.end(Buffer.from([0xff, 0xfe, 0x00, 0x80]))
   },
   "/json": (_request, response) => {
     response.writeHead(200, { "content-type": "application/json", "x-test": "yes" })
@@ -657,7 +673,7 @@ export interface Backend {
     sink: Adapter.Sink
   ) => Effect.Effect<
     { readonly adapter: Adapter.AdapterConnection; readonly kill: Effect.Effect<void> },
-    Browser.BrowserError,
+    Browser.BrowserError | Deadline.Timeout,
     Scope.Scope | FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner | Socket.WebSocketConstructor
   >
 }
