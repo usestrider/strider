@@ -3209,4 +3209,65 @@ describe("PendingNavigation", () => {
         })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
       })
   )
+
+  it.effect("keeps keyboard input blocked after a 204 leaves a document with unconfirmed fill guard removal", () =>
+    Effect.gen(function*() {
+      const installing = yield* Deferred.make<void>()
+      const removing = yield* Deferred.make<void>()
+      let inputs = 0
+      const h = yield* makeHarness({
+        onEvaluate: (_document, _realm, call) => {
+          const arg = call.arguments[0]
+          if (call.functionDeclaration !== Engine.run || arg?._tag !== "Value" || arg.value.type !== "string") {
+            return undefined
+          }
+          const request = JSON.parse(arg.value.value) as Engine.Request
+          if (request.op === "fillWatch") return Effect.never
+          if (request.op === "fillGuard") {
+            return Deferred.succeed(installing, undefined).pipe(Effect.andThen(Effect.never))
+          }
+          if (request.op === "fillDisarm") {
+            return Deferred.succeed(removing, undefined).pipe(
+              Effect.as({ _tag: "Value" as const, value: { type: "string" as const, value: Engine.missing } })
+            )
+          }
+          return undefined
+        },
+        onEngine: (_document, request) => {
+          if (request.op !== "act" || request.action._tag !== "Fill") return undefined
+          return {
+            _tag: "Ready",
+            element: "<p>",
+            scrolled: false,
+            point: null,
+            draggable: false,
+            checked: null,
+            fill: request.apply ? "guarded" : null,
+            selected: null
+          }
+        },
+        onInput: () =>
+          Effect.sync(() => {
+            inputs++
+          })
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const fill = yield* page.locator("p").fill("text").pipe(Effect.forkScoped)
+        yield* Deferred.await(installing)
+        yield* h.startNavigation(page.id, "pending", "https://example.com/no-content")
+        yield* Deferred.await(removing)
+        yield* Fiber.interrupt(fill)
+        yield* h.endNavigation("pending", { _tag: "NoContent", status: 204, response: Option.none() })
+        const key = yield* page.keyboard.press("a").pipe(
+          Deadline.within("100 millis"),
+          Effect.result,
+          Effect.forkScoped
+        )
+        yield* TestClock.adjust("100 millis")
+        const result = yield* Fiber.join(key)
+        assert.strictEqual(inputs, 0)
+        assert.strictEqual(result._tag, "Failure")
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
 })
