@@ -3520,6 +3520,26 @@ export const engine = (backend: Backend) =>
             )
           }), timeout)
 
+        it.effect("omits a closed select option's skipped direct text from its name and snapshot", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<select><option style="content-visibility:hidden">Skipped</option></select>`
+            )
+            const named = yield* send({ op: "count", steps: [role("option", text("Skipped", true))] })
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "select" }],
+              interactivity: false,
+              depth: null
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(
+              [count(named), snapshot.root.children.map((child) => [child.role, child.name, child.children])],
+              [0, [[{ _tag: "Aria", role: "option" }, { _tag: "None" }, []]]]
+            )
+          }), timeout)
+
         it.effect("matches role tokens ASCII case-insensitively", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
