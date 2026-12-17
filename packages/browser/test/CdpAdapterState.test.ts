@@ -7335,12 +7335,20 @@ it.effect("keeps Runtime.exceptionThrown stack only for error objects when CDP s
       columnNumber: 4,
       stackTrace: { callFrames: [frame] }
     })
+    // Missing exception object keeps a frame-like message line intact instead of truncating at "\n    at "
+    emit({
+      exceptionId: 8,
+      text: "Uncaught Error: first\n    at fake\nlast",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] }
+    })
 
     yield* state.buffer.flush
     const exceptions = facts
       .filter((fact) => fact._tag === "UncaughtException")
       .map((fact) => fact.exception)
-    assert.strictEqual(exceptions.length, 7)
+    assert.strictEqual(exceptions.length, 8)
     assert.deepStrictEqual(exceptions[0]!.stack, Option.some(errorStack))
     assert.deepStrictEqual(exceptions[1]!.stack, Option.some(domExceptionStack))
     assert.deepStrictEqual(exceptions[2]!.stack, Option.none())
@@ -7357,5 +7365,11 @@ it.effect("keeps Runtime.exceptionThrown stack only for error objects when CDP s
     assert.deepStrictEqual(
       exceptions[6]!.stack,
       Option.some("Error: first\nsecond\n    at fail (https://example.test/app.js:1:5)")
+    )
+    assert.strictEqual(exceptions[7]!.name, "Error")
+    assert.strictEqual(exceptions[7]!.message, "first\n    at fake\nlast")
+    assert.deepStrictEqual(
+      exceptions[7]!.stack,
+      Option.some("Error: first\n    at fake\nlast\n    at fail (https://example.test/app.js:1:5)")
     )
   }).pipe(Effect.scoped))
