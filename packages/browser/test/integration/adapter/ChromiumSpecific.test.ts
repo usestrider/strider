@@ -2228,7 +2228,8 @@ describe("Chromium adapter, CDP only", () => {
                   }), `${served.crossSite}/fixture?html=${encodeURIComponent(html)}`).pipe(
                     Deadline.within("5 seconds")
                   )
-              yield* navigateIframe("<p>recovered</p>")
+              // The recovery navigation creates the first new document after the declaration.
+              yield* navigateIframe("<p>recovered</p><script>document.title = String(window.__s2)</script>")
               assert.strictEqual(
                 yield* page.frame(page.locator("iframe")).locator("p").readText.pipe(Deadline.within("5 seconds")),
                 "recovered"
@@ -2239,6 +2240,7 @@ describe("Chromium adapter, CDP only", () => {
                 fetch("/headers").then((response) => response.json())
               ).pipe(Deadline.within("5 seconds"))
               assert.isUndefined(headers["x-before-crash"])
+              assert.strictEqual(yield* frame.evaluateInMainWorld(() => document.title), "true")
               // Navigate once more so the reconciled init-script bundle runs on a fresh document without duplicating s1
               yield* navigateIframe("<p>next</p>")
               assert.strictEqual(
