@@ -853,6 +853,60 @@ describe("CDP crash session cleanup", () => {
       }).pipe(Effect.scoped)
   )
 
+  it.effect("keeps a replacement route enabled on a crashed iframe while its previous route is being released", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { state, target: parent, page } = yield* withPage()
+        const disabling = yield* Deferred.make<void>()
+        const disabled = yield* Deferred.make<void>()
+        const writes: Array<string> = []
+        const childSession = {
+          ...session,
+          key: "child",
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            Effect.gen(function*() {
+              writes.push(command.method)
+              if (command.method === "Fetch.disable") {
+                yield* Deferred.succeed(disabling, undefined)
+                yield* Deferred.await(disabled)
+              }
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, parent)
+        const child: State.TargetEntry = {
+          ...parent,
+          kind: "iframe",
+          targetId: "child",
+          session: childSession,
+          frame,
+          page,
+          configured: true
+        }
+        frame.owner = child
+        state.targets.set(childSession, child)
+        state.targetsById.set("child", child)
+        const handlers = Targets.register(Kit.handlers<State.Event>())
+        handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 1 })
+        yield* state.buffer.flush
+        const route = Declare.declare(state, { _tag: "Page", page: page.id }, {
+          _tag: "Intercept",
+          patterns: ["https://child.test/*"],
+          phases: ["request"]
+        })
+        const previous = yield* Scope.make()
+        yield* route.pipe(Scope.provide(previous))
+        const releasing = yield* Scope.close(previous, Exit.void).pipe(Effect.forkChild)
+        yield* Deferred.await(disabling)
+        const replacing = yield* route.pipe(Effect.forkChild)
+        yield* drain
+        yield* Deferred.succeed(disabled, undefined)
+        yield* Fiber.join(releasing)
+        yield* Fiber.join(replacing)
+        assert.deepStrictEqual(writes, ["Fetch.enable", "Fetch.disable", "Fetch.enable"])
+      }).pipe(Effect.scoped)
+    ))
+
   it.effect("does not send Fetch.enable to a crashed page whose session end is still held by afterDelivery", () =>
     Effect.gen(function*() {
       const sent: Array<string> = []
