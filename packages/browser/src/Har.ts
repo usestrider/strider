@@ -241,7 +241,9 @@ export interface Recording extends Declaration.Registration {
  *   the page's `WebSocket` constructor while the recording runs: it sees only sockets opened after the recording
  *   starts, through that constructor, reports messages rather than wire frames, and leaves out a message over 1 MiB.
  *   `observeWebSockets`' Gotchas (`WebSocketObservation`) give the rest. Its entries carry `_observedBy: "script"`.
- *   It takes `observeWebSockets`' `workers` and `timing` too.
+ *   It takes `observeWebSockets`' `workers` and `timing` too. When a page opens more than one same-URL socket whose
+ *   handshakes can't be told apart by frame (such as in different frames on Chromium or WebKit), script observation
+ *   keeps the handshake entries with no messages; `webSocketFrames: true` stays exact.
  * - A page script reports a socket's messages to Strider after the page has them, so an export right after the page
  *   sees its socket close can miss the last ones, as on WebKit: wait for the script's `NetworkConnection` to close
  *   first.
