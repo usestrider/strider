@@ -234,6 +234,7 @@ interface RequestSnapshot {
   readonly method: HttpMethod; readonly url: Url; readonly headers: Headers   // classified values are Redacted
   readonly headerFields: ReadonlyArray<{ name: string; value: string }>   // in the order and grouping the browser reports; headers joins them
   readonly resourceType: ResourceType
+  readonly wallTime: number                             // when the browser started the hop, by its wall clock, ms since the epoch
 }
 interface ResponseSnapshot {
   readonly hop: RequestHopId; readonly status: StatusCode; readonly url: Url; readonly headers: Headers
