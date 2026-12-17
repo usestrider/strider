@@ -97,7 +97,10 @@ export interface ConnectOptions extends Browser.ConnectOptions {
  * `ChildProcessSpawner` and `FileSystem`, which `NodeServices.layer` from `@effect/platform-node` provides. The
  * browser's inspector server listens on a local port, which Strider reaches through the `SocketConnector` in
  * context: provide one with `SocketConnector.layer` (`@usestrider/browser/protocol`). Each context is a browser
- * process of its own, with an ephemeral profile; the default context's process holds the browser's first tab. The
+ * process of its own, with an ephemeral profile; the default context's process holds the browser's first tab.
+ * The launch is the `Browser.launch` operation, from starting the browser to configuring its default context, so it
+ * has the deadline around it, from `Deadline.within`, or else the default budget; a new context's process has its
+ * `newContext`'s. A process still starting when that deadline passes fails with `Deadline.Timeout` and is stopped. The
  * window opens on the display that `DISPLAY` or `WAYLAND_DISPLAY` names. The browser exits when the layer's scope
  * closes.
  *
@@ -111,15 +114,16 @@ export interface ConnectOptions extends Browser.ConnectOptions {
  * A procfs read failure stops ownership attempts and closes any rejected connection, then waits for the child's
  * exit event within the remaining launch deadline. If no exit is observed, refusal retains the access error.
  * A child exit observed during startup fails with `ProcessExited`, with an exit code when available and stderr
- * collected within that same deadline. An ordinary readiness timeout uses `ConnectionFailed`'s `handshake` stage;
- * explicit ownership and access refusals use `refused`. Both errors explain the applicable launch requirements
+ * collected within that same deadline. Explicit ownership and access refusals use `ConnectionFailed`'s `refused`
+ * stage. `ProcessExited` and `ConnectionFailed` explain the applicable launch requirements
  * and the attach alternative. Use `layerAttach` with an externally managed inspector HTTP endpoint when launch
  * ownership cannot be verified.
  *
  * Video is disabled unless `video` and a `VideoWriter` service are both provided. `polled` is a finite positive
  * delay after each completed PNG capture; 100 ms is a starting point, not a default or a responsiveness guarantee.
  * Captures add work to the page and can miss short states. The variable-rate file keeps each sample until the next or recording end. The output directory
- * must already exist, be absolute, and writable; invalid video settings fail with `InvalidInput` before launch.
+ * must already exist and be writable; a relative one is resolved against the program's working directory, which
+ * needs Effect's `Path`. Invalid video settings fail with `InvalidInput` before launch.
  * Files remain in that caller-owned directory. Downloads and native screencasts remain unsupported.
  *
  * **Gotchas**

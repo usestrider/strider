@@ -3,14 +3,14 @@ import { TestRun } from "@usestrider/browser/test"
 import { VitestBrowser } from "@usestrider/vitest"
 import { Effect, Exit, Layer } from "effect"
 import { mkdtempSync, rmSync } from "node:fs"
-import { mkdir, readFile, writeFile } from "node:fs/promises"
+import * as fsPromises from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { afterAll, assert, it, vi } from "vitest"
 
 vi.mock("@usestrider/browser/Trace", async (original) => ({ ...await original<typeof Trace>(), record: vi.fn() }))
 vi.mock("node:fs/promises", async (original) => {
-  const fs = await original<typeof import("node:fs/promises")>()
+  const fs = await original<typeof fsPromises>()
   return { ...fs, rm: vi.fn(fs.rm) }
 })
 
@@ -52,8 +52,8 @@ it("keeps an earlier archive when a later repeat recovers", { repeats: 1 }, asyn
       remove: Effect.void,
       exportTrace: (path: string) =>
         Effect.promise(async () => {
-          await mkdir(dirname(path), { recursive: true })
-          await writeFile(path, `repeat-${repeat}`)
+          await fsPromises.mkdir(dirname(path), { recursive: true })
+          await fsPromises.writeFile(path, `repeat-${repeat}`)
           if (repeat === 0) earlierPath = path
           return path as never
         })
@@ -69,8 +69,8 @@ it("keeps an earlier archive when a later repeat recovers", { repeats: 1 }, asyn
     const artifact = context.task.artifacts.find((artifact) => artifact.type === "@usestrider/browser")!
     attachedPath = artifact.attachments[0]!.path
   }
-  assert.equal(await readFile(earlierPath, "utf8"), "repeat-0")
-  assert.equal(await readFile(attachedPath, "utf8"), "repeat-0")
+  assert.equal(await fsPromises.readFile(earlierPath, "utf8"), "repeat-0")
+  assert.equal(await fsPromises.readFile(attachedPath, "utf8"), "repeat-0")
 })
 
 it("retains the captured repeat when the runner mutates its task", { repeats: 1 }, (context) => {

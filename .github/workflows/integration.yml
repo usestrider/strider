@@ -1,6 +1,7 @@
 # The browser integration tests: every night and on demand. They run in `devShells.integration`,
 # a file at a time, as on a maintainer's machine, with the browsers the flake pins, from the Nix binary cache. On Linux,
-# a job per browser, and one for the other files (`vitest.integration.config.ts`).
+# a job per browser, and one for the other files (`vitest.integration.config.ts`); on macOS, one for Chromium and one
+# for Firefox (`vitest.integration.macos.config.ts`).
 name: Integration
 
 on:
@@ -13,7 +14,7 @@ on:
         type: boolean
         default: false
       macos:
-        description: Run the macOS job too; a change that doesn't touch what differs on macOS can skip it
+        description: Run the macOS jobs too; a change that doesn't touch what differs on macOS can skip it
         type: boolean
         default: true
 
@@ -77,7 +78,8 @@ jobs:
   integration-budget:
     name: Linux integration budget summary
     needs: integration
-    if: always()
+    # A diagnostics run is macOS only, so it has no Linux measurements to report
+    if: ${{ always() && !inputs.retain_diagnostics }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -96,8 +98,13 @@ jobs:
   integration-macos:
     # Run independently of Linux; respect workflow cancellation. Every scheduled run includes macOS.
     if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.macos || inputs.retain_diagnostics) }}
+    name: integration-macos (${{ matrix.job }})
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [chromium, firefox]
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -133,19 +140,22 @@ jobs:
       - name: Install verified macOS browsers and video tools, then run integration tests
         id: macos-suite
         env:
+          STRIDER_INTEGRATION_JOB: ${{ matrix.job }}
           STRIDER_MACOS_WORKER_DIAGNOSTICS: "1"
           STRIDER_TRACE_RETAIN_PASSES: ${{ inputs.retain_diagnostics && '1' || '0' }}
         run: pnpm test:integration:macos --no-file-parallelism 2>&1 | tee integration-macos.log
       - name: Collect native crash reports
         if: always()
+        # Firefox's job runs no deliberate Chromium crash, so the collector needs to know which job it's in
         env:
+          STRIDER_INTEGRATION_JOB: ${{ matrix.job }}
           STRIDER_MACOS_SUITE_OUTCOME: ${{ steps.macos-suite.outcome }}
         run: node scripts/macos-crash-reports.mjs finish
       - name: Keep the macOS log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: integration-macos-log
+          name: integration-macos-log-${{ matrix.job }}
           path: |
             integration-macos.log
             integration-macos-metadata.txt

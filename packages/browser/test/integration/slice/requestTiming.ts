@@ -204,7 +204,7 @@ export const requestTiming = (name: string, backend: Layer.Layer<Browser.Browser
             const served = yield* site
             const context = yield* Browser.newContext({ requestTiming: true })
             const page = yield* context.newPage
-            yield* page.goto(served.origin)
+            yield* page.goto(served.origin, { waitUntil: "load" })
             const firstResponse = yield* NetworkResponse.next(page, { url: `${served.origin}/cache-script` })
             let first: NetworkRequest.Timing | undefined
             let firstHop: NetworkRequest.HopId | undefined
