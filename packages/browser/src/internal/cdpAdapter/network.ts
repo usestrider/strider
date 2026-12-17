@@ -429,21 +429,24 @@ const sent = (
   })
 }
 
+const redirectStatuses = new Set([301, 302, 303, 307, 308])
+
 /**
  * Ends the hops a dedicated worker's script request was redirected through, before its response on the worker's
  * session, or before it fails. Chromium announces none of them: no `Network.requestWillBeSent` with a
  * `redirectResponse` comes on either session. The session that sent the request gets each hop's `ExtraInfo` pair,
- * the redirect's a 3xx naming its `location`; then the worker's session gets the response of the URL it landed on,
- * under the request's first id, or the request fails there, as when its redirect leaves the page's origin (recorded,
- * Chromium 155). So each waiting response `ExtraInfo` that is a 3xx with a `location` ends the current hop as its
- * redirect, with the headers and status it carries, whatever the URLs are: a script can redirect back to its own URL,
- * as when the redirect sets a cookie. The first response `ExtraInfo` that isn't one is the landed response's own, and
- * the hop it belongs to is the one that lands or fails.
+ * the redirect's a redirect status (`301, 302, 303, 307, 308`) naming its `location`; then the worker's session gets
+ * the response of the URL it landed on, under the request's first id, or the request fails there, as when its redirect
+ * leaves the page's origin (recorded, Chromium 155). So each waiting response `ExtraInfo` with one of those redirect
+ * statuses and a parsable `location` ends the current hop as its redirect, with the headers and status it carries,
+ * whatever the URLs are: a script can redirect back to its own URL, as when the redirect sets a cookie. The first
+ * response `ExtraInfo` that isn't one — including a terminal `300`, which Chromium doesn't follow — is the landed
+ * response's own, and the hop it belongs to is the one that lands or fails.
  */
 const unannouncedRedirects = (state: State, request: RequestEntry, landed: Network.Response | undefined) => {
   while (true) {
     const extra = request.ahead.find((each) => each.phase === "response")
-    if (extra?.statusCode === undefined || extra.statusCode < 300 || extra.statusCode > 399) return
+    if (extra?.statusCode === undefined || !redirectStatuses.has(extra.statusCode)) return
     const location = Object.entries(extra.headers).find(([name]) => name.toLowerCase() === "location")?.[1]
     if (typeof location !== "string" || !URL.canParse(location, request.url)) return
     const headers = request.requestHeaders
