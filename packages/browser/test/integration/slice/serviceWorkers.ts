@@ -554,30 +554,34 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
           }), timeout)
       }
 
-      it.effect("ends unregistered service workers that shadow globals or run as modules", () =>
-        Effect.gen(function*() {
-          if (!(yield* supports("workers.service"))) return
-          const { context, origin, page } = yield* open()
-          yield* page.goto(`${origin}/`, { waitUntil: "load" })
-          for (
-            const [path, type] of [
-              ["/strict-lexical-sw.js", "classic"],
-              ["/hoisted-sw.js", "classic"],
-              ["/module-sw.js", "module"]
-            ] as const
-          ) {
-            const started = yield* BrowserWorker.next(context, { kind: "service" })
-            const unregistered = yield* page.evaluateInMainWorld(async (input) => {
-              const registration = await navigator.serviceWorker.register(input.path, { type: input.type })
-              await navigator.serviceWorker.ready
-              return await registration.unregister()
-            }, { path, type })
-            assert.isTrue(unregistered, path)
-            const worker = yield* started
-            const ended = yield* worker.closed.pipe(Effect.timeoutOption("5 seconds"))
-            assert(Option.isSome(ended), `the unregistered service worker ${path} is still running`)
-          }
-        }), timeout)
+      it.effect(
+        "ends unregistered service workers that shadow globals or run as modules",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("workers.service"))) return
+            const { context, origin, page } = yield* open()
+            yield* page.goto(`${origin}/`, { waitUntil: "load" })
+            for (
+              const [path, type] of [
+                ["/strict-lexical-sw.js", "classic"],
+                ["/hoisted-sw.js", "classic"],
+                ["/module-sw.js", "module"]
+              ] as const
+            ) {
+              const started = yield* BrowserWorker.next(context, { kind: "service" })
+              const unregistered = yield* page.evaluateInMainWorld(async (input) => {
+                const registration = await navigator.serviceWorker.register(input.path, { type: input.type })
+                await navigator.serviceWorker.ready
+                return await registration.unregister()
+              }, { path, type })
+              assert.isTrue(unregistered, path)
+              const worker = yield* started
+              const ended = yield* worker.closed.pipe(Effect.timeoutOption("5 seconds"))
+              assert(Option.isSome(ended), `the unregistered service worker ${path} is still running`)
+            }
+          }),
+        timeout
+      )
 
       it.effect("ends an unregistered service worker with its own statechange listener", () =>
         Effect.gen(function*() {
