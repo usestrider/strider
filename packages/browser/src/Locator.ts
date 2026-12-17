@@ -1352,7 +1352,9 @@ export interface PointerOptions extends ActionOptions {
    * so a point far inside an element larger than the viewport is reached. A point already in view, with the element
    * painted there, scrolls nothing. Otherwise each ancestor with more content than fits is tried by scrolling it,
    * and put back when that brings the point no closer, so its `scroll` listeners can run even when it ends where it
-   * started.
+   * started. When scrolling places the point, it aims at a whole pixel on the top-level page grid whose local
+   * coordinate lies inside the visible interval whenever one fits, so browsers with sub-pixel scroll offsets and
+   * whole-pixel pointer delivery avoid half-pixel landing drift when that pixel is reachable.
    * With no position, client rectangles are clipped by the viewport and all parent frames.
    * With `receivesPointer` enabled, the first centre hitting the target or a descendant and its iframe in every parent is selected
    * (for a target inside a `button`, `a`, or `role=button` or `role=link` element other than a form field or editable element,
