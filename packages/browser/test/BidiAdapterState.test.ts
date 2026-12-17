@@ -11305,6 +11305,97 @@ describe("Firefox held challenge round-trip release and credential cache predict
       yield* state.buffer.flush
       assert.isTrue(State.hasCredentialTarget(state, page.context, "origin:http://icon-auth.test"))
     }))
+
+  it.effect("emits HopHeaders immediately for a non-challenge 200 paused at the response phase, with no duplicate on continue", () =>
+    Effect.gen(function*() {
+      const { state, facts } = yield* withPage({ "network.continueResponse": {} })
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "route" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [],
+        phases: ["response"]
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const reqHeaders = [{ name: "x-sent", value: { type: "string" as const, value: "yes" } }]
+      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://ok-paused.test/data", 0, reqHeaders), {
+        state
+      })
+      handlers.apply("network.responseStarted", {
+        ...requestParams("R1", "http://ok-paused.test/data", 0, reqHeaders),
+        isBlocked: true,
+        intercepts: ["route"],
+        response: {
+          url: "http://ok-paused.test/data",
+          protocol: "http/1.1",
+          status: 200,
+          statusText: "OK",
+          fromCache: false,
+          headers: [{ name: "content-type", value: { type: "string", value: "text/plain" } }],
+          mimeType: "text/plain",
+          bytesReceived: 0,
+          headersSize: 0,
+          bodySize: 0,
+          content: { size: 0 }
+        }
+      }, { state })
+      yield* state.buffer.flush
+      assert.strictEqual(facts.filter((fact) => fact._tag === "HopHeaders").length, 1)
+      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+      const obligation = [...state.obligations.keys()][0]!
+      yield* Obligations.resolve(state, obligation, { _tag: "Continue", overrides: Option.none() })
+      yield* state.buffer.flush
+      assert.strictEqual(facts.filter((fact) => fact._tag === "HopHeaders").length, 1)
+      assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
+    }))
+
+  for (const failure of ["SessionEnded", "Rejected"] as const) {
+    it.effect(
+      failure === "SessionEnded"
+        ? "does not settle a probing 401 when browsingContext.getTree fails with SessionEnded"
+        : "settles a probing 401 when browsingContext.getTree fails with Rejected",
+      () =>
+        Effect.gen(function*() {
+          const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+          const root = {
+            key: undefined,
+            send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+              if (command.method === "browsingContext.getTree") return yield* Deferred.await(reply)
+              return {}
+            }),
+            drainObserved: Effect.void
+          } as unknown as ProtocolClient.Session
+          const { state, facts } = yield* withPage({}, {}, root)
+          const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+          handlers.apply("network.beforeRequestSent", requestParams("R1", "http://probe-err.test/a"), { state })
+          handlers.apply("network.responseStarted", challengeResponse("R1", "http://probe-err.test/a"), { state })
+          yield* state.buffer.flush
+          yield* Effect.yieldNow
+          yield* Deferred.fail(
+            reply,
+            new Protocol.ProtocolError({
+              reason: failure === "SessionEnded"
+                ? new Protocol.SessionEnded({ why: "connectionLost" })
+                : new Protocol.Rejected({
+                  method: "browsingContext.getTree",
+                  reason: "NoSuchFrame",
+                  code: "no such frame",
+                  description: "No such browsing context"
+                })
+            })
+          )
+          yield* Effect.yieldNow
+          if (failure === "SessionEnded") {
+            assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+            assert.isDefined(state.requests.get("R1")?.challenge)
+          } else {
+            assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
+            assert.isUndefined(state.requests.get("R1")?.challenge)
+          }
+        })
+    )
+  }
 })
 
 describe("BiDi response decisions", () => {

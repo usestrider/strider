@@ -89,7 +89,7 @@ export const probeChallenge = (
         maxDepth: 0
       })
     ).pipe(
-      Effect.ignore,
+      Effect.catchIf((error) => error.reason._tag === "Rejected", () => Effect.void),
       Effect.andThen(state.buffer.run(() => {
         if (
           request.challenge === challenge &&
@@ -98,7 +98,8 @@ export const probeChallenge = (
         ) {
           settleChallenge(state, request)
         }
-      }))
+      })),
+      Effect.ignore
     )
   })
 

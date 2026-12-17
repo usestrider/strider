@@ -209,9 +209,22 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       })
       request.challenge = undefined
       request.releasedChallengeTarget = undefined
-      // A response a route holds is reported once the browser accepts the route's decision, as the page gets it
+      const context = networkContextOf(state, params, request)
+      const found = challengeFor(context, params.request.request, params.request.url, response)
+      if (found === undefined) {
+        for (const fact of preFacts) state.buffer.emit(fact)
+        // A response a route holds is reported once the browser accepts the route's decision, as the page gets it
+        const held = params.isBlocked &&
+          pause(state, params, "response", requestSnapshot(params, request), Option.some(response))
+        if (!held) state.buffer.emit({ _tag: "ResponseReceived", response })
+        return
+      }
+      // A challenge is the hop's response unless credentials answer it, which make Firefox send the hop again
+      // (beforeRequestSent above). When Firefox may already hold cached credentials for its target, it retries only
+      // after reading the challenge's body, so it stays held; otherwise a round trip bounds whether `authRequired`
+      // followed in the same task.
       if (params.isBlocked) {
-        const wanted = pause(
+        pause(
           state,
           params,
           "response",
@@ -222,34 +235,19 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           undefined,
           preFacts
         )
-        if (!wanted && request.challenge === undefined) {
-          for (const fact of preFacts) state.buffer.emit(fact)
-          state.buffer.emit({ _tag: "ResponseReceived", response })
-        }
         return
       }
-      // A challenge is the hop's response unless credentials answer it, which make Firefox send the hop again
-      // (beforeRequestSent above). When Firefox may already hold cached credentials for its target, it retries only
-      // after reading the challenge's body, so it stays held; otherwise a round trip bounds whether `authRequired`
-      // followed in the same task.
-      const context = networkContextOf(state, params, request)
-      const found = challengeFor(context, params.request.request, params.request.url, response)
-      if (found !== undefined) {
-        const challenge: HeldChallenge = {
-          preFacts,
-          response,
-          target: found.target,
-          context,
-          authRequired: false,
-          pendingContinue: false
-        }
-        request.challenge = challenge
-        if (!hasCredentialTarget(state, context, found.target)) {
-          state.buffer.later(probeChallenge(state, request, challenge))
-        }
-      } else {
-        for (const fact of preFacts) state.buffer.emit(fact)
-        state.buffer.emit({ _tag: "ResponseReceived", response })
+      const challenge: HeldChallenge = {
+        preFacts,
+        response,
+        target: found.target,
+        context,
+        authRequired: false,
+        pendingContinue: false
+      }
+      request.challenge = challenge
+      if (!hasCredentialTarget(state, context, found.target)) {
+        state.buffer.later(probeChallenge(state, request, challenge))
       }
     })
     .on(Network.responseCompleted, (params, { state }) => {
