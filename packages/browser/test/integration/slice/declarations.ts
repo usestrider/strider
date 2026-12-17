@@ -1608,6 +1608,94 @@ export const declarations = (
           }), timeout)
       }
 
+      it.effect("reports a credentials-omitted fetch challenge on a cached origin once its body ends", () =>
+        Effect.gen(function*() {
+          if (name !== "Firefox") {
+            return
+          }
+          let pending: http.ServerResponse | undefined
+          const headersSent = yield* Deferred.make<void>()
+          const server = yield* Effect.acquireRelease(
+            Effect.promise(() =>
+              new Promise<http.Server>((resolve, reject) => {
+                const expected = `Basic ${Buffer.from("strider:secret").toString("base64")}`
+                const server = http.createServer((request, response) => {
+                  if (request.url === "/auth") {
+                    if (request.headers.authorization === expected) {
+                      response.writeHead(200, { "content-type": "text/html" })
+                      response.end(`<link rel="icon" href="data:,"><title>signed in</title>`)
+                      return
+                    }
+                    response.writeHead(401, {
+                      "content-type": "text/html",
+                      "www-authenticate": `Basic realm="cached"`
+                    })
+                    response.end(`<title>who are you?</title>`)
+                    return
+                  }
+                  if (request.url === "/omit") {
+                    pending = response
+                    response.writeHead(401, {
+                      "content-type": "text/html",
+                      "www-authenticate": `Basic realm="cached"`
+                    })
+                    response.write("<title>unauthorized</title>" + " ".repeat(4096))
+                    Deferred.doneUnsafe(headersSent, Effect.void)
+                    return
+                  }
+                  response.writeHead(404)
+                  response.end()
+                })
+                server.once("error", reject)
+                server.listen(0, "127.0.0.1", () =>
+                  resolve(server))
+              })
+            ),
+            (server) =>
+              Effect.promise(() =>
+                new Promise<void>((resolve) => {
+                  server.close(() =>
+                    resolve()
+                  )
+                  server.closeAllConnections()
+                })
+              )
+          )
+          const origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`
+          const page = yield* Browser.newPage({
+            httpCredentials: { origin, username: "strider", password: Redacted.make("secret") }
+          })
+          yield* page.goto(`${origin}/auth`, { waitUntil: "load" })
+          assert.strictEqual(yield* page.title, "signed in")
+          const next = yield* NetworkResponse.next(page, { url: `${origin}/omit` }).pipe(Deadline.within("5 seconds"))
+          yield* page.evaluate(() => {
+            void fetch("/omit", { credentials: "omit" })
+              .then((response) => {
+                document.title = "headers"
+                return response.text()
+              })
+              .then(() => {
+                document.title = "done"
+              })
+          })
+          yield* Deferred.await(headersSent).pipe(Deadline.within("5 seconds"))
+          yield* Expect.that(
+            page.title,
+            Condition.make("received the fetch headers", (title: string) =>
+              title === "headers")
+          )
+          yield* Effect.sync(() =>
+            pending!.end()
+          )
+          const response = yield* next
+          assert.strictEqual(response.status, 401)
+          yield* Expect.that(
+            page.title,
+            Condition.make("finished the fetch body", (title: string) =>
+              title === "done")
+          )
+        }), timeout)
+
       it.effect("authenticates a dedicated worker request with context HTTP credentials", () =>
         Effect.gen(function*() {
           if (name === "WebKit") {

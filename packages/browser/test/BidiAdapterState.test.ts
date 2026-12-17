@@ -6521,3 +6521,212 @@ it.effect("keeps a reload whose start is folded after its null navigation reply"
     assert.strictEqual(ended[0].outcome._tag, "Committed")
     assert.isEmpty(state.cache.reloads)
   }))
+
+describe("Firefox held challenge round-trip release and credential cache prediction", () => {
+  const requestParams = (request: string, url: string, redirectCount = 0) => ({
+    context: "C1",
+    userContext: "default",
+    navigation: null,
+    timestamp: 1,
+    redirectCount,
+    isBlocked: false,
+    request: {
+      request,
+      url,
+      method: "GET",
+      headers: [],
+      destination: "fetch",
+      bodySize: 0,
+      timings: {
+        timeOrigin: 0,
+        requestTime: 0,
+        redirectStart: 0,
+        redirectEnd: 0,
+        fetchStart: 0,
+        dnsStart: 0,
+        dnsEnd: 0,
+        connectStart: 0,
+        connectEnd: 0,
+        tlsStart: 0,
+        requestStart: 0,
+        responseStart: 0,
+        responseEnd: 0
+      }
+    }
+  })
+
+  const challengeResponse = (
+    request: string,
+    url: string,
+    status: 401 | 407 = 401,
+    headerName = status === 407 ? "Proxy-Authenticate" : "WWW-Authenticate"
+  ) => ({
+    ...requestParams(request, url),
+    response: {
+      url,
+      protocol: "http/1.1",
+      status,
+      statusText: status === 407 ? "Proxy Authentication Required" : "Unauthorized",
+      fromCache: false,
+      headers: [{ name: headerName, value: { type: "string", value: "Basic realm=\"r\"" } }],
+      mimeType: "text/html",
+      bytesReceived: 0,
+      headersSize: 0,
+      bodySize: 0,
+      content: { size: 0 }
+    }
+  })
+
+  it.effect("releases an uncached 401 after a browsingContext.getTree round trip when no authRequired arrives", () =>
+    Effect.gen(function*() {
+      const reply = yield* Deferred.make<unknown>()
+      const sent: Array<{ method: string; params: unknown }> = []
+      const root = {
+        key: undefined,
+        send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+          sent.push({ method: command.method, params: command.params })
+          if (command.method === "browsingContext.getTree") return yield* Deferred.await(reply)
+          return {}
+        }),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { state, facts } = yield* withPage({}, {}, root)
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://uncached.test/omit"), { state })
+      handlers.apply("network.responseStarted", challengeResponse("R1", "http://uncached.test/omit"), { state })
+      yield* state.buffer.flush
+      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+      yield* Effect.yieldNow
+      assert.deepStrictEqual(sent, [{ method: "browsingContext.getTree", params: { root: "C1", maxDepth: 0 } }])
+      yield* Deferred.succeed(reply, { contexts: [] })
+      yield* Effect.yieldNow
+      const received = facts.filter((fact) => fact._tag === "ResponseReceived")
+      assert.strictEqual(received.length, 1)
+      if (received[0]?._tag === "ResponseReceived") assert.strictEqual(received[0].response.status, 401)
+    }))
+
+  it.effect("keeps a 401 held when authRequired arrives before the round-trip reply", () =>
+    Effect.gen(function*() {
+      const reply = yield* Deferred.make<unknown>()
+      const root = {
+        key: undefined,
+        send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+          if (command.method === "browsingContext.getTree") return yield* Deferred.await(reply)
+          return {}
+        }),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { state, facts } = yield* withPage({}, {}, root)
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "auth" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [],
+        phases: ["auth"]
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://prompted.test/auth"), { state })
+      handlers.apply("network.responseStarted", challengeResponse("R1", "http://prompted.test/auth"), { state })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      handlers.apply("network.authRequired", {
+        ...challengeResponse("R1", "http://prompted.test/auth"),
+        isBlocked: true,
+        intercepts: ["auth"]
+      }, { state })
+      yield* state.buffer.flush
+      yield* Deferred.succeed(reply, { contexts: [] })
+      yield* Effect.yieldNow
+      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+    }))
+
+  it.effect("ignores a stale round-trip reply after a replacement responseStarted", () =>
+    Effect.gen(function*() {
+      const firstReply = yield* Deferred.make<unknown>()
+      const secondReply = yield* Deferred.make<unknown>()
+      let calls = 0
+      const root = {
+        key: undefined,
+        send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+          if (command.method === "browsingContext.getTree") {
+            return yield* Deferred.await(++calls === 1 ? firstReply : secondReply)
+          }
+          return {}
+        }),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { state, facts } = yield* withPage({}, {}, root)
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://stale.test/auth"), { state })
+      handlers.apply("network.responseStarted", challengeResponse("R1", "http://stale.test/auth"), { state })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      // Replacement challenge on the same request supersedes the first probe
+      handlers.apply("network.responseStarted", challengeResponse("R1", "http://stale.test/auth"), { state })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      yield* Deferred.succeed(firstReply, { contexts: [] })
+      yield* Effect.yieldNow
+      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+      yield* Deferred.succeed(secondReply, { contexts: [] })
+      yield* Effect.yieldNow
+      assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
+    }))
+
+  it.effect("holds a 401 without probing when the target has cached credentials from provideCredentials, user:pass, or a late retry", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          sent.push(command.method)
+          return Effect.succeed({ contexts: [] })
+        },
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { state, facts } = yield* withPage({}, {}, root)
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      // 1. URL carrying user:pass records the origin
+      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://user:pass@urlcreds.test/a"), { state })
+      handlers.apply("network.responseStarted", challengeResponse("R1", "http://urlcreds.test/a"), { state })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      assert.isFalse(sent.includes("browsingContext.getTree"))
+      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+      // 2. Late retry after an already-released 401 records the origin so the next 401 stays held
+      handlers.apply("network.beforeRequestSent", requestParams("R2", "http://surprise.test/a"), { state })
+      handlers.apply("network.responseStarted", challengeResponse("R2", "http://surprise.test/a"), { state })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      assert.strictEqual(sent.filter((method) => method === "browsingContext.getTree").length, 1)
+      assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
+      // Firefox retries R2 anyway -> remembers origin:http://surprise.test
+      handlers.apply("network.beforeRequestSent", requestParams("R2", "http://surprise.test/a"), { state })
+      yield* state.buffer.flush
+      // Next challenge to http://surprise.test stays held with no getTree probe
+      handlers.apply("network.beforeRequestSent", requestParams("R3", "http://surprise.test/b"), { state })
+      handlers.apply("network.responseStarted", challengeResponse("R3", "http://surprise.test/b"), { state })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      assert.strictEqual(sent.filter((method) => method === "browsingContext.getTree").length, 1)
+      assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
+    }))
+
+  it.effect("emits a held challenge before NavigableRemoved when its page closes", () =>
+    Effect.gen(function*() {
+      const { state, page, facts } = yield* withPage({ "browsingContext.getTree": { contexts: [] } })
+      State.rememberCredentialTarget(state, page.context, "origin:http://closing.test")
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://closing.test/omit"), { state })
+      handlers.apply("network.responseStarted", challengeResponse("R1", "http://closing.test/omit"), { state })
+      yield* state.buffer.flush
+      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+      Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
+      yield* state.buffer.flush
+      const responseIndex = facts.findIndex((fact) => fact._tag === "ResponseReceived")
+      const removedIndex = facts.findIndex((fact) => fact._tag === "NavigableRemoved")
+      assert.isAtLeast(responseIndex, 0)
+      assert.isBelow(responseIndex, removedIndex)
+    }))
+})
