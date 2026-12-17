@@ -5942,6 +5942,10 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      // Path.resolve removes the file/.. segment before native dispatch. A stat of the original spelling
+      // fails because the intermediate component is a file.
+      const relativeFile = `${path.relative(".", import.meta.filename)}/../${path.basename(import.meta.filename)}`
+
       it.effect(
         "refuses a file on a webkitdirectory input, before the input changes",
         () =>
@@ -5950,7 +5954,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
               yield* page.goto(url)
-              const result = yield* page.locator("#d").setInputFiles(FileInput.local(import.meta.filename)).pipe(
+              const result = yield* page.locator("#d").setInputFiles(FileInput.local(relativeFile)).pipe(
                 Effect.exit
               )
               const chosen = yield* page.evaluateInMainWorld(chosenFiles)
@@ -5975,7 +5979,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             Effect.gen(function*() {
               if (!(yield* supports("fileChooser"))) return
               const folder = yield* folderOnDisk
-              const given = markup.includes("webkitdirectory") ? import.meta.filename : folder
+              const given = markup.includes("webkitdirectory") ? relativeFile : folder
               const { url } = yield* fixture(() => markup)
               yield* Effect.scoped(Effect.gen(function*() {
                 const page = yield* newPage
