@@ -111,20 +111,39 @@ const onlyForWorkerScripts = (state: State, target: TargetEntry, params: Fetch.R
   )
 }
 
-const paused = (state: State, target: TargetEntry, params: Fetch.RequestPausedParams): void => {
+/**
+ * Handles a pause. Whether a request is the browser's own ask for the site's icon (`Urls.siteIcon`) only its `Network`
+ * event says, with its type and initiator: a pause names no initiator, and its resource type differs from the
+ * event's, as a page's `<embed>` of an image is `Other` here and `Image` there. A pause of a request that event left
+ * unreported goes on unseen, and one for the icon's path that came before its event waits for it
+ * (`State.undecidedPauses`), unless it is that wait's resumption, `decided`.
+ */
+const paused = (state: State, target: TargetEntry, params: Fetch.RequestPausedParams, decided = false): void => {
   if (onlyForWorkerScripts(state, target, params)) {
     // Not a request a route wants, so no route, event or attribution sees it
     state.buffer.later(Fetch.continueRequest({ requestId: params.requestId }).pipe(Protocol.on(target.session)))
     return
   }
-  if (Urls.answeredLocally(params.request.url)) {
-    // Not a request, so no route sees it
+  const unreported = params.networkId === undefined
+    ? undefined
+    : state.unreported.get(requestKey(target, params.networkId))
+  if (Urls.answeredLocally(params.request.url) || unreported !== undefined) {
+    // Not a request of the page's, so no route sees it, nor its authentication challenge
+    unreported?.add(requestKey(target, params.requestId))
     const on = Protocol.on(target.session)
     state.buffer.later(
       params.responseStatusCode !== undefined || params.responseErrorReason !== undefined
         ? Fetch.continueResponse({ requestId: params.requestId }).pipe(on)
         : Fetch.continueRequest({ requestId: params.requestId }).pipe(on)
     )
+    return
+  }
+  const known = params.networkId === undefined ? undefined : requestOfPause(state, target, params.networkId)
+  if (!decided && known === undefined && params.networkId !== undefined && Urls.iconPath(params.request.url)) {
+    state.undecidedPauses.set(requestKey(target, params.networkId), {
+      target,
+      resume: () => paused(state, target, params, true)
+    })
     return
   }
   const proxy = target.page?.context.proxy ?? state.workerContexts.get(target)?.proxy
@@ -134,7 +153,6 @@ const paused = (state: State, target: TargetEntry, params: Fetch.RequestPausedPa
       target.proxyAuth.set(params.requestId, { networkId: params.networkId, attempted: false })
     }
   }
-  const known = params.networkId === undefined ? undefined : requestOfPause(state, target, params.networkId)
   // Fetch ids identify requests, while a Network id spans a redirect chain. A matching Fetch id
   // survives a URL override and both pause phases. Otherwise a different observed id or URL belongs
   // to a later hop, whose Network event can still be waiting. An initial Network hop
@@ -265,8 +283,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Fetch.authRequired, (params, { state, target }) => {
       if (target === undefined) return
-      if (Urls.answeredLocally(params.request.url)) {
-        // Not a request, so no route sees it
+      if (
+        Urls.answeredLocally(params.request.url) ||
+        [...state.unreported.values()].some((pauses) => pauses.has(requestKey(target, params.requestId)))
+      ) {
+        // Not a request of the page's, so no route sees it
         state.buffer.later(
           Fetch.continueWithAuth({ requestId: params.requestId, authChallengeResponse: { response: "Default" } })
             .pipe(Protocol.on(target.session))

@@ -52,6 +52,7 @@ import {
   type PageEntry,
   pageless,
   placement,
+  settleUndecided,
   type State,
   type TargetEntry,
   type WorkerGate
@@ -263,6 +264,9 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   for (const [key, pending] of state.pendingAttribution) {
     if (pending.target === target) dropPending(state, key, true)
   }
+  for (const [key, undecided] of state.undecidedPauses) {
+    if (undecided.target === target) state.undecidedPauses.delete(key)
+  }
   // A preflight still waiting for the request it precedes is never reported, nor are its events
   for (const [key, waiting] of state.awaitingInitiator) {
     if (waiting.target !== target) continue
@@ -324,6 +328,8 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
     const sizes = request.frame?.page.context.requestSizes?.get(request.hop)
     if (sizes !== undefined) sizes.decoded = undefined
   }
+  // A pause waiting for a request event that may have been discarded goes on as the page's request
+  settleUndecided(state, session)
   // Nor can it say whether a held response's `ExtraInfo` or end was among what it discarded, so they go now
   releaseHeld(state, (request) => request.target.session === session)
   // A response still to come may be promised an `ExtraInfo` that was discarded before it
