@@ -3039,7 +3039,7 @@ describe("PendingNavigation", () => {
           yield* h.commitNavigation(child, "loaded", outgoing, "https://example.com/child")
           const target = page.frame(page.locator("iframe")).locator("#target")
           const operation = action === "setInputFiles"
-            ? target.setInputFiles(FileInput.bytes("a.txt", new Uint8Array([1])))
+            ? target.setInputFiles(FileInput.bytes("a.txt", "text/plain", new Uint8Array([1])))
             : target.drop({ data: { "text/plain": "hello" } })
           yield* page.locator("#other").dispatchEvent("click")
           const childAction = yield* operation.pipe(Deadline.within("5 seconds"), Effect.forkScoped)
