@@ -4256,7 +4256,9 @@ export const engine = (backend: Backend) =>
             const { call, send } = yield* open(
               backend,
               `<div dir="rtl" style="width:200px;overflow:auto;white-space:nowrap">
-<span style="display:inline-block;width:1000px"></span><span id="go" style="display:contents">hello</span></div>`
+<span style="display:inline-block;width:1000px"></span><span id="go" style="display:contents">hello</span></div>
+<div style="display:flex;flex-direction:column-reverse;height:80px;overflow:auto">
+<div style="flex:none;height:1000px"></div><span id="up" style="display:contents">above</span></div>`
             )
             const request = { ...point(0), checks: { ...all, stable: 0, receivesPointer: false } }
             const response = yield* send(request)
@@ -4264,6 +4266,8 @@ export const engine = (backend: Backend) =>
             const reachable = yield* send(request)
             assert(reachable._tag === "Ready", JSON.stringify(reachable))
             assert(response._tag === "Ready", JSON.stringify(response))
+            const vertical = yield* send({ ...request, steps: [{ _tag: "Css", selector: "#up" }] })
+            assert(vertical._tag === "Ready", JSON.stringify(vertical))
           }), timeout)
 
         it.effect("scrolls display: contents text clipped by a container inside the viewport", () =>
@@ -4343,6 +4347,36 @@ export const engine = (backend: Backend) =>
             )
             const response = yield* send(point(0))
             assert(response._tag === "Ready", JSON.stringify(response))
+            const viewport = yield* send({
+              op: "expect",
+              steps: [{ _tag: "Css", selector: "#go" }],
+              expectation: { _tag: "Viewport", ratio: 1, inViewport: true },
+              cap: 50
+            })
+            assert(viewport._tag === "Expected" && viewport.passed, JSON.stringify(viewport))
+          }), timeout)
+
+        it.effect("uses kept Range and ShadowRoot methods for display: contents readiness and viewport checks", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div id="host"></div>`,
+              `() => {
+                document.getElementById('host').attachShadow({mode:'open'}).innerHTML =
+                  '<div style="clip-path:inset(0)"><span id="go" style="display:contents">hello</span></div>'
+              }`
+            )
+            yield* call(
+              `() => {
+                Range.prototype.selectNodeContents = () => { throw new Error("patched selectNodeContents") }
+                Range.prototype.getClientRects = () => { throw new Error("patched getClientRects") }
+                ShadowRoot.prototype.elementFromPoint = () => { throw new Error("patched shadow elementFromPoint") }
+                ShadowRoot.prototype.elementsFromPoint = () => { throw new Error("patched shadow elementsFromPoint") }
+              }`,
+              []
+            )
+            const ready = yield* send(point(0))
+            assert(ready._tag === "Ready", JSON.stringify(ready))
             const viewport = yield* send({
               op: "expect",
               steps: [{ _tag: "Css", selector: "#go" }],

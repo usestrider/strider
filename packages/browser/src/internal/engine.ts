@@ -4281,7 +4281,10 @@ export function engine(render: (root: SnapNode) => string) {
           const at = scrolled(horizontal)
           const before = bounds()
           if (before === null) return null
-          dom.scrollBy(ancestor, horizontal ? { left: delta, behavior: "instant" } : { top: delta, behavior: "instant" })
+          dom.scrollBy(
+            ancestor,
+            horizontal ? { left: delta, behavior: "instant" } : { top: delta, behavior: "instant" }
+          )
           const moved = scrolled(horizontal) - at
           const after = bounds()
           if (Math.abs(moved) < 0.5 || after === null) return null
