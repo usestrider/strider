@@ -307,12 +307,11 @@ describe("the body of a response a route fulfilled", () => {
       const world = setup(asked, Option.none())
       const wait = yield* NetworkResponse.next(world.page, {
         url: "**/data",
-        body: (message) =>
-          Effect.gen(function*() {
-            const chunk = Option.getOrThrow(yield* Stream.runHead(message.stream))
-            chunk.fill(0)
-            return yield* message.text
-          })
+        body: Effect.fnUntraced(function*(message) {
+          const chunk = Option.getOrThrow(yield* Stream.runHead(message.stream))
+          chunk.fill(0)
+          return yield* message.text
+        })
       })
       yield* world.publishWith(undefined, Option.some(new TextEncoder().encode("original")))
       const captured = yield* wait
