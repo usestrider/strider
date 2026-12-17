@@ -286,7 +286,7 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
     if (attempted !== undefined) {
       const surviving = new Set<TargetEntry>()
       for (const request of state.requests.values()) {
-        if (request.target !== target) continue
+        if (request.target !== target && request.responder !== target) continue
         const held = attempted.get(request.requestId)
         attempted.delete(request.requestId)
         if (held !== undefined && held !== target && !held.ended) surviving.add(held)
