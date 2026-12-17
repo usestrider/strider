@@ -715,15 +715,15 @@ const armRedundancyWatch = (state: State, target: TargetEntry) => {
 // and `EventTarget.prototype.removeEventListener`. A classic top-level hoisted `function serviceWorker()` overwrites
 // the own `serviceWorker` property during declaration instantiation before the pause; its install failure is logged
 // by `watch` and the worker still resumes. The report comes before the listener's removal, so a removal that fails
-// can't stop it. Once `g.serviceWorker` is non-null, the install body runs inside `try ... finally` so the binding's
-// global is deleted both on normal install and if installation throws, while staying intact when answering `pending`
-// (before the worker's global has a version yet, which it gets just before its script runs). It answers `absent` once
-// the watch is in.
+// can't stop it. Reading `g.serviceWorker` and installing the listener run inside `try ... finally`, deleting the
+// binding's global on normal install or if reading `g.serviceWorker` or installation throws, while keeping it intact
+// when `g.serviceWorker` is `null` (`pending`, before the worker's global has a version yet, which it gets just before
+// its script runs). It answers `absent` once the watch is in.
 const watchRedundant = (binding: string) => {
   const key = JSON.stringify(binding)
   return `((g) => { const report = g[${key}]; if (typeof report !== 'function') return 'absent'; ` +
-    "const version = g.serviceWorker; if (version === null) return 'pending'; " +
-    "try { " +
+    "let keep = false; try { " +
+    "const version = g.serviceWorker; if (version === null) { keep = true; return 'pending'; } " +
     "const Obj = ({}).__proto__.constructor; " +
     "const call = (() => {}).call.bind((() => {}).call); " +
     "const swProto = Obj.getPrototypeOf(version); " +
@@ -733,7 +733,7 @@ const watchRedundant = (binding: string) => {
     "const check = () => { if (call(state, version) !== 'redundant') return; report(''); " +
     "try { call(remove, version, 'statechange', check); } catch {} }; " +
     "call(add, version, 'statechange', check); check(); return 'installed'; " +
-    `} finally { delete g[${key}]; } })(this)`
+    `} finally { if (!keep) delete g[${key}]; } })(this)`
 }
 
 // Installs a service worker's redundancy watch: false while the worker's global has no version yet. A watch that
