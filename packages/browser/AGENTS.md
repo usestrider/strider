@@ -25,8 +25,8 @@ fails with `Unsupported`, naming the capability: an HTML drag anywhere but Chrom
 CSS-pixel screenshot at a device pixel ratio below 1 (`screenshot.cssScale` is partial on Firefox, which takes one at a
 ratio of 1 or more), and a PDF's header on Firefox, a partitioned cookie anywhere but Chromium, `Capability.AxTree` anywhere but
 Chromium, `Capability.Screencast` on Firefox, and on WebKit, which is stock WebKit, `evaluate`, a PDF, a screencast,
-waiting for a popup, a download or a file chooser, and most emulation; attached, input, dialogs and new pages too
-(`WebKit.layer`'s and `WebKit.layerAttach`'s documentation list them). Every member the API declares is built.
+waiting for a popup or a download, choosing files for a chooser whose input is in a closed shadow root, and most
+emulation; attached, input, dialogs, file choosers and new pages too (`WebKit.layer`'s and `WebKit.layerAttach`'s documentation list them). Every member the API declares is built.
 
 ## Shape
 
@@ -70,8 +70,9 @@ waiting for a popup, a download or a file chooser, and most emulation; attached,
   `SocketConnector.layer((endpoint) => NodeSocket.makeNet({ host: endpoint.host, port: endpoint.port }))`. Clicks
   and typing work, and frame locators; `evaluate` doesn't (use `evaluateInMainWorld`); dialogs arrive as
   `Dialog.Unknown`, so a `Dialog.handle` handler matching on `_tag` needs that case; `back` and `forward` are refused,
-  and `Popup`, `Download` and `FileChooser` waits fail at once with `SubscriptionError{Unsupported}`: a page another
-  opens has no opener there. A context's cookie list is what its open pages are sent. A MiniBrowser from Nix needs
+  and `Popup` and `Download` waits fail at once with `SubscriptionError{Unsupported}`: a page another opens has no
+  opener there. File choosers are reported, but the browser cancels each as it opens, so the input gets `cancel`
+  before a handler's files arrive; files for a chooser whose input is in a closed shadow root are refused. A context's cookie list is what its open pages are sent. A MiniBrowser from Nix needs
   `GIO_EXTRA_MODULES` naming `glib-networking`'s modules, or HTTPS fails with "TLS support is not available", and
   `shared-mime-info`'s `share` on `XDG_DATA_DIRS`, or a file set from a local path has an empty `type`.
 - **Errors are per module, with a reason.** Recover with
@@ -105,7 +106,8 @@ waiting for a popup, a download or a file chooser, and most emulation; attached,
 - **Record, then export.** `const har = yield* Har.record(page, { content: "embed" })`, act, then
   `har.exportHar("run.har")`; `Trace.record(page, { screenshots: "perAction" })` and `exportTrace("trace.zip")`
   write a trace trace.playwright.dev opens; `domSnapshots: true` with `network: true` adds DOM snapshots before and
-  after each action, which the viewer renders. Exports are redacted unless `include` names a class of secret;
+  after each action, navigation, and `page.screenshot`, and as an action writes its input, which the viewer renders.
+  Exports are redacted unless `include` names a class of secret;
   requests' bodies are left out unless it names `"requestBodies"`. Trace exports also include available caller locations
   and local source files, read at export time and copied unchanged under every diagnostics preset; unreadable files
   are omitted. A request event's `headers` can lack `Cookie`:

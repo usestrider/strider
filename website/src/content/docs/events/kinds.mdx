@@ -98,9 +98,10 @@ Here [`Dialog.handle`](#dialogs-and-file-choosers) accepts every dialog the popu
 before its first document loads, so a handler or route registered on it applies to that document; a Chromium you
 attached to doesn't hold a popup back, so there its first document may load before either.
 
-On Chromium, a popup's opener stops rendering, and actions on it time out with a hint saying so. Call
-[`page.activate`](/docs/api/browser/Page#Page.activate) on the opener first, or make the context with
-[`focus: "emulated"`](/docs/tools/testing#concurrent-pages). Firefox and WebKit keep rendering it, but WebKit
+On Chromium, a popup's opener keeps rendering, since a context Strider creates there emulates focus by default
+([`focus: "emulated"`](/docs/tools/testing#concurrent-pages)). In a context made with `focus: "system"`, it stops
+rendering, and actions on it time out with a hint saying so: call
+[`page.activate`](/docs/api/browser/Page#Page.activate) on the opener first. Firefox and WebKit keep rendering it, but WebKit
 names no opener, so `Popup.next` fails there with `Unsupported`:
 [wait for the context's new page](/docs/browsers/webkit#differences) instead.
 
@@ -213,8 +214,13 @@ const uploadPhoto = Effect.fn("uploadPhoto")(function*(page: Page.Page) {
 })
 ```
 
-A chooser no handler answers is canceled, and reported as an `AutoResolution` too. On WebKit,
-`FileChooser.handle` fails with `Unsupported`, and the browser cancels each chooser itself.
+A chooser no handler answers is canceled, and reported as an `AutoResolution` too. A
+[`FileChooser`](/docs/api/browser/FileChooser) handler's decision that fails, such as choosing an unreadable or
+missing local path, is reported and cancels the chooser as an `AutoResolution`. On WebKit that Strider launches,
+the browser cancels each chooser as it opens, so the input gets a `cancel` event before the handler's files arrive,
+and files for a chooser whose input is inside a closed shadow root are refused
+([WebKit's differences](/docs/browsers/webkit#differences)). On WebKit that Strider attaches to,
+`FileChooser.handle` fails with `Unsupported`, and no chooser is reported.
 
 ## Downloads
 

@@ -75,12 +75,14 @@ interface Response {
   readonly bodySize?: number | null | undefined
   readonly content?: { readonly size: number } | undefined
 }
-export const bidi = (native: Response, complete: boolean): Sizes => {
+/** Firefox's sizes from its response, and its request's header block as sent, which it counts exactly. */
+export const bidi = (native: Response, requestHeaders: number | null | undefined, complete: boolean): Sizes => {
   if (native.fromCache || native.status === 304) return empty()
   // Firefox's `bodySize` is the content-coded body without transfer framing, which `bytesReceived` counts
   const body = complete ? count(native.bodySize) : Option.none<number>()
   return new Sizes({
     ...empty(),
+    requestHeadersSize: count(requestHeaders),
     responseHeadersSize: count(native.headersSize),
     responseTransferSize: complete ? count(native.bytesReceived) : Option.none(),
     responseBodySize: body,
@@ -89,25 +91,89 @@ export const bidi = (native: Response, complete: boolean): Sizes => {
   })
 }
 /**
- * What a hop's end says of its response's bytes, by the same rules as its `Sizes`: `transferBytes` as
- * transferred, headers and framing and all, and `bodyBytes`, its body's own length, content-coded, without transfer
- * framing; `None` where the backend doesn't report it.
+ * What any hop's end says of its header blocks, by the same rules as its `Sizes`: `requestHeadersBytes` as sent
+ * and `responseHeadersBytes` as received, whether the hop finished or failed; `None` where the backend doesn't
+ * report them.
  */
-export interface Transferred {
+export interface HeaderBytes {
+  readonly requestHeadersBytes: Option.Option<number>
+  readonly responseHeadersBytes: Option.Option<number>
+}
+export const noHeaders: HeaderBytes = { requestHeadersBytes: Option.none(), responseHeadersBytes: Option.none() }
+export const headerBytes = (sizes: Sizes): HeaderBytes => ({
+  requestHeadersBytes: sizes.requestHeadersSize,
+  responseHeadersBytes: sizes.responseHeadersSize
+})
+/**
+ * What a finished hop's end says of its bytes, by the same rules as its `Sizes`: its header blocks;
+ * `transferBytes`, the response as transferred, headers and framing and all; and `bodyBytes`, its body's own
+ * length, content-coded, without transfer framing; `None` where the backend doesn't report them.
+ */
+export interface Transferred extends HeaderBytes {
   readonly transferBytes: Option.Option<number>
   readonly bodyBytes: Option.Option<number>
 }
-export const unknown: Transferred = { transferBytes: Option.none(), bodyBytes: Option.none() }
+export const unknown: Transferred = { ...noHeaders, transferBytes: Option.none(), bodyBytes: Option.none() }
 export const transferred = (sizes: Sizes): Transferred => ({
+  ...headerBytes(sizes),
   transferBytes: sizes.responseTransferSize,
   bodyBytes: sizes.responseBodySize
 })
-export const cdp = (total: number, decoded: number | undefined): Sizes =>
-  new Sizes({
+/**
+ * What a Chromium response says of its bytes as it arrives, for the counts at its end: its headers' bytes on the
+ * wire, which Chromium counts only over HTTP/1.x, whether it was sent without a content coding, and whether over
+ * HTTP/1.x without chunking, where its body is the rest of the transfer.
+ */
+export interface CdpFraming {
+  readonly headerBytes: Option.Option<number>
+  readonly coded: boolean
+  readonly unframed: boolean
+}
+/**
+ * A response's framing from `Network.responseReceived`. Its `encodedDataLength` is the bytes received up to the
+ * end of the headers, as they came over the wire; `responseReceivedExtraInfo`'s `headersText` isn't, as Chromium
+ * drops a header's bytes that aren't UTF-8 from it. Over HTTP/2 and HTTP/3 it counts compressed header frames, so
+ * the count is kept only over HTTP/1.x.
+ */
+export const cdpFraming = (response: {
+  readonly protocol?: string | undefined
+  readonly encodedDataLength: number
+  readonly headers: { readonly [name: string]: unknown }
+}): CdpFraming => {
+  const http1 = /^http\/1\.[01]$/i.test(response.protocol ?? "")
+  return {
+    headerBytes: http1 ? count(response.encodedDataLength) : Option.none(),
+    coded: !tokens(response.headers, "content-encoding").every((coding) => coding === "identity"),
+    unframed: http1 && !tokens(response.headers, "transfer-encoding").includes("chunked")
+  }
+}
+/**
+ * A Chromium hop's sizes from `Network.loadingFinished`'s `encodedDataLength`, everything received for it, and the
+ * decoded bytes of its `Network.dataReceived` chunks where they were counted. A body with no content coding is its
+ * decoded size, on any protocol, or the transfer less its headers over HTTP/1.x without chunking; a content-coded
+ * one is only the latter, as Chromium's received counts include the framing of chunks and HTTP/2 and HTTP/3 frames.
+ */
+export const cdp = (total: number, framing: CdpFraming | undefined, decoded: number | undefined): Sizes => {
+  const transfer = count(total)
+  const headers = framing === undefined ? Option.none<number>() : framing.headerBytes
+  const rest = Option.isSome(transfer) && Option.isSome(headers)
+    ? count(transfer.value - headers.value)
+    : Option.none<number>()
+  const body = framing === undefined
+    ? Option.none<number>()
+    : !framing.coded && decoded !== undefined
+    ? count(decoded)
+    : framing.unframed
+    ? rest
+    : Option.none<number>()
+  return new Sizes({
     ...empty(),
-    responseTransferSize: count(total),
-    responseBodyDecodedSize: count(decoded)
+    responseHeadersSize: headers,
+    responseBodySize: body,
+    responseBodyDecodedSize: count(decoded),
+    responseTransferSize: transfer
   })
+}
 
 /** At most 1000 active collectors per opted-in context; no request entries are retained. */
 export interface Collector {

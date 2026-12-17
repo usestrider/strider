@@ -22,7 +22,7 @@ import * as NetworkResponse from "../NetworkResponse.ts"
 import type * as Page from "../Page.ts"
 import * as Reason from "../Reason.ts"
 import * as Subscription from "../Subscription.ts"
-import * as Target from "../Target.ts"
+import type * as Target from "../Target.ts"
 import type * as Url from "../Url.ts"
 import type * as UserContext from "../UserContext.ts"
 import * as Access from "./access.ts"
@@ -62,9 +62,25 @@ const subscription = (target: Target, filter: AnyFilter | undefined, operation: 
 
 const deliverResponse = (event: Model.ResponseEvent): NetworkResponse.NetworkResponse => event.response
 
-const kind = (operation: string): Events.Kind<Model.ResponseEvent, NetworkResponse.NetworkResponse> => ({
+/** What a filter asks of a response, in words. */
+const describe = (filter: AnyFilter | undefined) =>
+  Filters.described([
+    Filters.describeUrl(filter?.url),
+    Filters.describeAmong("with method", filter?.method),
+    filter?.status === undefined
+      ? undefined
+      : typeof filter.status === "function"
+      ? "whose status a function accepts"
+      : `with status ${filter.status}`
+  ])
+
+const kind = (
+  operation: string,
+  filter: AnyFilter | undefined
+): Events.Kind<Model.ResponseEvent, NetworkResponse.NetworkResponse> => ({
   operation,
   noun: "a response",
+  waitingFor: Events.describe("a response", describe(filter)),
   deliver: deliverResponse
 })
 
@@ -72,6 +88,7 @@ const kind = (operation: string): Events.Kind<Model.ResponseEvent, NetworkRespon
 const plain = EventModule.make<Target, AnyFilter, Model.ResponseEvent, NetworkResponse.NetworkResponse>({
   name: "NetworkResponse",
   noun: "a response",
+  describe,
   prepare: (target, filter, operation) =>
     Effect.map(subscription(target, filter, operation), ({ accepts, channel }) => ({
       channel,
@@ -110,6 +127,7 @@ class Captured<B> extends Inspectable.Class
   readonly serverAddress: Option.Option<NetworkResponse.ServerAddress>
   readonly securityDetails: Option.Option<NetworkResponse.SecurityDetails>
   readonly headers: Headers.Headers
+  readonly headerFields: ReadonlyArray<NetworkRequest.HeaderField>
   readonly servedBy: NetworkResponse.ServedBy
   readonly at: MonotonicInstant.MonotonicInstant
   readonly remoteAddress = Option.none<string>()
@@ -131,6 +149,7 @@ class Captured<B> extends Inspectable.Class
     this.serverAddress = response.serverAddress
     this.securityDetails = response.securityDetails
     this.headers = response.headers
+    this.headerFields = response.headerFields
     this.servedBy = response.servedBy
     this.at = response.at
     const text = Effect.sync(() => charset(response.headers).decode(bytes))
@@ -146,11 +165,11 @@ class Captured<B> extends Inspectable.Class
       }))
     this.urlParamsBody = Effect.map(text, (text) => UrlParams.fromInput(new URLSearchParams(text)))
     this.arrayBuffer = Effect.sync(() => bytes.slice().buffer)
-    this.stream = Stream.succeed(bytes)
+    this.stream = Stream.suspend(() => Stream.succeed(bytes.slice()))
   }
 
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
-    return Redaction.withUrl("NetworkResponse", this, context)
+    return Redaction.withHeaderFields("NetworkResponse", this, context)
   }
 
   override toString(): string {
@@ -172,6 +191,7 @@ class Streamed extends Inspectable.Class implements NetworkResponse.StreamedResp
   readonly serverAddress: Option.Option<NetworkResponse.ServerAddress>
   readonly securityDetails: Option.Option<NetworkResponse.SecurityDetails>
   readonly headers: Headers.Headers
+  readonly headerFields: ReadonlyArray<NetworkRequest.HeaderField>
   readonly servedBy: NetworkResponse.ServedBy
   readonly at: MonotonicInstant.MonotonicInstant
   readonly body: Stream.Stream<Uint8Array, NetworkResponse.ResponseError>
@@ -190,12 +210,13 @@ class Streamed extends Inspectable.Class implements NetworkResponse.StreamedResp
     this.serverAddress = response.serverAddress
     this.securityDetails = response.securityDetails
     this.headers = response.headers
+    this.headerFields = response.headerFields
     this.servedBy = response.servedBy
     this.at = response.at
   }
 
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
-    return Redaction.withUrl("NetworkResponse", this, context)
+    return Redaction.withHeaderFields("NetworkResponse", this, context)
   }
 
   override toString(): string {
@@ -216,6 +237,8 @@ const bodyError = (runtime: Runtime.Runtime, url: Url.Url, error: Adapter.Adapte
     ? unavailable(url, "redirect", "A redirect hop has no body; its next hop has one")
     : error.reason._tag === "Unsupported" && error.reason.capability === "body.failed"
     ? unavailable(url, "failed", `The request failed after its response started: ${error.message}`)
+    : error.reason._tag === "Unsupported" && error.reason.capability === "network.responseBody.fromCache"
+    ? unavailable(url, "notCollected", error.reason.hint)
     : error.reason._tag === "Unsupported" && error.reason.capability === "network.responseBody.terminalRedirect"
     ? responseError(url, new Reason.Unsupported({ ...error.reason, backend: runtime.backend }))
     : unavailable(
@@ -228,7 +251,7 @@ const bodyError = (runtime: Runtime.Runtime, url: Url.Url, error: Adapter.Adapte
 const bodyChunks = (
   runtime: Runtime.Runtime,
   chunks: NonNullable<Adapter.AdapterConnection["responseBodyChunks"]>,
-  { response }: Model.ResponseEvent,
+  { hop, response }: Model.ResponseEvent,
   limit: number
 ): Stream.Stream<Uint8Array, NetworkResponse.ResponseError> => {
   const url = response.url
@@ -236,6 +259,13 @@ const bodyChunks = (
     return Stream.fail(unavailable(url, "redirect", "A redirect hop has no body; its next hop has one"))
   }
   return Stream.suspend(() => {
+    // A route's body, read from what the route sent, as `bodyBytes` reads it
+    if (Option.isSome(hop.fulfilled)) {
+      const bytes = hop.fulfilled.value
+      return bytes.length > limit
+        ? Stream.fail(unavailable(url, "overLimit", `The body is ${bytes.length} bytes, over BodyLimit's ${limit}`))
+        : Stream.succeed(bytes.slice())
+    }
     let read = 0
     return chunks(response.hop).pipe(
       Stream.mapError((error) => bodyError(runtime, url, error)),
@@ -263,6 +293,8 @@ const bodyBytes = Effect.fnUntraced(function*(
   if (response.status >= 300 && response.status < 400 && response.headers["location"] !== undefined) {
     return yield* Effect.fail(unavailable(url, "redirect", "A redirect hop has no body; its next hop has one"))
   }
+  const overLimit = (bytes: number) =>
+    Effect.fail(unavailable(url, "overLimit", `The body is ${bytes} bytes, over BodyLimit's ${limit}`))
   const ended = yield* Option.match(wait, {
     onNone: () => Effect.map(Deferred.await(hop.end), Option.some),
     // On the browser's clock, which TestClock doesn't move (QUIRKS.md, Q235)
@@ -275,6 +307,12 @@ const bodyBytes = Effect.fnUntraced(function*(
       `The response didn't finish loading within ${Duration.format(Option.getOrThrow(wait))}, as a stream doesn't`
     ))
   }
+  // A route's body, read from what the route sent, however the hop ended: the browser doesn't always keep a body
+  // it was handed, and the page cancels some loads answered with an error status, as a stylesheet's
+  if (Option.isSome(hop.fulfilled)) {
+    const bytes = hop.fulfilled.value
+    return bytes.length > limit ? yield* overLimit(bytes.length) : bytes.slice()
+  }
   const end = ended.value
   if (end._tag === "Failed") {
     return yield* Effect.fail(
@@ -285,8 +323,6 @@ const bodyBytes = Effect.fnUntraced(function*(
     return yield* Effect.fail(unavailable(url, "evicted", "Too many requests were in flight to keep this one"))
   }
   // The body's own length, where the backend counts it; otherwise as read, below
-  const overLimit = (bytes: number) =>
-    Effect.fail(unavailable(url, "overLimit", `The body is ${bytes} bytes, over BodyLimit's ${limit}`))
   if (Option.isSome(end.bodyBytes) && end.bodyBytes.value > limit) return yield* overLimit(end.bodyBytes.value)
   const bytes = yield* runtime.model.adapter.responseBody(response.hop).pipe(
     Effect.mapError((error) => bodyError(runtime, url, error))
@@ -418,7 +454,7 @@ export const next = (
           yield* Scope.addFinalizer(yield* Effect.scope, Deferred.succeed(released, undefined))
           const context = yield* Effect.context<unknown>()
           return yield* Events.next(
-            kind("NetworkResponse.next") as unknown as Events.Kind<
+            kind("NetworkResponse.next", filter) as unknown as Events.Kind<
               Model.ResponseEvent,
               NetworkResponse.CapturedResponse<unknown>
             >,
@@ -467,7 +503,7 @@ export const stream = (
           yield* Scope.addFinalizer(yield* Effect.scope, Deferred.succeed(released, undefined))
           const context = yield* Effect.context<unknown>()
           const events = yield* Events.stream(
-            kind("NetworkResponse.stream") as unknown as Events.Kind<
+            kind("NetworkResponse.stream", filter) as unknown as Events.Kind<
               Model.ResponseEvent,
               NetworkResponse.CapturedResponse<unknown>
             >,

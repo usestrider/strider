@@ -87,3 +87,26 @@ export const requires = (
         )
       )
   })
+
+/**
+ * What a filter asks of an event, in words, for a timed-out wait's hint: each part present, in order, such as
+ * `whose URL matches "**\/foo.css"`. A pattern is quoted whole.
+ */
+export const described = (parts: ReadonlyArray<string | undefined>): ReadonlyArray<string> =>
+  parts.filter((part): part is string => part !== undefined)
+
+/** A URL filter in words. */
+export const describeUrl = (pattern: string | undefined): string | undefined =>
+  pattern === undefined ? undefined : `whose URL matches ${JSON.stringify(pattern)}`
+
+/** One value or several in words, `"GET or POST"`, after what they are. */
+export const describeAmong = <A>(label: string, wanted: A | ReadonlyArray<A> | undefined): string | undefined =>
+  wanted === undefined ? undefined : `${label} ${(Array.isArray(wanted) ? wanted : [wanted]).join(" or ")}`
+
+/** A text filter in words. */
+export const describeText = (label: string, match: string | RegExp | undefined): string | undefined =>
+  match === undefined
+    ? undefined
+    : typeof match === "string"
+    ? `whose ${label} contains ${JSON.stringify(match)}`
+    : `whose ${label} matches ${String(match)}`

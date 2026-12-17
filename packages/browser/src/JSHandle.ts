@@ -2,7 +2,8 @@
  * Handles to values in the page, and the type of what an evaluation returns by value.
  *
  * An evaluated function's result comes back by value, and `Serialized<A>` is the type of what arrives, the same on
- * every backend: a `Date` survives, a class instance arrives as its data, and a DOM node doesn't come back at all.
+ * every backend: a `Date` survives, a class instance arrives as its data, and a DOM node, an Error, or a built-in
+ * browser object, such as a `URL`, doesn't come back at all.
  * A handle is the alternative you opt into: a reference to a value that stays in the page, in one realm, released
  * when the caller's scope closes.
  *
@@ -39,6 +40,14 @@ export interface NotSerializable<Message extends string> {
   readonly [NotSerializableTypeId]: Message
 }
 
+// An Error is told from data with its fields by an optional `stack`: `Error` declares `stack?: string`, every subclass
+// inherits it that way, and an object literal never has one optional, only absent or required. Data typed with an
+// optional `stack` beside `name` and `message` is taken for an Error, and an Error subclass that redeclares `stack`
+// as required is taken for data, though it fails at run time.
+type IsError<A> = A extends Error ? "stack" extends keyof A ? {} extends Pick<A, "stack" & keyof A> ? true : false
+  : false
+  : false
+
 /**
  * What arrives when a value of type `A` crosses out of the page by value.
  *
@@ -48,19 +57,87 @@ export interface NotSerializable<Message extends string> {
  * - Maps, sets, and arrays arrive as mutable copies with serialized contents.
  * - Functions and symbols are dropped, including methods on objects.
  * - Class instances arrive as plain objects with their data fields.
- * - DOM nodes are a compile error; use `evaluateHandle`.
+ * - DOM nodes are typed `NotSerializable`, a compile error where the result is used; use `evaluateHandle`.
+ * - Errors, including subclasses such as `TypeError`, are typed `NotSerializable`, because the browser sends no name,
+ *   message, or stack: the `evaluate` call compiles, and reading the result's `name`, `message`, or `stack` doesn't.
+ *   Return `{ name, message, stack }` from the function, or use `evaluateHandle`.
+ * - Built-in browser objects, such as a `URL` or a `PerformanceEntry`, keep their fields in getters the browser
+ *   doesn't serialize, so they don't cross either. `Window`, `Performance`, `URL`, `URLSearchParams`, `Blob`,
+ *   `Headers`, `Request`, `Response`, and `FormData` are a compile error. Performance entries, `DOMRect`,
+ *   `ImageBitmap`, and other built-in browser objects whose shape a plain object could have compile, typed by their
+ *   fields, but reading one fails with `NotSerializable` at run time. Return the fields you need, or use
+ *   `evaluateHandle`.
+ *
+ * **Gotchas**
+ *
+ * - A type is taken for an Error when it has Error's fields and declares `stack` optional, as `Error` and its
+ *   subclasses do; an object literal's `stack` is absent or required, so it arrives as data. Data typed with an
+ *   optional `stack` beside `name` and `message` is refused too, and an Error subclass that redeclares `stack` as
+ *   required is typed as data, though it still fails at run time.
+ *
+ * **Example** (Returning a URL's fields)
+ *
+ * ```ts import.meta.vitest
+ * import { Browser } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const program = Effect.fn("program")(function*() {
+ *   const page = yield* Browser.newPage()
+ *   // A URL doesn't cross by value; its fields do
+ *   const { href, host } = yield* page.evaluate(() => {
+ *     const url = new URL(location.href)
+ *     return { href: url.href, host: url.host }
+ *   })
+ *   return `${host}: ${href}`
+ * })
+ * ```
+ *
+ * **Example** (Returning an Error's fields)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const pageError = Effect.fn("pageError")(function*(page: Page.Page) {
+ *   const error = yield* page.evaluate(() => {
+ *     const error = new Error("x")
+ *     return { name: error.name, message: error.message, stack: error.stack }
+ *   })
+ *   return error.message
+ * })
+ * ```
  *
  * @stability unstable
  * @category utility types
  * @since 0.1.0
  */
 export type Serialized<A> = A extends string | number | boolean | bigint | null | undefined | Date | RegExp ? A
+  : A extends PlatformObject ? NotSerializable<
+      "Built-in browser objects such as URL don't cross by value; return the fields you need, or use evaluateHandle"
+    >
   : A extends ReadonlyMap<infer K, infer V> ? Map<Serialized<K>, Serialized<V>>
   : A extends ReadonlySet<infer T> ? Set<Serialized<T>>
   : A extends ReadonlyArray<infer T> ? Array<Serialized<T>>
   : A extends Node ? NotSerializable<"DOM nodes don't cross by value; use evaluateHandle">
+  : IsError<A> extends true ?
+    NotSerializable<"Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle">
   : A extends Function | symbol ? never
   : { [K in keyof A as A[K] extends Function | symbol ? never : K]: Serialized<A[K]> }
+
+/**
+ * The built-in browser objects `Serialized` refuses by type: those whose shape a user's own type won't have by
+ * accident. The browser refuses every built-in object at run time.
+ */
+type PlatformObject =
+  | Window
+  | Performance
+  | URL
+  | URLSearchParams
+  | Blob
+  | Headers
+  | Request
+  | Response
+  | FormData
 
 const TypeId = "~@usestrider/browser/JSHandle"
 
@@ -104,8 +181,9 @@ export interface JSHandle<A = unknown> extends Pipeable.Pipeable, Inspectable.In
    * Arguments cross by value: undefined, null, strings, numbers (including NaN, -0, and infinities), booleans,
    * bigints, Date, RegExp, Map, and Set retain their types recursively inside arrays and objects. Objects copy
    * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key.
-   * Handles passed as arguments refer to their existing values in the same realm. These argument rules are
-   * separate from `JSHandle.Serialized`, which describes the returned value.
+   * A handle, whether it is an argument or nested anywhere inside one (in an array, an object, a `Map`, or a `Set`),
+   * refers to its existing value, in its own realm only; one from another realm fails with `NotSerializable`, naming
+   * its path. These argument rules are separate from `JSHandle.Serialized`, which describes the returned value.
    *
    * **Example** (Passing an argument)
    *

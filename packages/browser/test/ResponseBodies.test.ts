@@ -1,10 +1,11 @@
 /** Response body subscriptions without a browser: collection ends with borrowed inspect access. */
 import { assert, describe, it } from "@effect/vitest"
-import { NetworkResponse, Page, Target, Url } from "@usestrider/browser"
+import { Deadline, NetworkResponse, type Page, type Target, type Url } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Headers from "effect/http/Headers"
+import * as Inspectable from "effect/Inspectable"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
@@ -12,6 +13,7 @@ import * as Access from "../src/internal/access.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Events from "../src/internal/events.ts"
 import * as Handles from "../src/internal/handles.ts"
+import * as HeaderFields from "../src/internal/headerFields.ts"
 import type * as Model from "../src/internal/model.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
 
@@ -24,6 +26,7 @@ const response = new NetworkResponse.NetworkResponse({
   httpVersion: Option.none(),
   serverAddress: Option.none(),
   securityDetails: Option.none(),
+  headerFields: [],
   headers: Headers.empty,
   servedBy: "network",
   at: 0 as NetworkResponse.NetworkResponse["at"]
@@ -33,7 +36,8 @@ const setup = (
   body: Effect.Effect<unknown, never>,
   grant: Option.Option<Access.Grant>,
   channel = Events.make<Model.ResponseEvent>({ _tag: "Browser" }, () => 10),
-  responseBodyChunks?: Adapter.AdapterConnection["responseBodyChunks"]
+  responseBodyChunks?: Adapter.AdapterConnection["responseBodyChunks"],
+  observedResponse = response
 ) => {
   const declarations: Array<Adapter.Declaration> = []
   let released = 0
@@ -56,18 +60,44 @@ const setup = (
     } as unknown as Model.PageEntry,
     runtime: { backend: "test", model: { adapter } } as unknown as Runtime.Runtime
   })
-  const publish = Effect.gen(function*() {
+  const publishWith = Effect.fnUntraced(function*(
+    ended: Model.HopEnd = {
+      _tag: "Finished",
+      transferBytes: Option.some(1),
+      bodyBytes: Option.some(1)
+    } as Model.HopEnd,
+    fulfilled: Option.Option<Uint8Array> = Option.none()
+  ) {
     const end = yield* Deferred.make<Model.HopEnd>()
-    yield* Deferred.succeed(
-      end,
-      { _tag: "Finished", transferBytes: Option.some(1), bodyBytes: Option.some(1) } as Model.HopEnd
-    )
-    Events.publish(channel, { response, hop: { request: { method: "GET" }, end } as unknown as Model.HopEntry })
+    yield* Deferred.succeed(end, ended)
+    Events.publish(channel, {
+      response: observedResponse,
+      hop: { request: { method: "GET" }, end, fulfilled } as unknown as Model.HopEntry
+    })
   })
-  return { page, publish, declarations, released: () => released }
+  return { page, publish: publishWith(), publishWith, declarations, released: () => released }
 }
 
 const bytes = Effect.succeed(new TextEncoder().encode("owned"))
+
+for (const mode of ["captured", "stream"] as const) {
+  it.live(`redacts repeated sensitive header fields on a ${mode} response`, () =>
+    Effect.scoped(Effect.gen(function*() {
+      const observed = new NetworkResponse.NetworkResponse({
+        ...response,
+        ...HeaderFields.of(HeaderFields.fieldsOf({ "Set-Cookie": "a=secret-one\nb=secret-two" }))
+      })
+      const world = setup(bytes, Option.none(), undefined, undefined, observed)
+      const wait = yield* (mode === "stream"
+        ? NetworkResponse.next(world.page, { url: "**/data", body: "stream" })
+        : NetworkResponse.next(world.page, { url: "**/data", body: (message) => message.text }))
+      yield* world.publish
+      const received = yield* wait
+      const rendered = JSON.stringify(Inspectable.toJson(received))
+      assert.notInclude(rendered, "secret-one")
+      assert.notInclude(rendered, "secret-two")
+    })))
+}
 
 describe("NetworkResponse body subscriptions and borrowed access", () => {
   it.live("releases body collection with borrowed inspect access and refuses an expired grant", () =>
@@ -239,3 +269,117 @@ it.live("releases an active chunk reader from a response stream when its subscri
     assert.strictEqual(world.released(), 1)
     yield* Deferred.await(cancelled).pipe(Effect.timeout("500 millis"))
   })))
+
+describe("the body of a response a route fulfilled", () => {
+  const asked = Effect.die("the browser was asked for the body")
+  const sent = Option.some(new TextEncoder().encode("from the route"))
+  const failed = { _tag: "Failed", error: "net::ERR_ABORTED", canceled: true } as Model.HopEnd
+
+  for (const mode of ["captured", "stream"] as const) {
+    it.live(`keeps separate ${mode} subscribers' fulfilled bytes independent`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const world = setup(asked, Option.none(), undefined, () => Stream.die("the browser was asked for chunks"))
+        const subscribe = mode === "stream"
+          ? NetworkResponse.next(world.page, { url: "**/data", body: "stream" })
+          : NetworkResponse.next(world.page, { url: "**/data", body: (message) => Effect.succeed(message.stream) })
+        const first = yield* subscribe
+        const second = yield* subscribe
+        yield* world.publishWith(undefined, Option.some(new TextEncoder().encode("original")))
+        const chunk = Option.getOrThrow(yield* Stream.runHead((yield* first).body))
+        chunk.fill(0)
+        assert.strictEqual(yield* (yield* second).body.pipe(Stream.decodeText(), Stream.mkString), "original")
+      })))
+  }
+
+  it.live("keeps separate stream subscribers' fulfilled bytes independent without responseBodyChunks", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const world = setup(asked, Option.none())
+      const first = yield* NetworkResponse.next(world.page, { url: "**/data", body: "stream" })
+      const second = yield* NetworkResponse.next(world.page, { url: "**/data", body: "stream" })
+      yield* world.publishWith(undefined, Option.some(new TextEncoder().encode("original")))
+      const chunk = Option.getOrThrow(yield* Stream.runHead((yield* first).body))
+      chunk.fill(0)
+      assert.strictEqual(yield* (yield* second).body.pipe(Stream.decodeText(), Stream.mkString), "original")
+    })))
+
+  it.live("keeps a CapturedResponse's reads independent when its stream chunk is mutated", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const world = setup(asked, Option.none())
+      const wait = yield* NetworkResponse.next(world.page, {
+        url: "**/data",
+        body: Effect.fnUntraced(function*(message) {
+          const chunk = Option.getOrThrow(yield* Stream.runHead(message.stream))
+          chunk.fill(0)
+          return yield* message.text
+        })
+      })
+      yield* world.publishWith(undefined, Option.some(new TextEncoder().encode("original")))
+      const captured = yield* wait
+      assert.strictEqual(captured.body, "original")
+      assert.strictEqual(yield* captured.text, "original")
+      const chunk = Option.getOrThrow(yield* Stream.runHead(captured.stream))
+      chunk.fill(0)
+      assert.strictEqual(yield* captured.text, "original")
+      assert.strictEqual(yield* captured.stream.pipe(Stream.decodeText(), Stream.mkString), "original")
+    })))
+
+  it.live("is the route's bytes, without asking the browser, even when the page canceled the load", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const world = setup(asked, Option.none())
+      const wait = yield* NetworkResponse.next(world.page, { url: "**/data", body: (message) => message.text })
+      yield* world.publishWith(failed, sent)
+      assert.strictEqual((yield* wait).body, "from the route")
+    })))
+
+  it.live("is the route's bytes as one chunk when streamed", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const world = setup(asked, Option.none(), undefined, () => Stream.die("the browser was asked for chunks"))
+      const responses = yield* NetworkResponse.stream(world.page, { url: "**/data", body: "stream" })
+      yield* world.publishWith(failed, sent)
+      const captured = Option.getOrThrow(yield* Stream.runHead(responses))
+      const chunks = yield* Stream.runCollect(captured.body)
+      assert.deepStrictEqual(Array.from(chunks), [sent.pipe(Option.getOrThrow)])
+    })))
+
+  it.live("is refused over BodyLimit", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const world = setup(asked, Option.none())
+      const wait = yield* NetworkResponse.next(world.page, { url: "**/data", body: (message) => message.text }).pipe(
+        NetworkResponse.withBodyLimit("4 bytes")
+      )
+      yield* world.publishWith(undefined, sent)
+      const error = yield* Effect.flip(wait)
+      assert.strictEqual(
+        error._tag === "ResponseError" && error.reason._tag === "BodyUnavailable" && error.reason.why,
+        "overLimit"
+      )
+    })))
+})
+
+it.live("names the URL pattern and status a timed-out response wait was for", () =>
+  Effect.gen(function*() {
+    const world = setup(bytes, Option.none())
+    const hintOf = <A, E, R>(wait: Effect.Effect<Effect.Effect<A, R>, E, Scope.Scope>) =>
+      Effect.scoped(Effect.gen(function*() {
+        const error = yield* Effect.flatten(wait.pipe(Deadline.within("20 millis"))).pipe(Effect.flip)
+        assert(Deadline.isTimeout(error))
+        return Option.getOrUndefined(error.hint)
+      }))
+    assert.strictEqual(
+      yield* hintOf(NetworkResponse.next(world.page, { url: "**/foo.css", status: 404 })),
+      "waited for a response whose URL matches \"**/foo.css\", with status 404"
+    )
+    assert.strictEqual(
+      yield* hintOf(NetworkResponse.next(world.page, { url: "**/foo.css" }, () => Effect.succeed(true))),
+      "waited for a response whose URL matches \"**/foo.css\", which a predicate also had to accept"
+    )
+    assert.strictEqual(
+      yield* hintOf(
+        NetworkResponse.next(world.page, {
+          url: "**/foo.css",
+          body: (message) => message.text
+        }, () => Effect.succeed(true))
+      ),
+      "waited for a response whose URL matches \"**/foo.css\", which a predicate also had to accept"
+    )
+  }))

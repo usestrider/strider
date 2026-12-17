@@ -13,12 +13,19 @@ const spec = "WebDriver BiDi §Errors, w3c/webdriver-bidi f922e6a"
 const recorded = "Firefox 158.0, recorded 2026-10-20; checked by test/integration/Firefox.test.ts"
 
 /**
+ * What Firefox's message says when it refuses a capture wider or taller than it can take, before naming the
+ * dimension: "70000 exceeds the maximum allowed screenshot height of 65535 pixels".
+ */
+export const screenshotSizeRefusal = "exceeds the maximum allowed screenshot"
+
+/**
  * BiDi's error table. The spec names every error code, so rows match the code alone; a code the table doesn't
  * know is `Unrecognized`, as are those no `RejectReason` fits (`no such history entry`, `no such network data`).
  * Firefox reports a command it doesn't implement as `unknown command`, and an argument it doesn't implement as
  * `unsupported operation`; both are `Unsupported`. Firefox also answers `unsupported operation` to a navigation to a
  * URL it won't load, such as one with a scheme it has no handler for: that is the URL refused, not a gap in the
- * browser, so the command's navigation fails like any other it never started.
+ * browser, so the command's navigation fails like any other it never started. It answers the same to a capture
+ * wider or taller than it can take (65535 pixels): that is the capture's size refused, not the command.
  */
 export const errors: ReadonlyArray<ErrorMatcher> = [
   {
@@ -38,6 +45,12 @@ export const errors: ReadonlyArray<ErrorMatcher> = [
     becomes: { _tag: "Rejected", reason: "InvalidArgument" },
     evidence:
       `${spec}: "unsupported operation"; browsingContext.navigate to nosuchscheme:x, "Navigation to "nosuchscheme:x" is not allowed in this context", ${recorded}`
+  },
+  {
+    match: { code: "unsupported operation", message: { includes: screenshotSizeRefusal } },
+    becomes: { _tag: "Rejected", reason: "InvalidArgument" },
+    evidence:
+      `${spec}: "unsupported operation"; browsingContext.captureScreenshot of a 70000-row page, "70000 exceeds the maximum allowed screenshot height of 65535 pixels", and of a 70000-column clip, "70000 exceeds the maximum allowed screenshot width of 65535 pixels", Firefox 158.0, recorded 2026-12-05; checked by test/integration/Firefox.test.ts`
   },
   {
     match: { code: "invalid argument" },

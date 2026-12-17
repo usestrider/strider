@@ -1,8 +1,7 @@
 /** Host bindings through the public API, one case per rule, on every backend. */
 import { assert, describe, layer } from "@effect/vitest"
-import { Binding, Browser, Expect, Popup } from "@usestrider/browser"
+import { Binding, Browser, Expect, Popup, Reason } from "@usestrider/browser"
 import type { Page } from "@usestrider/browser"
-import { Reason } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -130,13 +129,13 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           )
         }).pipe(Effect.scoped))
 
-      it.effect("omits function-valued object properties as evaluation arguments do", () =>
+      it.effect("omits function-valued object properties of what the page passes, which an evaluation argument refuses", () =>
         Effect.gen(function*() {
           const page = yield* newPage
-          assert.deepStrictEqual(
-            yield* page.evaluateInMainWorld((value) => Object.keys(value), { kept: 1, omitted: () => 1 }),
-            ["kept"]
+          const refused = yield* Effect.flip(
+            page.evaluateInMainWorld((value) => Object.keys(value), { kept: 1, omitted: () => 1 })
           )
+          assert.deepInclude((refused as Page.PageError).reason, { _tag: "NotSerializable", path: "args[0].omitted" })
           yield* page.exposeBinding(
             "keysOf",
             { arguments: Schema.Tuple([Schema.Unknown]), result: Schema.Array(Schema.String) },

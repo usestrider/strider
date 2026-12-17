@@ -11,6 +11,7 @@ import type * as Cache from "effect/Cache"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
+import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import type * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Browser from "../../Browser.ts"
@@ -29,6 +30,8 @@ import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as Groups from "../objectGroups.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
+import type * as RequestSizes from "../requestSizes.ts"
+import type * as RequestTiming from "../requestTiming.ts"
 import * as Retired from "../retired.ts"
 import type * as WebKitAutomation from "../webkitAutomation.ts"
 import * as WebKitWire from "../webkitWire.ts"
@@ -36,8 +39,8 @@ import * as WebKitWire from "../webkitWire.ts"
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
 export interface ContextEntry {
-  readonly requestSizes?: Map<string, import("../requestSizes.ts").Collector> | undefined
-  readonly requestTiming?: Map<string, import("../requestTiming.ts").Collector> | undefined
+  readonly requestSizes?: Map<string, RequestSizes.Collector> | undefined
+  readonly requestTiming?: Map<string, RequestTiming.Collector> | undefined
   readonly id: UserContext.Id
   /** WebKit's id; the default context's too, once a page in it reports it. */
   browserContextId: string | undefined
@@ -105,6 +108,8 @@ export interface WorkerEntry {
   readonly workerId: string
   readonly session: ProtocolClient.Session
   readonly target: TargetEntry
+  /** The worker that started it, or none for one its target's document started. */
+  readonly starter: WorkerEntry | undefined
   readonly url: string
   realm: RealmEntry | undefined
   lastConsole: Console.ConsoleMessage | undefined
@@ -144,8 +149,12 @@ export interface RealmEntry extends Kit.RealmNode {
 
 /** Why a realm's page is closing, once a close command or its context's removal closes it. */
 export const closingOf = (state: State, realm: RealmEntry) => (): L1Target.CloseReason | undefined =>
-  realm.target.page.closing ??
-    (realm.target.page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
+  closingReason(state, realm.target.page)
+
+/** Why a page is closing, as far as the adapter knows: by command, with its context, or with the browser. */
+export const closingReason = (state: State, page: PageEntry): L1Target.CloseReason | undefined =>
+  page.closing ??
+    (page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
 
 export interface NavigationEntry extends Kit.NavigationNode {
   readonly frame: FrameEntry
@@ -179,6 +188,11 @@ export interface RequestEntry {
   responseHeaders: Network.Headers | undefined
   url: string
   readonly frame: FrameEntry | undefined
+  /**
+   * The context its sizes and timing are kept in: its frame's, or for a service worker's script download, which
+   * has no frame, the registering page's.
+   */
+  readonly context: ContextEntry | undefined
   readonly navigation: NavigationEntry | undefined
   readonly worker: WorkerEntry | undefined
   /** Completes when the last hop finishes loading, or fails with the browser's error text. */
@@ -191,8 +205,22 @@ export interface RequestEntry {
   readonly cause: Option.Option<NetworkRequest.Cause>
   /** Each hop's body, as `Network.requestWillBeSent` carried it, text (Q164; Q221). */
   readonly postData: Array<string | undefined>
+  /** The current hop's method, from its request event. */
+  method: string
   /** The current hop's headers as the request event gave them, which leave its cookies out (Q158). */
   requestHeaders: Network.Headers
+  /**
+   * The hop a route paused at its request phase: its response carries no headers as sent, so they wait for
+   * `Network.loadingFinished`'s metrics.
+   */
+  pausedHop?: NetworkRequest.HopId | undefined
+  /**
+   * The headers WebKit accepted a route's continue of the paused hop with, which a redirect or a failure, reported
+   * with no headers as sent, falls back to. They lack what the network adds, such as `Content-Length` and `Host`.
+   */
+  routedHeaders?: Network.Headers | undefined
+  /** The paused hop's headers as sent are still to be reported. */
+  sentPending?: boolean | undefined
   /**
    * A document's response body, read as its load finished where a body collection is declared: WebKit forgets it
    * once the page navigates on (Q179).
@@ -217,6 +245,13 @@ export type ObligationEntry =
     readonly page: PageEntry
     /** The answer sent, reported when the dialog closes; cleared when Automation rejects it. */
     answer: { readonly accepted: boolean; readonly userText: Option.Option<string> } | undefined
+  }
+  | {
+    readonly _tag: "FileChooser"
+    readonly id: Adapter.ObligationId
+    readonly page: PageEntry
+    /** The input that opened it, where its frame recorded one. */
+    readonly element: Adapter.NodeBinding | undefined
   }
 
 export interface HandleEntry {
@@ -267,6 +302,13 @@ export interface State extends Kit.Ending {
   /** Each object group's anchor in a realm, an object made in it, by `anchorKey` (QUIRKS.md, Q132 and Q185). */
   readonly anchors: Cache.Cache<string, string, Adapter.AdapterError>
   readonly connections: Map<string, NetworkConnection.Id>
+  /**
+   * The URLs of WebSockets created whose handshake hasn't been sent, by request key: `webSocketCreated` names it,
+   * the handshake's request event doesn't. With each, the request id its handshake will have, which the socket's
+   * connection names when it opens. Each stays until its handshake is sent, its socket closes or fails, or its
+   * target ends.
+   */
+  readonly webSocketUrls: Map<string, { readonly url: string; readonly request: NetworkRequest.Id }>
   /** Requests each target has paused and not resolved: its interception stays on while there are any. */
   readonly pausedRequests: Map<TargetEntry, number>
   /** A failed navigation whose error page loads next, by its frame (QUIRKS.md, Q199). */
@@ -284,9 +326,11 @@ export interface State extends Kit.Ending {
   readonly pairedHandles: Set<string>
   readonly pairing: Semaphore.Semaphore
   /**
-   * Held while a page is given emulated focus and the browser's other emulated pages are checked, so that one page's
-   * activation never falls between another's activation and its check. One per launched browser, since every
+   * Held while a page is given emulated focus and the browser's other emulated pages are checked, and while a page
+   * created under the system's focus is given it, which nothing checks, so that one page's activation never falls
+   * between another's activation and its check. One per launched browser, since every
    * context's process puts its windows on the same display, whose window manager moves focus across all of them.
+   * Taken only through `withFocusPermit`, which waits for it no longer than the operation's deadline.
    */
   readonly focusPermit: Semaphore.Semaphore
   /** The window's size less the viewport's, measured once per process: its toolbar. */
@@ -298,6 +342,8 @@ export interface State extends Kit.Ending {
   readonly wheelStates: Map<string, { width: number; height: number }>
   /** Each frame's Automation handle, once found. */
   readonly frameHandles: WeakMap<FrameEntry, Automation.FrameHandle>
+  /** The connection's scope, where each launched process's file choosers are watched; set as it connects. */
+  scope: Scope.Scope | undefined
 }
 
 /** A connection's empty state. */
@@ -359,6 +405,7 @@ export const make = (options: {
     helpers: options.helpers,
     anchors: options.anchors,
     connections: new Map(),
+    webSocketUrls: new Map(),
     pausedRequests: new Map(),
     errorPageFor: new Map(),
     errorLoaders: new Map(),
@@ -373,7 +420,8 @@ export const make = (options: {
     naturalViewports: new WeakMap(),
     naturalWindows: new WeakMap(),
     wheelStates: new Map(),
-    frameHandles: new WeakMap()
+    frameHandles: new WeakMap(),
+    scope: undefined
   }
 }
 
