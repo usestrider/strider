@@ -4,6 +4,7 @@
  * `beforeunload`), and the `Browser` domain's downloads.
  */
 import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
@@ -25,6 +26,7 @@ import * as Proxy from "../proxy.ts"
 import * as Urls from "../urls.ts"
 import { applyDownloads, restoreContext } from "./declare.ts"
 import { whileSwapping } from "./navigation.ts"
+import * as Responses from "./responses.ts"
 import {
   ContextEntry,
   contextLock,
@@ -33,8 +35,10 @@ import {
   type DownloadEntry,
   type Event,
   forgetRetiredFrames,
+  type FrameEntry,
   frameOf,
   keepEndedFramesIfDeclared,
+  type PageEntry,
   pageNow,
   pageOf,
   type State,
@@ -63,7 +67,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       state.buffer.emit({
         _tag: "DownloadStarted",
         download: download.id,
-        page: frame.page.id,
+        page: downloadingPage(state, frame).id,
         url: Urls.reported(params.url),
         suggestedFilename: params.suggestedFilename
       })
@@ -106,6 +110,20 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       })
     })
 
+/**
+ * The page a download belongs to: its frame's, unless that frame is the main frame of a popup still on its initial
+ * `about:blank`, as one a `target=_blank` link or `window.open` opens to load an attachment, which Chromium closes
+ * once the download starts. That download is its opener's, as BiDi reports it. An opener not yet attached, or
+ * already ended, leaves it on the popup, the one page of the two a subscription can reach.
+ */
+const downloadingPage = (state: State, frame: FrameEntry): PageEntry => {
+  const page = frame.page
+  if (frame.parent !== undefined || page.openerId === undefined) return page
+  if (frame.document !== undefined && !frame.document.initialBlank) return page
+  const opener = state.targetsById.get(page.openerId)?.page
+  return opener === undefined || opener.ended ? page : opener
+}
+
 // ── Contexts and pages ────────────────────────────────────────────────────────────────────────────────────
 
 export const createUserContext = Effect.fnUntraced(function*(state: State, options: Adapter.UserContextOptions) {
@@ -124,7 +142,10 @@ export const createUserContext = Effect.fnUntraced(function*(state: State, optio
     Target.createBrowserContext({
       disposeOnDetach: !options.reclaimable,
       ...(Option.isSome(options.proxy)
-        ? { proxyServer: Proxy.endpoint(options.proxy.value), proxyBypassList: options.proxy.value.bypass.join(",") }
+        ? {
+          proxyServer: Proxy.endpoint(options.proxy.value),
+          proxyBypassList: ChromiumLauncher.proxyBypass(options.proxy.value).join(",")
+        }
         : certificateProxy !== undefined
         // HTTPS and WebSocket over TLS only, loopback included, so local sites get the certificate too
         ? { proxyServer: `https=127.0.0.1:${certificateProxy}`, proxyBypassList: "<-loopback>" }
@@ -135,7 +156,15 @@ export const createUserContext = Effect.fnUntraced(function*(state: State, optio
     }).pipe(Protocol.on(state.root()))
   )
   // From the reply on, every failure, including interruption, removes the context under a fresh budget
-  return yield* initializeContext(state, browserContextId, options).pipe(Effect.uninterruptible)
+  const id = yield* Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function*() {
+      const created = yield* initializeContext(state, browserContextId, options)
+      yield* waitCreationDelivered(state, "Target.createBrowserContext", rollback(state, created), restore)
+      return created
+    })
+  )
+  yield* contextOf(state, id)
+  return id
 })
 
 /** Seeds a context Chromium just created, and removes it if that fails; its id, once it is ready. */
@@ -165,6 +194,8 @@ const initializeContext = Effect.fnUntraced(function*(
       ...(options.requestSizes ? { requestSizes: true } : {})
     })
   )
+  // A declaration that follows sets the behavior itself; a second command here would only add a round trip
+  if (options.downloadsDeclared === true) return entry.id
   yield* Kit.protocol(applyDownloads(state, entry)).pipe(
     Effect.interruptible,
     Effect.onError(() => rollback(state, entry.id))
@@ -174,6 +205,42 @@ const initializeContext = Effect.fnUntraced(function*(
 
 /** The rollback's budget, fresh: the creation's own may have passed. */
 const rollbackMillis = 5000
+
+const abandonedFailure = Effect.fnUntraced(function*(method: string) {
+  const deadline = yield* ProtocolClient.CommandDeadline
+  const timeout = Option.isSome(deadline)
+    ? Duration.millis(yield* BrowserClock.left(deadline.value))
+    : yield* Protocol.CommandTimeout
+  return yield* Effect.fail(Kit.protocolError(
+    new Protocol.ProtocolError({ reason: new Protocol.NoReply({ method, timeout }) })
+  ))
+})
+
+/**
+ * Waits for held facts to reach the model after a creation has acquired its browser resource, racing the wait
+ * against `ProtocolClient.CreationAbandoned`. On timeout, interruption, or abandonment, runs `cleanup` immediately
+ * so the resource does not outlive its caller behind an unrelated hold.
+ */
+const waitCreationDelivered = Effect.fnUntraced(function*(
+  state: State,
+  method: string,
+  cleanup: Effect.Effect<void>,
+  restore: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+) {
+  if (!state.buffer.hasPending()) return
+  const abandoned = yield* ProtocolClient.CreationAbandoned
+  const wait = Option.isNone(abandoned)
+    ? Responses.waitDelivered(state, method)
+    : Effect.suspend(() =>
+      Deferred.isDoneUnsafe(abandoned.value)
+        ? abandonedFailure(method)
+        : Effect.raceFirst(
+          Responses.waitDelivered(state, method),
+          Deferred.await(abandoned.value).pipe(Effect.andThen(abandonedFailure(method)))
+        )
+    )
+  yield* restore(wait).pipe(Effect.onExit((exit) => Exit.isFailure(exit) ? cleanup : Effect.void))
+})
 
 /**
  * Removes a context whose initialization failed. When the removal can't be confirmed, the context is released: the
@@ -192,6 +259,23 @@ const rollback = (state: State, id: UserContext.Id) =>
     yield* Effect.logWarning(`CDP context ${id} initialization rollback could not confirm removal`)
     // Delivered in the connection's scope, so the rollback's budget doesn't wait on the fold
     state.buffer.start(state.buffer.run(() => state.buffer.emit({ _tag: "UserContextReleased", context: id })))
+  }))
+
+/** Removes a page whose post-ready delivery wait failed, was interrupted, or was abandoned. */
+const rollbackPage = (state: State, id: L1Target.NavigableId) =>
+  Operation.detached(Effect.gen(function*() {
+    const at = yield* BrowserClock.after(rollbackMillis)
+    const closed = yield* closePage(state, id, { runBeforeUnload: false }).pipe(
+      Effect.provideService(ProtocolClient.CommandDeadline, Option.some(at)),
+      BrowserClock.until(at),
+      Effect.map(Option.isSome),
+      Effect.catchIf(
+        (error) => error.reason._tag === "Gone",
+        () => Effect.succeed(true)
+      ),
+      Effect.catch(() => Effect.succeed(false))
+    )
+    if (!closed) yield* Effect.logWarning(`CDP page ${id} creation rollback could not confirm close`)
   }))
 
 export const removeUserContext = Effect.fnUntraced(function*(state: State, id: UserContext.Id) {
@@ -291,6 +375,10 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
     return yield* Effect.fail(Kit.gone({ _tag: "Browser" }, new L1Target.Vanished({})))
   }
   yield* Deferred.await(page.ready)
+  yield* Effect.uninterruptibleMask((restore) =>
+    waitCreationDelivered(state, "Target.createTarget", rollbackPage(state, page.id), restore)
+  )
+  yield* pageNow(state, page.id)
   return page.id
 })
 
@@ -322,10 +410,11 @@ export const closePage = Effect.fnUntraced(
   }
 )
 
-export const activatePage = (state: State, id: L1Target.NavigableId) =>
-  pageOf(state, id).pipe(
-    Effect.flatMap((page) => Kit.protocol(Page.bringToFront().pipe(Protocol.on(page.target.session))))
-  )
+export const activatePage = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId) {
+  const page = yield* pageOf(state, id)
+  yield* Kit.protocol(Page.bringToFront().pipe(Protocol.on(page.target.session)))
+  yield* Responses.waitDelivered(state, "Page.bringToFront")
+})
 
 /**
  * Collects garbage on the page's session and on each of its out-of-process frames' sessions, since a frame out of

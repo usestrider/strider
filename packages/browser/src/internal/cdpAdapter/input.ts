@@ -5,13 +5,14 @@
  * Escape canceling one; and the elements input acts on by binding: an iframe's frame, a file input's files.
  */
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as DOM from "../../cdp/DOM.ts"
 import * as Input from "../../cdp/Input.ts"
 import * as Runtime from "../../cdp/Runtime.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
-import type * as L1Target from "../../Target.ts"
+import * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Gestures from "../input.ts"
@@ -19,8 +20,10 @@ import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Evaluation from "./evaluation.ts"
 import { heldButton, keyCode, keyLocation, modifierBits } from "./mapping.ts"
+import * as Responses from "./responses.ts"
 import {
   closingOf,
+  closingReason,
   type DocumentEntry,
   documentOf,
   type DragEntry,
@@ -75,6 +78,8 @@ const mouseCommand = (
     button: event.type === "move" ? heldButton(event.buttons) : event.button,
     buttons: event.buttons,
     clickCount: event.clickCount,
+    // A mouse has no pressure sensor, so its pointer events report 0.5 while a button is held and 0 otherwise
+    force: event.buttons !== 0 ? 0.5 : 0,
     modifiers: modifierBits(event.modifiers)
   })
 
@@ -168,11 +173,11 @@ const dragCall = (functionDeclaration: string): Adapter.EvaluationCall => ({
  */
 const watchDragStart = Effect.fnUntraced(
   function*(state: State, document: DocumentEntry) {
-    const id = yield* Evaluation.realm(state, document.id, utilityWorld)
+    const id = yield* Evaluation.ensureRealm(state, document.id, utilityWorld)
     const realm = yield* realmOf(state, id)
     const generation = document.generation
     if (watching.get(realm) === generation) return
-    yield* Evaluation.evaluate(
+    yield* Evaluation.evaluateNow(
       state,
       id,
       dragCall(
@@ -197,7 +202,7 @@ const watchDragStart = Effect.fnUntraced(
  */
 const dragStarted = Effect.fnUntraced(
   function*(state: State, document: DocumentEntry) {
-    const id = yield* Evaluation.realm(state, document.id, utilityWorld)
+    const id = yield* Evaluation.ensureRealm(state, document.id, utilityWorld)
     const realm = yield* realmOf(state, id)
     const on = Protocol.on(realm.target.session)
     // A context destroyed meanwhile is a realm that is gone, as an evaluation in it would report
@@ -365,7 +370,7 @@ const frameBoxes = Effect.fnUntraced(function*(state: State, page: PageEntry, ta
     const root = roots.length === 1 ? roots[0]! : undefined
     if (root?.document === undefined) return undefined
     const children = [...state.frames.values()].filter((each) => each.parent === root).length
-    const realm = yield* realmOf(state, yield* Evaluation.realm(state, root.document.id, utilityWorld))
+    const realm = yield* realmOf(state, yield* Evaluation.ensureRealm(state, root.document.id, utilityWorld))
     const { result } = yield* Kit.protocol(
       Runtime.evaluate({
         expression: frameBoxesExpression,
@@ -459,6 +464,21 @@ const leaveSessions = Effect.fnUntraced(function*(
   }
 })
 
+/** Why a page whose session ended under a command ends: as its detach ends it (`targets.ts`), if it hasn't yet. */
+const pageEnd = (state: State, page: PageEntry, ended: Protocol.SessionEnded): L1Target.CloseReason =>
+  state.endedPages.get(page.id) ?? (ended.why === "connectionLost"
+    ? Kit.closed(state)
+    : ended.why === "modelUnavailable"
+    ? new L1Target.ModelUnavailable({})
+    : closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" }))
+
+// Marks `events` acknowledged only when the post-dispatch delivery wait fails or is interrupted, never when
+// `dispatchInput` succeeds, so a successful dispatch leaves no stale acknowledgment on `events`.
+const waitInputDelivered = (state: State, method: string, events: ReadonlyArray<Adapter.InputEvent>) =>
+  Responses.waitDelivered(state, method).pipe(
+    Effect.onExit((exit) => Exit.isFailure(exit) ? Effect.sync(() => Gestures.acknowledged(events)) : Effect.void)
+  )
+
 /**
  * Input in the page's coordinates goes on the page's session; pages with child frames keep sequential
  * acknowledgments. Pointer input aimed into frames of one out-of-process session goes on that session, in its own
@@ -500,6 +520,37 @@ export const dispatchInput = Effect.fnUntraced(
             return found
           })
         )
+    // The page's own session ending under a command is the page gone, for the reason the page ends with; a frame's
+    // session ending while the page lives stays the protocol's error
+    const protocol = (session: ProtocolClient.Session) => <A, R>(effect: Effect.Effect<A, Protocol.ProtocolError, R>) =>
+      Effect.mapError(effect, (error) =>
+        error.reason._tag === "SessionEnded" && session === page.target.session
+          ? Kit.gone({ _tag: "Page", id: page.id }, pageEnd(state, page, error.reason))
+          : Kit.protocolError(error))
+    // The call's last command was written, and its session then ended: the page took it, and its handler ended the
+    // session, as a release whose handler closes the page does. Chromium never replies to such a command, so the
+    // write is the evidence it was delivered
+    let lastWritten = false
+    let terminal = false
+    const write = <M extends string, P>(
+      command: Protocol.Command<M, P, void>,
+      session: ProtocolClient.Session,
+      last: boolean
+    ) =>
+      last
+        ? session.sendOrdered([command], () => {
+          lastWritten = true
+        }).pipe(
+          Effect.catchIf(
+            (error) => lastWritten && error.reason._tag === "SessionEnded",
+            () =>
+              Effect.sync(() => {
+                terminal = true
+              })
+          ),
+          protocol(session)
+        )
+        : protocol(session)(Protocol.on(command, session))
     const on = <M extends string, P, A>(command: Protocol.Command<M, P, A>) => Protocol.on(command, sent.target.session)
     const onPageSession = Protocol.on(page.target.session)
     const click = Gestures.singleClick(events)
@@ -515,11 +566,24 @@ export const dispatchInput = Effect.fnUntraced(
       // must only abandon the reply, since another release would deliver an extra mouseup to the page.
       yield* leaveSessions(state, page, sent.target, modifierBits(click[0].modifiers))
       let releaseWritten = false
-      const release = Kit.protocol(sent.target.session.sendOrdered([mouseCommand(click[2], sent)], () => {
+      // A release written whose session then ended was delivered: its handler closed the page, and Chromium
+      // drops the reply of a command whose page it closes
+      const release = sent.target.session.sendOrdered([mouseCommand(click[2], sent)], () => {
         releaseWritten = true
-      }))
+      }).pipe(
+        Effect.catchIf(
+          (error) => releaseWritten && error.reason._tag === "SessionEnded",
+          () =>
+            Effect.sync(() => {
+              terminal = true
+            })
+        ),
+        protocol(sent.target.session)
+      )
       yield* Effect.gen(function*() {
-        yield* Kit.protocol(sent.target.session.sendOrdered(click.slice(0, 2).map((each) => mouseCommand(each, sent))))
+        yield* protocol(sent.target.session)(
+          sent.target.session.sendOrdered(click.slice(0, 2).map((each) => mouseCommand(each, sent)))
+        )
         yield* release
       }).pipe(
         // The release is owed until the browser is known to have accepted one: the caller's accounting records it
@@ -547,11 +611,15 @@ export const dispatchInput = Effect.fnUntraced(
           })
         )
       )
+      if (!terminal && !page.ended) {
+        yield* waitInputDelivered(state, "Input.dispatchMouseEvent", events)
+      }
       return
     }
     let written = false
     for (const event of events) {
       written ||= event !== events[0]
+      const last = event === events.at(-1)
       switch (event._tag) {
         case "Mouse": {
           // A held press keeps input that names no frame, as one that names its frame keeps it below; an
@@ -611,13 +679,13 @@ export const dispatchInput = Effect.fnUntraced(
           const held = event.type === "move" && event.buttons !== 0
           if (held && !state.interceptingDrags.has(page.id)) {
             state.interceptingDrags.add(page.id)
-            yield* Kit.protocol(Input.setInterceptDrags({ enabled: true }).pipe(onPageSession))
+            yield* protocol(page.target.session)(Input.setInterceptDrags({ enabled: true }).pipe(onPageSession))
           }
           if (!held) {
             if (event.type === "up" && event.buttons === 0) releasePress(state, page)
             const to = event.type === "down" ? sent : captured
             yield* leaveSessions(state, page, to.target, modifierBits(event.modifiers))
-            yield* Kit.protocol(mouseCommand(event, to).pipe(Protocol.on(to.target.session)))
+            yield* write(mouseCommand(event, to), to.target.session, last)
             break
           }
           // Chromium announces the drag a held move starts after the move's reply, in no fixed order with it, but
@@ -626,7 +694,7 @@ export const dispatchInput = Effect.fnUntraced(
           const documents = dragDocuments(state, page, state.pressedIn.get(page.id), landed)
           yield* Effect.forEach(documents, (document) => watchDragStart(state, document), { concurrency: "unbounded" })
           yield* leaveSessions(state, page, captured.target, modifierBits(event.modifiers))
-          yield* Kit.protocol(mouseCommand(event, captured).pipe(onCaptured))
+          yield* protocol(captured.target.session)(mouseCommand(event, captured).pipe(onCaptured))
           const started = yield* Effect.forEach(documents, (document) => dragStarted(state, document), {
             concurrency: "unbounded"
           })
@@ -640,7 +708,7 @@ export const dispatchInput = Effect.fnUntraced(
         case "Wheel":
           // A wheel goes to what is under its point, a button held or not
           if (frameless) sent = yield* aim(event.x, event.y)
-          yield* Kit.protocol(
+          yield* write(
             Input.dispatchMouseEvent({
               type: "mouseWheel",
               x: event.x - sent.x,
@@ -648,7 +716,9 @@ export const dispatchInput = Effect.fnUntraced(
               deltaX: event.deltaX,
               deltaY: event.deltaY,
               modifiers: modifierBits(event.modifiers)
-            }).pipe(on)
+            }),
+            sent.target.session,
+            last
           )
           break
         case "Key": {
@@ -661,12 +731,12 @@ export const dispatchInput = Effect.fnUntraced(
             // `dragleave`, and the source then sees `dragend`
             state.drags.delete(page.id)
             state.escapeCanceled.add(page.id)
-            yield* Kit.protocol(
+            yield* protocol(drag.at.target.session)(
               Input.dispatchDragEvent({ type: "dragOver", x: -1, y: -1, data: drag.data }).pipe(
                 Protocol.on(drag.at.target.session)
               )
             )
-            yield* Kit.protocol(
+            yield* protocol(drag.at.target.session)(
               Input.dispatchDragEvent({ type: "dragCancel", x: drag.at.x, y: drag.at.y, data: drag.data }).pipe(
                 Protocol.on(drag.at.target.session)
               )
@@ -676,7 +746,7 @@ export const dispatchInput = Effect.fnUntraced(
           if (event.key === "Escape" && event.type === "up" && state.escapeCanceled.delete(page.id)) break
           const text = Option.getOrUndefined(event.text)
           const code = keyCode(event.key, event.code)
-          yield* Kit.protocol(
+          yield* write(
             Input.dispatchKeyEvent({
               type: event.type === "up" ? "keyUp" : text === undefined ? "rawKeyDown" : "keyDown",
               key: event.key,
@@ -687,12 +757,14 @@ export const dispatchInput = Effect.fnUntraced(
               ...(keyLocation(event.code) === 3 ? { isKeypad: true } : { location: keyLocation(event.code) }),
               ...(text === undefined ? {} : { text: Redacted.make(text), unmodifiedText: Redacted.make(text) }),
               ...(code === undefined ? {} : { windowsVirtualKeyCode: code, nativeVirtualKeyCode: code })
-            }).pipe(onPageSession)
+            }),
+            page.target.session,
+            last
           )
           break
         }
         case "InsertText":
-          yield* Kit.protocol(Input.insertText({ text: Redacted.make(event.text) }).pipe(onPageSession))
+          yield* write(Input.insertText({ text: Redacted.make(event.text) }), page.target.session, last)
           break
         case "Touch":
           if (frameless) {
@@ -702,7 +774,7 @@ export const dispatchInput = Effect.fnUntraced(
             if (event.type === "end" || event.type === "cancel") state.touchCapture.delete(page.id)
             else state.touchCapture.set(page.id, sent)
           }
-          yield* Kit.protocol(
+          yield* write(
             Input.dispatchTouchEvent({
               type: event.type === "start"
                 ? "touchStart"
@@ -713,10 +785,15 @@ export const dispatchInput = Effect.fnUntraced(
                 : "touchCancel",
               touchPoints: event.points.map((point) => ({ x: point.x - sent.x, y: point.y - sent.y, id: point.id })),
               modifiers: modifierBits(event.modifiers)
-            }).pipe(on)
+            }),
+            sent.target.session,
+            last
           )
           break
       }
+    }
+    if (events.length > 0 && !terminal && !page.ended) {
+      yield* waitInputDelivered(state, "Input.dispatchInput", events)
     }
   }
 )
@@ -728,13 +805,17 @@ export const contentFrame = Effect.fnUntraced(function*(state: State, node: Adap
       Protocol.on(document.frame.owner.session)
     )
   )
-  return Option.fromUndefinedOr(frameOf(state, described.node.frameId)?.id)
+  const frame = frameOf(state, described.node.frameId)
+  if (frame === undefined) return Option.none()
+  yield* Responses.waitDelivered(state, "DOM.describeNode")
+  return frame.removed ? Option.none() : Option.some(frame.id)
 })
 
 export const setInputFiles = Effect.fnUntraced(
   function*(state: State, node: Adapter.NodeBinding, files: ReadonlyArray<string>) {
     const document = yield* documentOf(state, node.document)
     yield* setFileInputFiles(state, document, Number(node.binding), files)
+    yield* Responses.waitDelivered(state, "DOM.setFileInputFiles")
   }
 )
 
@@ -799,7 +880,7 @@ export const setFileInputFiles = Effect.fnUntraced(
     const set = DOM.setFileInputFiles({ files: [...files], backendNodeId: backendNodeId as DOM.BackendNodeId })
       .pipe(on)
     if (files.length === 0) return yield* Kit.protocol(set)
-    const realm = yield* realmOf(state, yield* Evaluation.realm(state, document.id, utilityWorld))
+    const realm = yield* realmOf(state, yield* Evaluation.ensureRealm(state, document.id, utilityWorld))
     const objectGroup = `__strider_files_${++fileInputGroups}`
     yield* Kit.protocol(
       Effect.gen(function*() {

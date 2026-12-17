@@ -31,6 +31,7 @@ import type * as BoundedAdapter from "../../../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../../../src/internal/browserClock.ts"
 import * as Handles from "../../../src/internal/handles.ts"
 import * as Operation from "../../../src/internal/operation.ts"
+import * as StorageStates from "../../../src/internal/storageState.ts"
 import type * as Target from "../../../src/Target.ts"
 import { connection, type Record as TraceRecord } from "../failureTrace.ts"
 import * as StorageLeft from "../storageLeft.ts"
@@ -329,6 +330,23 @@ export const probeStalledRead = Effect.fnUntraced(
 )
 
 /**
+ * The context's cookies and the storage of the origins its documents have open. An export would also read every
+ * origin the context saw before, from a page of its own, after every case; `StorageLeft` checks those. A handle this
+ * package didn't make, such as a test's stand-in, exports as it says.
+ */
+const openStorage = (context: UserContext.UserContext) => {
+  let target: ReturnType<typeof Handles.target>
+  try {
+    target = Handles.target(context)
+  } catch {
+    return context.exportStorageState
+  }
+  return target._tag === "UserContext"
+    ? StorageStates.exportState(target.behind.runtime, context, target.behind.entry, { history: false })
+    : context.exportStorageState
+}
+
+/**
  * Reads the context's cookies and storage from a closing page and notes what it holds. A read the page doesn't answer
  * in time is noted as unreadable, as ever, after the probes of `probeStalledRead` have recorded what they found.
  */
@@ -340,7 +358,7 @@ export const readStorage = (
   deadline: Duration.Input = "5 seconds",
   owner?: Scope.Scope
 ) =>
-  context.exportStorageState.pipe(
+  openStorage(context).pipe(
     Deadline.within(deadline),
     Effect.flatMap((state) => note(stored(state))),
     Effect.catchTag("TargetGone", () => Effect.void),

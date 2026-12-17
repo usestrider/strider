@@ -31,6 +31,7 @@ const setup = (BlobConstructor = Blob) => {
     btoa,
     atob,
     queueMicrotask,
+    // oxlint-disable-next-line typescript/no-extraneous-class -- dummy native WebSocket constructor for shim test
     WebSocket: class Native {},
     location: { href: "http://example.com/" },
     console: {
@@ -80,6 +81,7 @@ describe("WebSocket shim admission and conversion", () => {
       URL,
       EventTarget,
       Event,
+      // oxlint-disable-next-line typescript/no-extraneous-class -- dummy native WebSocket constructor for shim test
       WebSocket: class Native {},
       Blob,
       location: { href: "http://example.com/" },
@@ -107,6 +109,7 @@ describe("WebSocket shim admission and conversion", () => {
       EventTarget,
       Event,
       DOMException,
+      // oxlint-disable-next-line typescript/no-extraneous-class -- dummy native WebSocket constructor for shim test
       WebSocket: class Native {
         constructor() {
           throw new DOMException("Invalid WebSocket URL", "SyntaxError")
@@ -142,6 +145,7 @@ describe("WebSocket shim admission and conversion", () => {
       EventTarget,
       Event,
       DOMException,
+      // oxlint-disable-next-line typescript/no-extraneous-class -- dummy native WebSocket constructor for shim test
       WebSocket: class Native {},
       Blob,
       location: { href: "http://example.com/" },
@@ -177,6 +181,7 @@ describe("WebSocket shim admission and conversion", () => {
       EventTarget,
       Event,
       DOMException,
+      // oxlint-disable-next-line typescript/no-extraneous-class -- dummy native WebSocket constructor for shim test
       WebSocket: class Native {
         constructor(url: string) {
           if (!/^wss?:/.test(url)) throw new DOMException("Invalid WebSocket URL", "SyntaxError")
@@ -231,6 +236,7 @@ describe("WebSocket shim admission and conversion", () => {
       URL,
       EventTarget,
       Event,
+      // oxlint-disable-next-line typescript/no-extraneous-class -- dummy native WebSocket constructor for shim test
       WebSocket: class Native {},
       Blob,
       location: { href: "http://example.com/" },

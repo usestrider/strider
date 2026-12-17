@@ -1,6 +1,7 @@
 import { Browser } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Effect from "effect/Effect"
+import type * as Scope from "effect/Scope"
 import type * as Adapter from "../../src/internal/adapter.ts"
 import * as BrowserImpl from "../../src/internal/browser.ts"
 import * as BrowserClock from "../../src/internal/browserClock.ts"
@@ -10,7 +11,7 @@ export const harness = Effect.fnUntraced(
   function*(
     test: (
       bridge: () => Adapter.HostBridge
-    ) => Effect.Effect<void, unknown, Browser.Browser | import("effect/Scope").Scope>,
+    ) => Effect.Effect<void, unknown, Browser.Browser | Scope.Scope>,
     evaluate?: Adapter.AdapterConnection["evaluate"],
     options?: { readonly capture?: boolean; readonly releaseHandles?: Adapter.AdapterConnection["releaseHandles"] }
   ) {

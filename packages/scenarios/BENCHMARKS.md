@@ -26,10 +26,9 @@ score can hide a slow operation. A failed operation or wrong result always exits
 The `launch-first-page` case records launch availability, first isolated page acquisition, and their combined
 wall time from the same browser in `lifecyclePhases`. Entries are in measured pair order for each library;
 warmups are checked and discarded. Page evaluation, viewport/DPR checks, observed default/total page counts,
-process argument capture and cleanup are outside timing. The ordinary Strider launch is checked for one
-default page; explicitly passing `--strider-arg=--no-startup-window` requires zero. Playwright creates one
-isolated context and page, with the same viewport and DPR. The combined case does not wait for Strider's
-unrelated startup-page gate or add its cost to the first-page phase.
+process argument capture and cleanup are outside timing. Strider launches Chromium without its startup window,
+as Playwright does, so both are checked for no default page. Playwright creates one isolated context and page,
+with the same viewport and DPR.
 
 | Case                     | Timed work                                                                                                      |
 | ------------------------ | --------------------------------------------------------------------------------------------------------------- |
@@ -84,12 +83,11 @@ checked against the integration pin. Persistent browsers are used except for `la
 gets a fresh profile; warmup reduces library and OS cache effects, so this is not a cold-machine startup test.
 `first-page` checks that the acquired page evaluates `document.URL` as `about:blank`. It includes context
 creation and the same viewport configuration as `page-lifecycle`. Both `first-page` and `shutdown` start
-immediately after Browser availability. Strider has an initial observed `about:blank` page whose setup gate
-can still be running; Playwright's nonpersistent launch has no initial targets or owned contexts. First-page
-acquisition can overlap Strider's initial-page setup, and shutdown can interrupt it. The shutdown case creates
+immediately after Browser availability. Neither launch has an initial page: Strider launches Chromium without its
+startup window, and Playwright's nonpersistent launch has no initial targets or owned contexts. The shutdown case creates
 no additional context or page. Strider disposes its scope, signals the process and removes its temporary profile;
 Playwright uses its supported `browser.close()` path. Shutdown costs and first-page comparisons describe these
-supported defaults with different initial resources, readiness and release paths, rather than equal work.
+supported defaults with different readiness and release paths, rather than equal work.
 `repeated-lifecycle` reports the sum of acquisition and release times for five sequential isolated context/page
 cycles, not a per-cycle average. Between timers, it checks `about:blank`, one additional live page and return
 to the initial page count after every release. Strider also awaits each context's acknowledged terminal state;

@@ -13,7 +13,7 @@
  * @stability unstable
  * @since 0.1.0
  */
-import * as Effect from "effect/Effect"
+import type * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
@@ -214,6 +214,10 @@ export interface NextFilter extends Filter {
  * the wait gives its `PageNavigation` once its document reaches `waitUntil`; if it didn't, the wait fails with the
  * `PageError` that `goto` would give, such as `NavigationFailed`. `url` matches where the page went, after any
  * redirects, or, for a navigation that failed, where it was going.
+ *
+ * With `frames: "all"`, a frame's navigation ends when the frame is removed, before or after it commits, and
+ * the wait fails with `TargetGone` (`FrameDetached`), as `Frame.goto` does, rather than the failure the browser
+ * reports for the canceled load.
  *
  * On a page the program didn't open, such as a persistent profile's first tab or a tab open in a browser it
  * attached to, the wait starts once Strider has read the page's frames. A navigation the page finishes before then

@@ -1,7 +1,7 @@
 /**
  * `locator` takes an XPath expression built by `Locator.xpath` wherever it takes CSS.
  */
-import { Locator, Page } from "@usestrider/browser"
+import { Locator, type Page } from "@usestrider/browser"
 import { describe, expect, it } from "tstyche"
 
 declare const page: Page.ReadonlyPage
