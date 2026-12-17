@@ -5953,7 +5953,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const { url } = yield* fixture(() => `<input id="d" type="file" webkitdirectory>`)
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               for (const given of [import.meta.filename, relativeFile]) {
                 const result = yield* page.locator("#d").setInputFiles(FileInput.local(given)).pipe(
                   Effect.exit
