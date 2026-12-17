@@ -15,8 +15,22 @@ import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
 import { bytesOf, headersOf, resourceType } from "./mapping.ts"
-import { continued, pause, requestSnapshot } from "./obligations.ts"
-import { type Event, navigableOf, placement, type RequestEntry, settleChallenge, type State } from "./state.ts"
+import { continued, pause, probeChallenge, requestSnapshot } from "./obligations.ts"
+import {
+  type Event,
+  hasCredentialTarget,
+  type HeldChallenge,
+  navigableOf,
+  networkContextOf,
+  originCredentialTarget,
+  placement,
+  proxyCredentialTarget,
+  rememberCredentialTarget,
+  rememberUrlCredentials,
+  type RequestEntry,
+  settleChallenge,
+  type State
+} from "./state.ts"
 import { endNavigation, startNavigation } from "./tree.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -32,11 +46,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         if (params.isBlocked) state.buffer.later(continued(state, "request", data.request))
         return
       }
+      const context = networkContextOf(state, params, request)
+      rememberUrlCredentials(state, context, data.url)
       if (request !== undefined && params.redirectCount > request.redirects) {
         // The earlier hop's id stays, so a body read for it says it was a redirect (QUIRKS.md, Q39)
         const previous = request.finished
         request.finished = Deferred.makeUnsafe()
         request.terminalRedirect = false
+        request.challenge = undefined
+        request.releasedChallengeTarget = undefined
         request.redirects = params.redirectCount
         request.hop = state.ids.hop(request.id, request.redirects)
         request.bodySizes[request.redirects] = data.bodySize
@@ -45,8 +63,17 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       } else if (request?.challenge !== undefined && params.redirectCount === request.redirects) {
         // Firefox retries a request whose challenge got credentials under the same id and redirect count: the same
         // hop, sent again with the credentials, so the 401 or 407 wasn't its response, as Chromium reports it
+        rememberCredentialTarget(state, context, request.challenge.target)
         request.challenge = undefined
+        request.releasedChallengeTarget = undefined
         retry = true
+      } else if (request !== undefined && params.redirectCount === request.redirects) {
+        // A retry after a 401 or 407 was already released (for example, from credentials Firefox cached outside
+        // Strider): remember its target so a wrong guess happens at most once per target.
+        if (request.releasedChallengeTarget !== undefined) {
+          rememberCredentialTarget(state, context, request.releasedChallengeTarget)
+          request.releasedChallengeTarget = undefined
+        }
       } else if (request === undefined) {
         let navigation = params.navigation === null ? undefined : state.navigations.get(params.navigation)
         if (
@@ -74,6 +101,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           bidi: data.request,
           redirects: params.redirectCount,
           hop: state.ids.hop(id, params.redirectCount),
+          context,
           navigable: navigableOf(state, params.context),
           navigation: navigation !== undefined && resourceType(data) === "document" ? navigation : undefined,
           cause: Option.none(),
@@ -160,14 +188,34 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       })
       facts.push({ _tag: "ResponseReceived", response })
       // A challenge is the hop's response unless credentials answer it, which make Firefox send the hop again
-      // (beforeRequestSent above): it waits for the answer to its authRequired. A route still sees it paused here
+      // (beforeRequestSent above). When Firefox may already hold cached credentials for its target, it retries only
+      // after reading the challenge's body, so it stays held; otherwise a round trip bounds whether `authRequired`
+      // followed in the same task. A route still sees it paused here.
       request.challenge = undefined
+      request.releasedChallengeTarget = undefined
+      const hasProxyAuthenticate = params.response.headers.some((header) =>
+        header.name.toLowerCase() === "proxy-authenticate"
+      )
+      const hasWwwAuthenticate = params.response.headers.some((header) =>
+        header.name.toLowerCase() === "www-authenticate"
+      )
       const challenged = (params.response.status === 401 || params.response.status === 407) &&
-        params.response.headers.some((header) =>
-          ["www-authenticate", "proxy-authenticate"].includes(header.name.toLowerCase())
-        )
-      if (challenged) request.challenge = facts
-      else for (const fact of facts) state.buffer.emit(fact)
+        (hasWwwAuthenticate || hasProxyAuthenticate)
+      if (challenged) {
+        const context = networkContextOf(state, params, request)
+        const target = params.response.status === 407 &&
+            !(hasWwwAuthenticate && !hasProxyAuthenticate &&
+              context?.proxyAttempts?.has(params.request.request) === true)
+          ? proxyCredentialTarget(context)
+          : originCredentialTarget(params.request.url)
+        const challenge: HeldChallenge = { facts, target, authRequired: false }
+        request.challenge = challenge
+        if (!params.isBlocked && !hasCredentialTarget(state, context, target)) {
+          state.buffer.later(probeChallenge(state, request, challenge))
+        }
+      } else {
+        for (const fact of facts) state.buffer.emit(fact)
+      }
       if (params.isBlocked) {
         pause(state, params, "response", requestSnapshot(params, request), Option.some(response))
       }

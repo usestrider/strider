@@ -26,6 +26,7 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
+import * as Proxy from "../proxy.ts"
 import * as Retired from "../retired.ts"
 import * as Carry from "./carry.ts"
 import * as SystemAccess from "./systemAccess.ts"
@@ -40,6 +41,8 @@ export interface ContextEntry {
   proxy?: Adapter.ProxyOptions | undefined
   proxyIntercept?: Network.Intercept | undefined
   proxyAttempts?: Set<string> | undefined
+  /** Targets (`origin:<origin>` for 401, `proxy:<endpoint>` or `"proxy"` for 407) Firefox may cache credentials for. */
+  credentialTargets?: Set<string> | undefined
   readonly id: UserContext.Id
   /** BiDi's id: `"default"` for the default context. */
   readonly bidi: BrowserBidi.UserContext
@@ -174,19 +177,34 @@ export interface NavigationEntry extends Kit.NavigationNode {
   committedOthersErrorPage?: boolean | undefined
 }
 
+export interface HeldChallenge {
+  readonly facts: ReadonlyArray<Adapter.Fact>
+  readonly target: string | undefined
+  /** Set once `network.authRequired` arrives for this challenge, so a pending round trip leaves it to the auth answer. */
+  authRequired: boolean
+}
+
 export interface RequestEntry {
   credentialsAttempted?: boolean | undefined
   /**
    * The current hop's 401 or 407 with a challenge, and its sizes and timing, held while credentials may still answer
-   * it: until the challenge is answered otherwise, or the hop ends, they are reported; a retry under the same id and
-   * redirect count, which credentials bring, drops them.
+   * it: until a round trip shows no challenge or retry followed (when no credentials could be cached for its target),
+   * the challenge is answered without credentials, the hop ends, or its page ends; a retry under the same id and
+   * redirect count, which credentials bring, drops it.
    */
-  challenge?: ReadonlyArray<Adapter.Fact> | undefined
+  challenge?: HeldChallenge | undefined
+  /**
+   * The target of a challenge already reported for this hop: if Firefox still retries the hop anyway (for example,
+   * from credentials cached outside Strider), the target is remembered so a wrong guess happens at most once per
+   * target.
+   */
+  releasedChallengeTarget?: string | undefined
   terminalRedirect: boolean
   readonly id: NetworkRequest.Id
   readonly bidi: Network.Request
   redirects: number
   hop: NetworkRequest.HopId
+  readonly context: ContextEntry | undefined
   readonly navigable: NavigableEntry | undefined
   /** For a document request, its navigation; one that arrived before its navigation's start takes it at the start. */
   navigation: NavigationEntry | undefined
@@ -208,8 +226,56 @@ export type Phase = "request" | "response" | "auth"
 /** Reports a hop's held challenge as its response: nothing will send the request again with credentials. */
 export const settleChallenge = (state: State, request: RequestEntry | undefined) => {
   if (request?.challenge === undefined) return
-  for (const fact of request.challenge) state.buffer.emit(fact)
+  const challenge = request.challenge
   request.challenge = undefined
+  request.releasedChallengeTarget = challenge.target
+  for (const fact of challenge.facts) state.buffer.emit(fact)
+}
+
+/** Target key for an HTTP 401 origin challenge. */
+export const originCredentialTarget = (url: string): string | undefined => {
+  const origin = URL.parse(url)?.origin
+  return origin === undefined || origin === "null" ? undefined : `origin:${origin}`
+}
+
+/** Target key for an HTTP 407 proxy challenge. */
+export const proxyCredentialTarget = (context: ContextEntry | undefined): string =>
+  context?.proxy === undefined ? "proxy" : `proxy:${Proxy.endpoint(context.proxy)}`
+
+/** Records that Firefox may hold cached credentials for `target` in `context` (and browser-wide for a known proxy). */
+export const rememberCredentialTarget = (
+  state: State,
+  context: ContextEntry | undefined,
+  target: string | undefined
+): void => {
+  if (target === undefined) return
+  if (context !== undefined) {
+    context.credentialTargets ??= new Set()
+    context.credentialTargets.add(target)
+  }
+  if (target.startsWith("proxy:")) state.authenticatedProxies.add(target)
+}
+
+/** Whether Firefox may already hold cached credentials for `target` in `context`. */
+export const hasCredentialTarget = (
+  state: State,
+  context: ContextEntry | undefined,
+  target: string | undefined
+): boolean => {
+  if (target === undefined) return false
+  if (context?.credentialTargets?.has(target) === true) return true
+  return target.startsWith("proxy:") && state.authenticatedProxies.has(target)
+}
+
+/** Records the origin when a URL carries `user:pass` credentials that Firefox may cache. */
+export const rememberUrlCredentials = (
+  state: State,
+  context: ContextEntry | undefined,
+  url: string
+): void => {
+  const parsed = URL.parse(url)
+  if (parsed === null || parsed.origin === "null" || (parsed.username === "" && parsed.password === "")) return
+  rememberCredentialTarget(state, context, `origin:${parsed.origin}`)
 }
 
 export type ObligationEntry =
@@ -226,6 +292,8 @@ export type ObligationEntry =
     readonly url: string
     /** Whether it loads a document into a navigable, the only request Firefox sends on to a new URL intact. */
     readonly navigation: boolean
+    readonly context: ContextEntry | undefined
+    readonly authTarget?: string | undefined
   }
   | {
     readonly _tag: "Prompt"
@@ -275,6 +343,8 @@ export interface State extends Kit.Ending {
     pending: number
     retained: boolean
   }>
+  /** Known proxy endpoints (`proxy:<endpoint>`) Firefox may hold cached credentials for across user contexts. */
+  readonly authenticatedProxies: Set<string>
   /** Connection-owned declaration cleanup can finish after its caller stops waiting. */
   readonly cleanupScope: Scope.Scope
   readonly options: Adapter.ConnectOptions
@@ -402,6 +472,7 @@ export const make = (options: {
   }
   const state: State = {
     proxyBindings: new Map(),
+    authenticatedProxies: new Set(),
     cleanupScope: options.cleanupScope,
     options: options.connect,
     ids: options.ids,
@@ -472,6 +543,16 @@ export interface Event {
 
 export const navigableOf = (state: State, context: string | null | undefined) =>
   context === null || context === undefined ? undefined : state.navigables.get(context)
+
+export const networkContextOf = (
+  state: State,
+  params: { readonly userContext?: string | null | undefined; readonly context?: string | null | undefined },
+  request?: RequestEntry | undefined
+): ContextEntry | undefined =>
+  (params.userContext != null ? state.contextsByBidi.get(params.userContext) : undefined) ??
+    navigableOf(state, params.context)?.context ??
+    request?.context ??
+    request?.navigable?.context
 
 /**
  * Why a page is closing, once something closes it: a close command's, or its context's removal. A page that closes
@@ -560,6 +641,7 @@ export const realmOf = (state: State, id: L1Target.RealmId): Effect.Effect<Realm
 /** Forget credentials when the connection ends; Firefox's cache binding is not a context-scoped resource. */
 export const releaseProxy = (state: State): void => {
   state.proxyBindings.clear()
+  state.authenticatedProxies.clear()
   for (const context of state.contexts.values()) {
     context.proxy = undefined
     context.proxyAttempts?.clear()

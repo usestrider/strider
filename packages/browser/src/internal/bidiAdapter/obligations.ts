@@ -22,10 +22,17 @@ import * as Carry from "./carry.ts"
 import { bidiHeaders, bytesOf, bytesText, headersOf, originOf, resourceType } from "./mapping.ts"
 import {
   type Event,
+  hasCredentialTarget,
+  type HeldChallenge,
   navigableOf,
+  networkContextOf,
   type ObligationEntry,
+  originCredentialTarget,
   type Phase,
   placement,
+  proxyCredentialTarget,
+  rememberCredentialTarget,
+  rememberUrlCredentials,
   type RequestEntry,
   settleChallenge,
   type State
@@ -55,6 +62,34 @@ export const requestSnapshot = (
     at: Adapter.now()
   })
 
+/**
+ * Bounds a held 401 or 407 when Firefox cannot already hold cached credentials for its target: Firefox emits
+ * `authRequired` in the same task as `responseStarted`, so once a `browsingContext.getTree` round trip replies with
+ * neither `authRequired` nor a retry for this exact challenge, Firefox will not authenticate it and the held facts
+ * are emitted.
+ */
+export const probeChallenge = (
+  state: State,
+  request: RequestEntry,
+  challenge: HeldChallenge
+): Effect.Effect<void> =>
+  Effect.suspend(() => {
+    if (request.challenge !== challenge || challenge.authRequired) return Effect.void
+    return state.send(
+      BrowsingContext.getTree({
+        ...(request.navigable !== undefined ? { root: request.navigable.bidi } : {}),
+        maxDepth: 0
+      })
+    ).pipe(
+      Effect.ignore,
+      Effect.andThen(state.buffer.run(() => {
+        if (request.challenge === challenge && !challenge.authRequired) {
+          settleChallenge(state, request)
+        }
+      }))
+    )
+  })
+
 /** Continues a paused request as if nothing had paused it. */
 export const continued = (state: State, phase: Phase, request: Network.Request, authSource?: "server" | "proxy") =>
   phase === "auth"
@@ -72,6 +107,7 @@ export const pause = (
   params: {
     readonly request: Network.RequestData
     readonly context: string | null
+    readonly userContext?: string | null | undefined
     readonly navigation: string | null
     readonly intercepts?: ReadonlyArray<string> | undefined
   },
@@ -79,10 +115,13 @@ export const pause = (
   request: NetworkRequest.NetworkRequest,
   response: Option.Option<NetworkResponse.NetworkResponse>,
   challenge?: Network.AuthChallenge,
-  authSource?: "server" | "proxy"
+  authSource?: "server" | "proxy",
+  authTarget?: string
 ) => {
   const navigable = navigableOf(state, params.context)
   const where = navigable === undefined ? undefined : placement(navigable)
+  const entry = state.requests.get(params.request.request)
+  const context = networkContextOf(state, params, entry)
   const wanted = [...state.intercepts.values()].some((intercept) =>
     (params.intercepts ?? []).includes(intercept.bidi) && intercept.phases.includes(phase) &&
     (where === undefined
@@ -94,15 +133,23 @@ export const pause = (
   // gives this hop
   const carried = phase === "request" ? state.carried.get(params.request.request)?.change : undefined
   if (!wanted) {
-    // Going on unanswered gives no credentials, so a challenge's response is the hop's
-    if (phase === "auth") settleChallenge(state, state.requests.get(params.request.request))
+    // Going on unanswered gives no credentials of Strider's, so a challenge's response is the hop's; letting Firefox
+    // fall back to its default prompt (`action: "default"`) can still fill its auth cache for later requests.
+    if (phase === "auth") {
+      settleChallenge(state, entry)
+      if (authSource !== undefined) rememberCredentialTarget(state, context, authTarget)
+    }
+    const resume = carried === undefined
+      ? continued(state, phase, params.request.request, authSource)
+      : state.send(Network.continueRequest({
+        request: params.request.request,
+        headers: bidiHeaders(Kit.applyHeaderChange(carried, headersOf(params.request.headers)))
+      }))
+    const held = phase === "response" ? entry?.challenge : undefined
     state.buffer.later(
-      carried === undefined
-        ? continued(state, phase, params.request.request, authSource)
-        : state.send(Network.continueRequest({
-          request: params.request.request,
-          headers: bidiHeaders(Kit.applyHeaderChange(carried, headersOf(params.request.headers)))
-        }))
+      held !== undefined && !hasCredentialTarget(state, context, held.target)
+        ? Effect.andThen(resume, probeChallenge(state, entry!, held))
+        : resume
     )
     return
   }
@@ -115,7 +162,9 @@ export const pause = (
     headers: params.request.headers,
     carried,
     url: params.request.url,
-    navigation: params.navigation !== null
+    navigation: params.navigation !== null,
+    context,
+    ...(authTarget === undefined ? {} : { authTarget })
   })
   state.buffer.emit({
     _tag: "ObligationOpened",
@@ -158,9 +207,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Network.authRequired, (params, { state }) => {
       const request = state.requests.get(params.request.request)
       if (request === undefined) return
-      // The browser answers a challenge nothing blocks, with no credentials of Strider's
-      if (!params.isBlocked) return settleChallenge(state, request)
-      const context = state.contextsByBidi.get(params.userContext ?? "") ?? navigableOf(state, params.context)?.context
+      if (request.challenge !== undefined) request.challenge.authRequired = true
+      const context = networkContextOf(state, params, request)
       const proxyHeader = params.response.headers.find((header) => header.name.toLowerCase() === "proxy-authenticate")
       const website = params.response.headers.find((header) => header.name.toLowerCase() === "www-authenticate")
       const proxyChallenge = proxyHeader === undefined ? undefined : websiteChallenge(bytesText(proxyHeader.value))
@@ -180,11 +228,25 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             params.response.authChallenges?.length === 0 && context?.proxyAttempts?.has(params.request.request) === true
         ? "server"
         : undefined
+      const authTarget = source === "proxy"
+        ? proxyCredentialTarget(context)
+        : source === "server"
+        ? originCredentialTarget(params.request.url)
+        : request.challenge?.target ??
+          (params.response.status === 407 ? proxyCredentialTarget(context) : originCredentialTarget(params.request.url))
+      // The browser answers a challenge nothing blocks, with no credentials of Strider's; its default prompt can still
+      // cache credentials for later requests.
+      if (!params.isBlocked) {
+        settleChallenge(state, request)
+        rememberCredentialTarget(state, context, authTarget)
+        return
+      }
       if (source === "proxy" && context?.proxy?.credentials !== undefined) {
         const attempted = context.proxyAttempts?.has(params.request.request) === true
         context.proxyAttempts ??= new Set()
         context.proxyAttempts.add(params.request.request)
         if (attempted) settleChallenge(state, request)
+        else rememberCredentialTarget(state, context, authTarget)
         state.buffer.later(state.send(Network.continueWithAuth({
           request: params.request.request,
           ...(attempted
@@ -208,7 +270,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         requestSnapshot(params, request),
         Option.none(),
         challenge,
-        source
+        source,
+        authTarget
       )
     })
     .on(BrowsingContext.userPromptOpened, (params, { state }) => {
@@ -445,11 +508,24 @@ export const resolve = Effect.fnUntraced(function*(state: State, id: Adapter.Obl
       const limit = url === undefined ? undefined : continueUrlRefusal(obligation, url)
       if (limit !== undefined) return yield* Effect.fail(Kit.unsupported("interception.continueUrl", limit))
       const entry = state.requests.get(obligation.request)
+      if (url !== undefined) rememberUrlCredentials(state, obligation.context, url)
       // Only credentials sent make Firefox send the request again; any other answer leaves the challenge the response
       const credentials = decision._tag === "ProvideCredentials" &&
-        (decision.once !== true || entry?.credentialsAttempted !== true)
+        (decision.once !== true || (entry !== undefined && entry.credentialsAttempted !== true))
       if (obligation.phase === "auth" && !credentials) yield* state.buffer.run(() => settleChallenge(state, entry))
+      if (obligation.phase === "auth" && (credentials || decision._tag === "DefaultAuth")) {
+        rememberCredentialTarget(state, obligation.context, obligation.authTarget)
+      }
       yield* Kit.protocol(decide(state, obligation, decision))
+      if (
+        obligation.phase === "response" &&
+        (decision._tag === "Continue" || decision._tag === "ContinueResponse") &&
+        entry?.challenge !== undefined &&
+        !entry.challenge.authRequired &&
+        !hasCredentialTarget(state, obligation.context, entry.challenge.target)
+      ) {
+        state.buffer.start(probeChallenge(state, entry, entry.challenge))
+      }
       state.obligations.delete(id)
       // A request's collected body is kept until it is given up
       for (const collector of state.requestCollectors.values()) {

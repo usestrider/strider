@@ -15,14 +15,15 @@ import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache } from "./declare.ts"
-import type {
-  CacheHold,
-  ContextEntry,
-  DocumentEntry,
-  NavigableEntry,
-  NavigationEntry,
-  RealmEntry,
-  State
+import {
+  type CacheHold,
+  type ContextEntry,
+  type DocumentEntry,
+  type NavigableEntry,
+  type NavigationEntry,
+  type RealmEntry,
+  settleChallenge,
+  type State
 } from "./state.ts"
 import * as SystemAccess from "./systemAccess.ts"
 import * as Windows from "./windows.ts"
@@ -229,8 +230,8 @@ export const removeNavigable = (
     for (const realm of Array.from(state.realms.values())) {
       if (realm.navigable === navigable) removeRealm(state, realm, reason)
     }
-    // A held challenge goes with its page: no response of the page is reported after its end
-    for (const request of state.requests.values()) if (request.navigable === navigable) request.challenge = undefined
+    // A held challenge did arrive before the page ended, so report it before the navigable ends
+    for (const request of state.requests.values()) if (request.navigable === navigable) settleChallenge(state, request)
     if (navigable.parent !== undefined) return
     releaseReserved(state, navigable.id)
     state.endedPages.set(navigable.id, reason)

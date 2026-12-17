@@ -28,6 +28,7 @@ import {
   navigableOf,
   type NavigationEntry,
   type RealmEntry,
+  rememberUrlCredentials,
   type State
 } from "./state.ts"
 import {
@@ -353,6 +354,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     .on(BrowsingContext.navigationStarted, (params, { state }) => {
       const navigable = navigableOf(state, params.context)
       if (navigable === undefined) return
+      if (params.url !== undefined) rememberUrlCredentials(state, navigable.context, params.url)
       started(state, navigable, params)
       resolveTerminals(state, navigable)
     })
@@ -517,6 +519,7 @@ export const navigate = Effect.fnUntraced(function*(
     )
   }
   cancelRestoration(navigable)
+  rememberUrlCredentials(state, navigable.context, url)
   yield* settleCache(state, navigable)
   const navigation = Kit.expect(state.ids, navigable.expected, url)
   return yield* sendNavigation(
