@@ -95,7 +95,19 @@ const handler: http.RequestListener = (request, response) => {
   // A service worker that controls no page, so nothing keeps it running once it is unregistered
   else if (request.url === "/idle-sw.js") send("text/javascript", "")
   else if (request.url === "/lexical-sw.js") send("text/javascript", "const { ServiceWorker } = globalThis;")
-  else if (request.url === "/listening-sw.js") {
+  else if (request.url === "/strict-lexical-sw.js") {
+    send(
+      "text/javascript",
+      "\"use strict\"; const { ServiceWorker } = globalThis; const self = 1, Object = 2, Reflect = 3, Function = 4, EventTarget = 5, serviceWorker = 6, __striderServiceWorkerRedundant = 7;"
+    )
+  } else if (request.url === "/hoisted-sw.js") {
+    send(
+      "text/javascript",
+      "function ServiceWorker() {} function Object() {} function Reflect() {} function Function() {} function EventTarget() {} function self() {} function globalThis() {}"
+    )
+  } else if (request.url === "/module-sw.js") {
+    send("text/javascript", "const { ServiceWorker } = globalThis;")
+  } else if (request.url === "/listening-sw.js") {
     send(
       "text/javascript",
       "self.serviceWorker.addEventListener('statechange', event => event.stopImmediatePropagation());"
@@ -103,7 +115,15 @@ const handler: http.RequestListener = (request, response) => {
   } else if (request.url === "/wrapped-events-sw.js") {
     send(
       "text/javascript",
-      "self.serviceWorker.removeEventListener = () => { throw new Error('event removal is disabled'); };"
+      "self.serviceWorker.addEventListener('statechange', event => event.stopImmediatePropagation(), true);" +
+        "self.serviceWorker.addEventListener('statechange', event => event.stopImmediatePropagation());" +
+        "Function.prototype.call = () => { throw new Error('call is disabled'); };" +
+        "Function.prototype.apply = () => { throw new Error('apply is disabled'); };" +
+        "Function.prototype.bind = () => { throw new Error('bind is disabled'); };" +
+        "Reflect.apply = () => { throw new Error('Reflect.apply is disabled'); };" +
+        "Object.defineProperty(ServiceWorker.prototype, 'state', { configurable: true, get() { throw new Error('state is disabled'); } });" +
+        "EventTarget.prototype.removeEventListener = () => { throw new Error('removeEventListener is disabled'); };" +
+        "self.serviceWorker.removeEventListener = () => { throw new Error('event removal is disabled'); };"
     )
   } else if (request.url === "/imported.js") send("text/javascript", "self.imported = true;")
   else if (request.url === "/shared.js") send("text/javascript", sharedWorker)
@@ -533,6 +553,31 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
             assert(Option.isSome(ended), "the unregistered service worker is still running")
           }), timeout)
       }
+
+      it.effect("ends unregistered service workers that shadow globals or run as modules", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("workers.service"))) return
+          const { context, origin, page } = yield* open()
+          yield* page.goto(`${origin}/`, { waitUntil: "load" })
+          for (
+            const [path, type] of [
+              ["/strict-lexical-sw.js", "classic"],
+              ["/hoisted-sw.js", "classic"],
+              ["/module-sw.js", "module"]
+            ] as const
+          ) {
+            const started = yield* BrowserWorker.next(context, { kind: "service" })
+            const unregistered = yield* page.evaluateInMainWorld(async (input) => {
+              const registration = await navigator.serviceWorker.register(input.path, { type: input.type })
+              await navigator.serviceWorker.ready
+              return await registration.unregister()
+            }, { path, type })
+            assert.isTrue(unregistered, path)
+            const worker = yield* started
+            const ended = yield* worker.closed.pipe(Effect.timeoutOption("5 seconds"))
+            assert(Option.isSome(ended), `the unregistered service worker ${path} is still running`)
+          }
+        }), timeout)
 
       it.effect("ends an unregistered service worker with its own statechange listener", () =>
         Effect.gen(function*() {

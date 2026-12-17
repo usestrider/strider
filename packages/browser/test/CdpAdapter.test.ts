@@ -7240,4 +7240,154 @@ describe("CDP paused cross-site iframe initialization", () => {
       yield* reply(resumeCommand)
       yield* browser.lose("test complete")
     }).pipe(Effect.scoped))
+
+  it.effect("logs live-session service-worker watch arming errors without interrupting resume or warning on session end", () => {
+    const warnings: Array<string> = []
+    const logger = Logger.make((entry) => {
+      if (entry.logLevel === "Warn") {
+        warnings.push(String(Array.isArray(entry.message) ? entry.message[0] : entry.message))
+      }
+    })
+    return withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const commands: Array<Sent> = []
+        const attachResume = yield* Deferred.make<Sent>()
+        const realms: Array<Extract<Adapter.Fact, { _tag: "RealmAdded" }>> = []
+        let phase: "attach" | "restart" = "attach"
+        const reply = (command: Sent, result: object = {}) =>
+          browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            commands.push(command)
+            if (command.sessionId === "SW2") continue
+            if (command.sessionId === "SW" && phase === "attach") {
+              if (command.method === "Runtime.addBinding") {
+                yield* browser.receive({
+                  id: command.id,
+                  sessionId: command.sessionId,
+                  error: { code: -32000, message: "binding rejected" }
+                })
+                continue
+              }
+              if (command.method === "Runtime.runIfWaitingForDebugger") {
+                yield* Deferred.succeed(attachResume, command)
+                continue
+              }
+            }
+            if (command.sessionId === "SW" && phase === "restart") {
+              if (
+                command.method === "Debugger.enable" ||
+                command.method === "Debugger.setInstrumentationBreakpoint"
+              ) {
+                yield* browser.receive({
+                  id: command.id,
+                  sessionId: command.sessionId,
+                  error: { code: -32000, message: `${command.method} rejected` }
+                })
+                continue
+              }
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : {}
+            yield* reply(command, result)
+          }
+        }).pipe(Effect.forkScoped)
+        yield* CdpAdapter.connect(browser.transport, {
+          ownership: "launched",
+          sink: (fact) =>
+            Effect.sync(() => {
+              if (fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Service") {
+                realms.push(fact)
+              }
+            })
+        })
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "SW",
+            targetInfo: {
+              targetId: "W1",
+              type: "service_worker",
+              title: "",
+              url: "https://worker.test/sw.js",
+              attached: true,
+              browserContextId: "default"
+            },
+            waitingForDebugger: true
+          }
+        })
+        // Sent while the initial resume reply is still held: a failing arm command must not abort the gate early.
+        yield* browser.receive({
+          sessionId: "SW",
+          method: "Runtime.executionContextCreated",
+          params: {
+            context: {
+              id: 1,
+              origin: "https://worker.test",
+              name: "",
+              uniqueId: "sw-1"
+            }
+          }
+        })
+        yield* drain
+        const firstResume = yield* Deferred.await(attachResume)
+        assert.strictEqual(realms.length, 0)
+        assert.strictEqual(warnings.length, 1)
+        assert.include(warnings[0], "W1")
+        yield* reply(firstResume)
+        yield* drain
+        assert.strictEqual(realms.length, 1)
+
+        // Restarting on the same session: arming failures log warnings while `Runtime.runIfWaitingForDebugger` runs.
+        phase = "restart"
+        yield* browser.receive({ sessionId: "SW", method: "Inspector.targetCrashed", params: {} })
+        yield* browser.receive({ sessionId: "SW", method: "Inspector.targetReloadedAfterCrash", params: {} })
+        yield* drain
+        const swResumes = commands.filter((command) =>
+          command.sessionId === "SW" && command.method === "Runtime.runIfWaitingForDebugger"
+        )
+        assert.strictEqual(swResumes.length, 2)
+        assert.strictEqual(warnings.length, 3)
+
+        // Ending a session while its arming commands are in flight logs no warning.
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "SW2",
+            targetInfo: {
+              targetId: "W2",
+              type: "service_worker",
+              title: "",
+              url: "https://worker.test/sw2.js",
+              attached: true,
+              browserContextId: "default"
+            },
+            waitingForDebugger: true
+          }
+        })
+        yield* drain
+        yield* browser.receive({
+          method: "Target.detachedFromTarget",
+          params: { sessionId: "SW2", targetId: "W2" }
+        })
+        yield* drain
+        assert.strictEqual(warnings.length, 3)
+        yield* browser.lose("test complete")
+      })
+    ).pipe(
+      Effect.scoped,
+      Effect.provideService(Logger.CurrentLoggers, new Set([logger]))
+    )
+  })
 })
