@@ -2492,14 +2492,18 @@ Playwright's deprecated `fontSize` option is not built; `style.title` sets the t
 ## A streamed body is delivered on arrival, scoped to its subscription
 
 `NetworkResponse.next` and `stream` with `body: "stream"` deliver a response when its headers arrive, with its body as
-a `Stream` of byte chunks that reads what the subscription's body collection keeps, while its scope is open. Like a
-decoded body, it is collected only for a subscription that asks ([Pay for what you use](#pay-for-what-you-use)), and
-it fails with `BodyUnavailable` rather than hanging, so a body the browser dropped reads as an error. Unlike one, no
-deadline bounds it, since a body that never ends is what it is for. On Chromium, chunks come from a buffer in the
-renderer that keeping bodies past a navigation turns off, so a streamed collection doesn't keep them past one, and a
-page where another collection does reads its streamed bodies whole at their end. None of this applies to a response a
-route fulfilled: its body is the bytes the route sent, kept with its hop and read as one chunk whatever the browser
-kept. Rejected: a late
+a `Stream` of byte chunks that reads what the subscription's body collection keeps, while its scope is open. Two
+browser limits qualify that arrival point: on stock WebKit a 401 response waits for its body before it is delivered,
+and on Firefox a challenged 401 or 407 that Firefox declines without prompting (such as `fetch` with
+`credentials: "omit"`) is held until its body ends, the request fails, or its page closes, because Firefox BiDi does
+not expose the credentials mode and a delayed prompt (`authRequired`) or cached-credentials retry can still replace
+that 401 or 407 under the same request id and `redirectCount`. Like a decoded body, a streamed body is collected only
+for a subscription that asks ([Pay for what you use](#pay-for-what-you-use)), and it fails with `BodyUnavailable`
+rather than hanging, so a body the browser dropped reads as an error. Unlike one, no deadline bounds it, since a body
+that never ends is what it is for. On Chromium, chunks come from a buffer in the renderer that keeping bodies past a
+navigation turns off, so a streamed collection doesn't keep them past one, and a page where another collection does
+reads its streamed bodies whole at their end. None of this applies to a response a route fulfilled: its body is the
+bytes the route sent, kept with its hop and read as one chunk whatever the browser kept. Rejected: a late
 `NetworkResponse.body(target, response)` read of any delivered response, which would need every body kept without a
 subscription asking for it.
 
