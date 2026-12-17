@@ -3,11 +3,17 @@ import * as Cache from "effect/Cache"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import { TestClock } from "effect/testing"
 import { runInNewContext } from "node:vm"
+import * as Deadline from "../src/Deadline.ts"
+import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
+import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
+import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Engine from "../src/internal/engine.ts"
+import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Evaluation from "../src/internal/webkitAdapter/evaluation.ts"
 import type * as State from "../src/internal/webkitAdapter/state.ts"
@@ -108,6 +114,127 @@ describe("WebKit evaluation retirement", () => {
       assert.strictEqual(result._tag, "Failure")
       assert.strictEqual(f.calls(), 1)
     }).pipe(Effect.scoped))
+
+  it.effect("keeps the insertion result when the page closes before its successful reply", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      const browser = yield* makeBrowser
+      const client = yield* ProtocolClient.make(browser.transport, WebKitWire.wire)
+      Object.assign(f.realm, { session: client.root })
+      const inserted = JSON.stringify({ _tag: "Inserted", inserted: true, declined: false })
+      const running = yield* Evaluation.evaluate(f.state, f.id, {
+        functionDeclaration: Engine.run,
+        arguments: [{
+          _tag: "Value",
+          value: {
+            type: "string",
+            value: JSON.stringify({
+              op: "insert",
+              text: "After",
+              beforeInput: false
+            })
+          }
+        }],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }).pipe(Effect.result, Effect.forkChild)
+      const sent = yield* browser.next
+      assert.strictEqual(sent.method, "Runtime.callFunctionOn")
+      Kit.removeRealm(f.buffer, f.realm, new Target.PageClosed({ by: "script" }), () => {})
+      yield* f.buffer.flush
+      yield* browser.receive({
+        id: sent.id,
+        result: {
+          result: {
+            type: "string",
+            value: JSON.stringify({
+              batch: 0,
+              value: { type: "string", value: inserted }
+            })
+          }
+        }
+      })
+      const result = yield* Fiber.join(running)
+      assert.strictEqual(result._tag, "Success")
+      if (result._tag === "Success") {
+        assert.deepStrictEqual(result.success, { _tag: "Value", value: { type: "string", value: inserted } })
+      }
+    }))
+
+  it.effect("fails a by-value node result when its page closes during batch release", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      const browser = yield* makeBrowser
+      const client = yield* ProtocolClient.make(browser.transport, WebKitWire.wire)
+      Object.assign(f.realm, { session: client.root })
+      const running = yield* Evaluation.evaluate(f.state, f.id, {
+        functionDeclaration: "() => document.body",
+        arguments: [],
+        result: "value",
+        awaitPromise: false,
+        userActivation: false
+      }).pipe(Effect.result, Effect.forkChild)
+      const call = yield* browser.next
+      yield* browser.receive({
+        id: call.id,
+        result: {
+          result: { type: "string", value: JSON.stringify({ batch: 1, value: { type: "node", nodeIndex: 0 } }) }
+        }
+      })
+      const batch = yield* browser.next
+      assert.strictEqual(batch.params?.functionDeclaration, Utility.takeNodes)
+      yield* browser.receive({ id: batch.id, result: { result: { type: "object", objectId: "batch" } } })
+      const read = yield* browser.next
+      assert.strictEqual(read.method, "Runtime.getProperties")
+      yield* browser.receive({
+        id: read.id,
+        result: { properties: [{ name: "0", value: { type: "object", subtype: "node", objectId: "body" } }] }
+      })
+      const release = yield* browser.next
+      assert.strictEqual(release.method, "Runtime.releaseObject")
+      Kit.removeRealm(f.buffer, f.realm, new Target.PageClosed({ by: "script" }), () => {})
+      yield* f.buffer.flush
+      const result = yield* Fiber.join(running)
+      assert.strictEqual(result._tag, "Failure")
+      if (result._tag === "Failure") assert.strictEqual(result.failure.reason._tag, "Gone")
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps the command timeout when a page its script closed never answers", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      const browser = yield* makeBrowser
+      const replyClock = yield* Effect.service(Clock.Clock)
+      const client = yield* ProtocolClient.make(browser.transport, WebKitWire.wire, { replyClock })
+      Object.assign(f.realm, { session: client.root })
+      const running = yield* f.run.pipe(Protocol.withCommandTimeout("100 millis"), Effect.flip, Effect.forkChild)
+      yield* browser.next
+      Kit.removeRealm(f.buffer, f.realm, new Target.PageClosed({ by: "script" }), () => {})
+      yield* f.buffer.flush
+      assert.isUndefined(running.pollUnsafe())
+      yield* TestClock.adjust("100 millis")
+      const failure = yield* Fiber.join(running)
+      assert.strictEqual(failure.reason._tag, "Protocol")
+      if (failure.reason._tag === "Protocol") assert.strictEqual(failure.reason.error.reason._tag, "NoReply")
+    }).pipe(Effect.scoped))
+
+  it.live("ends a pending call that returns a handle when its page's script closes the page", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      const fiber = yield* Evaluation.evaluate(f.state, f.id, {
+        functionDeclaration: "() => document",
+        arguments: [],
+        result: "handle",
+        awaitPromise: true,
+        userActivation: false
+      }).pipe(Effect.flip, Effect.forkChild)
+      yield* Deferred.await(f.sent)
+      Kit.removeRealm(f.buffer, f.realm, new Target.PageClosed({ by: "script" }), () => {})
+      yield* f.buffer.flush
+      const failure = yield* Fiber.join(fiber)
+      assert.strictEqual(failure.reason._tag, "Gone")
+      assert.strictEqual(f.interrupted(), 1)
+    }).pipe(Effect.scoped, Effect.timeout("1 second")))
 
   it.live("ends a pending caller evaluation on page closure without dispatching it again", () =>
     Effect.gen(function*() {
@@ -233,6 +360,61 @@ describe("WebKit evaluation retirement", () => {
       assert.strictEqual(f.interrupted(), 0)
       assert.strictEqual(f.calls(), 0)
     }).pipe(Effect.scoped, Effect.timeout("1 second")))
+})
+
+describe("WebKit evaluation stack reads", () => {
+  for (const end of ["deadline", "interruption"] as const) {
+    it.effect(`preserves ${end} while reading a thrown Error's stack`, () =>
+      Effect.gen(function*() {
+        const f = yield* fixture()
+        const browser = yield* makeBrowser
+        const clock = yield* Effect.service(Clock.Clock)
+        const client = yield* ProtocolClient.make(browser.transport, WebKitWire.wire, { replyClock: clock })
+        Object.assign(f.realm, { session: client.root })
+        const bounded = BoundedAdapter.make({
+          evaluate: (id, call) => Evaluation.evaluate(f.state, id, call)
+        } as Adapter.AdapterConnection)
+        const operationClock = BrowserClock.fromClock(clock)
+        const fiber = yield* Effect.forkChild(Effect.result(
+          bounded.evaluate(f.id, {
+            functionDeclaration: "() => { throw new Error(\"original\") }",
+            arguments: [],
+            result: "value",
+            awaitPromise: true,
+            userActivation: false
+          }).pipe(
+            Operation.named("Page.evaluate"),
+            Deadline.within("100 millis"),
+            // Let the protocol timer win at the shared deadline. Both timers use the same monotonic time.
+            Effect.provideService(BrowserClock.CurrentClock, { now: operationClock.now, sleep: () => Effect.never })
+          )
+        ))
+        const evaluation = yield* browser.next
+        yield* browser.receive({
+          id: evaluation.id,
+          result: {
+            wasThrown: true,
+            result: { type: "object", subtype: "error", objectId: "thrown-error", description: "Error: original" }
+          }
+        })
+        const read = yield* browser.next
+        assert.strictEqual(read.method, "Runtime.callFunctionOn")
+        assert.strictEqual(read.params?.objectId, "thrown-error")
+        if (end === "interruption") {
+          yield* Fiber.interrupt(fiber)
+          const exit = yield* Fiber.await(fiber)
+          assert.isTrue(Exit.hasInterrupts(exit))
+        } else {
+          yield* TestClock.adjust("100 millis")
+          const result = yield* Fiber.join(fiber)
+          assert.strictEqual(result._tag, "Failure", "the stack-read deadline must not become an Exception result")
+          if (result._tag === "Failure") {
+            assert.isTrue(Deadline.isTimeout(result.failure))
+            if (Deadline.isTimeout(result.failure)) assert.strictEqual(result.failure.operation, "Page.evaluate")
+          }
+        }
+      }).pipe(Effect.scoped))
+  }
 })
 
 /**

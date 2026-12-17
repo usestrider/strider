@@ -9,8 +9,7 @@
  * @since 0.1.0
  */
 import type * as Effect from "effect/Effect"
-import type * as Predicate from "effect/Predicate"
-import * as P from "effect/Predicate"
+import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 import type * as Stream from "effect/Stream"
 import type * as Deadline from "./Deadline.ts"
@@ -128,7 +127,7 @@ export interface Watchable<A> extends Effect.Effect<A> {
  * @category guards
  * @since 0.1.0
  */
-export const isWatchable = (u: unknown): u is Watchable<unknown> => P.hasProperty(u, TypeId)
+export const isWatchable = (u: unknown): u is Watchable<unknown> => Predicate.hasProperty(u, TypeId)
 
 const EndedTypeId = "~@usestrider/browser/Watchable/Ended"
 
@@ -163,4 +162,4 @@ export class Ended extends Schema.TaggedError<Ended>(EndedTypeId)("Ended", {
  * @category guards
  * @since 0.1.0
  */
-export const isEnded = (u: unknown): u is Ended => P.hasProperty(u, EndedTypeId)
+export const isEnded = (u: unknown): u is Ended => Predicate.hasProperty(u, EndedTypeId)

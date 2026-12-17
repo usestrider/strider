@@ -97,6 +97,3 @@ const defaultPorts: Record<Adapter.ProxyScheme, string> = { http: "80", https: "
 
 /** The endpoint as a URL without credentials, which identifies it. */
 export const endpoint = (options: Adapter.ProxyOptions) => `${options.scheme}://${options.server}`
-
-/** The loopback exclusions needed by browser control connections and local destinations. */
-export const loopback = ["localhost", "127.0.0.1", "::1"] as const

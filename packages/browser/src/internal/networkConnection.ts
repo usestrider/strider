@@ -21,6 +21,12 @@ export const { history, next, stream } = EventModule.make<
 >({
   name: "NetworkConnection",
   noun: "a connection",
+  describe: (filter) =>
+    Filters.described([
+      Filters.describeUrl(filter?.url),
+      Filters.describeAmong("of kind", filter?.kind),
+      Filters.describeAmong("observed by", filter?.observedBy)
+    ]),
   prepare: (target, filter, operation) => {
     const found = Handles.target(target)
     const runtime = found.behind.runtime
