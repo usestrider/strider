@@ -198,8 +198,10 @@ const TimeoutTypeId = "~@usestrider/browser/Deadline/Timeout"
  * An incomplete stability baseline adds no evidence; observed blockers and established instability do.
  * Replies must arrive before the deadline to enter history. If none arrives, history can be empty.
  * Late replies cannot change it.
- * `hint` explains common causes, such as a download that started before `Download.next` subscribed, or an element
- * that is inert because of an ancestor with the `inert` attribute and a modal dialog that's open. When nothing the
+ * `hint` explains common causes, such as a download that started before `Download.next` subscribed, an element
+ * that is inert because of an ancestor with the `inert` attribute and a modal dialog that's open, or a pending
+ * cross-document navigation the operation was waiting to end (naming its URL, redacted by
+ * `Diagnostics.CurrentPreset`, and its `PageNavigation.Id`). When nothing the
  * operation observed or sent explains it, and the browser left a call unanswered at the deadline, the hint names that
  * call, such as "The browser didn't answer the call into the page before the deadline". An event wait's hint always
  * starts with the event it waited for and what its filter asked, such as

@@ -6,7 +6,12 @@ order: 3
 
 An expectation, such as `Expect.toHaveText`, retries on each change to the page until it passes or the deadline
 does. A read, such as `readText`, `isChecked`, or [`page.title`](/docs/first-program#reads), says what's true now,
-and never waits or retries.
+and never waits or retries for matches. When a cross-document navigation is already pending in the target frame (or an
+ancestor, including the main frame), reads, expectations, and page or frame evaluations wait on every browser for that
+navigation to end before running on the resulting document; if the deadline passes first, reads and evaluations fail
+with a [`Timeout`](/docs/deadlines#timeouts) naming the pending navigation, and expectations record it in
+`ExpectationFailed.history`. A child frame's navigation doesn't block the main frame or sibling frames, and
+same-document navigations don't wait.
 
 ## Expectations before reads
 

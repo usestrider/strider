@@ -100,8 +100,11 @@ saw it, such as a click that would have hit a toast.
 
 A `Timeout` from an operation that loads a URL, such as `page.goto`, names that URL in its `url` field and its
 message: `Page.goto timed out while dispatchedUnconfirmed, navigating to "https://shop.example.com/cart?session=REDACTED"`.
-An operation that loads none has `url` as `None`. The URL is shown as the
-[diagnostics preset](/docs/errors#diagnostics) in force when the operation starts shows URLs: under the default,
+An operation that loads none has `url` as `None`. When an action, read, or evaluation times out while waiting for a
+frame's pending cross-document navigation to end, its `hint` and `message` name that navigation's URL and navigation
+id (`Waiting for the page's pending navigation to "https://shop.example.com/checkout?token=REDACTED" (<id>) to end`).
+In both cases, URLs are shown as the
+[diagnostics preset](/docs/errors#diagnostics) in force shows them: under the default,
 `"strict"`, without credentials or fragment and with each query value `REDACTED`; under `"local"`, whole.
 
 ```ts
