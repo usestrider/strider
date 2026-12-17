@@ -1254,13 +1254,13 @@ const releaseDeclaration = (state: State, declaration: Adapter.Declaration, scop
     const applied = (gone
       ? applyWhileCrashed(state, declaration, target)
       : applyToTarget(state, declaration, target)).pipe(
-      Effect.tapError((error) =>
-        target.kind === "iframe" && !target.ended && rendererGone(target) &&
-          error.reason._tag === "SessionEnded" && error.reason.why === "crashed"
-          ? Effect.sync(() => noteMissed(target, declaration))
-          : Effect.void
+        Effect.tapError((error) =>
+          target.kind === "iframe" && !target.ended && rendererGone(target) &&
+            error.reason._tag === "SessionEnded" && error.reason.why === "crashed"
+            ? Effect.sync(() => noteMissed(target, declaration))
+            : Effect.void
+        )
       )
-    )
     return (!gone && declaration._tag === "Override" && declaration.override._tag === "Viewport" &&
         target.page !== undefined
       ? Effect.gen(function*() {
