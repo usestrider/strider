@@ -275,6 +275,22 @@ describe("the body of a response a route fulfilled", () => {
   const sent = Option.some(new TextEncoder().encode("from the route"))
   const failed = { _tag: "Failed", error: "net::ERR_ABORTED", canceled: true } as Model.HopEnd
 
+  for (const mode of ["captured", "stream"] as const) {
+    it.live(`keeps separate ${mode} subscribers' fulfilled bytes independent`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const world = setup(asked, Option.none(), undefined, () => Stream.die("the browser was asked for chunks"))
+        const subscribe = mode === "stream"
+          ? NetworkResponse.next(world.page, { url: "**/data", body: "stream" })
+          : NetworkResponse.next(world.page, { url: "**/data", body: (message) => Effect.succeed(message.stream) })
+        const first = yield* subscribe
+        const second = yield* subscribe
+        yield* world.publishWith(undefined, Option.some(new TextEncoder().encode("original")))
+        const chunk = Option.getOrThrow(yield* Stream.runHead((yield* first).body))
+        chunk.fill(0)
+        assert.strictEqual(yield* (yield* second).body.pipe(Stream.decodeText(), Stream.mkString), "original")
+      })))
+  }
+
   it.live("is the route's bytes, without asking the browser, even when the page canceled the load", () =>
     Effect.scoped(Effect.gen(function*() {
       const world = setup(asked, Option.none())
