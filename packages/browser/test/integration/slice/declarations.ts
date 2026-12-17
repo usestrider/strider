@@ -829,6 +829,75 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("gives a fulfilled raw body with no length the length of its bytes", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            // 20 bytes, typed, and with no content-length of the caller's
+            const body = "<p>twenty bytes!</p>"
+            yield* page.route(`${origin}/sized`, () =>
+              Route.fulfill(HttpServerResponse.raw(new TextEncoder().encode(body), { contentType: "text/html" })))
+            const navigation = yield* page.goto(`${origin}/sized`)
+            assert(navigation._tag === "Committed" && Option.isSome(navigation.response), navigation._tag)
+            assert.strictEqual(navigation.response.value.headers["content-length"], "20")
+            assert.deepStrictEqual(
+              yield* run(
+                page,
+                origin,
+                `return fetch('/sized').then(async (r) => [r.headers.get('content-length'), (await r.text()).length])`
+              ),
+              ["20", 20]
+            )
+          }))
+        }), timeout)
+
+      it.effect("fulfills HEAD with the representation length and no body", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/head`, () =>
+              Route.fulfill(HttpServerResponse.raw(new TextEncoder().encode("abc"), { contentType: "text/plain" })))
+            assert.deepStrictEqual(
+              yield* run(
+                page,
+                origin,
+                `return fetch('/head', { method: 'HEAD' }).then(async (r) => [r.headers.get('content-length'), await r.text()])`
+              ),
+              ["3", ""]
+            )
+          }))
+        }), timeout)
+
+      it.effect("fulfills HEAD at the response phase with the caller's length and no body", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("interception.responseFulfill"))) {
+            return
+          }
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const methods: Array<string> = []
+            yield* page.route(`${origin}/json`, (intercepted) => {
+              methods.push(intercepted.request.method)
+              return Route.fulfill(HttpServerResponse.raw(new TextEncoder().encode("abc"), {
+                contentType: "text/plain",
+                headers: { "content-length": "42" }
+              }))
+            }, { phase: "response" })
+            assert.deepStrictEqual(
+              yield* run(
+                page,
+                origin,
+                `return fetch('/json', { method: 'HEAD' }).then(async (r) => [r.headers.get('content-length'), await r.text()])`
+              ),
+              ["42", ""]
+            )
+            assert.deepStrictEqual(methods, ["HEAD"])
+          }))
+        }), timeout)
+
       it.effect("passes a changed request to the routes below, which continue it as changed", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
