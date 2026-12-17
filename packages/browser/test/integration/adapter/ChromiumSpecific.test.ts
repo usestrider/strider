@@ -642,7 +642,22 @@ describe("Chromium adapter, CDP only", () => {
             const served = yield* site
             const longName = `A: B${"N".repeat(200)}`
             const repeatedSuffix = `${"a".repeat(60)}${"b".repeat(49)}\n    at fake\n${"b".repeat(49)}`
+            const stackLocation = `https://example.test/${"scripts/".repeat(10)}app.js:1:2`
             const cases: ReadonlyArray<readonly [string, string, string, boolean]> = [
+              [
+                `const location = ${
+                  JSON.stringify(stackLocation)
+                }; const e = new Error("failed to load " + location); e.stack = "Error\\n    at " + location; throw e`,
+                "Error",
+                "failed to load " + stackLocation,
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "first\\n    at fake\\nlast"; throw new E()`,
+                "E",
+                "first\n    at fake\nlast",
+                true
+              ],
               [`const e = new Error(""); e.name = "a: b"; throw e`, "a: b", "", true],
               [`const e = new Error(); e.name = "a: b"; throw e`, "a: b", "", true],
               [`const e = new Error(""); e.name = "A: B" + "N".repeat(200); throw e`, longName, "", true],
