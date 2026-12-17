@@ -464,6 +464,268 @@ describe("file preparation", () => {
         assert.strictEqual(failure._tag, "InvalidInput")
       })
     ))
+
+  it.effect("classifies resolved local paths consistently for launched and attached selections", () =>
+    run((runtime) =>
+      Effect.gen(function*() {
+        const relative = path.relative(process.cwd(), import.meta.filename)
+        const relativeFile = `${relative}/../${path.basename(import.meta.filename)}`
+        const relativeFolder = `${relative}/..`
+        const absoluteFolder = `${import.meta.filename}/..`
+        const plainRelativeFolder = path.relative(process.cwd(), path.dirname(import.meta.filename))
+
+        const launched: Runtime.Runtime = {
+          ...runtime,
+          model: { ...runtime.model, adapter: { ...runtime.model.adapter, ownership: "launched" as const } }
+        }
+        const preparedFile = yield* Preparation.prepare(launched, [FileInput.local(relativeFile)])
+        assert.deepStrictEqual(preparedFile, {
+          _tag: "Paths",
+          files: [import.meta.filename],
+          kinds: ["File"]
+        })
+
+        const preparedFolder = yield* Preparation.prepare(launched, [FileInput.local(relativeFolder)])
+        assert.deepStrictEqual(preparedFolder, {
+          _tag: "Paths",
+          files: [path.dirname(import.meta.filename)],
+          kinds: ["Folder"]
+        })
+
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const unsupported = Handles.page(page).runtime
+          const launchedNoFolders: Runtime.Runtime = {
+            ...unsupported,
+            model: { ...unsupported.model, adapter: { ...unsupported.model.adapter, ownership: "launched" as const } }
+          }
+          const unsupportedFolder = yield* Preparation.prepare(launchedNoFolders, [FileInput.local(relativeFolder)])
+            .pipe(Effect.flip)
+          assert.strictEqual(unsupportedFolder._tag, "Unsupported")
+
+          const missingPath = yield* Preparation.prepare(
+            { ...launchedNoFolders, path: Option.none() },
+            [FileInput.local(plainRelativeFolder)]
+          ).pipe(Effect.flip)
+          assert.strictEqual(missingPath._tag, "InvalidInput")
+          assert.include(String(missingPath), "Path")
+        })).pipe(
+          Effect.provide(Layer.provide(
+            BrowserImpl.layer(
+              Fake.connect([], {
+                info: new Browser.Info(Fake.info),
+                capabilities: new Browser.CapabilitySet({
+                  entries: [...Fake.capabilities, {
+                    name: "upload.folders",
+                    status: "unsupported" as const,
+                    evidence: "The peer takes files only",
+                    limitations: []
+                  }]
+                })
+              })
+            ),
+            NodeServices.layer
+          ))
+        )
+
+        for (const folderPath of [relativeFolder, absoluteFolder]) {
+          const attachedFolder = yield* Preparation.prepare(runtime, [FileInput.local(folderPath)]).pipe(Effect.flip)
+          assert.strictEqual(attachedFolder._tag, "InvalidInput")
+        }
+      })
+    ))
+})
+
+describe("resolved path and unknown selection checks", () => {
+  const relative = path.relative(process.cwd(), import.meta.filename)
+  const relativeFile = `${relative}/../${path.basename(import.meta.filename)}`
+  const absoluteFile = `${import.meta.filename}/../${path.basename(import.meta.filename)}`
+  const relativeFolder = `${relative}/..`
+
+  it.effect("refuses a resolved relative folder on a plain input through Locator.setInputFiles", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const paths: Array<string> = []
+      const connection = BrowserImpl.layer((sink) =>
+        Fake.connect([], {
+          info: new Browser.Info(Fake.info),
+          capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+        })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+          ...adapter,
+          ownership: "launched",
+          realm: () => Effect.succeed("upload-realm" as Target.RealmId),
+          evaluate: (_realm, call) => {
+            if (call.functionDeclaration.includes("element.webkitdirectory ? 2")) {
+              return Effect.succeed({ _tag: "Value", value: { type: "number", value: 1 } })
+            }
+            return Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
+          },
+          setInputFiles: (_node, files) =>
+            Effect.sync(() => {
+              paths.push(...files)
+            })
+        })))
+      )
+      const ready = vi.spyOn(Execution.ordinary, "action").mockReturnValue(Effect.succeed({
+        routed,
+        response: {
+          _tag: "Ready",
+          element: "upload-input",
+          scrolled: false,
+          point: null,
+          draggable: false,
+          checked: null,
+          fill: null,
+          selected: null
+        }
+      }))
+      const element = vi.spyOn(Runtime, "element").mockReturnValue(
+        Effect.succeed({ _tag: "Found", node, routed })
+      )
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          ready.mockRestore()
+          element.mockRestore()
+        })
+      )
+      yield* Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const outcome = yield* page.locator("#file").setInputFiles(FileInput.local(relativeFolder)).pipe(Effect.exit)
+        if (Exit.isSuccess(outcome)) return assert.fail("Expected folder refusal on plain input")
+        const error = Option.getOrThrow(Cause.findErrorOption(outcome.cause))
+        assert.strictEqual(error._tag, "LocatorError")
+        if (error._tag === "LocatorError") assert.strictEqual(error.reason._tag, "InvalidInput")
+        assert.deepStrictEqual(paths, [])
+      }).pipe(Effect.provide(connection))
+    })).pipe(Effect.provide(NodeServices.layer)))
+
+  for (
+    const testCase of [
+      {
+        name: "launched chooser refuses relative file/../file on webkitdirectory",
+        ownership: "launched" as const,
+        unsupportedFolders: false,
+        flags: 2,
+        input: FileInput.local(relativeFile),
+        reason: "InvalidInput" as const
+      },
+      {
+        name: "attached chooser refuses relative file/../file on webkitdirectory",
+        ownership: "attached" as const,
+        unsupportedFolders: false,
+        flags: 2,
+        input: FileInput.local(relativeFile),
+        reason: "InvalidInput" as const
+      },
+      {
+        name: "attached chooser refuses absolute file/../file on webkitdirectory",
+        ownership: "attached" as const,
+        unsupportedFolders: false,
+        flags: 2,
+        input: FileInput.local(absoluteFile),
+        reason: "InvalidInput" as const
+      },
+      {
+        name: "launched chooser refuses relative file/.. folder without upload.folders",
+        ownership: "launched" as const,
+        unsupportedFolders: true,
+        flags: 2,
+        input: FileInput.local(relativeFolder),
+        reason: "Unsupported" as const
+      },
+      {
+        name: "launched chooser refuses two remote paths on webkitdirectory",
+        ownership: "launched" as const,
+        unsupportedFolders: false,
+        flags: 2,
+        input: [
+          FileInput.remote(FilePath.Remote.make("/host/a")),
+          FileInput.remote(FilePath.Remote.make("/host/b"))
+        ],
+        reason: "InvalidInput" as const
+      }
+    ] as const
+  ) {
+    it.effect(testCase.name, () =>
+      Effect.scoped(Effect.gen(function*() {
+        let send!: Adapter.Sink
+        const decided = yield* Deferred.make<void>()
+        const outcome = yield* Deferred.make<
+          Exit.Exit<FileChooser.Decision, Effect.Error<ReturnType<ReturnType<typeof FileChooser.choose>>>>
+        >()
+        const paths: Array<string> = []
+        const decisions: Array<Adapter.Decision> = []
+        const evaluations: Array<Adapter.EvaluationCall> = []
+        const connection = BrowserImpl.layer((sink) => {
+          send = sink
+          const entries = [
+            ...Fake.capabilities,
+            ...(testCase.unsupportedFolders
+              ? [{
+                name: "upload.folders",
+                status: "unsupported" as const,
+                evidence: "The peer takes files only",
+                limitations: []
+              }]
+              : [])
+          ].map((entry) =>
+            entry.name === "fileChooser" ? { ...entry, status: "supported" as const, limitations: [] } : entry
+          )
+          return Fake.connect([], {
+            info: new Browser.Info(Fake.info),
+            capabilities: new Browser.CapabilitySet({ entries })
+          })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+            ...adapter,
+            ownership: testCase.ownership,
+            realm: () => Effect.succeed("upload-realm" as Target.RealmId),
+            evaluate: (_realm, call) => {
+              if (call.functionDeclaration.includes("element.webkitdirectory ? 2")) {
+                return Effect.succeed({ _tag: "Value", value: { type: "number", value: testCase.flags } })
+              }
+              evaluations.push(call)
+              return Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
+            },
+            resolve: Effect.fnUntraced(function*(_obligation, decision) {
+              decisions.push(decision)
+              if (decision._tag === "SetFiles") paths.push(...decision.files)
+              yield* Deferred.succeed(decided, undefined)
+            })
+          })))
+        })
+        yield* Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const choose = FileChooser.choose(testCase.input)
+          const handler = yield* FileChooser.handle(
+            page,
+            (chooser) =>
+              choose(chooser).pipe(
+                Effect.exit,
+                Effect.tap((exit) => Deferred.succeed(outcome, exit)),
+                Effect.flatten
+              )
+          )
+          yield* send({
+            _tag: "ObligationOpened",
+            obligation: "checked-chooser" as Adapter.ObligationId,
+            subject: {
+              _tag: "FileChooser",
+              navigable: Handles.page(page).entry.id,
+              multiple: true,
+              element: Option.some(node)
+            }
+          })
+          yield* Deferred.await(decided)
+          const result = yield* Deferred.await(outcome)
+          if (Exit.isSuccess(result)) return assert.fail("Expected FileChooser.choose to fail")
+          const error = Option.getOrThrow(Cause.findErrorOption(result.cause))
+          assert.strictEqual(error._tag, "FileChooserError")
+          if (error._tag === "FileChooserError") assert.strictEqual(error.reason._tag, testCase.reason)
+          assert.deepStrictEqual(decisions, [{ _tag: "Cancel" }])
+          assert.deepStrictEqual(paths, [])
+          assert.deepStrictEqual(evaluations, [])
+          assert.strictEqual(yield* handler.handled, 0)
+        }).pipe(Effect.provide(connection))
+      })).pipe(Effect.provide(NodeServices.layer)))
+  }
 })
 
 describe("a local read under the deadline", () => {

@@ -5954,14 +5954,16 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
               yield* page.goto(url)
-              const result = yield* page.locator("#d").setInputFiles(FileInput.local(relativeFile)).pipe(
-                Effect.exit
-              )
-              const chosen = yield* page.evaluateInMainWorld(chosenFiles)
-              if (Exit.isSuccess(result)) return assert.fail(`File was set with ${JSON.stringify(chosen)}`)
-              const refused = Option.getOrThrow(Cause.findErrorOption(result.cause))
-              assert(yield* refusesKind(refused, false), String(refused))
-              assert.deepStrictEqual(chosen, [])
+              for (const given of [import.meta.filename, relativeFile]) {
+                const result = yield* page.locator("#d").setInputFiles(FileInput.local(given)).pipe(
+                  Effect.exit
+                )
+                const chosen = yield* page.evaluateInMainWorld(chosenFiles)
+                if (Exit.isSuccess(result)) return assert.fail(`File was set with ${JSON.stringify(chosen)}`)
+                const refused = Option.getOrThrow(Cause.findErrorOption(result.cause))
+                assert(yield* refusesKind(refused, false), String(refused))
+                assert.deepStrictEqual(chosen, [])
+              }
             }))
           }),
         timeout
