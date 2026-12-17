@@ -449,6 +449,13 @@ Firefox and stock WebKit take files only, so a folder there, local or remote, th
 is refused as `Unsupported` naming the capability `upload.folders`, before the input changes. An attached browser
 is sent files only, so a local folder there fails with `InvalidInput` before anything is read.
 
+Both `setInputFiles` and file choosers check that a selection fits its input before applying it. A local folder on an
+input without `webkitdirectory`, a local file, bytes, or more than one entry (such as multiple local folders) on an
+input with `webkitdirectory`, and multiple files on an input without `multiple` all fail with `InvalidInput` without
+changing the existing selection or firing `input` or `change` events. Local paths are checked through the captured
+file-system [platform service](/docs/installation#platform-services), while
+[`FileInput.remote`](/docs/api/browser/FileInput#remote) paths have their kind left to the browser.
+
 An upload through a file chooser, not an input, is answered with
 [`FileChooser.handle`](/docs/events/kinds#dialogs-and-file-choosers).
 

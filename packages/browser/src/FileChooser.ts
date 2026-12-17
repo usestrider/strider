@@ -98,10 +98,11 @@ export type FileChooser = typeof FileChooser.Type
  *
  * `select` checks the files before it decides. On a launched browser that takes files only (Firefox, stock WebKit),
  * a local folder fails with `FileChooserError`, reason `Unsupported`. Against the input that opened the chooser,
- * where the browser names it, a local folder for an input without `webkitdirectory`, or a local file or bytes for
- * one with it, fails with reason `InvalidInput`; a `remote` path's kind is left to the browser. A failed read of
- * that input fails `select` too, with the read's reason, `Target.TargetGone`, or `Deadline.Timeout`. A handler that
- * fails leaves the chooser canceled, so the input's selection isn't changed and no `input` or `change` event fires.
+ * where the browser names it, a local folder for an input without `webkitdirectory`, or a local file, bytes, or more
+ * than one selection for one with it, fails with reason `InvalidInput`; a `remote` path's kind is left to the
+ * browser. A failed read of that input fails `select` too, with the read's reason, `Target.TargetGone`, or
+ * `Deadline.Timeout`. A handler that fails leaves the chooser canceled, so the input's selection isn't changed and
+ * no `input` or `change` event fires.
  *
  * **Example** (Choosing files by how many the chooser takes)
  *
@@ -319,11 +320,11 @@ export const handle = <E, R>(
  * A `Single` chooser given several files fails the handler with `InvalidInput`, so the chooser is canceled
  * rather than given the first file; given none, it clears the input, as a `Multiple` chooser does. A selection
  * of the wrong kind for the input that opened the chooser fails the handler too: a local folder for an input
- * without `webkitdirectory`, or a local file or bytes for one with it, with `InvalidInput`; and a local folder
- * on a launched browser that takes files only, with `Unsupported`. A `remote` path's kind, and every kind where
- * the browser didn't say which input opened the chooser, are left to the browser. A failed read of the input
- * fails the handler too. A canceled chooser leaves the input's selection unchanged, with no `input` or `change`
- * event.
+ * without `webkitdirectory`, or a local file, bytes, or more than one selection for one with it, with
+ * `InvalidInput`; and a local folder on a launched browser that takes files only, with `Unsupported`. A `remote`
+ * path's kind, and every kind where the browser didn't say which input opened the chooser, are left to the browser.
+ * A failed read of the input fails the handler too. A canceled chooser leaves the input's selection unchanged, with
+ * no `input` or `change` event.
  *
  * Launched local files use native paths, with `Path` needed only for relative paths, and may combine with
  * remote paths. Attached local files transfer through captured `FileSystem` and `Path` services and may combine
@@ -405,7 +406,7 @@ export type FileChooserErrorReason = typeof FileChooserErrorReason.Type
 const FileChooserErrorTypeId = "~@usestrider/browser/FileChooser/FileChooserError"
 
 /**
- * Error for files that don't fit the chooser.
+ * Error when a selection doesn't fit the chooser or the input that opened it can't be read.
  *
  * @stability unstable
  * @category errors
