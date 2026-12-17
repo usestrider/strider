@@ -1600,7 +1600,15 @@ describe("CDP crash session cleanup", () => {
 
         const modifiers = { alt: false, control: false, meta: false, shift: false }
         yield* CdpInput.dispatchInput(state, page.id, [
-          { _tag: "Key", type: "down", key: "Escape", code: "Escape", text: Option.none(), modifiers, autoRepeat: false },
+          {
+            _tag: "Key",
+            type: "down",
+            key: "Escape",
+            code: "Escape",
+            text: Option.none(),
+            modifiers,
+            autoRepeat: false
+          },
           { _tag: "Key", type: "up", key: "Escape", code: "Escape", text: Option.none(), modifiers, autoRepeat: false }
         ])
         assert.deepStrictEqual(childSent, [])
@@ -1700,10 +1708,19 @@ describe("CDP crash session cleanup", () => {
         assert.strictEqual(hovered!.source, parent)
         assert.isUndefined(hovered!.at)
         assert.isFalse(hovered!.entered)
+        yield* state.buffer.flush
         parentSent.length = 0
         childSent.length = 0
         yield* CdpInput.dispatchInput(state, page.id, [
-          { _tag: "Key", type: "down", key: "Escape", code: "Escape", text: Option.none(), modifiers, autoRepeat: false },
+          {
+            _tag: "Key",
+            type: "down",
+            key: "Escape",
+            code: "Escape",
+            text: Option.none(),
+            modifiers,
+            autoRepeat: false
+          },
           { _tag: "Key", type: "up", key: "Escape", code: "Escape", text: Option.none(), modifiers, autoRepeat: false }
         ])
         assert.deepStrictEqual(childSent, [])
@@ -1727,10 +1744,19 @@ describe("CDP crash session cleanup", () => {
         assert.strictEqual(onParent!.source, parent)
         assert.isTrue(onParent!.entered)
         assert.deepStrictEqual(onParent!.at, { target: parent, x: 20, y: 30 })
+        yield* state.buffer.flush
         parentSent.length = 0
         otherChildSent.length = 0
         yield* CdpInput.dispatchInput(state, page.id, [
-          { _tag: "Key", type: "down", key: "Escape", code: "Escape", text: Option.none(), modifiers, autoRepeat: false },
+          {
+            _tag: "Key",
+            type: "down",
+            key: "Escape",
+            code: "Escape",
+            text: Option.none(),
+            modifiers,
+            autoRepeat: false
+          },
           { _tag: "Key", type: "up", key: "Escape", code: "Escape", text: Option.none(), modifiers, autoRepeat: false }
         ])
         assert.deepStrictEqual(otherChildSent, [])
