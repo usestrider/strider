@@ -17,6 +17,7 @@ import type * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
 import type * as Browser from "../../../src/Browser.ts"
+import type * as Deadline from "../../../src/Deadline.ts"
 import type * as Adapter from "../../../src/internal/adapter.ts"
 import { openssl } from "../browsers.ts"
 
@@ -178,6 +179,25 @@ const routes: Record<string, Route> = {
   "/worker.js": (_request, response) => {
     response.writeHead(200, { "content-type": "text/javascript" })
     response.end(`console.log("from the worker"); postMessage("ready")`)
+  },
+  "/worker-choices.js": (_request, response) => {
+    response.writeHead(300, { "content-type": "text/javascript", location: "/worker-choices.js" })
+    response.end("postMessage(\"ready\")")
+  },
+  "/redirect-worker-repeat.js": (request, response) => {
+    if (!(request.headers.cookie ?? "").includes("workerRedirected=1")) {
+      response.writeHead(302, {
+        location: "/redirect-worker-repeat.js",
+        "set-cookie": "workerRedirected=1; Path=/"
+      })
+      response.end()
+    } else {
+      response.writeHead(200, {
+        "content-type": "text/javascript",
+        "set-cookie": "workerRedirected=; Max-Age=0; Path=/"
+      })
+      response.end("postMessage(\"ready\")")
+    }
   },
   // A dedicated worker that starts `/worker.js` as a dedicated worker of its own
   "/nesting-worker.js": (_request, response) => {
@@ -653,7 +673,7 @@ export interface Backend {
     sink: Adapter.Sink
   ) => Effect.Effect<
     { readonly adapter: Adapter.AdapterConnection; readonly kill: Effect.Effect<void> },
-    Browser.BrowserError,
+    Browser.BrowserError | Deadline.Timeout,
     Scope.Scope | FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner | Socket.WebSocketConstructor
   >
 }

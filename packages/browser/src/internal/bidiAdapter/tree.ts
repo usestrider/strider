@@ -323,6 +323,9 @@ export const removeNavigable = (
       // A continue still unanswered when its page ends reports nothing: no page gets its response
       request.answering = undefined
     }
+    for (const [key, context] of state.siteIcons) {
+      if (context === navigable.bidi) state.siteIcons.delete(key)
+    }
     navigable.traversalCommands.clear()
     navigable.navigationCommands.clear()
     navigable.commandNavigations.clear()

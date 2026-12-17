@@ -2096,7 +2096,7 @@ export function engine(render: (root: SnapNode) => string) {
         return "rowgroup"
       case "td": {
         const table = dom.closest(element, "table")
-        const role = table === null ? undefined : dom.getAttribute(table, "role")
+        const role = table === null ? null : explicitRole(table)
         return role === "grid" || role === "treegrid" ? "gridcell" : "cell"
       }
       case "textarea":
@@ -2125,14 +2125,20 @@ export function engine(render: (root: SnapNode) => string) {
     }
   }
 
-  const roleCache = new Map<Element, string | null>()
-  /** The first role token of the `role` attribute that is a known role. */
+  /**
+   * The role an element's `role` attribute gives it: the first of its tokens, split on ASCII whitespace and ASCII
+   * lower-cased, that names a known role, so `role="Button"` is a button; `null` when none does.
+   */
   const explicitRole = (element: Element): string | null => {
-    for (const token of (dom.getAttribute(element, "role") ?? "").split(/\s+/)) {
+    const value = dom.getAttribute(element, "role")
+    if (value === null) return null
+    for (const token of asciiLowercase(value).split(/[\t\n\f\r ]+/)) {
       if (KNOWN_ROLES.has(token)) return token
     }
     return null
   }
+
+  const roleCache = new Map<Element, string | null>()
 
   /** Shared role computation, including ARIA presentation conflict resolution and required-child inheritance. */
   const roleOf = (element: Element): string | null => {
@@ -2193,15 +2199,79 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   /**
+   * The nearest `<select>` among an element's flat-tree ancestors, or `null` outside one. Nothing inside a closed
+   * select has a box, not its options nor their content nor a container around them, so what it holds is judged by
+   * its styles and its select instead.
+   */
+  const selectOf = (element: Element): Element | null => {
+    // Every element on the way below the select shares the answer, so each ancestor is walked once per call
+    const path: Array<Element> = []
+    let found: Element | null = null
+    for (let current: Element | null = element; current !== null;) {
+      const known = selectsAbove.get(current)
+      if (known !== undefined) {
+        found = known
+        break
+      }
+      path.push(current)
+      const parent: Element | null = flatParent(current)
+      if (parent !== null && dom.localName(parent) === "select") {
+        found = parent
+        break
+      }
+      current = parent
+    }
+    for (const each of path) selectsAbove.set(each, found)
+    return found
+  }
+  const selectsAbove = new Map<Element, Element | null>()
+
+  /**
+   * Presence of an element inside a select: `absent` (pruning its subtree immediately) when the select itself is
+   * hidden from accessibility, when the element or an ancestor below the select is `display: none`, or when an
+   * ancestor up to and including the select doesn't render its child or has a box (`display !== "contents"`) and skips
+   * its content (`content-visibility: hidden`, excluding its descendants rather than the ancestor itself); otherwise
+   * `shown` when the element's own computed `visibility` is `visible` and `hidden` when not, so a `visibility: hidden`
+   * container inside a shown select still lets a walk reach a visible descendant.
+   */
+  const selectPresence = (element: Element, select: Element): "absent" | "hidden" | "shown" => {
+    if (hiddenFromAccessibility(select)) return "absent"
+    const own = getComputedStyle(element)
+    let currentStyle = own
+    for (let current: Element | null = element; current !== null && current !== select;) {
+      if (currentStyle.display === "none") return "absent"
+      const parent = flatParent(current)
+      if (parent === null) break
+      if (!rendersChild(parent, current)) return "absent"
+      const parentStyle = getComputedStyle(parent)
+      if (parentStyle.display !== "contents" && parentStyle.contentVisibility === "hidden") return "absent"
+      current = parent
+      currentStyle = parentStyle
+    }
+    return own.visibility === "visible" ? "shown" : "hidden"
+  }
+
+  /**
+   * Whether an element inside a select is hidden: the select itself is hidden from accessibility, the element or an
+   * ancestor below the select is `display: none`, an ancestor up to and including the select doesn't render its child
+   * or has a box (`display !== "contents"`) and skips its content (`content-visibility: hidden`, excluding its
+   * descendants rather than the ancestor itself), or the element's own computed `visibility` isn't `visible`.
+   */
+  const hiddenInSelect = (element: Element, select: Element): boolean => selectPresence(element, select) !== "shown"
+
+  /**
    * Excluded from the accessibility tree: `aria-hidden` on it or a flat-tree ancestor, inert, `display: none` on it or an
    * ancestor, its own `visibility: hidden`, or content an ancestor skips. A `display: contents` element keeps its
-   * semantics, so what it holds doesn't decide it.
+   * semantics, so what it holds doesn't decide it. An element inside a select, which has no box while the select is
+   * closed, is judged by its styles and then by its select.
    */
   const hiddenFromAccessibility = (element: Element): boolean => {
     for (let current: Element | null = element; current !== null; current = flatParent(current)) {
       if (dom.getAttribute(current, "aria-hidden") === "true") return true
     }
     if (inert(element)) return true
+    const select = selectOf(element)
+    if (select !== null) return hiddenInSelect(element, select)
     if (getComputedStyle(element).display === "contents") return !contentsShown(element)
     return !dom.checkVisibility(element, { visibilityProperty: true })
   }
@@ -2377,6 +2447,33 @@ export function engine(render: (root: SnapNode) => string) {
       : null
   }
 
+  /** The element-reflecting property of each ID reference attribute, read through its getter where the browser has it. */
+  const reflected = (name: string): ((element: Element) => ReadonlyArray<Element> | null) | undefined => {
+    const get = Object.getOwnPropertyDescriptor(Element.prototype, name)?.get
+    return get === undefined ? undefined : (element) => call(get, element, [])
+  }
+  const REFERENCES = {
+    "aria-describedby": reflected("ariaDescribedByElements"),
+    "aria-errormessage": reflected("ariaErrorMessageElements"),
+    "aria-labelledby": reflected("ariaLabelledByElements"),
+    "aria-owns": reflected("ariaOwnsElements")
+  }
+
+  /**
+   * The elements an ID reference attribute names: those its ids name, in order, or, when it names no ids, those set
+   * through its element-reflecting property (`ariaLabelledByElements`), which leaves the attribute empty.
+   */
+  const referencedElements = (element: Element, attribute: keyof typeof REFERENCES): Array<Element> => {
+    const ids = (dom.getAttribute(element, attribute) ?? "").split(ID_SEPARATOR).filter((id) => id !== "")
+    if (ids.length > 0) {
+      return ids.flatMap((id) => {
+        const target = byId(element, id)
+        return target === null ? [] : [target]
+      })
+    }
+    return Array.from(REFERENCES[attribute]?.(element) ?? [])
+  }
+
   const RANGE_ROLES = new Set(["meter", "progressbar", "scrollbar", "slider", "spinbutton"])
   const embeddedControlRole = (role: string | null): boolean =>
     role === "textbox" || role === "searchbox" || role === "combobox" || role === "listbox" || role === "menu" ||
@@ -2385,9 +2482,8 @@ export function engine(render: (root: SnapNode) => string) {
   /** The elements an element contains or owns through `aria-owns`, in that order. */
   const ownedDescendants = (element: Element): Array<Element> => {
     const out = Array.from(dom.querySelectorAll(element, "*"))
-    for (const id of (dom.getAttribute(element, "aria-owns") ?? "").split(ID_SEPARATOR)) {
-      const owned = id === "" ? null : byId(element, id)
-      if (owned !== null) out.push(owned, ...Array.from(dom.querySelectorAll(owned, "*")))
+    for (const owned of referencedElements(element, "aria-owns")) {
+      out.push(owned, ...Array.from(dom.querySelectorAll(owned, "*")))
     }
     return out
   }
@@ -2577,9 +2673,7 @@ export function engine(render: (root: SnapNode) => string) {
         content += runsInline(node) ? name : ` ${name} `
       }
       // Elements it owns through aria-owns follow its children
-      for (const owned of (dom.getAttribute(element, "aria-owns") ?? "").split(ID_SEPARATOR)) {
-        const target = owned === "" ? null : byId(element, owned)
-        if (target === null) continue
+      for (const target of referencedElements(element, "aria-owns")) {
         const name = nameOfElement(target, child)
         content += runsInline(target) ? name : ` ${name} `
       }
@@ -2596,18 +2690,14 @@ export function engine(render: (root: SnapNode) => string) {
     }
     // 2B: aria-labelledby, not followed twice
     if (!context.labelledBy) {
-      const ids = (dom.getAttribute(element, "aria-labelledby") ?? "").split(ID_SEPARATOR).filter((id) => id !== "")
-      const parts = ids.flatMap((id) => {
-        const target = byId(element, id)
-        return target === null ? [] : [
-          nameOfElement(target, {
-            ...context,
-            labelledBy: true,
-            hiddenReference: hiddenFromAccessibility(target),
-            embedded: "reference"
-          })
-        ]
-      })
+      const parts = referencedElements(element, "aria-labelledby").map((target) =>
+        nameOfElement(target, {
+          ...context,
+          labelledBy: true,
+          hiddenReference: hiddenFromAccessibility(target),
+          embedded: "reference"
+        })
+      )
       const joined = parts.join(" ")
       if (joined.trim() !== "") {
         nameSource(context, element, "label")
@@ -2618,9 +2708,7 @@ export function engine(render: (root: SnapNode) => string) {
     context.visited.add(element)
     const role = roleOf(element)
     // 2E: an embedded control inside another element's name contributes its value, unless it names itself
-    const id = dom.id(element)
-    const namesItself = id !== "" &&
-      (dom.getAttribute(element, "aria-labelledby") ?? "").split(ID_SEPARATOR).includes(id)
+    const namesItself = referencedElements(element, "aria-labelledby").includes(element)
     if (context.embedded !== "self" && !namesItself && embeddedControlRole(role)) {
       const value = embeddedValue(element, role, context)
       if (value.trim() !== "") context.contribution.fieldContent = true
@@ -2800,14 +2888,15 @@ export function engine(render: (root: SnapNode) => string) {
 
   /**
    * The text of an ID reference list's elements, each computed as a reference traversal, so a hidden element
-   * named there counts with its hidden content, joined by a space; `null` when no ID names an element, so the
-   * relation counts as absent.
+   * named there counts with its hidden content, joined by a space; `null` when it resolves to no element, by its ids
+   * or its element property, so the relation counts as absent.
    */
-  const referencedText = (element: Element, attribute: string, includeHidden: boolean): string | null => {
-    const targets = (dom.getAttribute(element, attribute) ?? "").split(ID_SEPARATOR).flatMap((id) => {
-      const target = id === "" ? null : byId(element, id)
-      return target === null ? [] : [target]
-    })
+  const referencedText = (
+    element: Element,
+    attribute: "aria-describedby" | "aria-errormessage",
+    includeHidden: boolean
+  ): string | null => {
+    const targets = referencedElements(element, attribute)
     return targets.length === 0
       ? null
       : targets.map((target) => nameOfElement(target, referenceContext(target, includeHidden))).join(" ")
@@ -2948,12 +3037,7 @@ export function engine(render: (root: SnapNode) => string) {
   /** The texts that label an element, as written. */
   const labelTexts = (element: Element): Array<string> => {
     const texts: Array<string> = []
-    for (
-      const id of (dom.getAttribute(element, "aria-labelledby") ?? "").split(ID_SEPARATOR).filter((id) => id !== "")
-    ) {
-      const target = byId(element, id)
-      if (target !== null) texts.push(textOfNode(target))
-    }
+    for (const target of referencedElements(element, "aria-labelledby")) texts.push(textOfNode(target))
     const label = dom.getAttribute(element, "aria-label")
     if (label !== null) texts.push(label)
     for (const each of labelsOf(element)) texts.push(textOfNode(each))
@@ -5845,11 +5929,8 @@ export function engine(render: (root: SnapNode) => string) {
       return false
     }
     for (const owner of documentElements()) {
-      const ids = dom.getAttribute(owner, "aria-owns")
-      if (ids === null) continue
-      for (const id of ids.split(ID_SEPARATOR)) {
-        const target = id === "" ? null : byId(owner, id)
-        if (target === null || owners.has(target) || above(owner, target)) continue
+      for (const target of referencedElements(owner, "aria-owns")) {
+        if (owners.has(target) || above(owner, target)) continue
         owners.set(target, owner)
         const list = owns.get(owner)
         if (list === undefined) owns.set(owner, [target])
@@ -5991,6 +6072,7 @@ export function engine(render: (root: SnapNode) => string) {
     hiddenDescriptionCache.clear()
     inertness = undefined
     inertAncestors.clear()
+    selectsAbove.clear()
     insideModal.clear()
     escaped = undefined
     namesFromContent.clear()
@@ -6186,14 +6268,25 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   /**
-   * How the walk reads an element: `absent` when it and its subtree add nothing, `inert` when it is inert, and
-   * otherwise whether it is shown or only holds what may be (`visibility: hidden`, a `display: contents` element).
+   * How the walk reads an element: `absent` when it and its subtree add nothing (including inside a select when the
+   * select is hidden from accessibility, the element or an ancestor below the select is `display: none`, or an
+   * ancestor up to and including the select doesn't render its child or has a box (`display !== "contents"`) and skips
+   * its content with `content-visibility: hidden`, excluding its descendants rather than the ancestor itself),
+   * `inert` when it is inert, and otherwise whether it is shown or only holds what may be (`visibility: hidden`, a
+   * `display: contents` element).
    */
   const presence = (element: Element): "absent" | "inert" | "hidden" | "shown" => {
     if (dom.getAttribute(element, "aria-hidden") === "true") return "absent"
     if (inert(element)) return "inert"
     const display = getComputedStyle(element).display
     if (display === "none") return "absent"
+    // Nothing inside a closed select has a box, so selectPresence decides it from the select's hiddenness, display:
+    // none on the element or an ancestor below the select, child rendering and skipped content (content-visibility:
+    // hidden on a non-display: contents ancestor, excluding its descendants rather than the ancestor itself) up to and
+    // including the select, and the element's own visibility, as hiddenFromAccessibility does, pruning absent subtrees
+    // immediately
+    const select = selectOf(element)
+    if (select !== null) return selectPresence(element, select)
     if (display !== "contents" && !dom.checkVisibility(element)) return "absent"
     const shown = display === "contents"
       ? contentsShown(element)
@@ -6990,6 +7083,7 @@ export function engine(render: (root: SnapNode) => string) {
       hiddenDescriptionCache.clear()
       inertness = undefined
       inertAncestors.clear()
+      selectsAbove.clear()
       insideModal.clear()
       escaped = undefined
       const name = full ? accessibleName(element, hiddenFromAccessibility(element)) : ""

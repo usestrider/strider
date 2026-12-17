@@ -64,6 +64,28 @@ export const reportedOption = (url: string): Option.Option<Url.Url> => Schema.de
 /**
  * Whether the browser answers a URL itself, from the URL or from memory, so that loading it is no network request:
  * `data:` and `blob:` URLs. The model reports no request, response or route for one, on any backend, though Chromium
- * and stock WebKit report both and Firefox reports `data:` ones; `about:blank` no browser reports.
+ * and stock WebKit report both and Firefox reports `data:` ones; `about:blank` no browser reports. Nor does it report
+ * the browser's own ask for a site's icon (`siteIcon`).
  */
 export const answeredLocally = (url: string): boolean => /^(?:data|blob):/i.test(url)
+
+/**
+ * Whether a request is for `/favicon.ico` at the origin of the document it was made for: the URL Chromium and Firefox
+ * ask for a site's icon at on their own, after a document that declares none loads. The model reports no request,
+ * response or route for the browser's own ask, as it reports none for a URL the browser answers. The URL alone doesn't
+ * tell that ask from the page's own `fetch` or `<img>` of the same URL, which are the page's requests, so each adapter
+ * checks it with the mark the browser puts on its own: Chromium's `Other` type and initiator, and Firefox's image
+ * destination with no initiator type and no navigation. Stock WebKit doesn't ask.
+ */
+export const siteIcon = (url: string, documentUrl: string | undefined): boolean => {
+  const requested = URL.parse(url)
+  if (requested === null || !iconPath(requested)) return false
+  const document = documentUrl === undefined ? null : URL.parse(documentUrl)
+  return document !== null && document.origin !== "null" && document.origin === requested.origin
+}
+
+/** Whether a URL has the path a browser asks for a site's icon at, `/favicon.ico`, at any origin (`siteIcon`). */
+export const iconPath = (url: string | URL): boolean => {
+  const parsed = typeof url === "string" ? URL.parse(url) : url
+  return parsed !== null && parsed.pathname === "/favicon.ico" && parsed.search === ""
+}
