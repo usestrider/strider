@@ -29,7 +29,12 @@ export interface Dispatch {
     request: Extract<Engine.Request, { readonly op: "act" }>,
     id: Diagnostics.OperationId,
     at: MonotonicInstant.MonotonicInstant,
-    final?: boolean
+    final?: boolean,
+    /**
+     * The action's attempt this round belongs to, which a new attempt replaces: a `noWaitAfter` locator handler
+     * runs once an attempt. Without one, once the operation.
+     */
+    attempt?: object
   ) => Effect.Effect<Runtime.Answer | { readonly _tag: "Restart" }, Failure>
   readonly expect: (
     runtime: Runtime.Runtime,
@@ -40,9 +45,10 @@ export interface Dispatch {
   ) => Effect.Effect<Engine.Response, Failure>
   /**
    * The page's locator handlers, run as a check made outside the engine needs them before it checks: whichever
-   * trigger is visible has its handler run, unless handlers are suppressed here. Whether one ran.
+   * trigger is visible has its handler run, unless handlers are suppressed here. Whether one ran. `check` numbers
+   * the expectation's check it runs before, or while the check waits: a `noWaitAfter` handler runs once a check.
    */
-  readonly handle: Effect.Effect<boolean, Failure>
+  readonly handle: (check: number) => Effect.Effect<boolean, Failure>
   /** Whether the page has locator handlers registered, which `handle` would run. */
   readonly handlers: boolean
   /**
@@ -50,8 +56,8 @@ export interface Dispatch {
    * every other page, so an action there makes no added call.
    */
   readonly annotate?: Annotate | undefined
-  /** Services the page's locator handlers once, before a check that doesn't go through the engine. */
-  readonly beforeCheck: Effect.Effect<void, Failure>
+  /** Services the page's locator handlers once, before the expectation's check numbered `check`, outside the engine. */
+  readonly beforeCheck: (check: number) => Effect.Effect<void, Failure>
 }
 
 /** An input action about to be checked a last time and sent: what it is, and its point in the top-level page. */
@@ -93,8 +99,8 @@ export const annotateWith = (page: Model.PageEntry, annotate: Annotate | undefin
 export const ordinary: Dispatch = {
   action: (runtime, page, request, id, at) => Runtime.sendRouted(runtime, page, request, id, at),
   expect: Runtime.send,
-  handle: Effect.succeed(false),
+  handle: () => Effect.succeed(false),
   handlers: false,
-  beforeCheck: Effect.void,
+  beforeCheck: () => Effect.void,
   url: (page, expected, options) => ExpectImpl.watchURL(page, expected, options)
 }

@@ -93,10 +93,10 @@ const frameTree = (page: Target.NavigableId, state: Model.PageState): Page.Frame
     state.frames.filter((frame) => frame.parent === parent).map((frame) => ({
       id: frame.id,
       url: frame.url,
-      // No backend reports a frame's name, and `window.name` is its document's to read
-      name: Option.none(),
+      name: frame.name,
       children: children(frame.id)
     }))
+  // No backend reports the page's own name, which is its document's `window.name`
   return { id: page, url: state.status.url, name: Option.none(), children: children(page) }
 }
 
@@ -342,28 +342,52 @@ export const evaluateIn = <E, B, R>(
     const id = record.id
     const budget = record.budget
     const gesture = world._tag === "Main" && (yield* Effect.service(Page.UserGesture))
+    const declaration = FunctionSource.declaration(fn)
     // This call's document, for what its realm's end means
     let document = Option.none<Target.DocumentId>()
     return yield* Effect.gen(function*() {
-      const found = yield* target.realm(world, id, budget.at)
-      const realm = found.realm
-      document = found.document
-      const values = yield* Evaluation.toLocal(args, realm)
-      const group = yield* Evaluation.groupFor(runtime, realm, result)
-      // The call is on its way: a deadline after it can't say the function didn't run
-      const value = yield* Evaluation.call(runtime, {
-        dispatch: record,
-        realm,
-        functionDeclaration: FunctionSource.declaration(fn),
-        arguments: values,
-        result,
-        group,
-        userActivation: gesture,
-        page: Option.some(target.entry),
-        at: budget.at,
-        id
-      })
-      return yield* then(realm, value)
+      const tried = new Set<Target.RealmId>()
+      let lastFailure: Evaluation.Failure | undefined = undefined
+      let serialized: { readonly values: ReadonlyArray<Adapter.LocalValue>; readonly hasHandles: boolean } | undefined =
+        undefined
+      while (true) {
+        const found = yield* target.realm(world, id, budget.at)
+        const realm = found.realm
+        document = found.document
+        if (tried.has(realm)) return yield* Effect.fail(lastFailure!)
+        serialized ??= yield* Evaluation.toLocalWithHandles(args, realm)
+        const { hasHandles, values } = serialized
+        const group = yield* Evaluation.groupFor(runtime, realm, result)
+        // The call is on its way: a deadline after it can't say the function didn't run
+        const attempted = yield* Evaluation.call(runtime, {
+          dispatch: record,
+          realm,
+          functionDeclaration: declaration,
+          arguments: values,
+          result,
+          group,
+          userActivation: gesture,
+          page: Option.some(target.entry),
+          at: budget.at,
+          id
+        }).pipe(
+          Effect.map((value) => ({ _tag: "Ok" as const, value })),
+          Effect.catch((failure) => {
+            if (
+              failure._tag === "Gone" &&
+              failure.unsent === true &&
+              failure.error.target._tag === "Realm" &&
+              !hasHandles
+            ) {
+              tried.add(realm)
+              lastFailure = failure
+              return Effect.succeed({ _tag: "Retry" as const })
+            }
+            return Effect.fail(failure)
+          })
+        )
+        if (attempted._tag === "Ok") return yield* then(realm, attempted.value)
+      }
     }).pipe(
       Effect.mapError((failure) =>
         failure._tag === "Gone"

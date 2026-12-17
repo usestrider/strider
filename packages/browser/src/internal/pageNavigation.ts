@@ -27,6 +27,12 @@ export const { history, next, stream } = EventModule.make<
 >({
   name: "PageNavigation",
   noun: "a navigation",
+  describe: (filter) =>
+    Filters.described([
+      Filters.describeUrl(filter?.url),
+      filter?.frames === "all" ? "in any frame" : undefined,
+      Filters.describeAmong("that reached", filter?.waitUntil)
+    ]),
   prepare: (target, filter, operation) => {
     const { behind } = Handles.target(target)
     const all = filter?.frames === "all"

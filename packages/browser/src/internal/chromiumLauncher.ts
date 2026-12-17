@@ -3,14 +3,17 @@
  * that lives as long as the browser, the launch profile's arguments, and a transport.
  *
  * The pipe is the transport unless a runtime can't pass extra file descriptors (probe 12), in which case the
- * caller asks for the port: the browser picks one and writes it to `DevToolsActivePort` in its profile.
+ * caller asks for the port: the browser picks one and writes it to `DevToolsActivePort` in its profile, or listens on
+ * the one the caller's `args` set and reports it on stderr.
  */
-import * as Duration from "effect/Duration"
+import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
-import * as FileSystem from "effect/FileSystem"
+import type * as FileSystem from "effect/FileSystem"
+import * as Option from "effect/Option"
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import type * as Scope from "effect/Scope"
 import * as Browser from "../Browser.ts"
+import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import * as Transport from "../protocol/Transport.ts"
 import * as Reason from "../Reason.ts"
 import type * as Adapter from "./adapter.ts"
@@ -34,7 +37,10 @@ export interface Settings {
   readonly profile?: Profile | undefined
   /** The profile's arguments, when a `LaunchProfile` value gives them; otherwise the named profile's. */
   readonly profileArgs?: ReadonlyArray<string> | undefined
-  /** Added after the profile's. */
+  /**
+   * Added after the profile's. A `--remote-debugging-port=N` here replaces ours, `=0`, when launching with a port, so
+   * Chromium listens on the caller's port; over the pipe, Chromium listens on it beside the pipe.
+   */
   readonly args?: ReadonlyArray<string> | undefined
   /** A profile directory the caller owns, never deleted; otherwise a temporary one. */
   readonly userDataDir?: string | undefined
@@ -78,29 +84,64 @@ export const refuseProxy = (proxy: Adapter.ProxyOptions): Reason.Unsupported | u
     : undefined
 
 /**
- * The browser's proxy as switches. Chromium bypasses loopback unless the list says `<-loopback>`, so loopback stays
- * direct as it does for a context's proxy.
+ * The bypass list Chromium gets for a proxy. `<-loopback>` lifts Chromium's implicit direct rules, which cover
+ * loopback (`localhost` and its subdomains, 127.0.0.0/8 and `[::1]`) and link-local addresses (169.254.0.0/16 and
+ * fe80::/10), so those destinations go through the proxy too, and only the caller's bypass list goes direct.
  */
+export const proxyBypass = (proxy: Adapter.ProxyOptions): ReadonlyArray<string> => ["<-loopback>", ...proxy.bypass]
+
+/** The browser's proxy as switches, with the same bypass list as a context's proxy. */
 export const proxyArgs = (proxy: Adapter.ProxyOptions | undefined): ReadonlyArray<string> =>
   proxy === undefined ? [] : [
     `--proxy-server=${Proxy.endpoint(proxy)}`,
-    ...(proxy.bypass.length === 0 ? [] : [`--proxy-bypass-list=${proxy.bypass.join(";")}`])
+    `--proxy-bypass-list=${proxyBypass(proxy).join(";")}`
   ]
+
+/**
+ * The debugging port arguments set, if any: the last `--remote-debugging-port=N` or `-remote-debugging-port=N`, the
+ * one Chromium reads.
+ */
+export const debuggingPort = (args: ReadonlyArray<string>): string | undefined =>
+  args.map((arg) => /^--?remote-debugging-port=(.*)$/s.exec(arg)?.[1]).findLast((port) => port !== undefined)
 
 /**
  * The arguments a launch passes, in order: the profile's, headless with its pointer, the proxy's, the caller's, then
  * ours: the first tab's `about:blank` with the startup window, `--no-startup-window` without it. A caller's own
- * `--blink-settings` comes later, so it wins.
+ * `--blink-settings` comes later, so it wins. Chromium takes the last `--remote-debugging-port` it's given, so a launch
+ * with a port leaves out ours, `=0`, which lets Chromium pick a free one, when the caller's `args` set one.
  */
 export const argsFor = (options: Settings, userDataDir: string, debugging: "pipe" | "port"): ReadonlyArray<string> => [
   ...(options.profileArgs ?? profileArgs[options.profile ?? "automation"]),
   ...(options.headless ?? true ? ["--headless", ...headlessPointerArgs] : []),
   ...proxyArgs(options.proxy),
   ...(options.args ?? []),
-  debugging === "pipe" ? "--remote-debugging-pipe" : "--remote-debugging-port=0",
+  ...(debugging === "pipe"
+    ? ["--remote-debugging-pipe"]
+    : debuggingPort(options.args ?? []) === undefined
+    ? ["--remote-debugging-port=0"]
+    : []),
   `--user-data-dir=${userDataDir}`,
   options.startupWindow ? "about:blank" : "--no-startup-window"
 ]
+
+/**
+ * Chromium's command line: it trims ASCII whitespace from each argument, reads a switch with one dash as with two,
+ * takes a switch's value only after `=`, reads only the last copy of a switch, and stops at `--`. A launch manages
+ * the profile directory.
+ */
+export const commandLine: Launch.CommandLine = {
+  ignoreCase: false,
+  trims: true,
+  terminator: true,
+  owned: [{ switches: ["--user-data-dir", "-user-data-dir"], sets: "the profile directory", option: "userDataDir" }]
+}
+
+/** Checks the caller's arguments, the launch profile's and then `args`, in the order the launch passes them. */
+const checkArgs = (options: Settings) =>
+  Launch.checkArgs([
+    { input: "profile", args: options.profileArgs },
+    { input: "args", args: options.args }
+  ], commandLine)
 
 /**
  * A launch that asks for the startup window and passes the switch that removes it, refused before the browser
@@ -123,6 +164,7 @@ export const launch: (
   Browser.BrowserError,
   Scope.Scope | FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner
 > = Effect.fnUntraced(function*(options: Options) {
+  yield* checkArgs(options)
   yield* refuseConflict(options)
   const path = yield* Launch.executable(options.executablePath)
   const userDataDir = yield* Launch.profileDirectory(options, "strider-chromium-")
@@ -134,16 +176,19 @@ export const launch: (
     environment: options.env
   })
   const transport = yield* Transport.pipe(launched.handle)
+  yield* Launch.waiting("the browser to answer over its pipe")
   return { launched, transport }
 }, (effect, options) => Launch.span("Chromium.launch", options)(effect))
 
 /**
  * Launches with a debugging port and connects over a WebSocket, for runtimes that can't pass extra file
- * descriptors. Endpoint readiness and final stderr collection share the `timeout` budget.
+ * descriptors. Endpoint readiness and final stderr collection end at the launch operation's deadline, or `timeout`
+ * from the spawn where a test gives one.
  */
 export const launchWithPort = Effect.fnUntraced(function*(
   options: Options & { readonly timeout?: Duration.Input | undefined }
 ) {
+  yield* checkArgs(options)
   yield* refuseConflict(options)
   const path = yield* Launch.executable(options.executablePath)
   const userDataDir = yield* Launch.profileDirectory(options, "strider-chromium-")
@@ -151,30 +196,71 @@ export const launchWithPort = Effect.fnUntraced(function*(
     Effect.catch((error) => Launch.refused(`Couldn't read the previous DevToolsActivePort: ${error.message}`))
   )
   const args = argsFor(options, userDataDir, "port")
+  const callerPort = debuggingPort(options.args ?? [])
   yield* Effect.annotateCurrentSpan("browser.launch.args", args)
   const launched = yield* Launch.spawn(path, args, userDataDir, {
     coreDumps: options.coreDumps,
     environment: options.env
   })
-  const timeout = options.timeout ?? "30 seconds"
-  const deadline = Launch.readinessDeadline(timeout)
-  const active = yield* DevToolsActivePort.read(userDataDir, {
-    previous,
-    timeout: BrowserClock.millisLeft(BrowserClock.live, deadline),
-    until: () => launched.handle.isRunning.pipe(Effect.map((running) => !running), Effect.orElseSucceed(() => true))
-  }).pipe(Effect.asSome, Effect.catch(() => Effect.succeedNone))
-  if (active._tag === "None") {
+  const deadline = yield* Launch.deadlineOf(options.timeout)
+  yield* Launch.waiting(
+    callerPort === undefined
+      ? "the browser to write DevToolsActivePort"
+      : `the browser to report listening on port ${callerPort}`
+  )
+  const endpoint = callerPort === undefined
+    ? yield* activePortEndpoint(launched, userDataDir, previous, deadline)
+    : yield* listeningEndpoint(launched, deadline)
+  if (endpoint._tag === "None") {
     return yield* Launch.notReady(
       launched,
-      `It didn't write DevToolsActivePort within ${Duration.format(Duration.fromInputUnsafe(timeout))}`,
+      callerPort === undefined
+        ? "It didn't write DevToolsActivePort before the launch's deadline"
+        : `It didn't report listening on port ${callerPort}, which args set, before the launch's deadline`,
       deadline
     )
   }
-  const { port, browserPath } = active.value
-  const transport = yield* Transport.webSocket(`ws://127.0.0.1:${port}${browserPath}`).pipe(
+  if (endpoint.value === undefined) {
+    return yield* Launch.refused(
+      `Chromium couldn't listen on port ${callerPort}, which args set, as when another process listens there`
+    )
+  }
+  const transport = yield* Transport.webSocket(endpoint.value).pipe(
     Effect.catch((error) =>
       Launch.fail(new Browser.ConnectionFailed({ stage: "refused", hint: error.message }), "connect")
     )
   )
+  yield* Launch.waiting("the browser to answer over its WebSocket")
   return { launched, transport }
 }, (effect, options) => Launch.span("Chromium.launch", options)(effect))
+
+/** The endpoint of the port Chromium picked, which it writes to `DevToolsActivePort`; `None` if it doesn't by the deadline. */
+const activePortEndpoint = (
+  launched: Launch.Launched,
+  userDataDir: string,
+  previous: ReturnType<typeof DevToolsActivePort.parse>,
+  deadline: MonotonicInstant.MonotonicInstant
+) =>
+  DevToolsActivePort.read(userDataDir, {
+    previous,
+    timeout: BrowserClock.millisLeft(BrowserClock.live, deadline),
+    until: () => launched.handle.isRunning.pipe(Effect.map((running) => !running), Effect.orElseSucceed(() => true))
+  }).pipe(
+    Effect.map(({ browserPath, port }): string | undefined => `ws://127.0.0.1:${port}${browserPath}`),
+    Effect.asSome,
+    Effect.catch(() => Effect.succeedNone)
+  )
+
+/**
+ * The endpoint of a port the caller's `args` set, which Chromium reports on stderr and doesn't write to
+ * `DevToolsActivePort`; `undefined` when Chromium reports it can't listen there, and `None` if it reports neither by
+ * the deadline. Chromium listens on IPv6 loopback when IPv4's port is taken, and reports that endpoint.
+ */
+const listeningEndpoint = (launched: Launch.Launched, deadline: MonotonicInstant.MonotonicInstant) =>
+  launched.stderrLine(/DevTools listening on (ws:\/\/\S+)|Cannot start http server for devtools/).pipe(
+    BrowserClock.timeoutOn(BrowserClock.live, BrowserClock.millisLeft(BrowserClock.live, deadline)),
+    Effect.map(Option.flatten),
+    Effect.map(Option.map((match): string | undefined => match[1])),
+    // The browser starts in real time, whatever clock the program's fiber has
+    BrowserClock.onLive
+  )

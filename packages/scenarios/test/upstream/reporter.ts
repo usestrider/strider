@@ -4,7 +4,6 @@ import * as os from "node:os"
 import * as path from "node:path"
 import type { Reporter, TestCase, Vitest } from "vitest/node"
 import { type Report, type Result, type Run, summarize } from "../../benchmark/report.ts"
-import type {} from "./timing.ts"
 
 export default class UpstreamReporter implements Reporter {
   private results: Array<Result> = []

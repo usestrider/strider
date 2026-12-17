@@ -11,6 +11,7 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import * as HostBridge from "./hostBridge.ts"
+import { endRemovedDocument } from "./network.ts"
 import { holdForDocument, releaseHeld } from "./responses.ts"
 import {
   ContextEntry,
@@ -116,6 +117,8 @@ export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.Cl
       }
     }
     retireFrame(state, frame.page.context, frame.frameId)
+    // A page's document ends with its target; a subframe's can outlive its target's events
+    if (frame.parent !== undefined) endRemovedDocument(state, frame)
     if (frame.document !== undefined) {
       for (const realm of frame.document.realms) removeRealm(state, realm, reason)
       state.documents.delete(frame.document.id)
@@ -144,6 +147,14 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   if (main !== undefined) removeFrame(state, main, reason, evidence)
   for (const [key, pending] of state.pendingAttribution) {
     if (pending.target.page === page || pending.target === page.target) dropPending(state, key, true)
+  }
+  for (const [key, undecided] of state.undecidedPauses) {
+    if (undecided.target.page === page || undecided.target === page.target) state.undecidedPauses.delete(key)
+  }
+  for (const [key, waiting] of state.awaitingInitiator) {
+    if (waiting.target.page !== page && waiting.target !== page.target) continue
+    state.awaitingInitiator.delete(key)
+    state.earlyHeaders.delete(key)
   }
   // A chain on a page that's gone carries nothing, whether or not its request reported an end
   for (const [key, carried] of state.carried) {
@@ -174,7 +185,13 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
 export const commit = (
   state: State,
   frame: FrameEntry,
-  snapshot: { readonly loaderId: string; readonly url: string; readonly origin: string },
+  snapshot: {
+    readonly loaderId: string
+    readonly url: string
+    readonly origin: string
+    /** The frame's name, as `Page.Frame` reports it: the page's main frame has none, an unnamed frame `""`. */
+    readonly name?: string | undefined
+  },
   createdBy: (navigation: NavigationEntry | undefined) => Adapter.DocumentCreatedBy,
   navigation: NavigationEntry | undefined,
   evidence: string
@@ -185,16 +202,25 @@ export const commit = (
     removeFrame(state, child, new L1Target.FrameDetached({}), "cdp: the parent's document was replaced")
   }
   const old = frame.document
+  const cause = createdBy(navigation)
   const document: DocumentEntry = {
     id: state.ids.document(),
     frame,
     loaderId: snapshot.loaderId,
     url: snapshot.url,
     generation: 0,
+    readiness: undefined,
+    initialBlank: cause._tag === "InitialBlank",
     realms: new Set()
   }
   state.documents.set(document.id, document)
   state.documentsByLoader.set(snapshot.loaderId, document)
+  // A body stream of its request waits for it (`settled`)
+  const committed = state.commits.get(snapshot.loaderId)
+  if (committed !== undefined) {
+    state.commits.delete(snapshot.loaderId)
+    Deferred.doneUnsafe(committed, Effect.void)
+  }
   frame.document = document
   state.buffer.emit({
     _tag: "DocumentCommitted",
@@ -202,7 +228,8 @@ export const commit = (
     navigable: frame.id,
     url: Urls.reported(snapshot.url),
     origin: snapshot.origin,
-    createdBy: createdBy(navigation),
+    name: Option.fromUndefinedOr(snapshot.name).pipe(Option.filter((name) => name !== "")),
+    createdBy: cause,
     replaced: Option.fromUndefinedOr(old?.id),
     evidence
   })
@@ -244,6 +271,7 @@ export const startNavigation = (
     documentHop: undefined,
     status: undefined,
     responded: false,
+    announced: false,
     failed: undefined,
     ended: false
   }
@@ -262,7 +290,8 @@ export const startNavigation = (
     navigation: navigation.id,
     navigable: frame.id,
     url: Urls.reported(url),
-    initiatedAs: type
+    initiatedAs: type,
+    sameDocument
   })
   return navigation
 }

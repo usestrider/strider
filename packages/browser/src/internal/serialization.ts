@@ -6,9 +6,11 @@
  * What crosses: `undefined`, `null`, strings, numbers (with `NaN`, `-0` and the infinities), booleans, bigints,
  * `Date`, `RegExp`, arrays, `Map`, `Set` and objects, by their own enumerable string keys. In a result,
  * functions and symbols inside an object, a `Map` or a `Set` are left out, as `Serialized` leaves them out, and
- * in an array keep their place as `undefined`. In an argument, a function or symbol anywhere is an error at its
- * path, as is anything else that can't cross (a function or symbol on its own, a DOM node, a cycle, a value
- * nested deeper than the browser serializes).
+ * in an array keep their place as `undefined`, while values the browser cannot send by value (such as a DOM node,
+ * an Error, or a built-in browser object) fail at their path. In an argument, a function or symbol anywhere is an
+ * error at its path, as is anything else that can't cross (a function or symbol on its own, a DOM node, a cycle, a
+ * value nested deeper than the browser serializes). An argument's caller can have an object cross by reference
+ * instead, as a handle does, wherever it is nested.
  */
 import type * as Adapter from "./adapter.ts"
 
@@ -35,9 +37,16 @@ const number = (value: number): Adapter.RemoteValue => {
 const skipped = (value: unknown, replace: unknown) =>
   replace !== undefined && (typeof value === "function" || typeof value === "symbol")
 
-/** A value as a local value for an evaluation's argument. */
-export const toRemote = (value: unknown, path = "argument", seen = new Set<object>()): Adapter.RemoteValue =>
-  encode(value, path, seen)
+/**
+ * A value as a local value for an evaluation's argument. `reference` gives an object that crosses by reference, such
+ * as a handle, as the remote value that stands for it, wherever it is nested; it throws `Unserializable` for one
+ * that can't cross.
+ */
+export const toRemote = (
+  value: unknown,
+  path = "argument",
+  reference?: (value: object, path: string) => Adapter.RemoteValue | undefined
+): Adapter.RemoteValue => encode(value, path, new Set(), undefined, reference)
 
 /** A local result under the same rules as evaluation, optionally replacing application handles. */
 export const result = (
@@ -49,7 +58,8 @@ const encode = (
   value: unknown,
   path: string,
   seen: Set<object>,
-  replace?: (value: object, path: string) => Adapter.RemoteValue | undefined
+  replace?: (value: object, path: string) => Adapter.RemoteValue | undefined,
+  reference?: (value: object, path: string) => Adapter.RemoteValue | undefined
 ): Adapter.RemoteValue => {
   switch (typeof value) {
     case "undefined":
@@ -71,7 +81,7 @@ const encode = (
   }
   if (value === null) return { type: "null" }
   const object = value as object
-  const replaced = replace?.(object, path)
+  const replaced = (replace ?? reference)?.(object, path)
   if (replaced !== undefined) return replaced
   if (replace !== undefined && seen.size >= 64) throw deeper(path)
   if (replace !== undefined && (object instanceof Promise || object instanceof WeakMap || object instanceof WeakSet)) {
@@ -86,7 +96,7 @@ const encode = (
       return {
         type: "array",
         value: (replace === undefined ? object : Array.from(object)).map((item, index) =>
-          encode(skipped(item, replace) ? undefined : item, `${path}[${index}]`, seen, replace)
+          encode(skipped(item, replace) ? undefined : item, `${path}[${index}]`, seen, replace, reference)
         )
       }
     }
@@ -94,7 +104,7 @@ const encode = (
       return {
         type: "set",
         value: [...object].filter((item) => !skipped(item, replace)).map((item, index) =>
-          encode(item, `${path}.<set ${index}>`, seen, replace)
+          encode(item, `${path}.<set ${index}>`, seen, replace, reference)
         )
       }
     }
@@ -103,8 +113,8 @@ const encode = (
         type: "map",
         value: [...object].filter(([, item]) => !skipped(item, replace)).map(([key, item]) =>
           [
-            typeof key === "string" ? key : encode(key, `${path}.<key>`, seen, replace),
-            encode(item, `${path}.get(${String(key)})`, seen, replace)
+            typeof key === "string" ? key : encode(key, `${path}.<key>`, seen, replace, reference),
+            encode(item, `${path}.get(${String(key)})`, seen, replace, reference)
           ] as const
         )
       }
@@ -112,7 +122,7 @@ const encode = (
     return {
       type: "object",
       value: Object.entries(object).filter(([, item]) => !skipped(item, replace)).map(([key, item]) =>
-        [key, encode(item, `${path}.${key}`, seen, replace)] as const
+        [key, encode(item, `${path}.${key}`, seen, replace, reference)] as const
       )
     }
   } finally {
@@ -122,6 +132,10 @@ const encode = (
 
 const deeper = (path: string) =>
   new Unserializable(path, "The value is nested deeper than the browser serializes; return less of it")
+
+/** A built-in browser object such as a `URL` keeps its fields in getters on its prototype, so it has no data of its own. */
+export const platformObject =
+  "Built-in browser objects such as URL don't cross by value; return the fields you need, or use evaluateHandle"
 
 const leftOut = (value: Adapter.RemoteValue) => value.type === "function" || value.type === "symbol"
 
@@ -175,6 +189,14 @@ export const fromRemote = (value: Adapter.RemoteValue, path = "result"): unknown
     }
     case "node":
       throw new Unserializable(path, "DOM nodes don't cross by value; use evaluateHandle")
+    case "platformobject":
+      throw new Unserializable(path, platformObject)
+    case "error":
+      // The browser sends an Error with no name, message or stack, so there is nothing to read
+      throw new Unserializable(
+        path,
+        "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"
+      )
     default:
       throw new Unserializable(path, `A ${value.type} doesn't cross by value; use evaluateHandle`)
   }

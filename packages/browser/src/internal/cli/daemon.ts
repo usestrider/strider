@@ -42,14 +42,17 @@ import * as RpcServer from "effect/rpc/RpcServer"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import type * as Socket from "effect/socket/Socket"
+import * as Stdio from "effect/Stdio"
 import * as Stream from "effect/Stream"
 import * as CapturePolicy from "../../ai/CapturePolicy.ts"
 import * as Bidi from "../../bidi/Bidi.ts"
 import * as Browser from "../../Browser.ts"
+import * as Capability from "../../Capability.ts"
 import * as Chromium from "../../chromium/Chromium.ts"
 import * as CurrentSession from "../../cli/CurrentSession.ts"
 import * as Segment from "../../cli/Segment.ts"
 import type * as Deadline from "../../Deadline.ts"
+import * as Diagnostics from "../../Diagnostics.ts"
 import * as Firefox from "../../firefox/Firefox.ts"
 import * as Ledger from "../../Ledger.ts"
 import * as Operation from "../../Operation.ts"
@@ -57,10 +60,14 @@ import * as Page from "../../Page.ts"
 import type * as SocketConnector from "../../protocol/SocketConnector.ts"
 import * as StorageState from "../../StorageState.ts"
 import type * as UserContext from "../../UserContext.ts"
+import * as VideoWriter from "../../VideoWriter.ts"
 import * as WebKit from "../../webkit/WebKit.ts"
+import * as EndpointSource from "../endpointSource.ts"
+import * as EndpointUrl from "../endpointUrl.ts"
 import * as Handles from "../handles.ts"
 import * as OperationImpl from "../operation.ts"
 import * as ProxyHttpClient from "../proxyHttpClient.ts"
+import * as Redaction from "../redaction.ts"
 import * as Secrets from "../secrets.ts"
 import * as Serialization from "../serialization.ts"
 import * as StorageStates from "../storageState.ts"
@@ -74,6 +81,7 @@ import * as Protocol from "./protocol.ts"
 import * as Recorder from "./recorder.ts"
 import * as SegmentResult from "./segmentResult.ts"
 import * as Session from "./session.ts"
+import * as Videos from "./videos.ts"
 
 type Viewport = { readonly width: number; readonly height: number }
 
@@ -121,6 +129,13 @@ type Present<K extends Tools.ToolName> = (
 interface Daemon {
   readonly name: string
   readonly strictCapture: boolean
+  /** Whether `video start` records: always under local capture, and under strict only with `--allow-video`. */
+  readonly videoAllowed: boolean
+  /** The ffmpeg that writes videos on Chromium and WebKit. */
+  readonly ffmpeg: string | undefined
+  readonly videos: Videos.Videos
+  /** The session's directory with its symbolic links resolved, as a video's path is. */
+  readonly realDir: string
   readonly paths: ReturnType<typeof Session.paths>
   readonly browser: ExportTest.Browser
   readonly secretVariables: Readonly<Record<string, string>>
@@ -156,12 +171,16 @@ const callTool = Effect.fnUntraced(function*<K extends Tools.ToolName>(daemon: D
   const params = yield* Schema.encodeEffect(schemas.parametersSchema)(call.params).pipe(
     Effect.mapError(ToolkitImpl.toFailure)
   )
+  // A released tab has no name after, and records no more: it's the browser's again
+  const releasing = call.tool === "release" ? pageOf(call) : undefined
+  const released = releasing === undefined ? undefined : Option.getOrUndefined(daemon.session.named(releasing))?.id
   const results = yield* daemon.session.toolkit.handle(call.tool, params).pipe(Effect.mapError(ToolkitImpl.toFailure))
   const last = yield* Stream.runLast(results).pipe(Effect.mapError(ToolkitImpl.toFailure))
   if (Option.isNone(last)) {
     return yield* Effect.fail(new Tools.ToolFailure({ error: "NoResult", message: `${call.tool} gave no result` }))
   }
   if (last.value.isFailure) return yield* Effect.fail(ToolkitImpl.toFailure(last.value.result))
+  if (released !== undefined) yield* daemon.videos.ended(released)
   return yield* Schema.decodeUnknownEffect(schemas.successSchema)(last.value.encodedResult).pipe(Effect.orDie)
 })
 
@@ -426,7 +445,7 @@ export const commands = (getDaemon: () => Daemon) => {
           tool("screenshot", { page }, (outcome) =>
             Effect.gen(function*() {
               const fs = yield* FileSystem.FileSystem
-              const file = `${getDaemon().paths.artifacts}/${page}-${++getDaemon().shots}.png`
+              const file = `${getDaemon().paths.artifacts}/${artifactName(page, ++getDaemon().shots, "png")}`
               const bytes = Encoding.decode(outcome.data)
               if (bytes._tag === "Success") yield* Effect.orDie(fs.writeFile(file, bytes.success))
               return { text: `screenshot of ${page}`, files: [file] }
@@ -671,6 +690,8 @@ export const commands = (getDaemon: () => Daemon) => {
         Effect.gen(function*() {
           const from = yield* pageFlag
           yield* getDaemon().session.rename(from, name).pipe(Effect.mapError((failure) => new CommandFailed(failure)))
+          const renamed = Option.getOrUndefined(getDaemon().session.named(name))
+          if (renamed !== undefined) getDaemon().videos.renamed(renamed.id, name)
           getDaemon().recorder.record({ _tag: "Rename", from, to: name })
           yield* Console.log(`${from} is now ${name}`)
         })).pipe(Command.withDescription("Give an existing page a new name"))
@@ -876,7 +897,7 @@ ${expressionSource}
             }
             yield* writeStateFile(savedState, snapshot)
           }
-          const { placeholders, text } = ExportTest.render({
+          const { endpointVariable, placeholders, text } = ExportTest.render({
             name: getDaemon().name,
             browser: getDaemon().browser,
             viewport: getDaemon().viewport,
@@ -891,7 +912,60 @@ ${expressionSource}
           const commands = getDaemon().recorder.steps.filter((step) => step._tag !== "Popup" && step._tag !== "Listed")
           yield* Console.log(`wrote ${commands.length} steps to ${resolved}`)
           for (const placeholder of placeholders) yield* Console.log(`  a placeholder for ${placeholder}`)
+          if (endpointVariable !== undefined) {
+            yield* Console.log(
+              `  set ${endpointVariable} to the attached browser's endpoint, which may hold a credential`
+            )
+          }
         })).pipe(Command.withDescription("Write the recorded session as a TypeScript test"))
+    ])
+  )
+  /** Runs a command that names one page's video, and prints its result as a tool's is. */
+  const videoCommand = Effect.fnUntraced(function*<R>(
+    verb: string,
+    run: (page: string) => Effect.Effect<string, CommandFailed, R>
+  ) {
+    const config = yield* root
+    const started = performance.now()
+    const page = yield* pageFlag
+    const ran = yield* Effect.result(run(page))
+    const elapsed = elapsedSince(started)
+    if (Result.isFailure(ran)) {
+      const { error, message, reason } = ran.failure
+      if (config.json) {
+        yield* Console.log(
+          JSON.stringify({ page, outcome: { _tag: "Failed", error, reason, message }, elapsed })
+        )
+      }
+      return yield* Effect.fail(ran.failure)
+    }
+    const file = ran.success
+    yield* Console.log(
+      config.json
+        ? JSON.stringify({ page, outcome: { _tag: "Ok", value: { file } }, elapsed, files: [file] })
+        : `${verb} ${page} · ${elapsed}\n  ${file}`
+    )
+  })
+  const video = Command.make("video").pipe(
+    Command.withSubcommands([
+      Command.make("start", {
+        path: Flag.String("path").pipe(
+          Flag.withDescription(
+            "The WebM file to write, relative to the working directory, replacing one already there; by default a new file in the session's artifacts directory, which strider stop deletes without --keep"
+          ),
+          Flag.optional
+        )
+      }, ({ path }) => videoCommand("recording", (page) => startVideo(getDaemon(), page, path))).pipe(
+        Command.withDescription(
+          "Record the page to a WebM file until video stop, release, the page closing, or the session stopping; in Firefox, a popup that closes first leaves no video. Chromium and WebKit need start --ffmpeg"
+        )
+      ),
+      Command.make("stop", {}, () =>
+        videoCommand("recorded", (page) =>
+          Effect.flatMap(
+            named(getDaemon(), page),
+            ([id]) => getDaemon().videos.stop(page, id).pipe(Effect.mapError(failedWith))
+          ))).pipe(Command.withDescription("Finish the page's video and print its file"))
     ])
   )
   const stop = Command.make(
@@ -899,12 +973,44 @@ ${expressionSource}
     { keep: Flag.Boolean("keep").pipe(Flag.withDefault(false)) },
     ({ keep }) =>
       Effect.gen(function*() {
-        const retained = yield* getDaemon().stop(keep, yield* CurrentRequest)
-        yield* Console.log(
-          retained
-            ? `stopping ${getDaemon().name}; its directory stays at ${getDaemon().paths.dir}`
-            : `stopping ${getDaemon().name}`
-        )
+        const daemon = getDaemon()
+        const fs = yield* FileSystem.FileSystem
+        const stopped = yield* Effect.result(daemon.stop(keep, yield* CurrentRequest))
+        if (Result.isSuccess(stopped)) {
+          yield* Console.log(
+            stopped.success
+              ? `stopping ${daemon.name}; its directory stays at ${daemon.paths.dir}`
+              : `stopping ${daemon.name}`
+          )
+        }
+        const failures = Result.isFailure(stopped) ? [stopped.failure.message] : []
+        // What the stop finished, or a closed page left: a file in the session's directory went with it
+        for (const { exit, name, path } of daemon.videos.finished) {
+          const deleted = path.startsWith(`${daemon.realDir}/`) && (Result.isSuccess(stopped)
+            ? !stopped.success
+            : !(yield* fs.exists(path).pipe(Effect.orElseSucceed(() => false))))
+          if (Exit.isFailure(exit)) {
+            const error = Cause.squash(exit.cause)
+            // A finished recording that couldn't be moved to its path is worth naming only if the cleanup left it
+            const unmoved = Capability.isCapabilityError(error) && error.reason._tag === "BackendFailure" &&
+                error.reason.file !== undefined
+              ? { file: error.reason.file, hint: error.reason.hint }
+              : undefined
+            const gone = unmoved !== undefined &&
+              !(yield* fs.exists(unmoved.file).pipe(Effect.orElseSucceed(() => false)))
+            failures.push(`the video of ${name} failed: ${gone ? unmoved.hint : failedWith(error).message}`)
+          } else if (deleted) {
+            yield* Console.error(`the video of ${name} was deleted with the session's directory`)
+          } else yield* Console.log(`recorded ${name}\n  ${path}`)
+        }
+        if (failures.length > 0) {
+          return yield* Effect.fail(
+            new CommandFailed({
+              error: Result.isFailure(stopped) ? stopped.failure.error : "VideoFailed",
+              message: failures.join("\n")
+            })
+          )
+        }
       })
   )
 
@@ -935,13 +1041,16 @@ ${expressionSource}
       evaluate,
       run.pipe(Command.withDescription("Run a TypeScript segment in the session.")),
       state.pipe(Command.withDescription("Save the session’s storage state.")),
+      video.pipe(Command.withDescription("Record a page to a WebM file.")),
       exportCommand.pipe(Command.withDescription("Export the recorded session as a test.")),
       stop.pipe(Command.withDescription("Stop the session; optionally keep its directory."))
     ])
   )
 }
 
-const failedWith = (error: unknown) => new CommandFailed(ToolkitImpl.toFailure(error))
+/** A library error as a command fails with it: the toolkit's failure. A command's own failure stays as it is. */
+export const failedWith = (error: unknown) =>
+  error instanceof CommandFailed ? error : new CommandFailed(ToolkitImpl.toFailure(error))
 
 /** The request's working directory, against which paths are resolved. */
 class WorkingDirectory
@@ -953,6 +1062,84 @@ const resolvePath = Effect.fnUntraced(function*(path: string) {
   const cwd = yield* WorkingDirectory
   return paths.resolve(cwd, path)
 })
+
+/** A file of a page's in the session's artifacts: the page's name is any text, so what a file's name can't be is replaced. */
+export const artifactName = (page: string, count: number, extension: string): string =>
+  // A file's name has at most 255 bytes, and a character at most 4
+  `${[...page.replace(/[/\\\p{Cc}]/gu, "-")].slice(0, 50).join("")}-${count}.${extension}`
+
+/**
+ * Starts recording a page, to the file given or a new one in the session's artifacts, and gives its path. Not a step
+ * of an exported test, which a video changes nothing in.
+ */
+const startVideo = Effect.fnUntraced(function*(daemon: Daemon, name: string, given: Option.Option<string>) {
+  const pages = yield* daemon.session.pages
+  const found = pages.find((each) => each.name === name)
+  if (found === undefined) {
+    return yield* Effect.fail(
+      new CommandFailed({
+        error: "PageNotFound",
+        message: `No page named ${name}; the pages are ${pages.map((each) => each.name).join(", ") || "none"}`
+      })
+    )
+  }
+  // Read again once the recording is listed: a release before that found nothing to end, and one after ends it
+  const held = Effect.flatMap(
+    daemon.session.pages,
+    (pages) =>
+      pages.some((each) => each.page.id === found.page.id) ? Effect.void : Effect.fail(
+        new CommandFailed({
+          error: "PageNotFound",
+          message: `The session gave up ${name} before its recording started`
+        })
+      )
+  )
+  if (!daemon.videoAllowed) {
+    return yield* Effect.fail(
+      new CommandFailed({
+        error: "NotPermitted",
+        message: "The capture policy records no video; start the session with --allow-video to allow it"
+      })
+    )
+  }
+  const fs = yield* FileSystem.FileSystem
+  const paths = yield* Path.Path
+  const asked = Option.isSome(given)
+    ? yield* resolvePath(given.value)
+    : paths.join(daemon.paths.artifacts, artifactName(name, ++daemon.shots, "webm"))
+  const directory = paths.dirname(asked)
+  if (Option.isSome(given)) yield* fs.makeDirectory(directory, { recursive: true }).pipe(Effect.mapError(failedWith))
+  // The file is replaced by its name, so its directory alone is resolved, not a link that is at the path
+  const path = paths.join(yield* fs.realPath(directory).pipe(Effect.mapError(failedWith)), paths.basename(asked))
+  yield* daemon.videos.start({
+    name,
+    page: found.page,
+    path,
+    record: Effect.map(
+      held.pipe(Effect.andThen(found.page.capability(Capability.Video, { path }))),
+      (recording) => recording.file
+    )
+  }).pipe(
+    Effect.mapError((error) => {
+      const failure = failedWith(error)
+      const hint = failure.reason === "Unsupported" ? videoHint(daemon) : undefined
+      return hint === undefined ? failure : new CommandFailed({
+        error: failure.error,
+        reason: failure.reason,
+        message: `${failure.message}\n  hint: ${hint}`
+      })
+    })
+  )
+  return path
+})
+
+/** How to start a session that can record, when this one's browser can't. */
+const videoHint = ({ browser, ffmpeg }: Daemon): string | undefined =>
+  browser.backend === "bidi"
+    ? "an attached Firefox writes videos on its own machine; a session started with --firefox records them"
+    : browser.backend !== "firefox" && ffmpeg === undefined
+    ? "start the session with --ffmpeg and the absolute path of ffmpeg to record videos"
+    : undefined
 
 /** Writes a file the user named, creating the directories on the way to it. */
 const writeUserFile = Effect.fnUntraced(function*(path: string, text: string, options?: { readonly mode?: number }) {
@@ -1152,7 +1339,10 @@ const exportState = Effect.fnUntraced(function*(
       ? daemon.context.exportStorageState
       : Effect.flatMap(
         source.control,
-        (controlled) => StorageStates.exportState(Handles.target(controlled).behind.runtime, controlled.id, hosts)
+        (controlled) => {
+          const { entry, runtime } = Handles.context(controlled)
+          return StorageStates.exportState(runtime, controlled, entry, { hosts })
+        }
       )
   ).pipe(Effect.mapError(ToolkitImpl.toFailure))
   const empty = state.cookies.length === 0 && state.origins.length === 0
@@ -1330,6 +1520,7 @@ const executeSegment = Effect.fnUntraced(function*(
         Effect.mapError((failure) => new CurrentSession.NameTaken({ name: name ?? "", hint: failure.message }))
       )
       yield* Handles.page(page).runtime.model.transfer(page.id, daemon.scope)
+      daemon.videos.renamed(page.id, named)
       return CurrentSession.PageName.make(named)
     })
   }
@@ -1397,7 +1588,7 @@ const capture = (send: (line: Protocol.Output) => void): Console.Console => {
  * A command's exit code, from how it ended, and what to print about it: a failed command's tag and message, with
  * its module's code; effect/cli's own errors, which it printed, 2; an interruption 130; a defect 1.
  */
-const exitOf = (exit: Exit.Exit<unknown, unknown>): { readonly code: number; readonly message?: string } => {
+export const exitOf = (exit: Exit.Exit<unknown, unknown>): { readonly code: number; readonly message?: string } => {
   if (Exit.isSuccess(exit)) return { code: 0 }
   const error = Cause.findErrorOption(exit.cause)
   if (Option.isSome(error)) {
@@ -1495,16 +1686,16 @@ const protocolTelling = (written: (request: Request) => void, disconnected: (cli
 
 // ── Starting ──
 
-/** The browser a start names: exactly one. */
 /**
  * A WebDriver BiDi endpoint as the session connects to it: Firefox's remote agent answers at `/session`, which an
  * endpoint with no path leaves out, so it's added, as `Firefox.layerConnect` adds it; any other is taken as given.
+ * One it's added to comes with the endpoint supplied, from which `export test` decides whether the file can hold it.
  */
-const bidiEndpoint = (endpoint: string): string => {
+const bidiEndpoint = (endpoint: string): { readonly endpoint: string; readonly supplied?: string } => {
   const url = URL.parse(endpoint)
   return url !== null && /^wss?:$/.test(url.protocol) && (url.pathname === "" || url.pathname === "/")
-    ? new URL("/session", url).href
-    : endpoint
+    ? { endpoint: EndpointUrl.under(url, "session").href, supplied: endpoint }
+    : { endpoint }
 }
 
 /** What a launched session adds to its browser's command line and window: only what the flags gave. */
@@ -1516,14 +1707,56 @@ const launchOf = (flags: {
   ...(flags.headed ? { headless: false } as const : {})
 })
 
-export const browserOf = (flags: {
+/**
+ * The endpoint `--attach-env` names, from the environment the command ran in, where an empty variable counts as unset.
+ * The failure names the variable, unless it couldn't be a variable's name: that may be the endpoint itself, given in
+ * its place.
+ */
+const endpointIn = (variable: string) =>
+  Config.Redacted(variable).pipe(
+    Effect.map(Redacted.value),
+    Effect.mapError(() =>
+      new CommandFailed({
+        error: "InvalidInput",
+        message: /^[a-z_]\w*$/i.test(variable)
+          ? `--attach-env ${variable}: ${variable} isn't set, or is empty`
+          : "--attach-env takes the name of an environment variable that holds the endpoint, and no variable has the name it was given; --attach takes the endpoint itself"
+      })
+    )
+  )
+
+/**
+ * The browser of an endpoint, its backend read from the endpoint: HTTP is detected with a request, and a WebSocket is
+ * Chromium's when its path says so, and WebDriver BiDi's otherwise. The browser keeps the variable the endpoint came
+ * from, if it came from one, which is named wherever the endpoint would be shown.
+ */
+const attachedTo = Effect.fnUntraced(function*(endpoint: string, variable?: string) {
+  const source = variable === undefined ? {} : { variable }
+  if (/^https?:/.test(endpoint)) {
+    const { browser, connectionEndpoint } = yield* Attach.detect(endpoint).pipe(
+      Effect.provide(ProxyHttpClient.layer),
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+      Effect.provideService(EndpointSource.Variable, variable),
+      Effect.mapError((error) => new CommandFailed({ error: "InvalidInput", message: error.message }))
+    )
+    return { browser: { ...browser, ...source }, connectionEndpoint }
+  }
+  const browser = /\/devtools\//.test(endpoint)
+    ? { _tag: "Attach", backend: "chromium", endpoint, ...source } as const
+    : { _tag: "Attach", backend: "bidi", ...bidiEndpoint(endpoint), ...source } as const
+  return { browser, connectionEndpoint: undefined }
+})
+
+/** The browser a start names: exactly one. */
+export const browserOf = Effect.fnUntraced(function*(flags: {
   readonly chromium: Option.Option<string>
   readonly firefox: Option.Option<string>
   readonly webkit: Option.Option<string>
   readonly attach: Option.Option<string>
+  readonly attachEnv: Option.Option<string>
   readonly browserArgs: ReadonlyArray<string>
   readonly headed: boolean
-}): Effect.Effect<Pick<Prepared, "browser" | "connectionEndpoint">, CommandFailed> => {
+}) {
   const launch = launchOf(flags)
   const given = [
     ...Option.toArray(
@@ -1544,45 +1777,56 @@ export const browserOf = (flags: {
         (path) => ({ _tag: "Launch", backend: "webkit", executablePath: path, ...launch }) as const
       )
     ),
-    // HTTP is detected below; WebSocket classification preserves the existing BiDi handling.
-    ...Option.toArray(Option.map(flags.attach, (endpoint) =>
-      /^https?:|\/devtools\//.test(endpoint)
-        ? { _tag: "Attach", backend: "chromium", endpoint } as const
-        : { _tag: "Attach", backend: "bidi", endpoint: bidiEndpoint(endpoint) } as const))
+    ...Option.toArray(Option.map(flags.attach, (endpoint) => ({ _tag: "Attach", endpoint }) as const)),
+    ...Option.toArray(Option.map(flags.attachEnv, (variable) => ({ _tag: "AttachEnv", variable }) as const))
   ]
   if (given.length !== 1) {
-    return Effect.fail(
+    return yield* Effect.fail(
       new CommandFailed({
         error: "InvalidInput",
         message:
-          "A session names its browser: exactly one of --chromium, --firefox, or --webkit with an absolute path, or --attach with an endpoint; strider browsers lists the paths"
+          "A session names its browser: exactly one of --chromium, --firefox, or --webkit with an absolute path, --attach with an endpoint, or --attach-env with the variable that holds one; strider browsers lists the paths"
       })
     )
   }
-  const browser = given[0]!
-  if (browser._tag === "Attach" && (flags.browserArgs.length > 0 || flags.headed)) {
+  const named = given[0]!
+  if (named._tag === "Launch") return { browser: named, connectionEndpoint: undefined }
+  if (flags.browserArgs.length > 0 || flags.headed) {
     // An attached browser is already running, with the command line and window it was started with
-    return Effect.fail(
+    return yield* Effect.fail(
       new CommandFailed({
         error: "InvalidInput",
         message:
-          "--browser-arg and --headed set how a session launches its browser; --attach connects to one already running, so start that browser with them instead"
+          "--browser-arg and --headed set how a session launches its browser; --attach and --attach-env connect to one already running, so start that browser with them instead"
       })
     )
   }
-  return browser._tag === "Attach" && /^https?:/.test(browser.endpoint)
-    ? Attach.detect(browser.endpoint).pipe(
-      Effect.provide(ProxyHttpClient.layer),
-      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
-      Effect.mapError((error) => new CommandFailed({ error: "InvalidInput", message: error.message }))
-    )
-    : Effect.succeed({ browser, connectionEndpoint: undefined })
-}
+  if (named._tag === "Attach") return yield* attachedTo(named.endpoint)
+  return yield* attachedTo(yield* endpointIn(named.variable), named.variable)
+})
+
+/** The executable `--ffmpeg` names, checked now rather than at the first frame a page paints. */
+const ffmpegOf = Effect.fnUntraced(function*(given: Option.Option<string>) {
+  if (Option.isNone(given)) return undefined
+  const fs = yield* FileSystem.FileSystem
+  const paths = yield* Path.Path
+  const refuse = (problem: string) =>
+    Effect.fail(new CommandFailed({ error: "InvalidInput", message: `--ffmpeg ${given.value} ${problem}` }))
+  if (!paths.isAbsolute(given.value)) return yield* refuse("isn't an absolute path")
+  const type = yield* fs.stat(given.value).pipe(Effect.map((info) => info.type), Effect.orElseSucceed(() => undefined))
+  if (type !== "File") return yield* refuse("isn't a file")
+  return given.value
+})
+
+/** How long stock WebKit's video waits after each picture; it has no frames of its own to record. */
+const webkitVideoInterval = "100 millis"
 
 const layerOf = (
   browser: ExportTest.Browser,
   userDataDir: string,
-  connectionEndpoint: string | undefined
+  connectionEndpoint: string | undefined,
+  ffmpeg: string | undefined,
+  artifacts: string
 ): Layer.Layer<
   Browser.Browser,
   Browser.BrowserError | UserContext.UserContextError | Deadline.Timeout,
@@ -1591,11 +1835,15 @@ const layerOf = (
   | Socket.WebSocketConstructor
   | SocketConnector.SocketConnector
 > => {
+  // Chromium and WebKit read the writer as they're built, and WebKit records only when told how often to look
+  const written = <A, E, R>(layer: Layer.Layer<A, E, R>) =>
+    ffmpeg === undefined ? layer : layer.pipe(Layer.provide(VideoWriter.layerFfmpeg({ path: ffmpeg })))
+  const polled = ffmpeg === undefined ? {} : { video: { polled: webkitVideoInterval, directory: artifacts } } as const
   if (browser._tag === "Attach") {
     return browser.backend === "chromium"
-      ? Chromium.layerConnect(connectionEndpoint ?? browser.endpoint)
+      ? written(Chromium.layerConnect(connectionEndpoint ?? browser.endpoint))
       : browser.backend === "webkit"
-      ? WebKit.layerAttach(browser.endpoint)
+      ? written(WebKit.layerAttach(browser.endpoint, polled))
       : Bidi.layerConnect(browser.endpoint)
   }
   const options = {
@@ -1607,11 +1855,13 @@ const layerOf = (
   switch (browser.backend) {
     case "chromium":
       // The session keeps Chromium's first tab, which `tabs` lists, unless its arguments remove the window
-      return Chromium.layer({ ...options, startupWindow: browser.args?.includes("--no-startup-window") !== true })
+      return written(
+        Chromium.layer({ ...options, startupWindow: browser.args?.includes("--no-startup-window") !== true })
+      )
     case "firefox":
       return Firefox.layer(options)
     case "webkit":
-      return WebKit.layer(options)
+      return written(WebKit.layer({ ...options, ...polled }))
   }
 }
 
@@ -1653,21 +1903,33 @@ const captures = ["local", "strict"] as const
 export const startFlags = {
   name: Flag.String("name").pipe(Flag.withDescription("The session's name: lowercase letters, digits, and dashes")),
   chromium: Flag.String("chromium").pipe(
-    Flag.withDescription("Launch Chromium from this executable path; choose exactly one browser or --attach"),
+    Flag.withDescription(
+      "Launch Chromium from this executable path; choose exactly one browser, --attach, or --attach-env"
+    ),
     Flag.optional
   ),
   firefox: Flag.String("firefox").pipe(
-    Flag.withDescription("Launch Firefox from this executable path; choose exactly one browser or --attach"),
+    Flag.withDescription(
+      "Launch Firefox from this executable path; choose exactly one browser, --attach, or --attach-env"
+    ),
     Flag.optional
   ),
   webkit: Flag.String("webkit").pipe(
     Flag.withDescription(
-      "Launch stock WebKit from this MiniBrowser executable path; choose exactly one browser or --attach"
+      "Launch stock WebKit from this MiniBrowser executable path; choose exactly one browser, --attach, or --attach-env"
     ),
     Flag.optional
   ),
   attach: Flag.String("attach").pipe(
-    Flag.withDescription("Attach to the browser at this endpoint instead of launching one"),
+    Flag.withDescription(
+      "Attach to the browser at this endpoint instead of launching one; other users can read it in this command's arguments, so give one with credentials through --attach-env"
+    ),
+    Flag.optional
+  ),
+  attachEnv: Flag.String("attach-env").pipe(
+    Flag.withDescription(
+      "Attach to the browser at the endpoint this environment variable holds, which keeps its credentials off the command line; give the variable's name"
+    ),
     Flag.optional
   ),
   userDataDir: Flag.String("user-data-dir").pipe(
@@ -1707,9 +1969,19 @@ export const startFlags = {
   ),
   capture: Flag.Literals("capture", captures).pipe(
     Flag.withDescription(
-      "What snapshots, screenshots, and digests may hold: local allows everything, for pages you trust; strict denies screenshots, masks fields' text, and leaves console text out (default: local)"
+      "What snapshots, screenshots, and digests may hold: local allows everything, for pages you trust; strict denies screenshots and video, masks fields' text, and leaves console text out (default: local)"
     ),
     Flag.withDefault("local")
+  ),
+  ffmpeg: Flag.String("ffmpeg").pipe(
+    Flag.withDescription(
+      "Write video start's files with the ffmpeg at this absolute path, which Chromium and WebKit need; WebKit's are pictures taken 100 ms apart. A launched Firefox writes its own"
+    ),
+    Flag.optional
+  ),
+  allowVideo: Flag.Boolean("allow-video").pipe(
+    Flag.withDescription("Let video start record under --capture strict; local capture already does"),
+    Flag.withDefault(false)
   )
 }
 
@@ -1731,6 +2003,7 @@ export const start = Command.make(
       }
       const viewport = Option.isSome(flags.viewport) ? yield* parseViewport(flags.viewport.value) : undefined
       const { browser, connectionEndpoint } = yield* browserOf(flags)
+      const ffmpeg = yield* ffmpegOf(flags.ffmpeg)
       // What Duration.fromInput reads, as a Schema decodes it from text
       const parsed = Schema.decodeUnknownOption(Schema.DurationFromString)(flags.idle)
       if (Option.isNone(parsed)) {
@@ -1802,6 +2075,7 @@ export const start = Command.make(
       keep = yield* serve(flags, {
         browser,
         connectionEndpoint,
+        ffmpeg,
         idle,
         paths,
         initial,
@@ -1828,8 +2102,9 @@ interface Prepared {
   readonly retain: (keep: boolean) => void
   readonly viewport: Viewport | undefined
   readonly browser: ExportTest.Browser
-  /** The probed socket for this startup only; the spec and exports keep the supplied endpoint. */
+  /** The probed socket for this startup only; a replay connects to the endpoint `browser` holds. */
   readonly connectionEndpoint: string | undefined
+  readonly ffmpeg: string | undefined
   readonly idle: Duration.Duration
   readonly paths: ReturnType<typeof Session.paths>
   readonly initial: Option.Option<StorageState.StorageState>
@@ -1844,13 +2119,14 @@ const serve = Effect.fnUntraced(
   function*(flags: Command.Command.Config.Infer<typeof startFlags>, prepared: Prepared) {
     const fs = yield* FileSystem.FileSystem
     const process = Node.process
-    const { browser, connectionEndpoint, forkOf, idle, initial, paths, secrets, stateFile, version, viewport } =
+    const { browser, connectionEndpoint, ffmpeg, forkOf, idle, initial, paths, secrets, stateFile, version, viewport } =
       prepared
     for (const dir of [paths.downloads, paths.artifacts]) {
       yield* fs.makeDirectory(dir).pipe(Effect.mapError(failedWith))
     }
     // The session's own profile directory, made here: a launcher uses a directory it is given as it is
     if (Option.isNone(flags.userDataDir)) yield* fs.makeDirectory(paths.profile).pipe(Effect.mapError(failedWith))
+    const realDir = yield* fs.realPath(paths.dir).pipe(Effect.mapError(failedWith))
     const userDataDir = Option.getOrElse(flags.userDataDir, () => paths.profile)
     const forkState = Option.isSome(forkOf) && Option.isNone(stateFile) && Option.isSome(initial)
       ? yield* Schema.encodeEffect(StorageState.Json)(initial.value).pipe(Effect.orDie)
@@ -1859,14 +2135,19 @@ const serve = Effect.fnUntraced(
     const os = yield* Effect.promise(() => Node.os())
     const scope = yield* Scope.fork(yield* Effect.scope)
     const ledger = yield* Layer.buildWithScope(Ledger.layer(Session.ledgerRoot(process.env, os.homedir())), scope)
-    const services = yield* Layer.buildWithScope(layerOf(browser, userDataDir, connectionEndpoint), scope).pipe(
+    const services = yield* Layer.buildWithScope(
+      layerOf(browser, userDataDir, connectionEndpoint, ffmpeg, paths.artifacts),
+      scope
+    ).pipe(
       Effect.provideContext(ledger),
+      Effect.provideService(EndpointSource.Variable, browser._tag === "Attach" ? browser.variable : undefined),
       Effect.mapError(failedWith)
     )
     const instance = Context.get(services, Browser.Browser)
-    // Every page of the session keeps rendering while another is in front, as a person's would: focus is
-    // emulated where the backend can, and Firefox opens new pages as windows (QUIRKS.md, Q19 and Q71)
-    const focus = ExportTest.focusFor(browser)
+    // The context takes the backend's own focus, as the exported test's does: emulated on Chromium, which opens its
+    // pages as tabs that keep rendering behind one another; the system's on Firefox, which opens them as windows,
+    // and on stock WebKit, whose emulation holds only where no window manager takes focus (QUIRKS.md, Q19 and Q71)
+    const focus = browser.backend === "chromium" ? "emulated" : "system"
     const capabilities = yield* instance.capabilities
     const reportsDownloads = capabilities.entries.every((entry) =>
       entry.name !== "downloads" || entry.status !== "unsupported"
@@ -1883,7 +2164,6 @@ const serve = Effect.fnUntraced(
     }
     const context = yield* (inspector ? instance.defaultContext.control : instance.newContext({
       ...Option.match(initial, { onNone: () => ({}), onSome: (storageState) => ({ storageState }) }),
-      focus,
       ...(viewport === undefined ? {} : { emulation: { viewport } }),
       // The session's own directory, which strider stop --keep keeps
       downloads: reportsDownloads ? { directory: paths.downloads } : undefined
@@ -1914,6 +2194,10 @@ const serve = Effect.fnUntraced(
     const daemon: Daemon = {
       name: flags.name,
       strictCapture: flags.capture === "strict",
+      videoAllowed: flags.capture !== "strict" || flags.allowVideo,
+      ffmpeg,
+      videos: Videos.make(scope),
+      realDir,
       viewport,
       viewports: new Map(),
       paths,
@@ -1967,13 +2251,19 @@ const serve = Effect.fnUntraced(
         }
       }
     }).pipe(Effect.forkScoped)
-    const where = browser._tag === "Launch" ? `at ${browser.executablePath}` : `attached to ${browser.endpoint}`
+    const where = browser._tag === "Launch"
+      ? `at ${browser.executablePath}`
+      : `attached to ${
+        browser.variable === undefined
+          ? Redaction.endpoint(browser.endpoint, yield* Diagnostics.CurrentPreset)
+          : EndpointSource.named(browser.variable)
+      }`
     const launched = launchSpec(browser)
     yield* ready(
       yield* Announce,
       `session ${flags.name} · ${browser.backend} · ${instance.info.product} ${where}${launched} · focus ${focus} · idle timeout ${daemon.idleTimeout}${
         Option.isSome(flags.ownerPid) ? ` · ends with process ${flags.ownerPid.value}` : ""
-      }${flags.capture === "strict" ? " · capture strict" : ""}${
+      }${flags.capture === "strict" ? ` · capture strict${flags.allowVideo ? " · video allowed" : ""}` : ""}${
         Option.isSome(flags.state)
           ? ` · state from ${flags.state.value}`
           : Option.isSome(flags.fork)
@@ -1984,6 +2274,8 @@ const serve = Effect.fnUntraced(
     const keep = yield* Deferred.await(stopped)
     prepared.retain(keep)
     const cleanup = yield* Effect.gen(function*() {
+      // A video's file is whole only once its recording has ended, while the browser and the directory are there
+      yield* daemon.videos.finish
       yield* Scope.close(scope, Exit.void)
       // Stop accepting before releasing the name. Closing the listener unlinks its own socket now;
       // accepted RPC connections remain open for their responses, and a later close owns no path.
@@ -2033,16 +2325,31 @@ const ready = (path: string, text: string) => announce(path, { _tag: "Ready", te
 /** Where the client that started the daemon listens for what became of the start. */
 class Announce extends Context.Service<Announce, string>()("@usestrider/browser/cli/Announce") {}
 
+/** `strider start`'s arguments, which the client writes to standard input and closes. */
+const startArguments = Effect.flatMap(Stdio.Stdio, (stdio) => stdio.stdin.pipe(Stream.decodeText(), Stream.mkString))
+  .pipe(
+    Effect.flatMap(Schema.decodeEffect(Protocol.StartArgumentsJson)),
+    // The error would show what was read, which can hold a credential
+    Effect.mapError(() =>
+      new CommandFailed({
+        error: "InvalidStart",
+        message: "the session's daemon didn't get start's arguments on its standard input"
+      })
+    )
+  )
+
 /**
  * The daemon: `strider start`'s flags, the session they describe, and its end. `announceTo` is the socket the
- * client that started it listens on.
+ * client that started it listens on. The flags come on standard input, since a command line shows to other users;
+ * when they are missing or malformed, the client hears that the start failed.
  */
-export const daemon = (announceTo: string, argv: ReadonlyArray<string>) => {
+export const daemon = (announceTo: string) => {
   const lines: Array<string> = []
-  return Effect.flatMap(
-    Session.version,
-    (version) => Command.runWith(Command.make("strider").pipe(Command.withSubcommands([start])), { version })(argv)
-  ).pipe(
+  return Effect.gen(function*() {
+    const version = yield* Session.version
+    const argv = yield* startArguments
+    yield* Command.runWith(Command.make("strider").pipe(Command.withSubcommands([start])), { version })(argv)
+  }).pipe(
     Effect.provideService(Console.Console, capture((line) => void lines.push(line.text))),
     Effect.provideService(Announce, announceTo),
     Effect.exit,

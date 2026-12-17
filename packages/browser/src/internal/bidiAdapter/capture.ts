@@ -2,17 +2,25 @@
  * Captures on BiDi: screenshots, PDFs, and a video, which Firefox writes as a WebM file in the directory it is
  * given, or else where the page's context downloads to.
  */
+import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
+import type * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
+import type * as Protocol from "../../protocol/Protocol.ts"
+import * as Reason from "../../Reason.ts"
 import type * as L1Target from "../../Target.ts"
-import type * as Adapter from "../adapter.ts"
+import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as BidiWire from "../bidiWire.ts"
 import * as WorldNames from "../worldNames.ts"
-import { navigableById, type State } from "./state.ts"
+import * as CaptureGuard from "./captureGuard.ts"
+import { navigableById, type ScreencastEntry, type State } from "./state.ts"
+import * as Webm from "./webm.ts"
 
 export const screenshot = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ScreenshotOptions) {
@@ -71,7 +79,7 @@ export const screenshot = Effect.fnUntraced(
       box = area.box
       imageSize = area.imageSize
     }
-    const { data } = yield* Kit.protocol(state.send(BrowsingContext.captureScreenshot({
+    const { data } = yield* state.send(BrowsingContext.captureScreenshot({
       context: navigable.bidi,
       origin,
       format: {
@@ -80,10 +88,25 @@ export const screenshot = Effect.fnUntraced(
       },
       ...(box === undefined ? {} : { clip: { type: "box", ...box } }),
       ...(imageSize === undefined ? {} : { imageSize })
-    })))
+    })).pipe(CaptureGuard.native, Effect.mapError(captureError))
     return yield* Kit.decodeBase64(data, "browsingContext.captureScreenshot")
   }
 )
+
+/**
+ * A capture's failure: Firefox's refusal of an image wider or taller than it can take (65535 pixels) is the
+ * caller's area, with Firefox's message; any other is the protocol's.
+ */
+const captureError = (error: Protocol.ProtocolError): Adapter.AdapterError =>
+  error.reason._tag === "Rejected" && error.reason.description.includes(BidiWire.screenshotSizeRefusal)
+    ? new Adapter.AdapterError({
+      reason: new Reason.InvalidInput({
+        input: "area",
+        expected: "an area this browser can capture",
+        hint: `the browser refused it: ${error.reason.description}`
+      })
+    })
+    : Kit.protocolError(error)
 
 /** Why Firefox refuses a CSS-pixel capture at a device pixel ratio below 1. */
 export const cssBelowOne = "Firefox only scales a capture down, so not up to CSS pixels below a device pixel ratio of 1"
@@ -173,6 +196,78 @@ export const pdfStream = (state: State, id: L1Target.NavigableId, options: Adapt
   Effect.map(pdf(state, id, options), (bytes) => Stream.succeed(bytes))
 
 /**
+ * The file Firefox wrote, once it holds a frame. A screencast stopped before its first frame still answers with a
+ * path, to a file of only its header, which no player reads: that file is removed and the recording fails. The file
+ * is read only as far as its first frame, which Firefox writes a few hundred bytes in.
+ */
+const withFrame = (fs: FileSystem.FileSystem, path: string): Effect.Effect<string, Adapter.AdapterError> =>
+  Effect.suspend(() => {
+    let read = new Uint8Array(0)
+    let found: Webm.Found = "more"
+    return fs.stream(path).pipe(
+      Stream.takeUntil((chunk) => {
+        const joined = new Uint8Array(read.length + chunk.length)
+        joined.set(read)
+        joined.set(chunk, read.length)
+        read = joined
+        found = Webm.holdsFrame(read)
+        return found !== "more"
+      }),
+      Stream.runDrain,
+      Effect.mapError((error) => failed("FileSystem", `Couldn't read the recording at ${path}: ${error.message}`)),
+      Effect.flatMap(() =>
+        found === "frame"
+          ? Effect.succeed(path)
+          : fs.remove(path).pipe(
+            Effect.ignore,
+            Effect.andThen(Effect.fail(failed(
+              "browsingContext.stopScreencast",
+              "The recording ended before receiving a frame; Firefox wrote no frame, and the file was removed"
+            )))
+          )
+      )
+    )
+  })
+
+/**
+ * Writes the recording's duration into its file, which Firefox leaves at zero. The file plays without one, so
+ * failing to write it, for whatever reason, keeps the file as Firefox wrote it and doesn't fail the recording. A
+ * recording of one frame lasts that frame's share of a second at the rate asked for, or else at 30 frames a second.
+ */
+const withDuration = (fs: FileSystem.FileSystem, path: string, fps: Option.Option<number>): Effect.Effect<void> =>
+  Webm.writeDuration(fs, path, 1e9 / Option.getOrElse(fps, () => 30)).pipe(
+    Effect.ignoreCause({ log: "Debug", message: `Couldn't write the duration of the recording at ${path}` })
+  )
+
+const failed = (method: string, hint: string): Adapter.AdapterError =>
+  new Adapter.AdapterError({ reason: new Reason.BackendFailure({ kind: "Rejected", method, hint }) })
+
+/**
+ * Fails each running screencast's file: the connection ended before it was stopped, and Firefox leaves an empty
+ * file of a screencast running as it exits.
+ */
+export const screencastsLost = (state: State): void => {
+  for (const entry of Array.from(state.screencasts)) entry.lost(connectionEnded())
+}
+
+const connectionEnded = () =>
+  failed(
+    "browsingContext.stopScreencast",
+    "The connection to Firefox ended before the recording was stopped, and Firefox leaves no readable file of it"
+  )
+
+/** Stops every running screencast, so Firefox finishes their files before it exits. */
+export const stopScreencasts = (state: State): Effect.Effect<void> =>
+  Effect.forEach(Array.from(state.screencasts), (entry) => entry.stop, { concurrency: "unbounded", discard: true })
+
+/** Stops the screencasts of a page whose browsing context ended: Firefox still finishes their files then. */
+export const pageEnded = (state: State, context: BrowsingContext.BrowsingContext): void => {
+  for (const entry of state.screencasts) {
+    if (entry.context === context) state.buffer.later(entry.stop)
+  }
+}
+
+/**
  * A WebM file Firefox writes in the given directory or else where the context downloads to, either shared with the
  * program by a launched browser. Firefox fits the page inside the size with its shape kept and no padding, and
  * takes the frame rate as a ceiling; neither is emulated.
@@ -183,7 +278,8 @@ export const video = Effect.fnUntraced(function*(
   options: Adapter.VideoOptions
 ) {
   const navigable = yield* navigableById(state, id)
-  if (state.options.ownership !== "launched") {
+  const fs = state.fileSystem
+  if (state.options.ownership !== "launched" || fs === undefined) {
     return yield* Effect.fail(
       Kit.unsupported("capability.video", "Firefox writes the file on its own host, out of the program's reach")
     )
@@ -217,12 +313,53 @@ export const video = Effect.fnUntraced(function*(
     }
   })))
   const written = Deferred.makeUnsafe<string, Adapter.AdapterError>()
-  yield* Effect.addFinalizer(() =>
-    Kit.protocol(state.send(BrowsingContext.stopScreencast({ screencast: started.screencast }))).pipe(
-      Effect.map((stopped) => stopped.path),
-      Effect.exit,
-      Effect.flatMap((exit) => Deferred.done(written, exit))
-    )
-  )
+  let sent = false
+  let confirmed = false
+  const entry: ScreencastEntry = {
+    context: navigable.bidi,
+    // Sent once, in the connection's scope, so a caller that stops waiting leaves it running; each caller waits
+    // for its result
+    stop: Effect.suspend(() => {
+      if (!sent) {
+        sent = true
+        state.buffer.start(
+          // Once Firefox has confirmed the stop, the file is finished whatever becomes of the connection, so only the
+          // reply can be interrupted, and the check runs to its end
+          Effect.uninterruptibleMask((restore) =>
+            restore(Kit.protocol(state.send(BrowsingContext.stopScreencast({ screencast: started.screencast })))).pipe(
+              Effect.tap(() => Effect.sync(() => (confirmed = true))),
+              Effect.flatMap((stopped) =>
+                stopped.error !== undefined
+                  ? Effect.fail(failed(
+                    "browsingContext.stopScreencast",
+                    `Firefox reported an error finishing the recording at ${stopped.path}: ${stopped.error}`
+                  ))
+                  : Effect.tap(withFrame(fs, stopped.path), (path) => withDuration(fs, path, options.fps))
+              ),
+              Effect.exit,
+              Effect.flatMap((exit) =>
+                Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+                  ? Effect.sync(() => entry.lost(connectionEnded()))
+                  : Deferred.done(written, exit)
+              ),
+              Effect.ensuring(Effect.sync(() => state.screencasts.delete(entry)))
+            )
+          )
+        )
+      }
+      return Effect.ignore(Deferred.await(written))
+    }),
+    lost: (error) => {
+      if (confirmed) return
+      sent = true
+      state.screencasts.delete(entry)
+      Deferred.doneUnsafe(written, Effect.fail(error))
+    }
+  }
+  state.screencasts.add(entry)
+  // Firefox finishes the file only when the screencast is stopped, which it can be after its page has closed, and
+  // leaves it empty when it exits with one running: it stops when the scope closes, the page closes, or Strider
+  // closes the browser, whichever comes first
+  yield* Effect.addFinalizer(() => entry.stop)
   return Deferred.await(written)
 })
