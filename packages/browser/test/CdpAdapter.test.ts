@@ -5547,36 +5547,35 @@ describe("CDP popup window size confirmation", () => {
         }
       }).pipe(Effect.andThen(Queue.take(ready)))
     }
-    const attachIframe = (
+    const attachIframe = Effect.fnUntraced(function*(
       parentSessionId: string,
       sessionId: string,
       targetId: string,
       parentFrameId: string,
       waitingForDebugger = true
-    ) =>
-      Effect.gen(function*() {
-        frames.set(sessionId, { id: targetId, parentId: parentFrameId })
-        const done = waitingForDebugger ? yield* Deferred.make<void>() : undefined
-        if (done !== undefined) resumed.set(sessionId, done)
-        yield* browser.receive({
-          sessionId: parentSessionId,
-          method: "Target.attachedToTarget",
-          params: {
-            sessionId,
-            targetInfo: {
-              targetId,
-              type: "iframe",
-              title: "",
-              url: "https://cross-site.test/",
-              attached: true,
-              browserContextId: "default",
-              parentFrameId
-            },
-            waitingForDebugger
-          }
-        })
-        if (done !== undefined) yield* Deferred.await(done)
+    ) {
+      frames.set(sessionId, { id: targetId, parentId: parentFrameId })
+      const done = waitingForDebugger ? yield* Deferred.make<void>() : undefined
+      if (done !== undefined) resumed.set(sessionId, done)
+      yield* browser.receive({
+        sessionId: parentSessionId,
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId,
+          targetInfo: {
+            targetId,
+            type: "iframe",
+            title: "",
+            url: "https://cross-site.test/",
+            attached: true,
+            browserContextId: "default",
+            parentFrameId
+          },
+          waitingForDebugger
+        }
       })
+      if (done !== undefined) yield* Deferred.await(done)
+    })
     const viewports = (sessionId: string) =>
       commands.filter((command) =>
         command.sessionId === sessionId && command.method === "Emulation.setDeviceMetricsOverride"

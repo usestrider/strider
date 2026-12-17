@@ -386,7 +386,9 @@ export const declarations = (
 
       it.effect("gives a popup opened by a cross-site iframe its requested size", () =>
         Effect.gen(function*() {
-          if (name !== "Chromium") return
+          if (name !== "Chromium") {
+            return
+          }
           const { crossSite, origin } = yield* site
           const context = yield* Browser.newContext({ emulation: { viewport: { width: 700, height: 700 } } })
           const page = yield* context.newPage

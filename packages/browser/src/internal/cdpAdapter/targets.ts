@@ -735,11 +735,17 @@ const askedSize = (features: ReadonlyArray<string>): WindowSize | undefined => {
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Target.attachedToTarget, (params, { state, target }) => attached(state, target, params))
-    // Arrives on the opener before its popup attaches, and for a call the browser blocks, which opens nothing
+    // Arrives on the opener's page or out-of-process frame session before its popup attaches, and for a call the
+    // browser blocks, which opens nothing
     .on(Page.windowOpen, (params, { state, target }) => {
-      if (state.popupWindowFrame === undefined || target?.kind !== "page") return
+      if (
+        state.popupWindowFrame === undefined ||
+        (target?.kind !== "page" && target?.kind !== "iframe") ||
+        target.page === undefined ||
+        target.page.ended
+      ) return
       const size = askedSize(params.windowFeatures)
-      if (size !== undefined) (target.windowOpens ??= []).push(size)
+      if (size !== undefined) (target.page.windowOpens ??= []).push(size)
     })
     // The session's own end, delivered by `ended`, carries everything
     .on(Target.detachedFromTarget, () => {})

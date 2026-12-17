@@ -756,8 +756,9 @@ A popup whose opener asked `window.open` for a width and a height gets that size
 Chromium sizes the popup's window from the call's `width` and `height` (or `innerWidth` and `innerHeight`), and its
 override is set to them, with the context's scale and `mobile`. A call naming one side only leaves the window at its
 default size, so it counts for nothing, as Playwright applies features only when both are given. `Page.windowOpen`
-reports the features on the opener before the popup attaches but names no target, and arrives for a call the
-browser blocks too, so each opener keeps its calls' sizes in order, and at its gate a popup in a window other than
+reports the features on the opener's page or out-of-process frame session before the popup attaches but names no
+target, and arrives for a call the browser blocks too, so each owning page keeps its calls' sizes in order, and at
+its gate a popup in a window other than
 its opener's takes the oldest that its window's bounds confirm (`Browser.getWindowForTarget`: the asked width, and
 the asked height plus the headless window's measured frame — 34 px on Linux headless Chromium 155 and 62 px on macOS
 headless Chrome for Testing 155, chosen from `Browser.getVersion`'s user agent), dropping the older ones. Headed

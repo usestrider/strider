@@ -826,7 +826,8 @@ const confirmedSize = Effect.fnUntraced(function*(state: State, target: TargetEn
   const frame = state.popupWindowFrame
   if (frame === undefined) return undefined
   const opener = page.openerId === undefined ? undefined : state.targetsById.get(page.openerId)
-  if (opener?.windowOpens === undefined || opener.windowOpens.length === 0) return undefined
+  const queue = opener?.page?.windowOpens
+  if (opener === undefined || queue === undefined || queue.length === 0) return undefined
   const window = yield* BrowserCdp.getWindowForTarget({ targetId: target.targetId as Target.TargetID }).pipe(
     Protocol.on(state.root()),
     Effect.option
@@ -838,7 +839,6 @@ const confirmedSize = Effect.fnUntraced(function*(state: State, target: TargetEn
     : yield* windowOf(state, opener).pipe(Effect.option)
   if (Option.isSome(theirs) ? theirs.value === window.value.windowId : !opener.ended) return undefined
   const { width, height } = window.value.bounds
-  const queue = opener.windowOpens
   const index = queue.findIndex((asked) => asked.width === width && asked.height + frame === height)
   if (index === -1) return undefined
   return queue.splice(0, index + 1)[index]
