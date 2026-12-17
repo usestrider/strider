@@ -5309,6 +5309,67 @@ describe("CDP credential interception hold", () => {
       })
     }))
 
+  it.effect("preserves Default when an unrelated request paused during a credential hold challenges after release", () =>
+    Effect.gen(function*() {
+      const calls: Array<{ method: string; params: unknown }> = []
+      const wire = {
+        ...session,
+        start: () => Effect.succeed(Effect.succeed({})),
+        send: (command: { method: string; params: unknown }) =>
+          Effect.sync(() => {
+            calls.push({ method: command.method, params: command.params })
+            return {}
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page, target } = yield* withPage(wire)
+      Object.assign(target, { page })
+      state.targets.set(wire, target)
+      const url = `${origin}/auth`
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [url],
+        phases: ["auth"]
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const event = { state, target, received: 0 }
+      const pause = (url: string, networkId: string, requestId: string) => {
+        const request = sent(url)
+        handlers.apply("Network.requestWillBeSent", { ...request, requestId: networkId }, event)
+        const params = { requestId, frameId: "T1", resourceType: "Fetch", request: request.request }
+        handlers.apply("Fetch.requestPaused", { ...params, networkId }, event)
+        return () =>
+          handlers.apply("Fetch.authRequired", {
+            ...params,
+            authChallenge: { source: "Server", origin, scheme: "basic", realm: url }
+          }, event)
+      }
+      const authChallenge = pause(url, "R1", "F1")
+      authChallenge()
+      yield* Obligations.resolve(state, [...state.obligations.keys()][0]!, {
+        _tag: "ProvideCredentials",
+        username: "user",
+        password: "secret",
+        once: true
+      })
+      const slowChallenge = pause(`${origin}/slow`, "R2", "F2")
+      yield* state.buffer.flush
+      handlers.apply("Network.responseReceived", { ...landed, requestId: "R1" }, event)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(calls.findLast((command) => command.method === "Fetch.enable")?.params, {
+        patterns: [{ urlPattern: url, requestStage: "Request" }],
+        handleAuthRequests: true
+      })
+      // Chromium still reports a server challenge for a request intercepted under the previous patterns.
+      calls.length = 0
+      slowChallenge()
+      yield* state.buffer.flush
+      assert.deepStrictEqual(calls.find((command) => command.method === "Fetch.continueWithAuth")?.params, {
+        requestId: "F2",
+        authChallengeResponse: { response: "Default" }
+      })
+      assert.strictEqual(state.obligations.size, 0)
+    }).pipe(Effect.scoped))
+
   it.effect("widens a narrow auth route on ProvideCredentials and restores it on response, while skipping redundant Fetch.enable for wildcard auth routes", () =>
     Effect.gen(function*() {
       const run = Effect.fnUntraced(function*(pattern: string) {
