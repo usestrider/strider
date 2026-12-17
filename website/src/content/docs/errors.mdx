@@ -140,7 +140,8 @@ passes through as itself instead of becoming `ExpectationFailed`. When the locat
 snapshot of what its first steps found, up to the step that matched nothing. When the locator ends with a
 `getByRole` and a name, `suggestions` are locators for elements with that role and a similar name. When the deadline
 expires while waiting for a pending cross-document navigation to end, `history` records that pending navigation entry
-and `nearest` and `suggestions` are omitted:
+while failure explanation is skipped (`nearest` is `Option.none()` and `suggestions` is `[]`, so no nearest-match
+snapshot or suggestions are shown):
 
 ```ts
 import { Expect, Page } from "@usestrider/browser"

@@ -436,7 +436,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         Effect.fail(
           this.error(
             operation,
-            new Locator.NoMatch({ hint: "A read never waits; Expect waits for what it expects" }),
+            new Locator.NoMatch({ hint: "A read never waits for a match; Expect waits for what it expects" }),
             record.id
           )
         )
@@ -569,7 +569,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           : response._tag === "NoMatch"
           ? Effect.fail(this.error(
             operation,
-            new Locator.NoMatch({ hint: "normalize never waits; Expect waits for what it expects" }),
+            new Locator.NoMatch({ hint: "normalize never waits for a match; Expect waits for what it expects" }),
             id
           ))
           : this.unmatched(operation, response, id)
@@ -664,7 +664,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       if (taken.response._tag === "NoMatch") {
         return yield* Effect.fail(this.error(
           operation,
-          new Locator.NoMatch({ hint: "A snapshot never waits; Expect waits for what it expects" }),
+          new Locator.NoMatch({ hint: "A snapshot never waits for a match; Expect waits for what it expects" }),
           id
         ))
       }
@@ -707,7 +707,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           case "NoMatch":
             return yield* Effect.fail(this.error(
               operation,
-              new Locator.NoMatch({ hint: "evaluate resolves the match now and never waits; Expect waits for it" }),
+              new Locator.NoMatch({ hint: "evaluate resolves the match now and never waits for it; Expect waits for it" }),
               id
             ))
           case "InvalidSelector":
@@ -976,7 +976,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         case "NoMatch":
           return Effect.fail(this.error(
             operation,
-            new Locator.NoMatch({ hint: "A read never waits; Expect waits for what it expects" }),
+            new Locator.NoMatch({ hint: "A read never waits for a match; Expect waits for what it expects" }),
             id
           ))
         case "Strict":
