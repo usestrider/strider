@@ -638,7 +638,7 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     // its script, where the watch is installed ahead of the script's own listeners. One attached without waiting for
     // the debugger pauses there too when its script hasn't run yet, and these setup commands answer without blocking
     // even on a busy worker (recorded on Chromium 155).
-    ...(service ? armRedundancyWatch(target.session) : []),
+    ...(service ? armRedundancyWatch(target) : []),
     // Sent before the resume, so a worker this one starts at once is held for its own gate
     ...(target.kind === "worker" ? [autoAttach.pipe(on)] : []),
     ...(pageless(target)
@@ -665,13 +665,31 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
   } satisfies ProtocolClient.Synced
 })
 
-/** Arms a service worker's redundancy binding and pre-script breakpoint before its script runs. */
-const armRedundancyWatch = (session: ProtocolClient.Session) => {
-  const on = Protocol.on(session)
+/**
+ * Arms a service worker's redundancy binding and pre-script breakpoint before its script runs. Each command handles
+ * its own failure—quiet when the session has ended, logged as a warning on a live session—so an arming failure never
+ * interrupts sibling gate commands (`Runtime.enable`, `configureWorker`) or `resume` in `workerGate` or
+ * `Inspector.targetReloadedAfterCrash`.
+ */
+const armRedundancyWatch = (target: TargetEntry) => {
+  const on = Protocol.on(target.session)
+  const arm = <M extends string, P, A>(command: Protocol.Command<M, P, A>): Effect.Effect<void> =>
+    command.pipe(
+      on,
+      Effect.asVoid,
+      Effect.catch((error) =>
+        target.ended || error.reason._tag === "SessionEnded"
+          ? Effect.void
+          : Effect.logWarning(
+            `The service worker ${target.targetId} failed to arm its redundancy watch (${command.method})`,
+            error
+          )
+      )
+    )
   return [
-    Runtime.addBinding({ name: redundantBinding }).pipe(on),
-    Debugger.enable({}).pipe(on),
-    Debugger.setInstrumentationBreakpoint({ instrumentation: "beforeScriptExecution" }).pipe(on)
+    arm(Runtime.addBinding({ name: redundantBinding })),
+    arm(Debugger.enable({})),
+    arm(Debugger.setInstrumentationBreakpoint({ instrumentation: "beforeScriptExecution" }))
   ]
 }
 
@@ -684,18 +702,29 @@ const armRedundancyWatch = (session: ProtocolClient.Session) => {
 const redundantBinding = "__striderServiceWorkerRedundant"
 
 // Installed before the worker's script where it can be, so the script's own listeners, which may stop the event's
-// propagation, come after it. Everything it calls once installed is taken then, before the script can replace it,
-// and the report comes before the listener's removal, so a removal that fails can't stop it. The binding's global is
-// removed once the listener holds it. It answers `pending` while the worker's global has no version yet, which it
-// gets just before its script runs, and `absent` once the watch is in.
-const watchRedundant = `(() => { const report = self.${redundantBinding}; if (typeof report !== 'function') ` +
-  "return 'absent'; const version = self.serviceWorker; if (version === null) return 'pending'; " +
-  "const apply = Reflect.apply; " +
-  "const state = Object.getOwnPropertyDescriptor(ServiceWorker.prototype, 'state').get; " +
-  "const add = EventTarget.prototype.addEventListener; const remove = EventTarget.prototype.removeEventListener; " +
-  "const check = () => { if (apply(state, version, []) !== 'redundant') return; report(''); " +
-  "try { apply(remove, version, ['statechange', check]); } catch {} }; " +
-  `apply(add, version, ['statechange', check]); delete self.${redundantBinding}; check(); return 'installed'; })()`
+// propagation, come after it. The expression is a non-strict IIFE passed top-level `this` with zero free identifiers:
+// V8's `beforeScriptExecution` pause runs after `GlobalDeclarationInstantiation`, when top-level `const`/`let`/`class`
+// bindings already exist uninitialized in the global lexical environment and top-level hoisted `function` declarations
+// have already overwritten configurable own properties on the global object. Capturing `Object` from `{}.__proto__`,
+// the `ServiceWorker` and `EventTarget` methods from `g.serviceWorker`'s prototype chain, and a bound
+// `Function.prototype.call` avoids unqualified global lookups and stays immune to both pre-pause shadowing and
+// post-pause poisoning of `Function.prototype.{call,apply,bind}`, `Reflect.apply`, `ServiceWorker.prototype.state`,
+// and `EventTarget.prototype.removeEventListener`. A classic top-level hoisted `function serviceWorker()` overwrites
+// the own `serviceWorker` property during declaration instantiation before the pause; its install failure is logged
+// by `watch` and the worker still resumes. The report comes before the listener's removal, so a removal that fails
+// can't stop it. The binding's global is removed once the listener holds it. It answers `pending` while the worker's
+// global has no version yet, which it gets just before its script runs, and `absent` once the watch is in.
+const watchRedundant = `((g) => { const report = g.${redundantBinding}; if (typeof report !== 'function') ` +
+  "return 'absent'; const version = g.serviceWorker; if (version === null) return 'pending'; " +
+  "const Obj = ({}).__proto__.constructor; " +
+  "const call = (() => {}).call.bind((() => {}).call); " +
+  "const swProto = Obj.getPrototypeOf(version); " +
+  "const state = Obj.getOwnPropertyDescriptor(swProto, 'state').get; " +
+  "const etProto = Obj.getPrototypeOf(swProto); " +
+  "const add = etProto.addEventListener; const remove = etProto.removeEventListener; " +
+  "const check = () => { if (call(state, version) !== 'redundant') return; report(''); " +
+  "try { call(remove, version, 'statechange', check); } catch {} }; " +
+  `call(add, version, 'statechange', check); delete g.${redundantBinding}; check(); return 'installed'; })(this)`
 
 // Installs a service worker's redundancy watch: false while the worker's global has no version yet. A watch that
 // can't be installed is logged, since Strider won't then let go of the worker when it's unregistered.
@@ -904,7 +933,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       target.watched = undefined
       state.buffer.later(
         Effect.all([
-          ...armRedundancyWatch(target.session),
+          ...armRedundancyWatch(target),
           resume(target.session, true)
         ], { concurrency: "unbounded", discard: true })
       )
