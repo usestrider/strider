@@ -1976,8 +1976,10 @@ export interface Page extends ReadonlyPage {
    * **Details**
    *
    * The context's scripts run first, then the page's, in the order they were added; `after` names scripts that
-   * must run before this one. A script added to a page that has already loaded runs from the next document. See
-   * `InitScript` for the rest.
+   * must run before this one. A script added to a page that has already loaded runs from the next document. On
+   * Chromium, an init script added or removed while a cross-site (out-of-process) iframe's renderer is crashed takes
+   * effect from the next document after that frame recovers (pre-crash scripts remain in force on the first recovery
+   * document). See `InitScript` for the rest.
    *
    * **Example** (Ordering setup scripts)
    *
