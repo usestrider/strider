@@ -61,9 +61,11 @@ import type * as UserContext from "./UserContext.ts"
  *   its text — so a thrown string such as `"oops"` reads `oops` (or `uncaught exception: oops` on Firefox) followed by
  *   its frames. Only Chromium where it sends the exception object gives a value that isn't an `Error` no `stack`
  *   (`exceptions.thrownValue`).
- * - Stock WebKit renders a thrown string as itself and an error whose name is empty as its bare message, so there a
- *   name with whitespace in it is not read as one, an empty name reads as an `Error` whose `message` is the text, and
- *   a thrown string such as `"code: text"` reads as an error named `code`.
+ * - Stock WebKit renders a thrown string as itself, an error whose name is empty as its bare message, and an error
+ *   whose message is empty as its bare name (the same as a thrown string), so there a name with whitespace in it is
+ *   not read as one, an empty name reads as an `Error` whose `message` is the text, an error with an empty message
+ *   such as `new TypeError()` reads as `Error` with message `"TypeError"`, and a thrown string such as `"code: text"`
+ *   reads as an error named `code`.
  * - Where Chromium sends the exception object, it sends an error's own `name` and `message`, but an inherited `name`
  *   only as the first line of its description of the error, `name: message`. That line names the error's class instead
  *   where the inherited `name` is empty, isn't a string, or is the `Error` a subclass gets: an uncaught

@@ -69,6 +69,17 @@ export const emptyErrorNameReads: Readonly<Record<"Chromium" | "Firefox" | "WebK
 }
 
 /**
+ * The name and message each backend reports for an uncaught `new TypeError()` whose message is `""`: stock WebKit
+ * renders an error with an empty message as its bare name, indistinguishable on the wire from a thrown string
+ * `"TypeError"`, so it reads as an `Error` whose message is `"TypeError"`.
+ */
+export const emptyErrorMessageReads: Readonly<Record<"Chromium" | "Firefox" | "WebKit", readonly [string, string]>> = {
+  Chromium: ["TypeError", ""],
+  Firefox: ["TypeError", ""],
+  WebKit: ["Error", "TypeError"]
+}
+
+/**
  * The name each backend reports for an uncaught `ValidationError`, a subclass of `Error` that sets no `name` of its
  * own: Chromium sends only its class's name for it, without reading the page.
  */

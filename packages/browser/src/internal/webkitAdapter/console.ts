@@ -141,7 +141,9 @@ const uncaught = (
   const rejection = message.text.startsWith("Unhandled Promise Rejection: ")
   const text = rejection ? message.text.slice("Unhandled Promise Rejection: ".length) : message.text
   // An Error renders as `name: message`, its name with no whitespace in it; one whose name is empty renders as the
-  // bare message, as a thrown string does, so text with no such name reads as an Error whose message is the text
+  // bare message and one whose message is empty renders as its bare name (such as `new TypeError()`), each
+  // indistinguishable on the wire from a thrown string, so text with no such name reads as an Error whose message is
+  // the text
   const colon = text.indexOf(": ")
   const named = colon > 0 && !/\s/.test(text.slice(0, colon))
   const realm = worker?.realm ?? mainRealmOf(target)
