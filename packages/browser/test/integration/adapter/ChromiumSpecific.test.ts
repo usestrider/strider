@@ -624,6 +624,49 @@ describe("Chromium adapter, CDP only", () => {
           })).pipe(Effect.provide(loggedBackend(log)))
         }), timeout)
 
+      it.effect(
+        "reads an uncaught exception's name, message and stack across description edge cases",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const longName = `A: B${"N".repeat(200)}`
+            const repeatedSuffix = `${"a".repeat(60)}${"b".repeat(49)}\n    at fake\n${"b".repeat(49)}`
+            const cases: ReadonlyArray<readonly [string, string, string, boolean]> = [
+              [`const e = new Error(""); e.name = "a: b"; throw e`, "a: b", "", true],
+              [`const e = new Error(); e.name = "a: b"; throw e`, "a: b", "", true],
+              [`const e = new Error(""); e.name = "A: B" + "N".repeat(200); throw e`, longName, "", true],
+              [`class E extends Error {}; E.prototype.name = "a: b"; throw new E("")`, "a: b", "", true],
+              [`const e = new Error("msg"); e.name = "a: msg"; throw e`, "a: msg", "msg", true],
+              [`class E extends Error {}; E.prototype.name = "a: msg"; throw new E("msg")`, "a: msg", "msg", true],
+              [`const e = new Error("x"); e.message = 123; throw e`, "Error", "123", true],
+              [
+                `throw new Error("a".repeat(60) + "b".repeat(49) + "\\n    at fake\\n" + "b".repeat(49))`,
+                "Error",
+                repeatedSuffix,
+                true
+              ]
+            ]
+            const html = `<script>globalThis.throws = [${
+              cases.map(([source]) => `() => { ${source} }`).join(", ")
+            }]</script>`
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(html)}`, { waitUntil: "load" })
+              const reported: Array<readonly [string, string, string, boolean]> = []
+              for (const [index, [source]] of cases.entries()) {
+                const thrown = yield* UncaughtException.next(page)
+                yield* page.evaluateInMainWorld((index: number) => {
+                  setTimeout((globalThis as unknown as { throws: Array<() => void> }).throws[index]!)
+                }, index)
+                const error = yield* thrown
+                reported.push([source, error.name, error.message, Option.isSome(error.stack)])
+              }
+              assert.deepStrictEqual(reported, cases)
+            })).pipe(Effect.provide(Chromium.layer({ executablePath: executable })))
+          }),
+        timeout
+      )
+
       it.effect("reads and releases an uncaught exception in a dedicated worker", () =>
         Effect.gen(function*() {
           const log: Array<{ readonly sent: boolean; readonly wire: any }> = []
