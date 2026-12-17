@@ -357,6 +357,11 @@ export type Fact =
     readonly _tag: "RequestSent"
     readonly request: NetworkRequest.NetworkRequest
     /**
+     * The page a request was sent in when its initiator names no frame: a WebSocket handshake's, whose events name
+     * the page's target but not the frame whose document opened the socket.
+     */
+    readonly page?: Target.NavigableId | undefined
+    /**
      * The context of a request whose initiator names no frame or realm but that the backend knows to be the
      * context's, as stock WebKit's download of a service worker's script: its events reach the context alone.
      */
@@ -422,6 +427,8 @@ export type Fact =
     readonly kind: NetworkConnection.Kind
     readonly url: Url.Url
     readonly navigable: Option.Option<Target.NavigableId>
+    /** A WebSocket's handshake hop, which the backend reports after the socket, with the same request id. */
+    readonly handshake?: NetworkRequest.HopId | undefined
   }
   | {
     readonly _tag: "ConnectionFrame"
