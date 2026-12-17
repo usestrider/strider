@@ -635,7 +635,33 @@ root.querySelector("#inner").attachShadow({mode:"open"}).innerHTML = "<button>Ne
         Effect.gen(function*() {
           const url = yield* fixture(`<style>body{margin:0}</style>
 <span id="near" style="display:contents">near text</span>
-<div style="height:3000px"></div><span id="far" style="display:contents">far text</span>`)
+<div style="margin:60px 0 0 120px"><span id="text-drop" style="display:contents">drop text</span></div>
+<div id="drag-source" draggable="true" style="display:contents"><div id="drag-child" style="position:absolute;left:150px;top:140px;width:80px;height:40px">drag me</div></div>
+<div id="drop-zone" style="display:contents"><div id="drop-child" style="position:absolute;left:300px;top:160px;width:100px;height:60px">drop here</div></div>
+<div id="shadow-zone" style="display:contents"><span id="slotted-child" style="position:absolute;left:250px;top:240px;width:80px;height:40px">slotted</span></div>
+<div style="height:3000px"></div><span id="far" style="display:contents">far text</span>
+<script>
+  const log = window.__events = []
+  const record = (kind, on) => (event) => {
+    if (kind === "drop") event.preventDefault()
+    const leaf = event.composedPath()[0]
+    log.push({ kind, on, target: leaf && leaf.id ? leaf.id : "", x: event.clientX, y: event.clientY })
+  }
+  const accept = (event) => event.preventDefault()
+  const textDrop = document.getElementById("text-drop")
+  textDrop.addEventListener("dragover", accept)
+  textDrop.addEventListener("drop", record("drop", "text-drop"))
+  const dragSource = document.getElementById("drag-source")
+  dragSource.addEventListener("dragstart", record("dragstart", "drag-source"))
+  const dropZone = document.getElementById("drop-zone")
+  dropZone.addEventListener("dragover", accept)
+  dropZone.addEventListener("drop", record("drop", "drop-zone"))
+  const shadowZone = document.getElementById("shadow-zone")
+  const shadow = shadowZone.attachShadow({ mode: "open" })
+  shadow.innerHTML = '<div id="shadow-child" style="position:absolute;left:150px;top:240px;width:80px;height:40px">shadow</div><slot style="display:contents"></slot>'
+  shadowZone.addEventListener("dragover", accept)
+  shadowZone.addEventListener("drop", record("drop", "shadow-zone"))
+</script>`)
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.goto(url, { waitUntil: "load" })
@@ -651,6 +677,102 @@ root.querySelector("#inner").attachShadow({mode:"open"}).innerHTML = "<button>Ne
             assert.isAtMost(box.value.y, 50, JSON.stringify(box.value))
             assert(Exit.isSuccess(inViewport), String(inViewport))
             yield* page.locator("#far").pipe(Expect.toBeInViewport({ inViewport: false }), Deadline.within("1 second"))
+
+            const textBoxOption = yield* page.locator("#text-drop").boundingBox
+            assert(Option.isSome(textBoxOption), "no text-drop bounding box")
+            const textBox = textBoxOption.value
+            assert.isAtLeast(textBox.x, 100, JSON.stringify(textBox))
+            assert.isAtLeast(textBox.y, 50, JSON.stringify(textBox))
+
+            yield* page.locator("#text-drop").drop({ data: { "text/plain": "a" } }).pipe(Deadline.within("1 second"))
+            yield* page.locator("#text-drop").drop(
+              { data: { "text/plain": "b" } },
+              { position: { x: 8, y: 4 } }
+            ).pipe(Deadline.within("1 second"))
+            yield* page.locator("#drop-zone").drop({ data: { "text/plain": "c" } }).pipe(Deadline.within("1 second"))
+            yield* page.locator("#drop-zone").drop(
+              { data: { "text/plain": "d" } },
+              { position: { x: 15, y: 20 } }
+            ).pipe(Deadline.within("1 second"))
+            yield* page.locator("#shadow-zone").drop(
+              { data: { "text/plain": "e" } },
+              { position: { x: 20, y: 20 } }
+            ).pipe(Deadline.within("1 second"))
+            yield* page.locator("#shadow-zone").drop(
+              { data: { "text/plain": "f" } },
+              { position: { x: 120, y: 20 } }
+            ).pipe(Deadline.within("1 second"))
+            yield* page.locator("#drag-source").dragTo(page.locator("#drop-zone"), { html: "synthetic" }).pipe(
+              Deadline.within("1 second")
+            )
+            yield* page.locator("#drag-source").dragTo(page.locator("#drop-zone"), {
+              html: "synthetic",
+              position: { x: 12, y: 9 },
+              targetPosition: { x: 25, y: 15 }
+            }).pipe(Deadline.within("1 second"))
+            yield* page.locator("#drag-source").dragTo(page.locator("#text-drop"), { html: "synthetic" }).pipe(
+              Deadline.within("1 second")
+            )
+
+            const events = yield* page.evaluateInMainWorld(() =>
+              (window as unknown as {
+                __events: Array<{ kind: string; on: string; target: string; x: number; y: number }>
+              }).__events
+            )
+            assert.strictEqual(events.length, 12, JSON.stringify(events))
+            const near = (actual: number, expected: number, label: string) =>
+              assert.isAtMost(Math.abs(actual - expected), 1, `${label}: got ${actual}, expected ${expected}`)
+
+            // Default and explicit drop on text-only display: contents fall back to the element with rendered bounds
+            assert.strictEqual(events[0]!.target, "text-drop", JSON.stringify(events[0]))
+            near(events[0]!.x, textBox.x + textBox.width / 2, "text-drop centre x")
+            near(events[0]!.y, textBox.y + textBox.height / 2, "text-drop centre y")
+            assert.strictEqual(events[1]!.target, "text-drop", JSON.stringify(events[1]))
+            near(events[1]!.x, textBox.x + 8, "text-drop position x")
+            near(events[1]!.y, textBox.y + 4, "text-drop position y")
+
+            // Light-DOM child under display: contents receives drop at rendered centre and explicit offset
+            assert.strictEqual(events[2]!.target, "drop-child", JSON.stringify(events[2]))
+            near(events[2]!.x, 350, "drop-zone centre x")
+            near(events[2]!.y, 190, "drop-zone centre y")
+            assert.strictEqual(events[3]!.target, "drop-child", JSON.stringify(events[3]))
+            near(events[3]!.x, 315, "drop-zone position x")
+            near(events[3]!.y, 180, "drop-zone position y")
+
+            // Shadow and slotted children under display: contents receive drop at rendered offsets
+            assert.strictEqual(events[4]!.target, "shadow-child", JSON.stringify(events[4]))
+            near(events[4]!.x, 170, "shadow-child position x")
+            near(events[4]!.y, 260, "shadow-child position y")
+            assert.strictEqual(events[5]!.target, "slotted-child", JSON.stringify(events[5]))
+            near(events[5]!.x, 270, "slotted-child position x")
+            near(events[5]!.y, 260, "slotted-child position y")
+
+            // Synthetic drag from and to display: contents with default centres
+            assert.strictEqual(events[6]!.kind, "dragstart", JSON.stringify(events[6]))
+            near(events[6]!.x, 190, "synthetic dragstart centre x")
+            near(events[6]!.y, 160, "synthetic dragstart centre y")
+            assert.strictEqual(events[7]!.kind, "drop", JSON.stringify(events[7]))
+            assert.strictEqual(events[7]!.target, "drop-child", JSON.stringify(events[7]))
+            near(events[7]!.x, 350, "synthetic drop centre x")
+            near(events[7]!.y, 190, "synthetic drop centre y")
+
+            // Synthetic drag with explicit position and targetPosition
+            assert.strictEqual(events[8]!.kind, "dragstart", JSON.stringify(events[8]))
+            near(events[8]!.x, 162, "synthetic dragstart position x")
+            near(events[8]!.y, 149, "synthetic dragstart position y")
+            assert.strictEqual(events[9]!.kind, "drop", JSON.stringify(events[9]))
+            assert.strictEqual(events[9]!.target, "drop-child", JSON.stringify(events[9]))
+            near(events[9]!.x, 325, "synthetic drop targetPosition x")
+            near(events[9]!.y, 175, "synthetic drop targetPosition y")
+
+            // Synthetic drag onto text-only display: contents target falls back to target with rendered centre
+            assert.strictEqual(events[10]!.kind, "dragstart", JSON.stringify(events[10]))
+            near(events[10]!.x, 190, "synthetic dragstart to text x")
+            near(events[10]!.y, 160, "synthetic dragstart to text y")
+            assert.strictEqual(events[11]!.kind, "drop", JSON.stringify(events[11]))
+            assert.strictEqual(events[11]!.target, "text-drop", JSON.stringify(events[11]))
+            near(events[11]!.x, textBox.x + textBox.width / 2, "synthetic drop text-drop x")
+            near(events[11]!.y, textBox.y + textBox.height / 2, "synthetic drop text-drop y")
           }))
         }), timeout)
 
