@@ -177,9 +177,10 @@ export interface Recording extends Declaration.Registration {
  *   (`Capability.Screencast`), or polled screenshots.
  * - `network` adds the requests a `Har` would record, with their bodies, and each WebSocket's messages: as the
  *   browser reports them, or on Firefox, whose WebDriver BiDi reports none, as a page script reports them while
- *   `observeWebSockets` is in place, where the handshake's entry carries `_observedBy: "script"`. On Firefox and
- *   WebKit, a textual response body is the text the browser decoded, not always the bytes the server sent, as in
- *   a `Har` (`network.responseBody.textBytes`).
+ *   `observeWebSockets` is in place, where the handshake's entry carries `_observedBy: "script"`; when a page opens
+ *   more than one same-URL socket whose handshakes can't be told apart by frame, script observation keeps their
+ *   handshake entries with no messages rather than guessing. On Firefox and WebKit, a textual response body is the
+ *   text the browser decoded, not always the bytes the server sent, as in a `Har` (`network.responseBody.textBytes`).
  * - The network leaves out the bodies of the scripts a page loads, such as a `<script src>`'s, which the viewer
  *   never runs, unless `includeScriptBodies` is set; their entries stay, with their headers and sizes. JavaScript
  *   fetched with `fetch` or `XMLHttpRequest` keeps its body. A `Har` recorded beside the trace keeps every body.

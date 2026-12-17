@@ -124,8 +124,9 @@ export type ResourceType = typeof ResourceType.Type
  * - `Worker`: a worker's realm. `navigable` is the frame whose document started a dedicated worker, and `None`
  *   for a shared or service worker, or where the browser doesn't say.
  * - `Unattributed`: nothing the browser could name, such as a service worker's fetch with no client, or a frame
- *   the browser doesn't name, as for a WebSocket's handshake on Chromium and WebKit, whose events name its page but
- *   not the frame that opened the socket.
+ *   the browser doesn't name, as for a WebSocket's handshake on WebKit or in a page's own process on Chromium,
+ *   whose events reach its page without naming the frame that opened the socket (on Chromium, an out-of-process
+ *   iframe supplies its frame and a worker can supply a `Worker` initiator).
  *
  * @stability unstable
  * @category schemas
@@ -514,8 +515,10 @@ export const history = (
  * **Details**
  *
  * - `None` for a shared or service worker's request, and for one the browser attributed to no frame. Such a
- *   request can still belong to a page: Chromium's and WebKit's WebSocket handshakes name no frame, but their events
- *   reach the page that opened the socket, and a HAR names that page as the entry's `pageref`.
+ *   request can still belong to a page: on WebKit and for same-process page or iframe sockets on Chromium, WebSocket
+ *   handshakes name no frame, while their events still reach the page that opened the socket and a HAR names that
+ *   page as the entry's `pageref` (on Chromium, an out-of-process iframe supplies its frame and a worker can supply a
+ *   worker realm).
  * - The frame is the main frame for a page's own requests, so its id is the page's.
  *
  * **Example** (Telling a frame's requests from its page's)
