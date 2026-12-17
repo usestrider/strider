@@ -325,6 +325,10 @@ const dropTargetState = (state: State, target: TargetEntry): boolean => {
       if (request.target === target) attempted?.delete(request.requestId)
     }
   }
+  // Its sockets' handshakes can no longer be sent
+  for (const [key, pending] of state.webSocketUrls) {
+    if (pending.target === target || requestScope(pending.target) === target) state.webSocketUrls.delete(key)
+  }
   return droppedCarried
 }
 

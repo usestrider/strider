@@ -2225,7 +2225,14 @@ script must be in place before a socket opens; an option on each subscription wa
 made after the socket opened couldn't see it. It installs on every backend, not only Firefox, so the browser's own
 reports check the script's where both exist. A subscription that needs it fails with `Unsupported` naming it rather
 than falling back to the script silently, since the script is visible to the page and misses what the constructor
-doesn't reach.
+doesn't reach. In HAR and trace recordings, browser-reported connections (`webSocketFrames: true`) attach to their
+handshake entry strictly by the browser's handshake hop id, so same-URL sockets on one page stay exact. Script-observed
+connections carry no handshake hop id, so they match by normalized URL, page, and frame where both know it; when a
+page opens more than one same-URL socket whose handshakes can't be told apart by frame, the recording detaches their
+frames and keeps the handshake entries with no messages. Rejected: matching ambiguous same-URL script sockets by
+arrival order, which can silently attribute one socket's messages to another handshake when connections and handshakes
+interleave or an earlier socket was missed.
+
 ## Existing-context storage replacement
 
 Native protocols cannot enumerate closed origins across backends, so every context the connection controls records
