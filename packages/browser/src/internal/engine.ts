@@ -2228,11 +2228,11 @@ export function engine(render: (root: SnapNode) => string) {
 
   /**
    * Presence of an element inside a select: `absent` (pruning its subtree immediately) when the select itself is
-   * hidden from accessibility, when the element or an ancestor below the select is `display: none`, when any parent
-   * up to the select doesn't render its child, or when the select or an ancestor up to it skips its content
-   * (`content-visibility: hidden` on a non-`display: contents` element); otherwise `shown` when its own computed
-   * `visibility` is `visible` and `hidden` when not, so a `visibility: hidden` container inside a shown select still
-   * lets a walk reach a visible descendant.
+   * hidden from accessibility, when the element or an ancestor below the select is `display: none`, or when an
+   * ancestor up to and including the select doesn't render its child or has a box (`display !== "contents"`) and skips
+   * its content (`content-visibility: hidden`, excluding its descendants rather than the ancestor itself); otherwise
+   * `shown` when the element's own computed `visibility` is `visible` and `hidden` when not, so a `visibility: hidden`
+   * container inside a shown select still lets a walk reach a visible descendant.
    */
   const selectPresence = (element: Element, select: Element): "absent" | "hidden" | "shown" => {
     if (hiddenFromAccessibility(select)) return "absent"
@@ -2253,8 +2253,9 @@ export function engine(render: (root: SnapNode) => string) {
 
   /**
    * Whether an element inside a select is hidden: the select itself is hidden from accessibility, the element or an
-   * ancestor up to the select is `display: none`, skips its content (`content-visibility: hidden`), or doesn't render
-   * its child, or the element's own computed `visibility` isn't `visible`.
+   * ancestor below the select is `display: none`, an ancestor up to and including the select doesn't render its child
+   * or has a box (`display !== "contents"`) and skips its content (`content-visibility: hidden`, excluding its
+   * descendants rather than the ancestor itself), or the element's own computed `visibility` isn't `visible`.
    */
   const hiddenInSelect = (element: Element, select: Element): boolean => selectPresence(element, select) !== "shown"
 
@@ -6241,19 +6242,23 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   /**
-   * How the walk reads an element: `absent` when it and its subtree add nothing (including inside a select that is
-   * hidden from accessibility, or under an element up to the select that is `display: none`, doesn't render its
-   * child, or skips its content with `content-visibility: hidden`), `inert` when it is inert, and otherwise whether it
-   * is shown or only holds what may be (`visibility: hidden`, a `display: contents` element).
+   * How the walk reads an element: `absent` when it and its subtree add nothing (including inside a select when the
+   * select is hidden from accessibility, the element or an ancestor below the select is `display: none`, or an
+   * ancestor up to and including the select doesn't render its child or has a box (`display !== "contents"`) and skips
+   * its content with `content-visibility: hidden`, excluding its descendants rather than the ancestor itself),
+   * `inert` when it is inert, and otherwise whether it is shown or only holds what may be (`visibility: hidden`, a
+   * `display: contents` element).
    */
   const presence = (element: Element): "absent" | "inert" | "hidden" | "shown" => {
     if (dom.getAttribute(element, "aria-hidden") === "true") return "absent"
     if (inert(element)) return "inert"
     const display = getComputedStyle(element).display
     if (display === "none") return "absent"
-    // Nothing inside a closed select has a box, so there the styles, child rendering, and skipped content
-    // (content-visibility: hidden) up to the select and the select's own hiddenness decide it, as they do in
-    // hiddenFromAccessibility, pruning absent subtrees immediately
+    // Nothing inside a closed select has a box, so selectPresence decides it from the select's hiddenness, display:
+    // none on the element or an ancestor below the select, child rendering and skipped content (content-visibility:
+    // hidden on a non-display: contents ancestor, excluding its descendants rather than the ancestor itself) up to and
+    // including the select, and the element's own visibility, as hiddenFromAccessibility does, pruning absent subtrees
+    // immediately
     const select = selectOf(element)
     if (select !== null) return selectPresence(element, select)
     if (display !== "contents" && !dom.checkVisibility(element)) return "absent"
