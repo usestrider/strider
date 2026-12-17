@@ -1748,8 +1748,12 @@ export interface Page extends ReadonlyPage {
    * page's script starts as that dialog returns, such as a `fetch` right after `alert`. Requests that start later
    * are routed.
    *
-   * On Chromium, a route that matches a cross-origin request also sees its CORS preflight, an `OPTIONS`
-   * request, which Firefox and WebKit don't show. WebKit pauses only a redirect's first hop.
+   * Cross-origin CORS preflights (`OPTIONS`) differ by browser. On Chromium, a matching request-phase route pauses
+   * the `OPTIONS` preflight before the request it precedes; on Firefox, it pauses the request first and pauses the
+   * `OPTIONS` preflight only after the request is continued (fulfilling the request skips the preflight); on both, a
+   * response-phase route pauses `OPTIONS` before the request. On stock WebKit, routes never pause the CORS preflight
+   * at either phase, so continuing a request sends its preflight straight to the server. A fulfilled cross-origin
+   * response needs CORS headers on all three. WebKit pauses only a redirect's first hop.
    *
    * On stock WebKit, a route doesn't see a synchronous XHR: the request goes to the network unrouted. A route
    * whose pattern matches the URL of a `<link rel=preload>` stops the preload from loading at all, and no
