@@ -258,7 +258,10 @@ one it's `Unsupported`.
 
 **A service worker ends once nothing can use it.** Chromium keeps a worker running while a debugger is attached,
 so Strider lets go of a service worker once it is unregistered or replaced by a newer version, and its [`closed`](/docs/api/browser/BrowserWorker#ObservedBrowserWorker.closed) completes when Chromium ends it. A
-worker that still controls a page runs until that page leaves it.
+worker that still controls a page runs until that page leaves it. When Strider attaches to a worker whose script has
+already run, such as one already running on a browser Strider connected to, Strider's `statechange` listener runs
+after the script's own, so a script listener that stops propagation or a script that replaced the event methods keeps
+the worker running.
 
 **`console.timeLog` reads as `log`.** Chromium sends it as a plain message, so its
 [`method`](/docs/events/console) is `log`. `countReset`, `timeLog`, and `timeEnd` of a counter or timer that doesn't
