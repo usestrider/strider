@@ -1076,9 +1076,13 @@ export function engine(render: (root: SnapNode) => string) {
     execCommand: method(Document.prototype, "execCommand"),
     queryCommandEnabled: method(Document.prototype, "queryCommandEnabled"),
     createRange: method(Document.prototype, "createRange"),
+    rangeSelectNodeContents: method(Range.prototype, "selectNodeContents"),
+    rangeGetClientRects: method(Range.prototype, "getClientRects"),
     getElementById: method(Document.prototype, "getElementById"),
     elementFromPoint: method(Document.prototype, "elementFromPoint"),
     elementsFromPoint: method(Document.prototype, "elementsFromPoint"),
+    shadowElementFromPoint: method(ShadowRoot.prototype, "elementFromPoint"),
+    shadowElementsFromPoint: method(ShadowRoot.prototype, "elementsFromPoint"),
     documentFirstElementChild: getter(Document.prototype, "firstElementChild"),
     documentQuerySelectorAll: method(Document.prototype, "querySelectorAll"),
     createElement: method(Document.prototype, "createElement"),
@@ -2366,8 +2370,8 @@ export function engine(render: (root: SnapNode) => string) {
   const renderedText = (node: Text): boolean => {
     if ((dom.nodeValue(node) ?? "").trim() === "") return false
     const range = dom.createRange(document)
-    range.selectNodeContents(node)
-    return Array.from(range.getClientRects()).some((rect) => rect.width > 0 && rect.height > 0)
+    dom.rangeSelectNodeContents(range, node)
+    return Array.from(dom.rangeGetClientRects(range)).some((rect) => rect.width > 0 && rect.height > 0)
   }
 
   /**
@@ -4074,8 +4078,8 @@ export function engine(render: (root: SnapNode) => string) {
   /** A text node's line boxes that take up space. */
   const textRects = (node: Text): Array<DOMRect> => {
     const range = dom.createRange(document)
-    range.selectNodeContents(node)
-    return Array.from(range.getClientRects()).filter((rect) => rect.width > 0 && rect.height > 0)
+    dom.rangeSelectNodeContents(range, node)
+    return Array.from(dom.rangeGetClientRects(range)).filter((rect) => rect.width > 0 && rect.height > 0)
   }
 
   /**
@@ -4229,7 +4233,9 @@ export function engine(render: (root: SnapNode) => string) {
           if (kept === null) continue
           if (clipPath) {
             const x = (kept.left + kept.right) / 2, y = (kept.top + kept.bottom) / 2
-            const hits = root instanceof Document ? dom.elementsFromPoint(root, x, y) : root.elementsFromPoint(x, y)
+            const hits = root instanceof Document
+              ? dom.elementsFromPoint(root, x, y)
+              : dom.shadowElementsFromPoint(root, x, y)
             if (!hits.some((hit) => flatContains(holder!, hit))) continue
           }
           shown.push(kept)
@@ -4269,16 +4275,20 @@ export function engine(render: (root: SnapNode) => string) {
         const range = horizontal
           ? dom.scrollWidth(ancestor) - dom.clientWidth(ancestor)
           : dom.scrollHeight(ancestor) - dom.clientHeight(ancestor)
-        const at = scrolled(horizontal)
-        const step = at < range / 2 ? Math.min(100, range - at) : -Math.min(100, at)
-        const before = bounds()
-        if (Math.abs(step) < 1 || before === null) return null
-        dom.scrollBy(ancestor, horizontal ? { left: step, behavior: "instant" } : { top: step, behavior: "instant" })
-        const moved = scrolled(horizontal) - at
-        const after = bounds()
-        if (moved === 0 || after === null) return null
-        // Scrolling moves the content back along its axis
-        return [(before.left - after.left) / moved, (before.top - after.top) / moved]
+        if (range < 1) return null
+        const step = Math.min(100, range)
+        const probe = (delta: number): readonly [number, number] | null => {
+          const at = scrolled(horizontal)
+          const before = bounds()
+          if (before === null) return null
+          dom.scrollBy(ancestor, horizontal ? { left: delta, behavior: "instant" } : { top: delta, behavior: "instant" })
+          const moved = scrolled(horizontal) - at
+          const after = bounds()
+          if (Math.abs(moved) < 0.5 || after === null) return null
+          // Scrolling moves the content back along its axis
+          return [(before.left - after.left) / moved, (before.top - after.top) / moved]
+        }
+        return probe(step) ?? probe(-step)
       }
       const x = axis(true), y = axis(false)
       if (x === null && y === null) continue
@@ -4373,7 +4383,11 @@ export function engine(render: (root: SnapNode) => string) {
       const root = roots.pop()!
       if (seen.has(root)) continue
       seen.add(root)
-      for (const hit of root instanceof Document ? dom.elementsFromPoint(root, x, y) : root.elementsFromPoint(x, y)) {
+      for (
+        const hit of root instanceof Document
+          ? dom.elementsFromPoint(root, x, y)
+          : dom.shadowElementsFromPoint(root, x, y)
+      ) {
         if (flatContains(element, hit)) return true
         const shadow = dom.shadowRoot(hit)
         if (shadow !== null) roots.push(shadow)
@@ -4636,8 +4650,10 @@ export function engine(render: (root: SnapNode) => string) {
     let shadow: ShadowRoot | null
     while (hit !== null && (shadow = dom.shadowRoot(hit)) !== null) {
       const root = shadow
-      const answer = root.elementFromPoint(x, y)
-      const inner = answer !== null && dom.getRootNode(answer) === root ? answer : root.elementsFromPoint(x, y)[0]
+      const answer = dom.shadowElementFromPoint(root, x, y)
+      const inner = answer !== null && dom.getRootNode(answer) === root
+        ? answer
+        : dom.shadowElementsFromPoint(root, x, y)[0]
       if (inner === undefined || dom.getRootNode(inner) !== root) break
       hit = inner
     }
@@ -4688,7 +4704,7 @@ export function engine(render: (root: SnapNode) => string) {
     const selection = getSelection()
     if (selection === null) return
     const range = dom.createRange(document)
-    range.selectNodeContents(element)
+    dom.rangeSelectNodeContents(range, element)
     selection.removeAllRanges()
     selection.addRange(range)
   }
@@ -5478,7 +5494,7 @@ export function engine(render: (root: SnapNode) => string) {
         } else {
           if (target instanceof HTMLElement || target instanceof SVGElement) focus(target)
           const range = dom.createRange(document)
-          range.selectNodeContents(target)
+          dom.rangeSelectNodeContents(range, target)
           const selection = getSelection()
           if (selection !== null) {
             selection.removeAllRanges()
