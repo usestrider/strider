@@ -759,9 +759,11 @@ const prepareRound = Effect.fnUntraced(function*(
 ) {
   const routed = route.routed
   let clip: Engine.Clip | undefined
+  let frameOrigin: { readonly x: number; readonly y: number } | undefined
   if (
     route._tag === "Entered" && request.op === "act" &&
-    ((request.action._tag === "Point" && request.action.position === null) || request.checks.receivesPointer)
+    ((request.action._tag === "Point" && (request.action.position === null || request.checks.inViewport)) ||
+      request.checks.receivesPointer)
   ) {
     // Read each ancestor in its own document: this also works across origin and process boundaries.
     for (const hop of routed.hops) {
@@ -809,9 +811,12 @@ const prepareRound = Effect.fnUntraced(function*(
         } as const
       }
       clip = answer.value.viewport
+      frameOrigin = frameOrigin === undefined
+        ? answer.value.origin
+        : { x: frameOrigin.x + answer.value.origin.x, y: frameOrigin.y + answer.value.origin.y }
     }
   }
-  return { _tag: "Prepared", clip } as const
+  return { _tag: "Prepared", clip, frameOrigin } as const
 })
 
 /**
@@ -849,6 +854,7 @@ export const sendRouted = (
         if (prepared._tag === "Moved") return Option.none()
         if (prepared._tag === "Answer") return Option.some(prepared.answer)
         const clip = prepared.clip
+        const frameOrigin = prepared.frameOrigin
         const token = request.op === "expect" && request.expectation._tag === "Viewport"
           ? crypto.randomUUID()
           : undefined
@@ -883,7 +889,13 @@ export const sendRouted = (
                 : request
               return JSON.stringify(
                 retarget(
-                  current.op === "act" && clip !== undefined ? { ...current, clip } : current,
+                  current.op === "act" && (clip !== undefined || frameOrigin !== undefined)
+                    ? {
+                      ...current,
+                      ...(clip === undefined ? {} : { clip }),
+                      ...(frameOrigin === undefined ? {} : { frameOrigin })
+                    }
+                    : current,
                   last,
                   route._tag === "Missing"
                 )
@@ -1062,8 +1074,13 @@ export const sendCooperative = <E, R>(
         const drive = Effect.gen(function*() {
           const budget = yield* BrowserClock.left(at)
           const current = retarget(
-            request.op === "act" && prepared._tag === "Prepared" && prepared.clip !== undefined
-              ? { ...request, clip: prepared.clip }
+            request.op === "act" && prepared._tag === "Prepared" &&
+              (prepared.clip !== undefined || prepared.frameOrigin !== undefined)
+              ? {
+                ...request,
+                ...(prepared.clip === undefined ? {} : { clip: prepared.clip }),
+                ...(prepared.frameOrigin === undefined ? {} : { frameOrigin: prepared.frameOrigin })
+              }
               : request,
             last,
             routed._tag === "Missing"
@@ -1114,7 +1131,10 @@ export const sendCooperative = <E, R>(
               token: response.token,
               left,
               decision,
-              ...(prepared._tag === "Prepared" && prepared.clip !== undefined ? { clip: prepared.clip } : {})
+              ...(prepared._tag === "Prepared" && prepared.clip !== undefined ? { clip: prepared.clip } : {}),
+              ...(prepared._tag === "Prepared" && prepared.frameOrigin !== undefined
+                ? { frameOrigin: prepared.frameOrigin }
+                : {})
             })
           }
           return Option.none()
