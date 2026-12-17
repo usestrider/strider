@@ -460,6 +460,45 @@ describe("Chromium launcher", () => {
         )
       }))
 
+    for (
+      const [transport, launch] of [
+        ["pipe", ChromiumLauncher.launch],
+        ["port", ChromiumLauncher.launchWithPort]
+      ] as const
+    ) {
+      it.effect(`over ${transport}, refuses a page in args or profileArgs when startupWindow is false`, () =>
+        Effect.gen(function*() {
+          const fromArgs = yield* Effect.scoped(launch({
+            executablePath: "/nowhere/chrome",
+            startupWindow: false,
+            args: ["--lang=de", "http://127.0.0.1/"]
+          })).pipe(Effect.flip, Effect.provide(NodeSocket.layerWebSocketConstructor))
+          assert(fromArgs.reason._tag === "InvalidInput")
+          assert.strictEqual(fromArgs.reason.input, "args")
+          assert.include(fromArgs.reason.hint, "startupWindow: true")
+          assert.deepStrictEqual(fromArgs.diagnostics.progress.map((step) => step.step), ["check the options"])
+
+          const fromProfile = yield* Effect.scoped(launch({
+            executablePath: "/nowhere/chrome",
+            startupWindow: false,
+            profileArgs: ["file:///start.html"]
+          })).pipe(Effect.flip, Effect.provide(NodeSocket.layerWebSocketConstructor))
+          assert(fromProfile.reason._tag === "InvalidInput")
+          assert.strictEqual(fromProfile.reason.input, "profile")
+          assert.include(fromProfile.reason.hint, "startupWindow: true")
+          assert.deepStrictEqual(fromProfile.diagnostics.progress.map((step) => step.step), ["check the options"])
+
+          // Switches alone pass the conflict check and reach the executable check
+          const switchesOnly = yield* Effect.scoped(launch({
+            executablePath: "/nowhere/chrome",
+            startupWindow: false,
+            profileArgs: ["--disable-extensions"],
+            args: ["--lang=de", "--window-size=800,600"]
+          })).pipe(Effect.flip, Effect.provide(NodeSocket.layerWebSocketConstructor))
+          assert.strictEqual(switchesOnly.reason._tag, "ExecutableNotFound")
+        }))
+    }
+
     it.effect("states a fine pointer with hover when headless, before the caller's arguments, and not when headed", () =>
       Effect.sync(() => {
         const [pointer] = ChromiumLauncher.headlessPointerArgs

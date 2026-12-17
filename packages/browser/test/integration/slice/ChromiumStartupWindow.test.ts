@@ -1,7 +1,8 @@
 /**
  * Chromium's startup window, as `Chromium.LaunchOptions`' `startupWindow` sets it: a launch starts with no page by
  * default, and with its first tab in the default context when the option is `true`. A launch that asks for the
- * window and passes the switch that removes it is refused before the browser starts.
+ * window and passes the switch that removes it, or asks for no window while naming a page among its arguments, is
+ * refused before the browser starts.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
@@ -45,6 +46,21 @@ describe("Chromium's startup window", () => {
         assert(Browser.isBrowserError(error), String(error))
         assert.strictEqual(error.reason._tag, "InvalidInput")
         assert.deepInclude(error.reason, { input: "args" })
+      }).pipe(Effect.scoped),
+    timeout
+  )
+
+  it.live(
+    "refuses a page among args when startupWindow is false, before the browser starts",
+    () =>
+      Effect.gen(function*() {
+        const error = yield* Layer.build(launch({ args: ["https://example.com/"] })).pipe(
+          Effect.flip
+        )
+        assert(Browser.isBrowserError(error), String(error))
+        assert(error.reason._tag === "InvalidInput")
+        assert.strictEqual(error.reason.input, "args")
+        assert.include(error.reason.hint, "startupWindow: true")
       }).pipe(Effect.scoped),
     timeout
   )
