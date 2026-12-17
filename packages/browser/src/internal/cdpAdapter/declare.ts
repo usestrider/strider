@@ -550,35 +550,44 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
  * browser hasn't yet taken in, keeps the loaders its commit carried, and the answer doesn't tell. The browser says it
  * took a document in with `Network.policyUpdated`, ordered with the reply on the session: one after the reply means
  * a document may have gone without, so the target gets the same command again, until a pass sees none.
+ *
+ * Skips the renderer round trip only when the latest desired state is disabled (`Fetch.disable`). When a newer
+ * `Fetch.enable` has superseded this write and `Network.policyUpdated` arrived after its reply, returns `false` so
+ * the caller re-syncs against the newer write instead of resending stale patterns.
  */
 const interceptorInstalled = Effect.fnUntraced(function*(
   state: State,
   target: TargetEntry,
   enable: ReturnType<typeof Fetch.enable>,
-  superseded: () => boolean
+  superseded: () => boolean,
+  disabled: () => boolean
 ) {
   const held = () =>
     dialogOpen(state, target) ||
     [...state.navigations.values()].some((navigation) => !navigation.sameDocument && navigation.frame.owner === target)
   while (true) {
     const { received } = yield* target.session.sendSequenced(enable)
-    if (held() || superseded()) return
+    if (held() || disabled()) return true
     const answered = yield* Effect.raceFirst(
       target.session.sendSequenced(Runtime.evaluate({ expression: "0" })).pipe(Effect.as(true)),
       state.buffer.waitFor(() => held() || undefined).pipe(Effect.as(false))
     )
     // Every event received before the answer has been folded by the time it returns
-    if (!answered || (target.policyUpdated ?? -1) <= received || superseded()) return
+    if (!answered || (target.policyUpdated ?? -1) <= received || disabled()) return true
+    if (superseded()) return false
   }
 })
 
 /**
- * Per-target state for `Fetch.enable`/`Fetch.disable` writes. `target.intercepts` and `inFlight` are updated before
- * sending so an overlapping write with a different key does not match a stale key or block behind an earlier reply,
- * while a concurrent caller asking for the same key waits for the in-flight write to settle and retries if it failed.
+ * Per-target state for `Fetch.enable`/`Fetch.disable` writes. `target.intercepts`, `desired`, and `inFlight` are
+ * updated before sending so an overlapping write with a different key does not match a stale key or block behind an
+ * earlier reply, while a concurrent caller asking for the same key waits for the in-flight write to settle and retries
+ * if it failed. `desired` records whether the latest write wants interception enabled or disabled, so a superseded
+ * `Fetch.enable` only skips its renderer round trip when the target is being disabled.
  */
 interface InterceptWriteState {
   latest: number
+  desired: "enabled" | undefined
   fetch: "enabled" | "unknown" | undefined
   inFlight: {
     readonly write: number
@@ -614,7 +623,7 @@ const writeIntercepts = Effect.fnUntraced(function*(
 ) {
   let tracking = interceptWrites.get(target)
   if (tracking === undefined) {
-    tracking = { latest: 0, fetch: undefined, inFlight: undefined }
+    tracking = { latest: 0, desired: undefined, fetch: undefined, inFlight: undefined }
     interceptWrites.set(target, tracking)
   }
   while (true) {
@@ -695,7 +704,7 @@ const writeIntercepts = Effect.fnUntraced(function*(
       )
     }
     const send = <A, E, R>(
-      command: (superseded: () => boolean) => Effect.Effect<A, E, R>,
+      command: (superseded: () => boolean, disabled: () => boolean) => Effect.Effect<A, E, R>,
       settled: "enabled" | undefined
     ) =>
       Effect.uninterruptibleMask((restore) => {
@@ -703,9 +712,10 @@ const writeIntercepts = Effect.fnUntraced(function*(
         const done = Deferred.makeUnsafe<void>()
         const flight = { write, key, done }
         tracking.inFlight = flight
+        tracking.desired = settled
         tracking.fetch = "unknown"
         target.intercepts = key
-        return tracked(restore(command(() => tracking.latest !== write))).pipe(
+        return tracked(restore(command(() => tracking.latest !== write, () => tracking.desired === undefined))).pipe(
           Effect.onExit((exit) =>
             Effect.sync(() => {
               if (tracking.inFlight === flight) tracking.inFlight = undefined
@@ -725,11 +735,12 @@ const writeIntercepts = Effect.fnUntraced(function*(
     if (patterns.length === 0 && !worker) {
       if (tracking.fetch === undefined) {
         tracking.latest++
+        tracking.desired = undefined
         tracking.inFlight = undefined
         target.intercepts = key
         return
       }
-      yield* send(() => Fetch.disable().pipe(on), undefined)
+      yield* send(() => Fetch.disable().pipe(on, Effect.as(true)), undefined)
       return
     }
     const enable = Fetch.enable({
@@ -739,13 +750,15 @@ const writeIntercepts = Effect.fnUntraced(function*(
     const alreadyEnabled = tracking.fetch === "enabled"
     // A crashed out-of-process frame has no renderer to answer `Runtime.evaluate` and no live document to catch up,
     // so `Fetch.enable` goes directly to the browser process.
-    yield* send(
-      (superseded) =>
-        live && !worker && !alreadyEnabled && !rendererGone(target)
-          ? interceptorInstalled(state, target, enable, superseded)
-          : enable.pipe(on),
-      "enabled"
-    )
+    if (
+      !(yield* send(
+        (superseded, disabled) =>
+          live && !worker && !alreadyEnabled && !rendererGone(target)
+            ? interceptorInstalled(state, target, enable, superseded, disabled)
+            : enable.pipe(on, Effect.as(true)),
+        "enabled"
+      ))
+    ) continue
     return
   }
 })
