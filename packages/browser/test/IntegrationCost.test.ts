@@ -9,6 +9,7 @@ import {
   emptyReport,
   imports,
   type Listed,
+  main,
   marker,
   measure,
   measureCommand,
@@ -634,6 +635,23 @@ describe("integration cost", () => {
             /expected a positive integer/
           )
         }
+      } finally {
+        rmSync(out, { recursive: true, force: true })
+      }
+    })
+
+    it.each([
+      { kind: "missing", values: [] },
+      { kind: "empty", values: [""] }
+    ])("rejects --runs when its value is $kind", ({ values }) => {
+      const out = mkdtempSync(join(tmpdir(), "integration-cost-cli-"))
+      try {
+        const file = join(out, "plan.json")
+        writeFileSync(file, JSON.stringify({ ...plan, targets: [] }))
+        assert.throws(
+          () => main(["measure", "--plan", file, "--job", "firefox", "--out", out, "--runs", ...values]),
+          /positive integer/
+        )
       } finally {
         rmSync(out, { recursive: true, force: true })
       }
