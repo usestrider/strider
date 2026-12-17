@@ -154,6 +154,12 @@ describe("ConsolePreview.remote", () => {
     assert.strictEqual(ConsolePreview.remote({ type: "object", subtype: "error", description }, "v8"), "Error: boom")
   })
 
+  it("removes a frame whose method name contains a newline", () => {
+    // Chromium 155's console argument when the computed method ["first\nsecond"] logs new Error("boom").
+    const description = "Error: boom\n    at first\nsecond (a.js:1:54)\n    at a.js:1:103"
+    assert.strictEqual(ConsolePreview.remote({ type: "object", subtype: "error", description }, "v8"), "Error: boom")
+  })
+
   it("keeps a message line ending in a comma and an anonymous marker", () => {
     // Chromium 155's console argument for new Error("boom\n    at detail, <anonymous>").
     const message = "Error: boom\n    at detail, <anonymous>"
