@@ -136,6 +136,20 @@ describe("ConsolePreview.remote", () => {
     )
   })
 
+  it("removes a WebAssembly frame between JavaScript frames", () => {
+    // Chromium 155, when a Wasm export calls a JavaScript import that logs an Error.
+    const description =
+      "Error: boom\n    at f (a.js:1:210)\n    at wasm://wasm/3f3ee306:wasm-function[1]:0x27\n    at a.js:1:241"
+    assert.strictEqual(ConsolePreview.remote({ type: "object", subtype: "error", description }, "v8"), "Error: boom")
+  })
+
+  it("keeps a message line ending in a comma and an anonymous marker", () => {
+    // Chromium 155's console argument for new Error("boom\n    at detail, <anonymous>").
+    const message = "Error: boom\n    at detail, <anonymous>"
+    const description = `${message}\n    at detail, <anonymous>\n    at <anonymous>:1:13`
+    assert.strictEqual(ConsolePreview.remote({ type: "object", subtype: "error", description }, "v8"), message)
+  })
+
   it("loses a nested message line that starts with at when Chromium cuts the preview inside it", () => {
     // Chromium's property preview for [new Error("boom\n    at " + "x".repeat(200))]. A line cut short with `…` reads
     // the same whether it began a frame or the message, and V8 sends nothing else, so it is removed as a frame.
@@ -153,6 +167,25 @@ describe("ConsolePreview.remote", () => {
       }, "v8"),
       "[Error: boom]"
     )
+  })
+
+  // Read the first property's value as sent by Chromium 155 for a logged array containing an Error.
+  const arrayWithError = (value: string) =>
+    ConsolePreview.remote({
+      type: "object",
+      subtype: "array",
+      description: "Array(1)",
+      preview: { type: "object", properties: [{ name: "0", type: "object", subtype: "error", value }] }
+    }, "v8")
+
+  it("removes a complete frame before the shortened indentation of the next frame", () => {
+    const message = `Error: ${"x".repeat(68)}`
+    assert.strictEqual(arrayWithError(`${message}\n    at f (a.js:1:28)\n  …`), `[${message}]`)
+  })
+
+  it("keeps one copy of the message when Chromium shortens its repeated lines", () => {
+    const message = `Error: boom\n    at message text\n${"y".repeat(25)}`
+    assert.strictEqual(arrayWithError(`${message}\n    at message text\n${"y".repeat(21)}…`), `[${message}]`)
   })
 
   it("removes a frame V8 cut short in a nested description only when it has begun one", () => {
