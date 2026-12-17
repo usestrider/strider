@@ -235,6 +235,10 @@ request that redirects or fails leaves it out too. Request bodies come as text. 
 since WebKit reports neither; a `Script` cause's stack starts with the native function the script called, such as
 `fetch`. The capability `requests.cause` is `partial` here.
 
+**[Routes](/docs/events/routes) never see CORS preflights.** Stock WebKit never pauses an `OPTIONS` preflight at either
+the request or response phase: fulfilling a preflighted cross-origin request sends no preflight, while continuing it
+sends `OPTIONS` straight to the server unrouted.
+
 **No HTTP authentication.** There's no [`auth` route](/docs/events/routes#http-authentication), and a navigation to
 a page that asks for credentials never commits, so it times out, where Firefox gives the page the server's `401`
 page, and Chromium fails the navigation unless the context sets `cancelChallenges: true`.

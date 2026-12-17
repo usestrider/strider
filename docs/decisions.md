@@ -587,11 +587,12 @@ selected element's own checked state first, preserving ARIA checkable labels eve
 a conflicting state. Only when the label has no checked state of its own do the before and after reads use the
 browser's native label association. Pointer targeting, actionability, and
 positions still belong to the selected label, so native activation decides whether the control changes; a prevented
-activation yields `StateUnchanged`. Public `isChecked` and checked expectations keep reading the selected element.
+activation yields `StateUnchanged`. Public `isChecked` and checked expectations read the same way: the selected
+element's own checked state, or else the control a label stands for, as every state read does.
 Rejected: always preferring the associated control, which changes existing ARIA label behavior; refusing labels,
 which prevents normal label activation; redirecting the pointer to the control, which
-changes the requested target and coordinates; and teaching all checked reads to follow labels, which changes the
-meaning of read and expectation APIs beyond these actions.
+changes the requested target and coordinates; and keeping checked reads on the selected element, which made a
+label's checked state readable through check but not through isChecked.
 
 ## Agents
 
@@ -1327,7 +1328,15 @@ checked-state lookup. When input is needed, Enabled applies to both the selected
 checked-state source, resolved on every readiness pass including under the input permit. This uses the existing
 native, fieldset and ARIA predicate and honors the explicit enabled-check override. Reject checking only the
 pointer target: a label can receive trusted input while its disabled control cannot change state.
-Public isChecked and checked expectations continue to read only the selected element.
+
+Every other state read and form action follows one rule for which element it evaluates: a field, a link, a button,
+an ARIA button, checkbox or radio, or editable content stands for itself, and anything else inside a label stands for
+the label's control. Enabled, editable, checked and value reads, their expectations, the Enabled and Editable
+checks, fill, clear, selectOption, setInputFiles and selectText all use it; Enabled also climbs to an enclosing
+button, and a label that is itself an ARIA checkable keeps its own checked state. Visibility, the pointer target and
+the hit test stay on the selected element. A label has no enabled, checked or value state of its own, so reading
+its control's hides nothing, and one rule for every member means a caller never learns which ones follow a label;
+Playwright retargets labels the same way.
 
 Association follows only DOM parents, without crossing a shadow root. It uses the label's control, never the
 ancestor label's own ARIA state. A selected element inside a shadow root cannot borrow an outside label.
@@ -1349,7 +1358,8 @@ Slot-added controls can be inspected only in open shadow roots. A control inside
 receive input before the action fails with `StateUnchanged`.
 
 Rejected: clicking the associated input directly, which loses the selected target and its relative coordinates;
-following labels for public state reads, which expands an unrelated contract; using a slot-aware path to
+following labels only for some members, which leaves a boundary between members a caller has to learn; refusing
+labels everywhere, which would break selectText and value-list expectations on labels; using a slot-aware path to
 choose the label, which would create associations across shadow roots; replacing
 DOM guards with slot traversal, which can skip DOM ancestors; and copying Playwright's activation
 of links before reporting unchanged state, which sends input to a separate control unnecessarily.
