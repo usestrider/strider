@@ -20,7 +20,10 @@ layer(NodeServices.layer, { excludeTestServices: true })((it) => {
     it.effect(`acknowledges live-page Fetch patterns after ${control}, 40 samples`, () =>
       Effect.gen(function*() {
         const { origin } = yield* site
-        const { transport } = yield* ChromiumLauncher.launch({ executablePath: chromium.executable })
+        const { transport } = yield* ChromiumLauncher.launch({
+          startupWindow: true,
+          executablePath: chromium.executable
+        })
         // Optional full wire evidence, outside the worktree. The fixed sample count bounds this trace.
         const destination = process.env.STRIDER_FETCH_PROBE_TRACE
         const record = (direction: string, message: string) =>
@@ -113,7 +116,10 @@ layer(NodeServices.layer, { excludeTestServices: true })((it) => {
     () =>
       Effect.gen(function*() {
         const { origin } = yield* site
-        const { transport } = yield* ChromiumLauncher.launch({ executablePath: chromium.executable })
+        const { transport } = yield* ChromiumLauncher.launch({
+          startupWindow: true,
+          executablePath: chromium.executable
+        })
         const cdp = yield* CdpConnection.make(transport)
         const { targetId } = yield* Target.createTarget({ url: "about:blank" }).pipe(Protocol.on(cdp.browser))
         const { sessionId } = yield* Target.attachToTarget({ targetId, flatten: true }).pipe(Protocol.on(cdp.browser))

@@ -23,6 +23,7 @@ import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as TimeZone from "../timeZone.ts"
 import * as Shim from "../webSocketShim.ts"
+import * as WorldNames from "../worldNames.ts"
 import * as Cleanup from "./cleanup.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { bidiHeaders, coveringPattern } from "./mapping.ts"
@@ -171,7 +172,9 @@ const reconcileScripts = Effect.fnUntraced(function*(state: State) {
         : `if (${JSON.stringify(entry.declaration.after)}.every((id) => ${ran}.has(id))) { ${body} }`
       const { script } = yield* state.send(Script.addPreloadScript({
         functionDeclaration: `() => { ${gated} }`,
-        ...(entry.declaration.world._tag === "Isolated" ? { sandbox: entry.declaration.world.name } : {}),
+        ...(entry.declaration.world._tag === "Isolated"
+          ? { sandbox: WorldNames.wire(state.worlds, entry.declaration.world.name) }
+          : {}),
         ...scopeParams(state, entry.scope)
       }))
       next.push({ script, declaration: entry.id })
@@ -306,11 +309,10 @@ export const applyKind = (
   scope: Adapter.DeclarationScope
 ): Effect.Effect<void, Protocol.ProtocolError> => {
   const latest = state.registry.all()
-    .filter((entry) =>
+    .findLast((entry) =>
       entry.declaration._tag === "Override" && entry.declaration.override._tag === kind &&
       JSON.stringify(entry.scope) === JSON.stringify(scope)
     )
-    .at(-1)
   const override = latest?.declaration._tag === "Override" ? latest.declaration.override : undefined
   const where = scopeParams(state, scope)
   switch (kind) {

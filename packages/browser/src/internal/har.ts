@@ -5,6 +5,15 @@
  * - **What is recorded.** Each request the target's channel delivers while the recording lives, with the
  *   response its hop got and how the hop ended; as the hop finishes, the body its request sent is read, and its
  *   response's unless `content` is `omit`. A recording keeps every entry: its subscription has no bound.
+ * - **Pages.** One for each navigable a top-level document committed in while the recording lived, whether or
+ *   not the browser reported a request for it (a `data:` document has none), whatever the URL filter, which
+ *   chooses entries; and one for each frame or page an entry names (falling back to the hop's page where the
+ *   browser names no frame, as on a Chromium or WebKit WebSocket handshake). A page starts at its first load or
+ *   request.
+ * - **Order.** A request, a load, a connection or a frame is recorded as the event is published, inside the fold
+ *   (`Events.observe`), so entries, loads and frames are in the order they were published, and an event published
+ *   before stopping or an export, such as a navigation's before `goto` returns, is in the HAR. Nothing published
+ *   after stopping is. Reading a hop's bodies is left to a fiber, which stopping starts for every hop not yet taken.
  * - **Timings** come from the library's clock, so they mean the same on every backend: `send` is 0, `wait`
  *   runs from the request to its response, and `receive` from the response to the hop's end. The phases no
  *   backend reports alike (`blocked`, `dns`, `connect`, `ssl`) are -1.
@@ -15,8 +24,12 @@
  *   textual and its bytes are valid UTF-8, and base64 otherwise. A request's `bodySize` is 0 where it sent no
  *   body and -1 where its body wasn't read. A `Set-Cookie`'s `Max-Age` gives its `expires`, ahead of `Expires`,
  *   and a cookie with no `=` has the name `""`. A response's `bodySize` is its body as sent, content-coded,
- *   without transfer framing, and `_transferSize` the whole response as received: the hop's end's counts, by
+ *   without transfer framing, `_transferSize` the whole response as received, and each `headersSize` its
+ *   header block as sent or received: the hop's end's counts, by
  *   `requestSizes.ts`'s rules, and -1 where the backend has none; `compression` follows from the body's. The creator's version is the package's, generated into `version.ts`.
+ * - **Minimal detail** keeps what a timeline needs: it leaves out headers, cookies, `postData`, timings, pages,
+ *   the server's address and TLS details, and sizes: both `bodySize`s are -1, and neither `_transferSize` nor
+ *   `compression` is written. A body's `content.size` stays.
  * - **Files.** With `content: "attach"`, a body that isn't embedded, and a WebSocket's frames, one message a line
  *   of a `.jsonl` file, are files an entry names by `_file`: in the zip beside `har.har`, or in `resourcesDir`,
  *   named relative to the HAR's directory, `/`-separated.
@@ -32,25 +45,28 @@ import * as FiberSet from "effect/FiberSet"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Scope from "effect/Scope"
-import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Types from "effect/Types"
 import type * as Deadline from "../Deadline.ts"
 import type * as Diagnostics from "../Diagnostics.ts"
 import type * as Har from "../Har.ts"
+import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import type * as NetworkConnection from "../NetworkConnection.ts"
 import * as NetworkRequest from "../NetworkRequest.ts"
 import * as NetworkResponse from "../NetworkResponse.ts"
 import * as Reason from "../Reason.ts"
+import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Events from "./events.ts"
 import type * as Handles from "./handles.ts"
 import type * as HarLog from "./harLog.ts"
+import * as HeaderFields from "./headerFields.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Recordings from "./recordings.ts"
 import type * as Runtime from "./runtime.ts"
+import * as SentHeaders from "./sentHeaders.ts"
 import * as Version from "./version.ts"
 import * as WebSocketObservations from "./webSocketObservations.ts"
 
@@ -70,11 +86,21 @@ export interface Recorded {
   readonly done: Deferred.Deferred<void>
 }
 
+/** A document a page's top-level navigable committed while the recording lived, which its HAR writes a page for. */
+export interface Load {
+  readonly navigable: Target.NavigableId
+  readonly document: Target.DocumentId
+  /** When the recording saw it commit. */
+  readonly at: MonotonicInstant.MonotonicInstant
+}
+
 /** What a recording asks for. */
 export interface Settings {
   readonly content: "embed" | "attach" | "omit"
   /** Whether requests' bodies are read, which only an export that can include them needs. */
   readonly requestBodies: boolean
+  /** Requests whose response bodies aren't read, by resource type, such as a trace's scripts. */
+  readonly skipResponses?: ReadonlyArray<NetworkRequest.ResourceType> | undefined
   readonly matches: (url: string) => boolean
   /** Whose WebSocket frames are recorded, the browser's or the page script's, or none. */
   readonly webSocketFrames: NetworkConnection.ObservedBy | undefined
@@ -85,6 +111,8 @@ export interface Settings {
 export interface Recorder {
   readonly clock: Recordings.Clock
   readonly entries: ReadonlyArray<Recorded>
+  /** The top-level document loads it saw, whether or not the browser reported a request for them. */
+  readonly loads: ReadonlyArray<Load>
   readonly count: SubscriptionRef.SubscriptionRef<number>
   /** Waits, within the deadline in force, for the hops still in flight and their bodies. */
   readonly settle: Effect.Effect<void>
@@ -98,7 +126,8 @@ export const collect = (
   found: ReturnType<typeof Handles.target>,
   bodies: ReadonlyArray<"request" | "response">,
   limit: ByteSize.ByteSize,
-  id: Diagnostics.OperationId
+  id: Diagnostics.OperationId,
+  skipResponses?: ReadonlyArray<NetworkRequest.ResourceType> | undefined
 ): Effect.Effect<void, Reason.BackendFailure | Reason.Unsupported | Deadline.Timeout, Scope.Scope> => {
   const scope: Adapter.DeclarationScope = found._tag === "Page"
     ? { _tag: "Page", page: (found.behind.entry as Model.PageEntry).id }
@@ -106,7 +135,8 @@ export const collect = (
   return runtime.model.adapter.declare(scope, {
     _tag: "BodyCollection",
     bodies,
-    maxBytes: ByteSize.toNumberUnsafe(limit)
+    maxBytes: ByteSize.toNumberUnsafe(limit),
+    ...(skipResponses === undefined || skipResponses.length === 0 ? {} : { skipResponses })
   })
     .pipe(
       Effect.asVoid,
@@ -129,6 +159,16 @@ export const collect = (
 const hasBody = (status: number) =>
   !(status >= 300 && status < 400) && status !== 204 && status !== 205 && status !== 101
 
+/**
+ * The page a recorded hop's entry belongs to: its frame where the browser names one, else the page the model folded
+ * the hop under, as a Chromium or WebKit WebSocket handshake's, whose frame is unknown.
+ */
+const pageOf = (recorded: Recorded): Option.Option<Target.NavigableId> =>
+  Option.orElse(
+    NetworkRequest.frame(recorded.request),
+    () => Option.map(Option.flatMap(recorded.hop, (hop) => hop.page), (page) => page.id)
+  )
+
 /** A WebSocket's URL with the scheme its handshake request would have, so either form compares equal. */
 const socketUrl = (url: string): string => url.replace(/^ws(s?):/, "http$1:")
 
@@ -142,6 +182,7 @@ export const start = (
   Effect.gen(function*() {
     const own = yield* Scope.fork(scope)
     const entries: Array<Recorded> = []
+    const loads: Array<Load> = []
     const count = yield* SubscriptionRef.make(0)
     const hops = yield* FiberSet.make<void>().pipe(Scope.provide(own))
     let stopped = false
@@ -154,92 +195,186 @@ export const start = (
       recorded.end = Option.some(end)
       // A body the browser didn't keep is left out, as a response's is
       if (settings.requestBodies) {
-        recorded.requestBody = yield* runtime.model.adapter.requestBody(recorded.request.hop).pipe(Effect.option)
+        // A body a route sent is its own: the browser gives back the one the page made
+        const given = Option.flatMap((yield* hop.state.get).continued, (continued) => continued.body)
+        recorded.requestBody = Option.isSome(given)
+          ? Option.some(Option.filter(given, (body) => body.length > 0))
+          : yield* runtime.model.adapter.requestBody(recorded.request.hop).pipe(Effect.option)
       }
       const response = (yield* hop.state.get).response
       if (
         settings.content !== "omit" && end._tag === "Finished" && Option.isSome(response) &&
-        hasBody(response.value.status)
+        hasBody(response.value.status) && settings.skipResponses?.includes(recorded.request.resourceType) !== true
       ) {
         recorded.body = yield* runtime.model.adapter.responseBody(recorded.request.hop).pipe(
           Effect.option
         )
       }
     })
-    const queue = yield* Events.recorded(
-      target.events.request,
-      (entry) => settings.matches(entry.value.url)
-    ).pipe(Scope.provide(own))
-    yield* Effect.gen(function*() {
-      while (true) {
-        const entry = yield* Queue.take(queue)
-        if (stopped) continue
-        const recorded: Recorded = {
-          request: entry.value,
-          hop: runtime.model.hop(entry.value.hop),
-          end: Option.none(),
-          body: Option.none(),
-          requestBody: Option.none(),
-          frames: [],
-          observedBy: Option.none(),
-          done: Deferred.makeUnsafe<void>()
-        }
-        entries.push(recorded)
-        // Followed before it is counted, so a wait woken by the count finds it in flight
-        yield* FiberSet.run(hops, follow(recorded))
-        yield* SubscriptionRef.set(count, entries.length)
+    // The entries recorded but not yet followed, and how many have been
+    const unfollowed = yield* Queue.unbounded<Recorded>()
+    let followed = 0
+    // Followed before it is counted, so a wait woken by the count finds it in flight
+    const begin = Effect.fnUntraced(function*(recorded: Recorded) {
+      yield* FiberSet.run(hops, follow(recorded))
+      followed++
+      yield* SubscriptionRef.set(count, followed)
+    })
+    interface Observed {
+      readonly connection: Model.ConnectionEntry
+      readonly url: string
+      readonly frames: Array<NetworkConnection.Frame>
+      readonly release: () => void
+      handshake: Recorded | undefined
+      ambiguous: boolean
+    }
+    const handshakes: Array<Recorded> = []
+    const observed: Array<Observed> = []
+    // A handshake is the connection's when the browser named its hop directly, or when it has its URL and came from
+    // its page, and its frame where both know it: Chromium's and WebKit's handshakes in a page's own process name no
+    // frame
+    const matches = (item: Observed, each: Recorded): boolean => {
+      // The browser's own connection names its handshake
+      if (item.connection.handshake !== undefined) return each.request.hop === item.connection.handshake
+      if (socketUrl(each.request.url) !== item.url) return false
+      const frame = NetworkRequest.frame(each.request)
+      const sameFrame = item.connection.frame !== undefined && Option.contains(frame, item.connection.frame)
+      if (item.connection.frame !== undefined && Option.isSome(frame) && !sameFrame) return false
+      // A handshake whose hop names no page belongs to the page of its frame, the page's own for a main frame
+      const page = Option.flatMap(each.hop, (hop) => hop.page).pipe(
+        Option.map((page) => page.id),
+        Option.orElse(() => sameFrame ? Option.some(item.connection.page.id) : frame)
+      )
+      return Option.contains(page, item.connection.page.id)
+    }
+    const detach = (item: Observed) => {
+      if (item.handshake !== undefined) {
+        item.handshake.frames.length = 0
+        item.handshake.observedBy = Option.none()
+        item.handshake = undefined
       }
-    }).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
+      item.frames.length = 0
+      item.ambiguous = true
+      item.release()
+    }
+    // Attach frames only when one connection and one handshake match each other uniquely; a second matching
+    // connection or handshake detaches any earlier frames so a HAR never attributes one socket's messages to another
+    const reconcile = () => {
+      for (const item of observed) {
+        if (item.ambiguous) continue
+        const candidates = handshakes.filter((each) => matches(item, each))
+        if (candidates.length === 0) continue
+        if (candidates.length > 1) {
+          detach(item)
+          continue
+        }
+        const handshake = candidates[0]!
+        const claimants = observed.filter((other) => matches(other, handshake))
+        if (claimants.length > 1) {
+          for (const other of claimants) detach(other)
+          continue
+        }
+        if (item.handshake !== handshake) {
+          item.handshake = handshake
+          handshake.observedBy = Option.some(item.connection.observedBy)
+          if (item.frames.length > 0) {
+            for (const frame of item.frames) handshake.frames.push(frame)
+            item.frames.length = 0
+          }
+        }
+      }
+    }
+    // Each subscription below records an event as the fold publishes it, so the entries, the loads and a
+    // handshake's frames are in the order the events were published, and nothing published before stopping or an
+    // export is still on its way to them. Only following a hop takes an effect, which a fiber starts after.
+    yield* Events.observe(target.events.request, (entry) => settings.matches(entry.value.url), (entry) => {
+      if (stopped) return
+      const recorded: Recorded = {
+        request: entry.value,
+        hop: runtime.model.hop(entry.value.hop),
+        end: Option.none(),
+        body: Option.none(),
+        requestBody: Option.none(),
+        frames: [],
+        observedBy: Option.none(),
+        done: Deferred.makeUnsafe<void>()
+      }
+      entries.push(recorded)
+      if (settings.webSocketFrames !== undefined && recorded.request.resourceType === "webSocket") {
+        handshakes.push(recorded)
+        reconcile()
+      }
+      Queue.offerUnsafe(unfollowed, recorded)
+    }).pipe(Scope.provide(own))
+    // A load has a page whatever its URL, as the filter chooses entries, not pages; a frame's load has none
+    yield* Events.observe(
+      target.events.navigation,
+      (entry) => entry.value.frame === entry.value.page && entry.value.outcome._tag === "Committed",
+      (entry) => {
+        if (stopped || entry.value.outcome._tag !== "Committed") return
+        loads.push({ navigable: entry.value.page, document: entry.value.outcome.document, at: entry.at })
+      }
+    ).pipe(Scope.provide(own))
+    // A hop taken off the queue is followed and counted whole, so stopping finds it either queued or followed
+    yield* Effect.forever(
+      Effect.uninterruptibleMask((restore) => Effect.flatMap(restore(Queue.take(unfollowed)), begin))
+    ).pipe(Operation.detached, Effect.forkIn(own))
     if (settings.webSocketFrames !== undefined) {
+      // The frames subscriptions are made as connections are published, so they end with the recording
+      const removals = new Set<() => void>()
+      yield* Scope.addFinalizer(own, Effect.sync(() => removals.forEach((remove) => remove())))
       // One source only, so where both report a socket its frames are recorded once
-      const connections = yield* Events.recorded(
+      yield* Events.observe(
         target.events.connection,
         (entry) =>
           entry.value.kind === "webSocket" && entry.value.observedBy === settings.webSocketFrames &&
-          (WebSocketObservations.isLost(entry.value) || settings.matches(entry.value.url))
-      ).pipe(Scope.provide(own))
-      // Each handshake takes one connection's frames
-      const claimed = new Set<Recorded>()
-      // A handshake is the connection's when it has its URL and came from its page, and its frame where that is known
-      const unclaimed = (connection: Model.ConnectionEntry, url: string) =>
-        entries.find((each) => {
-          if (claimed.has(each) || each.request.resourceType !== "webSocket" || socketUrl(each.request.url) !== url) {
-            return false
+          (WebSocketObservations.isLost(entry.value) || settings.matches(entry.value.url) ||
+            settings.matches(socketUrl(entry.value.url))),
+        (entry) => {
+          const connection = entry.value
+          if (stopped || WebSocketObservations.isLost(connection)) return
+          // A page script reports its socket as it is created, before the browser reports the handshake's request
+          let remove: (() => void) | undefined
+          let released = false
+          const release = () => {
+            if (released) return
+            released = true
+            const stop = remove
+            remove = undefined
+            removals.delete(release)
+            stop?.()
           }
-          const frame = NetworkRequest.frame(each.request)
-          if (connection.frame !== undefined && !Option.contains(frame, connection.frame)) return false
-          // A handshake whose hop names no page belongs to the page of its frame, the page's own for a main frame
-          const page = Option.flatMap(each.hop, (hop) => hop.page).pipe(
-            Option.map((page) => page.id),
-            Option.orElse(() => connection.frame === undefined ? frame : Option.some(connection.page.id))
-          )
-          return Option.contains(page, connection.page.id)
-        })
-      const attach = Effect.fnUntraced(function*(connection: Model.ConnectionEntry) {
-        const frames = yield* Events.recorded(connection.frames, () => true).pipe(Scope.provide(own))
-        // A page script reports its socket as it is created, before the browser reports the handshake's request
-        const url = socketUrl(connection.url)
-        const handshake = unclaimed(connection, url) ?? (yield* SubscriptionRef.changes(count).pipe(
-          Stream.map(() => unclaimed(connection, url)),
-          Stream.filter((each): each is Recorded => each !== undefined),
-          Stream.runHead,
-          Effect.map(Option.getOrUndefined)
-        ))
-        if (handshake === undefined) return
-        claimed.add(handshake)
-        handshake.observedBy = Option.some(connection.observedBy)
-        while (true) handshake.frames.push((yield* Queue.take(frames)).value)
-      })
-      yield* Effect.gen(function*() {
-        while (true) {
-          const connection = (yield* Queue.take(connections)).value
-          yield* attach(connection).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
+          const item: Observed = {
+            connection,
+            url: socketUrl(connection.url),
+            frames: [],
+            release,
+            handshake: undefined,
+            ambiguous: false
+          }
+          observed.push(item)
+          reconcile()
+          if (!item.ambiguous) {
+            remove = Events.observeUnsafe(connection.frames, () => true, (frame) => {
+              if (stopped || item.ambiguous) return
+              if (item.handshake !== undefined) item.handshake.frames.push(frame.value)
+              else item.frames.push(frame.value)
+            })
+            removals.add(release)
+          }
         }
-      }).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
+      ).pipe(Scope.provide(own))
     }
+    // Every hop recorded has been taken off the queue to be followed, or is taken here
+    const followAll = Effect.flatMap(Queue.clear(unfollowed), (rest) => Effect.forEach(rest, begin, { discard: true }))
+      .pipe(Effect.uninterruptible)
     const settle = Effect.gen(function*() {
       const { at } = yield* Operation.budget
-      yield* FiberSet.awaitEmpty(hops).pipe(BrowserClock.until(at), Effect.asVoid)
+      const all = [...entries]
+      yield* Effect.forEach(all, (recorded) => Deferred.await(recorded.done), { discard: true }).pipe(
+        BrowserClock.until(at),
+        Effect.asVoid
+      )
     })
     // A hop that ended has its body read at once; an export waits for that, never for a hop in flight
     const flush = Effect.gen(function*() {
@@ -250,16 +385,17 @@ export const start = (
         Effect.asVoid
       )
     })
-    // Stopping waits for the hops in flight only when asked, and records nothing new meanwhile
+    // Stopping records nothing published after it, follows every hop recorded before it, and waits for those in
+    // flight only when asked
     yield* Scope.addFinalizer(
       own,
       Effect.suspend(() => {
         stopped = true
-        return settings.inFlightAtStop === "wait" ? settle : Effect.void
+        return Effect.andThen(followAll, settings.inFlightAtStop === "wait" ? settle : Effect.void)
       })
     )
     return {
-      recorder: { clock: Recordings.anchor(), entries, count, settle, flush },
+      recorder: { clock: Recordings.anchor(), entries, loads, count, settle, flush },
       stop: Scope.close(own, Exit.void)
     }
   })
@@ -306,23 +442,24 @@ const nameAndValue = (pair: string): { readonly name: string; readonly value: st
   return at < 0 ? { name: "", value: pair } : { name: pair.slice(0, at), value: pair.slice(at + 1) }
 }
 
-/** Headers as HAR lists them, a repeated one once per value, with secrets redacted. */
+/** Header fields as HAR lists them, in order, names lower case, a repeated one once per value, secrets redacted. */
 const headersOf = (
-  headers: Readonly<Record<string, string | undefined>>,
+  fields: ReadonlyArray<HeaderFields.Field>,
   writing: Writing
 ): Array<typeof HarLog.NameValue.Type> =>
-  Object.entries(headers).flatMap(([name, joined]) =>
-    (joined ?? "").split("\n").map((value) => ({
-      name,
-      value: isAuthorization(name) && !writing.include.has("authorizationHeaders")
+  fields.map(({ name, value }) => {
+    const lower = name.toLowerCase()
+    return {
+      name: lower,
+      value: isAuthorization(lower) && !writing.include.has("authorizationHeaders")
         ? redacted
-        : name === "cookie"
+        : lower === "cookie"
         ? value.split(/;\s*/).map((pair) => cookiePair(pair, writing)).join("; ")
-        : name === "set-cookie"
+        : lower === "set-cookie"
         ? [cookiePair(value.split(";")[0]!, writing), ...value.split(";").slice(1)].join(";")
         : value
-    }))
-  )
+    }
+  })
 
 /** The cookies a request sent, from its `Cookie` header. */
 const requestCookies = (
@@ -345,11 +482,13 @@ const latestDate = 8.64e15
  * milliseconds, and wins over an `Expires`, as RFC 6265 has it; one of 0 or less is the earliest time there is.
  */
 const responseCookies = (
-  headers: Readonly<Record<string, string | undefined>>,
+  fields: ReadonlyArray<HeaderFields.Field>,
   writing: Writing,
   receivedAt: number
 ): Array<typeof HarLog.Cookie.Type> =>
-  (headers["set-cookie"] ?? "").split("\n").filter((line) => line.trim() !== "").map((line) => {
+  fields.filter((field) => field.name.toLowerCase() === "set-cookie" && field.value.trim() !== "").map(({
+    value: line
+  }) => {
     const [pair, ...attributes] = line.split(";").map((part) => part.trim())
     const { name, value } = nameAndValue(pair!)
     const cookie: Types.Mutable<typeof HarLog.Cookie.Type> = {
@@ -487,12 +626,25 @@ export const entryOf = (
   // The headers as the network sent and received them, where the backend reports them apart (CDP's ExtraInfo)
   const sent = Option.flatMap(received_, (state) => state.sent)
   const received = Option.flatMap(received_, (state) => state.received)
-  const requestHeaders = Option.getOrElse(sent, () => request.headers) as Readonly<Record<string, string>>
-  const responseHeaders: Readonly<Record<string, string | undefined>> = Option.match(response, {
-    onNone: () => ({}),
-    onSome: (response) => Option.getOrElse(received, () => response.headers) as Readonly<Record<string, string>>
+  const requestFields = Option.isSome(recorded.hop) && Option.isSome(received_)
+    ? SentHeaders.of(recorded.hop.value, received_.value)
+    : Option.getOrElse(sent, () => request.headerFields)
+  // The URL and method as sent, which a route's changes can make other than the page's
+  const continued = Option.flatMap(received_, (state) => state.continued)
+  const url = Option.match(continued, { onNone: () => request.url, onSome: (continued) => continued.url })
+  const method = Option.match(continued, { onNone: () => request.method, onSome: (continued) => continued.method })
+  const responseFields = Option.match(response, {
+    onNone: () => [],
+    onSome: (response) => Option.getOrElse(received, () => response.headerFields)
   })
+  const requestHeaders = HeaderFields.headersOf(requestFields) as Readonly<Record<string, string>>
+  const responseHeaders: Readonly<Record<string, string | undefined>> = HeaderFields.headersOf(responseFields)
   const finished = Option.flatMap(end, (end) => end._tag === "Finished" ? Option.some(end) : Option.none())
+  // A failed hop keeps the header blocks counted before it failed, but no body or transfer total
+  const headerBytes = Option.flatMap(
+    end,
+    (end) => end._tag === "Finished" || end._tag === "Failed" ? Option.some(end) : Option.none()
+  )
   const bodyBytes = Option.flatMap(finished, (end) => end.bodyBytes)
   const endedAt = Option.flatMap(end, (end) => end._tag === "Forgotten" ? Option.none() : Option.some(end.at))
   const wait = Option.match(response, {
@@ -533,7 +685,10 @@ export const entryOf = (
     mimeType
   }
   // HAR's `compression` is the bytes decoding saved, known where the body and its transferred size both are
-  if (Option.isSome(recorded.body) && Option.isSome(bodyBytes) && recorded.body.value.length >= bodyBytes.value) {
+  if (
+    !minimal && Option.isSome(recorded.body) && Option.isSome(bodyBytes) &&
+    recorded.body.value.length >= bodyBytes.value
+  ) {
     content.compression = recorded.body.value.length - bodyBytes.value
   }
   let file = Option.none<{ path: string; content: Uint8Array }>()
@@ -580,20 +735,22 @@ export const entryOf = (
     })
   }
   const entry: HarLog.Entry = {
-    ...Option.match(frame, { onNone: () => ({}), onSome: (frame) => ({ pageref: frame }) }),
+    ...Option.match(pageOf(recorded), { onNone: () => ({}), onSome: (page) => ({ pageref: page }) }),
     startedDateTime: Recordings.wallTime(clock, request.at),
     time,
     request: {
-      method: request.method,
-      url: urlOf(request.url, writing),
+      method,
+      url: urlOf(url, writing),
       httpVersion,
       cookies: minimal ? [] : requestCookies(requestHeaders, writing),
-      headers: minimal ? [] : headersOf(requestHeaders, writing),
-      queryString: queryOf(request.url),
+      headers: minimal ? [] : headersOf(requestFields, writing),
+      queryString: queryOf(url),
       ...(Option.isSome(sentBody) ? { postData: sentBody.value.postData } : {}),
-      headersSize: -1,
-      // 0 for a request that sent no body, and -1 where its body wasn't read
-      bodySize: Option.match(recorded.requestBody, {
+      headersSize: minimal
+        ? -1
+        : Option.getOrElse(Option.flatMap(headerBytes, (end) => end.requestHeadersBytes), () => -1),
+      // 0 for a request that sent no body, and -1 where its body wasn't read or the HAR is minimal
+      bodySize: minimal ? -1 : Option.match(recorded.requestBody, {
         onNone: () => -1,
         onSome: (body) => Option.match(body, { onNone: () => 0, onSome: (body) => body.length })
       })
@@ -603,19 +760,23 @@ export const entryOf = (
       statusText: Option.match(response, { onNone: () => "", onSome: (response) => response.statusText }),
       httpVersion,
       cookies: minimal ? [] : responseCookies(
-        responseHeaders,
+        responseFields,
         writing,
         clock.wall + ((Option.isSome(response) ? response.value.at : request.at) - clock.monotonic) / 1e6
       ),
-      headers: minimal ? [] : headersOf(responseHeaders, writing),
+      headers: minimal ? [] : headersOf(responseFields, writing),
       content,
       redirectURL: status >= 300 && status < 400 ? (responseHeaders.location ?? "") : "",
-      headersSize: -1,
-      bodySize: Option.getOrElse(bodyBytes, () => -1),
-      _transferSize: Option.getOrElse(
-        Option.flatMap(finished, (end) => end.transferBytes),
-        () => -1
-      ),
+      headersSize: minimal
+        ? -1
+        : Option.getOrElse(Option.flatMap(headerBytes, (end) => end.responseHeadersBytes), () => -1),
+      bodySize: minimal ? -1 : Option.getOrElse(bodyBytes, () => -1),
+      ...(minimal ? {} : {
+        _transferSize: Option.getOrElse(
+          Option.flatMap(finished, (end) => end.transferBytes),
+          () => -1
+        )
+      }),
       ...(Option.isSome(end) && end.value._tag === "Failed" ? { _failureText: end.value.error } : {})
     },
     cache: {},
@@ -644,9 +805,13 @@ export const entryOf = (
   }
 }
 
-/** A HAR 1.2 log of entries, and the body files they name, its creator Strider at the package's version. */
+/**
+ * A HAR 1.2 log of entries, and the body files they name, its creator Strider at the package's version. It has a
+ * page for each navigable a load or an entry names, starting at the first of either.
+ */
 export const logOf = (
   entries: ReadonlyArray<Recorded>,
+  loads: ReadonlyArray<Load>,
   clock: Recordings.Clock,
   writing: Writing,
   browser: { readonly name: string; readonly version: string }
@@ -657,21 +822,29 @@ export const logOf = (
     files.push(...named)
     return entry
   })
-  const pages = [...new Set(entries.flatMap((recorded) => Option.toArray(NetworkRequest.frame(recorded.request))))]
+  // Each page starts at its navigable's first load or first request, whichever came first
+  const started = new Map<Target.NavigableId, MonotonicInstant.MonotonicInstant>()
+  const see = (id: Target.NavigableId, at: MonotonicInstant.MonotonicInstant) => {
+    const first = started.get(id)
+    if (first === undefined || at < first) started.set(id, at)
+  }
+  for (const load of loads) see(load.navigable, load.at)
+  for (const recorded of entries) {
+    const page = pageOf(recorded)
+    if (Option.isSome(page)) see(page.value, recorded.request.at)
+  }
+  const pages = [...started].sort(([, a], [, b]) => a - b)
   const log: HarLog.Log = {
     log: {
       version: "1.2",
       creator: { name: "Strider", version: Version.version },
       browser,
-      pages: writing.detail === "minimal" ? [] : pages.map((id) => {
-        const first = entries.find((recorded) => Option.contains(NetworkRequest.frame(recorded.request), id))!
-        return {
-          startedDateTime: Recordings.wallTime(clock, first.request.at),
-          id,
-          title: id,
-          pageTimings: {}
-        }
-      }),
+      pages: writing.detail === "minimal" ? [] : pages.map(([id, at]) => ({
+        startedDateTime: Recordings.wallTime(clock, at),
+        id,
+        title: id,
+        pageTimings: {}
+      })),
       entries: written
     }
   }

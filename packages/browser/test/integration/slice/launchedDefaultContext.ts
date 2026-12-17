@@ -7,7 +7,7 @@
  * shows the options for the browser's process: the environment it starts with, and where its temporary profile is.
  */
 import { assert, describe, it, layer } from "@effect/vitest"
-import { Browser, Download, Expect, type Page, Popup, UserContext } from "@usestrider/browser"
+import { Browser, Deadline, Download, Expect, type Page, Popup, UserContext } from "@usestrider/browser"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -116,9 +116,9 @@ const proxy = (proxied: Array<string>, credentials: boolean) =>
 
 const title = (page: Page.Page) => page.evaluateInMainWorld(() => document.title)
 
-/** The title of `url` in `page`, or undefined if it didn't load. */
+/** The title of `url` in `page`, or undefined if it didn't load. A commit can precede the body the title is in. */
 const load = Effect.fnUntraced(function*(page: Page.Page, url: string) {
-  const loaded = yield* page.goto(url).pipe(Effect.exit)
+  const loaded = yield* page.goto(url, { waitUntil: "load" }).pipe(Effect.exit)
   return Exit.isFailure(loaded) ? undefined : yield* title(page)
 })
 
@@ -126,6 +126,7 @@ const load = Effect.fnUntraced(function*(page: Page.Page, url: string) {
 export interface ProcessOptions {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined
   readonly temporaryDirectory?: string | undefined
+  readonly args?: ReadonlyArray<string> | undefined
 }
 
 /**
@@ -149,10 +150,10 @@ export const launchedDefaultContext = (
         : {}),
       ...(sampled.includes("downloads") ? { downloads: { directory: downloads } } : {}),
       ...(sampled.includes("acceptInsecureCerts") ? { acceptInsecureCerts: true } : {}),
-      // Every launched backend takes a proxy; loopback, where the sites listen, stays direct
+      // Every launched backend takes a proxy; the sites listen on 127.0.0.1, which the bypass list keeps direct
       proxy: {
         server: `http://127.0.0.1:${proxyPort}`,
-        bypass: ["bypassed.test"],
+        bypass: ["bypassed.test", "127.0.0.1"],
         ...(sampled.includes("userContexts.proxy.credentials")
           ? { credentials: { username: "proxy", password: Redacted.make("secret") } }
           : {})
@@ -208,7 +209,7 @@ export const launchedDefaultContext = (
             }
           }
           if (yield* supports("popups.opener")) {
-            yield* opened.goto(`${site.origin}/`)
+            yield* opened.goto(`${site.origin}/`, { waitUntil: "load" })
             const popup = yield* Popup.next(opened)
             yield* opened.evaluateInMainWorld((url) => {
               const link = document.createElement("a")
@@ -267,7 +268,16 @@ export const launchedDefaultContext = (
             const before = site.proxied.length
             assert.strictEqual(yield* load(each, "http://proxied.test/"), "proxied")
             assert.include(site.proxied.slice(before), "http://proxied.test/")
-            // A bypassed host and loopback go direct: the first has no address, and the second is the site
+            // A link-local address isn't loopback, so it goes through the proxy too
+            assert.strictEqual(
+              yield* load(each, "http://169.254.3.4/link-local").pipe(Deadline.within("5 seconds")),
+              "proxied"
+            )
+            assert.include(site.proxied.slice(before), "http://169.254.3.4/link-local")
+            // Loopback goes through the proxy unless the bypass list names it
+            assert.strictEqual(yield* load(each, "http://localhost/"), "proxied")
+            assert.include(site.proxied.slice(before), "http://localhost/")
+            // Bypassed hosts go direct: the first has no address, and the second is the site
             assert.isUndefined(yield* load(each, "http://bypassed.test/"))
             assert.strictEqual(yield* load(each, `${site.origin}/`), "hello")
           }
@@ -337,6 +347,49 @@ export const launchedDefaultContext = (
           assert.deepStrictEqual(fs.readdirSync(temporaryDirectory), [])
         }).pipe(Effect.scoped), timeout)
     })
+
+    it.effect("opens a URL among the launch's arguments as the browser's first tab, and no other", () =>
+      Effect.gen(function*() {
+        const origin = `http://127.0.0.1:${yield* plain}`
+        const context = yield* Layer.build(launch({}, { args: [`${origin}/`] }))
+        const browser = yield* Effect.provide(Browser.Browser, context)
+        const url = `${origin}/`
+        // Every tab the launch opens is listed by the time it's connected, and one of them loads the page
+        const listed = yield* browser.pages.waitFor((pages) =>
+          pages.length > 0
+        )
+        yield* Effect.raceAll(listed.map((page) =>
+          page.url.waitFor((loaded) =>
+            loaded === url
+          )
+        ))
+        assert.deepStrictEqual(yield* Effect.forEach(yield* browser.pages, (page) => page.url), [url])
+      }).pipe(Effect.scoped), timeout)
+
+    it.effect("closes every page of the launch, its startup page included, and opens and drives a new one", () =>
+      Effect.gen(function*() {
+        const origin = `http://127.0.0.1:${yield* plain}`
+        const context = yield* Layer.build(launch({}))
+        yield* Effect.gen(function*() {
+          const browser = yield* Browser.Browser
+          const defaultContext = yield* browser.defaultContext.control
+          yield* defaultContext.pages.waitFor((pages) =>
+            pages.length > 0
+          )
+          // Every page the browser has: the startup page is its only tab, so closing it closes the last one
+          for (const page of yield* defaultContext.pages) {
+            yield* page.close()
+            assert.strictEqual(
+              yield* page.closed.pipe(Effect.map((reason) => reason._tag)),
+              "PageClosed"
+            )
+          }
+          assert.deepStrictEqual(yield* browser.pages, [])
+          const page = yield* Browser.newPage()
+          assert.strictEqual(yield* load(page, `${origin}/`), "hello")
+          assert.strictEqual(yield* page.getByText("hi").readText, "hi")
+        }).pipe(Effect.provide(context))
+      }).pipe(Effect.scoped), timeout)
 
     it.effect("refuses a creation-only option the backend can't set at launch", () =>
       Effect.gen(function*() {

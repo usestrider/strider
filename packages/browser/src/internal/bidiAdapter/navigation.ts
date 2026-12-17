@@ -22,6 +22,7 @@ import { applyCache } from "./declare.ts"
 import { errorPage, errorText, intended, originOf } from "./mapping.ts"
 import {
   type CacheHold,
+  type DocumentEntry,
   type Event,
   navigableById,
   type NavigableEntry,
@@ -35,6 +36,7 @@ import {
   commit,
   endCacheHold,
   endNavigation,
+  regainWindow,
   releaseCacheHold,
   restoreCache,
   settleCache,
@@ -127,8 +129,10 @@ const readiness = (
     // Loaded again after it was complete: `document.open()` replaced its tree (probe 17)
     document.generation++
     document.complete = false
+    document.interactive = false
     state.buffer.emit({ _tag: "DocumentOpened", document: document.id, generation: document.generation })
   }
+  if (readiness === "interactive") document.interactive = true
   if (readiness === "complete") {
     document.complete = true
     // A reload past the cache holds it until its document has loaded, with every frame the page created as it did
@@ -137,12 +141,25 @@ const readiness = (
   state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness })
 }
 
+/**
+ * Whether the browser has replaced a navigable's current document: a main realm has come for the navigable since the
+ * document took its own (Firefox creates it before the commit), or the document's main realm was destroyed.
+ */
+const replaced = (document: DocumentEntry) =>
+  document.navigable.pendingRealms.some((realm) => !realm.ended && realm.world._tag === "Main") ||
+  (document.hadMainRealm &&
+    !Array.from(document.realms).some((realm) => !realm.ended && realm.world._tag === "Main"))
+
 const committed = (state: State, navigable: NavigableEntry, params: BrowsingContext.NavigationInfo) => {
   const url = params.url ?? ""
   const bidi = params.navigation ?? `committed:${navigable.bidi}:${url}`
   // A duplicate commit for the current document is not another document or outcome; the same identity committing
-  // another URL is (see the earlier error page below).
-  if (navigable.document?.navigation === bidi && navigable.document.url === url) return
+  // another URL is (see the earlier error page below). Firefox 158 commits each of a page's own same-URL
+  // navigations (`location.href = location.href`) under the identity of the navigation before it, with no start,
+  // and stamps commits with the clock, so only a replacement main realm tells such a commit from a repeat.
+  if (
+    navigable.document?.navigation === bidi && navigable.document.url === url && !replaced(navigable.document)
+  ) return
   const isError = errorPage(url)
   const known = state.navigations.get(bidi)
   const bound = navigable.commandNavigations.has(bidi)
@@ -222,23 +239,68 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
   if (isError || navigable.pendingTerminals.length === 0) navigable.failedNavigation = undefined
 }
 
-const failed = (state: State, navigable: NavigableEntry, params: BrowsingContext.NavigationInfo, aborted: boolean) => {
+const waitingIds = (navigable: NavigableEntry): ReadonlySet<PageNavigation.Id> =>
+  new Set([
+    ...navigable.expected.list.map((expected) => expected.id),
+    ...Array.from(navigable.commandNavigations.values(), (expected) => expected.id)
+  ])
+
+/**
+ * The navigate commands waiting for their navigation to start, in the order they were sent, whether or not they have
+ * replied.
+ */
+const waitingCommands = (navigable: NavigableEntry): ReadonlyArray<PageNavigation.Id> => {
+  const waiting = waitingIds(navigable)
+  return navigable.sentCommands.filter((id) => waiting.has(id))
+}
+
+/** Records a navigate command as sent, dropping those that neither await a reply nor wait for a start. */
+const recordSent = (navigable: NavigableEntry, id: PageNavigation.Id) => {
+  const waiting = waitingIds(navigable)
+  const kept = navigable.sentCommands.filter((sent) => navigable.navigationCommands.has(sent) || waiting.has(sent))
+  navigable.sentCommands.length = 0
+  navigable.sentCommands.push(...kept, id)
+}
+
+const failed = (
+  state: State,
+  navigable: NavigableEntry,
+  params: BrowsingContext.NavigationInfo,
+  aborted: boolean,
+  /** The navigate commands waiting to start as the failure was received (`waitingCommands`). */
+  waiting: ReadonlyArray<PageNavigation.Id>
+) => {
   const navigation = params.navigation === null ? undefined : state.navigations.get(params.navigation) ??
     (navigable.commandNavigations.has(params.navigation)
       ? startNavigation(state, navigable, params.navigation, intended(params.url ?? ""), "crossDocument", false, null)
       : undefined)
   if (navigation === undefined) return
+  const evidence = `bidi:browsingContext.${aborted ? "navigationAborted" : "navigationFailed"}`
+  if (!aborted && (navigation.status === 204 || navigation.status === 205)) {
+    endNavigation(
+      state,
+      navigation,
+      { _tag: "NoContent", status: navigation.status, response: Option.fromUndefinedOr(navigation.documentHop) },
+      evidence
+    )
+    return
+  }
+  // Firefox fails the old navigation before it starts the one replacing it, unless its document request had failed
+  // on its own
+  const replacement = navigation.fetchFailed === undefined && !navigation.sameDocument
+    ? Kit.replacement(waiting, navigation.id)
+    : undefined
   endNavigation(
     state,
     navigation,
-    !aborted && (navigation.status === 204 || navigation.status === 205)
-      ? { _tag: "NoContent", status: navigation.status, response: Option.fromUndefinedOr(navigation.documentHop) }
+    replacement !== undefined
+      ? { _tag: "Superseded", by: replacement }
       : {
         _tag: "Failed",
         error: aborted ? "navigation aborted" : navigation.fetchFailed ?? "navigation failed",
         errorDocument: Option.none()
       },
-    `bidi:browsingContext.${aborted ? "navigationAborted" : "navigationFailed"}`
+    evidence
   )
 }
 
@@ -306,7 +368,7 @@ const resolveTerminals = (state: State, navigable: NavigableEntry) => {
     }
     navigable.pendingTerminals.splice(index, 1)
     if (event.kind !== "commit") {
-      failed(state, navigable, event.params, event.kind === "abort")
+      failed(state, navigable, event.params, event.kind === "abort", event.waiting ?? [])
       continue
     }
     const navigation = known ?? (bound
@@ -339,13 +401,15 @@ export const register = (handlers: Kit.Handlers<Event>) => {
   const terminal = (state: State, params: BrowsingContext.NavigationInfo, kind: "failure" | "abort") => {
     const navigable = navigableOf(state, params.context)
     if (navigable === undefined) return
+    // Only a command waiting as it was received can have replaced it, however late its identity resolves
+    const waiting = waitingCommands(navigable)
     if (
       params.navigation !== null &&
       (state.navigations.has(params.navigation) || navigable.commandNavigations.has(params.navigation))
     ) {
-      failed(state, navigable, params, kind === "abort")
+      failed(state, navigable, params, kind === "abort", waiting)
     } else if (navigable.navigationCommands.size > 0) {
-      navigable.pendingTerminals.push({ kind, params })
+      navigable.pendingTerminals.push({ kind, params, waiting })
     }
     resolveTerminals(state, navigable)
   }
@@ -430,9 +494,13 @@ const sendNavigation = (
   noNavigation?: string
 ) =>
   Effect.suspend(() => {
+    recordSent(navigable, id)
     navigable.navigationCommands.add(id)
     const ended = Deferred.makeUnsafe<void>()
     navigable.commandEnds.set(id, ended)
+    // Reconsider `regainWindow` on cleanup only with positive evidence the command stayed on the current document
+    // without starting a cross-document navigation; never on interruption or a generic error reply.
+    let reconsiderRegain = false
     return Effect.raceFirst(command, Effect.as(Deferred.await(ended), undefined)).pipe(
       Effect.tap((reply) =>
         state.buffer.run(() => {
@@ -448,21 +516,29 @@ const sendNavigation = (
       Effect.tap((reply) =>
         noNavigation === undefined || reply === undefined || reply.navigation !== null || navigable.removed
           ? Effect.void
-          : Kit.neverStarted(state.buffer, {
-            drained: state.root().drainObserved,
-            expectations: navigable.expected,
-            navigable: navigable.id,
-            navigation: id,
-            url,
-            error: "the browser started no navigation",
-            evidence: noNavigation
-          })
+          : Effect.andThen(
+            Kit.neverStarted(state.buffer, {
+              drained: state.root().drainObserved,
+              expectations: navigable.expected,
+              navigable: navigable.id,
+              navigation: id,
+              url,
+              error: "the browser started no navigation",
+              evidence: noNavigation
+            }),
+            Effect.sync(() => {
+              reconsiderRegain = true
+            })
+          )
       ),
       Effect.as(id),
       Effect.catch((error) =>
         error.reason._tag === "Unsupported"
           ? Effect.andThen(
-            Effect.sync(() => Kit.unexpect(navigable.expected, id)),
+            state.buffer.run(() => {
+              Kit.unexpect(navigable.expected, id)
+              reconsiderRegain = true
+            }),
             Effect.fail(Kit.protocolError(error))
           )
           : Effect.as(
@@ -497,6 +573,7 @@ const sendNavigation = (
         navigable.commandEnds.delete(id)
         commandSettled(state, navigable, id)
         resolveTerminals(state, navigable)
+        if (reconsiderRegain && !navigable.removed && !pending(navigable, id)) regainWindow(state, navigable)
       }))
     )
   })
@@ -603,14 +680,16 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
   let replied = false
   // The reply comes once the traversal is done. One still in flight then, with a new main-world realm and
   // no commit, restored its document from the back/forward cache, which Firefox reports no other way. It may
-  // not even have started one (Firefox 158, leaving its JSON viewer): then the realm says where it is.
+  // not even have started one (Firefox 158, leaving its JSON viewer). Either way the realm's `location.href`
+  // says where it is: the URL Firefox announces a restore at is the history entry's original one, before any
+  // redirect, not the restored document's (Firefox 158.0).
   const evidence = "bidi:browsingContext.traverseHistory replied with a new realm and no commit"
-  const restore = (entry: NavigationEntry, realm: RealmEntry) => {
-    const from = navigable.past.get(entry.url)
+  const restore = (entry: NavigationEntry, realm: RealmEntry, url: string) => {
+    const from = navigable.past.get(url)
     const document = commit(
       state,
       navigable,
-      entry.url,
+      url,
       realm.origin,
       from === undefined
         ? { _tag: "Navigation", navigation: entry.id }
@@ -631,6 +710,7 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
   const restoration = {
     navigation,
     sameDocumentThrough: undefined as number | undefined,
+    keptDocument: false,
     arrived: (realm: RealmEntry) => {
       if (replied) state.buffer.later(complete(realm))
     }
@@ -639,13 +719,6 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     navigable.restoring === restoration && !navigable.removed && !realm.ended && pendingRealm() === realm
   const complete = Effect.fnUntraced(function*(realm: RealmEntry) {
     if (!valid(realm)) return
-    const entry = [...navigable.navigations.values()].find((pending) => pending.id === navigation)
-    if (entry !== undefined) {
-      yield* state.buffer.run(() => {
-        if (valid(realm) && !entry.ended) restore(entry, realm)
-      })
-      return
-    }
     const href = yield* state.send(Script.evaluate({
       expression: "location.href",
       target: { realm: realm.bidi },
@@ -662,14 +735,15 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
         cancelRestoration(navigable)
         return
       }
-      const index = navigable.expected.list.findIndex((expected) => expected.id === navigation)
-      if (index < 0) {
-        const announced = [...navigable.navigations.values()].find((pending) => pending.id === navigation)
-        if (announced !== undefined && !announced.ended) restore(announced, realm)
+      const announced = [...navigable.navigations.values()].find((pending) => pending.id === navigation)
+      if (announced !== undefined) {
+        if (!announced.ended) restore(announced, realm, href)
         return
       }
+      const index = navigable.expected.list.findIndex((expected) => expected.id === navigation)
+      if (index < 0) return
       const [taken] = navigable.expected.list.splice(index, 1)
-      restore(startNavigation(state, navigable, `restored:${navigation}`, href, "traversal", false, taken), realm)
+      restore(startNavigation(state, navigable, `restored:${navigation}`, href, "traversal", false, taken), realm, href)
     })
   })
   // Install before sending: newer commands and events can invalidate this record while the reply
@@ -679,12 +753,14 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
   const release = (noHistory: boolean) =>
     state.buffer.run(() => {
       Kit.unexpect(navigable.expected, navigation)
-      if (navigable.restoring !== restoration) return
-      // Only this rejection proves the command did not traverse. Do not clear ambiguity that
-      // already existed, or disregard a navigation the browser positively announced.
-      if (noHistory && ![...navigable.navigations.values()].some((entry) => entry.id === navigation)) {
-        navigable.restoring = undefined
-      } else cancelRestoration(navigable)
+      // Only a `no such history entry` rejection with no announced navigation proves the command did not traverse.
+      const stayed = noHistory && ![...navigable.navigations.values()].some((entry) => entry.id === navigation)
+      if (navigable.restoring === restoration) {
+        // Do not clear ambiguity that already existed, or disregard a navigation the browser positively announced.
+        if (stayed) navigable.restoring = undefined
+        else cancelRestoration(navigable)
+      }
+      if (stayed && !navigable.removed) regainWindow(state, navigable)
     })
   return yield* Effect.gen(function*() {
     const exit = yield* Effect.exit(
@@ -712,7 +788,10 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     }
     let realm: RealmEntry | undefined
     yield* state.buffer.run(() => {
-      if (navigable.restoring !== restoration) return
+      if (navigable.restoring !== restoration) {
+        if (restoration.keptDocument && !navigable.removed) regainWindow(state, navigable)
+        return
+      }
       const entry = [...navigable.navigations.values()].find((pending) => pending.id === navigation)
       if (
         ambiguous || navigable.removed || (entry === undefined
