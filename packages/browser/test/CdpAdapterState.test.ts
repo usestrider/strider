@@ -3512,6 +3512,358 @@ describe("CDP crash session cleanup", () => {
   )
 
   it.effect(
+    "aims the first drag enter at an out-of-process iframe when a frameless held move starts a drag on the parent",
+    () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const dispatchPoint = yield* Deferred.make<void>()
+          const resume = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+          const parentInput: Array<{ readonly type: string; readonly x: number; readonly y: number }> = []
+          const childInput: Array<{ readonly type: string; readonly x: number; readonly y: number }> = []
+          const mainSession = {
+            ...session,
+            key: "main",
+            send: (
+              command: Protocol.Command<
+                string,
+                {
+                  readonly type?: string
+                  readonly x?: number
+                  readonly y?: number
+                  readonly returnByValue?: boolean
+                  readonly backendNodeId?: number
+                },
+                unknown
+              >
+            ) =>
+              Effect.suspend(() => {
+                if (command.method === "Runtime.callFunctionOn") {
+                  return Effect.succeed({ result: { type: "undefined" } })
+                }
+                if (command.method === "Runtime.evaluate") {
+                  return Effect.succeed(
+                    command.params.returnByValue
+                      ? { result: { type: "object", value: [1, [100, 100, 200, 200]] } }
+                      : { result: { type: "object", objectId: "drag-source" } }
+                  )
+                }
+                if (command.method === "DOM.getNodeForLocation") {
+                  return Effect.succeed({ backendNodeId: 77 })
+                }
+                if (command.method === "DOM.describeNode") {
+                  return Effect.succeed(
+                    command.params.backendNodeId === 77 ? { node: { frameId: "child" } } : { node: {} }
+                  )
+                }
+                if (command.method === "DOM.getBoxModel") {
+                  return Effect.succeed({
+                    model: { content: [100, 100, 200, 100, 200, 200, 100, 200] }
+                  })
+                }
+                if (command.params.type !== undefined) {
+                  parentInput.push({
+                    type: command.params.type,
+                    x: command.params.x ?? -1,
+                    y: command.params.y ?? -1
+                  })
+                }
+                if (command.params.type === "mouseMoved") {
+                  Deferred.doneUnsafe(dispatchPoint, Exit.void)
+                  return Deferred.await(resume)
+                }
+                return Effect.succeed({})
+              })
+          } as unknown as ProtocolClient.Session
+          const childSession = {
+            ...session,
+            key: "child",
+            send: (
+              command: Protocol.Command<
+                string,
+                { readonly type?: string; readonly x?: number; readonly y?: number },
+                unknown
+              >
+            ) =>
+              Effect.sync(() => {
+                if (command.method === "Runtime.callFunctionOn") {
+                  return { result: { type: "undefined" } }
+                }
+                if (command.method === "Runtime.evaluate") {
+                  return { result: { type: "object", subtype: "null" } }
+                }
+                if (command.params.type !== undefined) {
+                  childInput.push({
+                    type: command.params.type,
+                    x: command.params.x ?? -1,
+                    y: command.params.y ?? -1
+                  })
+                }
+                return {}
+              })
+          } as unknown as ProtocolClient.Session
+          const fixture = yield* withPage(mainSession)
+          const { page, state, target: parent } = fixture
+          Object.assign(parent, { page })
+          state.targets.set(mainSession, parent)
+          state.targetsById.set("T1", parent)
+          const mainFrame = state.frames.get("T1")!
+          const mainDocument = Tree.commit(
+            state,
+            mainFrame,
+            { loaderId: "main-doc", url: "https://example.test/", origin: "https://example.test" },
+            () => ({ _tag: "InitialBlank" }),
+            undefined,
+            "test"
+          )
+          mainDocument.realms.add(Tree.addRealm(state, {
+            uniqueId: "main-utility",
+            contextId: 10,
+            target: parent,
+            frame: mainFrame,
+            world: CdpInput.utilityWorld,
+            origin: "https://example.test"
+          }))
+          const frame = Tree.addFrame(state, "child", mainFrame, parent)
+          const child: State.TargetEntry = {
+            ...parent,
+            kind: "iframe",
+            targetId: "child",
+            session: childSession,
+            frame,
+            page,
+            configured: true
+          }
+          frame.owner = child
+          state.targets.set(childSession, child)
+          state.targetsById.set("child", child)
+          const document = Tree.commit(
+            state,
+            frame,
+            { loaderId: "child-doc", url: "https://child.test/", origin: "https://child.test" },
+            () => ({ _tag: "InitialBlank" }),
+            undefined,
+            "test"
+          )
+          document.realms.add(Tree.addRealm(state, {
+            uniqueId: "child-utility",
+            contextId: 2,
+            target: child,
+            frame,
+            world: CdpInput.utilityWorld,
+            origin: "https://child.test"
+          }))
+          yield* state.buffer.flush
+
+          const handlers = CdpInput.register(Targets.register(Kit.handlers<State.Event>()))
+          const modifiers = { alt: false, control: false, meta: false, shift: false }
+          yield* CdpInput.dispatchInput(state, page.id, [{
+            _tag: "Mouse",
+            type: "down",
+            x: 20,
+            y: 20,
+            button: "left",
+            buttons: 1,
+            clickCount: 1,
+            modifiers
+          }])
+          const move = yield* CdpInput.dispatchInput(state, page.id, [{
+            _tag: "Mouse",
+            type: "move",
+            x: 115,
+            y: 125,
+            button: "left",
+            buttons: 1,
+            clickCount: 0,
+            modifiers
+          }]).pipe(Effect.forkChild)
+          yield* drain
+          yield* Deferred.await(dispatchPoint)
+          handlers.apply("Input.dragIntercepted", { data: { items: [], dragOperationsMask: 1 } }, {
+            state,
+            target: parent,
+            received: 1
+          })
+          yield* state.buffer.flush
+          Deferred.doneUnsafe(resume, Exit.succeed({}))
+          yield* drain
+          yield* Fiber.join(move)
+          yield* drain
+
+          assert.deepStrictEqual(parentInput, [
+            { type: "mousePressed", x: 20, y: 20 },
+            { type: "mouseMoved", x: 115, y: 125 }
+          ])
+          assert.deepStrictEqual(childInput, [{ type: "dragEnter", x: 15, y: 25 }])
+        }).pipe(Effect.scoped)
+      )
+  )
+
+  it.effect(
+    "drops the drag and sends no dragEnter when the source crashes while aiming the first drag enter",
+    () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const moved = yield* Deferred.make<void>()
+          const moveResume = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+          const aiming = yield* Deferred.make<void>()
+          const aimResume = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+          const parentInput: Array<{ readonly type: string; readonly x: number; readonly y: number }> = []
+          const childInput: Array<string> = []
+          const mainSession = {
+            ...session,
+            key: "main",
+            send: (
+              command: Protocol.Command<
+                string,
+                { readonly type?: string; readonly x?: number; readonly y?: number; readonly returnByValue?: boolean },
+                unknown
+              >
+            ) =>
+              Effect.suspend(() => {
+                if (command.method === "Runtime.callFunctionOn") {
+                  return Effect.succeed({ result: { type: "undefined" } })
+                }
+                if (command.method === "Runtime.evaluate") {
+                  if (command.params.returnByValue) {
+                    Deferred.doneUnsafe(aiming, Exit.void)
+                    return Deferred.await(aimResume)
+                  }
+                  return Effect.succeed({ result: { type: "object", subtype: "null" } })
+                }
+                if (command.params.type !== undefined) {
+                  parentInput.push({
+                    type: command.params.type,
+                    x: command.params.x ?? -1,
+                    y: command.params.y ?? -1
+                  })
+                }
+                return Effect.succeed({})
+              })
+          } as unknown as ProtocolClient.Session
+          const childSession = {
+            ...session,
+            key: "child",
+            send: (command: Protocol.Command<string, { readonly type?: string }, unknown>) =>
+              Effect.suspend(() => {
+                if (command.params.type !== undefined) childInput.push(command.params.type)
+                if (command.method === "Runtime.callFunctionOn") {
+                  return Effect.succeed({ result: { type: "undefined" } })
+                }
+                if (command.params.type === "mouseMoved") {
+                  Deferred.doneUnsafe(moved, Exit.void)
+                  return Deferred.await(moveResume)
+                }
+                if (command.method === "Runtime.evaluate") {
+                  return Effect.succeed({ result: { type: "object", objectId: "drag-source" } })
+                }
+                if (command.method === "DOM.describeNode") return Effect.succeed({ node: {} })
+                return Effect.succeed({})
+              })
+          } as unknown as ProtocolClient.Session
+          const fixture = yield* withPage(mainSession)
+          const { page, state, target: parent } = fixture
+          Object.assign(parent, { page })
+          state.targets.set(mainSession, parent)
+          state.targetsById.set("T1", parent)
+          const mainFrame = state.frames.get("T1")!
+          const mainDocument = Tree.commit(
+            state,
+            mainFrame,
+            { loaderId: "main-doc", url: "https://example.test/", origin: "https://example.test" },
+            () => ({ _tag: "InitialBlank" }),
+            undefined,
+            "test"
+          )
+          mainDocument.realms.add(Tree.addRealm(state, {
+            uniqueId: "main-utility",
+            contextId: 10,
+            target: parent,
+            frame: mainFrame,
+            world: CdpInput.utilityWorld,
+            origin: "https://example.test"
+          }))
+          const frame = Tree.addFrame(state, "child", mainFrame, parent)
+          const child: State.TargetEntry = {
+            ...parent,
+            kind: "iframe",
+            targetId: "child",
+            session: childSession,
+            frame,
+            page,
+            configured: true
+          }
+          frame.owner = child
+          state.targets.set(childSession, child)
+          state.targetsById.set("child", child)
+          const document = Tree.commit(
+            state,
+            frame,
+            { loaderId: "child-doc", url: "https://child.test/", origin: "https://child.test" },
+            () => ({ _tag: "InitialBlank" }),
+            undefined,
+            "test"
+          )
+          document.realms.add(Tree.addRealm(state, {
+            uniqueId: "child-utility",
+            contextId: 2,
+            target: child,
+            frame,
+            world: CdpInput.utilityWorld,
+            origin: "https://child.test"
+          }))
+          yield* state.buffer.flush
+
+          const handlers = CdpInput.register(Targets.register(Kit.handlers<State.Event>()))
+          const modifiers = { alt: false, control: false, meta: false, shift: false }
+          const origin = { x: 100, y: 100 }
+          yield* CdpInput.dispatchInput(state, page.id, [{
+            _tag: "Mouse",
+            type: "down",
+            x: 110,
+            y: 110,
+            button: "left",
+            buttons: 1,
+            clickCount: 1,
+            modifiers
+          }], { frame: frame.id, origin, path: [{ frame: frame.id, origin }] })
+          const move = yield* CdpInput.dispatchInput(state, page.id, [{
+            _tag: "Mouse",
+            type: "move",
+            x: 20,
+            y: 20,
+            button: "left",
+            buttons: 1,
+            clickCount: 0,
+            modifiers
+          }]).pipe(Effect.forkChild)
+          yield* drain
+          yield* Deferred.await(moved)
+          handlers.apply("Input.dragIntercepted", { data: { items: [], dragOperationsMask: 1 } }, {
+            state,
+            target: parent,
+            received: 1
+          })
+          yield* state.buffer.flush
+          Deferred.doneUnsafe(moveResume, Exit.succeed({}))
+          yield* drain
+          yield* Deferred.await(aiming)
+          assert.strictEqual(state.drags.get(page.id)?.source, child)
+
+          handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 2 })
+          yield* state.buffer.flush
+          Deferred.doneUnsafe(aimResume, Exit.succeed({ result: { type: "object", value: [1, [100, 100, 200, 200]] } }))
+          yield* drain
+          yield* Fiber.join(move)
+          yield* drain
+
+          assert.isUndefined(state.drags.get(page.id))
+          assert.deepStrictEqual(childInput, ["mousePressed", "mouseMoved"])
+          assert.deepStrictEqual(parentInput, [])
+        }).pipe(Effect.scoped)
+      )
+  )
+
+  it.effect(
     "keeps pendingDrag armed across a chorded button press and clears it on a fresh press",
     () =>
       Effect.gen(function*() {
