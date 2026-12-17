@@ -49,6 +49,11 @@ const AdasFirefox = Firefox.layer({
 - Every launch also writes `accessibility.tagged_pdf_output.enabled` as `false`, unless the profile, your
   [`prefs`](#preferences), or a line of your own in a `userDataDir`'s `user.js` sets it: Firefox's PDFs are untagged, as
   [`page.pdf`](/docs/api/browser/Page#Page.pdf) asks for, and printing builds no accessibility tree for them.
+- A page among your `args` opens as the browser's first tab; Firefox reads its arguments itself, so the value of
+  `-width 800` is never a page. With none, Firefox opens its startup page, which every launch makes `about:blank` by
+  writing `browser.startup.page` as `0` and `browser.startup.homepage` as `"about:blank"`, unless the profile
+  directory sets either one already, in its `prefs.js` or a line of your own in its `user.js`. A `userDataDir` that restores
+  its last session or opens a home page keeps doing so; your [`prefs`](#preferences) set them over both.
 - No endpoint by the launch's [deadline](/docs/deadlines) fails the layer with `Deadline.Timeout`, or
   [`ProcessExited`](/docs/api/browser/Browser#ProcessExited) if Firefox exited.
 - On Firefox, a launch profile is the preferences it writes to the profile's `user.js`; its Chromium switches are
@@ -60,11 +65,11 @@ const AdasFirefox = Firefox.layer({
 - A `userDataDir` of your own is never deleted. Its `user.js` keeps its own preferences; Strider's go in a block
   after them, and its defaults, such as `accessibility.tagged_pdf_output.enabled`, in a block before them, so a line
   of yours sets them otherwise.
-- Closing the browser takes back every preference the launch wrote to a `userDataDir`, the headless pointer's and your
-  `prefs` included: both blocks leave `user.js`, and each preference Firefox saved into `prefs.js` gets the value it had
-  before, or is unset. A preference changed to another value while Firefox ran stays, as do cookies, storage, and
-  history. If your program is killed first, or taking them back fails, which doesn't fail the close, the next launch in
-  that directory takes them back.
+- Closing the browser takes back every preference the launch wrote to a `userDataDir`, the startup page's, the headless
+  pointer's, and your `prefs` included: both blocks leave `user.js`, and each preference Firefox saved into `prefs.js`
+  gets the value it had before, or is unset. A preference changed to another value while Firefox ran stays, as do
+  cookies, storage, and history. If your program is killed first, or taking them back fails, which doesn't fail the
+  close, the next launch in that directory takes them back.
 - A launch reads a `userDataDir`'s `user.js` and `prefs.js` before it writes there. If either file exists but can't be
   read, the layer fails with [`ConnectionFailed`](/docs/api/browser/Browser#ConnectionFailed), at the stage `refused`.
 - Closing the layer's scope asks Firefox to quit and waits up to five seconds for it to exit, since Firefox writes
@@ -250,6 +255,12 @@ gesture runs between them.
 **[Routes](/docs/events/routes) do less.** No sending a request to a new URL unless it is a navigation that keeps its scheme and host, no fulfilling at the response phase
 (changing status and headers works), and no abort reason but `"failed"`: a decision Firefox can't apply fails with
 `Unsupported`, and the request continues as it was.
+
+**Routes pause a CORS preflight only after its request continues.** At the request phase, a route matching a
+preflighted cross-origin request pauses the request first and pauses its `OPTIONS` preflight only after the request is
+continued: fulfilling the request skips the preflight completely, while continuing the request and fulfilling `OPTIONS`
+keeps the preflight from reaching the server. At the response phase, a route pauses `OPTIONS` before the request, as on
+Chromium.
 
 **Video, not frames.** [`Capability.Video`](/docs/api/browser/Capability#Video) records a WebM file into the context's downloads
 directory, or to the [`path`](/docs/tools/video#size-frame-rate-and-path) you give it; [`Capability.Screencast`](/docs/api/browser/Capability#Screencast) isn't available. A trace's
