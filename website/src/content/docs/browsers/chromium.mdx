@@ -191,23 +191,41 @@ const program = Effect.fn("program")(function*() {
 })
 ```
 
-**[Routes](/docs/events/routes) see CORS preflights,** the `OPTIONS` requests, on Chromium only. A route that fakes a
-cross-origin API must let them through, and answer with the headers CORS needs:
+**[Routes](/docs/events/routes) pause CORS preflights before the request they precede.** At the request phase,
+Chromium pauses the `OPTIONS` preflight before the request it precedes, unlike Firefox (which pauses the request first
+and pauses `OPTIONS` only after the request is continued, skipping the preflight when the request is fulfilled) and
+stock WebKit (which never pauses a CORS preflight at either phase). At the response phase, both Chromium and Firefox
+pause the `OPTIONS` preflight before the request. Even a route that fulfills a preflighted cross-origin request on
+Chromium still sees its `OPTIONS` preflight first, so it must answer `OPTIONS` (or let it continue to a server that
+accepts it) and include the headers CORS needs:
 
 ```ts
 import { Page, Route } from "@usestrider/browser"
 import { Effect } from "effect"
 import { HttpServerResponse } from "effect/http"
 
-const noPrices = HttpServerResponse.jsonUnsafe([], {
-  headers: { "access-control-allow-origin": "https://shop.example.com" }
+const allowOrigin = { "access-control-allow-origin": "https://shop.example.com" }
+
+const allowPreflight = HttpServerResponse.empty({
+  status: 204,
+  headers: {
+    ...allowOrigin,
+    "access-control-allow-methods": "PUT",
+    "access-control-allow-headers": "x-api-key"
+  }
 })
 
-const mockPrices = Effect.fn("mockPrices")(function*(page: Page.Page) {
+const savedPrice = HttpServerResponse.jsonUnsafe({ saved: true }, {
+  headers: allowOrigin
+})
+
+const mockPriceUpdate = Effect.fn("mockPriceUpdate")(function*(page: Page.Page) {
   yield* page.route(
     "https://api.example.com/prices",
     ({ request }) =>
-      request.method === "OPTIONS" ? Route.continue : Route.fulfill(noPrices)
+      request.method === "OPTIONS"
+        ? Route.fulfill(allowPreflight)
+        : Route.fulfill(savedPrice)
   )
 })
 ```
