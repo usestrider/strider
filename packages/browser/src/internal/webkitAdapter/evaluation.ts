@@ -460,7 +460,7 @@ export const evaluate = Effect.fnUntraced(function*(
       }
       if (reply.wasThrown === true) {
         const thrown = reply.result
-        const text = thrown.description ?? Kit.textOf(thrown)
+        const text = thrown.description ?? Kit.textOf(thrown, "webkit")
         // The reply has no frames: an Error's stack is its own `stack` property, read only on a throw. A read the
         // browser refused, or whose realm went, leaves the stack out, not the error; one that got no reply, as when
         // the operation's deadline passed, fails the evaluation
@@ -585,7 +585,7 @@ export const encodeImage = Effect.fnUntraced(function*(
     })
   )
   if (reply.wasThrown === true || typeof reply.result.value !== "string") {
-    const reason = reply.result.description ?? Kit.textOf(reply.result)
+    const reason = reply.result.description ?? Kit.textOf(reply.result, "webkit")
     return yield* Effect.fail(
       Kit.unsupported(capability, `stock WebKit couldn't encode ${type} in the page: ${reason}`)
     )
