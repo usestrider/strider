@@ -10,13 +10,13 @@
  * @stability unstable
  * @since 0.1.0
  */
-import * as Effect from "effect/Effect"
+import type * as Effect from "effect/Effect"
 import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
 import type * as Deadline from "./Deadline.ts"
-import * as Declaration from "./Declaration.ts"
+import type * as Declaration from "./Declaration.ts"
 import * as DialogImpl from "./internal/dialog.ts"
 import type * as Page from "./Page.ts"
 import type * as Subscription from "./Subscription.ts"

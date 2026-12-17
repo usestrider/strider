@@ -55,7 +55,7 @@ const redactChat = Effect.fn("redactChat")(function*(page: Page.Page) {
               data: message.data.replaceAll("secret", "redacted")
             })
             : endpoints.server.send(message)
-      }).pipe(Effect.asVoid),
+      }),
     { implementation: "script" }
   )
 })
@@ -69,13 +69,32 @@ including completion of a delayed `fromServer` handler. Removal cancels that wai
 
 ## What a handler decides
 
-The handler decides what the socket does: call `open` for a mock, or `connectToServer` for a proxy. Until it does,
-the page's socket is connecting. If the handler returns without deciding, the page sees what an unreachable server
-gives, an `error` event and then a close with code 1006, and its slot is freed. There is no implicit auto-open.
+The handler decides what the socket does, and returns that decision: `open` for a mock, `connectToServer` for a
+proxy, or `fail` to refuse it. Each gives a `WebSocketRoute.Decision`, and the handler's type requires one, so a
+handler that forgets to decide does not compile. Until it decides, the page's socket is connecting. `fail` gives
+the page what an unreachable server gives, an `error` event and then a close with code 1006, and frees the slot.
+
+```ts
+import { Page, WebSocketRoute } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const decide = (
+  connection: WebSocketRoute.Connection
+): Effect.Effect<WebSocketRoute.Decision, unknown> =>
+  connection.protocols.includes("chat")
+    ? connection.open({}, { protocol: "chat" })
+    : connection.fail
+
+const chatOnly = Effect.fn("chatOnly")(function*(page: Page.Page) {
+  yield* page.context.routeWebSocket("wss://chat.example.com/**", decide, {
+    implementation: "script"
+  })
+})
+```
 
 The handler has the default operation budget (`Deadline.DefaultBudget`, 30 seconds unless set) to decide. If it
-takes longer, the connection closes the same way. Once it has decided, the work it leaves running has no deadline
-and lasts until the connection closes.
+takes longer, or returns a decision it did not make for its own connection, the connection is failed the same way.
+Once it has decided, the work it leaves running has no deadline and lasts until the connection closes.
 
 ## Push, observe, and close
 
@@ -95,11 +114,12 @@ const announce = Effect.fn("announce")(
       Stream.runForEach((event) => Effect.log(`${connection.id}: ${event._tag}`)),
       Effect.forkScoped
     )
-    yield* connection.open({})
+    const decision = yield* connection.open({})
     yield* connection.page.send({ _tag: "Text", data: "welcome" })
     // "open" here: the connection can be written to until it is closed.
     yield* Effect.log(`${connection.id} is ${yield* connection.status}`)
     yield* connection.page.close({ code: 4001, reason: "session expired" })
+    return decision
   }
 )
 
@@ -126,7 +146,7 @@ const hideAdmin = Effect.fn("hideAdmin")(function*(page: Page.Page) {
           message._tag === "Text" && message.data.startsWith("admin:")
             ? Effect.void
             : endpoints.page.send(message)
-      }).pipe(Effect.asVoid),
+      }),
     { implementation: "script" }
   )
 })
@@ -203,7 +223,8 @@ const sendBig = (page: WebSocketRoute.Writable, data: string) =>
 ```
 
 When the real server closes a proxied socket, the page sees the close only after every message the server sent
-before it has been forwarded or dropped. When something fails on the library's side, the real server of a proxied socket is closed with code 4000 and a
+before it has been forwarded or dropped. Closing the page of a proxied socket, with `connection.page.close`,
+closes the real server with the same code and reason. When something fails on the library's side, the real server of a proxied socket is closed with code 4000 and a
 short reason, and the page sees an `error` event and a synthetic close with code 1006, which is never sent to a
 server.
 

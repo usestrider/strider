@@ -95,6 +95,10 @@ export const { history, next, stream } = EventModule.make<
 >({
   name: "FileChooser",
   noun: "a file chooser",
+  describe: (filter) =>
+    Filters.described([
+      filter?.multiple === undefined ? undefined : filter.multiple ? "that takes multiple files" : "that takes one file"
+    ]),
   prepare: (target, filter, operation) => {
     const behind = Handles.page(target)
     return Filters.requires(behind.runtime, operation, "fileChooser").pipe(Effect.as({
@@ -209,12 +213,14 @@ export const choose = (
 ): Effect.Effect<FileChooser.Decision, FileChooser.FileChooserError | Target.TargetGone | Deadline.Timeout> => {
   const list: ReadonlyArray<FileInput.FileInput> = Array.isArray(files) ? files : [files as FileInput.FileInput]
   if (chooser._tag === "Multiple") return chooser.select(list)
+  // No files clears the input, through the same page-side path as an empty multiple selection
+  if (list.length === 0) return decision([])
   if (list.length === 1) return chooser.select(list[0]!)
   return Effect.fail(
     new FileChooser.FileChooserError({
       reason: new Reason.InvalidInput({
         input: "files",
-        expected: "one file, for a chooser that accepts one",
+        expected: "one file or none, for a chooser that accepts one",
         hint: `${list.length} files were given, so the chooser is canceled rather than given the first`
       }),
       diagnostics: Operation.diagnosticsNow()

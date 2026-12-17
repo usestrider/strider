@@ -58,6 +58,7 @@ export const collect = async (directory, roots, database) => {
     status = { started: new Date().toISOString(), setupError: String(error) }
   }
   status.finished = new Date().toISOString()
+  status.job = process.env.STRIDER_INTEGRATION_JOB || "all"
   status.suiteOutcome = process.env.STRIDER_MACOS_SUITE_OUTCOME ?? "unknown"
   status.reports = []
   status.errors = []
@@ -184,6 +185,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       "/Library/Logs/DiagnosticReports"
     ], process.env.STRIDER_MACOS_CRASH_DATABASE)
     // Keep the artifact first; a green suite must not silently certify a probe that collected no deliberate crash.
-    if (status.suiteOutcome === "success" && status.verification.state !== "verified") process.exitCode = 1
+    // The Firefox job doesn't run the Chromium case that crashes deliberately, so there is none to verify.
+    if (status.suiteOutcome === "success" && status.job !== "firefox" && status.verification.state !== "verified") {
+      process.exitCode = 1
+    }
   } else throw new Error("Expected start or finish")
 }
