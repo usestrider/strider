@@ -9,6 +9,7 @@ import {
   Diagnostics,
   type Dialog,
   Expect,
+  FileInput,
   type PageNavigation,
   Target,
   type Url,
@@ -2405,4 +2406,172 @@ describe("PendingNavigation", () => {
         })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
       })
   )
+
+  const frameElement = (document: Target.DocumentId) =>
+    Effect.succeed(
+      {
+        _tag: "Value",
+        value: {
+          type: "array",
+          value: [
+            { type: "node", node: { document, binding: "iframe" } },
+            { type: "string", value: "identity" }
+          ]
+        }
+      } as const
+    )
+  const frameGeometry = {
+    _tag: "Frame",
+    held: true,
+    scrolled: false,
+    covered: null,
+    scroll: { x: 0, y: 0 },
+    origin: { x: 0, y: 0 },
+    viewport: { left: 0, top: 0, right: 100, bottom: 100 }
+  } as const
+
+  for (const action of ["focus", "ancestor fill guard", "setInputFiles", "drop"] as const) {
+    it.effect(`allows main-frame input during child navigation while ${action} is preparing input`, () =>
+      Effect.gen(function*() {
+        const child = Target.NavigableId.make("child")
+        const outgoing = Target.DocumentId.make("outgoing")
+        const preparing = yield* Deferred.make<void>()
+        const stall = Deferred.succeed(preparing, undefined).pipe(Effect.andThen(Effect.never))
+        const h = yield* makeHarness({
+          contentFrame: () => Effect.succeedSome(child),
+          onEvaluate: (document, _realm, call) => {
+            const arg = call.arguments[0]
+            if (
+              call.functionDeclaration === Engine.element && arg?._tag === "Value" &&
+              arg.value.type === "string" && JSON.parse(arg.value.value).frame === true
+            ) {
+              return frameElement(document)
+            }
+            if (call.functionDeclaration === Engine.run && arg?._tag === "Value" && arg.value.type === "string") {
+              const request = JSON.parse(arg.value.value) as Engine.Request
+              if (request.op === "fillGuard" && request.ancestor) return stall
+              if (request.op === "fillWatch") return Effect.never
+            }
+            if (call.functionDeclaration === Engine.cooperate) {
+              if (arg?._tag !== "Value" || arg.value.type !== "string") return undefined
+              const cmd = JSON.parse(arg.value.value) as Engine.CooperativeCommand
+              if (cmd.command === "start" && cmd.final && document === outgoing) return stall
+              const response: Engine.CooperativeResponse = cmd.command === "start"
+                ? { _tag: "Check", token: cmd.session, final: cmd.final === true }
+                : cmd.command === "resume"
+                ? {
+                  _tag: "Done",
+                  response: {
+                    _tag: "Ready",
+                    element: "<input>",
+                    scrolled: false,
+                    point: null,
+                    draggable: false,
+                    checked: null,
+                    fill: null,
+                    selected: null
+                  }
+                }
+                : { _tag: "Disposed" }
+              return Effect.succeed({ _tag: "Value", value: { type: "string", value: JSON.stringify(response) } })
+            }
+            if (call.functionDeclaration.includes("element.dispatchEvent")) {
+              return Effect.succeed({ _tag: "Value", value: { type: "string", value: "sent" } })
+            }
+            if (call.result === "handle") {
+              return Effect.succeed({
+                _tag: "Value",
+                value: { type: "object", handle: "collector" as Adapter.HandleId }
+              })
+            }
+            if (document === outgoing && call.functionDeclaration.includes("function appendChunk")) return stall
+            return undefined
+          },
+          onEngine: (_document, request) => {
+            if (request.op === "visible") return { _tag: "Visible", count: 0, visible: false }
+            if (request.op === "frame") return frameGeometry
+            if (request.op === "frameFocus") return { _tag: "FrameFocus", held: true, active: null }
+            if (request.op === "fillDisarm") return { _tag: "FillGuard", blocked: null, unsafe: false, accepted: false }
+            if (request.op === "act" && request.action._tag === "Fill") {
+              return {
+                _tag: "Ready",
+                element: "<input>",
+                scrolled: false,
+                point: null,
+                draggable: false,
+                checked: null,
+                fill: request.apply ? "guarded" : null,
+                selected: null
+              }
+            }
+            return undefined
+          }
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+          yield* h.commitNavigation(child, "loaded", outgoing, "https://example.com/child")
+          if (action === "focus") yield* page.addLocatorHandler(page.locator("#overlay"), () => Effect.void)
+          const target = page.frame(page.locator("iframe")).locator("input")
+          const file = FileInput.bytes("file.bin", "application/octet-stream", new Uint8Array(65_537))
+          yield* page.locator("#other").dispatchEvent("click")
+          const operation = action === "focus" ?
+            target.focus()
+            : action === "ancestor fill guard" ?
+            target.fill("text")
+            : action === "drop"
+            ? target.drop({ files: file })
+            : target.setInputFiles(file)
+          const childAction = yield* operation.pipe(Deadline.within("5 seconds"), Effect.forkScoped)
+          yield* Deferred.await(preparing)
+          yield* h.startNavigation(child, "pending", "https://example.com/next")
+          const main = yield* page.locator("#other").dispatchEvent("click").pipe(
+            Deadline.within("200 millis"),
+            Effect.result,
+            Effect.forkScoped
+          )
+          yield* TestClock.adjust("250 millis")
+          assert.isUndefined(childAction.pollUnsafe())
+          const result = yield* Fiber.join(main)
+          assert.strictEqual(result._tag, "Success", String(result))
+        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+      }))
+  }
+
+  it.effect("removes the child's pointer guard when interrupted during the final ancestor hit test", () =>
+    Effect.gen(function*() {
+      const child = Target.NavigableId.make("child")
+      const translating = yield* Deferred.make<void>()
+      let armed: string | undefined
+      const disarmed: Array<string> = []
+      const h = yield* makeHarness({
+        contentFrame: () => Effect.succeedSome(child),
+        onEvaluate: (document, _realm, call) => {
+          if (call.functionDeclaration === Engine.element) return frameElement(document)
+          const arg = call.arguments[0]
+          if (call.functionDeclaration !== Engine.run || arg?._tag !== "Value" || arg.value.type !== "string") {
+            return undefined
+          }
+          const request = JSON.parse(arg.value.value) as Engine.Request
+          if (request.op === "act" && request.apply && request.action._tag === "Point") armed = request.action.guardId
+          if (request.op === "frame" && armed !== undefined && request.point !== null) {
+            return Deferred.succeed(translating, undefined).pipe(Effect.andThen(Effect.never))
+          }
+          if (request.op === "disarm") disarmed.push(request.guard)
+          return undefined
+        },
+        onEngine: (_document, request) => request.op === "frame" ? frameGeometry : undefined
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+        yield* h.commitNavigation(child, "loaded", "child-document", "https://example.com/child")
+        const click = yield* page.frame(page.locator("iframe")).locator("#target").click().pipe(Effect.forkScoped)
+        yield* Deferred.await(translating)
+        yield* Fiber.interrupt(click)
+        yield* TestClock.adjust(0)
+        assert.isString(armed)
+        assert.deepStrictEqual(disarmed, [armed])
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
 })
