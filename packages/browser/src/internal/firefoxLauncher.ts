@@ -10,7 +10,7 @@
  * Firefox's remote agent also applies its own recommended preferences for automation
  * (`remote.prefs.recommended`); the profiles here only state, visibly, the ones a run depends on.
  */
-import * as Duration from "effect/Duration"
+import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
@@ -53,9 +53,10 @@ export interface Settings {
   /** @default false */
   readonly coreDumps?: boolean | undefined
   /**
-   * How long to wait for Firefox to report its WebDriver BiDi endpoint.
+   * How long to wait for Firefox to report its WebDriver BiDi endpoint, in place of the launch operation's deadline,
+   * which a test sets shorter.
    *
-   * @default "30 seconds"
+   * @default the deadline in force
    */
   readonly timeout?: Duration.Input | undefined
 }
@@ -576,8 +577,8 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
     coreDumps: options.coreDumps,
     environment: options.env
   })
-  const timeout = options.timeout ?? "30 seconds"
-  const deadline = Launch.readinessDeadline(timeout)
+  const deadline = yield* Launch.deadlineOf(options.timeout)
+  yield* Launch.waiting("Firefox to report its WebDriver BiDi endpoint")
   const listening = yield* launched.stderrLine(/WebDriver BiDi listening on (ws:\/\/\S+)/).pipe(
     BrowserClock.timeoutOn(BrowserClock.live, BrowserClock.millisLeft(BrowserClock.live, deadline)),
     Effect.map(Option.flatten),
@@ -588,7 +589,7 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
     const port = debuggingPort(options.args ?? [])
     return yield* Launch.notReady(
       launched,
-      `It didn't report a WebDriver BiDi endpoint within ${Duration.format(Duration.fromInputUnsafe(timeout))}${
+      `It didn't report a WebDriver BiDi endpoint before the launch's deadline${
         port === undefined || port === "0"
           ? ""
           : `; Firefox exits when it can't listen on port ${port}, the one its args select, as when another process listens there`
@@ -602,5 +603,6 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
       Launch.fail(new Browser.ConnectionFailed({ stage: "refused", hint: error.message }), "connect")
     )
   )
+  yield* Launch.waiting("Firefox to start its WebDriver BiDi session")
   return { launched, transport }
 }, (effect, options) => Launch.span("Firefox.launch", options)(effect))

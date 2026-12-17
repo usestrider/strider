@@ -54,7 +54,7 @@ const AdasFirefox = Firefox.layer({
   writing `browser.startup.page` as `0` and `browser.startup.homepage` as `"about:blank"`, unless the profile
   directory sets either one already, in its `prefs.js` or a line of your own in its `user.js`. A `userDataDir` that restores
   its last session or opens a home page keeps doing so; your [`prefs`](#preferences) set them over both.
-- No endpoint within 30 seconds fails the layer with [`ConnectionFailed`](/docs/api/browser/Browser#ConnectionFailed), or
+- No endpoint by the launch's [deadline](/docs/deadlines) fails the layer with `Deadline.Timeout`, or
   [`ProcessExited`](/docs/api/browser/Browser#ProcessExited) if Firefox exited.
 - On Firefox, a launch profile is the preferences it writes to the profile's `user.js`; its Chromium switches are
   ignored. `LaunchProfile.automation`, the default, writes: no first-run page,
@@ -246,6 +246,11 @@ frame's to its right edge as it leaves, so every document it crosses, frames nes
 `mouseover`, `mouseout`, `mouseenter`, and `mouseleave`. A drag between documents goes to the first one alone: while a button pressed in a cross-site frame is held, a
 [`page.mouse`](/docs/pages/actions#the-keyboard-and-the-mouse) move outside the frame isn't sent, and the release is sent at the
 pointer's last point inside it.
+
+**A consumed user gesture isn't granted again on the next evaluation.** On Firefox, once the page uses up a user
+gesture, as by opening a file picker or a popup, the next evaluation with
+[`Page.withUserGesture`](/docs/api/browser/Page#withUserGesture) gets no gesture unless an evaluation without a
+gesture runs between them.
 
 **[Routes](/docs/events/routes) do less.** No sending a request to a new URL unless it is a navigation that keeps its scheme and host, no fulfilling at the response phase
 (changing status and headers works), and no abort reason but `"failed"`: a decision Firefox can't apply fails with

@@ -139,7 +139,7 @@ describe("Chromium over CDP", () => {
               executablePath: executable,
               args: [`--remote-debugging-port=${port}`]
             }).pipe(Effect.flip)
-            assert.strictEqual(error.reason._tag, "ConnectionFailed")
+            assert(error._tag === "BrowserError" && error.reason._tag === "ConnectionFailed", String(error))
             assert.include(error.reason.hint, `port ${port}`)
           }),
         timeout
@@ -155,7 +155,7 @@ describe("Chromium over CDP", () => {
               executablePath: executable,
               args: ["--remote-debugging-port=0", `--remote-debugging-port=${port}`]
             }).pipe(Effect.flip)
-            assert.strictEqual(error.reason._tag, "ConnectionFailed")
+            assert(error._tag === "BrowserError" && error.reason._tag === "ConnectionFailed", String(error))
             assert.include(error.reason.hint, `port ${port}`)
           }),
         timeout

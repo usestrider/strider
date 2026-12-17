@@ -20,6 +20,7 @@ import * as HeaderFields from "../headerFields.ts"
 import * as StatusPhrases from "../statusPhrases.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
+import { setFilesError } from "./input.ts"
 import { bidiHeaders, bytesOf, bytesText, fieldsOf, headersOf, originOf, resourceType } from "./mapping.ts"
 import {
   type Event,
@@ -222,6 +223,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Network.authRequired, (params, { state }) => {
       const request = state.requests.get(params.request.request)
+      if (request === undefined && params.isBlocked && state.siteIcons.has(params.request.request)) {
+        // The browser's own ask for the site's icon: no route sees it, so the browser answers its challenge as it would
+        return void state.buffer.later(continued(state, "auth", params.request.request, "server"))
+      }
       if (request === undefined || !params.isBlocked) return
       const context = state.contextsByBidi.get(params.userContext ?? "") ?? navigableOf(state, params.context)?.context
       const proxyHeader = params.response.headers.find((header) => header.name.toLowerCase() === "proxy-authenticate")
@@ -544,14 +549,15 @@ export const resolve = Effect.fnUntraced(function*(state: State, id: Adapter.Obl
       return
     }
     case "FileChooser": {
-      state.obligations.delete(id)
+      // A refused decision leaves the obligation for the cancel fallback that follows
       if (decision._tag === "SetFiles" && obligation.element !== undefined) {
-        yield* Kit.protocol(state.send(Input.setFiles({
+        yield* state.send(Input.setFiles({
           context: obligation.context,
           element: { sharedId: obligation.element },
           files: [...decision.files]
-        })))
+        })).pipe(Effect.mapError(setFilesError(decision.files)))
       }
+      state.obligations.delete(id)
       yield* state.buffer.run(() =>
         state.buffer.emit({
           _tag: "ObligationEnded",

@@ -222,7 +222,7 @@ protocol channel from the request it precedes, so its request and response may n
 [`NetworkResponse.next`](/docs/api/browser/NetworkResponse#next) before starting the request when you need to observe
 the preflight.
 
-**A cut-off favicon request never ends.** A HAR marks it incomplete; [`inFlightAtStop: "wait"`](/docs/tools/recordings#har-files) waits until the
+**A cut-off request for an icon declared at another URL never ends.** A HAR marks it incomplete; [`inFlightAtStop: "wait"`](/docs/tools/recordings#har-files) waits until the
 deadline.
 
 **[`back`](/docs/api/browser/Page#Page.back) can restore a cached page,** reported as
