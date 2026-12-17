@@ -690,6 +690,12 @@ export interface State extends Kit.Ending {
    * renderer ends, or the page ends.
    */
   readonly drags: Map<L1Target.NavigableId, DragEntry>
+  /**
+   * A held move's drag outcome while a late `Input.dragIntercepted` may still arrive, by page: `dead: false` records
+   * a live closed-shadow source that did not wait for the announcement, and `dead: true` records a crashed or ended
+   * source whose late announcement must be dropped.
+   */
+  readonly pendingDrag: Map<L1Target.NavigableId, { readonly source: TargetEntry; dead: boolean }>
   readonly interceptingDrags: Set<L1Target.NavigableId>
   /** The buttons each page's last mouse event left held, until the page ends. */
   readonly heldButtons: Map<L1Target.NavigableId, number>
@@ -802,6 +808,7 @@ export const make = (options: {
     groups: Groups.make(),
     connections: new Map(),
     drags: new Map(),
+    pendingDrag: new Map(),
     interceptingDrags: new Set(),
     heldButtons: new Map(),
     touchCapture: new Map(),

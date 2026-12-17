@@ -44,8 +44,20 @@ export const register = (handlers: Kit.Handlers<Event>) =>
   handlers.on(Input.dragIntercepted, (params, { state, target }) => {
     // Chromium hands an intercepted drag to the client, which finishes it with drag events
     if (target?.page !== undefined && !target.page.ended) {
-      const stale = (state.heldButtons.get(target.page.id) ?? 0) === 0
-      state.drags.set(target.page.id, { data: params.data, entered: false, at: undefined, stale })
+      const pageId = target.page.id
+      const pending = state.pendingDrag.get(pageId)
+      if (pending !== undefined) {
+        state.pendingDrag.delete(pageId)
+        if (pending.dead || pending.source.ended || rendererGone(pending.source)) return
+      }
+      const stale = (state.heldButtons.get(pageId) ?? 0) === 0
+      state.drags.set(pageId, {
+        data: params.data,
+        ...(pending === undefined ? {} : { source: pending.source }),
+        entered: false,
+        at: undefined,
+        stale
+      })
     }
   })
 
@@ -108,20 +120,31 @@ export const releasePress = (state: State, page: PageEntry) => {
   state.pressedOn.delete(page.id)
 }
 
+/** Whether a frame's owning renderer, or its own out-of-process target after ownership returned to its parent, is gone. */
+const frameCrashed = (state: State, frame: FrameEntry): boolean => {
+  if (frame.owner.ended || rendererGone(frame.owner)) return true
+  const own = state.targetsById.get(frame.frameId)
+  return own?.kind === "iframe" && (own.ended || rendererGone(own))
+}
+
 /**
- * The documents a held move's drag may start in: those the press and the move land in, or, where the gesture names
- * none, every document of the page.
+ * The documents a held move's drag may start in, with the target owning each before the move is sent: those the press
+ * and the move land in, or, where the gesture names none, every live document of the page.
  */
 const dragDocuments = (
   state: State,
   page: PageEntry,
   pressed: ReadonlyArray<FrameEntry> | undefined,
   landed: ReadonlyArray<FrameEntry>
-): ReadonlyArray<DocumentEntry> => {
+): ReadonlyArray<{ readonly document: DocumentEntry; readonly target: TargetEntry }> => {
   const frames = pressed === undefined || pressed.length === 0 || landed.length === 0
     ? [...state.frames.values()].filter((frame) => frame.page === page)
     : [...new Set([...pressed, ...landed])]
-  return frames.flatMap((frame) => frame.document === undefined ? [] : [frame.document])
+  return frames.flatMap((frame) =>
+    frame.document === undefined || frameCrashed(state, frame)
+      ? []
+      : [{ document: frame.document, target: frame.owner }]
+  )
 }
 
 /** The isolated world of Strider's page-side helpers: the drag and folder watches. */
@@ -147,8 +170,9 @@ const dragCall = (functionDeclaration: string): Adapter.EvaluationCall => ({
  * its document, and fires `dragend` on the source, which a source out of the document gets itself. A document that is gone, or
  * ends meanwhile, starts no drag, so it is left out.
  */
-const watchDragStart = Effect.fnUntraced(
-  function*(state: State, document: DocumentEntry) {
+const watchDragStart = Effect.fnUntraced(function*(state: State, document: DocumentEntry, target: TargetEntry) {
+  if (target.ended || rendererGone(target)) return
+  yield* Effect.gen(function*() {
     const id = yield* Evaluation.ensureRealm(state, document.id, utilityWorld)
     const realm = yield* realmOf(state, id)
     const generation = document.generation
@@ -166,23 +190,57 @@ const watchDragStart = Effect.fnUntraced(
       )
     )
     watching.set(realm, generation)
-  },
-  Effect.catchIf((error) => error.reason._tag === "Gone", () => Effect.void)
-)
+  }).pipe(
+    Effect.catchIf(
+      (error) =>
+        error.reason._tag === "Gone" ||
+        target.ended ||
+        rendererGone(target) ||
+        (error.reason._tag === "Protocol" && error.reason.error.reason._tag === "SessionEnded"),
+      () => Effect.void
+    )
+  )
+})
+
+type DragStartOutcome =
+  | { readonly _tag: "Started"; readonly target: TargetEntry }
+  | { readonly _tag: "ClosedShadow"; readonly target: TargetEntry }
+  | { readonly _tag: "Crashed"; readonly target: TargetEntry }
+  | { readonly _tag: "None" }
 
 /**
- * The target whose watched document fired a `dragstart` since it was last asked whose drag is owed an interception:
- * its listeners didn't cancel it, no `dragend` reached its source, the source is still connected, and Chromium reports
- * that the source hosts no closed shadow root. A source inside a closed shadow root shows the page only its host,
- * so whether Chromium kept its drag can't be checked, and the move doesn't wait for it.
+ * Drops an intercepted drag whose source crashed or ended during identification, or arms `pendingDrag` to drop a
+ * late `Input.dragIntercepted` that has not arrived yet.
  */
-const dragStarted = Effect.fnUntraced(
-  function*(state: State, document: DocumentEntry) {
+const dropOrphanedDrag = (state: State, page: PageEntry, source: TargetEntry) => {
+  const current = state.drags.get(page.id)
+  if (current !== undefined) {
+    if (current.source === undefined || current.source === source) state.drags.delete(page.id)
+  } else if (!page.ended) {
+    state.pendingDrag.set(page.id, { source, dead: true })
+  }
+}
+
+/**
+ * Whether a watched document fired a `dragstart` since it was last asked whose drag is owed an interception:
+ * its listeners didn't cancel it, no `dragend` reached its source, the source is still connected, and Chromium reports
+ * whether the source hosts a closed shadow root. A source inside a closed shadow root shows the page only its host,
+ * so whether Chromium kept its drag can't be checked, and the move doesn't wait for it; a target whose renderer
+ * crashed or ended while identifying the source is reported so an orphaned announcement can be dropped.
+ */
+const dragStarted = Effect.fnUntraced(function*(state: State, document: DocumentEntry, target: TargetEntry) {
+  let sessionEnded = false
+  return yield* Effect.gen(function*(): Effect.fn.Return<DragStartOutcome, Adapter.AdapterError> {
+    if (target.ended || rendererGone(target)) return { _tag: "Crashed", target }
     const id = yield* Evaluation.ensureRealm(state, document.id, utilityWorld)
     const realm = yield* realmOf(state, id)
     const on = Protocol.on(realm.target.session)
     // A context destroyed meanwhile is a realm that is gone, as an evaluation in it would report
-    const failed = Effect.mapError(Kit.realmFailure(realm, closingOf(state, realm)))
+    const mapFailure = Kit.realmFailure(realm, closingOf(state, realm))
+    const failed = Effect.mapError((error: Protocol.ProtocolError) => {
+      if (error.reason._tag === "SessionEnded") sessionEnded = true
+      return mapFailure(error)
+    })
     const { result } = yield* failed(
       Runtime.evaluate({
         expression: "(()=>{const w=globalThis.__striderDrag;const e=w?.event;const s=w?.source;" +
@@ -193,7 +251,7 @@ const dragStarted = Effect.fnUntraced(
       }).pipe(on)
     )
     const objectId = result.objectId
-    if (objectId === undefined) return undefined
+    if (objectId === undefined) return { _tag: "None" }
     // The release is the connection's cleanup, forked into its scope, so the move never waits for its reply
     const release = Effect.suspend(() =>
       state.cleanupScope.state._tag === "Closed" || realm.target.ended || rendererGone(realm.target)
@@ -211,11 +269,23 @@ const dragStarted = Effect.fnUntraced(
       Effect.ensuring(release)
     )
     return (described.node.shadowRoots ?? []).some((root) => root.shadowRootType === "closed")
-      ? undefined
-      : realm.target
-  },
-  Effect.catchIf((error) => error.reason._tag === "Gone", () => Effect.succeed(undefined))
-)
+      ? { _tag: "ClosedShadow", target: realm.target }
+      : { _tag: "Started", target: realm.target }
+  }).pipe(
+    Effect.catchIf(
+      (error) =>
+        error.reason._tag === "Gone" ||
+        (error.reason._tag === "Protocol" && error.reason.error.reason._tag === "SessionEnded"),
+      (error): Effect.Effect<DragStartOutcome> =>
+        Effect.succeed(
+          sessionEnded || target.ended || rendererGone(target) ||
+            (error.reason._tag === "Protocol" && error.reason.error.reason._tag === "SessionEnded")
+            ? { _tag: "Crashed", target }
+            : { _tag: "None" }
+        )
+    )
+  )
+})
 
 /**
  * The session pointer input aimed into a frame goes on, and the origin of that session's viewport in the page's.
@@ -628,6 +698,7 @@ export const dispatchInput = Effect.fnUntraced(
               Effect.ignore
             )
           }
+          if (event.type === "down") state.pendingDrag.delete(page.id)
           if (event.type === "down" && frameless) {
             // The frame the lookup found takes the press, as a frame the press names does; a press on the page's
             // own session lands in no frame it knows, so any of the page's documents may start its drag
@@ -671,29 +742,60 @@ export const dispatchInput = Effect.fnUntraced(
           // Chromium announces the drag a held move starts after the move's reply, in no fixed order with it, but
           // has fired its `dragstart` before replying: the documents the press and the move land in say whether
           // the move started a drag, and one that started is owed its announcement before the next event
-          const documents = dragDocuments(state, page, state.pressedIn.get(page.id), landed)
-          yield* Effect.forEach(documents, (document) => watchDragStart(state, document), { concurrency: "unbounded" })
-          yield* leaveSessions(state, page, captured.target, modifierBits(event.modifiers))
-          yield* protocol(captured.target.session)(mouseCommand(event, captured).pipe(onCaptured))
-          const started = yield* Effect.forEach(documents, (document) => dragStarted(state, document), {
+          const candidates = dragDocuments(state, page, state.pressedIn.get(page.id), landed)
+          yield* Effect.forEach(candidates, ({ document, target }) => watchDragStart(state, document, target), {
             concurrency: "unbounded"
           })
-          const source = started.find((target) => target !== undefined)
-          if (source === undefined) break
-          const owed = yield* state.buffer.waitFor(() =>
-            page.ended || source.ended || rendererGone(source) ? ("ended" as const) : state.drags.get(page.id)
+          yield* leaveSessions(state, page, captured.target, modifierBits(event.modifiers))
+          state.pendingDrag.delete(page.id)
+          yield* protocol(captured.target.session)(
+            mouseCommand(event, captured).pipe(
+              onCaptured,
+              Effect.tapError((error) =>
+                error.reason._tag === "SessionEnded" || captured.target.ended || rendererGone(captured.target)
+                  ? Effect.sync(() => dropOrphanedDrag(state, page, captured.target))
+                  : Effect.void
+              )
+            )
           )
-          if (owed === "ended" || source.ended || rendererGone(source)) {
-            const current = state.drags.get(page.id)
-            if (current !== undefined && (current === owed || current.source === undefined)) {
-              state.drags.delete(page.id)
+          const started = yield* Effect.forEach(
+            candidates,
+            ({ document, target }) => dragStarted(state, document, target),
+            { concurrency: "unbounded" }
+          )
+          const startedOutcome = started.find((outcome) => outcome._tag === "Started")
+          if (startedOutcome !== undefined) {
+            const source = startedOutcome.target
+            const owed = yield* state.buffer.waitFor(() =>
+              page.ended || source.ended || rendererGone(source) ? ("ended" as const) : state.drags.get(page.id)
+            )
+            if (owed === "ended" || source.ended || rendererGone(source)) {
+              dropOrphanedDrag(state, page, source)
+              break
+            }
+            owed.source = source
+            if (sent.target.ended || rendererGone(sent.target)) break
+            // The move that started the drag is its first drag event, at the move's own point
+            yield* dragEvents(state, page, owed, event, sent)
+            break
+          }
+          const closedShadow = started.find((outcome) => outcome._tag === "ClosedShadow")
+          if (closedShadow !== undefined) {
+            const source = closedShadow.target
+            if (source.ended || rendererGone(source)) {
+              dropOrphanedDrag(state, page, source)
+            } else {
+              const current = state.drags.get(page.id)
+              if (current !== undefined && current.source === undefined) current.source = source
+              else if (current === undefined && !page.ended) state.pendingDrag.set(page.id, { source, dead: false })
             }
             break
           }
-          owed.source = source
-          if (sent.target.ended || rendererGone(sent.target)) break
-          // The move that started the drag is its first drag event, at the move's own point
-          yield* dragEvents(state, page, owed, event, sent)
+          const crashedTarget = started.find((outcome) => outcome._tag === "Crashed")?.target ??
+            (captured.target.ended || rendererGone(captured.target) ? captured.target : undefined)
+          if (crashedTarget !== undefined) {
+            dropOrphanedDrag(state, page, crashedTarget)
+          }
           break
         }
         case "Wheel":

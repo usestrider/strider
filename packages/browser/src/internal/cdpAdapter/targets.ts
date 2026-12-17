@@ -290,6 +290,8 @@ const dropTargetState = (state: State, target: TargetEntry): boolean => {
         drag.entered = false
       }
     }
+    const pendingDrag = state.pendingDrag.get(pageId)
+    if (pendingDrag?.source === target) pendingDrag.dead = true
   }
   let droppedCarried = false
   for (const [key, carried] of state.carried) {

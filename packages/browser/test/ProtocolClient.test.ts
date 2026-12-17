@@ -1787,6 +1787,7 @@ describe("ProtocolClient", () => {
         realms: new Map([["realm-1", realm]]),
         heldButtons: new Map(),
         drags: new Map(),
+        pendingDrag: new Map(),
         pressedOn: new Map(),
         pressedIn: new Map(),
         interceptingDrags: new Set(["page-1"]),
