@@ -473,8 +473,10 @@ export type Request =
     readonly ancestor: boolean
     /** For an iframe on the way: the identity its lookup answered, which the guarded iframe must still have. */
     readonly identity?: string
+    /** The id this guard takes, which only a `fillDisarm` naming it (or naming none) removes. */
+    readonly guard?: string | undefined
   }
-  | { readonly op: "fillDisarm" }
+  | { readonly op: "fillDisarm"; readonly guard?: string | undefined }
   /**
    * Waits for what the fill guard armed next makes of the input sent through it, answering as soon as it is known:
    * from the input's own event, before a page that its handler closes is gone, and otherwise at `fillDisarm`. Sent
@@ -4818,6 +4820,7 @@ export function engine(render: (root: SnapNode) => string) {
   // form control after selection, so validate at the cancellable native event, before its default mutation, or,
   // where the engine inserts the text itself, at the insertion, before it dispatches anything (`insert`).
   let fillGuard: {
+    readonly id: string | undefined
     remove: () => void
     blocked: string | null
     unsafe: boolean
@@ -4856,18 +4859,25 @@ export function engine(render: (root: SnapNode) => string) {
     fillGuard?.remove()
     fillGuard = null
   }
-  const fillDisarm = (): FillReport => {
+  const fillDisarm = (guard?: string): FillReport => {
+    if (guard !== undefined && fillGuard?.id !== guard) return fillReport()
     settleFill()
     const report = fillReport()
     dropFill()
     return report
   }
-  const armFill = (steps: ReadonlyArray<Step>, ancestor: boolean, identity: string | undefined) => {
+  const armFill = (
+    steps: ReadonlyArray<Step>,
+    ancestor: boolean,
+    identity: string | undefined,
+    id: string | undefined
+  ) => {
     dropFill()
     const matches = resolve(steps)
     const element = matches.length === 1 ? matches[0]! : null
     const types = ["keydown", "keypress", "keyup", "beforeinput"]
     const current = {
+      id,
       remove: () => {
         if (!ancestor) keptWindow?.observe(null)
         for (const type of types) unlisten(type, handler, true)
@@ -7522,9 +7532,11 @@ export function engine(render: (root: SnapNode) => string) {
         case "act":
           return JSON.stringify(await act(request))
         case "fillGuard":
-          return JSON.stringify(armFill(request.steps, request.ancestor, request.identity) satisfies Response)
+          return JSON.stringify(
+            armFill(request.steps, request.ancestor, request.identity, request.guard) satisfies Response
+          )
         case "fillDisarm":
-          return JSON.stringify(fillDisarm() satisfies Response)
+          return JSON.stringify(fillDisarm(request.guard) satisfies Response)
         case "fillWatch":
           return JSON.stringify(await watchFill() satisfies Response)
         case "insert":

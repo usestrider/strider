@@ -1169,6 +1169,10 @@ const sendRoutedImpl = (
         // Backends without isolated worlds retain the existing shared-world engine path.
         const directTitle = request.op === "title" && !(yield* makesNoWorlds(runtime))
         const applying = request.op === "act" && request.apply && Engine.appliesInRound(request.action)
+        const guardedPoint = request.op === "act" && request.apply &&
+            request.action._tag === "Point" && request.action.guard && request.action.guardId !== undefined
+          ? request.action.guardId
+          : undefined
         sending?.(routed.document)
         const pending = directTitle
           ? callInDocument(
@@ -1211,18 +1215,32 @@ const sendRoutedImpl = (
             applying,
             applying && Engine.focusesInRound(request.action)
           )
-        const owned = token === undefined ? pending : pending.pipe(
-          Effect.onExit((exit) =>
-            Exit.isSuccess(exit) ?
-              Effect.void :
-              releaseInDocument(runtime, routed.document, { op: "expectStop", token }, id).pipe(
-                Operation.detached,
-                Effect.catchCause((cause) => Effect.logWarning("Viewport observation cleanup failed", cause)),
-                Effect.forkIn(runtime.model.scope, { startImmediately: true })
-              )
+        const owned = token !== undefined
+          ? pending.pipe(
+            Effect.onExit((exit) =>
+              Exit.isSuccess(exit)
+                ? Effect.void
+                : releaseInDocument(runtime, routed.document, { op: "expectStop", token }, id).pipe(
+                  Operation.detached,
+                  Effect.catchCause((cause) => Effect.logWarning("Viewport observation cleanup failed", cause)),
+                  Effect.forkIn(runtime.model.scope, { startImmediately: true })
+                )
+            )
           )
-        )
-        const interruptOnNavigation = !(request.op === "act" && request.apply)
+          : guardedPoint !== undefined
+          ? pending.pipe(
+            Effect.onExit((exit) =>
+              Exit.isSuccess(exit)
+                ? Effect.void
+                : releaseInDocument(runtime, routed.document, { op: "disarm", guard: guardedPoint }, id).pipe(
+                  Operation.detached,
+                  Effect.ignore,
+                  Effect.forkIn(runtime.model.scope, { startImmediately: true })
+                )
+            )
+          )
+          : pending
+        const interruptOnNavigation = !applying
         const settled = interruptOnNavigation
           ? Effect.raceFirst(
             Effect.map(owned, (value) => ({ _tag: "Value" as const, value })),
@@ -1339,6 +1357,10 @@ export const sendCooperative = <E, R>(
         let completed = false
         type Payload<T> = T extends unknown ? Omit<T, "document" | "operation" | "session"> : never
         const applying = request.op === "act" && request.apply && Engine.appliesInRound(request.action)
+        const guardedPoint = request.op === "act" && request.apply &&
+            request.action._tag === "Point" && request.action.guard && request.action.guardId !== undefined
+          ? request.action.guardId
+          : undefined
         const command = (
           value: Payload<Engine.CooperativeCommand>
         ): Effect.Effect<Option.Option<Engine.CooperativeResponse>, SendFailure> =>
@@ -1525,7 +1547,7 @@ export const sendCooperative = <E, R>(
             ? Option.some<Navigating>({ _tag: "Navigating", frame: targetFrame })
             : Option.none()
         })
-        const interruptOnNavigation = !(request.op === "act" && request.apply)
+        const interruptOnNavigation = !applying
         const driven = interruptOnNavigation
           ? Effect.raceFirst(
             Effect.map(drive, (value) => ({ _tag: "Driven" as const, value })),
@@ -1548,10 +1570,20 @@ export const sendCooperative = <E, R>(
           }),
           Effect.ensuring(Effect.suspend(() => {
             if (!started || completed) return Effect.void
+            const disarm = guardedPoint === undefined
+              ? Effect.void
+              : releaseInDocument(runtime, destination.document, { op: "disarm", guard: guardedPoint }, id).pipe(
+                Operation.detached,
+                Effect.ignore,
+                Effect.forkIn(runtime.model.scope, { startImmediately: true }),
+                Effect.asVoid
+              )
             const cancel = Effect.ignore(cleanupCommand({ command: "cancel" }))
-            return !waitForNavigation && pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined
-              ? cancel.pipe(Effect.forkIn(runtime.model.scope, { startImmediately: true }), Effect.asVoid)
-              : cancel
+            const cleanup =
+              !waitForNavigation && pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined
+                ? cancel.pipe(Effect.forkIn(runtime.model.scope, { startImmediately: true }), Effect.asVoid)
+                : cancel
+            return Effect.andThen(disarm, cleanup)
           })),
           Effect.raceFirst(promptBlocked(page))
         )
@@ -1694,7 +1726,10 @@ export const insertText = (
 export const releaseInDocument = (
   runtime: Runtime,
   document: Target.DocumentId,
-  request: Extract<Engine.Request, { readonly op: "validationStop" | "fillDisarm" | "expectStop" | "unwatch" }>,
+  request: Extract<
+    Engine.Request,
+    { readonly op: "validationStop" | "fillDisarm" | "expectStop" | "unwatch" | "disarm" }
+  >,
   id: Diagnostics.OperationId
 ): Effect.Effect<void, SendFailure> =>
   Effect.suspend(() => {

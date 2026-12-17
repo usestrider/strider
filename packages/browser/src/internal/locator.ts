@@ -1204,48 +1204,76 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return Effect.gen({ self: this }, function*() {
       yield* Access.check(owner.grant)
       const record = yield* Operation.record
-      const hint = () =>
+      const hint = (pendingHint?: string, pendingNavigation = false) =>
         record.dispatch._tag === "MayHaveBeenSent"
           ? Option.some("The event may have been dispatched; it will not be sent again")
+          : pendingNavigation && pendingHint !== undefined
+          ? Option.some(pendingHint)
           : record.pendingNavigation !== undefined
           ? Option.some(record.pendingNavigation)
           : Option.some("Waiting for one element to match the locator")
-      const timedOut = () => {
-        const timeout = record.timeout(hint())
-        return record.dispatch._tag !== "MayHaveBeenSent" && record.pendingNavigation !== undefined
+      const timedOut = (failure?: Extract<Runtime.SendFailure, { readonly _tag: "Deadline" }>) => {
+        const timeout = record.timeout(hint(failure?.hint, failure?.pendingNavigation === true))
+        return record.dispatch._tag !== "MayHaveBeenSent" &&
+            (failure?.pendingNavigation === true || record.pendingNavigation !== undefined)
           ? Operation.markPendingNavigationTimeout(timeout)
           : timeout
       }
       const attempt = Effect.gen({ self: this }, function*() {
         if (record.left() <= 0) return yield* Effect.fail(timedOut())
         const id = record.id
-        const found = yield* Runtime.element(owner.runtime, owner.page, this.steps, id, record.budget.at).pipe(
-          Effect.mapError((failure) => this.sendFailure(operation, failure, record))
-        )
+        const found = yield* Runtime.elementOrNavigating(owner.runtime, owner.page, this.steps, id, record.budget.at)
+          .pipe(
+            Effect.mapError((failure) => this.sendFailure(operation, failure, record))
+          )
+        if (found._tag === "Navigating") return { navigating: found.frame } as const
         if (found._tag === "Response") {
           if (found.response._tag === "NoMatch") return { retry: { _tag: "NoMatch" } } as const
           return yield* this.unmatched(operation, found.response, id)
         }
         if (options?.trial === true) return "done" as const
+        const targetFrame = found.routed.hops.at(-1)?.frame ?? owner.page.id
+        if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, targetFrame) !== undefined) {
+          return { navigating: targetFrame } as const
+        }
+        const prepared = yield* Effect.raceFirst(
+          Effect.map(
+            Effect.gen(function*() {
+              // A frame may commit while its engine is installed; the node identifies the document that returned it.
+              const realm = yield* Evaluation.documentRealm(
+                owner.runtime,
+                found.node.document,
+                yield* Runtime.ownWorld(owner.runtime, Evaluation.isolatedWorld),
+                id
+              )
+              const args = yield* Evaluation.toLocal([{
+                type,
+                eventClass: options?.eventClass ?? "Event",
+                init: options?.init ?? {}
+              }], realm)
+              return { realm, args }
+            }),
+            (value) => ({ _tag: "Ready" as const, value })
+          ),
+          Effect.as(Runtime.navigationPending(owner.page, targetFrame), { _tag: "Navigating" as const })
+        ).pipe(Effect.mapError((failure) =>
+          failure._tag === "Gone"
+            ? failure.error
+            : failure._tag === "Deadline"
+            ? timedOut()
+            : this.error(operation, failure.reason, id, record.dispatch)
+        ))
+        if (prepared._tag === "Navigating") return { navigating: targetFrame } as const
+        if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, targetFrame) !== undefined) {
+          return { navigating: targetFrame } as const
+        }
         const result = yield* Effect.gen(function*() {
-          // A frame may commit while its engine is installed; the node identifies the document that returned it.
-          const realm = yield* Evaluation.documentRealm(
-            owner.runtime,
-            found.node.document,
-            yield* Runtime.ownWorld(owner.runtime, Evaluation.isolatedWorld),
-            id
-          )
-          const args = yield* Evaluation.toLocal([{
-            type,
-            eventClass: options?.eventClass ?? "Event",
-            init: options?.init ?? {}
-          }], realm)
           if (record.left() <= 0) return yield* Effect.fail({ _tag: "Deadline" } as const)
           const remote = yield* Evaluation.call(owner.runtime, {
             dispatch: record,
-            realm,
+            realm: prepared.value.realm,
             functionDeclaration: dispatchDOMEvent.toString(),
-            arguments: [{ _tag: "Node", node: found.node }, ...args],
+            arguments: [{ _tag: "Node", node: found.node }, ...prepared.value.args],
             result: "value",
             userActivation: false,
             page: Option.some(owner.page),
@@ -1293,7 +1321,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       })
       while (true) {
         record.notePendingNavigation(undefined)
-        const outcome = yield* record.bound(owner.page.input.withPermit(attempt), hint).pipe(
+        const outcome = yield* record.bound(owner.page.input.withPermit(attempt), () => hint()).pipe(
           Effect.mapError((error) =>
             Deadline.isTimeout(error) && record.dispatch._tag !== "MayHaveBeenSent" &&
               record.pendingNavigation !== undefined
@@ -1302,8 +1330,18 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           )
         )
         if (outcome === "done") return
+        if ("navigating" in outcome) {
+          yield* Runtime.awaitNavigations(owner.page, outcome.navigating, record.id, record.budget.at).pipe(
+            Effect.mapError((failure) =>
+              failure._tag === "Deadline"
+                ? timedOut(failure)
+                : this.sendFailure(operation, failure, record)
+            )
+          )
+          continue
+        }
         record.observe(outcome.retry)
-        yield* record.bound(BrowserClock.sleep(50), hint)
+        yield* record.bound(BrowserClock.sleep(50), () => hint())
       }
     }).pipe(
       Effect.raceFirst(Runtime.pageEnded(owner.page)),
@@ -1366,17 +1404,31 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             ))
             return "done" as const
           }
-          yield* FileInputImpl.validateCount(owner.runtime, found.node, given.files.length, {
-            page: Option.some(owner.page),
-            at: budget.at,
-            id
-          }).pipe(Effect.mapError((failure) =>
+          const targetFrame = found.routed.hops.at(-1)?.frame ?? owner.page.id
+          if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, targetFrame) !== undefined) {
+            return { navigating: targetFrame } as const
+          }
+          const validated = yield* Effect.raceFirst(
+            Effect.as(
+              FileInputImpl.validateCount(owner.runtime, found.node, given.files.length, {
+                page: Option.some(owner.page),
+                at: budget.at,
+                id
+              }),
+              "ok" as const
+            ),
+            Effect.as(Runtime.navigationPending(owner.page, targetFrame), "navigating" as const)
+          ).pipe(Effect.mapError((failure) =>
             failure._tag === "Gone"
               ? failure.error
               : failure._tag === "Deadline"
               ? record.timeout(Option.none())
               : this.error("Locator.setInputFiles", failure.reason, id)
           ))
+          if (validated === "navigating") return { navigating: targetFrame } as const
+          if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, targetFrame) !== undefined) {
+            return { navigating: targetFrame } as const
+          }
           yield* owner.runtime.model.adapter.setInputFiles(found.node, given.files).pipe(
             Effect.mapError((error) =>
               !Deadline.isTimeout(error) && error.reason._tag === "FileUnreadable"
@@ -1557,38 +1609,61 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           id
         ))
       }
+      const sourceFrame = source.routed.hops.at(-1)?.frame ?? owner.page.id
+      if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, sourceFrame) !== undefined) {
+        return { navigating: sourceFrame } as const
+      }
       const keys = options?.modifiers ?? []
       // Before the drag's events are sent, a timeout says what its record shows
       let timedOut = () => record.timeout(Option.none())
+      const prepared = yield* Effect.raceFirst(
+        Effect.map(
+          Effect.gen(function*() {
+            // The library's own function: the page's world where the backend makes no other
+            const realm = yield* Evaluation.documentRealm(
+              owner.runtime,
+              source.routed.document,
+              yield* Runtime.ownWorld(owner.runtime, Evaluation.isolatedWorld),
+              id
+            )
+            const rest = yield* Evaluation.toLocal(
+              [
+                options?.position ?? null,
+                options?.targetPosition ?? null,
+                {
+                  altKey: keys.includes("Alt"),
+                  ctrlKey: keys.includes("Control"),
+                  metaKey: keys.includes("Meta"),
+                  shiftKey: keys.includes("Shift")
+                }
+              ],
+              realm,
+              2
+            )
+            return { realm, rest }
+          }),
+          (value) => ({ _tag: "Ready" as const, value })
+        ),
+        Effect.as(Runtime.navigationPending(owner.page, sourceFrame), { _tag: "Navigating" as const })
+      ).pipe(Effect.mapError((failure) =>
+        failure._tag === "Gone"
+          ? failure.error
+          : failure._tag === "Deadline"
+          ? timedOut()
+          : this.error(operation, failure.reason, id, record.dispatch)
+      ))
+      if (prepared._tag === "Navigating") return { navigating: sourceFrame } as const
+      if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, sourceFrame) !== undefined) {
+        return { navigating: sourceFrame } as const
+      }
       const outcome = yield* Effect.gen(function*() {
-        // The library's own function: the page's world where the backend makes no other
-        const realm = yield* Evaluation.documentRealm(
-          owner.runtime,
-          source.routed.document,
-          yield* Runtime.ownWorld(owner.runtime, Evaluation.isolatedWorld),
-          id
-        )
-        const rest = yield* Evaluation.toLocal(
-          [
-            options?.position ?? null,
-            options?.targetPosition ?? null,
-            {
-              altKey: keys.includes("Alt"),
-              ctrlKey: keys.includes("Control"),
-              metaKey: keys.includes("Meta"),
-              shiftKey: keys.includes("Shift")
-            }
-          ],
-          realm,
-          2
-        )
         // From here the drag's events may have been sent
         timedOut = unconfirmed("The page didn't answer before the deadline; the drag's events may have been sent")
         const result = yield* Evaluation.call(owner.runtime, {
           dispatch: record,
-          realm,
+          realm: prepared.value.realm,
           functionDeclaration: syntheticDrag.toString(),
-          arguments: [{ _tag: "Node", node: source.node }, { _tag: "Node", node: target.node }, ...rest],
+          arguments: [{ _tag: "Node", node: source.node }, { _tag: "Node", node: target.node }, ...prepared.value.rest],
           result: "value",
           userActivation: false,
           page: Option.some(owner.page),
@@ -2116,18 +2191,27 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       taken: Effect.Effect<boolean, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
     ) => Effect.Effect<void, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
   ) {
+    const model = this.owner.runtime.model
+    const page = this.owner.page
+    const guard = `${page.id}:fill:${++guardTokens}`
     const targets = [
-      ...routed.hops.map((hop) => ({
+      ...routed.hops.map((hop, index) => ({
+        frame: index === 0 ? page.id : routed.hops[index - 1]!.frame,
         document: hop.document,
         steps: hop.steps,
         ancestor: true,
         identity: hop.identity
       })),
-      { document: routed.document, steps: Runtime.split(this.steps).last, ancestor: false, identity: undefined }
+      {
+        frame: routed.hops.at(-1)?.frame ?? page.id,
+        document: routed.document,
+        steps: Runtime.split(this.steps).last,
+        ancestor: false,
+        identity: undefined
+      }
     ]
     const documents = targets.map((target) => target.document)
-    const model = this.owner.runtime.model
-    const page = this.owner.page
+    const targetFrame = routed.hops.at(-1)?.frame ?? page.id
     // Taken now, while the documents are there: one that ends leaves the model, and its end with it
     const entries = new Map(
       documents.flatMap((document) => Option.toArray(model.document(document))).map((entry) => [
@@ -2173,13 +2257,72 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         record.dispatch
       )
     let outcomes: ReadonlyArray<Extract<Engine.Response, { _tag: "FillGuard" }>> | undefined
-    const disarm = Effect.forEach(documents, (document) => call(document, { op: "fillDisarm" })).pipe(
+    let remainingCleanup: ReadonlyArray<Target.DocumentId> | undefined
+    const armed: Array<(typeof targets)[number]> = []
+    const disarm = Effect.forEach(documents, (document) => call(document, { op: "fillDisarm", guard })).pipe(
       Effect.tap((answers) =>
         Effect.sync(() => {
           outcomes = answers
         })
       )
     )
+    const cleanupPreInput = Effect.fnUntraced(function*(
+      this: LocatorImpl,
+      armedTargets: ReadonlyArray<(typeof targets)[number]>,
+      watch:
+        | Fiber.Fiber<
+          Extract<Engine.Response, { _tag: "FillGuard" }>,
+          Locator.LocatorError | Target.TargetGone | Deadline.Timeout
+        >
+        | undefined
+    ) {
+      if (watch !== undefined) {
+        yield* Fiber.interrupt(watch).pipe(Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true }))
+      }
+      const pending = new Set<Target.DocumentId>(
+        armedTargets
+          .filter((entry) => Runtime.pendingNavigation(page.state.getUnsafe(), page.id, entry.frame) === undefined)
+          .map((entry) => entry.document)
+      )
+      remainingCleanup = [...pending]
+      let navigated: Target.NavigableId | undefined
+      for (const entry of armedTargets) {
+        const removal = yield* Runtime.releaseInDocument(
+          this.owner.runtime,
+          entry.document,
+          { op: "fillDisarm", guard },
+          record.id
+        ).pipe(
+          Operation.detached,
+          Effect.exit,
+          Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true })
+        )
+        if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, entry.frame) !== undefined) {
+          pending.delete(entry.document)
+          remainingCleanup = [...pending]
+          navigated ??= entry.frame
+          continue
+        }
+        const settled = yield* Effect.raceFirst(
+          Effect.map(Fiber.join(removal), (exit) => ({ _tag: "Done" as const, exit })),
+          Effect.as(Runtime.navigationPending(page, entry.frame), { _tag: "Navigating" as const })
+        ).pipe(BrowserClock.until(record.budget.at))
+        if (Option.isSome(settled)) {
+          if (settled.value._tag === "Navigating") {
+            pending.delete(entry.document)
+            remainingCleanup = [...pending]
+            navigated ??= entry.frame
+          } else if (Exit.isSuccess(settled.value.exit)) {
+            pending.delete(entry.document)
+            remainingCleanup = [...pending]
+          }
+        }
+      }
+      if (pending.size === 0) {
+        outcomes = []
+      }
+      return navigated
+    }).bind(this)
     // The browser answers for its own insertion or key alike whether it went in or the guard stopped it. Only the
     // guards know which, and the page may close before they are asked, so a wait sent before the target's is armed
     // answers from the input's own event
@@ -2188,16 +2331,39 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       Effect.void,
       () =>
         Effect.gen({ self: this }, function*() {
+          if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
+            outcomes = []
+            return { navigating: targetFrame } as const
+          }
           const watch = native
             ? yield* Effect.forkChild(call(routed.document, { op: "fillWatch" }), { startImmediately: true })
             : undefined
-          const guards = yield* Effect.forEach(targets, (target) =>
-            call(target.document, {
-              op: "fillGuard",
-              steps: target.steps,
-              ancestor: target.ancestor,
-              ...(target.identity === undefined ? {} : { identity: target.identity })
-            }))
+          const guards: Array<Extract<Engine.Response, { _tag: "FillGuard" }>> = []
+          for (const target of targets) {
+            if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, target.frame) !== undefined) {
+              yield* cleanupPreInput(armed, watch)
+              return { navigating: target.frame } as const
+            }
+            armed.push(target)
+            const reply = yield* Effect.raceFirst(
+              Effect.map(
+                call(target.document, {
+                  op: "fillGuard",
+                  steps: target.steps,
+                  ancestor: target.ancestor,
+                  ...(target.identity === undefined ? {} : { identity: target.identity }),
+                  guard
+                }),
+                (value) => ({ _tag: "Guard" as const, value })
+              ),
+              Effect.as(Runtime.navigationPending(page, target.frame), { _tag: "Navigating" as const })
+            )
+            if (reply._tag === "Navigating") {
+              yield* cleanupPreInput(armed, watch)
+              return { navigating: target.frame } as const
+            }
+            guards.push(reply.value)
+          }
           const taken = disarm.pipe(
             Effect.map((answers) => answers.every((guard) => guard.blocked === null) && answers.at(-1)?.taken === true),
             Effect.catchIf(
@@ -2209,14 +2375,25 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           )
           // Guards armed on iframes that no longer hold the hops' frames guard another frame: insert nothing
           if (
-            guards.some((guard) =>
-              guard.held === false
+            guards.some((g) =>
+              g.held === false
             )
           ) {
-            yield* disarm
+            const navigated = yield* cleanupPreInput(armed, watch)
+            if (navigated !== undefined) return { navigating: navigated } as const
             return { retry: { _tag: "NoMatch" } as Engine.NotReady }
           }
-          if (guards.every((guard) => guard.blocked === null)) yield* send(events, [], false, taken)
+          const preBlocked = guards.find((g) => g.blocked !== null)?.blocked ?? null
+          if (preBlocked !== null) {
+            const navigated = yield* cleanupPreInput(armed, watch)
+            if (navigated !== undefined) return { navigating: navigated } as const
+            return { retry: { _tag: "PreparingFocus", from: preBlocked } as Engine.NotReady }
+          }
+          if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
+            yield* cleanupPreInput(armed, watch)
+            return { navigating: targetFrame } as const
+          }
+          yield* send(events, [], false, taken)
           const answers = outcomes ?? (yield* disarm)
           const blocked = answers.find((guard) => guard.blocked !== null)?.blocked ?? null
           const failed = answers.some((guard) => guard.unsafe) ||
@@ -2242,21 +2419,24 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             ? "done" as const
             : { retry: { _tag: "PreparingFocus", from: blocked } as Engine.NotReady }
         }),
-      () =>
-        outcomes !== undefined ? Effect.void : Effect.gen({ self: this }, function*() {
+      () => {
+        if (outcomes !== undefined) return Effect.void
+        const cleanupDocs = remainingCleanup ?? armed.map((target) => target.document)
+        if (cleanupDocs.length === 0) return Effect.void
+        return Effect.gen({ self: this }, function*() {
           // Close the permit while we still own it. Taking it again in the cleanup fiber would queue
           // behind already waiting input, which must not run through the guard we are removing.
           yield* this.owner.page.input.resize(0)
           yield* Effect.gen({ self: this }, function*() {
             const cleanup = yield* Operation.record
-            const outcomes = yield* Effect.forEach(documents, (document) =>
+            const results = yield* Effect.forEach(cleanupDocs, (document) =>
               Runtime.releaseInDocument(
                 this.owner.runtime,
                 document,
-                { op: "fillDisarm" },
+                { op: "fillDisarm", guard },
                 cleanup.id
               ).pipe(Effect.exit))
-            const failed = outcomes.find(Exit.isFailure)
+            const failed = results.find(Exit.isFailure)
             if (failed !== undefined) return yield* Effect.failCause(failed.cause)
             yield* this.owner.page.input.resize(1)
           }).pipe(
@@ -2272,6 +2452,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true })
           )
         })
+      }
     )
   }
 
@@ -2503,7 +2684,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         readonly guardFill: (
           events: ReadonlyArray<Adapter.InputEvent>
         ) => Effect.Effect<
-          "done" | { readonly retry: Engine.NotReady },
+          "done" | { readonly retry: Engine.NotReady } | { readonly navigating: Target.NavigableId },
           Locator.LocatorError | Target.TargetGone | Deadline.Timeout
         >
       },
@@ -2852,7 +3033,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           // Input to a page is serialized; acquiring the permit takes from the deadline, and the checks run again
           const underPermit = Effect.fnUntraced(function*(this: LocatorImpl, stability?: string) {
             const apply = options?.trial !== true
-            const guardId = Option.isSome(verdict) ? verdict.value.request.token : id
+            const guardId = Option.isSome(verdict) ? verdict.value.request.token : `${owner.page.id}:${++guardTokens}`
             const answer = yield* round(
               Runtime.roundCap(record.left()),
               apply,
@@ -2870,9 +3051,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             const disarm = this.disarm(answer.routed.document, guardId, id)
             const sourceFrameOf = (routed: Runtime.Routed): Target.NavigableId =>
               routed.hops.at(-1)?.frame ?? owner.page.id
-            const disarmBeforeRetry = (sourceFrame: Target.NavigableId): Effect.Effect<void> => {
-              if (Option.isNone(verdict)) return Effect.ignore(disarm)
-              return Effect.gen({ self: this }, function*() {
+            const disarmBeforeRetry = (sourceFrame: Target.NavigableId): Effect.Effect<void> =>
+              Effect.gen({ self: this }, function*() {
                 const removal = yield* disarm.pipe(
                   Operation.detached,
                   Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true })
@@ -2885,7 +3065,6 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                   Runtime.navigationPending(owner.page, sourceFrame).pipe(Effect.asVoid)
                 ).pipe(BrowserClock.until(record.budget.at), Effect.asVoid)
               })
-            }
             const again = yield* settle(answer).pipe(
               // A guard the round armed comes off when the point outside its frame wasn't ready
               Effect.tap((ready) =>
