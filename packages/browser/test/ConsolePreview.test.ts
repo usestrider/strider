@@ -314,6 +314,12 @@ describe("ConsolePreview.remote", () => {
     )
   })
 
+  it("removes a multiline method frame whose name begins with eval at", () => {
+    // Chromium 155's console argument when the method ["eval at first\n    at second"] logs new Error("boom").
+    const description = "Error: boom\n    at eval at first\n    at second (a.js:1:51)\n    at a.js:1:105"
+    assert.strictEqual(ConsolePreview.remote({ type: "object", subtype: "error", description }, "v8"), "Error: boom")
+  })
+
   it("keeps a message line ending in a comma and an anonymous marker", () => {
     // Chromium 155's console argument for new Error("boom\n    at detail, <anonymous>").
     const message = "Error: boom\n    at detail, <anonymous>"
