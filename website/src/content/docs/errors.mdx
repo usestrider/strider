@@ -138,7 +138,9 @@ value seen, and `history` every value seen. When a handler fails, the message de
 `handlerFailure.error` retains the original callback error for recovery. A callback `Timeout` or `TargetGone`
 passes through as itself instead of becoming `ExpectationFailed`. When the locator matched nothing, `nearest` is an accessibility
 snapshot of what its first steps found, up to the step that matched nothing. When the locator ends with a
-`getByRole` and a name, `suggestions` are locators for elements with that role and a similar name:
+`getByRole` and a name, `suggestions` are locators for elements with that role and a similar name. When the deadline
+expires while waiting for a pending cross-document navigation to end, `history` records that pending navigation entry
+and `nearest` and `suggestions` are omitted:
 
 ```ts
 import { Expect, Page } from "@usestrider/browser"

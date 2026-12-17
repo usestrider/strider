@@ -641,7 +641,8 @@ export interface ReadonlyLocator
    *
    * **Gotchas**
    *
-   * It resolves the element now and never waits: no match fails with `NoMatch`, several with `StrictViolation`,
+   * It resolves the element now and never waits for a match (waiting only for an already-pending cross-document
+   * navigation in its frame or an ancestor to end): no match fails with `NoMatch`, several with `StrictViolation`,
    * and a ref the page no longer holds with `StaleRef`. The locator names the element as the page is now; one
    * that falls back to a position finds whatever element is in that place later.
    *
@@ -1006,7 +1007,8 @@ export interface ReadonlyLocator
    *
    * **Gotchas**
    *
-   * Fails with NoMatch or StrictViolation unless exactly one element matches; never waits.
+   * Fails with NoMatch or StrictViolation unless exactly one element matches; never waits for a match (waiting only
+   * for an already-pending cross-document navigation in its frame or an ancestor to end).
    * Unlike Playwright, unsupported kinds return false, and only kinds supported by Strider's
    * editing actions qualify. Strider also honors aria-readonly on native inputs and contenteditable
    * elements. Use toBeEditable when the state
@@ -1673,7 +1675,8 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Details**
    *
-   * The match is resolved now, as `evaluate` resolves it, and never waited for: no match fails with `NoMatch`,
+   * The match is resolved now, as `evaluate` resolves it, and never waited for (waiting only for an already-pending
+   * cross-document navigation in its frame or an ancestor to end): no match fails with `NoMatch`,
    * and several with `StrictViolation`. Arguments cross as they do for `evaluate`.
    *
    * **Gotchas**
@@ -2888,7 +2891,8 @@ export class StaleRef extends Schema.Error<StaleRef>("@usestrider/browser/Locato
 }
 
 /**
- * Reason for a read that found nothing to read: a read never waits, so it fails at once.
+ * Reason for a read that found nothing to read: a read never waits for a match (only for an already-pending
+ * cross-document navigation to end), so it fails at once when nothing matches.
  *
  * **Example** (Reading a banner that may not be there)
  *

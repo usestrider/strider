@@ -6,7 +6,10 @@
  */
 import { assert, describe, layer } from "@effect/vitest"
 import { Browser, Deadline, NetworkRequest, PageNavigation } from "@usestrider/browser"
+import * as Cause from "effect/Cause"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
@@ -26,9 +29,15 @@ interface HeldRequest {
  */
 const stallingServer = Effect.acquireRelease(
   Effect.promise(() =>
-    new Promise<{ server: http.Server; held: Map<string, HeldRequest>; reset: Map<string, number> }>(
+    new Promise<{
+      server: http.Server
+      held: Map<string, HeldRequest>
+      waiters: Map<string, Deferred.Deferred<void>>
+      reset: Map<string, number>
+    }>(
       (resolve, reject) => {
         const held = new Map<string, HeldRequest>()
+        const waiters = new Map<string, Deferred.Deferred<void>>()
         // The paths reset, with how many requests for each arrived after
         const reset = new Map<string, number>()
         const server = http.createServer((request, response) => {
@@ -45,11 +54,16 @@ const stallingServer = Effect.acquireRelease(
             return
           }
           held.set(url.pathname, { request, response })
+          const waiter = waiters.get(url.pathname)
+          if (waiter !== undefined) {
+            waiters.delete(url.pathname)
+            Deferred.doneUnsafe(waiter, Effect.void)
+          }
         })
         server.once("error", reject)
         server.listen(0, "127.0.0.1", () => {
           server.removeListener("error", reject)
-          resolve({ server, held, reset })
+          resolve({ server, held, waiters, reset })
         })
       }
     )
@@ -61,15 +75,21 @@ const stallingServer = Effect.acquireRelease(
         server.closeAllConnections()
       })
     )
-).pipe(Effect.map(({ held, reset, server }) => {
+).pipe(Effect.map(({ held, reset, server, waiters }) => {
   const origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`
   return {
     origin,
     fixture: (html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`,
     /** Resolves once the browser has requested the path. */
     requested: (path: string) =>
-      Effect.promise(async () => {
-        while (!held.has(path)) await new Promise((resolve) => setTimeout(resolve, 10))
+      Effect.suspend(() => {
+        if (held.has(path)) return Effect.void
+        let waiter = waiters.get(path)
+        if (waiter === undefined) {
+          waiter = Deferred.makeUnsafe<void>()
+          waiters.set(path, waiter)
+        }
+        return Deferred.await(waiter)
       }),
     /** Answers a held request with `status` and optional HTML body. */
     respond: (path: string, status: number, html?: string) =>
@@ -138,7 +158,24 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
               { waitUntil: "load" }
             )
             const { elapsed, exit } = yield* timed(page.locator("#target").click().pipe(Deadline.within("1 second")))
-            assert.isTrue(exit._tag === "Failure", `covered click: ${String(exit)} after ${elapsed} ms`)
+            assert(Exit.isFailure(exit), `covered click: ${String(exit)} after ${elapsed} ms`)
+            const failure = Cause.findErrorOption(exit.cause)
+            assert(Option.isSome(failure), `covered click died or was interrupted: ${String(exit)}`)
+            const error = failure.value
+            assert(Deadline.isTimeout(error), `covered click: ${String(error)} after ${elapsed} ms`)
+            assert(Option.isSome(error.hint), String(error))
+            if (name === "WebKit" && error.phase === "dispatchedUnconfirmed") {
+              // Stock WebKit's Automation.performInteractionSequence stays pending while the navigation is stalled
+              assert.strictEqual(error.diagnostics.dispatch._tag, "MayHaveBeenSent", String(error))
+            } else {
+              assert.strictEqual(error.diagnostics.dispatch._tag, "NotSent", String(error))
+              assert.isTrue(
+                error.hint.value.includes("/unrelated") || error.hint.value.includes("cover"),
+                `unexpected covered click timeout hint: ${error.hint.value}`
+              )
+            }
+            yield* served.respond("/unrelated", 204)
+            assert.isUndefined(yield* page.evaluateInMainWorld(() => (window as any).clicked))
           })),
         timeout
       )
@@ -178,6 +215,7 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
             const served = yield* stallingServer
             const page = yield* Browser.newPage()
             yield* page.goto(served.fixture("<p>start</p>"), { waitUntil: "load" })
+            const stallRequest = yield* NetworkRequest.next(page, { url: "**/stall" })
             const going = yield* Effect.forkChild(
               timed(
                 page.goto(`${served.origin}/stall`, { waitUntil: "load" }).pipe(
@@ -187,8 +225,7 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
               ),
               { startImmediately: true }
             )
-            yield* served.requested("/stall")
-            yield* Effect.sleep("1 second")
+            yield* Effect.all([served.requested("/stall"), stallRequest], { concurrency: "unbounded" })
             const destroyed = performance.now()
             yield* served.destroy("/stall")
             const { elapsed, exit } = yield* Fiber.join(going)
