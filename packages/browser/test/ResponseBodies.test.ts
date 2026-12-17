@@ -291,6 +291,39 @@ describe("the body of a response a route fulfilled", () => {
       })))
   }
 
+  it.live("keeps separate stream subscribers' fulfilled bytes independent without responseBodyChunks", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const world = setup(asked, Option.none())
+      const first = yield* NetworkResponse.next(world.page, { url: "**/data", body: "stream" })
+      const second = yield* NetworkResponse.next(world.page, { url: "**/data", body: "stream" })
+      yield* world.publishWith(undefined, Option.some(new TextEncoder().encode("original")))
+      const chunk = Option.getOrThrow(yield* Stream.runHead((yield* first).body))
+      chunk.fill(0)
+      assert.strictEqual(yield* (yield* second).body.pipe(Stream.decodeText(), Stream.mkString), "original")
+    })))
+
+  it.live("keeps a CapturedResponse's reads independent when its stream chunk is mutated", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const world = setup(asked, Option.none())
+      const wait = yield* NetworkResponse.next(world.page, {
+        url: "**/data",
+        body: (message) =>
+          Effect.gen(function*() {
+            const chunk = Option.getOrThrow(yield* Stream.runHead(message.stream))
+            chunk.fill(0)
+            return yield* message.text
+          })
+      })
+      yield* world.publishWith(undefined, Option.some(new TextEncoder().encode("original")))
+      const captured = yield* wait
+      assert.strictEqual(captured.body, "original")
+      assert.strictEqual(yield* captured.text, "original")
+      const chunk = Option.getOrThrow(yield* Stream.runHead(captured.stream))
+      chunk.fill(0)
+      assert.strictEqual(yield* captured.text, "original")
+      assert.strictEqual(yield* captured.stream.pipe(Stream.decodeText(), Stream.mkString), "original")
+    })))
+
   it.live("is the route's bytes, without asking the browser, even when the page canceled the load", () =>
     Effect.scoped(Effect.gen(function*() {
       const world = setup(asked, Option.none())
