@@ -1075,7 +1075,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           "Locator.press",
           options,
           focusChecks,
-          { _tag: "Focus", recipient: true },
+          { _tag: "Focus", recipient: true, forTyping: true },
           (_ready, io, record) => {
             const state = this.owner.page.inputState
             const refusal = refused(state, key, layout, wanted)
@@ -1105,7 +1105,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       "Locator.pressSequentially",
       options,
       focusChecks,
-      { _tag: "Focus", recipient: true },
+      { _tag: "Focus", recipient: true, forTyping: true },
       (_ready, io, record) =>
         Effect.as(
           Effect.forEach(characters, (character, index) =>

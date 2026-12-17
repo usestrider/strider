@@ -615,6 +615,25 @@ export const take = (expectations: Expectations, url: string): Expected | undefi
 }
 
 /**
+ * The navigation that replaced one the browser cancelled before announcing the replacement's start: the earliest
+ * sent of the navigable's navigate commands still waiting for their navigation to start, replied or not, when the
+ * adapter processes the cancel (`waiting`, in the order they were sent), other than the cancelled navigation's own.
+ * Navigating a frame aborts the navigation in progress there, and Firefox and stock WebKit report that abort before
+ * the new navigation starts. The caller reads `waiting` as it processes the cancel and, for a failure it resolves
+ * later, keeps that list. The replacement's later start takes the command's expectation, so it reports under the same
+ * id.
+ */
+export const replacement = (
+  waiting: Iterable<PageNavigation.Id>,
+  navigation: PageNavigation.Id
+): PageNavigation.Id | undefined => {
+  for (const id of waiting) {
+    if (id !== navigation) return id
+  }
+  return undefined
+}
+
+/**
  * A command that never started its navigation: once the events before its reply are folded (`drained`), its
  * expectation is taken back and the navigation reported started and failed, in one step of the worker. An event
  * that announced it first took the expectation, and then nothing is reported here (QUIRKS.md, Q233).
@@ -972,12 +991,16 @@ export const consoleMethod = (type: string | undefined, level: string = type ?? 
 /** A console argument as CDP and WebKit describe one: a `Runtime.RemoteObject`. */
 export type RemoteObject = ConsolePreview.Remote
 
-/** A remote object's text, as the console prints it: an object as a preview of its value. */
-export const textOf = (value: RemoteObject): string => ConsolePreview.remote(value)
+/**
+ * A remote object's text, as the console prints it: an object as a preview of its value, read as the engine that
+ * described it (V8's for CDP, WebKit's).
+ */
+export const textOf = (value: RemoteObject, engine: ConsolePreview.Engine): string =>
+  ConsolePreview.remote(value, engine)
 
 /** A console argument, for the Console Standard's formatter (QUIRKS.md, Q33). */
-export const argumentOf = (value: RemoteObject): ConsoleFormat.Argument => ({
-  text: textOf(value),
+export const argumentOf = (engine: ConsolePreview.Engine) => (value: RemoteObject): ConsoleFormat.Argument => ({
+  text: textOf(value, engine),
   value: value.type === "string" || value.type === "number"
     ? (typeof value.value === "string" || typeof value.value === "number" ? value.value : undefined) ??
       (value.unserializableValue === undefined ? undefined : Number(value.unserializableValue))

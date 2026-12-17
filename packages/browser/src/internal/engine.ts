@@ -186,8 +186,21 @@ export type Action =
     readonly guardId?: string | undefined
     readonly checked?: boolean | undefined
   }
-  /** With `recipient`, it refuses when another element then has the focus, as keys sent to the page would reach that. */
-  | { readonly _tag: "Focus"; readonly recipient?: boolean }
+  | {
+    readonly _tag: "Focus"
+    /**
+     * With `recipient`, refuses when another element then has the focus, as keys sent to the page would reach that.
+     *
+     * @default false
+     */
+    readonly recipient?: boolean | undefined
+    /**
+     * Whether to put the caret at the start of an `<input>` that wasn't focused, for the keys typed next.
+     *
+     * @default false
+     */
+    readonly forTyping?: boolean | undefined
+  }
   | { readonly _tag: "SelectText" }
   | { readonly _tag: "Blur" }
   | { readonly _tag: "Scroll" }
@@ -1071,6 +1084,8 @@ export function engine(render: (root: SnapNode) => string) {
     tabIndex: getter(HTMLElement.prototype, "tabIndex"),
     innerText: getter(HTMLElement.prototype, "innerText"),
     activeElement: getter(Document.prototype, "activeElement"),
+    setSelectionRange: method(HTMLInputElement.prototype, "setSelectionRange"),
+    modifySelection: method(Selection.prototype, "modify"),
     documentElement: getter(Document.prototype, "documentElement"),
     scrollingElement: getter(Document.prototype, "scrollingElement"),
     body: getter(Document.prototype, "body"),
@@ -1212,6 +1227,11 @@ export function engine(render: (root: SnapNode) => string) {
   const svgFocus = SVGElement.prototype.focus
   const htmlBlur = HTMLElement.prototype.blur
   const svgBlur = SVGElement.prototype.blur
+  /**
+   * The input types that edit text as a text field, with the page's selection inside them while focused, but throw
+   * from `setSelectionRange`.
+   */
+  const textFieldsWithoutSelectionApi: ReadonlySet<string> = new Set(["number", "email"])
   /** Focuses an HTML or SVG element. */
   const focus = (element: HTMLElement | SVGElement): void =>
     call(element instanceof SVGElement ? svgFocus : htmlFocus, element, [])
@@ -5212,10 +5232,36 @@ export function engine(render: (root: SnapNode) => string) {
         return answer
       }
       case "Focus": {
-        if (element instanceof HTMLElement || element instanceof SVGElement) focus(element)
+        const focusable = element instanceof HTMLElement || element instanceof SVGElement
+        // Whether the page's focus is already on it, read without `document.hasFocus()`, which is false whenever a
+        // page's window lacks system focus (for example, when another window took focus under a window manager, or
+        // without focus emulation): the caret would otherwise go back to the start on every key
+        const wasFocused = focusable && deepActiveElement() === element
+        if (focusable) focus(element)
         // Keys need no focused element: with none, they reach the body, as a shortcut's listener expects
         const miss = action.recipient === true && !nothingFocused() ? focusElsewhere(element) : null
-        return miss === null ? answer : focusMissed(element, miss)
+        if (miss !== null) return focusMissed(element, miss)
+        // Keys typed into an input that wasn't focused go at the start of its value, not over a selection it kept
+        // from before or the whole value, which stock WebKit selects when an input gains focus
+        if (
+          action.forTyping === true && !wasFocused && element instanceof HTMLInputElement &&
+          deepActiveElement() === element
+        ) {
+          try {
+            dom.setSelectionRange(element, 0, 0)
+          } catch {
+            // Types without the selection API throw. Of those, the ones in `textFieldsWithoutSelectionApi` still edit
+            // text, and stock WebKit selects their whole value on focus: moving the page's selection to the start of
+            // the editable value collapses it there without key, input, or select events. Firefox keeps an input's
+            // selection apart from the page's, so there it doesn't reach the input. The others, such as checkbox or
+            // range, edit no text, and the page's selection belongs to other text, which this would collapse.
+            const selection = getSelection()
+            if (selection !== null && textFieldsWithoutSelectionApi.has(element.type)) {
+              dom.modifySelection(selection, "move", "backward", "documentboundary")
+            }
+          }
+        }
+        return answer
       }
       case "Scroll":
         dom.scrollIntoView(element, { block: "center", inline: "center", behavior: "instant" })
