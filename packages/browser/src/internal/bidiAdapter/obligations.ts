@@ -24,11 +24,16 @@ import { setFilesError } from "./input.ts"
 import { bidiHeaders, bytesOf, bytesText, fieldsOf, headersOf, originOf, resourceType } from "./mapping.ts"
 import {
   type Event,
+  type HeldChallenge,
+  isChallengeResponse,
   navigableOf,
+  networkContextOf,
   type ObligationEntry,
+  type PendingAnswer,
   type Phase,
   placement,
   type RequestEntry,
+  settleChallenge,
   type State
 } from "./state.ts"
 import * as Windows from "./windows.ts"
@@ -74,6 +79,7 @@ export const pause = (
   params: {
     readonly request: Network.RequestData
     readonly context: string | null
+    readonly userContext?: string | null | undefined
     readonly navigation: string | null
     readonly intercepts?: ReadonlyArray<string> | undefined
   },
@@ -81,10 +87,13 @@ export const pause = (
   request: NetworkRequest.NetworkRequest,
   response: Option.Option<NetworkResponse.NetworkResponse>,
   challenge?: Network.AuthChallenge,
-  authSource?: "server" | "proxy"
+  authSource?: "server" | "proxy",
+  preFacts?: ReadonlyArray<Adapter.Fact>
 ): boolean => {
   const navigable = navigableOf(state, params.context)
   const where = navigable === undefined ? undefined : placement(navigable)
+  const entry = state.requests.get(params.request.request)
+  const context = networkContextOf(state, params, entry)
   const wanted = [...state.intercepts.values()].some((intercept) =>
     (params.intercepts ?? []).includes(intercept.bidi) && intercept.phases.includes(phase) &&
     (where === undefined
@@ -96,14 +105,25 @@ export const pause = (
   // gives this hop
   const carried = phase === "request" ? state.carried.get(params.request.request)?.change : undefined
   if (!wanted) {
-    state.buffer.later(
-      carried === undefined
-        ? continued(state, phase, params.request.request, authSource)
-        : state.send(Network.continueRequest({
-          request: params.request.request,
-          headers: bidiHeaders(Kit.applyHeaderChange(carried, headersOf(params.request.headers)))
-        }))
-    )
+    // Going on unanswered gives no credentials of Strider's, so a challenge's response is the hop's
+    if (phase === "auth") settleChallenge(state, entry)
+    const resume = carried === undefined
+      ? continued(state, phase, params.request.request, authSource)
+      : state.send(Network.continueRequest({
+        request: params.request.request,
+        headers: bidiHeaders(Kit.applyHeaderChange(carried, headersOf(params.request.headers)))
+      }))
+    if (
+      phase === "response" && entry !== undefined && Option.isSome(response) &&
+      isChallengeResponse(context, params.request.request, response.value)
+    ) {
+      entry.challenge = {
+        preFacts: preFacts ?? [],
+        response: response.value,
+        pendingContinue: false
+      }
+    }
+    state.buffer.later(resume)
     return false
   }
   const obligation = state.ids.obligation()
@@ -116,7 +136,9 @@ export const pause = (
     carried,
     url: params.request.url,
     navigation: params.navigation !== null,
-    response: phase === "response" ? Option.getOrUndefined(response) : undefined
+    context,
+    response: phase === "response" ? Option.getOrUndefined(response) : undefined,
+    ...(phase === "response" && preFacts !== undefined ? { preFacts } : {})
   })
   state.buffer.emit({
     _tag: "ObligationOpened",
@@ -148,13 +170,14 @@ export const settled = (
   entry: RequestEntry,
   delivered: Pick<NetworkResponse.NetworkResponse, "status" | "statusText" | "headers" | "headerFields"> | undefined
 ) => {
-  const response = entry.answering
-  if (response === undefined) return
+  const answering = entry.answering
+  if (answering === undefined) return
   entry.answering = undefined
   if (delivered !== undefined) {
+    for (const fact of answering.preFacts) state.buffer.emit(fact)
     state.buffer.emit({
       _tag: "ResponseReceived",
-      response: new NetworkResponse.NetworkResponse({ ...response, ...delivered })
+      response: new NetworkResponse.NetworkResponse({ ...answering.response, ...delivered })
     })
   }
 }
@@ -163,7 +186,8 @@ export const settled = (
  * Continues a paused response, reported as the page gets it, with the status and headers the route continued it
  * with. It is reported when the browser accepts the command; a refused one reports nothing, and the response stays
  * paused for the default. Completion before the reply reports what Firefox delivered instead, and a failure or the
- * end of the request's page reports nothing.
+ * end of the request's page reports nothing. If the continued response is a challenged 401 or 407, it is held as a
+ * challenge once accepted rather than reported immediately.
  */
 const responded = <A, E>(
   state: State,
@@ -176,6 +200,7 @@ const responded = <A, E>(
     const original = obligation.response
     const entry = state.requests.get(obligation.request)
     if (original === undefined || entry === undefined) return send
+    const preFacts = obligation.preFacts ?? []
     const response = new NetworkResponse.NetworkResponse({
       ...original,
       ...(status === undefined ? {} : {
@@ -184,19 +209,42 @@ const responded = <A, E>(
       }),
       ...(headers === undefined ? {} : HeaderFields.of(fieldsOf(bidiHeaders(headers))))
     })
-    entry.answering = response
+    if (isChallengeResponse(obligation.context, obligation.request, response)) {
+      const challenge: HeldChallenge = {
+        preFacts,
+        response,
+        pendingContinue: true
+      }
+      entry.challenge = challenge
+      return send.pipe(
+        Effect.onError(() =>
+          Effect.sync(() => {
+            if (entry.challenge === challenge && challenge.pendingContinue) entry.challenge = undefined
+          })
+        ),
+        Effect.tap(() =>
+          state.buffer.run(() => {
+            if (entry.challenge !== challenge) return
+            challenge.pendingContinue = false
+          })
+        )
+      )
+    }
+    const answering: PendingAnswer = { preFacts, response }
+    entry.answering = answering
     return send.pipe(
       Effect.onError(() =>
         Effect.sync(() => {
-          if (entry.answering === response) entry.answering = undefined
+          if (entry.answering === answering) entry.answering = undefined
         })
       ),
       // The request spans its redirect hops: a reply reports only the answer its own command carried, if nothing
       // has settled or replaced it since
       Effect.tap(() =>
         state.buffer.run(() => {
-          if (entry.answering !== response) return
+          if (entry.answering !== answering) return
           entry.answering = undefined
+          for (const fact of answering.preFacts) state.buffer.emit(fact)
           state.buffer.emit({ _tag: "ResponseReceived", response })
         })
       )
@@ -228,8 +276,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         // The browser's own ask for the site's icon: no route sees it, so the browser answers its challenge as it would
         return void state.buffer.later(continued(state, "auth", params.request.request, "server"))
       }
-      if (request === undefined || !params.isBlocked) return
-      const context = state.contextsByBidi.get(params.userContext ?? "") ?? navigableOf(state, params.context)?.context
+      if (request === undefined) return
+      if (request.challenge !== undefined) request.challenge.pendingContinue = false
+      // The browser answers a challenge nothing blocks, with no credentials of Strider's
+      if (!params.isBlocked) {
+        settleChallenge(state, request)
+        return
+      }
+      const context = networkContextOf(state, params, request)
       const proxyHeader = params.response.headers.find((header) => header.name.toLowerCase() === "proxy-authenticate")
       const website = params.response.headers.find((header) => header.name.toLowerCase() === "www-authenticate")
       const proxyChallenge = proxyHeader === undefined ? undefined : websiteChallenge(bytesText(proxyHeader.value))
@@ -253,6 +307,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const attempted = context.proxyAttempts?.has(params.request.request) === true
         context.proxyAttempts ??= new Set()
         context.proxyAttempts.add(params.request.request)
+        if (attempted) settleChallenge(state, request)
         state.buffer.later(state.send(Network.continueWithAuth({
           request: params.request.request,
           ...(attempted
@@ -281,7 +336,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(BrowsingContext.userPromptOpened, (params, { state }) => {
       const navigable = navigableOf(state, params.context)
-      if (navigable === undefined) return
+      if (navigable === undefined) {
+        return
+      }
       const prompt = state.ids.prompt()
       const obligation = state.ids.obligation()
       state.obligations.set(obligation, {
@@ -312,15 +369,21 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(BrowsingContext.userPromptClosed, (params, { state }) => {
       for (const [id, obligation] of state.obligations) {
-        if (obligation._tag !== "Prompt" || obligation.context !== params.context) continue
+        if (obligation._tag !== "Prompt" || obligation.context !== params.context) {
+          continue
+        }
         state.obligations.delete(id)
         // A refused beforeunload prompt keeps the page open, so a later end isn't the close's
         if (obligation.beforeUnload && !params.accepted) {
           const navigable = navigableOf(state, params.context)
-          if (navigable !== undefined) navigable.page.closeRequested = undefined
+          if (navigable !== undefined) {
+            navigable.page.closeRequested = undefined
+          }
           // The blank tab the close added to keep its window goes again, leaving the page alone there
           const blank = Windows.refused(state, params.context)
-          if (blank !== undefined) state.buffer.later(Windows.close(state, blank))
+          if (blank !== undefined) {
+            state.buffer.later(Windows.close(state, blank))
+          }
         }
         state.buffer.emit({
           _tag: "PromptClosed",
@@ -340,7 +403,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Input.fileDialogOpened, (params, { state }) => {
       const navigable = navigableOf(state, params.context)
-      if (navigable === undefined) return
+      if (navigable === undefined) {
+        return
+      }
       const obligation = state.ids.obligation()
       const element = params.element?.sharedId
       state.obligations.set(obligation, { _tag: "FileChooser", id: obligation, context: params.context, element })
@@ -523,6 +588,11 @@ export const resolve = Effect.fnUntraced(function*(state: State, id: Adapter.Obl
         : undefined
       const limit = url === undefined ? undefined : continueUrlRefusal(obligation, url)
       if (limit !== undefined) return yield* Effect.fail(Kit.unsupported("interception.continueUrl", limit))
+      const entry = state.requests.get(obligation.request)
+      // Only credentials sent make Firefox send the request again; any other answer leaves the challenge the response
+      const credentials = decision._tag === "ProvideCredentials" &&
+        (decision.once !== true || (entry !== undefined && entry.credentialsAttempted !== true))
+      if (obligation.phase === "auth" && !credentials) yield* state.buffer.run(() => settleChallenge(state, entry))
       yield* Kit.protocol(decide(state, obligation, decision))
       state.obligations.delete(id)
       // A request's collected body is kept until it is given up
