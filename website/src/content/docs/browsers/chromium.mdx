@@ -191,11 +191,13 @@ const program = Effect.fn("program")(function*() {
 })
 ```
 
-**[Routes](/docs/events/routes) pause CORS preflights before the request they precede.** Unlike Firefox (which pauses
-the request first and skips the preflight when the request is fulfilled) and stock WebKit (which never pauses
-`OPTIONS`), Chromium pauses the `OPTIONS` preflight before the request at both the request and response phases. Even a
-route that fulfills a preflighted cross-origin request still sees its `OPTIONS` preflight first, so it must answer
-`OPTIONS` (or let it continue to a server that accepts it) and include the headers CORS needs:
+**[Routes](/docs/events/routes) pause CORS preflights before the request they precede.** At the request phase,
+Chromium pauses the `OPTIONS` preflight before the request it precedes, unlike Firefox (which pauses the request first
+and pauses `OPTIONS` only after the request is continued, skipping the preflight when the request is fulfilled) and
+stock WebKit (which never pauses a CORS preflight at either phase). At the response phase, both Chromium and Firefox
+pause the `OPTIONS` preflight before the request. Even a route that fulfills a preflighted cross-origin request on
+Chromium still sees its `OPTIONS` preflight first, so it must answer `OPTIONS` (or let it continue to a server that
+accepts it) and include the headers CORS needs:
 
 ```ts
 import { Page, Route } from "@usestrider/browser"

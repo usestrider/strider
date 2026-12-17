@@ -242,7 +242,7 @@ export const preflightReported: Readonly<Record<"Chromium" | "Firefox" | "WebKit
 /**
  * When a request-phase route pauses a cross-origin request's CORS preflight (`OPTIONS`): Chromium pauses `OPTIONS`
  * before the request it precedes, Firefox pauses the request first and `OPTIONS` only after the request is continued,
- * and stock WebKit never pauses `OPTIONS` at either phase.
+ * and stock WebKit never pauses the CORS preflight at either phase.
  */
 export const preflightRouted: Readonly<Record<"Chromium" | "Firefox" | "WebKit", "before" | "after" | "never">> = {
   Chromium: "before",
