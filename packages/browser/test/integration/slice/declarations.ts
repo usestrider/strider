@@ -2498,6 +2498,29 @@ export const declarations = (
         timeout
       )
 
+      it.effect("reports the authenticated response when the challenge clears site storage", () =>
+        Effect.gen(function*() {
+          if (name === "WebKit") {
+            return
+          }
+          const { origin } = yield* site
+          const page = yield* Browser.newPage({
+            httpCredentials: { origin, username: "strider", password: Redacted.make("secret") }
+          })
+          yield* page.goto(origin)
+          yield* page.evaluate(async () => {
+            for (let i = 0; i < 10; i++) {
+              const cache = await caches.open("content-" + i)
+              await cache.put("/data", new Response("sample".repeat(1024)))
+            }
+          })
+          const url = `${origin}/auth-clear-storage`
+          const next = yield* NetworkResponse.next(page, { url })
+          yield* page.goto(url)
+          yield* page.getByText("signed in").pipe(Expect.toBeVisible)
+          assert.strictEqual((yield* next).status, 200)
+        }), timeout)
+
       it.effect("delivers the authenticated response's decoded body to a subscription across a credentials retry", () =>
         Effect.gen(function*() {
           if (name === "WebKit") {
