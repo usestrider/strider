@@ -240,6 +240,17 @@ export const preflightReported: Readonly<Record<"Chromium" | "Firefox" | "WebKit
 }
 
 /**
+ * When a request-phase route pauses a cross-origin request's CORS preflight (`OPTIONS`): Chromium pauses `OPTIONS`
+ * before the request it precedes, Firefox pauses the request first and `OPTIONS` only after the request is continued,
+ * and stock WebKit never pauses `OPTIONS` at either phase.
+ */
+export const preflightRouted: Readonly<Record<"Chromium" | "Firefox" | "WebKit", "before" | "after" | "never">> = {
+  Chromium: "before",
+  Firefox: "after",
+  WebKit: "never"
+}
+
+/**
  * Where a frame's name in the frame tree comes from: Chromium reports the frame's `window.name` at each of its
  * navigations, starting from its element's `name`, or its `id` where it has none; stock WebKit reports the element's
  * `name`, or its `id`, and not a `window.name` set since; Firefox reports no frame's name.
