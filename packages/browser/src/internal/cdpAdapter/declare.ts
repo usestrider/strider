@@ -638,28 +638,36 @@ const writeIntercepts = Effect.fnUntraced(function*(
   // installed from its start, with a pattern no request matches (QUIRKS.md, Q46 and Q103). Holding a worker's
   // script needs a request intercept, so its pattern is never what a disabled target would have kept
   const worker = target.kind !== "page" && target.kind !== "iframe"
-  // An `Other` pause can come from the added pattern as soon as the command is sent, before its reply. Writes can
+  // A pause from an added catch-all or worker-script pattern can arrive as soon as the command is sent, before its
+  // reply, and can keep arriving until a narrowing `Fetch.enable` or `Fetch.disable` is acknowledged. Writes can
   // overlap, as a declaration's and a gate's or a carried header's do, so each is tracked by the order it was sent;
-  // a `Fetch.disable` is a write that drops the pattern
-  const writes = target.workerScriptWrites ??= {
+  // a `Fetch.disable` is a write that drops both patterns
+  const writes = target.interceptWrites ??= {
     sent: 0,
     acknowledged: 0,
     acknowledgedHolds: false,
-    inFlight: new Set()
+    acknowledgedAll: false,
+    inFlightHolds: new Set(),
+    inFlightAll: new Set()
   }
   const tracked = <A, E, R>(command: Effect.Effect<A, E, R>) => {
     const write = ++writes.sent
-    if (holdsWorkerScripts) writes.inFlight.add(write)
-    target.holdsWorkerScripts = writes.acknowledgedHolds || writes.inFlight.size > 0
+    if (holdsWorkerScripts) writes.inFlightHolds.add(write)
+    if (everyRequest) writes.inFlightAll.add(write)
+    target.holdsWorkerScripts = writes.acknowledgedHolds || writes.inFlightHolds.size > 0
+    target.catchesAllRequests = writes.acknowledgedAll || writes.inFlightAll.size > 0
     return command.pipe(
       Effect.onExit((exit) =>
         Effect.sync(() => {
-          writes.inFlight.delete(write)
+          writes.inFlightHolds.delete(write)
+          writes.inFlightAll.delete(write)
           if (Exit.isSuccess(exit) && write > writes.acknowledged) {
             writes.acknowledged = write
             writes.acknowledgedHolds = holdsWorkerScripts
+            writes.acknowledgedAll = everyRequest
           }
-          target.holdsWorkerScripts = writes.acknowledgedHolds || writes.inFlight.size > 0
+          target.holdsWorkerScripts = writes.acknowledgedHolds || writes.inFlightHolds.size > 0
+          target.catchesAllRequests = writes.acknowledgedAll || writes.inFlightAll.size > 0
         })
       )
     )

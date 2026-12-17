@@ -27,6 +27,7 @@ import { emitResponse, mayMissExtraInfo, release, servedBy } from "./responses.t
 import {
   credentialsScope,
   dropPending,
+  dropUnroutedAuthPauses,
   type Event,
   type ExtraInfo,
   type FrameEntry,
@@ -256,6 +257,7 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
   const routed = state.routeFailed.delete(key)
   const request = state.requests.get(key)
   dropProxyAuth(target, request, requestId)
+  dropUnroutedAuthPauses(target, request, requestId)
   if (request === undefined) {
     // Chromium sends no `Network.requestWillBeSent` for a navigation it blocks before sending its request, as one the
     // page's content security policy refuses; its `Network.loadingFailed` carries the navigation's loader id, on the
@@ -676,6 +678,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       if (awaited(Network.responseReceived.method, params.requestId, params, event)) return
       releaseAttemptHold(state, target, params.requestId)
       const request = state.requests.get(requestKey(target, params.requestId))
+      dropUnroutedAuthPauses(target, request, params.requestId)
       if (request === undefined) return
       if (target.kind === "worker" && request.target !== target) request.responder = target
       if (request.workerScript) unannouncedRedirects(state, request, params.response)
@@ -733,6 +736,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       state.unreported.delete(key)
       const request = state.requests.get(key)
       dropProxyAuth(target, request, params.requestId)
+      dropUnroutedAuthPauses(target, request, params.requestId)
       // A request the next commit already ended stays failed
       if (request === undefined || Deferred.isDoneUnsafe(request.finished)) return
       const sizes = request.frame?.page.context.requestSizes?.get(request.hop)

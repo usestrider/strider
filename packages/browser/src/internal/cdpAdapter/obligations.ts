@@ -100,7 +100,40 @@ const authNetworkId = (state: State, target: TargetEntry, requestId: string) => 
   const pending = [...state.pendingAttribution].find(([, entry]) =>
     entry.pausedOn === target && entry.fetchId === requestId
   )
-  return pending?.[0].slice(requestKey(target, "").length)
+  return pending?.[0].slice(requestKey(target, "").length) ?? target.unroutedAuthPauses?.get(requestId)
+}
+
+/**
+ * Whether a server authentication challenge is covered by an already-attempted credential chain, the `Document`
+ * challenge policy, or a currently declared `request` or `auth` intercept pattern.
+ */
+const websiteChallengeCovered = (
+  state: State,
+  target: TargetEntry,
+  url: string,
+  resourceType: string,
+  networkId: string | undefined
+) => {
+  const attempted = state.credentialsAttempted.get(credentialsScope(target))
+  if (networkId !== undefined && attempted?.has(networkId) === true) return true
+  const where = placementOf(state, target)
+  if (where === undefined) return false
+  if (resourceType === "Document" && state.registry.challenges(where)) return true
+  const intercepts = state.registry.intercepts(where)
+  return [...intercepts.request, ...intercepts.auth].some((pattern) => Declarations.glob(pattern).test(url))
+}
+
+/**
+ * Whether `target` currently has a catch-all request pattern active or in flight (proxy credentials, catch-all
+ * `Fetch.enable` acknowledged or awaiting narrowing, an active credential hold, or carried header changes).
+ */
+const hasCatchAll = (state: State, target: TargetEntry) => {
+  if (target.catchesAllRequests === true) return true
+  const proxy = target.page?.context.proxy ?? state.workerContexts.get(target)?.proxy
+  if (proxy?.credentials !== undefined) return true
+  const attempted = state.credentialsAttempted.get(credentialsScope(target))
+  if (attempted !== undefined && [...attempted.values()].some((held) => held === target)) return true
+  return [...state.carried.values()].some((entry) => entry.target === target)
 }
 
 /**
@@ -135,8 +168,17 @@ const onlyForWorkerScripts = (state: State, target: TargetEntry, params: Fetch.R
  * unreported goes on unseen, and one for the icon's path that came before its event waits for it
  * (`State.undecidedPauses`), unless it is that wait's resumption, `decided`.
  */
-const paused = (state: State, target: TargetEntry, params: Fetch.RequestPausedParams, decided = false): void => {
+const paused = (
+  state: State,
+  target: TargetEntry,
+  params: Fetch.RequestPausedParams,
+  decided = false,
+  widened = false
+): void => {
   if (onlyForWorkerScripts(state, target, params)) {
+    if (!Urls.answeredLocally(params.request.url)) {
+      ;(target.unroutedAuthPauses ??= new Map()).set(params.requestId, params.networkId)
+    }
     // Not a request a route wants, so no route, event or attribution sees it
     state.buffer.later(Fetch.continueRequest({ requestId: params.requestId }).pipe(Protocol.on(target.session)))
     return
@@ -155,11 +197,13 @@ const paused = (state: State, target: TargetEntry, params: Fetch.RequestPausedPa
     )
     return
   }
+  const fromCatchAll = widened || hasCatchAll(state, target) ||
+    (params.redirectedRequestId !== undefined && target.unroutedAuthPauses?.has(params.redirectedRequestId) === true)
   const known = params.networkId === undefined ? undefined : requestOfPause(state, target, params.networkId)
   if (!decided && known === undefined && params.networkId !== undefined && Urls.iconPath(params.request.url)) {
     state.undecidedPauses.set(requestKey(target, params.networkId), {
       target,
-      resume: () => paused(state, target, params, true)
+      resume: () => paused(state, target, params, true, fromCatchAll)
     })
     return
   }
@@ -184,6 +228,13 @@ const paused = (state: State, target: TargetEntry, params: Fetch.RequestPausedPa
   const phase = params.responseStatusCode !== undefined || params.responseErrorReason !== undefined
     ? "response"
     : "request"
+  if (phase === "response") target.unroutedAuthPauses?.delete(params.requestId)
+  else if (
+    fromCatchAll &&
+    !websiteChallengeCovered(state, target, params.request.url, params.resourceType, params.networkId)
+  ) {
+    ;(target.unroutedAuthPauses ??= new Map()).set(params.requestId, params.networkId)
+  }
   const key = params.networkId === undefined ? undefined : requestKey(target, params.networkId)
   const attribution = request?.attribution ?? (key === undefined ?
     undefined :
@@ -292,9 +343,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target === undefined) return
       const held = heldFor(state, target, params)
       if (held === undefined) return paused(state, target, params)
+      const fromCatchAll = hasCatchAll(state, target) ||
+        (target.holdsWorkerScripts === true && params.resourceType === "Other") ||
+        (params.redirectedRequestId !== undefined &&
+          target.unroutedAuthPauses?.has(params.redirectedRequestId) === true)
       state.buffer.later(
         Deferred.await(held).pipe(Effect.andThen(state.buffer.run(() => {
-          if (!target.ended) paused(state, target, params)
+          if (!target.ended) paused(state, target, params, false, fromCatchAll)
         })))
       )
     })
@@ -330,22 +385,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         return
       }
       if (params.authChallenge.source === "Server") {
-        const attempted = state.credentialsAttempted.get(credentialsScope(target))
-        const attempting = attempted !== undefined && [...attempted.values()].some((held) => held === target)
-        if (proxy?.credentials !== undefined || attempting) {
-          const where = placementOf(state, target)
-          const intercepts = where === undefined ? undefined : state.registry.intercepts(where)
+        if (hasCatchAll(state, target) || target.unroutedAuthPauses?.has(params.requestId) === true) {
           const networkId = authNetworkId(state, target, params.requestId)
-          const alreadyAttempted = networkId !== undefined && attempted?.has(networkId) === true
-          const covered = alreadyAttempted ||
-            (where !== undefined && params.resourceType === "Document" && state.registry.challenges(where)) ||
-            [...(intercepts?.request ?? []), ...(intercepts?.auth ?? [])].some((pattern) =>
-              Declarations.glob(pattern).test(params.request.url)
-            )
-          // Proxy authentication or an in-flight credential hold expands Fetch to every request. Preserve the
+          // Catch-all Fetch patterns (proxy authentication, carried header changes, credential holds, or worker-script
+          // holds) can attach unrelated requests that challenge during or after interception narrows. Preserve the
           // browser's previous website-auth behavior outside the request/auth patterns, document challenge policy
-          // and attempted chains that already covered it.
-          if (!covered) {
+          // and attempted chains that cover the challenge.
+          if (!websiteChallengeCovered(state, target, params.request.url, params.resourceType, networkId)) {
             state.buffer.later(
               Fetch.continueWithAuth({ requestId: params.requestId, authChallengeResponse: { response: "Default" } })
                 .pipe(Protocol.on(target.session))

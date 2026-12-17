@@ -47,6 +47,7 @@ import {
   type DispatchContext,
   dispatchContext,
   dropPending,
+  dropUnroutedAuthPauses,
   type Event,
   type FrameEntry,
   type PageEntry,
@@ -259,6 +260,7 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   release(target)
   interceptsWritten(target)
   target.proxyAuth?.clear()
+  target.unroutedAuthPauses?.clear()
   // An out-of-process frame that ended moved back into its parent's process, which now owns it and its document
   const frame = target.kind === "iframe" ? target.frame : undefined
   if (frame !== undefined && !frame.removed && frame.parent !== undefined) {
@@ -283,14 +285,17 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
     // attempts go with it; the page's other chains keep theirs, and any surviving target that held interception for
     // those chains is reconciled.
     const attempted = state.credentialsAttempted.get(credentialsScope(target))
-    if (attempted !== undefined) {
-      const surviving = new Set<TargetEntry>()
-      for (const request of state.requests.values()) {
-        if (request.target !== target && request.responder !== target) continue
+    const surviving = new Set<TargetEntry>()
+    for (const request of state.requests.values()) {
+      if (request.target !== target && request.responder !== target) continue
+      dropUnroutedAuthPauses(target, request, request.requestId)
+      if (attempted !== undefined) {
         const held = attempted.get(request.requestId)
         attempted.delete(request.requestId)
         if (held !== undefined && held !== target && !held.ended) surviving.add(held)
       }
+    }
+    if (attempted !== undefined) {
       for (const [networkId, held] of attempted) {
         if (held === target) attempted.set(networkId, undefined)
       }

@@ -132,16 +132,31 @@ export interface TargetEntry {
    */
   holdsWorkerScripts?: boolean | undefined
   /**
-   * For a frame's session: the `Fetch.enable` writes that decide `holdsWorkerScripts`. Chromium applies a
-   * session's writes in the order they are sent, so the pattern may be in effect while the last write it
+   * Whether this target's patterns pause every request as it starts, so a catch-all `Fetch.enable` may be in effect
+   * while the last write Chromium acknowledged, or any write still in flight, includes it.
+   */
+  catchesAllRequests?: boolean | undefined
+  /**
+   * The `Fetch.enable` / `Fetch.disable` writes that decide `holdsWorkerScripts` and `catchesAllRequests`. Chromium
+   * applies a session's writes in the order they are sent, so either pattern may be in effect while the last write it
    * acknowledged, or any write still in flight, includes it; a write that fails changes nothing.
    */
-  workerScriptWrites?: {
+  interceptWrites?: {
     sent: number
     acknowledged: number
     acknowledgedHolds: boolean
-    readonly inFlight: Set<number>
+    acknowledgedAll: boolean
+    readonly inFlightHolds: Set<number>
+    readonly inFlightAll: Set<number>
   } | undefined
+  /**
+   * Requests paused at the request stage on this target only because of a catch-all pattern (`catchesAllRequests`,
+   * `holdsWorkerScripts`, proxy credentials, carried header changes, or an active credential hold), keyed by `Fetch`
+   * request id to their `Network` id. Kept until the request gets final response headers, pauses at the response
+   * stage, finishes, fails, or its target ends, so a late `Fetch.authRequired` after interception narrows still
+   * checks website-challenge coverage and preserves `Default` when uncovered.
+   */
+  unroutedAuthPauses?: Map<string, string | undefined> | undefined
   /**
    * Whether the HTTP cache was last set off, so a change is sent once; Chromium's default is on, and `"unknown"`
    * after a reply that failed or never came.
@@ -938,6 +953,25 @@ export const requestPausedAs = (state: State, target: TargetEntry, fetchId: stri
     if (request.attribution.fetchId === fetchId && request.attribution.pausedOn === target) return request
   }
   return undefined
+}
+
+/**
+ * Drops unrouted catch-all pause records for a request once it can no longer emit a server challenge: on the target
+ * reporting the event, its request scope (for dedicated workers paused on their parent), and any target the hop's
+ * attribution names.
+ */
+export const dropUnroutedAuthPauses = (
+  target: TargetEntry,
+  request: RequestEntry | undefined,
+  networkId: string
+) => {
+  for (
+    const holder of new Set([target, requestScope(target), request?.attribution.target, request?.attribution.pausedOn])
+  ) {
+    for (const [id, pausedNetworkId] of holder?.unroutedAuthPauses ?? []) {
+      if (pausedNetworkId === networkId) holder!.unroutedAuthPauses!.delete(id)
+    }
+  }
 }
 
 /**

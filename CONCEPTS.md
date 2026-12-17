@@ -538,11 +538,12 @@ with that request, the worker or frame that made it, or its page. On Chromium, s
 request/auth interception (`urlPattern: "*"`, `handleAuthRequests: true`) on the answering target until that chain
 receives its final response headers (`Network.responseReceived`), fails, or its target or page ends — even if the
 auth route has expired or only matched an earlier hop — so a rejected or redirected challenge on that chain is still
-cancelled and delivers the server's response. While the hold lasts, unrelated requests on the same target pause
-briefly at the request stage and continue immediately (keeping Chromium's default handling for their own unrouted
-server challenges), and releasing the hold at `Network.responseReceived` ensures streaming responses such as
-`EventSource` do not keep the target intercepting while attempt bookkeeping remains until the request or its owner
-ends. Pages with neither configured credentials nor an auth route (and no credentialed chain awaiting response
+cancelled and delivers the server's response. While the hold lasts (including while the narrowing `Fetch.enable` or `Fetch.disable` awaits its reply), unrelated
+requests on the same target pause briefly at the request stage and continue immediately, keeping Chromium's default
+handling for their own unrouted server challenges even when the challenge arrives after the hold releases (and
+likewise for unrelated requests paused under carried header changes or shared-worker script holds); releasing the
+hold at `Network.responseReceived` ensures streaming responses such as `EventSource` do not keep the target
+intercepting while attempt bookkeeping remains until the request or its owner ends. Pages with neither configured credentials nor an auth route (and no credentialed chain awaiting response
 headers) gain no attempt state or interception. Stock WebKit refuses the option through its auth interception
 capability.
 
