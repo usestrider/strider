@@ -1376,15 +1376,24 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       (_ready, io, record) =>
         Effect.gen({ self: this }, function*() {
           const id = record.id
-          const given = yield* FileInputImpl.prepare(owner.runtime, list).pipe(
-            Effect.mapError((reason) => this.error("Locator.setInputFiles", reason, id))
+          const prepared = yield* this.raceNavigation(
+            io.sourceFrame,
+            FileInputImpl.prepare(owner.runtime, list).pipe(
+              Effect.mapError((reason) => this.error("Locator.setInputFiles", reason, id))
+            )
           )
+          if (prepared._tag === "Navigating") return { navigating: prepared.frame } as const
+          const given = prepared.value
           const budget = record.budget
           // A label stands for its file input
-          const found = yield* Runtime.elementOrNavigating(owner.runtime, owner.page, this.steps, id, budget.at, true)
-            .pipe(
+          const looked = yield* this.raceNavigation(
+            io.sourceFrame,
+            Runtime.elementOrNavigating(owner.runtime, owner.page, this.steps, id, budget.at, true).pipe(
               Effect.mapError((failure) => this.sendFailure("Locator.setInputFiles", failure, record))
             )
+          )
+          if (looked._tag === "Navigating") return { navigating: looked.frame } as const
+          const found = looked.value
           if (found._tag === "Navigating") return { navigating: found.frame } as const
           // The input went between the checks and now: check again
           if (found._tag !== "Found") return { retry: { _tag: "NoMatch" } } as const
@@ -1465,7 +1474,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               ),
               "gesture" as const
             )
-            : Effect.andThen(io.disarm, this.syntheticDrag(to, options, record, io.unconfirmed)),
+            : Effect.andThen(io.disarm, this.syntheticDrag(to, options, record, io.unconfirmed, io.sourceFrame)),
         position: options?.position
       }
     ).pipe(
@@ -1511,9 +1520,14 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             (from) => FileInputImpl.transferred(owner.runtime, from as Exclude<typeof from, { _tag: "Remote" }>)
           ).pipe(Effect.mapError((reason) => this.error(operation, reason, id)))
           const budget = record.budget
-          const found = yield* Runtime.elementOrNavigating(owner.runtime, owner.page, this.steps, id, budget.at).pipe(
-            Effect.mapError((failure) => this.sendFailure(operation, failure, record))
+          const looked = yield* this.raceNavigation(
+            io.sourceFrame,
+            Runtime.elementOrNavigating(owner.runtime, owner.page, this.steps, id, budget.at).pipe(
+              Effect.mapError((failure) => this.sendFailure(operation, failure, record))
+            )
           )
+          if (looked._tag === "Navigating") return { navigating: looked.frame } as const
+          const found = looked.value
           if (found._tag === "Navigating") return { navigating: found.frame } as const
           // The element went between the checks and now: check again
           if (found._tag !== "Found") return { retry: { _tag: "NoMatch" } } as const
@@ -1571,6 +1585,18 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     )
   }
 
+  /** Runs `effect` while `frame` has no pending cross-document navigation, yielding `{ _tag: "Navigating", frame }` if one starts. */
+  private raceNavigation<A, E, R>(frame: Target.NavigableId, effect: Effect.Effect<A, E, R>) {
+    return Effect.suspend(() =>
+      Runtime.pendingNavigation(this.owner.page.state.getUnsafe(), this.owner.page.id, frame) !== undefined
+        ? Effect.succeed({ _tag: "Navigating" as const, frame })
+        : Effect.raceFirst(
+          Effect.map(effect, (value) => ({ _tag: "Done" as const, value })),
+          Effect.as(Runtime.navigationPending(this.owner.page, frame), { _tag: "Navigating" as const, frame })
+        )
+    )
+  }
+
   /**
    * An HTML drag the page dispatches: the element and the target resolved now, in one
    * document, and the drag's events sent there from the isolated world, sharing one `DataTransfer`.
@@ -1579,7 +1605,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     to: LocatorImpl,
     options: Locator.DragOptions | undefined,
     record: Operation.Record,
-    unconfirmed: (hint: string) => () => Deadline.Timeout
+    unconfirmed: (hint: string) => () => Deadline.Timeout,
+    sourceFrame: Target.NavigableId
   ) {
     const operation = "Locator.dragTo"
     const owner = this.owner
@@ -1599,9 +1626,14 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               ))
           )
         )
-      const source = yield* resolve(this)
+      const sourceOutcome = yield* this.raceNavigation(sourceFrame, resolve(this))
+      if (sourceOutcome._tag === "Navigating") return { navigating: sourceOutcome.frame } as const
+      const source = sourceOutcome.value
       if (source._tag === "Navigating") return { navigating: source.frame } as const
-      const target = yield* resolve(to)
+      const activeSourceFrame = source.routed.hops.at(-1)?.frame ?? owner.page.id
+      const targetOutcome = yield* this.raceNavigation(activeSourceFrame, resolve(to))
+      if (targetOutcome._tag === "Navigating") return { navigating: targetOutcome.frame } as const
+      const target = targetOutcome.value
       if (target._tag === "Navigating") return { navigating: target.frame } as const
       if (source.routed.document !== target.routed.document) {
         return yield* Effect.fail(this.error(
@@ -1614,9 +1646,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           id
         ))
       }
-      const sourceFrame = source.routed.hops.at(-1)?.frame ?? owner.page.id
-      if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, sourceFrame) !== undefined) {
-        return { navigating: sourceFrame } as const
+      if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, activeSourceFrame) !== undefined) {
+        return { navigating: activeSourceFrame } as const
       }
       const keys = options?.modifiers ?? []
       // Before the drag's events are sent, a timeout says what its record shows
@@ -1649,7 +1680,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           }),
           (value) => ({ _tag: "Ready" as const, value })
         ),
-        Effect.as(Runtime.navigationPending(owner.page, sourceFrame), { _tag: "Navigating" as const })
+        Effect.as(Runtime.navigationPending(owner.page, activeSourceFrame), { _tag: "Navigating" as const })
       ).pipe(Effect.mapError((failure) =>
         failure._tag === "Gone"
           ? failure.error
@@ -1657,9 +1688,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           ? timedOut()
           : this.error(operation, failure.reason, id, record.dispatch)
       ))
-      if (prepared._tag === "Navigating") return { navigating: sourceFrame } as const
-      if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, sourceFrame) !== undefined) {
-        return { navigating: sourceFrame } as const
+      if (prepared._tag === "Navigating") return { navigating: activeSourceFrame } as const
+      if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, activeSourceFrame) !== undefined) {
+        return { navigating: activeSourceFrame } as const
       }
       const outcome = yield* Effect.gen(function*() {
         // From here the drag's events may have been sent
@@ -2098,6 +2129,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       readonly draggable?: (
         record: Operation.Record,
         io: {
+          readonly sourceFrame: Target.NavigableId
           readonly disarm: Effect.Effect<void>
           readonly unconfirmed: (hint: string) => () => Deadline.Timeout
         }
@@ -2167,6 +2199,20 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 yield* io.disarm
               }
               return { retry: { _tag: "NoMatch" } } as const
+            }
+            const navigating =
+              Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, io.sourceFrame) !== undefined
+                ? io.sourceFrame
+                : resolved.point.frame !== undefined &&
+                    Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, resolved.point.frame) !==
+                      undefined
+                ? resolved.point.frame
+                : undefined
+            if (navigating !== undefined) {
+              if (guard) {
+                yield* io.disarm
+              }
+              return { navigating } as const
             }
             target = resolved.point
           }
@@ -2277,6 +2323,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     let outcomes: ReadonlyArray<Extract<Engine.Response, { _tag: "FillGuard" }>> | undefined
     let remainingCleanup: ReadonlyArray<(typeof targets)[number]> | undefined
     const armed: Array<(typeof targets)[number]> = []
+    const startedRemovals = new Map<
+      (typeof targets)[number],
+      Fiber.Fiber<Exit.Exit<void, Runtime.SendFailure>>
+    >()
     const disarm = Effect.forEach(documents, (document) => call(document, { op: "fillDisarm", guard })).pipe(
       Effect.tap((answers) =>
         Effect.sync(() => {
@@ -2297,13 +2347,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       if (watch !== undefined) {
         yield* Fiber.interrupt(watch).pipe(Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true }))
       }
-      const pending = new Set<(typeof targets)[number]>(
-        armedTargets.filter((entry) =>
-          Runtime.pendingNavigation(page.state.getUnsafe(), page.id, entry.frame) === undefined
-        )
-      )
+      const pending = new Set<(typeof targets)[number]>(armedTargets)
       remainingCleanup = [...pending]
       let navigated: Target.NavigableId | undefined
+      const removals: Array<{
+        readonly entry: (typeof targets)[number]
+        readonly removal: Fiber.Fiber<Exit.Exit<void, Runtime.SendFailure>>
+      }> = []
       for (const entry of armedTargets) {
         const removal = yield* Runtime.releaseInDocument(
           this.owner.runtime,
@@ -2315,12 +2365,16 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           Effect.exit,
           Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true })
         )
+        startedRemovals.set(entry, removal)
         if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, entry.frame) !== undefined) {
           pending.delete(entry)
           remainingCleanup = [...pending]
           navigated ??= entry.frame
-          continue
+        } else {
+          removals.push({ entry, removal })
         }
+      }
+      for (const { entry, removal } of removals) {
         const settled = yield* Effect.raceFirst(
           Effect.map(Fiber.join(removal), (exit) => ({ _tag: "Done" as const, exit })),
           Effect.as(Runtime.navigationPending(page, entry.frame), { _tag: "Navigating" as const })
@@ -2457,8 +2511,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           }
           yield* Effect.gen({ self: this }, function*() {
             const cleanup = yield* Operation.record
-            const removals = yield* Effect.forEach(cleanupTargets, (entry) =>
-              Runtime.releaseInDocument(
+            const removals = yield* Effect.forEach(cleanupTargets, (entry) => {
+              const existing = startedRemovals.get(entry)
+              if (existing !== undefined) {
+                return Effect.succeed({ entry, removal: existing })
+              }
+              return Runtime.releaseInDocument(
                 this.owner.runtime,
                 entry.document,
                 { op: "fillDisarm", guard },
@@ -2468,7 +2526,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 Effect.exit,
                 Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true }),
                 Effect.map((removal) => ({ entry, removal }))
-              ))
+              )
+            })
             if (!holdPermit) return
             const results = yield* Effect.forEach(removals, ({ entry, removal }) => {
               if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, entry.frame) !== undefined) {
