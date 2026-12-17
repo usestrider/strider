@@ -203,12 +203,13 @@ export const start = (
     }
     const handshakes: Array<Recorded> = []
     const observed: Array<Observed> = []
-    // A handshake is the connection's when it has its URL and came from its page, and its frame where both know it:
-    // Chromium's and WebKit's handshakes in a page's own process name no frame
+    // A handshake is the connection's when the browser named its hop directly, or when it has its URL and came from
+    // its page, and its frame where both know it: Chromium's and WebKit's handshakes in a page's own process name no
+    // frame
     const matches = (item: Observed, each: Recorded): boolean => {
-      if (socketUrl(each.request.url) !== item.url) return false
       // The browser's own connection names its handshake
       if (item.connection.handshake !== undefined) return each.request.hop === item.connection.handshake
+      if (socketUrl(each.request.url) !== item.url) return false
       const frame = NetworkRequest.frame(each.request)
       const sameFrame = item.connection.frame !== undefined && Option.contains(frame, item.connection.frame)
       if (item.connection.frame !== undefined && Option.isSome(frame) && !sameFrame) return false
@@ -249,7 +250,7 @@ export const start = (
           item.handshake = handshake
           handshake.observedBy = Option.some(item.connection.observedBy)
           if (item.frames.length > 0) {
-            handshake.frames.push(...item.frames)
+            for (const frame of item.frames) handshake.frames.push(frame)
             item.frames.length = 0
           }
         }
