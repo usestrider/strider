@@ -4,7 +4,7 @@
  * the cases around it that the design says how to handle.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Deadline, Expect, Locator, NetworkRequest, PageNavigation } from "@usestrider/browser"
+import { Browser, Deadline, Expect, Locator, NetworkRequest, PageNavigation, Route } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
@@ -14,7 +14,12 @@ import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { site } from "../adapter/harness.ts"
-import { cachesFetches, endsUnloadablePageNavigation, reloadAsksFramesForFresh } from "./capabilities.ts"
+import {
+  cachesFetches,
+  endsUnloadablePageNavigation,
+  fetchesSiteIcon,
+  reloadAsksFramesForFresh
+} from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -166,6 +171,39 @@ export const slice = (
           }))
         }), timeout)
 
+      it.effect("commits an error status whose response has an empty body", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          for (const status of [404, 500]) {
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const navigation = yield* page.goto(`${served.origin}/empty-status?status=${status}`)
+              assert(navigation._tag === "Committed" && Option.isSome(navigation.response), String(navigation))
+              assert.strictEqual(navigation.response.value.status, status)
+            }))
+          }
+        }), timeout)
+
+      it.effect("fails a goto that a later goto replaces before its response arrives as superseded", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const stalled = "/fixture?html=stalled&superseded-goto"
+          // Its answer is held until the scope closes
+          yield* served.hold(stalled).pipe(Effect.asVoid)
+          const next = yield* fixture("<title>next</title>")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const first = yield* page.goto(`${served.origin}${stalled}`).pipe(Effect.forkScoped)
+            yield* served.requested(stalled)
+            const second = yield* page.goto(next)
+            assert(second._tag === "Committed", String(second))
+            const failed = yield* Fiber.join(first).pipe(Deadline.within("1 second"), Effect.flip)
+            assert(failed._tag === "PageError", String(failed))
+            assert.strictEqual(failed.reason._tag, "NavigationSuperseded", failed.message)
+            assert.strictEqual(yield* page.title, "next")
+          }))
+        }), timeout)
+
       it.effect("fails at once on a URL whose scheme the browser can't navigate to", () =>
         Effect.gen(function*() {
           const served = yield* site
@@ -288,7 +326,11 @@ export const slice = (
                 document.readyState
               )
             ).pipe(
-              Effect.repeat({ until: (state) => state === "complete", schedule: Schedule.spaced("10 millis") })
+              Effect.repeat({
+                until: (state) =>
+                  state === "complete",
+                schedule: Schedule.spaced("10 millis")
+              })
             )
             assert.strictEqual(sent(childScript).length, 2, "the cached child script is fetched again")
             if (reloadAsksFramesForFresh[name as keyof typeof reloadAsksFramesForFresh] ?? true) {
@@ -313,7 +355,9 @@ export const slice = (
             yield* Effect.scoped(Effect.gen(function*() {
               const release = yield* served.hold(doc)
               const reload = yield* Effect.forkChild(page.reload({ bypassCache: true, waitUntil: "load" }))
-              yield* Effect.suspend(() => sent().length < 2 ? Effect.fail("not yet") : Effect.void).pipe(
+              yield* Effect.suspend(() =>
+                sent().length < 2 ? Effect.fail("not yet") : Effect.void
+              ).pipe(
                 Effect.retry(Schedule.spaced("10 millis"))
               )
               yield* Fiber.interrupt(reload)
@@ -371,6 +415,65 @@ export const slice = (
             // A request to the site after the load marks the end of what the page reported
             yield* page.evaluateInMainWorld((url) => void fetch(url, { mode: "no-cors" }).catch(() => {}), sentinel)
             assert.deepStrictEqual(Array.from(yield* Fiber.join(collected)), [sentinel])
+          }))
+        }), timeout)
+
+      it.effect("routes a page embed requesting /favicon.ico", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const icon = `${served.origin}/favicon.ico`
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const routed: Array<string> = []
+            yield* page.route(
+              "**/favicon.ico",
+              ({ request }) => Effect.sync(() => routed.push(request.url)).pipe(Effect.andThen(Route.fallthrough))
+            )
+            yield* page.goto(
+              `${served.origin}/fixture?html=${
+                encodeURIComponent("<link rel=\"icon\" href=\"data:,\"><embed src=\"/favicon.ico\" type=\"image/png\">")
+              }`,
+              { waitUntil: "load" }
+            )
+            yield* served.requested("/favicon.ico").pipe(Deadline.within("5 seconds"))
+            // CDP calls this Image/parser in Network, but Other in Fetch.requestPaused.
+            assert.deepStrictEqual(routed, [icon])
+          }))
+        }), timeout)
+
+      it.effect("reports no request for the browser's own /favicon.ico, and does for the page's", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const url = `${served.origin}/fixture?html=${encodeURIComponent("<p>no icon declared</p>")}`
+          const icon = `${served.origin}/favicon.ico`
+          const sentinel = `${served.origin}/json?after=icon`
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const routed: Array<string> = []
+            yield* page.route("**/favicon.ico", ({ request }) =>
+              Effect.sync(() =>
+                routed.push(request.url)
+              ).pipe(Effect.andThen(Route.fallthrough)))
+            const requests = yield* NetworkRequest.stream(page)
+            const collected = yield* requests.pipe(
+              Stream.map((request) =>
+                request.url
+              ),
+              Stream.takeUntil((url) => url === sentinel),
+              Stream.runCollect,
+              Effect.forkChild
+            )
+            yield* page.goto(url, { waitUntil: "load" })
+            // The site answers the icon, so a browser that asks for one has asked before the page's own fetch
+            if (fetchesSiteIcon[name as keyof typeof fetchesSiteIcon] ?? true) {
+              yield* served.requested("/favicon.ico").pipe(Deadline.within("5 seconds"))
+            }
+            yield* page.evaluateInMainWorld(async ([icon, sentinel]) => {
+              await fetch(icon)
+              void fetch(sentinel).catch(() => {})
+            }, [icon, sentinel] as const)
+            assert.deepStrictEqual(Array.from(yield* Fiber.join(collected)), [url, icon, sentinel])
+            assert.deepStrictEqual(routed, [icon])
           }))
         }), timeout)
 

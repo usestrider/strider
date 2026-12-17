@@ -8,6 +8,7 @@
  */
 import * as Deferred from "effect/Deferred"
 import type * as Effect from "effect/Effect"
+import type * as FileSystem from "effect/FileSystem"
 import type * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
@@ -18,17 +19,21 @@ import type * as Script from "../../bidi-protocol/Script.ts"
 import type * as Dialog from "../../Dialog.ts"
 import type * as Download from "../../Download.ts"
 import type * as NetworkRequest from "../../NetworkRequest.ts"
+import * as NetworkResponse from "../../NetworkResponse.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import type * as UserContext from "../../UserContext.ts"
-import type * as Adapter from "../adapter.ts"
+import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Proxy from "../proxy.ts"
+import type * as RequestSizes from "../requestSizes.ts"
 import * as Retired from "../retired.ts"
+import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
+import type * as Input from "./input.ts"
 import * as SystemAccess from "./systemAccess.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -76,6 +81,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     readonly arrived: (realm: RealmEntry) => void
     /** Only events received before this reply may claim the same-document traversal. */
     readonly sameDocumentThrough?: number | undefined
+    /** Set when the traversal's own navigation ended in the same document. */
+    keptDocument?: boolean | undefined
   } | undefined
   /**
    * Set when a pending restoration is cancelled or its own navigation ends any way but in the same document, since that
@@ -89,6 +96,11 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   readonly expected: Kit.Expectations
   /** Commands awaiting replies; unknown error commits wait for their navigation identities. */
   readonly navigationCommands: Set<PageNavigation.Id>
+  /**
+   * Navigate commands in the order they were sent, kept while the command awaits its reply or its navigation waits to
+   * start (`expected` or `commandNavigations`).
+   */
+  readonly sentCommands: Array<PageNavigation.Id>
   /** Completed when a command's navigation ends, so the command stops waiting on a reply that may never come. */
   readonly commandEnds: Map<PageNavigation.Id, Deferred.Deferred<void>>
   readonly commandNavigations: Map<string, Kit.Expected>
@@ -97,6 +109,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     readonly kind: "commit" | "failure" | "abort"
     readonly params: BrowsingContext.NavigationInfo
     readonly document?: L1Target.DocumentId | undefined
+    /** A failure's or abort's: the navigate commands waiting to start as it was received (`waitingCommands`). */
+    readonly waiting?: ReadonlyArray<PageNavigation.Id> | undefined
     readonly rejected?:
       | (Kit.Expected & { readonly bidi?: string | undefined; readonly aliases?: ReadonlySet<string> | undefined })
       | undefined
@@ -111,6 +125,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
    * with the URLs of their hops: the navigation it starts takes them as its own.
    */
   readonly earlyDocumentRequests: Map<string, { readonly request: RequestEntry; readonly urls: Set<string> }>
+  /** Cross-document navigations started on it, counted, so an answer asked before one knows it may be stale. */
+  crossDocumentStarts: number
   /** The documents it had, by URL: what a restore from the back/forward cache restores. */
   readonly past: Map<string, L1Target.DocumentId>
   /**
@@ -128,6 +144,35 @@ export interface CacheHold {
   document: L1Target.DocumentId | undefined
 }
 
+/**
+ * A document's realm retired by a `NoSuchFrame` rejection while a live same-origin main realm was held pending for an
+ * in-flight navigation. Its dedicated workers — including any started while displaced that Firefox still attributes to
+ * the realm or an earlier alias — stay open until that navigation resolves: handed to the new main realm if the
+ * document stays (`regainWindow`), or ended on commit, navigable removal, explicit `script.realmDestroyed`, or when no
+ * pending same-origin main realm remains.
+ */
+export interface DisplacedRealm {
+  readonly bidi: Script.Realm
+  /** This realm's own BiDi id plus any prior aliases it carried, indexed in `state.displacedRealms`. */
+  readonly bidis: Set<Script.Realm>
+  /** This realm's own L1 id plus any prior retired L1 ids it carried, handed to `state.regainedIds` on recovery. */
+  readonly ids: Set<L1Target.RealmId>
+  readonly document: DocumentEntry
+  readonly origin: string
+  /** Whether the displaced realm was its document's main-world realm. */
+  readonly main: boolean
+  /** The dedicated workers it owned that haven't ended. */
+  readonly workers: Set<RealmEntry>
+}
+
+export type EmittedLogKind = "console" | "javascript"
+
+export interface EmittedLogEntry {
+  readonly origin: string
+  readonly world: Adapter.World
+  count: number
+}
+
 export interface DocumentEntry {
   readonly id: L1Target.DocumentId
   readonly navigable: NavigableEntry
@@ -139,15 +184,59 @@ export interface DocumentEntry {
   /** Correlated wire identities and their start bounds, retained for this document's readiness. */
   navigationStarts?: ReadonlyMap<string, number> | undefined
   readonly realms: Set<RealmEntry>
+  /** Realms retired by `NoSuchFrame` while a same-origin replacement main realm was pending. */
+  readonly displaced: Set<DisplacedRealm>
+  /**
+   * Independent bounded FIFO counts of console and javascript log entries actually emitted by live realms of this
+   * document, keyed by `logPairKey`, mirroring Firefox 158's separate `ConsoleAPIStorage` (1,000-entry, shared across
+   * the page and its dedicated workers) and `nsConsoleService` (250-entry) replay caches. Captures both pre-download
+   * entries (which Firefox 158 replays from each cache independently when a download gives the same window a new realm
+   * id) and subsequent live emissions while a replacement realm is pending. Snapshotted and reconciled by
+   * `regainWindow` against held copies (with any leftover count transferred to matching recovered realms'
+   * `regainedLogDedupe`), retained across `regainWindow` and transient pending-realm removals, cleared only on `commit`
+   * and `removeNavigable`, and never consulted on a new document `commit`.
+   */
+  readonly emittedLogs: {
+    readonly console: Map<string, EmittedLogEntry>
+    readonly javascript: Map<string, EmittedLogEntry>
+  }
+  /** Whether a main realm of this document was displaced (replacement evidence on commit). */
+  displacedMain: boolean
   hadMainRealm: boolean
+  /** Reported parsed, since it was committed or last opened again. */
+  interactive: boolean
   complete: boolean
 }
 
 export interface RealmEntry extends Kit.RealmNode {
   readonly bidi: Script.Realm
+  /** Prior BiDi realm ids of the same window retired by `regainWindow`, which Firefox still names as worker owners. */
+  readonly aliases: Set<Script.Realm>
+  /** Prior L1 realm ids of the same window retired by `regainWindow`, indexed in `state.regainedIds` while live. */
+  readonly aliasIds: Set<L1Target.RealmId>
+  /** The recovered main realm that replaced this realm via `regainWindow`, if any. */
+  regainedBy?: RealmEntry | undefined
   readonly navigable: NavigableEntry | undefined
-  /** A dedicated worker's owner: the realm that started it. */
-  readonly owner?: RealmEntry | undefined
+  /** A dedicated worker's owner, which it ends with: the realm that started it, or its window's under a new id. */
+  owner?: RealmEntry | undefined
+  /** A displaced owner holding this worker open until an in-flight navigation resolves. */
+  displacedOwner?: DisplacedRealm | undefined
+  /** The dedicated workers it owns that haven't ended. */
+  readonly workers: Set<RealmEntry>
+  /**
+   * Per-held-fact regain metadata recorded while this realm is pending, applied only when `regainWindow` adopts
+   * it into the current document (never on a new document `commit`), and cleared on announcement or removal.
+   */
+  readonly heldRegain: Map<
+    Adapter.Fact,
+    { readonly kind: EmittedLogKind; readonly key: string; readonly suppressFrame: boolean }
+  >
+  /**
+   * Counts of log and exception entries already emitted for the document before `regainWindow` whose replayed or
+   * paired copy on this recovered realm had not yet arrived, keyed by `logPairKey`. Checked on live emission so late
+   * post-recovery replays or paired copies are dropped once, and cleared on displacement or removal.
+   */
+  readonly regainedLogDedupe: Map<string, number>
   readonly world: Adapter.World
   readonly origin: string
 }
@@ -173,24 +262,39 @@ export interface NavigationEntry extends Kit.NavigationNode {
   fetchFailed?: string | undefined
   /** Its document request was aborted. */
   documentAborted?: boolean | undefined
+  /** It ended as a download, with no content, or in the same document, which leaves the page's document in place. */
+  keptDocument?: boolean | undefined
   /** Its identity committed the error page of an earlier navigation, whose document it is. */
   committedOthersErrorPage?: boolean | undefined
 }
 
 export interface HeldChallenge {
-  readonly facts: ReadonlyArray<Adapter.Fact>
+  readonly preFacts: ReadonlyArray<Adapter.Fact>
+  readonly response: NetworkResponse.NetworkResponse
   readonly target: string | undefined
+  readonly context: ContextEntry | undefined
   /** Set once `network.authRequired` arrives for this challenge, so a pending round trip leaves it to the auth answer. */
   authRequired: boolean
+  /**
+   * Set while a response-phase `network.continueResponse` that continued this challenge is still awaiting its reply:
+   * completion before the reply reports Firefox's delivered status and headers, while a failure or page close discards
+   * it, matching `entry.answering`.
+   */
+  pendingContinue: boolean
+}
+
+export interface PendingAnswer {
+  readonly preFacts: ReadonlyArray<Adapter.Fact>
+  readonly response: NetworkResponse.NetworkResponse
 }
 
 export interface RequestEntry {
   credentialsAttempted?: boolean | undefined
   /**
-   * The current hop's 401 or 407 with a challenge, and its sizes and timing, held while credentials may still answer
-   * it: until a round trip shows no challenge or retry followed (when no credentials could be cached for its target),
-   * the challenge is answered without credentials, the hop ends, or its page ends; a retry under the same id and
-   * redirect count, which credentials bring, drops it.
+   * The current hop's 401 or 407 with a challenge, and its sent headers, sizes and timing, held while credentials may
+   * still answer it: until a round trip shows no challenge or retry followed (when no credentials could be cached for
+   * its target), the challenge is answered without credentials, the hop ends, or its page ends; a retry under the same
+   * id and redirect count, which credentials bring, drops it.
    */
   challenge?: HeldChallenge | undefined
   /**
@@ -212,8 +316,23 @@ export interface RequestEntry {
   cause: Option.Option<NetworkRequest.Cause>
   /** The current hop's completion; a successor gets a fresh latch. */
   finished: Deferred.Deferred<void, string>
-  /** A route fulfilled it, which Firefox reports as an ordinary response. */
+  /**
+   * A route fulfilled the current hop, which Firefox reports as an ordinary response. A redirect it fulfilled is
+   * followed by a hop that goes to the network, so a successor starts unfulfilled.
+   */
   fulfilled: boolean
+  /** The current hop's header blocks, as its response's start counted them, for a hop that then fails. */
+  headerBytes: RequestSizes.HeaderBytes
+  /**
+   * The response a route's continue reports, from when the command is sent until the browser accepts it or its
+   * request goes on, whichever Strider learns first: completion can come before the command's reply.
+   */
+  answering?: PendingAnswer | undefined
+  /**
+   * Firefox's `fromCache` for the current hop's response, true for its cache and a service worker alike: a body it
+   * refuses for such a response is one it didn't keep from its cache.
+   */
+  fromCache: boolean
   /**
    * Each hop's request body size, `null` where Firefox doesn't say: a request's data is its first body, which a
    * hop that sent none still answers with (QUIRKS.md, Q183).
@@ -224,12 +343,42 @@ export interface RequestEntry {
 export type Phase = "request" | "response" | "auth"
 
 /** Reports a hop's held challenge as its response: nothing will send the request again with credentials. */
-export const settleChallenge = (state: State, request: RequestEntry | undefined) => {
+export const settleChallenge = (
+  state: State,
+  request: RequestEntry | undefined,
+  delivered?: Pick<NetworkResponse.NetworkResponse, "status" | "statusText" | "headers" | "headerFields">
+) => {
   if (request?.challenge === undefined) return
   const challenge = request.challenge
   request.challenge = undefined
   request.releasedChallengeTarget = challenge.target
-  for (const fact of challenge.facts) state.buffer.emit(fact)
+  for (const fact of challenge.preFacts) state.buffer.emit(fact)
+  state.buffer.emit({
+    _tag: "ResponseReceived",
+    response: delivered === undefined
+      ? challenge.response
+      : new NetworkResponse.NetworkResponse({ ...challenge.response, ...delivered })
+  })
+}
+
+/** Whether `response` is a 401 or 407 carrying a challenge header, with its credential-cache target. */
+export const challengeFor = (
+  context: ContextEntry | undefined,
+  bidiRequest: string,
+  url: string,
+  response: NetworkResponse.NetworkResponse
+): { readonly target: string | undefined } | undefined => {
+  if (response.status !== 401 && response.status !== 407) return undefined
+  const hasProxyAuthenticate = response.headerFields.some((header) =>
+    header.name.toLowerCase() === "proxy-authenticate"
+  )
+  const hasWwwAuthenticate = response.headerFields.some((header) => header.name.toLowerCase() === "www-authenticate")
+  if (!hasWwwAuthenticate && !hasProxyAuthenticate) return undefined
+  const target = response.status === 407 &&
+      !(hasWwwAuthenticate && !hasProxyAuthenticate && context?.proxyAttempts?.has(bidiRequest) === true)
+    ? proxyCredentialTarget(context)
+    : originCredentialTarget(url)
+  return { target }
 }
 
 /** Target key for an HTTP 401 origin challenge. */
@@ -294,6 +443,13 @@ export type ObligationEntry =
     readonly navigation: boolean
     readonly context: ContextEntry | undefined
     readonly authTarget?: string | undefined
+    /**
+     * At the response phase, the response as the network gave it, reported once the route decides, with what the
+     * route continued it with.
+     */
+    readonly response: NetworkResponse.NetworkResponse | undefined
+    /** At the response phase, the hop's sent headers, sizes, and timing held until the response is reported. */
+    readonly preFacts?: ReadonlyArray<Adapter.Fact> | undefined
   }
   | {
     readonly _tag: "Prompt"
@@ -330,12 +486,29 @@ export interface DownloadEntry {
   readonly folder: string | undefined
 }
 
+/** A running screencast: a video recording whose file Firefox finishes only when it is stopped. */
+export interface ScreencastEntry {
+  /** Its page's browsing context. */
+  readonly context: BrowsingContext.BrowsingContext
+  /** Stops it, once: a later call waits for the first one's result. */
+  readonly stop: Effect.Effect<void>
+  /** Fails its file with `error` unless it has settled: the connection ended before it was stopped. */
+  readonly lost: (error: Adapter.AdapterError) => void
+}
+
 export interface HandleEntry {
   readonly handle: Script.Handle
   readonly realm: Script.Realm
 }
 
 // ── The state ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/** A screenshot bound to its page's main document until its native reply (`captureGuard.ts`). */
+export interface CaptureGuard {
+  readonly page: L1Target.NavigableId
+  readonly document: L1Target.DocumentId | undefined
+  readonly replaced: (document: L1Target.DocumentId, received: number) => void
+}
 
 export interface State extends Kit.Ending {
   readonly proxyBindings: Map<string, {
@@ -349,6 +522,8 @@ export interface State extends Kit.Ending {
   readonly cleanupScope: Scope.Scope
   readonly options: Adapter.ConnectOptions
   readonly ids: Kit.Ids
+  /** The names this connection gives its sandboxes on the wire. */
+  readonly worlds: WorldNames.WorldNames
   readonly buffer: Kit.FactBuffer
   readonly control: ProtocolClient.FoldControl
   /** The connection's one session, once the client is made: the fold never needs it. */
@@ -366,9 +541,9 @@ export interface State extends Kit.Ending {
    * The context, and its origin and size, that a page's pointer input naming no frame went to when a button was
    * pressed, until every button is up; the mouse input between goes there too, while it lasts.
    */
-  readonly mouseCapture: Map<L1Target.NavigableId, import("./input.ts").PointerTarget>
+  readonly mouseCapture: Map<L1Target.NavigableId, Input.PointerTarget>
   /** The same for a touch, from its start until it ends or is canceled. */
-  readonly touchCapture: Map<L1Target.NavigableId, import("./input.ts").PointerTarget>
+  readonly touchCapture: Map<L1Target.NavigableId, Input.PointerTarget>
   /**
    * The context each page's last mouse event went to, until the page ends. The next one that goes to another first
    * moves the pointer out of each frame of another origin it leaves, and into each it enters (`crossFrames`).
@@ -387,12 +562,30 @@ export interface State extends Kit.Ending {
   /** Why each page that ended did, for an operation that names it after. */
   readonly endedPages: Map<L1Target.NavigableId, L1Target.CloseReason>
   readonly documents: Map<L1Target.DocumentId, DocumentEntry>
+  /** The screenshots in flight, each bound to its page's document. */
+  readonly captures: Set<CaptureGuard>
   readonly realms: Map<string, RealmEntry>
   readonly realmsById: Map<L1Target.RealmId, RealmEntry>
+  /** Retired BiDi realm ids aliased onto their recovered live window realm (`regainWindow`), cleared when it ends. */
+  readonly realmAliases: Map<Script.Realm, RealmEntry>
+  /** Retired L1 realm ids whose window was recovered by `regainWindow`, mapped to their live replacement realm. */
+  readonly regainedIds: Map<L1Target.RealmId, RealmEntry>
+  /** Realms displaced on `NoSuchFrame` during an in-flight navigation, indexed by BiDi realm id and any prior aliases. */
+  readonly displacedRealms: Map<Script.Realm, DisplacedRealm>
   /** The page of each dedicated worker, from its owner. */
   readonly workerPages: Map<RealmEntry, NavigableEntry>
+  /**
+   * What follows each realm the adapter ends, however it ends, with the reason it ended: a host bridge's
+   * consumers, which Firefox doesn't always tell with `script.realmDestroyed`.
+   */
+  readonly realmEnds: Set<(realm: RealmEntry, reason: L1Target.CloseReason) => void>
   readonly navigations: Map<string, NavigationEntry>
   readonly requests: Map<string, RequestEntry>
+  /**
+   * The browser's own requests for a site's icon (`Urls.siteIcon`), by BiDi id, with the context each was made for,
+   * until they end or their context is removed, so their redirects and pauses go on unreported too.
+   */
+  readonly siteIcons: Map<string, string | null>
   readonly hops: Map<NetworkRequest.HopId, RequestEntry>
   /** Retires a finished request by its BiDi id: finished requests stay answerable while there is room (Q177). */
   readonly retire: (key: string) => void
@@ -411,6 +604,10 @@ export interface State extends Kit.Ending {
   readonly collectors: Map<Adapter.RegistrationId, Network.Collector>
   /** A request data collector for each intercept with a request phase, so a route can read a body. */
   readonly requestCollectors: Map<Adapter.RegistrationId, Network.Collector>
+  /** The screencasts recording, until each is stopped: closing the browser stops them first. */
+  readonly screencasts: Set<ScreencastEntry>
+  /** What a launched browser's files, such as a recording's, are read through. */
+  readonly fileSystem: FileSystem.FileSystem | undefined
   /** Permissions granted or denied, by context, as `[origin, name]` JSON: BiDi has no reset, so they are set back. */
   readonly granted: Map<UserContext.Id, Set<string>>
   /**
@@ -462,6 +659,7 @@ export const make = (options: {
   readonly buffer: Kit.FactBuffer
   readonly control: ProtocolClient.FoldControl
   readonly root: () => ProtocolClient.Session
+  readonly fileSystem?: FileSystem.FileSystem | undefined
 }): State => {
   const requests = new Map<string, RequestEntry>()
   const hops = new Map<NetworkRequest.HopId, RequestEntry>()
@@ -476,6 +674,7 @@ export const make = (options: {
     cleanupScope: options.cleanupScope,
     options: options.connect,
     ids: options.ids,
+    worlds: WorldNames.make(),
     buffer: options.buffer,
     control: options.control,
     root: options.root,
@@ -492,11 +691,17 @@ export const make = (options: {
     pointerIn: new Map(),
     endedPages: new Map(),
     documents: new Map(),
+    captures: new Set(),
     realms: new Map(),
     realmsById: new Map(),
+    realmAliases: new Map(),
+    regainedIds: new Map(),
+    displacedRealms: new Map(),
     workerPages: new Map(),
+    realmEnds: new Set(),
     navigations: new Map(),
     requests,
+    siteIcons: new Map(),
     hops,
     retire: Retired.make((key: string) => {
       const request = requests.get(key)
@@ -522,6 +727,8 @@ export const make = (options: {
     carryLock: Semaphore.makeUnsafe(1),
     collectors: new Map(),
     requestCollectors: new Map(),
+    screencasts: new Set(),
+    fileSystem: options.fileSystem,
     granted: new Map(),
     preloads: [],
     unconfirmedPreloads: [],
@@ -540,6 +747,43 @@ export interface Event {
 }
 
 // ── Keys ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+export const sameWorld = (a: Adapter.World, b: Adapter.World): boolean =>
+  a._tag === b._tag && (a._tag === "Main" || (b._tag === "Isolated" && a.name === b.name))
+
+/**
+ * Maximum distinct keys retained per cache in `document.emittedLogs` (FIFO): each cache (`console` and `javascript`)
+ * is bounded independently and strictly larger than Firefox 158's observed replay caches (1,000 console entries in
+ * `ConsoleAPIStorage`, shared across the page and its dedicated workers, and 250 javascript errors in
+ * `nsConsoleService`).
+ */
+export const maxEmittedLogs = 2048
+
+/**
+ * Records that an entry of `kind` with `key` was actually emitted for `document` under `(origin, world)`, refreshing
+ * recency order on repeated keys and bounding distinct keys FIFO per cache to `maxEmittedLogs`.
+ */
+export const recordEmittedLog = (
+  document: DocumentEntry,
+  kind: EmittedLogKind,
+  origin: string,
+  world: Adapter.World,
+  key: string
+): void => {
+  const bucket = document.emittedLogs[kind]
+  const existing = bucket.get(key)
+  if (existing !== undefined) {
+    existing.count++
+    bucket.delete(key)
+    bucket.set(key, existing)
+    return
+  }
+  bucket.set(key, { origin, world, count: 1 })
+  if (bucket.size > maxEmittedLogs) {
+    const oldest = bucket.keys().next().value
+    if (oldest !== undefined) bucket.delete(oldest)
+  }
+}
 
 export const navigableOf = (state: State, context: string | null | undefined) =>
   context === null || context === undefined ? undefined : state.navigables.get(context)
@@ -634,7 +878,13 @@ export const realmOf = (state: State, id: L1Target.RealmId): Effect.Effect<Realm
     state.ids,
     state.realmsById,
     id,
-    () => Kit.gone({ _tag: "Realm", id }, new L1Target.RealmDestroyed({})),
+    () => {
+      const recovered = state.regainedIds.get(id)
+      const closing = recovered === undefined ? undefined : closingOf(state, recovered)()
+      if (closing !== undefined) return Kit.gone({ _tag: "Realm", id }, closing)
+      const error = Kit.gone({ _tag: "Realm", id }, new L1Target.RealmDestroyed({}))
+      return recovered !== undefined && !recovered.ended ? Adapter.unsent(error) : error
+    },
     (realm) => !realm.ended
   )
 

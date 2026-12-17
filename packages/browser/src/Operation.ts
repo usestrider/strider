@@ -57,7 +57,10 @@ export class Current extends Context.Service<Current, Operation>()(Internal.Curr
  * @since 0.1.0
  */
 export interface Options {
-  /** Attributes for the operation's span. */
+  /**
+   * Attributes for the operation's span. A string `url.full` also names the URL the operation loads: its
+   * `Deadline.Timeout` carries it as `url` and in its message, shown as `Diagnostics.CurrentPreset` shows URLs.
+   */
   readonly attributes?: Readonly<Record<string, unknown>> | undefined
 }
 
@@ -320,7 +323,7 @@ export const markSent: Effect.Effect<void, never, Current> = Effect.flatMap(
 export const observe = (value: unknown): Effect.Effect<void, never, Current> =>
   Effect.flatMap(
     Effect.service(Current),
-    (operation) => Effect.map(Internal.recordOf(operation), (record) => record.observe(value))
+    (operation) => Effect.map(Internal.recordOf(operation), (record) => record.observeValue(value))
   )
 
 /**

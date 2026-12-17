@@ -3,8 +3,9 @@
  *
  * Every failure carries its operation's record as `diagnostics`, which says, for an action, whether the input was
  * sent. `CurrentPreset` decides how much of a URL is shown: in an operation's span attributes, and wherever Effect's
- * logger, formatter, or inspection shows a `NetworkRequest` or `NetworkResponse`, and in exported trace errors. Under `"strict"`, the default, a URL
- * keeps its origin and path with each query value redacted; under `"local"` it's shown whole.
+ * logger, formatter, or inspection shows a `NetworkRequest` or `NetworkResponse`, in the errors of connecting to a
+ * browser's endpoint, and in exported trace errors. Under `"strict"`, the default, a URL keeps its origin and path with
+ * each query value redacted; under `"local"` it's shown whole.
  *
  * @stability unstable
  * @since 0.1.0
@@ -174,7 +175,7 @@ export class Diagnostics extends Schema.Class<Diagnostics>("@usestrider/browser/
 }) {}
 
 /**
- * Schema for how much of a URL Strider shows in its spans, logs, and exported traces.
+ * Schema for how much of a URL Strider shows in its spans, logs, connect errors, and exported traces.
  *
  * **Details**
  *
@@ -192,7 +193,7 @@ export class Diagnostics extends Schema.Class<Diagnostics>("@usestrider/browser/
 export const Preset = Schema.Literals(["local", "strict"])
 
 /**
- * How much of a URL Strider shows in its spans, logs, and exported traces.
+ * How much of a URL Strider shows in its spans, logs, connect errors, and exported traces.
  *
  * @stability unstable
  * @category models
@@ -206,7 +207,10 @@ export type Preset = typeof Preset.Type
  * **Details**
  *
  * The default is `"strict"`, tests included; set it with `withPreset`. Each operation's span reads it as it
- * opens, for its `url.full` and a connection's `browser.endpoint`.
+ * opens, for its `url.full` and a connection's `browser.endpoint`, and so does the operation's `Deadline.Timeout`,
+ * for the URL it names in its `url` field and its message. Connecting to a browser reads it for the endpoint its
+ * errors name, and for the spans of the HTTP requests that look the browser up. Under `"strict"`, the error for an
+ * endpoint that doesn't parse leaves the endpoint out.
  *
  * @stability unstable
  * @category references

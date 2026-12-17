@@ -630,12 +630,16 @@ export const install = (secret?: string) => {
       if (command.direction === "server") socket.terminalWait?.()
     } else if (command.type === "close") {
       validateClose(command.code, command.reason ?? "")
-      if (command.direction === "server") {
+      // A page-side close of a connected route closes the server with the same code first, so the later
+      // drain finds the native socket closing and doesn't close it again with its own code.
+      const native = P(socket).native
+      if (native !== undefined && (command.direction === "server" || native.readyState < 2)) {
         if (command.code === undefined) {
-          if (command.reason) P(socket).native?.close(1000, command.reason)
-          else P(socket).native?.close()
-        } else P(socket).native?.close(command.code, command.reason)
-      } else socket.closed(command.code ?? 1005, command.reason ?? "", true)
+          if (command.reason) native.close(1000, command.reason)
+          else native.close()
+        } else native.close(command.code, command.reason)
+      }
+      if (command.direction === "page") socket.closed(command.code ?? 1005, command.reason ?? "", true)
     } else if (command.type === "fail") socket.fail(command.reason)
     else if (command.type === "drain") {
       socket.endTerminals()
