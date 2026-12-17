@@ -527,10 +527,20 @@ keeps the existing default. An optional HTTP(S) origin compares normalized schem
 Only website challenges receive this pair: CDP supplies the challenge source, and BiDi combines status, authentication headers, challenge metadata, and this request's proxy-attempt evidence. Conflicting or inconclusive evidence receives neither automatic pair; a stale
 407 is accepted as website evidence only after this request's proxy attempt, with a website header, no proxy
 header, and an explicitly empty challenge list. Passwords remain redacted until answering the
-protocol obligation. Automatic decisions, like a user auth route's credentials, are bounded to one credential submission across a native request and its whole redirect chain, even across origins; attempt
-state is kept by the native request's id from its first interception, since Chromium can challenge a request before
-it reports the request's network events, and ends with that request, the worker or frame that made it, or its page. Requests with neither the pair nor an auth
-route gain no attempt state or interception. Stock WebKit refuses the option through its auth interception capability.
+protocol obligation. Automatic decisions, like a user auth route's credentials, are bounded to one credential submission across a native
+request and its whole redirect chain, even across origins; attempt state is kept by the native request's id from its
+first interception, since Chromium can challenge a request before it reports the request's network events, and ends
+with that request, the worker or frame that made it, or its page. On Chromium, submitting credentials holds
+request/auth interception (`urlPattern: "*"`, `handleAuthRequests: true`) on the answering target until that chain
+receives its final response headers (`Network.responseReceived`), fails, or its target or page ends — even if the
+auth route has expired or only matched an earlier hop — so a rejected or redirected challenge on that chain is still
+cancelled and delivers the server's response. While the hold lasts, unrelated requests on the same target pause
+briefly at the request stage and continue immediately (keeping Chromium's default handling for their own unrouted
+server challenges), and releasing the hold at `Network.responseReceived` ensures streaming responses such as
+`EventSource` do not keep the target intercepting while attempt bookkeeping remains until the request or its owner
+ends. Pages with neither configured credentials nor an auth route (and no credentialed chain awaiting response
+headers) gain no attempt state or interception. Stock WebKit refuses the option through its auth interception
+capability.
 
 Automatic proxy authentication participates in native interception without replacing route declarations. CDP
 requires a Proxy source and matching endpoint origin; BiDi requires a 407 with a matching proxy challenge, a Proxy-Authenticate header, and no conflicting
