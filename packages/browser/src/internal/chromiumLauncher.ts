@@ -6,7 +6,7 @@
  * caller asks for the port: the browser picks one and writes it to `DevToolsActivePort` in its profile, or listens on
  * the one the caller's `args` set and reports it on stderr.
  */
-import * as Duration from "effect/Duration"
+import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import type * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
@@ -176,12 +176,14 @@ export const launch: (
     environment: options.env
   })
   const transport = yield* Transport.pipe(launched.handle)
+  yield* Launch.waiting("the browser to answer over its pipe")
   return { launched, transport }
 }, (effect, options) => Launch.span("Chromium.launch", options)(effect))
 
 /**
  * Launches with a debugging port and connects over a WebSocket, for runtimes that can't pass extra file
- * descriptors. Endpoint readiness and final stderr collection share the `timeout` budget.
+ * descriptors. Endpoint readiness and final stderr collection end at the launch operation's deadline, or `timeout`
+ * from the spawn where a test gives one.
  */
 export const launchWithPort = Effect.fnUntraced(function*(
   options: Options & { readonly timeout?: Duration.Input | undefined }
@@ -200,8 +202,12 @@ export const launchWithPort = Effect.fnUntraced(function*(
     coreDumps: options.coreDumps,
     environment: options.env
   })
-  const timeout = options.timeout ?? "30 seconds"
-  const deadline = Launch.readinessDeadline(timeout)
+  const deadline = yield* Launch.deadlineOf(options.timeout)
+  yield* Launch.waiting(
+    callerPort === undefined
+      ? "the browser to write DevToolsActivePort"
+      : `the browser to report listening on port ${callerPort}`
+  )
   const endpoint = callerPort === undefined
     ? yield* activePortEndpoint(launched, userDataDir, previous, deadline)
     : yield* listeningEndpoint(launched, deadline)
@@ -209,10 +215,8 @@ export const launchWithPort = Effect.fnUntraced(function*(
     return yield* Launch.notReady(
       launched,
       callerPort === undefined
-        ? `It didn't write DevToolsActivePort within ${Duration.format(Duration.fromInputUnsafe(timeout))}`
-        : `It didn't report listening on port ${callerPort}, which args set, within ${
-          Duration.format(Duration.fromInputUnsafe(timeout))
-        }`,
+        ? "It didn't write DevToolsActivePort before the launch's deadline"
+        : `It didn't report listening on port ${callerPort}, which args set, before the launch's deadline`,
       deadline
     )
   }
@@ -226,6 +230,7 @@ export const launchWithPort = Effect.fnUntraced(function*(
       Launch.fail(new Browser.ConnectionFailed({ stage: "refused", hint: error.message }), "connect")
     )
   )
+  yield* Launch.waiting("the browser to answer over its WebSocket")
   return { launched, transport }
 }, (effect, options) => Launch.span("Chromium.launch", options)(effect))
 
