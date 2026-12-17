@@ -15,7 +15,9 @@
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
+import * as Deadline from "../Deadline.ts"
 import type * as Keyboard from "../Keyboard.ts"
 import type * as Mouse from "../Mouse.ts"
 import type * as Adapter from "./adapter.ts"
@@ -133,35 +135,49 @@ export const make = (): State => ({
   cleanups: []
 })
 
+/** Removes `owed` entries from `state.broken`, keeping any other owed entries added meanwhile. */
+const clearOwed = (state: State, owed: ReadonlyArray<Owed>): void => {
+  if (Option.isNone(state.broken)) return
+  const cleared = new Set(owed)
+  const rest = state.broken.value.release.filter((event) => !cleared.has(event))
+  state.broken = rest.length === 0 ? Option.none() : Option.some({ ...state.broken.value, release: rest })
+}
+
 /**
  * Before a gesture: on a page whose release failed, sends that release again, and forgets the failure if it gets
- * through, so the page's input is known again. `Some` says why the state is still unknown.
+ * through, so the page's input is known again. `Some` says why the state is still unknown. When the browser accepts
+ * the release before an operation's delivery wait times out, clears what was owed and preserves `Deadline.Timeout`.
  */
 export const recover = <E>(
   state: State,
   dispatch: (events: ReadonlyArray<Adapter.InputEvent>) => Effect.Effect<void, E>
-): Effect.Effect<Option.Option<string>> =>
+): Effect.Effect<Option.Option<string>, Extract<E, Deadline.Timeout>> =>
   settle(state).pipe(Effect.andThen(Effect.suspend(() => {
     if (Option.isNone(state.broken)) return Effect.succeed(Option.none())
     const broken = state.broken.value
+    const owed = broken.release
+    const sent = owedEvents(state, owed)
     return Effect.flatMap(Operation.current, (current) =>
-      dispatch(owedEvents(state, broken.release)).pipe(
+      dispatch(sent).pipe(
         Effect.onExit((exit) =>
           Effect.sync(() => {
+            const accepted = Exit.isSuccess(exit) || isAcknowledged(sent)
+            if (accepted) clearOwed(state, owed)
             if (Option.isSome(current)) {
               current.value.noteCleanup(
-                exit._tag === "Success"
+                accepted
                   ? { _tag: "Completed" }
                   : { _tag: "Failed", cause: Cause.pretty(exit.cause) }
               )
             }
           })
         ),
-        Effect.andThen(Effect.sync(() => {
-          state.broken = Option.none()
-          return Option.none<string>()
-        })),
-        Effect.orElseSucceed(() => Option.some(broken.description))
+        Effect.as(Option.none<string>()),
+        Effect.catch((error) =>
+          isAcknowledged(sent) && Deadline.isTimeout(error)
+            ? Effect.fail(error as Extract<E, Deadline.Timeout>)
+            : Effect.succeed(Option.some(broken.description))
+        )
       ))
   })))
 
@@ -194,14 +210,19 @@ export const restore = <E>(
     const handover: Handover = { settled: false, finished: false, done: Deferred.makeUnsafe<void>(), afterwards: [] }
     state.cleanups.push(handover)
     // Built when it runs, from the input state then
-    return Effect.suspend(() => dispatch(owedEvents(state, owed))).pipe(
-      Effect.andThen(Effect.sync(() => {
-        handover.settled = true
-        if (Option.isNone(state.broken)) return
-        const sent = new Set(owed)
-        const rest = state.broken.value.release.filter((event) => !sent.has(event))
-        state.broken = rest.length === 0 ? Option.none() : Option.some({ ...state.broken.value, release: rest })
-      })),
+    return Effect.suspend(() => {
+      const sent = owedEvents(state, owed)
+      return dispatch(sent).pipe(
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            if (Exit.isSuccess(exit) || isAcknowledged(sent)) {
+              handover.settled = true
+              clearOwed(state, owed)
+            }
+          })
+        )
+      )
+    }).pipe(
       Effect.ignore,
       Effect.ensuring(Effect.sync(() => {
         handover.finished = true
@@ -228,6 +249,19 @@ export interface Handover {
 }
 
 const handovers = new WeakMap<ReadonlyArray<Adapter.InputEvent>, Handover>()
+const acknowledgedEvents = new WeakSet<ReadonlyArray<Adapter.InputEvent>>()
+
+/**
+ * Records that the browser accepted every event in `events` before a post-dispatch delivery wait failed or was
+ * interrupted: `dispatchInput` calls this only on a post-dispatch delivery failure or interruption (never when
+ * `dispatchInput` succeeds), so only presses or lifts still open at the end of `events` stay owed.
+ */
+export const acknowledged = (events: ReadonlyArray<Adapter.InputEvent>): void => {
+  acknowledgedEvents.add(events)
+}
+
+/** Whether the browser accepted every event in `events` before any later failure. */
+export const isAcknowledged = (events: ReadonlyArray<Adapter.InputEvent>): boolean => acknowledgedEvents.has(events)
 
 /**
  * An adapter that owes the release of what a gesture's events pressed, because the dispatch failed or was cut short,
@@ -272,7 +306,70 @@ export const uncertain = (state: State, description: string, events: ReadonlyArr
     })
     return
   }
+  if (acknowledgedEvents.has(events)) {
+    recordAcknowledged(state, description, events)
+    return
+  }
   record(state, description, events)
+}
+
+const recordAcknowledged = (state: State, description: string, events: ReadonlyArray<Adapter.InputEvent>): void => {
+  const release: Array<Owed> = []
+  const lifted: Array<Adapter.InputEvent & { readonly _tag: "Key" }> = []
+  const wasLifted = new Set<string>()
+  const held: ReadonlySet<string> = state.buttons
+  for (const event of events) {
+    if (event._tag === "Mouse" && event.button !== "none") {
+      if (event.type === "down") {
+        if (held.has(event.button) || release.some((each) => each._tag === "Mouse" && each.button === event.button)) {
+          continue
+        }
+        release.push({
+          _tag: "Mouse",
+          type: "up",
+          button: event.button,
+          x: event.x,
+          y: event.y,
+          clickCount: event.clickCount
+        })
+      } else if (event.type === "up") {
+        const index = release.findIndex((each) => each._tag === "Mouse" && each.button === event.button)
+        if (index >= 0) release.splice(index, 1)
+      }
+    } else if (event._tag === "Key") {
+      if (event.type === "up") {
+        const index = release.findIndex((each) => each._tag === "Key" && each.code === event.code)
+        if (index >= 0) {
+          release.splice(index, 1)
+        } else if (lifts.has(event) || wasLifted.has(event.code)) {
+          wasLifted.add(event.code)
+          if (!lifted.some((each) => each.code === event.code)) lifted.push(event)
+        }
+      } else {
+        const liftedIndex = lifted.findIndex((each) => each.code === event.code)
+        if (liftedIndex >= 0) {
+          lifted.splice(liftedIndex, 1)
+        } else if (
+          !state.keys.some((each) => each.code === event.code) &&
+          !release.some((each) => each._tag === "Key" && each.code === event.code)
+        ) {
+          release.push({ _tag: "Key", type: "up", key: event.key, code: event.code })
+        }
+      }
+    }
+  }
+  const pressAgain = lifted.reverse().map((event): Owed => ({
+    _tag: "Key",
+    type: "down",
+    key: event.key,
+    code: event.code
+  }))
+  if (release.length === 0 && pressAgain.length === 0) return
+  const earlier = Option.isSome(state.broken) ? state.broken.value.release : []
+  state.broken = Option.some({
+    description: Option.isSome(state.broken) ? state.broken.value.description : description,
+    release: [...earlier, ...release.reverse(), ...pressAgain]
+  })
 }
 
 const record = (state: State, description: string, events: ReadonlyArray<Adapter.InputEvent>): void => {

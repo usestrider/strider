@@ -10,7 +10,7 @@
  * Firefox's remote agent also applies its own recommended preferences for automation
  * (`remote.prefs.recommended`); the profiles here only state, visibly, the ones a run depends on.
  */
-import * as Duration from "effect/Duration"
+import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
@@ -53,9 +53,10 @@ export interface Settings {
   /** @default false */
   readonly coreDumps?: boolean | undefined
   /**
-   * How long to wait for Firefox to report its WebDriver BiDi endpoint.
+   * How long to wait for Firefox to report its WebDriver BiDi endpoint, in place of the launch operation's deadline,
+   * which a test sets shorter.
    *
-   * @default "30 seconds"
+   * @default the deadline in force
    */
   readonly timeout?: Duration.Input | undefined
 }
@@ -83,8 +84,11 @@ export const debuggingPort = (args: ReadonlyArray<string>): string | undefined =
 }
 
 /**
- * The arguments a launch passes. Firefox takes the first `--remote-debugging-port` it's given, so ours, `=0`, which
- * lets Firefox pick a free port, is left out when the caller's `args` set one.
+ * The arguments a launch passes. Firefox opens a page it's given among them as its first tab, and otherwise its startup
+ * page, which `startupPagePrefs` makes `about:blank` unless the profile sets it; so Firefox, not Strider, reads which
+ * arguments are pages, and a value such as `-width 800`'s is never taken for one. Firefox takes the first
+ * `--remote-debugging-port` it's given, so ours, `=0`, which lets Firefox pick a free port, is left out when the
+ * caller's `args` set one.
  */
 export const argsFor = (options: Settings, profile: string): ReadonlyArray<string> => [
   ...(options.headless ?? true ? ["--headless"] : []),
@@ -93,8 +97,7 @@ export const argsFor = (options: Settings, profile: string): ReadonlyArray<strin
   ...(options.allowSystemAccess === true ? ["--remote-allow-system-access"] : []),
   "--profile",
   profile,
-  ...(options.args ?? []),
-  "about:blank"
+  ...(options.args ?? [])
 ]
 
 /**
@@ -110,7 +113,7 @@ export const headlessPointerPrefs: Prefs = {
 /**
  * The preferences a launch writes after the caller's `user.js` lines: the profile's, and when headless, its pointer's,
  * unless the profile sets them; then the caller's `prefs`, over all of them. The defaults a caller's line or `prefs`
- * overrides, `untaggedPdfPrefs`, go before those lines.
+ * overrides, `untaggedPdfPrefs` and `startupPagePrefs`, go before those lines.
  */
 export const prefsFor = (options: Settings): Prefs => {
   const profile = {
@@ -143,6 +146,22 @@ export const loopbackProxyPrefs: Prefs = { "network.proxy.allow_hijacking_localh
  * BiDi has no command for it. A page's own scripts can see the global too.
  */
 export const testUtilsPrefs: Prefs = { "dom.testing.testutils.enabled": true }
+
+/**
+ * Makes the page Firefox starts with, when no argument names one, `about:blank` rather than its home page:
+ * `browser.startup.page` `0` and `browser.startup.homepage` `"about:blank"`. A launch writes both, or neither when the
+ * profile sets either already, in its `prefs.js` or its own `user.js` lines: the two decide together what Firefox opens
+ * during the launch, so a profile that keeps one of them, such as a home page whose mode is Firefox's default and so
+ * never saved, keeps opening it. A temporary profile sets neither. Written before the caller's `user.js` lines, so the
+ * launch's `prefs` sets them otherwise, and taken back on close with the launch's other preferences.
+ */
+export const startupPagePrefs: Prefs = { "browser.startup.page": 0, "browser.startup.homepage": "about:blank" }
+
+/** The startup page preferences a launch writes into a profile whose `prefs.js` and `user.js` lines are these. */
+export const startupPrefsFor = (saved: string, userLines: string): Prefs => {
+  const set = new Set([...statements(saved), ...statements(userLines)].map(({ name }) => name))
+  return Object.keys(startupPagePrefs).some((name) => set.has(name)) ? {} : startupPagePrefs
+}
 
 /** A `user.js` that sets preferences. */
 export const userJs = (prefs: Prefs): string =>
@@ -469,6 +488,7 @@ interface Kept {
   readonly own: string | undefined
   /** Its `user.js` as it was, when an earlier launch left its blocks there; `undefined` otherwise. */
   readonly left: string | undefined
+  readonly defaults: Prefs
   readonly userJs: string
   readonly overrides: Overrides
 }
@@ -511,13 +531,15 @@ const readKept = Effect.fnUntraced(function*(profile: string, prefs: Prefs, defa
   // A user.js that held only an earlier launch's blocks is one Strider made
   const text = existing === undefined ? "" : ownUserJs(existing)
   const own = existing === undefined || (text === "" && earlier !== undefined) ? undefined : text
-  const overrides = overridesOf(before, text, prefs, defaults)
+  const launchDefaults: Prefs = { ...defaults, ...startupPrefsFor(before, text) }
+  const overrides = overridesOf(before, text, prefs, launchDefaults)
   return {
     profile,
     own,
     left: earlier === undefined ? undefined : existing,
+    defaults: launchDefaults,
     overrides,
-    userJs: profileUserJs(text, prefs, defaults, overrides.before)
+    userJs: profileUserJs(text, prefs, launchDefaults, overrides.before)
   } satisfies Kept
 })
 
@@ -529,16 +551,16 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
   const profile = yield* Launch.profileDirectory(options, "strider-firefox-")
   const prefs = prefsFor(options)
   const args = argsFor(options, profile)
-  yield* Effect.annotateCurrentSpan({
-    "browser.launch.args": args,
-    "browser.launch.prefs": JSON.stringify({ ...untaggedPdfPrefs, ...prefs })
-  })
+  yield* Effect.annotateCurrentSpan("browser.launch.args", args)
   let ready = false
   yield* Effect.gen(function*() {
     if (options.userDataDir === undefined) {
-      return yield* fs.writeFileString(`${profile}/user.js`, profileUserJs("", prefs, untaggedPdfPrefs))
+      const launchDefaults: Prefs = { ...untaggedPdfPrefs, ...startupPagePrefs }
+      yield* Effect.annotateCurrentSpan("browser.launch.prefs", JSON.stringify({ ...launchDefaults, ...prefs }))
+      return yield* fs.writeFileString(`${profile}/user.js`, profileUserJs("", prefs, launchDefaults))
     }
     const kept = yield* readKept(profile, prefs, untaggedPdfPrefs)
+    yield* Effect.annotateCurrentSpan("browser.launch.prefs", JSON.stringify({ ...kept.defaults, ...prefs }))
     // Before the browser starts, so it runs after the process release, once Firefox has exited and saved its profile.
     // Closing never fails for it, not even by a defect: what it couldn't take back is left to the next launch
     yield* Effect.addFinalizer(() => Effect.ignoreCause(takeBack(kept, ready)))
@@ -555,8 +577,8 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
     coreDumps: options.coreDumps,
     environment: options.env
   })
-  const timeout = options.timeout ?? "30 seconds"
-  const deadline = Launch.readinessDeadline(timeout)
+  const deadline = yield* Launch.deadlineOf(options.timeout)
+  yield* Launch.waiting("Firefox to report its WebDriver BiDi endpoint")
   const listening = yield* launched.stderrLine(/WebDriver BiDi listening on (ws:\/\/\S+)/).pipe(
     BrowserClock.timeoutOn(BrowserClock.live, BrowserClock.millisLeft(BrowserClock.live, deadline)),
     Effect.map(Option.flatten),
@@ -567,7 +589,7 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
     const port = debuggingPort(options.args ?? [])
     return yield* Launch.notReady(
       launched,
-      `It didn't report a WebDriver BiDi endpoint within ${Duration.format(Duration.fromInputUnsafe(timeout))}${
+      `It didn't report a WebDriver BiDi endpoint before the launch's deadline${
         port === undefined || port === "0"
           ? ""
           : `; Firefox exits when it can't listen on port ${port}, the one its args select, as when another process listens there`
@@ -581,5 +603,6 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
       Launch.fail(new Browser.ConnectionFailed({ stage: "refused", hint: error.message }), "connect")
     )
   )
+  yield* Launch.waiting("Firefox to start its WebDriver BiDi session")
   return { launched, transport }
 }, (effect, options) => Launch.span("Firefox.launch", options)(effect))

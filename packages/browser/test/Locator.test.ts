@@ -413,6 +413,105 @@ for (const loss of ["realm", "engine"] as const) {
   )
 }
 
+for (const unsent of [true, false] as const) {
+  it.effect(
+    unsent
+      ? "retries a non-replay engine action on unsent Gone(Realm), reinstalling the engine and acknowledging dispatch"
+      : "fails a non-replay engine action with TargetGone without retrying on non-unsent Gone(Realm)",
+    () =>
+      Effect.gen(function*() {
+        let realmCalls = 0
+        let installs = 0
+        let calls = 0
+        const installedIn: Array<Target.RealmId> = []
+        const ranIn: Array<Target.RealmId> = []
+        let operation: Operation.Record | undefined
+        const layer = BrowserImpl.layer((sink) =>
+          Fake.connect([], {
+            info: new Browser.Info(Fake.info),
+            capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+          })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+            ...adapter,
+            realm: () =>
+              Effect.sync(() => {
+                realmCalls++
+                return (realmCalls === 1 ? "realm-1" : "realm-2") as Target.RealmId
+              }),
+            evaluate: Effect.fnUntraced(function*(realmId, call) {
+              if (call.functionDeclaration === Engine.install) {
+                assert.deepStrictEqual(operation?.diagnostics().dispatch, { _tag: "NotSent" })
+                installs++
+                installedIn.push(realmId)
+                return { _tag: "Value", value: { type: "string", value: "installed" } } as const
+              }
+              const argument = call.arguments[0]
+              assert(argument?._tag === "Value" && argument.value.type === "string")
+              const request = JSON.parse(argument.value.value) as Engine.Request
+              const ready = {
+                _tag: "Value",
+                value: {
+                  type: "string",
+                  value: JSON.stringify({
+                    _tag: "Ready",
+                    element: "<button id=\"target\">",
+                    scrolled: false,
+                    point: null,
+                    draggable: false,
+                    checked: null,
+                    fill: null,
+                    selected: null
+                  })
+                }
+              } as const
+              if (request.op === "act" && !request.apply) return ready
+              assert.deepStrictEqual(operation?.diagnostics().dispatch, { _tag: "MayHaveBeenSent" })
+              calls++
+              ranIn.push(realmId)
+              if (calls === 1) {
+                const error = new Adapter.AdapterError({
+                  reason: {
+                    _tag: "Gone",
+                    target: { _tag: "Realm", id: realmId },
+                    reason: new Target.RealmDestroyed({})
+                  }
+                })
+                return yield* Effect.fail(unsent ? Adapter.unsent(error) : error)
+              }
+              return ready
+            })
+          })))
+        )
+        yield* Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const result = yield* Effect.gen(function*() {
+            operation = yield* Operation.record
+            return yield* page.locator("#target").focus()
+          }).pipe(Operation.named("test.focusUnsentRetry"), Effect.result)
+          if (unsent) {
+            assert.strictEqual(result._tag, "Success")
+            assert.strictEqual(realmCalls, 2)
+            assert.strictEqual(installs, 2)
+            assert.deepStrictEqual(installedIn, ["realm-1", "realm-2"])
+            assert.deepStrictEqual(ranIn, ["realm-1", "realm-2"])
+            assert.deepStrictEqual(operation?.diagnostics().dispatch, { _tag: "Acknowledged", result: "ok" })
+          } else {
+            assert.strictEqual(result._tag, "Failure")
+            if (result._tag === "Failure") {
+              assert.isTrue(Target.isTargetGone(result.failure))
+              if (Target.isTargetGone(result.failure)) {
+                assert.deepStrictEqual(result.failure.diagnostics.dispatch, { _tag: "MayHaveBeenSent" })
+              }
+            }
+            assert.strictEqual(realmCalls, 1)
+            assert.strictEqual(installs, 1)
+            assert.deepStrictEqual(installedIn, ["realm-1"])
+            assert.deepStrictEqual(ranIn, ["realm-1"])
+          }
+        }).pipe(Effect.scoped, Effect.provide(layer))
+      }).pipe(Effect.scoped)
+  )
+}
+
 describe("Locator.fill", () => {
   for (
     const [label, value] of [

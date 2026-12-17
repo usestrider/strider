@@ -23,17 +23,19 @@ import * as WorldNames from "../worldNames.ts"
 import { confirmFrameRemoval } from "./contexts.ts"
 import {
   closingOf,
+  closingReason,
   documentOf,
+  type EmittedLogKind,
   type Event,
   navigableById,
-  type NavigableEntry,
   navigableOf,
   placement,
   type RealmEntry,
   realmOf,
+  recordEmittedLog,
   type State
 } from "./state.ts"
-import { addWindowRealm, removeRealm } from "./tree.ts"
+import { addWindowRealm, displaceRealm, endDisplaced, regainWindow, removeRealm } from "./tree.ts"
 
 // ── Remote values ─────────────────────────────────────────────────────────────────────────────────────────
 
@@ -199,32 +201,11 @@ const uncaughtValue = "uncaught exception: "
  * messages by its owner's window realm, so a window realm that owns a live dedicated worker can't say which wrote
  * one, and names none.
  */
-const frameOf = (state: State, realm: RealmEntry): Option.Option<L1Target.NavigableId> =>
+const frameOf = (realm: RealmEntry): Option.Option<L1Target.NavigableId> =>
   realm.navigable === undefined ||
-    Array.from(state.realms.values()).some((each) => each.owner === realm && !each.ended)
+    realm.workers.size > 0
     ? Option.none()
     : Option.some(realm.navigable.id)
-
-/**
- * Whether a main realm created for a navigable whose document already has one is that document's window under a new
- * id, rather than the next document's. After a link on a page written into its initial about:blank navigates to a
- * download, Firefox reports a new main realm for the same document and window, with no navigation committed and the
- * old realms never reported destroyed, though they no longer answer. Only a realm that arrives with nothing that could
- * commit another document is taken as that: no navigation in flight or expected, no traversal or failed navigation
- * that may still commit one, nothing held for the next document, and the old main realm's origin.
- */
-const regained = (navigable: NavigableEntry, realm: RealmEntry): boolean => {
-  const document = navigable.document
-  if (document === undefined) return false
-  const main = Array.from(document.realms).find((current) => current.world._tag === "Main" && !current.ended)
-  return main !== undefined && main.origin === realm.origin &&
-    navigable.pendingRealms.length === 0 &&
-    navigable.restoring === undefined && !navigable.restorationAmbiguous &&
-    navigable.traversalCommands.size === 0 && navigable.navigationCommands.size === 0 &&
-    navigable.expected.list.length === 0 && navigable.pendingTerminals.length === 0 &&
-    navigable.failedNavigation === undefined &&
-    ![...navigable.navigations.values()].some((navigation) => !navigation.ended)
-}
 
 /** The suffix Firefox gives the URL of code run by `eval`, `Function`, or the like. */
 const introduced = / line \d+ > \w+$/
@@ -232,6 +213,81 @@ const introduced = / line \d+ > \w+$/
 /** A frame's URL, or none for code run by `eval` or the like, which has no URL of its own. */
 const ownUrl = <F extends { readonly url: string }>(frame: F): F =>
   introduced.test(frame.url) ? { ...frame, url: "" } : frame
+
+/**
+ * Pair reconciliation key for Firefox 158's duplicated `log.entryAdded` events across the old and replacement realms
+ * of the same window: combines realm origin and world with the wire fields verified byte-for-byte identical across
+ * both copies (`type`, `level`, `method`, rendered/raw text, millisecond `timestamp`, and `stackTrace` call frames).
+ */
+const logPairKey = (
+  origin: string,
+  world: Adapter.World,
+  params: Log.Entry,
+  text: string
+): string =>
+  JSON.stringify([
+    origin,
+    world._tag,
+    world._tag === "Isolated" ? world.name : "",
+    params.type,
+    params.level,
+    "method" in params ? params.method : "",
+    text,
+    params.timestamp,
+    params.stackTrace?.callFrames.map((frame) => [
+      frame.url,
+      frame.functionName,
+      frame.lineNumber,
+      frame.columnNumber
+    ]) ?? []
+  ])
+
+/**
+ * Drops a late post-recovery replay or paired copy on a live realm when its entry was already emitted for the
+ * document before `regainWindow`: true when a pending count was consumed.
+ */
+const consumeRegainedLogDedupe = (realm: RealmEntry, key: string): boolean => {
+  const remaining = realm.regainedLogDedupe.get(key)
+  if (remaining === undefined || remaining <= 0) return false
+  if (remaining === 1) realm.regainedLogDedupe.delete(key)
+  else realm.regainedLogDedupe.set(key, remaining - 1)
+  return true
+}
+
+/**
+ * Records that a live realm of the current document actually emitted a console or javascript entry in its own cache
+ * bucket (`document.emittedLogs[kind]`), so a later `regainWindow` drops both cached pre-download replays and
+ * overlapping paired copies on the replacement realm.
+ */
+const recordLiveEmittedLog = (realm: RealmEntry, kind: EmittedLogKind, key: string): void => {
+  const document = realm.navigable?.document
+  if (document === undefined || !document.realms.has(realm)) return
+  recordEmittedLog(document, kind, realm.origin, realm.world, key)
+}
+
+/**
+ * Records per-held-fact metadata for a log or exception buffered while a window realm is pending. Applied only if
+ * `regainWindow` later adopts the realm into the current document (a real navigation `commit` clears and ignores it):
+ * - `kind`: which independent Firefox replay cache bucket (`"console"` or `"javascript"`) this entry belongs to.
+ * - `key`: pair key reconciled against a snapshot of `document.emittedLogs` so `regainWindow` drops this held copy
+ *   only when a live realm of the document actually emitted it (covering both pre-download cached replays and paired
+ *   emissions in either wire order across displacement and recovery).
+ * - `suppressFrame`: a dedicated worker was alive on the same origin (owned by this pending realm, a live realm, or a
+ *   displaced realm of the document), so a pending main-world console message's frame is unknown (`Option.none()`).
+ */
+const recordHeldRegain = (realm: RealmEntry, kind: EmittedLogKind, fact: Adapter.Fact, key: string): void => {
+  if (!realm.pending) return
+  const document = realm.navigable?.document
+  if (document === undefined) return
+  const suppressFrame = fact._tag === "ConsoleMessage" && realm.world._tag === "Main" && (
+    realm.workers.size > 0 ||
+    Array.from(document.realms).some((current) =>
+      !current.ended && current.origin === realm.origin && current.workers.size > 0
+    ) ||
+    Array.from(document.displaced).some((displaced) => displaced.origin === realm.origin && displaced.workers.size > 0)
+  )
+  realm.heldRegain.set(fact, { kind, key, suppressFrame })
+}
 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
@@ -246,26 +302,21 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const realm: RealmEntry = {
           id: state.ids.realm(),
           bidi: params.realm,
+          aliases: new Set(),
+          aliasIds: new Set(),
           navigable,
           world: sandbox === undefined ? { _tag: "Main" } : { _tag: "Isolated", name: sandbox },
           origin: params.origin,
           ended: false,
           pending: false,
-          held: []
+          held: [],
+          workers: new Set(),
+          heldRegain: new Map(),
+          regainedLogDedupe: new Map()
         }
         state.realms.set(realm.bidi, realm)
         state.realmsById.set(realm.id, realm)
         const document = navigable.document
-        if (
-          document !== undefined && realm.world._tag === "Main" && document.hadMainRealm && regained(navigable, realm)
-        ) {
-          // The same window under a new realm id: its document's realms, main and sandboxes, are gone
-          for (const current of Array.from(document.realms)) {
-            removeRealm(state, current, new L1Target.RealmDestroyed({}))
-          }
-          addWindowRealm(state, realm, document)
-          return
-        }
         // A replacement main realm and its sandboxes belong to the next document. A duplicate sandbox
         // also proves replacement of that world, even if it arrives before the main realm.
         if (
@@ -276,30 +327,49 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             current.world.name === realm.world.name
           ))
         ) {
+          const alone = navigable.pendingRealms.length === 0
           realm.pending = true
           navigable.pendingRealms.push(realm)
+          // Unless it's the same window under a new realm id
+          if (alone && regainWindow(state, navigable)) return
           if (realm.world._tag === "Main") navigable.restoring?.arrived(realm)
         } else {
           addWindowRealm(state, realm, document)
         }
         return
       }
-      const owner = params.type === "dedicated-worker" ? state.realms.get(params.owners[0]) : undefined
+      // Firefox keeps naming the original window realm id in `owners` for new dedicated workers even after a download
+      // replaces or displaces that window realm. Resolve live realms, then recovered aliases, then displaced realms.
+      const ownerId = params.type === "dedicated-worker" ? params.owners[0] : undefined
+      const owner = ownerId === undefined ? undefined : state.realms.get(ownerId) ?? state.realmAliases.get(ownerId)
+      const displacedOwner = ownerId !== undefined && owner === undefined
+        ? state.displacedRealms.get(ownerId)
+        : undefined
       const realm: RealmEntry = {
         id: state.ids.realm(),
         bidi: params.realm,
+        aliases: new Set(),
+        aliasIds: new Set(),
         navigable: undefined,
         owner,
+        displacedOwner,
         world: { _tag: "Main" },
         origin: params.origin,
         ended: false,
         pending: false,
-        held: []
+        held: [],
+        workers: new Set(),
+        heldRegain: new Map(),
+        regainedLogDedupe: new Map()
       }
+      owner?.workers.add(realm)
+      displacedOwner?.workers.add(realm)
       state.realms.set(realm.bidi, realm)
       state.realmsById.set(realm.id, realm)
       // A dedicated worker belongs to its owner's page; BiDi names no context for shared and service workers
-      const page = owner === undefined ? undefined : owner.navigable?.page ?? state.workerPages.get(owner)
+      const page = owner !== undefined
+        ? owner.navigable?.page ?? state.workerPages.get(owner)
+        : displacedOwner?.document.navigable.page
       if (page !== undefined) state.workerPages.set(realm, page)
       state.buffer.emit({
         _tag: "RealmAdded",
@@ -322,7 +392,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Script.realmDestroyed, (params, { state }) => {
       const realm = state.realms.get(params.realm)
       // One created and destroyed before its document committed never reached the model. Firefox destroys a closing
-      // page's realms before its context, and they end with the page
+      // page's realms before its context, and they end with the page. It can leave out a dedicated worker's, which
+      // ends with its owner's (`removeRealm`), or send it after its owner's, when the worker has ended already
       if (realm !== undefined) {
         const closing = closingOf(state, realm)()
         removeRealm(state, realm, closing ?? new L1Target.RealmDestroyed({}))
@@ -331,15 +402,39 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           closing === undefined && realm.world._tag === "Main" && !realm.pending &&
           realm.navigable?.parent !== undefined
         ) state.buffer.later(confirmFrameRemoval(state, realm.navigable))
+        return
+      }
+      const displaced = state.displacedRealms.get(params.realm)
+      // A delayed destruction for an older aliased id does not end a recovered or subsequently displaced realm.
+      if (displaced !== undefined && displaced.bidi === params.realm) {
+        const navigable = displaced.document.navigable
+        const closing = closingReason(state, navigable.page)
+        endDisplaced(state, displaced, closing ?? new L1Target.RealmDestroyed({}))
+        if (closing === undefined && displaced.main && navigable.parent !== undefined) {
+          state.buffer.later(confirmFrameRemoval(state, navigable))
+        }
       }
     })
     .on(Log.entryAdded, (params, { state }) => {
       const realm = state.realms.get(params.source.realm)
+      // When a download gives the same window a new realm id, Firefox 158 both replays cached pre-download console
+      // and javascript entries (with their original millisecond timestamps and stack frames) under the replacement
+      // realm id and emits every subsequent entry twice (in either order): once for the retired or displaced id (or
+      // an earlier alias) and once for the replacement window realm. Drop copies addressed to retired/displaced ids
+      // here; live realms record every emitted entry in independent per-cache bounded FIFO maps
+      // (`document.emittedLogs.console` and `document.emittedLogs.javascript`), and `regainWindow` reconciles held
+      // copies against a snapshot of both maps and transfers any remaining counts to the recovered realms'
+      // `regainedLogDedupe` so post-recovery replays and late paired copies are dropped once.
+      if (
+        realm === undefined &&
+        (state.realmAliases.has(params.source.realm) || state.displacedRealms.has(params.source.realm))
+      ) return
       const navigable = navigableOf(state, params.source.context)
       // BiDi's frames name no script. Firefox names code run by `eval` or `Function` by the script that ran it
       // (`https://example.com/ line 1 > eval`), which is not the code's own URL, and an evaluation's code by the
       // page's address
-      const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames.map(ownUrl), 0)
+      const wireFrames = params.stackTrace?.callFrames.map(ownUrl)
+      const stackTrace = Kit.stackFrames(wireFrames, 0)
       const location = Kit.topLocation(stackTrace)
       const origin: L1Target.EventOrigin = navigable !== undefined
         ? { _tag: "Page", page: navigable.page.id }
@@ -348,6 +443,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         : { _tag: "Page", page: "" as L1Target.NavigableId }
       if (params.type === "console") {
         if (realm === undefined) return
+        const text = textOf(params)
+        const key = logPairKey(realm.origin, realm.world, params, text)
+        if (!realm.pending) {
+          if (consumeRegainedLogDedupe(realm, key)) return
+          recordLiveEmittedLog(realm, "console", key)
+        }
         // Only where a subscriber asked for them does a message keep its arguments: BiDi gives them by value, with no
         // handle to own, and a node by its shared id
         const args = navigable !== undefined && state.registry.consoleArguments(placement(navigable))
@@ -356,34 +457,42 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             release: () => Effect.void
           }
           : undefined
-        state.buffer.emitFrom(realm, {
+        const fact: Adapter.Fact = {
           _tag: "ConsoleMessage",
           realm: Option.some(realm.id),
           args,
           message: new ConsoleMessage.ConsoleMessage({
             // The console method says what the page wrote; BiDi's level is coarser (`console.log` is `info`)
             level: Kit.consoleLevel("method" in params ? params.method : "log"),
-            text: textOf(params),
+            text,
             location,
             stackTrace,
             origin,
-            frame: frameOf(state, realm),
+            frame: frameOf(realm),
             // The browser's own messages come as `javascript` entries, which read as uncaught exceptions
             source: { _tag: "Page", method: Kit.consoleMethod("method" in params ? params.method : undefined) },
             timestamp: EpochTime.fromMillis(params.timestamp),
             at: Adapter.now()
           })
-        })
+        }
+        recordHeldRegain(realm, "console", fact, key)
+        state.buffer.emitFrom(realm, fact)
         return
       }
       if (params.type === "javascript") {
         const text = params.text ?? ""
+        const key = realm === undefined ? undefined : logPairKey(realm.origin, realm.world, params, text)
+        if (realm !== undefined && !realm.pending) {
+          if (consumeRegainedLogDedupe(realm, key!)) return
+          recordLiveEmittedLog(realm, "javascript", key!)
+        }
         // A thrown value that isn't an Error, such as a string, reads as an Error whose message is the value
         const primitive = text.startsWith(uncaughtValue)
         const colon = primitive ? -1 : text.indexOf(": ")
         const name = colon > 0 ? text.slice(0, colon) : "Error"
         const message = primitive ? text.slice(uncaughtValue.length) : colon > 0 ? text.slice(colon + 2) : text
-        const frames = (params.stackTrace?.callFrames ?? []).map(ownUrl)
+        const split = text.indexOf(": ")
+        const header = split >= 0 && split === text.length - 2 ? text.slice(0, split) : text
         const fact: Adapter.Fact = {
           _tag: "UncaughtException",
           realm: Option.fromUndefinedOr(realm?.id),
@@ -392,16 +501,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             kind: "unknown",
             name,
             message,
-            stack: frames.length === 0 ? Option.none() : Option.some(
-              [
-                `${name}: ${message}`,
-                ...frames.map((frame) =>
-                  `    at ${frame.functionName === "" ? "<anonymous>" : frame.functionName} (${
-                    frame.url === "" ? "<anonymous>" : frame.url
-                  }:${frame.lineNumber + 1}:${frame.columnNumber + 1})`
-                )
-              ].join("\n")
-            ),
+            // WebDriver BiDi sends only the exception's text and frames, not the thrown value, so any exception with
+            // frames keeps a stack written under the wire text (without Firefox's trailing `": "` on an empty-message
+            // Error)
+            stack: stackTrace.length === 0
+              ? Option.none()
+              : Option.some(Kit.v8Stack(header, Kit.v8Frames(wireFrames, 0))),
             stackTrace,
             location,
             origin,
@@ -409,7 +514,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           })
         }
         if (realm === undefined) state.buffer.emit(fact)
-        else state.buffer.emitFrom(realm, fact)
+        else {
+          recordHeldRegain(realm, "javascript", fact, key!)
+          state.buffer.emitFrom(realm, fact)
+        }
       }
     })
 
@@ -470,6 +578,15 @@ const settle = `(() => {
   }).settle
 })()`
 
+/** Follows `regainedBy` replacements to the live recovered main realm for the same window, if any. */
+const currentRegained = (realm: RealmEntry): RealmEntry => {
+  let current = realm
+  while (current.regainedBy !== undefined && current.regainedBy !== current) {
+    current = current.regainedBy
+  }
+  return current
+}
+
 export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.RealmId, call: Adapter.EvaluationCall) {
   const realm = yield* realmOf(state, id)
   const keep = call.result === "handle"
@@ -492,46 +609,97 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
   // call, and interrupting send preserves protocol late-reply cleanup. A page that closes is different: Firefox
   // reports the realm's end first, then answers every call it was sent, with the result of one that ran, as when the
   // call's own handler closed the page, or with `NoSuchFrame` for one that didn't finish. Only that answer says
-  // whether the call ran, so it is waited for, until the command's deadline. A handle goes with its realm, so a call
-  // that returns one ends with the realm either way.
+  // whether the call ran, so a call by value waits for it until the command's deadline; a handle (whether an object
+  // or a primitive JSHandle) is bound to its owning realm, so a call that returns one always watches `realm.ended`
+  // and ends with `realm` (including on `regainWindow`), never returning a handle for a retired realm. Only an
+  // initial by-value call (`initial && !keep`) follows `currentRegained(realm).ended` across `regainWindow` so
+  // already-running promises (including primitive answers) survive same-document download recovery; `settle`
+  // (`!initial`) always watches `realm.ended` and is never marked `unsent` because the caller's function has already
+  // run. Racing `state.send` against `waitFor` before running `drainObserved` on `NoSuchFrame` lets an initial
+  // pre-execution `NoSuchFrame` rejection (by value or handle) fold `regainWindow` and report `unsent` without
+  // `realm.ended` interrupting the error path.
   const send = (
     functionDeclaration: string,
     args: ReadonlyArray<Script.LocalValue>,
     owned: boolean,
     depth: number,
-    receiver?: Script.LocalValue
+    receiver: Script.LocalValue | undefined,
+    initial: boolean
   ) =>
-    state.send(Script.callFunction({
-      functionDeclaration,
-      awaitPromise: call.awaitPromise,
-      target: { realm: realm.bidi },
-      arguments: [...args],
-      ...(receiver === undefined ? {} : { this: receiver }),
-      resultOwnership: owned ? "root" : "none",
-      serializationOptions: { maxObjectDepth: depth, maxDomDepth: 0 },
-      userActivation: call.userActivation
-    })).pipe(
-      Effect.catch((error) => {
+    Effect.raceFirst(
+      state.send(Script.callFunction({
+        functionDeclaration,
+        awaitPromise: call.awaitPromise,
+        target: { realm: realm.bidi },
+        arguments: [...args],
+        ...(receiver === undefined ? {} : { this: receiver }),
+        resultOwnership: owned ? "root" : "none",
+        serializationOptions: { maxObjectDepth: depth, maxDomDepth: 0 },
+        userActivation: call.userActivation
+      })).pipe(
+        Effect.map((reply) => ({ _tag: "Reply" as const, reply })),
+        Effect.catch((error) => Effect.succeed({ _tag: "ProtocolError" as const, error }))
+      ),
+      state.buffer.waitFor(() => (initial && !keep ? currentRegained(realm) : realm).ended ? true : undefined).pipe(
+        Effect.flatMap(() => {
+          const watch = initial && !keep ? currentRegained(realm) : realm
+          return !keep && watch.endedWith?._tag === "PageClosed"
+            ? Effect.never
+            : Effect.succeed({
+              _tag: "RealmEnded" as const,
+              error: Kit.gone(
+                { _tag: "Realm", id: realm.id },
+                watch.endedWith ?? closingOf(state, watch)() ?? new L1Target.RealmDestroyed({})
+              )
+            })
+        })
+      )
+    ).pipe(
+      Effect.flatMap((outcome) => {
+        if (outcome._tag === "Reply") return Effect.succeed(outcome.reply)
+        if (outcome._tag === "RealmEnded") return Effect.fail(outcome.error)
+        const error = outcome.error
         // callFunction targets this exact realm. Firefox can reject it before sending realmDestroyed, and the realm
-        // ends then, with its page's or the browser's reason while either closes
+        // ends then, with its page's or the browser's reason while either closes. The reply bypasses the fold worker, so
+        // the events received before it are folded first: one may be the window's new realm, which takes its workers.
+        // If a same-origin main realm is still held pending for an in-flight navigation, retiring this realm displaces
+        // it rather than ending its workers yet, so a navigation that keeps the document can still hand them over.
         const missing = error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame"
         return (missing
-          ? state.buffer.run(() =>
-            removeRealm(state, realm, closingOf(state, realm)() ?? new L1Target.RealmDestroyed({}))
+          ? Effect.andThen(
+            state.root().drainObserved,
+            state.buffer.run(() => {
+              const closing = closingOf(state, realm)()
+              if (closing === undefined && displaceRealm(state, realm)) return
+              removeRealm(state, realm, closing ?? new L1Target.RealmDestroyed({}))
+            })
           )
           : Effect.void).pipe(
-            Effect.andThen(Effect.suspend(() => Effect.fail(Kit.realmFailure(realm, closingOf(state, realm))(error))))
+            Effect.andThen(Effect.suspend(() => {
+              const live = initial && !keep ? currentRegained(realm) : realm
+              const closing = closingOf(state, live)()
+              const failure = error.reason._tag !== "NoReply" && (
+                  live.ended || missing || error.reason._tag === "SessionEnded" ||
+                  (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchObject")
+                )
+                ? Kit.gone(
+                  { _tag: "Realm", id: realm.id },
+                  live.endedWith ?? closing ?? new L1Target.RealmDestroyed({})
+                )
+                : Kit.protocolError(error)
+              const recovered = initial ? currentRegained(realm) : realm
+              const recoveredClosing = closingOf(state, recovered)()
+              const unexecuted = initial &&
+                error.reason._tag === "Rejected" &&
+                error.reason.reason === "NoSuchFrame" &&
+                !error.reason.description.includes("DiscardedBrowsingContext") &&
+                state.regainedIds.get(realm.id) === recovered &&
+                !recovered.ended &&
+                recoveredClosing === undefined
+              return Effect.fail(unexecuted ? Adapter.unsent(failure) : failure)
+            }))
           )
-      }),
-      Effect.raceFirst(
-        state.buffer.waitFor(() => realm.ended ? true : undefined).pipe(
-          Effect.flatMap(() =>
-            !keep && realm.endedWith?._tag === "PageClosed"
-              ? Effect.never
-              : Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
-          )
-        )
-      )
+      })
     )
   // `depth` is the one the reply was serialized with
   const resultOf = (
@@ -588,12 +756,24 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
   })
   const depth = keep ? 0 : valueDepth
   if (!call.awaitPromise) {
-    const reply = yield* send(call.functionDeclaration, args, keep, depth)
+    const reply = yield* send(call.functionDeclaration, args, keep, depth, undefined, true)
+    if (keep && realm.ended && reply.type === "success") {
+      if ("handle" in reply.result && reply.result.handle !== undefined) {
+        disown([reply.result.handle], reply.realm)
+      }
+      return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
+    }
     return resultOf(reply, keep, depth, keep ? yield* stackOf(reply) : Option.none())
   }
   // Firefox has awaited a native promise. What it returned may still be a thenable, which only an object or a
   // function can be: that is read through a handle, and settled by a second call.
-  const reply = yield* send(call.functionDeclaration, args, true, 0)
+  const reply = yield* send(call.functionDeclaration, args, true, 0, undefined, true)
+  if (keep && realm.ended && reply.type === "success") {
+    if ("handle" in reply.result && reply.result.handle !== undefined) {
+      disown([reply.result.handle], reply.realm)
+    }
+    return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
+  }
   const first = reply.type === "success" ? reply.result : undefined
   if (
     first === undefined || first.type === "symbol" || !("handle" in first) || first.handle === undefined
@@ -604,8 +784,17 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
   // The second call's reply is owned for the Error it may hold; a value's handle goes with the first's, in one command
   const handles = [handle]
   return yield* Effect.gen(function*() {
-    const settled = yield* send(settle, [], true, depth, { handle })
+    const settled = yield* send(settle, [], true, depth, { handle }, false)
     if (settled.type === "success") {
+      if (keep && realm.ended) {
+        if (
+          "handle" in settled.result && settled.result.handle !== undefined &&
+          !handles.includes(settled.result.handle)
+        ) {
+          handles.push(settled.result.handle)
+        }
+        return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
+      }
       if (!keep && "handle" in settled.result && settled.result.handle !== undefined) {
         handles.push(settled.result.handle)
         // `toRemote` knows a built-in browser object by its having no handle, as a value that isn't owned has none

@@ -304,6 +304,78 @@ describe("evaluation results are what arrives", () => {
     type Entry = { name: string; entryType: string; startTime: number; duration: number }
     expect<JSHandle.Serialized<Entry>>().type.toBe<Entry>()
   })
+
+  it("Errors don't cross by value, alone, nested, or as a subclass", () => {
+    type Refused = JSHandle.NotSerializable<
+      "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"
+    >
+    expect<JSHandle.Serialized<Error>>().type.toBe<Refused>()
+    expect<JSHandle.Serialized<TypeError>>().type.toBe<Refused>()
+    expect<JSHandle.Serialized<{ readonly e: Error }>>().type.toBe<{ readonly e: Refused }>()
+    expect<JSHandle.Serialized<Array<Error>>>().type.toBe<Array<Refused>>()
+    class AppError extends Error {
+      readonly code = 42
+    }
+    expect<JSHandle.Serialized<AppError>>().type.toBe<Refused>()
+    expect<JSHandle.Serialized<EvalError | RangeError | ReferenceError | SyntaxError | URIError | AggregateError>>()
+      .type.toBe<Refused>()
+    expect<JSHandle.Serialized<Error | string>>().type.toBe<Refused | string>()
+    expect<JSHandle.Serialized<Error | { value: number }>>().type.toBe<Refused | { value: number }>()
+    expect<JSHandle.Serialized<ReadonlyMap<Error, Error>>>().type.toBe<Map<Refused, Refused>>()
+    expect<JSHandle.Serialized<ReadonlySet<Error>>>().type.toBe<Set<Refused>>()
+  })
+
+  it("data with an Error's fields still arrives as data", () => {
+    expect<JSHandle.Serialized<{ name: string; message: string }>>().type.toBe<{ name: string; message: string }>()
+    expect<JSHandle.Serialized<{ name: string; message: string; stack: string }>>().type.toBe<
+      { name: string; message: string; stack: string }
+    >()
+    const fields = () => {
+      const e = new Error("x")
+      return { name: e.name, message: e.message, stack: e.stack }
+    }
+    expect<JSHandle.Serialized<ReturnType<typeof fields>>>().type.toBe<
+      { name: string; message: string; stack: string | undefined }
+    >()
+  })
+
+  it("plain data with a cause still arrives as data", () => {
+    const record = { name: "status", message: "offline", cause: "maintenance" }
+    expect<JSHandle.Serialized<typeof record>>().type.toBe<typeof record>()
+  })
+
+  it("an Error subclass with a required cause does not cross by value", () => {
+    class AppError extends Error {
+      override readonly cause = "maintenance"
+    }
+    expect<JSHandle.Serialized<AppError>>().type.toBe<
+      JSHandle.NotSerializable<
+        "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"
+      >
+    >()
+  })
+
+  it("data with an optional stack beside name and message is taken for an Error; an optional cause is not", () => {
+    expect<JSHandle.Serialized<{ name: string; message: string; cause?: unknown }>>().type.toBe<
+      { name: string; message: string; cause?: JSHandle.Serialized<unknown> }
+    >()
+    expect<JSHandle.Serialized<{ name: string; message: string; stack?: string }>>().type.toBe<
+      JSHandle.NotSerializable<
+        "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"
+      >
+    >()
+  })
+
+  it("an Error returned from evaluate is typed NotSerializable, so reading its fields is a compile error", () => {
+    type Refused = JSHandle.NotSerializable<
+      "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"
+    >
+    const isolated = page.evaluate(() => new Error("x"))
+    const main = page.evaluateInMainWorld(() => new Error("x"))
+    expect<Effect.Success<typeof isolated>>().type.toBe<Refused>()
+    expect<Effect.Success<typeof main>>().type.toBe<Refused>()
+    expect(isolated.pipe(Effect.map((error) => error.message))).type.toRaiseError()
+  })
 })
 
 describe("serialization structural boundaries", () => {

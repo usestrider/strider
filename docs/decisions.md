@@ -63,7 +63,9 @@ anything.
 
 **Outcomes come from evidence, never from a guess or a timer.** An adapter reports what the protocol showed. Firefox
 reports an unhandled rejection exactly as it reports a throw, so its exceptions are `kind: "unknown"`, not guessed
-from a missing stack, since a throw can lack one too. Nothing waits for a settling window after an action. Something
+from a missing stack, since a throw can lack one too. Where the browser doesn't send what was thrown, an exception
+keeps the frames it reports as its `stack`, so a real Error's stack isn't lost, rather than guessing from the text
+whether a string was thrown, or pausing the debugger or adding a listener in the page to learn the value. Nothing waits for a settling window after an action. Something
 would have to decide how long to keep watching: Playwright's MCP server waits 500 ms, and Chrome DevTools MCP waits
 for the DOM to stay quiet. The agent digest's boundaries are calls, not time, and it claims no causation. Whether the
 DOM changed is an explicit `snapshot.diff`. Evidence supports recovery, but it never proves the business action
@@ -408,7 +410,7 @@ world and document. Removing a script affects future documents only, and nothing
 
 **Every frame is resolved by its own document's engine, same-origin frames too.** Reaching into a same-origin iframe
 from the parent's engine works only for same-origin frames, and a cross-site frame needs the per-document route
-anyway. One path for both keeps locating independent of what a page's script can reach. Parent-frame clipping follows the same boundary: L1 reads visible iframe content bounds in each parent document and passes their intersection in child viewport coordinates to the target engine. Viewport scrolling uses geometric fragment presence and native intersection comparisons with ordinary and expanded scrollport margins for targets wholly clipped by ancestor scrollers, independently of coverage. Expansion affects scroll containers only, so non-scrollable clipping inside an unrelated scroller does not request scrolling. The same gate applies to routed iframes in their parent documents, across origins. Exposed fragment centres are recognized synchronously through the browser’s paint stack, including beneath overlays; this avoids an observation window for already-reachable targets without changing pointer point selection. When observation is necessary, the target is resolved again afterwards and all readiness conditions run in one synchronous pass; replacements must start a new check. Observation is bounded by the round budget and a missing response never authorizes readiness. Ordinary scrollable targets must be reachable without a manual scroll, matching Playwright for the 1.0 parity goal: clipping is a scrolling condition, whereas overlay coverage is a pointer condition. Native intersection preserves positioned descendants that escape overflow ancestors without reconstructing CSS layout. An asynchronous observation crosses a rendering update and expires old stability evidence; the synchronous exposed-fragment path preserves safe same-frame reuse. The inViewport check alone controls scrolling, even when receivesPointer is disabled. A target the pointer check finds covered is scrolled by that check, not this one (A covered target is scrolled to another alignment, below). Rejected: treating coverage as a viewport condition, and requiring manual scrollIntoView for ordinary nested scrollers. With pointer checks enabled, the browser hit-tests fragment centres in order, and L1 selects the first reaching the target or a descendant and its iframe in every parent document. For a target other than a form field or editable element, the element that must be hit is its nearest enclosing `button`, `[role=button]`, `a`, or `[role=link]`, itself included, found in the flat tree through shadow roots and slots: the browser hands a click on a `pointer-events: none` descendant to that ancestor, as it does for a person. Playwright follows the same rule but searches only the light DOM, stopping at a shadow root; Strider departs from it there, since the browser hit-tests the flat tree and delivers a click on a slotted or shadow-root target to that button or link. Rejected: requiring the target itself, which refuses such a click until the deadline though the button receives it, and Playwright's light-DOM search, which refuses the same click across a shadow root or slot. If none reaches it locally, the first geometric candidate preserves local Covered; if all locally reachable candidates are blocked by parents, the first parent Covered is retained. Candidates are fresh on each round and under the input permit. This permits a later uncovered line when an earlier line is covered. Disabled pointer checks use the first geometric candidate without probing coverage; explicit offsets are never substituted. Parent candidate probes use each document’s engine across origins and processes. Rejected: restarting at the first child candidate after a parent rejects it, which never reaches an available later line, and carrying candidate coordinates across attempts or permit acquisition, which could reuse stale geometry. Rejected: inferring ancestor clipping from computed overflow and containing-block styles, which duplicates an incomplete layout model and misclassifies inline boxes, SVG, and top-layer elements. An explicit position's point is scrolled by measurement on the same ground: an ancestor with scrollable overflow counts only when scrolling it moves the point, the move gives its scale and direction on each axis, and the point is placed in the part of it the viewport and parent frames leave in view; a scroll that brings the point no closer is put back. A point already exposed, in view with the target in the browser's paint stack there, is read first and tries no scroller, so an unrelated ancestor sees no `scroll` event. Rejected: choosing those scrollers by their overflow styles and sizing them by unscaled client boxes, which scrolls for a fixed target an ancestor doesn't move, and misplaces the point in a transformed scroller. Rejected: inspecting `window.parent` for same-origin frames, which would give cross-origin frames different pointer behavior, and selecting the first fragment before translating it, which can aim outside the page's visible viewport.
+anyway. One path for both keeps locating independent of what a page's script can reach. Parent-frame clipping follows the same boundary: L1 reads visible iframe content bounds in each parent document and passes their intersection in child viewport coordinates to the target engine. Viewport scrolling uses geometric fragment presence and native intersection comparisons with ordinary and expanded scrollport margins for targets wholly clipped by ancestor scrollers, independently of coverage. Expansion affects scroll containers only, so non-scrollable clipping inside an unrelated scroller does not request scrolling. The same gate applies to routed iframes in their parent documents, across origins. Exposed fragment centres are recognized synchronously through the browser’s paint stack, including beneath overlays; this avoids an observation window for already-reachable targets without changing pointer point selection. When observation is necessary, the target is resolved again afterwards and all readiness conditions run in one synchronous pass; replacements must start a new check. Observation is bounded by the round budget and a missing response never authorizes readiness. Ordinary scrollable targets must be reachable without a manual scroll, matching Playwright for the 1.0 parity goal: clipping is a scrolling condition, whereas overlay coverage is a pointer condition. Native intersection preserves positioned descendants that escape overflow ancestors without reconstructing CSS layout. A `display: contents` target has no box to observe, so its boxed children are observed themselves, and its text, which no observer can observe, through the nearest ancestor with a box: that holder's intersection bounds the text inside the holder's box, and only the holder's own clip of its content is applied by hand, its overflow per axis and, since Firefox's and WebKit's observers don't clip a target by its own `clip-path`, its `clip-path` by the hit test. The limits are that exception's, kept to these cases because an observer can't observe text or clip a target by its own box, and the alternative is rebuilding layout: text overflowing its holder's box is clipped only by the viewport and the holder's own overflow, not by the holder's ancestors; the holder's overflow under rotation or skew is taken from its bounding rect; under a holder's `clip-path`, a hit test probes the centre of each line's remaining part after the holder's native intersection and overflow clip, so a `pointer-events: none` holder hides its text, and where the browser's observer doesn't clip a target by its own `clip-path` (Firefox and WebKit) or a non-rectangular clip leaves that part's centre inside or outside the shape, that remaining part counts as wholly shown or wholly hidden; and scrolling text into view takes a container that scrolls on one axis only to move its content perpendicular to that axis, which a skew breaks. Rejected: computing the target's whole clipping chain from overflow styles, which misses one-axis overflow, escaping positioned children, clip paths, and frames. An asynchronous observation crosses a rendering update and expires old stability evidence; the synchronous exposed-fragment path preserves safe same-frame reuse. The inViewport check alone controls scrolling, even when receivesPointer is disabled. A target the pointer check finds covered is scrolled by that check, not this one (A covered target is scrolled to another alignment, below). Rejected: treating coverage as a viewport condition, and requiring manual scrollIntoView for ordinary nested scrollers. With pointer checks enabled, the browser hit-tests fragment centres in order, and L1 selects the first reaching the target or a descendant and its iframe in every parent document. For a target other than a form field or editable element, the element that must be hit is its nearest enclosing `button`, `[role=button]`, `a`, or `[role=link]`, itself included, found in the flat tree through shadow roots and slots: the browser hands a click on a `pointer-events: none` descendant to that ancestor, as it does for a person. Playwright follows the same rule but searches only the light DOM, stopping at a shadow root; Strider departs from it there, since the browser hit-tests the flat tree and delivers a click on a slotted or shadow-root target to that button or link. Rejected: requiring the target itself, which refuses such a click until the deadline though the button receives it, and Playwright's light-DOM search, which refuses the same click across a shadow root or slot. If none reaches it locally, the first geometric candidate preserves local Covered; if all locally reachable candidates are blocked by parents, the first parent Covered is retained. Candidates are fresh on each round and under the input permit. This permits a later uncovered line when an earlier line is covered. Disabled pointer checks use the first geometric candidate without probing coverage; explicit offsets are never substituted. Parent candidate probes use each document’s engine across origins and processes. Rejected: restarting at the first child candidate after a parent rejects it, which never reaches an available later line, and carrying candidate coordinates across attempts or permit acquisition, which could reuse stale geometry. Rejected: inferring ancestor clipping from computed overflow and containing-block styles, which duplicates an incomplete layout model and misclassifies inline boxes, SVG, and top-layer elements. An explicit position's point is scrolled by measurement on the same ground: an ancestor with scrollable overflow counts only when scrolling it moves the point, the move gives its scale and direction on each axis, and the point is placed in the part of it the viewport and parent frames leave in view; a scroll that brings the point no closer is put back. A point already exposed, in view with the target in the browser's paint stack there, is read first and tries no scroller, so an unrelated ancestor sees no `scroll` event. Rejected: choosing those scrollers by their overflow styles and sizing them by unscaled client boxes, which scrolls for a fixed target an ancestor doesn't move, and misplaces the point in a transformed scroller. Rejected: inspecting `window.parent` for same-origin frames, which would give cross-origin frames different pointer behavior, and selecting the first fragment before translating it, which can aim outside the page's visible viewport.
 
 Bounding-box reads use the browser's axis-aligned rect in top-level viewport CSS pixels, composed through
 frames, rather than reconstructing layout or original corners. Native frame conversion is used where
@@ -595,11 +597,12 @@ selected element's own checked state first, preserving ARIA checkable labels eve
 a conflicting state. Only when the label has no checked state of its own do the before and after reads use the
 browser's native label association. Pointer targeting, actionability, and
 positions still belong to the selected label, so native activation decides whether the control changes; a prevented
-activation yields `StateUnchanged`. Public `isChecked` and checked expectations keep reading the selected element.
+activation yields `StateUnchanged`. Public `isChecked` and checked expectations read the same way: the selected
+element's own checked state, or else the control a label stands for, as every state read does.
 Rejected: always preferring the associated control, which changes existing ARIA label behavior; refusing labels,
 which prevents normal label activation; redirecting the pointer to the control, which
-changes the requested target and coordinates; and teaching all checked reads to follow labels, which changes the
-meaning of read and expectation APIs beyond these actions.
+changes the requested target and coordinates; and keeping checked reads on the selected element, which made a
+label's checked state readable through check but not through isChecked.
 
 ## Agents
 
@@ -815,13 +818,14 @@ establishment excludes a different server accepting that connection. A wrapper m
 fork it. We do not search descendants or fall back when the proof is unavailable. Refusal explains why and directs
 the caller to attach to an externally managed inspector HTTP endpoint. The descriptors are read only once the
 namespace's table shows a listener on the port, because the first read of a live child's descriptors after it was spawned was
-seen denied, and never on later reads. If no listener appears on the selected port, the TCP table remains readable, and no child exit is observed before the deadline, launch ends as a handshake timeout without reading descriptors. A procfs read failure, including permission
+seen denied, and never on later reads. If no listener appears on the selected port, the TCP table remains readable, and no child exit is observed before the deadline, launch ends at its deadline with the operation's `Deadline.Timeout`, without reading descriptors. A procfs read failure, including permission
 errors, can precede the child exit event, so it stops ownership attempts and closes any rejected connection before
 waiting for the actual event within the remaining launch deadline. No later collision report restarts ownership
 attempts. If no exit is observed, `ConnectionFailed` retains the original access error and uses `stage: "refused"`.
 This deliberately allows a genuine access refusal to take the rest of the launch budget; it does not use a fixed
-grace period or guess the child's state from another kernel file. An ordinary readiness timeout keeps its prior
-`stage: "handshake"`.
+grace period or guess the child's state from another kernel file. A process still starting at the deadline of the
+operation that starts it (`Browser.launch`, or `newContext` for a later context) fails with that operation's
+`Deadline.Timeout`, with the startup stages it reached.
 
 Stderr ending alone is not an exit; a live child may still start successfully. An observed exit retains
 `ProcessExited` with its exit code when available; the code can be absent, such as for a signal. Stderr contains
@@ -1334,7 +1338,15 @@ checked-state lookup. When input is needed, Enabled applies to both the selected
 checked-state source, resolved on every readiness pass including under the input permit. This uses the existing
 native, fieldset and ARIA predicate and honors the explicit enabled-check override. Reject checking only the
 pointer target: a label can receive trusted input while its disabled control cannot change state.
-Public isChecked and checked expectations continue to read only the selected element.
+
+Every other state read and form action follows one rule for which element it evaluates: a field, a link, a button,
+an ARIA button, checkbox or radio, or editable content stands for itself, and anything else inside a label stands for
+the label's control. Enabled, editable, checked and value reads, their expectations, the Enabled and Editable
+checks, fill, clear, selectOption, setInputFiles and selectText all use it; Enabled also climbs to an enclosing
+button, and a label that is itself an ARIA checkable keeps its own checked state. Visibility, the pointer target and
+the hit test stay on the selected element. A label has no enabled, checked or value state of its own, so reading
+its control's hides nothing, and one rule for every member means a caller never learns which ones follow a label;
+Playwright retargets labels the same way.
 
 Association follows only DOM parents, without crossing a shadow root. It uses the label's control, never the
 ancestor label's own ARIA state. A selected element inside a shadow root cannot borrow an outside label.
@@ -1356,7 +1368,8 @@ Slot-added controls can be inspected only in open shadow roots. A control inside
 receive input before the action fails with `StateUnchanged`.
 
 Rejected: clicking the associated input directly, which loses the selected target and its relative coordinates;
-following labels for public state reads, which expands an unrelated contract; using a slot-aware path to
+following labels only for some members, which leaves a boundary between members a caller has to learn; refusing
+labels everywhere, which would break selectText and value-list expectations on labels; using a slot-aware path to
 choose the label, which would create associations across shadow roots; replacing
 DOM guards with slot traversal, which can skip DOM ancestors; and copying Playwright's activation
 of links before reporting unchanged state, which sends input to a separate control unnecessarily.
@@ -1377,7 +1390,7 @@ and visibility filters count the element as hidden. Opacity alone does not make 
 inert by default, and `scrollIntoView` only stability, as Playwright's do: a zero-height `tabindex` sentinel focuses,
 and a `visibility: hidden` or zero-height anchor scrolls. Scrolling still needs a layout box, so `scrollIntoView` waits
 with `NotVisible` while its element has none (`display: none`), whatever its checks; a `display: contents` element
-passes when content it shows has one, though, unlike Playwright, Strider doesn't scroll to that content.
+passes when content it shows has one, and scrolls to what it renders.
 `checks: { visible: true }` opts back in.
 
 - **Rejected:** waiting for visibility by default, which made a zero-size focusable element or a hidden scroll target
@@ -1388,9 +1401,13 @@ passes when content it shows has one, though, unlike Playwright, Strider doesn't
 
 A connection records only whether Strider launched or attached to the browser. Launched `FileInput.local`
 retains native path upload, including absolute paths without caller services, relative paths resolved through
-captured `Path`, and mixtures with Remote paths. Locator existence checks remain conditional on captured
-`FileSystem`; chooser native paths keep their backend failure contract. Launch ownership is a practical storage
-assumption, not proof: container or wrapper launches with a different filesystem must use `FileInput.bytes`.
+captured `Path`, and mixtures with Remote paths. A Local path with no file is `FileUnreadable` naming it, through
+`Locator.setInputFiles` and a file chooser's decision alike, checked through captured `FileSystem` before the
+browser is asked, so every browser follows one rule; without `FileSystem` the browser decides, and Firefox's
+refusal is mapped to the same `FileUnreadable`. Leaving a chooser's native paths to the browser was rejected
+because Chromium and stock WebKit put a missing file on the input while Firefox refused it. Launch ownership is a
+practical storage assumption, not proof: container or wrapper launches with a different filesystem must use
+`FileInput.bytes`.
 An attached browser may be local, but always transferring there makes remote files work without further
 connection classification. Copying every launched upload was rejected because it adds many commands and browser
 storage to the common native-path case.
@@ -1535,11 +1552,14 @@ written, in exactly those launches.
 ## Chromium's startup window is a launch option, off by default
 
 `Chromium.LaunchOptions` has `startupWindow`, `false` by default. Without it, a launch passes
-`--no-startup-window` and starts with no page; callers open one with `newPage`. With `true`, the launch keeps
-Chromium's first tab in the default context, listed in `defaultContext.pages` at launch, and the default context's
-session cookies last while that window is open. `true` with `--no-startup-window` in `args` is refused with
-`InvalidInput` before the browser starts. The `strider` command launches with the window, so `strider tabs` and
-the `tabs` tool still list the first tab. Firefox and stock WebKit keep their first tab.
+`--no-startup-window` and starts with no page; callers open one with `newPage`, and a page among `args` (or custom
+profile `args`) is refused with `InvalidInput` before the browser starts. With `true`, the launch keeps Chromium's
+first tab in the default context—at `about:blank`, or at a page among `args` in place of `about:blank`—listed in
+`defaultContext.pages` at launch, and the default context's session cookies last while that window is open. `true`
+with `--no-startup-window` (or `-no-startup-window`) in `args` or a custom launch profile's `args` is refused with
+`InvalidInput` before the browser starts. The `strider` command
+launches with the window, so `strider tabs` and the `tabs` tool still list the first tab. Firefox and stock WebKit
+keep their first tab.
 
 Measured on CI (`benchmarks.yml`, Chromium 155.0.8059.79 against Playwright 1.64.1, 40 pairs per case), the window
 cost about 125 ms of launch plus first page: without it, launch took 0.641× and first page 0.743× as long, and
@@ -2215,7 +2235,14 @@ script must be in place before a socket opens; an option on each subscription wa
 made after the socket opened couldn't see it. It installs on every backend, not only Firefox, so the browser's own
 reports check the script's where both exist. A subscription that needs it fails with `Unsupported` naming it rather
 than falling back to the script silently, since the script is visible to the page and misses what the constructor
-doesn't reach.
+doesn't reach. In HAR and trace recordings, browser-reported connections (`webSocketFrames: true`) attach to their
+handshake entry strictly by the browser's handshake hop id, so same-URL sockets on one page stay exact. Script-observed
+connections carry no handshake hop id, so they match by normalized URL, page, and frame where both know it; when a
+page opens more than one same-URL socket whose handshakes can't be told apart by frame, the recording detaches their
+frames and keeps the handshake entries with no messages. Rejected: matching ambiguous same-URL script sockets by
+arrival order, which can silently attribute one socket's messages to another handshake when connections and handshakes
+interleave or an earlier socket was missed.
+
 ## Existing-context storage replacement
 
 Native protocols cannot enumerate closed origins across backends, so every context the connection controls records
@@ -2280,6 +2307,22 @@ these, Playwright's `goto` and `reload` resolve to `null` for them, and the brow
 report both kinds as requests, and Firefox reports `data:` but not `blob:`. Reporting each browser's own events was
 rejected: the same page would report different requests on each backend, and a `data:` navigation would carry a
 response with no network behind it. `file:` URLs stay requests.
+
+## No requests for the browser's own site icon
+
+After a document that declares no icon loads, Firefox asks for its origin's `/favicon.ico`, and Chromium does after
+some loads; stock WebKit doesn't. Strider reports no request, response, or route pause for that ask, on any backend,
+for the same reason as the URLs the browser answers: the same page reports the same requests on every backend, and a
+catch-all route or a HAR sees only what the page asked for. Each adapter drops such a request where it receives it,
+continues any pause for it untouched, and drops its redirects with it. The test is the URL and the browser's mark
+together: Chromium's `Network` event gives its ask the type `Other` and the initiator `other`, where it gives a page's
+`fetch`, `<img>`, or `<embed>` its own type and a script or parser initiator, and Firefox gives its ask an `image`
+destination with no initiator type and no navigation, where a page's `<img>` says `img` and its `fetch` says `fetch`.
+Chromium's `Fetch` pause names no initiator and can type a page's own request `Other`, so a pause is decided by its
+request's `Network` event, and one that comes first waits for it. The URL alone, as Playwright tests it, was rejected: it hides a page's own `fetch` or `<img>` of
+`/favicon.ico`, and Playwright aborts those under interception. Turning the ask off at launch was rejected too: Firefox
+has a preference for it but Chromium has no switch, and an attached browser or a stock profile keeps asking. An icon
+the page declares with `<link rel="icon">` at another URL stays a request.
 
 ## Names from content follow the descendant rule of w3c/aria#1821
 
@@ -2471,7 +2514,9 @@ decoded body, it is collected only for a subscription that asks ([Pay for what y
 it fails with `BodyUnavailable` rather than hanging, so a body the browser dropped reads as an error. Unlike one, no
 deadline bounds it, since a body that never ends is what it is for. On Chromium, chunks come from a buffer in the
 renderer that keeping bodies past a navigation turns off, so a streamed collection doesn't keep them past one, and a
-page where another collection does reads its streamed bodies whole at their end. Rejected: a late
+page where another collection does reads its streamed bodies whole at their end. None of this applies to a response a
+route fulfilled: its body is the bytes the route sent, kept with its hop and read as one chunk whatever the browser
+kept. Rejected: a late
 `NetworkResponse.body(target, response)` read of any delivered response, which would need every body kept without a
 subscription asking for it.
 

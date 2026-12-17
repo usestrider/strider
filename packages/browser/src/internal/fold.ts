@@ -12,6 +12,7 @@
  * (`readable.ts`). The fold's tables, which find an entity by id, are its own, and its indexes of requests and
  * navigations are bounded (`networkIndex.ts`).
  */
+import type * as Context from "effect/Context"
 import * as DateTime from "effect/DateTime"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -101,6 +102,11 @@ export interface Fold {
   readonly hop: (hop: NetworkRequest.HopId) => Option.Option<Model.HopEntry>
   /** See `Model.Model["issuedHop"]`. */
   readonly issuedHop: (hop: NetworkRequest.HopId) => Option.Option<Deferred.Deferred<Model.IssuedHop>>
+  /**
+   * Keeps the body a route fulfills a hop with, or forgets it when the decision wasn't applied: on the hop, or until
+   * its request event comes.
+   */
+  readonly fulfilled: (hop: NetworkRequest.HopId, body: Option.Option<Uint8Array>) => void
   readonly lost: Deferred.Deferred<void>
 
   // Commands
@@ -169,8 +175,8 @@ export const make = Effect.fnUntraced(function*(options: {
 
   // ── The stream ──
 
-  // Every step runs with the model's context, whoever applies it: what it forks carries no caller's operation,
-  // deadline or span
+  // Every step runs with the model's context in place of its caller's, whoever applies it: what it forks carries no
+  // caller's operation, deadline or span
   const context = yield* Effect.context<never>()
   const inbox: Array<Input> = []
   let busy = false
@@ -181,7 +187,7 @@ export const make = Effect.fnUntraced(function*(options: {
       busy = false
       return Effect.void
     }
-    return Effect.exit(Effect.provideContext(next.step, context)).pipe(
+    return Effect.exit(Effect.updateContext(next.step, (_: Context.Context<never>) => context)).pipe(
       Effect.flatMap((exit) => Deferred.done(next.done, exit)),
       Effect.andThen(drain)
     )
@@ -201,7 +207,8 @@ export const make = Effect.fnUntraced(function*(options: {
       }
       busy = true
       return Effect.uninterruptible(
-        Effect.flatMap(Effect.exit(Effect.provideContext(step, context)), (exit) => Effect.as(drain, exit))
+        Effect.flatMap(Effect.exit(Effect.updateContext(step, (_: Context.Context<never>) => context)), (exit) =>
+          Effect.as(drain, exit))
       ).pipe(Effect.flatten)
     })
 
@@ -276,6 +283,13 @@ export const make = Effect.fnUntraced(function*(options: {
     if (waiting === undefined) return
     issued.delete(hop)
     Deferred.doneUnsafe(waiting, Effect.succeed(settled))
+  }
+  // Bodies routes fulfilled hops with before the hops' request events, bounded as the hops are
+  const fulfilledEarly = new Map<NetworkRequest.HopId, Uint8Array>()
+  const takeFulfilled = (hop: NetworkRequest.HopId) => {
+    const body = fulfilledEarly.get(hop)
+    fulfilledEarly.delete(hop)
+    return Option.fromUndefinedOr(body)
   }
   const realmDocuments = new Map<Target.RealmId, Target.DocumentId>()
   /** Each window realm's frame, which a page script's connection reports came from. */
@@ -464,7 +478,12 @@ export const make = Effect.fnUntraced(function*(options: {
   /** Adds a connection a page's browser or script reported, and publishes it to its page and context. */
   const openConnection = Effect.fnUntraced(function*(
     page: Model.PageEntry,
-    fact: { readonly connection: NetworkConnection.Id; readonly kind: NetworkConnection.Kind; readonly url: Url.Url },
+    fact: {
+      readonly connection: NetworkConnection.Id
+      readonly kind: NetworkConnection.Kind
+      readonly url: Url.Url
+      readonly handshake?: NetworkRequest.HopId | undefined
+    },
     observedBy: Model.ConnectionEntry["observedBy"],
     frame?: Target.NavigableId
   ) {
@@ -485,6 +504,7 @@ export const make = Effect.fnUntraced(function*(options: {
       openedAt: DateTime.nowUnsafe(),
       page,
       frame,
+      handshake: fact.handshake,
       observedBy,
       frames: Events.make({ _tag: "Page", id: page.id }, () => context.state.getUnsafe().settings.eventLog),
       closed: yield* Deferred.make<Target.CloseReason>()
@@ -1135,7 +1155,9 @@ export const make = Effect.fnUntraced(function*(options: {
           if (initiator._tag === "Document" && Option.isSome(initiator.navigation)) {
             navigationHops.add(fact.request.hop)
           }
-          const owner = fact.request.initiator._tag === "Unattributed" && fact.context !== undefined
+          const owner = fact.page !== undefined
+            ? ownerOfPage(pageOf(fact.page))
+            : fact.request.initiator._tag === "Unattributed" && fact.context !== undefined
             ? { page: Option.none(), context: Option.fromNullishOr(contexts.get(fact.context)) }
             : ownerOfRequest(fact.request)
           if (Option.isSome(owner.context)) {
@@ -1155,6 +1177,8 @@ export const make = Effect.fnUntraced(function*(options: {
             }),
             sentKnown: Deferred.makeUnsafe<void>(),
             end: Deferred.makeUnsafe<Model.HopEnd>(),
+            // A route can fulfill a request before its request event comes
+            fulfilled: takeFulfilled(fact.request.hop),
             page: owner.page,
             context: owner.context
           })
@@ -1174,6 +1198,8 @@ export const make = Effect.fnUntraced(function*(options: {
           return
         }
         case "HopWithdrawn": {
+          // Its request event won't come, so neither will a read of the body a route fulfilled it with
+          fulfilledEarly.delete(fact.hop)
           settleIssued(fact.hop, { _tag: "Withdrawn", targetClosed: fact.targetClosed })
           return
         }
@@ -1443,6 +1469,7 @@ export const make = Effect.fnUntraced(function*(options: {
   const loseConnection = Effect.fnUntraced(function*(reason: Target.CloseReason) {
     if (Deferred.isDoneUnsafe(lost)) return
     for (const hop of Array.from(issued.keys())) settleIssued(hop, { _tag: "Withdrawn", targetClosed: true })
+    fulfilledEarly.clear()
     for (const page of Array.from(pages.values())) yield* endPage(page, reason)
     for (const document of Array.from(documents.keys())) yield* endDocument(document, reason)
     for (const worker of Array.from(workers.values())) yield* endWorker(worker, reason)
@@ -1521,6 +1548,19 @@ export const make = Effect.fnUntraced(function*(options: {
     response: (hop) => responses.get(hop),
     hop: (hop) => hops.get(hop),
     issuedHop: (hop) => Option.fromUndefinedOr(issued.get(hop)),
+    fulfilled: (id, body) => {
+      const hop = hops.get(id)
+      if (Option.isSome(hop)) {
+        hop.value.fulfilled = body
+        return
+      }
+      if (Option.isNone(body) || Deferred.isDoneUnsafe(lost)) {
+        fulfilledEarly.delete(id)
+        return
+      }
+      fulfilledEarly.set(id, body.value)
+      if (fulfilledEarly.size > maxHops) fulfilledEarly.delete(fulfilledEarly.keys().next().value!)
+    },
     lost,
     context: (id, isDefault, created) => apply(ensureContext(id, isDefault, created)),
     configure: (context, settings) => apply(update(context.state, (state) => ({ ...state, settings }))),

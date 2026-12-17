@@ -102,6 +102,16 @@ export const responseRouteInFlight: Readonly<Record<"Chromium" | "Firefox" | "We
 }
 
 /**
+ * Whether the browser asks for a document's `/favicon.ico` on its own after a load that declares no icon: stock
+ * WebKit's MiniBrowser doesn't.
+ */
+export const fetchesSiteIcon: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
+}
+
+/**
  * Whether a request a route continues with changed headers sends the context's cookies as they are when it goes:
  * Firefox attaches none of its store's to the headers given, so it sends the ones it chose when the request paused.
  */
@@ -227,6 +237,17 @@ export const preflightReported: Readonly<Record<"Chromium" | "Firefox" | "WebKit
   Chromium: true,
   Firefox: true,
   WebKit: false
+}
+
+/**
+ * When a request-phase route pauses a cross-origin request's CORS preflight (`OPTIONS`): Chromium pauses `OPTIONS`
+ * before the request it precedes, Firefox pauses the request first and `OPTIONS` only after the request is continued,
+ * and stock WebKit never pauses the CORS preflight at either phase.
+ */
+export const preflightRouted: Readonly<Record<"Chromium" | "Firefox" | "WebKit", "before" | "after" | "never">> = {
+  Chromium: "before",
+  Firefox: "after",
+  WebKit: "never"
 }
 
 /**

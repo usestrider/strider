@@ -205,6 +205,8 @@ export interface RequestEntry {
   readonly cause: Option.Option<NetworkRequest.Cause>
   /** Each hop's body, as `Network.requestWillBeSent` carried it, text (Q164; Q221). */
   readonly postData: Array<string | undefined>
+  /** The current hop's method, from its request event. */
+  method: string
   /** The current hop's headers as the request event gave them, which leave its cookies out (Q158). */
   requestHeaders: Network.Headers
   /**
@@ -300,6 +302,13 @@ export interface State extends Kit.Ending {
   /** Each object group's anchor in a realm, an object made in it, by `anchorKey` (QUIRKS.md, Q132 and Q185). */
   readonly anchors: Cache.Cache<string, string, Adapter.AdapterError>
   readonly connections: Map<string, NetworkConnection.Id>
+  /**
+   * The URLs of WebSockets created whose handshake hasn't been sent, by request key: `webSocketCreated` names it,
+   * the handshake's request event doesn't. With each, the request id its handshake will have, which the socket's
+   * connection names when it opens. Each stays until its handshake is sent, its socket closes or fails, or its
+   * target ends.
+   */
+  readonly webSocketUrls: Map<string, { readonly url: string; readonly request: NetworkRequest.Id }>
   /** Requests each target has paused and not resolved: its interception stays on while there are any. */
   readonly pausedRequests: Map<TargetEntry, number>
   /** A failed navigation whose error page loads next, by its frame (QUIRKS.md, Q199). */
@@ -396,6 +405,7 @@ export const make = (options: {
     helpers: options.helpers,
     anchors: options.anchors,
     connections: new Map(),
+    webSocketUrls: new Map(),
     pausedRequests: new Map(),
     errorPageFor: new Map(),
     errorLoaders: new Map(),

@@ -384,10 +384,16 @@ const callInDocument = Effect.fnUntraced(function*(
     Effect.catch((error: Adapter.AdapterError | Deadline.Timeout) => {
       if (isMoved(error)) {
         onGone?.()
+        const unsent = !Deadline.isTimeout(error) && error.unsent === true
         return Cache.invalidate(runtime.engineRealms, document).pipe(
           Effect.andThen(
-            replay || !sent
-              ? Effect.succeed(Option.none<Adapter.RemoteResult>())
+            replay || !sent || unsent
+              ? !replay && sent && unsent
+                ? Effect.flatMap(Operation.current, (record) => {
+                  if (Option.isSome(record)) record.value.markNotSent()
+                  return Effect.succeed(Option.none<Adapter.RemoteResult>())
+                })
+                : Effect.succeed(Option.none<Adapter.RemoteResult>())
               : Effect.fail(fromAdapter(error, id, runtime.backend))
           )
         )
@@ -450,7 +456,9 @@ export const elementIn = (
     /** Answer the iframe with its identity, as a frame hop keeps it. */
     readonly identify?: boolean
   } | null,
-  id: Diagnostics.OperationId
+  id: Diagnostics.OperationId,
+  /** Answer the control the element stands for, as a form action acts on: a label's control. */
+  control = false
 ): Effect.Effect<Option.Option<Element>, SendFailure> =>
   callInDocument(
     runtime,
@@ -461,7 +469,8 @@ export const elementIn = (
       frame: frame !== null,
       scroll: frame?.scroll ?? false,
       ...(frame?.validationSteps === undefined ? {} : { validationSteps: frame.validationSteps }),
-      ...(frame?.identify === true ? { identify: true } : {})
+      ...(frame?.identify === true ? { identify: true } : {}),
+      ...(control ? { control: true } : {})
     }),
     id,
     frame?.identify === true ? true : undefined
@@ -1317,7 +1326,9 @@ export const element = (
   page: Model.PageEntry,
   steps: ReadonlyArray<Engine.Step>,
   id: Diagnostics.OperationId,
-  at: MonotonicInstant.MonotonicInstant
+  at: MonotonicInstant.MonotonicInstant,
+  /** Answer the control the element stands for, as a form action acts on: a label's control. */
+  control = false
 ): Effect.Effect<Found, SendFailure> =>
   Effect.raceFirst(
     routing(runtime, page, steps, false, id, at, (route, last): Effect.Effect<Option.Option<Found>, SendFailure> => {
@@ -1331,7 +1342,7 @@ export const element = (
       if (Option.isSome(stale)) {
         return Effect.succeedSome({ _tag: "Response", response: stale.value, routed: route.routed })
       }
-      return elementIn(runtime, route.routed.document, last, null, id).pipe(
+      return elementIn(runtime, route.routed.document, last, null, id, control).pipe(
         Effect.flatMap(Option.match({
           onNone: () => Effect.succeedNone,
           onSome: (found) =>

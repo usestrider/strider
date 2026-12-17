@@ -32,6 +32,8 @@ import * as Schema from "effect/Schema"
 import type * as SchemaAST from "effect/SchemaAST"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
+import * as Tracer from "effect/Tracer"
+import * as Deadline from "../Deadline.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import * as Transport from "../protocol/Transport.ts"
@@ -39,6 +41,7 @@ import { ConnectionLost } from "../protocol/Transport.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as EndpointSource from "./endpointSource.ts"
 import * as Ingestion from "./ingestion.ts"
+import * as OperationKey from "./operationKey.ts"
 import { type Subscriber, SubscriberBuffer } from "./subscriberBuffer.ts"
 import * as Tracing from "./tracing.ts"
 
@@ -137,6 +140,15 @@ export const defaultLimits: Limits = { events: 10_000, bytes: 256 * 1024 * 1024 
  */
 export const CommandDeadline: Context.Reference<Option.Option<MonotonicInstant.MonotonicInstant>> = Context.Reference(
   "@usestrider/browser/internal/ProtocolClient/CommandDeadline",
+  { defaultValue: () => Option.none() }
+)
+
+/**
+ * Signaled by `boundedAdapter.ts` when an operation stops waiting on a creation (by deadline or interruption),
+ * so a creation that has already acquired its browser resource can stop waiting on held facts and dispose it at once.
+ */
+export const CreationAbandoned: Context.Reference<Option.Option<Deferred.Deferred<void>>> = Context.Reference(
+  "@usestrider/browser/internal/ProtocolClient/CreationAbandoned",
   { defaultValue: () => Option.none() }
 )
 
@@ -469,6 +481,17 @@ interface SessionState {
   readonly handle: Session
   readonly ingest: Ingestion.Ingest
 }
+
+/**
+ * What the client's own fibers run in: the context it's made in, without the operation that made it, its deadlines
+ * or its span. The reader, the worker and the event handlers outlive that operation, such as a launch, so neither
+ * its deadline nor its span is theirs, nor is a span of a command an event handler sends a step of it.
+ */
+const apart = <R>(context: Context.Context<R>): Context.Context<R> =>
+  Context.omit(Context.Service<never, unknown>(OperationKey.CurrentKey), Tracer.ParentSpan)(context).pipe(
+    Context.add(Deadline.CurrentDeadline, Option.none()),
+    Context.add(CommandDeadline, Option.none())
+  ) as Context.Context<R>
 
 /**
  * Starts a client on a transport. The reader and the worker run in the scope; closing the scope stops them
@@ -992,4 +1015,4 @@ export const make: (
     children: (session) => Array.from(states.get(session)?.children ?? [], (child) => child.handle),
     closed: Deferred.await(closed)
   } satisfies Client
-})
+}, (self) => Effect.updateContext(self, apart))

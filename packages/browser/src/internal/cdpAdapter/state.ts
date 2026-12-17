@@ -367,6 +367,11 @@ export interface RequestEntry {
    * find it until it ends (`RequestTable`).
    */
   target: TargetEntry
+  /**
+   * The target whose session its response came on, which keeps its body, where that isn't `target`: a dedicated
+   * worker's, for its script (`requestKey`).
+   */
+  responder?: TargetEntry | undefined
   readonly requestId: string
   redirects: number
   hop: NetworkRequest.HopId
@@ -402,6 +407,11 @@ export interface RequestEntry {
   attribution: Attribution
   /** What the `Network` domain calls it: `Fetch` calls a `fetch()` an `XHR`. */
   readonly resourceType: NetworkRequest.ResourceType
+  /**
+   * The script a dedicated worker runs, whose redirects Chromium doesn't announce: each shows only in the `ExtraInfo`
+   * of the hop it ends (`unannouncedRedirects`).
+   */
+  readonly workerScript: boolean
   /** The current hop's headers as received, from `responseReceivedExtraInfo` (QUIRKS.md, Q158). */
   received: ReadonlyArray<NetworkRequest.HeaderField> | undefined
   /**
@@ -603,8 +613,32 @@ export interface State extends Kit.Ending {
   readonly credentialsAttempted: Map<string, Set<string>>
   /** ExtraInfo that came before its request, by request key; a few hundred at most. */
   readonly earlyHeaders: Map<string, Array<ExtraInfo>>
-  /** Requests the browser answers itself (`data:`, `blob:`), by request key, until they end: their ExtraInfo is dropped; a few hundred at most. */
-  readonly answeredLocally: Set<string>
+  /**
+   * The URLs of WebSockets created whose handshake hasn't been sent, by request key: `webSocketCreated` names it,
+   * the handshake's request event doesn't. With each, the request id its handshake will have, which the socket's
+   * connection names when it opens. Each stays until its handshake is sent, its socket closes or fails, or its
+   * target ends.
+   */
+  readonly webSocketUrls: Map<
+    string,
+    { readonly url: string; readonly request: NetworkRequest.Id; readonly target: TargetEntry }
+  >
+  /**
+   * Requests the model doesn't report, by request key, until they end: those the browser answers itself (`data:`,
+   * `blob:`) and its own asks for a site's icon (`Urls.siteIcon`). Their ExtraInfo, redirects and pauses are dropped
+   * too. Each has the keys of the Fetch pauses continued for it, by `Fetch` id, which an authentication challenge for
+   * it names; a few hundred at most.
+   */
+  readonly unreported: Map<string, Set<string>>
+  /**
+   * Pauses that came before their request's `Network` event, for a URL the browser may be asking for on its own
+   * (`Urls.iconPath`), by the request key that event will have. A pause doesn't say whose request it is, so each waits
+   * for that event (`resumeUndecided`), and goes on as it says. When events on the session that would carry it are
+   * lost (`settleUndecided`), each pause waiting on that session, or held under the key of the target a dedicated
+   * worker was attached through, leaves the wait once and goes on as a pause whose request event is missing does: as
+   * the page's request, routed if an intercept matches or continued otherwise, since only the event's mark hides one.
+   */
+  readonly undecidedPauses: Map<string, { readonly target: TargetEntry; readonly resume: () => void }>
   /** Requests a route failed, by their `Network` key: an abort a route made has nothing after it to end it. */
   readonly routeFailed: Set<string>
   /**
@@ -721,7 +755,9 @@ export const make = (options: {
     bodyStreams: new Set(),
     credentialsAttempted: new Map(),
     earlyHeaders: new Map(),
-    answeredLocally: new Set(),
+    webSocketUrls: new Map(),
+    unreported: new Map(),
+    undecidedPauses: new Map(),
     routeFailed: new Set(),
     carried: new Map(),
     obligations: new Map(),
@@ -773,7 +809,27 @@ export const dispatchContext = (state: State, target: TargetEntry | undefined): 
 
 export const contextKey = (target: TargetEntry, contextId: number) => `${target.session.key ?? ""}|${contextId}`
 
-export const requestKey = (target: TargetEntry, requestId: string) => `${target.session.key ?? ""}|${requestId}`
+/**
+ * The target whose session a request `target` sends is keyed by: the target itself; or, for a dedicated worker, the
+ * target it was attached through, its page's or an out-of-process frame's (its page's when that is unknown), in
+ * turn. A page or frame and its dedicated workers share one space of `Network` ids, and Chromium splits a request's
+ * events between their sessions: a dedicated worker's script is sent, with its `ExtraInfo`, on the session it was
+ * attached through, and its response, data and end come on the worker's; a request the worker sends itself has its
+ * `ExtraInfo` on that other session; and Chromium pauses the worker's requests there too (recorded, Chromium 155).
+ */
+export const requestScope = (target: TargetEntry): TargetEntry => {
+  let scope = target
+  while (scope.kind === "worker") {
+    const opener = scope.attachedBy ?? scope.page?.target
+    if (opener === undefined || opener === scope) break
+    scope = opener
+  }
+  return scope
+}
+
+/** A request's key: its `Network` id, in the space of ids its target shares (`requestScope`). */
+export const requestKey = (target: TargetEntry, requestId: string) =>
+  `${requestScope(target).session.key ?? ""}|${requestId}`
 
 /**
  * The adapter's requests by key (`requestKey`). A request moved to another session (`move`) keeps the keys it had
@@ -874,20 +930,14 @@ export const requestInitiator = (
 
 /**
  * The request a pause on `target` names by its `Network` id: the target's own; or, for a pause on a page's or
- * frame's session, one of its page's dedicated workers'. Chromium pauses a dedicated worker's request on its
- * page's session, under the worker's `Network` id, and reports a worker's CORS preflight there too, naming the
- * worker's request it precedes. A pause on a worker resolves only on that worker. The first worker found to have
- * the id answers.
+ * frame's session, one of its dedicated workers' too, as Chromium pauses a worker's request on the session it was
+ * attached through, under the worker's `Network` id, which `requestKey` keys alike, and reports a worker's CORS
+ * preflight there too, naming the worker's request it precedes. A pause on a worker resolves only on that worker,
+ * never on a sibling's request.
  */
 export const requestOfPause = (state: State, target: TargetEntry, networkId: string): RequestEntry | undefined => {
-  const own = state.requests.get(requestKey(target, networkId))
-  if (own !== undefined || target.kind === "worker" || target.page === undefined) return own
-  for (const worker of state.targets.values()) {
-    if (worker.kind !== "worker" || worker.page !== target.page) continue
-    const request = state.requests.get(requestKey(worker, networkId))
-    if (request !== undefined) return request
-  }
-  return undefined
+  const request = state.requests.get(requestKey(target, networkId))
+  return target.kind === "worker" && request?.target !== target ? undefined : request
 }
 
 /** The request whose current hop a pause with `Fetch` id `fetchId` on `target` was of. */
@@ -899,9 +949,36 @@ export const requestPausedAs = (state: State, target: TargetEntry, fetchId: stri
 }
 
 /**
- * The pause attribution waiting for a request `target` sends with `Network` id `networkId`: under its own key, or,
- * for a dedicated worker, under the key of the target it was attached through, its page's or an out-of-process
- * frame's, where Chromium pauses its requests before the worker's Network event; its page's when that is unknown.
+ * Resumes a pause that waited for the `Network` event of the request `target` sends with `Network` id `networkId`,
+ * now that the event, or the request's end, has come, which for a dedicated worker's request may have paused on the
+ * session it was attached through, under the same key (`requestKey`).
+ */
+export const resumeUndecided = (state: State, target: TargetEntry, networkId: string) => {
+  const key = requestKey(target, networkId)
+  const undecided = state.undecidedPauses.get(key)
+  if (undecided === undefined) return
+  state.undecidedPauses.delete(key)
+  undecided.resume()
+}
+
+/**
+ * Resumes, as undecided, every pause waiting for a `Network` event that events lost on `session` may have carried:
+ * those paused on it, and, when it is a dedicated worker's, those held under the key of the target it was attached
+ * through (`requestScope`). Each goes on as the page's request, since no event says otherwise.
+ */
+export const settleUndecided = (state: State, session: ProtocolClient.Session) => {
+  const lost = state.targets.get(session)
+  const pausedOn = lost?.kind === "worker" ? requestScope(lost) : undefined
+  for (const [key, undecided] of state.undecidedPauses) {
+    if (undecided.target.session !== session && (pausedOn === undefined || undecided.target !== pausedOn)) continue
+    state.undecidedPauses.delete(key)
+    undecided.resume()
+  }
+}
+
+/**
+ * The pause attribution waiting for a request `target` sends with `Network` id `networkId`, which for a dedicated
+ * worker's request may have paused on the session it was attached through, under the same key (`requestKey`).
  */
 export const pendingAttributionOf = (
   state: State,
@@ -909,13 +986,8 @@ export const pendingAttributionOf = (
   networkId: string
 ): { readonly key: string; readonly attribution: Attribution } | undefined => {
   const key = requestKey(target, networkId)
-  const own = state.pendingAttribution.get(key)
-  if (own !== undefined) return { key, attribution: own }
-  const pausedOn = target.kind === "worker" ? target.attachedBy ?? target.page?.target : undefined
-  if (pausedOn === undefined) return undefined
-  const pausedKey = requestKey(pausedOn, networkId)
-  const paused = state.pendingAttribution.get(pausedKey)
-  return paused === undefined ? undefined : { key: pausedKey, attribution: paused }
+  const attribution = state.pendingAttribution.get(key)
+  return attribution === undefined ? undefined : { key, attribution }
 }
 
 /** Where a page sits, for the declarations registry. */

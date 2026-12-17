@@ -16,7 +16,9 @@
  *
  * **Gotchas**
  *
- * A `data:` or `blob:` URL can't be routed: the browser answers it without the network, so no route sees it.
+ * A `data:` or `blob:` URL can't be routed: the browser answers it without the network, so no route sees it. Nor
+ * does a route see the request the browser makes on its own for a site's `/favicon.ico`, which goes to the network
+ * untouched; a page's own request for that URL is routed.
  *
  * This module uses `effect/http`'s types, which Effect marks unstable, so it can change when they do.
  *
@@ -432,8 +434,12 @@ export const continueWith: {
  *
  * **Details**
  *
- * The response is read whole, with its cookies as `Set-Cookie` headers. A fulfilled cross-origin response
- * needs CORS headers, as the server's would.
+ * The response is read whole, with its cookies as `Set-Cookie` headers. When it has no `Content-Length` and its
+ * body isn't empty, it is sent with one of the body's byte length. A `Content-Length` the response gives, `0`
+ * included, is kept, and an empty body gets none added; Effect's own rules still apply, so a 204 or 205
+ * response has no body and no `Content-Length`. The response to a `HEAD` request keeps the `Content-Length` of
+ * its body, given or measured, and is sent without the body. A fulfilled cross-origin response needs CORS
+ * headers, as the server's would.
  *
  * The page reads the response's status text as given. Without one, it reads the status's standard reason phrase
  * (`Unprocessable Content` for 422), or `Unknown` for a status with none, such as 430. Any status from 100 to

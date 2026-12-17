@@ -6,7 +6,7 @@
  * caller asks for the port: the browser picks one and writes it to `DevToolsActivePort` in its profile, or listens on
  * the one the caller's `args` set and reports it on stderr.
  */
-import * as Duration from "effect/Duration"
+import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import type * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
@@ -53,8 +53,9 @@ export interface Settings {
   /** The whole browser's proxy, which the default context uses. */
   readonly proxy?: Adapter.ProxyOptions | undefined
   /**
-   * Open Chromium's startup window, with its first tab at `about:blank`; without it, `--no-startup-window`. Every
-   * launch states it: `Chromium.layer` passes its own default, `false`.
+   * Open Chromium's startup window, with its first tab at `about:blank` (or a page among arguments); without it,
+   * `--no-startup-window`, refusing a page among arguments. Every launch states it: `Chromium.layer` passes its own
+   * default, `false`.
    */
   readonly startupWindow: boolean
 }
@@ -98,6 +99,12 @@ export const proxyArgs = (proxy: Adapter.ProxyOptions | undefined): ReadonlyArra
   ]
 
 /**
+ * Whether Chromium opens a page from these arguments: it reads one that doesn't start with `-` as a page to open, and
+ * a switch's value is always joined to it with `=`, so no value is read as a page.
+ */
+export const opensPage = (args: ReadonlyArray<string>): boolean => args.some((arg) => !arg.startsWith("-"))
+
+/**
  * The debugging port arguments set, if any: the last `--remote-debugging-port=N` or `-remote-debugging-port=N`, the
  * one Chromium reads.
  */
@@ -106,9 +113,10 @@ export const debuggingPort = (args: ReadonlyArray<string>): string | undefined =
 
 /**
  * The arguments a launch passes, in order: the profile's, headless with its pointer, the proxy's, the caller's, then
- * ours: the first tab's `about:blank` with the startup window, `--no-startup-window` without it. A caller's own
- * `--blink-settings` comes later, so it wins. Chromium takes the last `--remote-debugging-port` it's given, so a launch
- * with a port leaves out ours, `=0`, which lets Chromium pick a free one, when the caller's `args` set one.
+ * ours: with the startup window, `about:blank` as its first tab unless the caller's name a page, which Chromium opens
+ * instead; without it, `--no-startup-window`. A caller's own `--blink-settings` comes later, so it wins. Chromium
+ * takes the last `--remote-debugging-port` it's given, so a launch with a port leaves out ours, `=0`, which lets
+ * Chromium pick a free one, when the caller's `args` set one.
  */
 export const argsFor = (options: Settings, userDataDir: string, debugging: "pipe" | "port"): ReadonlyArray<string> => [
   ...(options.profileArgs ?? profileArgs[options.profile ?? "automation"]),
@@ -121,7 +129,11 @@ export const argsFor = (options: Settings, userDataDir: string, debugging: "pipe
     ? ["--remote-debugging-port=0"]
     : []),
   `--user-data-dir=${userDataDir}`,
-  options.startupWindow ? "about:blank" : "--no-startup-window"
+  ...(!options.startupWindow
+    ? ["--no-startup-window"]
+    : opensPage([...(options.profileArgs ?? []), ...(options.args ?? [])])
+    ? []
+    : ["about:blank"])
 ]
 
 /**
@@ -136,6 +148,13 @@ export const commandLine: Launch.CommandLine = {
   owned: [{ switches: ["--user-data-dir", "-user-data-dir"], sets: "the profile directory", option: "userDataDir" }]
 }
 
+/** The switches that tell Chromium to open no startup window. */
+const noStartupWindowSwitches = ["--no-startup-window", "-no-startup-window"] as const
+
+/** Whether `args` contains a switch that removes Chromium's startup window, under Chromium's command-line rules. */
+export const removesStartupWindow = (args: ReadonlyArray<string> | undefined): boolean =>
+  Launch.findSwitch([{ input: "args", args }], commandLine, noStartupWindowSwitches) !== undefined
+
 /** Checks the caller's arguments, the launch profile's and then `args`, in the order the launch passes them. */
 const checkArgs = (options: Settings) =>
   Launch.checkArgs([
@@ -144,17 +163,44 @@ const checkArgs = (options: Settings) =>
   ], commandLine)
 
 /**
- * A launch that asks for the startup window and passes the switch that removes it, refused before the browser
- * starts: Chromium would open no window, and the launch would claim one.
+ * A launch whose arguments conflict with `startupWindow`, refused before the browser starts: `startupWindow: true`
+ * with `--no-startup-window` or `-no-startup-window` in `profileArgs` or `args` (Chromium would open no window while
+ * the launch claims one), or `startupWindow: false` with a page among `profileArgs` or `args` (Chromium's
+ * `--no-startup-window` would ignore the page).
  */
-const refuseConflict = (options: Settings) =>
-  options.startupWindow && options.args?.includes("--no-startup-window") === true
-    ? Launch.invalidInput({
-      input: "args",
-      expected: "no --no-startup-window when startupWindow is true",
-      hint: "--no-startup-window removes the startup window that startupWindow: true asks for; set one of them"
+const refuseConflict = (options: Settings) => {
+  if (options.startupWindow) {
+    const found = Launch.findSwitch(
+      [
+        { input: "profile", args: options.profileArgs },
+        { input: "args", args: options.args }
+      ],
+      commandLine,
+      noStartupWindowSwitches
+    )
+    return found === undefined
+      ? Effect.void
+      : Launch.invalidInput({
+        input: found.input,
+        expected: "no --no-startup-window or -no-startup-window when startupWindow is true",
+        hint: `${
+          JSON.stringify(found.raw)
+        } removes the startup window that startupWindow: true asks for; set one of them`
+      }, "check the options")
+  }
+  const source = options.profileArgs !== undefined && opensPage(options.profileArgs)
+    ? "profile"
+    : options.args !== undefined && opensPage(options.args)
+    ? "args"
+    : undefined
+  return source === undefined
+    ? Effect.void
+    : Launch.invalidInput({
+      input: source,
+      expected: "no page among arguments when startupWindow is false",
+      hint: "a page among arguments needs a startup window to open in; set startupWindow: true or remove the page"
     }, "check the options")
-    : Effect.void
+}
 
 /** Launches over the pipe. */
 export const launch: (
@@ -176,12 +222,14 @@ export const launch: (
     environment: options.env
   })
   const transport = yield* Transport.pipe(launched.handle)
+  yield* Launch.waiting("the browser to answer over its pipe")
   return { launched, transport }
 }, (effect, options) => Launch.span("Chromium.launch", options)(effect))
 
 /**
  * Launches with a debugging port and connects over a WebSocket, for runtimes that can't pass extra file
- * descriptors. Endpoint readiness and final stderr collection share the `timeout` budget.
+ * descriptors. Endpoint readiness and final stderr collection end at the launch operation's deadline, or `timeout`
+ * from the spawn where a test gives one.
  */
 export const launchWithPort = Effect.fnUntraced(function*(
   options: Options & { readonly timeout?: Duration.Input | undefined }
@@ -200,8 +248,12 @@ export const launchWithPort = Effect.fnUntraced(function*(
     coreDumps: options.coreDumps,
     environment: options.env
   })
-  const timeout = options.timeout ?? "30 seconds"
-  const deadline = Launch.readinessDeadline(timeout)
+  const deadline = yield* Launch.deadlineOf(options.timeout)
+  yield* Launch.waiting(
+    callerPort === undefined
+      ? "the browser to write DevToolsActivePort"
+      : `the browser to report listening on port ${callerPort}`
+  )
   const endpoint = callerPort === undefined
     ? yield* activePortEndpoint(launched, userDataDir, previous, deadline)
     : yield* listeningEndpoint(launched, deadline)
@@ -209,10 +261,8 @@ export const launchWithPort = Effect.fnUntraced(function*(
     return yield* Launch.notReady(
       launched,
       callerPort === undefined
-        ? `It didn't write DevToolsActivePort within ${Duration.format(Duration.fromInputUnsafe(timeout))}`
-        : `It didn't report listening on port ${callerPort}, which args set, within ${
-          Duration.format(Duration.fromInputUnsafe(timeout))
-        }`,
+        ? "It didn't write DevToolsActivePort before the launch's deadline"
+        : `It didn't report listening on port ${callerPort}, which args set, before the launch's deadline`,
       deadline
     )
   }
@@ -226,6 +276,7 @@ export const launchWithPort = Effect.fnUntraced(function*(
       Launch.fail(new Browser.ConnectionFailed({ stage: "refused", hint: error.message }), "connect")
     )
   )
+  yield* Launch.waiting("the browser to answer over its WebSocket")
   return { launched, transport }
 }, (effect, options) => Launch.span("Chromium.launch", options)(effect))
 

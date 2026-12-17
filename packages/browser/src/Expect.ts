@@ -137,10 +137,22 @@ export const toBeVisible: Matcher<Locator.ReadonlyLocator> = (locator) => Expect
  *
  * **Details**
  *
- * Uses the browser's intersection ratio, including clipping by ancestors. A positive ratio is required even
- * when `ratio` is zero. Opacity and overlapping elements do not affect the ratio. With `inViewport: false`,
+ * Uses the browser's intersection ratio, including clipping by ancestors. An element with `display: contents` has
+ * no box, so its ratio is that of what the browser shows of what it renders: each child with a box by its own
+ * intersection, and its text by the intersection of the element that holds it, within that element's own overflow
+ * and `clip-path`. A positive ratio is required even when `ratio` is zero. Opacity and overlapping elements do not affect the ratio. With `inViewport: false`,
  * waits for the condition's inverse, and also passes when nothing matches. Multiple matches never pass.
  * Observation belongs to this expectation and is released when it ends; it does not scroll the element.
+ *
+ * **Gotchas**
+ *
+ * Text directly in a `display: contents` element is measured through the nearest element with a box that holds it,
+ * so its ratio can be wrong in three cases. Text that overflows that element's box isn't clipped by its ancestors.
+ * That element's own overflow clip is approximate when it is rotated or skewed. With a `clip-path` on it, a hit
+ * test probes the centre of each line's remaining part after that element's native intersection and overflow clip,
+ * so `pointer-events: none` on it hides the text, and where the browser's observer doesn't clip a target by its own
+ * `clip-path` (Firefox and WebKit) or a non-rectangular clip leaves that part's centre inside or outside the shape,
+ * that remaining part counts as wholly shown or wholly hidden.
  *
  * **Example** (Waiting for half a card)
  *
@@ -197,6 +209,8 @@ export const toBeHidden: Matcher<Locator.ReadonlyLocator> = (locator) => ExpectI
  *
  * **Details**
  *
+ * A match that is a label, or text inside one, stands for the label's control, whose state this reads.
+ *
  * An element inside a button, or inside an element with the role `button`, `checkbox`, or `radio`, is enabled only
  * when it and the nearest such control both are. The control is found through shadow roots and the slots the
  * element is assigned to: a span inside a disabled button is disabled. Inputs, textareas, selects, and editable
@@ -227,6 +241,8 @@ export const toBeEnabled: Matcher<Locator.ReadonlyLocator> = (locator) => Expect
  *
  * **Details**
  *
+ * A match that is a label, or text inside one, stands for the label's control, whose state this reads.
+ *
  * An element inside a button, or inside an element with the role `button`, `checkbox`, or `radio`, is enabled only
  * when it and the nearest such control both are. The control is found through shadow roots and the slots the
  * element is assigned to: a span inside a disabled button is disabled. Inputs, textareas, selects, and editable
@@ -255,6 +271,9 @@ export const toBeDisabled: Matcher<Locator.ReadonlyLocator> = (locator) => Expec
  * Expects the one match to be checked, unchecked, or indeterminate.
  *
  * **Details**
+ *
+ * A match that is a label, or text inside one, stands for the label's control, whose state this reads;
+ * a label that is itself an ARIA checkable keeps its own state.
  *
  * With no options it waits for a checked element, and with `checked: false` for an unchecked one; both read what
  * `isChecked` reads. With `indeterminate: true` it waits for the mixed state instead: a checkbox input whose
@@ -401,6 +420,10 @@ export const toBeEmpty: Matcher<Locator.ReadonlyLocator> = (locator) => ExpectIm
 
 /**
  * Expects the one match to accept input.
+ *
+ * **Details**
+ *
+ * A match that is a label, or text inside one, stands for the label's control, whose state this reads.
  *
  * **Example** (Waiting for an address field to unlock)
  *
@@ -560,7 +583,8 @@ export const toHaveAccessibleName: DualMatcher<
  * **Details**
  *
  * The description comes from the first of these that applies, even when its text is empty: the elements
- * `aria-describedby` names, joined by a space, when at least one of its IDs names an element; `aria-description`,
+ * `aria-describedby` names, joined by a space, when at least one of its IDs names an element or, when it has no IDs,
+ * `ariaDescribedByElements` holds one; `aria-description`,
  * when present; a table's caption or a button, submit, or reset input's `value`, when that didn't give the element
  * its name; a `summary` element's content, when `aria-label` or `aria-labelledby` gave it its name; and the `title`
  * attribute, when it isn't the element's name. An element named there counts even when it's hidden, with its
@@ -786,6 +810,10 @@ export const toContainText: DualMatcher<
 
 /**
  * Expects the value of the one matching form control to match.
+ *
+ * **Details**
+ *
+ * A match that is a label, or text inside one, stands for the label's control, whose value this reads.
  *
  * **Example** (Checking a quantity after a click)
  *
