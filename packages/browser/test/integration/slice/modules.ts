@@ -833,6 +833,8 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           status("exceptions.thrownValue"),
           (found) => found === "supported" || (found === "partial" && !withheld)
         )
+      // Firefox reports a thrown string on the wire as `uncaught exception: <value>`
+      const thrownStringHeader = (value: string) => name === "Firefox" ? `uncaught exception: ${value}` : value
 
       it.effect(
         "reports uncaught exceptions by message, with their kind where the backend knows it",
@@ -874,7 +876,9 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                   `a thrown string has no stack: ${Option.getOrUndefined(value.stack)}`
                 )
               } else {
-                assert.match(Option.getOrElse(value.stack, () => ""), /^a string\n {4}at /)
+                const stack = Option.getOrThrow(value.stack)
+                assert.strictEqual(stack.split("\n    at ")[0], thrownStringHeader("a string"))
+                assert.include(stack, "\n    at ")
               }
             }))
           }),
@@ -908,7 +912,9 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                 if (yield* thrownValueSent(true)) {
                   assert.isTrue(Option.isNone(error.stack), "a thrown string has no stack where its value is sent")
                 } else {
-                  assert.match(Option.getOrElse(error.stack, () => ""), /^timer string\n {4}at /)
+                  const stack = Option.getOrThrow(error.stack)
+                  assert.strictEqual(stack.split("\n    at ")[0], thrownStringHeader("timer string"))
+                  assert.include(stack, "\n    at ")
                 }
               }))
             }),
@@ -1073,7 +1079,12 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               code: "const error = new Error(\"named\"); error.name = \"uncaught exception\"; throw error",
               header: "uncaught exception: named"
             },
-            { title: "a string containing a colon", code: "throw \"a: b\"", header: "a: b", string: true }
+            {
+              title: "a string containing a colon",
+              code: "throw \"a: b\"",
+              header: thrownStringHeader("a: b"),
+              string: true
+            }
           ]
         ) {
           it.effect(

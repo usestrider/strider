@@ -436,7 +436,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             : exception !== undefined
             ? rest.length > 0 ? Option.some(description) : Option.none()
             : stackTrace.length > 0
-            ? Option.some(Kit.v8Stack(first, Kit.v8Frames(details.stackTrace?.callFrames, 0)))
+            ? Option.some(Kit.v8Stack(text, Kit.v8Frames(details.stackTrace?.callFrames, 0)))
             : Option.none(),
           stackTrace,
           location,

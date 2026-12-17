@@ -47,13 +47,13 @@ import type * as UserContext from "./UserContext.ts"
  *
  * **Gotchas**
  *
- * - Stock WebKit never sends the value a script threw. Chromium doesn't for a script from another origin that was
- *   loaded without CORS, or for a timer started by code that `page.evaluate` or `page.evaluateInMainWorld` ran, such
- *   as `setTimeout(() => { throw "oops" })`: it sends only the exception's text and its frames. There nothing tells an
- *   `Error` from a thrown string, number, or other value, so every such exception with frames has a `stack`, written
- *   from its frames under its text, and a thrown string such as `"oops"` reads `oops` followed by its frames. Firefox
- *   always, and Chromium where it sends the value, give a value that isn't an `Error` no `stack`
- *   (`exceptions.thrownValue`).
+ * - Firefox (WebDriver BiDi) and stock WebKit never send the value a script threw. Chromium doesn't for a script from
+ *   another origin that was loaded without CORS, or for a timer started by code that `page.evaluate` or
+ *   `page.evaluateInMainWorld` ran, such as `setTimeout(() => { throw "oops" })`: they send only the exception's text
+ *   and its frames. There nothing tells an `Error` from a thrown string, number, or other value, so every such exception
+ *   with frames has a `stack`, written from its frames under its text, and a thrown string such as `"oops"` reads `oops`
+ *   (or `uncaught exception: oops` on Firefox) followed by its frames. Only Chromium where it sends the exception object
+ *   gives a value that isn't an `Error` no `stack` (`exceptions.thrownValue`).
  *
  * **Example** (Where a page's script failed to parse)
  *
