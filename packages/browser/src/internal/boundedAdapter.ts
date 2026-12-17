@@ -20,6 +20,7 @@
  * `CommandTimeout`.
  */
 import * as Cause from "effect/Cause"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
@@ -178,7 +179,10 @@ const creating = <A, E, R>(
 ): Effect.Effect<A, E | Deadline.Timeout, R> =>
   Effect.gen(function*() {
     record.markSent()
-    const fiber = yield* Effect.forkDetach(call)
+    const abandoned = yield* Deferred.make<void>()
+    const fiber = yield* Effect.forkDetach(
+      Effect.provideService(call, ProtocolClient.CreationAbandoned, Option.some(abandoned))
+    )
     return yield* noting(
       record,
       kind,
@@ -191,6 +195,7 @@ const creating = <A, E, R>(
         Exit.isSuccess(exit)
           ? Effect.void
           : Effect.sync(() => {
+            Deferred.doneUnsafe(abandoned, Effect.void)
             if (Cause.hasInterrupts(exit.cause)) record.noteCleanup({ _tag: "Pending" })
           }).pipe(
             Effect.andThen(

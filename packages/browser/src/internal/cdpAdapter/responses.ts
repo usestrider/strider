@@ -5,11 +5,18 @@
  * wait for it with every fact after them.
  */
 import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
+import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import type * as Network from "../../cdp/Network.ts"
+import type * as MonotonicInstant from "../../MonotonicInstant.ts"
 import * as NetworkResponse from "../../NetworkResponse.ts"
+import * as Protocol from "../../protocol/Protocol.ts"
 import * as Adapter from "../adapter.ts"
+import * as Kit from "../adapterKit.ts"
+import * as BrowserClock from "../browserClock.ts"
 import * as HeaderFields from "../headerFields.ts"
+import * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
 import { fetchHeaders } from "./mapping.ts"
 import type { FrameEntry, NavigationEntry, RequestEntry, State } from "./state.ts"
@@ -140,3 +147,52 @@ export const holdForDocument = (state: State, navigation: NavigationEntry | unde
     release(state, request)
   } else held.place = { frame: navigation.frame, fill: state.buffer.hold() }
 }
+
+const waitDeliveredPending = Effect.fnUntraced(function*(
+  state: State,
+  method: string,
+  budget?: {
+    readonly at: MonotonicInstant.MonotonicInstant
+    readonly timeout: Duration.Duration
+  }
+) {
+  let at: MonotonicInstant.MonotonicInstant | undefined
+  let timeout: Duration.Duration
+  if (budget !== undefined) {
+    timeout = budget.timeout
+    if (Duration.isFinite(timeout)) at = budget.at
+  } else {
+    const deadline = yield* ProtocolClient.CommandDeadline
+    if (Option.isSome(deadline)) {
+      at = deadline.value
+      timeout = Duration.millis(yield* BrowserClock.left(at))
+    } else {
+      timeout = yield* Protocol.CommandTimeout
+      if (Duration.isFinite(timeout)) at = yield* BrowserClock.after(Duration.toMillis(timeout))
+    }
+  }
+  if (at === undefined) return yield* state.buffer.delivered
+  const settled = yield* state.buffer.delivered.pipe(BrowserClock.until(at))
+  if (Option.isNone(settled)) {
+    return yield* Effect.fail(Kit.protocolError(
+      new Protocol.ProtocolError({
+        reason: new Protocol.NoReply({ method, timeout })
+      })
+    ))
+  }
+})
+
+/**
+ * Waits until every fact emitted so far has reached the model, bounded by `budget` (when given), the active
+ * operation's deadline (`ProtocolClient.CommandDeadline`), or `Protocol.CommandTimeout`. Returns at once when
+ * nothing is held or in flight.
+ */
+export const waitDelivered = (
+  state: State,
+  method: string,
+  budget?: {
+    readonly at: MonotonicInstant.MonotonicInstant
+    readonly timeout: Duration.Duration
+  }
+): Effect.Effect<void, Adapter.AdapterError> =>
+  Effect.suspend(() => state.buffer.hasPending() ? waitDeliveredPending(state, method, budget) : Effect.void)

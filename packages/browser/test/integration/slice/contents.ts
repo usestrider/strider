@@ -2114,6 +2114,16 @@ export const contents = (
             )
             const nodeReason = (node as unknown as Page.PageError).reason
             assert.strictEqual(nodeReason._tag, "NotSerializable")
+            const error = reasonOf(
+              yield* Effect.exit(evaluate(() =>
+                new Error("x") as unknown
+              ))
+            )
+            assert.deepInclude((error as unknown as Page.PageError).reason, {
+              _tag: "NotSerializable",
+              path: "result",
+              hint: "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"
+            })
           }))
         }), timeout)
 
@@ -3065,9 +3075,7 @@ register(function (self, n) {
             assert.strictEqual(String(secret), `JSHandle(${secret.realm} object)`)
             if (
               yield* isolatedRefused(
-                page.locator("#x").evaluateHandle((element) =>
-                  element
-                )
+                page.locator("#x").evaluateHandle((element) => element)
               )
             ) {
               return

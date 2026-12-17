@@ -148,6 +148,9 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   for (const [key, pending] of state.pendingAttribution) {
     if (pending.target.page === page || pending.target === page.target) dropPending(state, key, true)
   }
+  for (const [key, undecided] of state.undecidedPauses) {
+    if (undecided.target.page === page || undecided.target === page.target) state.undecidedPauses.delete(key)
+  }
   for (const [key, waiting] of state.awaitingInitiator) {
     if (waiting.target.page !== page && waiting.target !== page.target) continue
     state.awaitingInitiator.delete(key)

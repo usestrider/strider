@@ -63,7 +63,9 @@ anything.
 
 **Outcomes come from evidence, never from a guess or a timer.** An adapter reports what the protocol showed. Firefox
 reports an unhandled rejection exactly as it reports a throw, so its exceptions are `kind: "unknown"`, not guessed
-from a missing stack, since a throw can lack one too. Nothing waits for a settling window after an action. Something
+from a missing stack, since a throw can lack one too. Where the browser doesn't send what was thrown, an exception
+keeps the frames it reports as its `stack`, so a real Error's stack isn't lost, rather than guessing from the text
+whether a string was thrown, or pausing the debugger or adding a listener in the page to learn the value. Nothing waits for a settling window after an action. Something
 would have to decide how long to keep watching: Playwright's MCP server waits 500 ms, and Chrome DevTools MCP waits
 for the DOM to stay quiet. The agent digest's boundaries are calls, not time, and it claims no causation. Whether the
 DOM changed is an explicit `snapshot.diff`. Evidence supports recovery, but it never proves the business action
@@ -805,13 +807,14 @@ establishment excludes a different server accepting that connection. A wrapper m
 fork it. We do not search descendants or fall back when the proof is unavailable. Refusal explains why and directs
 the caller to attach to an externally managed inspector HTTP endpoint. The descriptors are read only once the
 namespace's table shows a listener on the port, because the first read of a live child's descriptors after it was spawned was
-seen denied, and never on later reads. If no listener appears on the selected port, the TCP table remains readable, and no child exit is observed before the deadline, launch ends as a handshake timeout without reading descriptors. A procfs read failure, including permission
+seen denied, and never on later reads. If no listener appears on the selected port, the TCP table remains readable, and no child exit is observed before the deadline, launch ends at its deadline with the operation's `Deadline.Timeout`, without reading descriptors. A procfs read failure, including permission
 errors, can precede the child exit event, so it stops ownership attempts and closes any rejected connection before
 waiting for the actual event within the remaining launch deadline. No later collision report restarts ownership
 attempts. If no exit is observed, `ConnectionFailed` retains the original access error and uses `stage: "refused"`.
 This deliberately allows a genuine access refusal to take the rest of the launch budget; it does not use a fixed
-grace period or guess the child's state from another kernel file. An ordinary readiness timeout keeps its prior
-`stage: "handshake"`.
+grace period or guess the child's state from another kernel file. A process still starting at the deadline of the
+operation that starts it (`Browser.launch`, or `newContext` for a later context) fails with that operation's
+`Deadline.Timeout`, with the startup stages it reached.
 
 Stderr ending alone is not an exit; a live child may still start successfully. An observed exit retains
 `ProcessExited` with its exit code when available; the code can be absent, such as for a signal. Stderr contains
@@ -1378,9 +1381,13 @@ passes when content it shows has one, and scrolls to what it renders.
 
 A connection records only whether Strider launched or attached to the browser. Launched `FileInput.local`
 retains native path upload, including absolute paths without caller services, relative paths resolved through
-captured `Path`, and mixtures with Remote paths. Locator existence checks remain conditional on captured
-`FileSystem`; chooser native paths keep their backend failure contract. Launch ownership is a practical storage
-assumption, not proof: container or wrapper launches with a different filesystem must use `FileInput.bytes`.
+captured `Path`, and mixtures with Remote paths. A Local path with no file is `FileUnreadable` naming it, through
+`Locator.setInputFiles` and a file chooser's decision alike, checked through captured `FileSystem` before the
+browser is asked, so every browser follows one rule; without `FileSystem` the browser decides, and Firefox's
+refusal is mapped to the same `FileUnreadable`. Leaving a chooser's native paths to the browser was rejected
+because Chromium and stock WebKit put a missing file on the input while Firefox refused it. Launch ownership is a
+practical storage assumption, not proof: container or wrapper launches with a different filesystem must use
+`FileInput.bytes`.
 An attached browser may be local, but always transferring there makes remote files work without further
 connection classification. Copying every launched upload was rejected because it adds many commands and browser
 storage to the common native-path case.
@@ -2270,6 +2277,22 @@ these, Playwright's `goto` and `reload` resolve to `null` for them, and the brow
 report both kinds as requests, and Firefox reports `data:` but not `blob:`. Reporting each browser's own events was
 rejected: the same page would report different requests on each backend, and a `data:` navigation would carry a
 response with no network behind it. `file:` URLs stay requests.
+
+## No requests for the browser's own site icon
+
+After a document that declares no icon loads, Firefox asks for its origin's `/favicon.ico`, and Chromium does after
+some loads; stock WebKit doesn't. Strider reports no request, response, or route pause for that ask, on any backend,
+for the same reason as the URLs the browser answers: the same page reports the same requests on every backend, and a
+catch-all route or a HAR sees only what the page asked for. Each adapter drops such a request where it receives it,
+continues any pause for it untouched, and drops its redirects with it. The test is the URL and the browser's mark
+together: Chromium's `Network` event gives its ask the type `Other` and the initiator `other`, where it gives a page's
+`fetch`, `<img>`, or `<embed>` its own type and a script or parser initiator, and Firefox gives its ask an `image`
+destination with no initiator type and no navigation, where a page's `<img>` says `img` and its `fetch` says `fetch`.
+Chromium's `Fetch` pause names no initiator and can type a page's own request `Other`, so a pause is decided by its
+request's `Network` event, and one that comes first waits for it. The URL alone, as Playwright tests it, was rejected: it hides a page's own `fetch` or `<img>` of
+`/favicon.ico`, and Playwright aborts those under interception. Turning the ask off at launch was rejected too: Firefox
+has a preference for it but Chromium has no switch, and an attached browser or a stock profile keeps asking. An icon
+the page declares with `<link rel="icon">` at another URL stays a request.
 
 ## Names from content follow the descendant rule of w3c/aria#1821
 

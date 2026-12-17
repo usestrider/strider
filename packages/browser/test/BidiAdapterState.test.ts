@@ -9316,6 +9316,58 @@ it.effect("retires terminal BiDi responses without evicting an active redirect s
     assert.strictEqual(state.requests.size, 1000)
   }))
 
+describe("BiDi site icon lifetime", () => {
+  for (const ending of ["terminal redirect", "context close"] as const) {
+    it.effect(`forgets a hidden icon after ${ending}`, () =>
+      Effect.gen(function*() {
+        const { state, page } = yield* withPage()
+        page.document!.url = "http://site.test/"
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const params = {
+          context: "C1",
+          userContext: "default",
+          navigation: null,
+          timestamp: 1,
+          redirectCount: 0,
+          isBlocked: false,
+          request: {
+            request: "icon",
+            url: "http://site.test/favicon.ico",
+            method: "GET",
+            headers: [],
+            initiatorType: null,
+            destination: "image",
+            bodySize: 0
+          },
+          response: {
+            url: "http://site.test/favicon.ico",
+            status: 302,
+            statusText: "Found",
+            protocol: "HTTP/1.1",
+            headers: [],
+            fromCache: false,
+            bytesReceived: 0
+          }
+        }
+        handlers.apply("network.beforeRequestSent", params, { state })
+        assert.isTrue(state.siteIcons.has("icon"))
+        if (ending === "terminal redirect") {
+          // A 302 without Location ends here, as in the terminal redirect body cases below.
+          handlers.apply("network.responseStarted", params, { state })
+          handlers.apply("network.responseCompleted", params, { state })
+        } else {
+          Tree.removeNavigable(
+            state,
+            page,
+            new Target.PageClosed({ by: "command" }),
+            "bidi:browsingContext.contextDestroyed"
+          )
+        }
+        assert.isFalse(state.siteIcons.has("icon"))
+      }))
+  }
+})
+
 describe("BiDi terminal redirect body refusal", () => {
   for (
     const sample of [
@@ -10877,5 +10929,47 @@ describe("Firefox capture document replacement", () => {
       }, false)!
       const bytes = yield* CaptureGuard.guard(state, page.id, Capture.screenshot(state, page.id, options))
       assert.deepStrictEqual(Array.from(bytes), [0])
+    }))
+})
+
+describe("BiDi uncaught exception stack", () => {
+  it.effect("writes stack headers from wire text, trimming only an empty-message suffix, and drops none with frames", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = Evaluation.register(Kit.handlers<State.Event>())
+      const frame = {
+        functionName: "f",
+        url: "https://example.test/app.js",
+        lineNumber: 2,
+        columnNumber: 4
+      }
+      const line = "    at f (https://example.test/app.js:3:5)"
+      const cases = [
+        { text: "Error: ", stackTrace: { callFrames: [frame] }, expected: Option.some(`Error\n${line}`) },
+        { text: "Error: foo: ", stackTrace: { callFrames: [frame] }, expected: Option.some(`Error: foo: \n${line}`) },
+        {
+          text: "uncaught exception: named",
+          stackTrace: { callFrames: [frame] },
+          expected: Option.some(`uncaught exception: named\n${line}`)
+        },
+        { text: "x", stackTrace: { callFrames: [frame] }, expected: Option.some(`x\n${line}`) },
+        { text: "Error: no frames", stackTrace: undefined, expected: Option.none() }
+      ]
+      for (const [index, entry] of cases.entries()) {
+        handlers.apply("log.entryAdded", {
+          type: "javascript",
+          level: "error",
+          text: entry.text,
+          timestamp: index + 1,
+          source: { realm: realm.bidi, context: page.bidi },
+          ...(entry.stackTrace === undefined ? {} : { stackTrace: entry.stackTrace })
+        }, { state })
+      }
+      yield* state.buffer.flush
+      const exceptions = facts.filter((fact) => fact._tag === "UncaughtException")
+      assert.strictEqual(exceptions.length, cases.length)
+      for (const [index, entry] of cases.entries()) {
+        assert.deepStrictEqual(exceptions[index]!.exception.stack, entry.expected, entry.text)
+      }
     }))
 })
