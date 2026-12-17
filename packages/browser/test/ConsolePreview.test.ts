@@ -200,6 +200,16 @@ describe("ConsolePreview.remote", () => {
       "Error: boom"
     )
     assert.strictEqual(
+      error("Error: boom\n    at eval at first\n    at second (a.js:1:54), <anonymous>\n    at a.js:1:103"),
+      "Error: boom"
+    )
+    assert.strictEqual(
+      error(
+        "Error: boom\n    at inner1\n    at inner2 (eval at outer1\n    at outer2 (a.js:1:54), <anonymous>:1:1)\n    at a.js:1:103"
+      ),
+      "Error: boom"
+    )
+    assert.strictEqual(
       error(
         "Error: boom\n    at message text\n    at message text\n    at first\n    at second (a.js:1:54)\n    at a.js:1:103"
       ),
@@ -224,6 +234,21 @@ describe("ConsolePreview.remote", () => {
       arrayWithError("Error: boom\n    at first\n    at second (a.js:1:54)\n    at b…"),
       "[Error: boom]"
     )
+    // Cut multiline caller after a Pass 2 complete frame, and cut multiline callers containing `\n    at `
+    assert.strictEqual(
+      arrayWithError(`Error: boom\n    at first\n    at second (a.js:1:29)\n    at third\n${"b".repeat(40)}…`),
+      "[Error: boom]"
+    )
+    assert.strictEqual(
+      arrayWithError(`Error: boom\n    at log (a.js:1:29)\n    at first\n    at second\n${"b".repeat(30)}…`),
+      "[Error: boom]"
+    )
+    assert.strictEqual(
+      arrayWithError(
+        `Error: boom\n    at first\n    at second (a.js:1:29)\n    at third\n    at fourth\n${"b".repeat(20)}…`
+      ),
+      "[Error: boom]"
+    )
     assert.strictEqual(
       arrayWithError(
         "Error: boom\n    at message text\n    at message text\n    at first\n    at second (a.js:1:54)\n  …"
@@ -242,9 +267,47 @@ describe("ConsolePreview.remote", () => {
       ),
       "[Error: boom\n    at message text]"
     )
+    // Cut multiline caller after a repeated message (first caller, with `\n    at `, and after a Pass 2 frame)
+    assert.strictEqual(
+      arrayWithError(`Error: boom\n    at msg\n    at msg\n    at first\n${"b".repeat(52)}…`),
+      "[Error: boom\n    at msg]"
+    )
+    assert.strictEqual(
+      arrayWithError(`Error: boom\n    at msg\n    at msg\n    at first\n    at second\n${"b".repeat(30)}…`),
+      "[Error: boom\n    at msg]"
+    )
+    assert.strictEqual(
+      arrayWithError(
+        `Error: boom\n    at msg\n    at msg\n    at first\n    at second (a.js:1:29)\n    at third\n${"b".repeat(20)}…`
+      ),
+      "[Error: boom\n    at msg]"
+    )
+    // Repeated message whose own prefix repeats, with cut multiline callers or a cut inside the second copy
+    assert.strictEqual(
+      arrayWithError(
+        `Error: boom\n    at a\n    at a\n    at b\n    at a\n    at a\n    at b\n    at log (a.js:1:1)\n    at first\n${
+          "b".repeat(10)
+        }…`
+      ),
+      "[Error: boom\n    at a\n    at a\n    at b]"
+    )
+    assert.strictEqual(
+      arrayWithError(
+        `Error: boom\n    at a\n    at a\n    at b\n    at a\n    at a\n    at b\n    at first\n    at second (a.js:1:1)\n    at third\n${
+          "b".repeat(10)
+        }…`
+      ),
+      "[Error: boom\n    at a\n    at a\n    at b]"
+    )
+    assert.strictEqual(
+      arrayWithError("Error: boom\n    at a\n    at a\n    at b\n    at a\n    at …"),
+      "[Error: boom\n    at a\n    at a\n    at b]"
+    )
     // Preserved abbreviated messages that must not be mistaken for multiline frames
     const multilineMessage = `Error: boom\n    at x\n${"y".repeat(68)}`
     assert.strictEqual(arrayWithError(`${multilineMessage}\n    at …`), `[${multilineMessage}]`)
+    const cutMultilineMessage = `Error: boom\n    at message text\n${"y".repeat(66)}…`
+    assert.strictEqual(arrayWithError(cutMultilineMessage), `[${cutMultilineMessage}]`)
     assert.strictEqual(
       arrayWithError(`Error: boom\n    at message text\n    at ${"x".repeat(80)}…`),
       "[Error: boom\n    at message text]"
