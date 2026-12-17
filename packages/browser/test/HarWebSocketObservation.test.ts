@@ -5,6 +5,8 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
+import * as Queue from "effect/Queue"
+import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Events from "../src/internal/events.ts"
 import * as Handles from "../src/internal/handles.ts"
 import * as Har from "../src/internal/har.ts"
@@ -416,5 +418,89 @@ it.effect("matches same-URL iframe handshakes when the handshake names its frame
           { hop: "browser-one", observedBy: "browser", frames: [{ _tag: "Text", text: "browser-one" }] }
         ]
       )
+    })
+  ))
+
+it.effect("attaches a large pending WebSocket frame backlog without overflowing the call stack", () =>
+  harness(() =>
+    Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      const found = Handles.target(context)
+      const target = found.behind.entry as Model.ContextEntry
+      const page = { id: Target.NavigableId.make("page") } as Model.PageEntry
+      const end = yield* Deferred.make<Model.HopEnd>()
+      const runtime = {
+        ...found.behind.runtime,
+        model: {
+          ...found.behind.runtime.model,
+          hop: () => Option.some({ page: Option.some(page), end } as Model.HopEntry)
+        }
+      }
+      const { recorder } = yield* Har.start(
+        runtime,
+        target,
+        {
+          content: "omit",
+          requestBodies: false,
+          matches: () => true,
+          webSocketFrames: "browser",
+          inFlightAtStop: "markIncomplete"
+        },
+        yield* Effect.scope
+      )
+      const hop = NetworkRequest.HopId.make("backlog-hop")
+      const connection: Model.ConnectionEntry = {
+        id: NetworkConnection.Id.make("backlog-connection"),
+        kind: "webSocket",
+        url: Url.Url.make("ws://example.com/backlog"),
+        observedBy: "browser",
+        openedAt: DateTime.nowUnsafe(),
+        page,
+        handshake: hop,
+        frames: Events.make({ _tag: "Page", id: page.id }, () => 0),
+        closed: yield* Deferred.make<Target.CloseReason>()
+      }
+      Events.publish(target.events.connection, connection)
+      const count = 150_000
+      const first = new NetworkConnection.Frame({
+        direction: "sent",
+        payload: { _tag: "Text", text: "first" },
+        at: 0 as NetworkConnection.Frame["at"]
+      })
+      const middle = new NetworkConnection.Frame({
+        direction: "received",
+        payload: { _tag: "Text", text: "middle" },
+        at: 1 as NetworkConnection.Frame["at"]
+      })
+      const last = new NetworkConnection.Frame({
+        direction: "sent",
+        payload: { _tag: "Text", text: "last" },
+        at: 2 as NetworkConnection.Frame["at"]
+      })
+      Events.publish(connection.frames, first)
+      for (let i = 1; i < count - 1; i++) Events.publish(connection.frames, middle)
+      Events.publish(connection.frames, last)
+      const subscriber = [...connection.frames.subscribers][0]!
+      while ((yield* Queue.size(subscriber.queue)) > 0) yield* Effect.yieldNow
+      Events.publish(
+        target.events.request,
+        new NetworkRequest.NetworkRequest({
+          hop,
+          method: "GET",
+          url: Url.Url.make("ws://example.com/backlog"),
+          resourceType: "webSocket",
+          headerFields: [],
+          headers: Headers.empty,
+          cause: Option.none(),
+          initiator: { _tag: "Unattributed" },
+          at: 0 as NetworkRequest.NetworkRequest["at"]
+        })
+      )
+      yield* Effect.yieldNow
+      assert.strictEqual(yield* SubscriptionRef.get(recorder.count), 1)
+      assert.strictEqual(recorder.entries.length, 1)
+      assert.strictEqual(recorder.entries[0]!.frames.length, count)
+      assert.deepStrictEqual(recorder.entries[0]!.frames[0]!.payload, { _tag: "Text", text: "first" })
+      assert.deepStrictEqual(recorder.entries[0]!.frames[count - 1]!.payload, { _tag: "Text", text: "last" })
     })
   ))
