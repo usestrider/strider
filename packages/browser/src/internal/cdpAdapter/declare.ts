@@ -413,6 +413,12 @@ const applyCache = (state: State, target: TargetEntry) => {
               Effect.tapError((error) =>
                 Effect.sync(() => {
                   target.cacheDisabled = "unknown"
+                  if (
+                    target.kind === "iframe" && !target.ended && rendererGone(target) &&
+                    error.reason._tag === "SessionEnded" && error.reason.why === "crashed"
+                  ) {
+                    ;(target.missedOverrides ??= new Set()).add("CacheDisabled")
+                  }
                 }).pipe(
                   Effect.andThen(
                     error.reason._tag === "SessionEnded"
@@ -466,9 +472,14 @@ const applyScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
 })
 
 /** Whether a removal failed without an answer, so may still have taken effect. */
-const unanswered = (cause: Cause.Cause<Protocol.ProtocolError>) =>
+const unanswered = (target: TargetEntry, cause: Cause.Cause<Protocol.ProtocolError>) =>
   Cause.hasInterrupts(cause) ||
-  Option.exists(Cause.findErrorOption(cause), (error) => error.reason._tag === "NoReply")
+  Option.exists(
+    Cause.findErrorOption(cause),
+    (error) =>
+      error.reason._tag === "NoReply" ||
+      (!target.ended && error.reason._tag === "SessionEnded" && error.reason.why === "crashed")
+  )
 
 const scriptNotFound = (error: Protocol.ProtocolError) =>
   error.reason._tag === "Rejected" && error.reason.description === "Script not found"
@@ -490,7 +501,7 @@ const removeScript = (target: TargetEntry, identifier: string, key?: string) => 
     Effect.onExit((exit) =>
       Exit.isSuccess(exit)
         ? settled
-        : unanswered(exit.cause)
+        : unanswered(target, exit.cause)
         ? Effect.sync(() => {
           unconfirmed.add(identifier)
           if (key !== undefined) target.scripts.delete(key)
@@ -550,6 +561,8 @@ const interceptorInstalled = Effect.fnUntraced(function*(
     [...state.navigations.values()].some((navigation) => !navigation.sameDocument && navigation.frame.owner === target)
   while (true) {
     const { received } = yield* target.session.sendSequenced(enable)
+    fetchEnabled.add(target)
+    target.intercepts = "pending"
     if (held()) return
     const answered = yield* Effect.raceFirst(
       target.session.sendSequenced(Runtime.evaluate({ expression: "0" })).pipe(Effect.as(true)),
@@ -679,7 +692,7 @@ const writeIntercepts = Effect.fnUntraced(function*(
  * a request's headers pays for it, and only while that request is in flight.
  */
 export const carryIntercepts = (state: State, target: TargetEntry) =>
-  target.kind === "worker" || target.page === undefined
+  target.kind === "worker" || target.page === undefined || rendererGone(target)
     ? Effect.void
     : withOverrides(target, applyIntercepts(state, target, target.page))
 
@@ -962,8 +975,126 @@ export const configureTarget = Effect.fnUntraced(
       const command = Page.setInterceptFileChooserDialog({ enabled: true })
       yield* setup === undefined ? command.pipe(Protocol.on(target.session)) : setup.send(command)
     }
+    if (setup === undefined) target.configured = true
   }
 )
+
+/** Records a declaration added, updated, or released while an out-of-process frame's renderer is gone. */
+const noteMissed = (target: TargetEntry, declaration: Adapter.Declaration): void => {
+  if (target.kind !== "iframe") return
+  switch (declaration._tag) {
+    case "Override":
+      ;(target.missedOverrides ??= new Set()).add(declaration.override._tag)
+      return
+    case "Intercept":
+      ;(target.missedOverrides ??= new Set()).add("CacheDisabled")
+      return
+    case "InitScript":
+      target.missedScripts = true
+      return
+    case "FileChooser":
+      target.missedFileChooser = true
+      return
+    case "BodyCollection":
+      target.missedBodyCollection = true
+      return
+    case "Challenges":
+    case "Downloads":
+    case "ConsoleArguments":
+      return
+  }
+}
+
+/**
+ * Reconciles a crashed out-of-process frame target with its page's current declarations after reload (`reloaded` in
+ * targets.ts). A target that was never configured (already crashed at connect) gets full `configureTarget` plus any
+ * overrides added and removed while crashed; one already configured replays current and missed overrides, reconciles
+ * scripts only when changed while crashed, diffs intercepts, and replays file chooser and body collection as needed.
+ * Each missed marker is cleared only after its write succeeds so a second crash mid-reload preserves what remains.
+ */
+export const reconcileTarget = Effect.fnUntraced(function*(state: State, target: TargetEntry, page: PageEntry) {
+  if (!target.configured) {
+    const extra = new Set(target.missedOverrides ?? [])
+    yield* configureTarget(state, target, page)
+    yield* withOverrides(
+      target,
+      Effect.suspend(() => {
+        const overrides = state.registry.overrides(placement(page))
+        for (const kind of kindsFor(state, page, overrides)) {
+          extra.delete(kind)
+          target.missedOverrides?.delete(kind)
+        }
+        return Effect.forEach(
+          extra,
+          (kind) =>
+            (kind === "Viewport"
+              ? Effect.void
+              : Effect.suspend(() => {
+                if (kind === "CacheDisabled") target.cacheDisabled = "unknown"
+                return applyOverride(state, target, kind, overrides)
+              })).pipe(
+                Effect.tapError(() =>
+                  Effect.sync(() => {
+                    if (kind === "CacheDisabled") target.cacheDisabled = "unknown"
+                  })
+                ),
+                Effect.tap(() => Effect.sync(() => target.missedOverrides?.delete(kind)))
+              ),
+          { discard: true }
+        )
+      })
+    )
+    target.missedScripts = undefined
+    target.missedFileChooser = undefined
+    target.missedBodyCollection = undefined
+    target.configured = true
+    return
+  }
+  yield* withOverrides(
+    target,
+    Effect.suspend(() => {
+      const overrides = state.registry.overrides(placement(page))
+      const kinds = new Set<Adapter.Override["_tag"]>([
+        ...kindsFor(state, page, overrides),
+        ...(target.missedOverrides ?? [])
+      ])
+      if (kinds.has("CacheDisabled") || target.cacheDisabled === true || target.cacheDisabled === "unknown") {
+        kinds.add("CacheDisabled")
+        target.cacheDisabled = "unknown"
+      }
+      return Effect.forEach(
+        kinds,
+        (kind) =>
+          (kind === "Viewport" ? Effect.void : applyOverride(state, target, kind, overrides)).pipe(
+            Effect.tapError(() =>
+              Effect.sync(() => {
+                if (kind === "CacheDisabled") target.cacheDisabled = "unknown"
+              })
+            ),
+            Effect.tap(() => Effect.sync(() => target.missedOverrides?.delete(kind)))
+          ),
+        { discard: true }
+      )
+    })
+  )
+  if (target.missedScripts) {
+    yield* applyScripts(state, target, page)
+    target.missedScripts = undefined
+  }
+  yield* applyIntercepts(state, target, page)
+  if (target.missedFileChooser || state.registry.fileChooser(placement(page))) {
+    if (choosesFiles(target)) {
+      yield* Page.setInterceptFileChooserDialog({ enabled: state.registry.fileChooser(placement(page)) }).pipe(
+        Protocol.on(target.session)
+      )
+    }
+    target.missedFileChooser = undefined
+  }
+  if (target.missedBodyCollection) {
+    yield* keepBodies(state, target, placement(page))
+    target.missedBodyCollection = undefined
+  }
+})
 
 /** A target whose documents open file choosers: a page, or an out-of-process frame. */
 const choosesFiles = (target: TargetEntry) => target.kind === "page" || target.kind === "iframe"
@@ -1073,12 +1204,24 @@ const applyToWorker = (state: State, declaration: Adapter.Declaration, target: T
 const applyDeclaration = (state: State, declaration: Adapter.Declaration, scope: Adapter.DeclarationScope) =>
   Effect.forEach(targetsInScope(state, scope), (target) => {
     // A frame target whose renderer is gone answers nothing: it's written to once the browser has said its renderer
-    // is live, and not while it's gone, as after a crash (`snapshot` in targets.ts). The setup that follows its
-    // reload writes every declaration again.
+    // is live, and skipped while it's gone, with the missed declaration recorded so `reconcileTarget` applies it
+    // after the frame reloads (`reloaded` in targets.ts).
     const read = target.kind === "iframe" ? (target.rendererChecked ??= Deferred.makeUnsafe()) : target.page?.treeRead
-    const write = Effect.suspend(() =>
-      target.ended || rendererGone(target) ? Effect.void : applyToTarget(state, declaration, target)
-    )
+    const write = Effect.suspend(() => {
+      if (target.ended) return Effect.void
+      if (rendererGone(target)) {
+        noteMissed(target, declaration)
+        return Effect.void
+      }
+      return applyToTarget(state, declaration, target).pipe(
+        Effect.catchIf(
+          (error) =>
+            target.kind === "iframe" && !target.ended && rendererGone(target) &&
+            error.reason._tag === "SessionEnded" && error.reason.why === "crashed",
+          () => Effect.sync(() => noteMissed(target, declaration))
+        )
+      )
+    })
     return read === undefined || Deferred.isDoneUnsafe(read) ? write : Deferred.await(read).pipe(Effect.andThen(write))
   }, {
     concurrency: "unbounded",
@@ -1087,7 +1230,18 @@ const applyDeclaration = (state: State, declaration: Adapter.Declaration, scope:
 
 const releaseDeclaration = (state: State, declaration: Adapter.Declaration, scope: Adapter.DeclarationScope) =>
   Effect.forEach(targetsInScope(state, scope), (target) => {
-    const applied = applyToTarget(state, declaration, target)
+    if (rendererGone(target)) {
+      noteMissed(target, declaration)
+      return Effect.void
+    }
+    const applied = applyToTarget(state, declaration, target).pipe(
+      Effect.tapError((error) =>
+        target.kind === "iframe" && !target.ended && rendererGone(target) &&
+          error.reason._tag === "SessionEnded" && error.reason.why === "crashed"
+          ? Effect.sync(() => noteMissed(target, declaration))
+          : Effect.void
+      )
+    )
     return (declaration._tag === "Override" && declaration.override._tag === "Viewport" && target.page !== undefined
       ? Effect.gen(function*() {
         const record = yield* Operation.record
@@ -1137,9 +1291,16 @@ export const restoreContext = (state: State, context: ContextEntry) => {
   return Effect.all([
     Effect.forEach(
       targetsInScope(state, scope),
-      (target) =>
+      (target) => {
+        if (rendererGone(target)) {
+          if (target.kind === "iframe") {
+            ;(target.missedOverrides ??= new Set()).add("CacheDisabled")
+            target.missedFileChooser = true
+          }
+          return Effect.void
+        }
         // Each reset stands alone: one that fails is logged and leaves the others to run
-        Effect.all([
+        return Effect.all([
           target.kind === "worker"
             ? Effect.void
             : pageless(target)
@@ -1151,7 +1312,8 @@ export const restoreContext = (state: State, context: ContextEntry) => {
               enabled: state.registry.fileChooser(placement(target.page!))
             }).pipe(Protocol.on(target.session), releaseErrors)
             : Effect.void
-        ], { discard: true }),
+        ], { discard: true })
+      },
       { concurrency: "unbounded", discard: true }
     ),
     Effect.forEach(overrides, (declaration) => releaseDeclaration(state, declaration, scope), { discard: true })

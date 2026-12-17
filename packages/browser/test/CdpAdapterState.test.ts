@@ -79,6 +79,7 @@ const control: ProtocolClient.FoldControl = {
   session: () => undefined,
   received: () => undefined,
   end: () => {},
+  failPending: () => {},
   run: (effect) => effect
 }
 
@@ -435,33 +436,302 @@ describe("CDP crash session cleanup", () => {
       assert.strictEqual(error.reason.reason._tag, "PageCrashed")
     }).pipe(Effect.scoped))
 
-  // Chromium sends a service worker's session this event when the worker stops, and restarts it on that session
+  // Chromium ends a page's session on crash, keeps an iframe's session open while failing pending commands so it can
+  // reload, and leaves a service worker's session alone since it stops and restarts on the same session
   for (
-    const [kind, ends] of [["page", true], ["iframe", true], ["service_worker", false]] as const
+    const [kind, expectedEnd, expectedFailPending] of [
+      ["page", true, false],
+      ["iframe", false, true],
+      ["service_worker", false, false]
+    ] as const
   ) {
-    it.effect(`${ends ? "ends" : "keeps"} a ${kind} session on Inspector.targetCrashed`, () =>
-      Effect.gen(function*() {
-        const fixture = yield* withPage()
-        const ended: Array<readonly [string | undefined, string]> = []
-        const state: State.State = {
-          ...fixture.state,
-          control: { ...control, end: (session, why) => void ended.push([session.key, why]) }
-        }
-        const target: State.TargetEntry = kind === "page" ? fixture.target : {
-          ...fixture.target,
-          kind,
-          targetId: "T2",
-          page: kind === "iframe" ? fixture.page : undefined,
-          session: { ...session, key: "S2" as Protocol.SessionKey }
-        }
-        state.targets.set(target.session, target)
-        const handlers = Kit.handlers<State.Event>()
-        Targets.register(handlers)
-        handlers.apply("Inspector.targetCrashed", {}, { state, target, received: 0 })
-        yield* state.buffer.flush
-        assert.deepStrictEqual(ended, ends ? [[target.session.key, "crashed"]] : [])
-      }).pipe(Effect.scoped))
+    it.effect(
+      `${
+        expectedEnd ? "ends" : expectedFailPending ? "fails pending commands on" : "keeps"
+      } a ${kind} session on Inspector.targetCrashed`,
+      () =>
+        Effect.gen(function*() {
+          const fixture = yield* withPage()
+          const ended: Array<readonly [string | undefined, string]> = []
+          const failedPending: Array<readonly [string | undefined, string]> = []
+          const state: State.State = {
+            ...fixture.state,
+            control: {
+              ...control,
+              end: (session, why) => void ended.push([session.key, why]),
+              failPending: (session, why) => void failedPending.push([session.key, why])
+            }
+          }
+          const target: State.TargetEntry = kind === "page" ? fixture.target : {
+            ...fixture.target,
+            kind,
+            targetId: "T2",
+            page: kind === "iframe" ? fixture.page : undefined,
+            session: { ...session, key: "S2" as Protocol.SessionKey }
+          }
+          state.targets.set(target.session, target)
+          const handlers = Kit.handlers<State.Event>()
+          Targets.register(handlers)
+          handlers.apply("Inspector.targetCrashed", {}, { state, target, received: 0 })
+          yield* state.buffer.flush
+          yield* Effect.yieldNow
+          assert.deepStrictEqual(ended, expectedEnd ? [[target.session.key, "crashed"]] : [])
+          assert.deepStrictEqual(failedPending, expectedFailPending ? [[target.session.key, "crashed"]] : [])
+        }).pipe(Effect.scoped)
+    )
   }
+
+  it.effect("resets an override released while an iframe is crashed when it reloads", () =>
+    Effect.gen(function*() {
+      const sent: Array<{ readonly method: string; readonly params: unknown }> = []
+      const childSession = {
+        ...session,
+        key: "child",
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.sync(() => {
+            sent.push({ method: command.method, params: command.params })
+            return {}
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page, target: parent } = yield* withPage()
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, parent)
+      const child: State.TargetEntry = {
+        ...parent,
+        kind: "iframe",
+        targetId: "child",
+        session: childSession,
+        frame,
+        page,
+        configured: true,
+        rendererChecked: Deferred.makeUnsafe()
+      }
+      Deferred.doneUnsafe(child.rendererChecked!, Effect.void)
+      frame.owner = child
+      state.targets.set(childSession, child)
+      state.targetsById.set("child", child)
+      const headerScope = yield* Scope.make()
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Override",
+        override: { _tag: "ExtraHeaders", headers: { "x-before": "1" } }
+      }).pipe(Scope.provide(headerScope))
+      sent.length = 0
+      // Crash the iframe, then release the header while its renderer is gone
+      handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 10 })
+      yield* state.buffer.flush
+      yield* Scope.close(headerScope, Exit.void)
+      assert.deepStrictEqual(sent, [])
+      assert.isTrue(child.missedOverrides?.has("ExtraHeaders"))
+      // On reload, reconcileTarget resets the released override to empty headers
+      child.gone = undefined
+      yield* Declare.reconcileTarget(state, child, page)
+      assert.deepStrictEqual(sent, [{ method: "Network.setExtraHTTPHeaders", params: { headers: {} } }])
+      assert.isFalse(child.missedOverrides?.has("ExtraHeaders"))
+    }).pipe(Effect.scoped))
+
+  it.effect("records an in-flight declaration cut off by an iframe crash without failing the live page", () =>
+    Effect.gen(function*() {
+      const started = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+      const sent: Array<{ readonly method: string; readonly params: unknown }> = []
+      const childSession = {
+        ...session,
+        key: "child",
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          sent.push({ method: command.method, params: command.params })
+          return command.method === "Network.setExtraHTTPHeaders"
+            ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+            : Effect.succeed({})
+        }
+      } as unknown as ProtocolClient.Session
+      const { state, page, target: parent } = yield* withPage()
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, parent)
+      const child: State.TargetEntry = {
+        ...parent,
+        kind: "iframe",
+        targetId: "child",
+        session: childSession,
+        frame,
+        page,
+        configured: true,
+        rendererChecked: Deferred.makeUnsafe()
+      }
+      Deferred.doneUnsafe(child.rendererChecked!, Effect.void)
+      frame.owner = child
+      state.targets.set(childSession, child)
+      state.targetsById.set("child", child)
+      const declaring = yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Override",
+        override: { _tag: "ExtraHeaders", headers: { "x-inflight": "yes" } }
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(started)
+      // Crash arrives while Network.setExtraHTTPHeaders is in flight, and failPending settles it with crashed
+      handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 5 })
+      yield* Deferred.fail(reply, new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "crashed" }) }))
+      yield* Fiber.join(declaring)
+      assert.isTrue(child.missedOverrides?.has("ExtraHeaders"))
+    }).pipe(Effect.scoped))
+
+  it.effect("reconciles missed init scripts without duplication and leaves unchanged scripts untouched", () =>
+    Effect.gen(function*() {
+      let nextId = 1
+      const sent: Array<{ readonly method: string; readonly params: unknown }> = []
+      const childSession = {
+        ...session,
+        key: "child",
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.sync(() => {
+            sent.push({ method: command.method, params: command.params })
+            if (command.method === "Page.addScriptToEvaluateOnNewDocument") {
+              return { identifier: `id-${nextId++}` }
+            }
+            return {}
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page, target: parent } = yield* withPage()
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, parent)
+      const child: State.TargetEntry = {
+        ...parent,
+        kind: "iframe",
+        targetId: "child",
+        session: childSession,
+        frame,
+        page,
+        configured: true,
+        scripts: new Map(),
+        rendererChecked: Deferred.makeUnsafe()
+      }
+      Deferred.doneUnsafe(child.rendererChecked!, Effect.void)
+      frame.owner = child
+      state.targets.set(childSession, child)
+      state.targetsById.set("child", child)
+      // Install first init script while live
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "InitScript",
+        source: "window.__a = 1",
+        world: { _tag: "Main" },
+        phase: "user",
+        workers: false,
+        timing: "beforeAuthorScript",
+        after: []
+      })
+      assert.strictEqual(child.scripts.size, 1)
+      const firstIdentifier = [...child.scripts.values()][0]!
+      sent.length = 0
+      // Crash and reload with no script changes -> unchanged scripts are left untouched
+      handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 1 })
+      child.gone = undefined
+      yield* Declare.reconcileTarget(state, child, page)
+      assert.deepStrictEqual(
+        sent.filter((command) => command.method.includes("ScriptToEvaluateOnNewDocument")),
+        []
+      )
+      // Crash again, declare a second script while crashed -> reload removes the old bundle and installs the new one
+      handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 2 })
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "InitScript",
+        source: "window.__b = 2",
+        world: { _tag: "Main" },
+        phase: "user",
+        workers: false,
+        timing: "beforeAuthorScript",
+        after: []
+      })
+      assert.isTrue(child.missedScripts)
+      sent.length = 0
+      child.gone = undefined
+      yield* Declare.reconcileTarget(state, child, page)
+      assert.isUndefined(child.missedScripts)
+      assert.deepStrictEqual(
+        sent.filter((command) => command.method.includes("ScriptToEvaluateOnNewDocument")).map((c) => c.method),
+        ["Page.removeScriptToEvaluateOnNewDocument", "Page.addScriptToEvaluateOnNewDocument"]
+      )
+      assert.deepStrictEqual(sent[0]!.params, { identifier: firstIdentifier })
+      assert.strictEqual(child.scripts.size, 1)
+    }).pipe(Effect.scoped))
+
+  it.effect("preserves unapplied missed declarations when a second crash hits mid-reload", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const childSession = {
+        ...session,
+        key: "child",
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.suspend(() => {
+            sent.push(command.method)
+            if (command.method === "Emulation.setTimezoneOverride") {
+              return Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "crashed" }) }))
+            }
+            return Effect.succeed({})
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page, target: parent } = yield* withPage()
+      const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, parent)
+      const child: State.TargetEntry = {
+        ...parent,
+        kind: "iframe",
+        targetId: "child",
+        session: childSession,
+        frame,
+        page,
+        configured: true,
+        missedOverrides: new Set(["ExtraHeaders", "TimeZone"]),
+        missedScripts: true,
+        missedFileChooser: true,
+        missedBodyCollection: true
+      }
+      const exit = yield* Declare.reconcileTarget(state, child, page).pipe(Effect.exit)
+      assert(Exit.isFailure(exit))
+      // ExtraHeaders succeeded before the crash and was cleared; TimeZone and later stages stay pending
+      assert.isFalse(child.missedOverrides?.has("ExtraHeaders"))
+      assert.isTrue(child.missedOverrides?.has("TimeZone"))
+      assert.isTrue(child.missedScripts)
+      assert.isTrue(child.missedFileChooser)
+      assert.isTrue(child.missedBodyCollection)
+    }).pipe(Effect.scoped))
+
+  it.effect("treats a snapshot command failed by failPending after gone as an empty snapshot rather than SyncFailed", () =>
+    Effect.gen(function*() {
+      const { state, page, target: parent } = yield* withPage()
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, parent)
+      const frameTreeStarted = yield* Deferred.make<void>()
+      const frameTreeReply = yield* Deferred.make<never, Protocol.ProtocolError>()
+      const childSession = {
+        ...session,
+        key: "child",
+        start: () => Effect.succeed(Effect.never),
+        sendSequenced: (command: Protocol.Command<string, unknown, unknown>) =>
+          command.method === "Page.getFrameTree"
+            ? Deferred.succeed(frameTreeStarted, undefined).pipe(Effect.andThen(Deferred.await(frameTreeReply)))
+            : Effect.succeed({ result: {}, received: 1 })
+      } as unknown as ProtocolClient.Session
+      const child: State.TargetEntry = {
+        ...parent,
+        kind: "iframe",
+        targetId: "child",
+        session: childSession,
+        frame,
+        page
+      }
+      frame.owner = child
+      state.targets.set(childSession, child)
+      state.targetsById.set("child", child)
+      const syncing = yield* page.context.gate(state, child, page, false, false).pipe(Effect.forkChild)
+      yield* Deferred.await(frameTreeStarted)
+      // Simulate crash completing `gone` with receive seq 42, and `failPending` failing `Page.getFrameTree` first
+      handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 42 })
+      yield* Deferred.fail(
+        frameTreeReply,
+        new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "crashed" }) })
+      )
+      const synced = yield* Fiber.join(syncing)
+      assert.strictEqual(synced.through, 42)
+      yield* synced.apply
+      assert.isUndefined(frame.document)
+    }).pipe(Effect.scoped))
 })
 
 it.effect("refuses a status-only response change when the response pause has only a network error", () =>
@@ -1715,22 +1985,33 @@ describe("CdpAdapter headers of a document response", () => {
       assert.deepStrictEqual(deliveredAtEnd, [true])
     }).pipe(Effect.scoped))
 
-  it.effect("ends a crashed out-of-process frame's session while its own document awaits response headers", () =>
-    Effect.gen(function*() {
-      const fixture = yield* pendingDocument(true)
-      const ends: Array<ProtocolClient.Session> = []
-      const state: State.State = {
-        ...fixture.state,
-        control: { ...control, end: (ended) => void ends.push(ended) }
-      }
-      fixture.commit()
-      yield* state.buffer.flush
-      Targets.register(Kit.handlers<State.Event>())
-        .apply("Inspector.targetCrashed", {}, { state, target: fixture.target, received: 0 })
-      yield* state.buffer.flush
-      yield* Effect.yieldNow
-      assert.deepStrictEqual(ends, [fixture.target.session])
-    }).pipe(Effect.scoped))
+  it.effect(
+    "releases a crashed out-of-process frame's held document response and fails pending commands without ending its session",
+    () =>
+      Effect.gen(function*() {
+        const fixture = yield* pendingDocument(true)
+        const ends: Array<ProtocolClient.Session> = []
+        const failedPending: Array<readonly [ProtocolClient.Session, string]> = []
+        const state: State.State = {
+          ...fixture.state,
+          control: {
+            ...control,
+            end: (ended) => void ends.push(ended),
+            failPending: (target, why) => void failedPending.push([target, why])
+          }
+        }
+        fixture.commit()
+        yield* state.buffer.flush
+        assert.deepStrictEqual(tags(fixture.facts), [])
+        Targets.register(Kit.handlers<State.Event>())
+          .apply("Inspector.targetCrashed", {}, { state, target: fixture.target, received: 0 })
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+        assert.deepStrictEqual(tags(fixture.facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+        assert.deepStrictEqual(failedPending, [[fixture.target.session, "crashed"]])
+        assert.deepStrictEqual(ends, [])
+      }).pipe(Effect.scoped)
+  )
 
   // Chromium can send a document response's ExtraInfo, with its `Set-Cookie`, after the document commits: seen on
   // macOS Chrome for Testing 155, where `responseReceivedExtraInfo` came 11 ms after `Page.frameNavigated`
@@ -5518,6 +5799,7 @@ describe("CdpAdapter evaluation in a context destroyed by a frame swap", () => {
             received: () => mock,
             released: () => {},
             end: () => {},
+            failPending: () => {},
             lost: () => undefined
           })
           const ingest = ingestion.track(mock, false, 0)

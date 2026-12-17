@@ -115,15 +115,28 @@ export interface TargetEntry {
    */
   readonly attachedBy?: TargetEntry | undefined
   /**
-   * For a page or frame target: done once the browser reports its renderer gone, as by a crash. Made on first use.
-   * A sync waiting on the renderer's replies stops then (`snapshot` in targets.ts).
+   * For a page or frame target: done with the crash event's receive sequence once the browser reports its renderer
+   * gone, as by a crash. Made on first use, and cleared when a crashed frame reloads (`reloaded` in targets.ts). A
+   * sync waiting on the renderer's replies stops then (`snapshot` in targets.ts).
    */
-  gone?: Deferred.Deferred<void> | undefined
+  gone?: Deferred.Deferred<number> | undefined
   /**
-   * For a frame target: done once the browser has said whether its renderer is live, and a crash it reported has
-   * ended the target, or the target has ended. Made on first use. A declaration writes to the frame only after it.
+   * For a frame target: done once the browser has said whether its renderer is live (and any crash it reported has
+   * run `rendererEnded`), or the target has ended. Made on first use. A declaration writes to the frame only after it.
    */
   rendererChecked?: Deferred.Deferred<void> | undefined
+  /** Whether `configureTarget` has completed for this target. */
+  configured?: boolean | undefined
+  /** Whether `folderWatchScript` has been installed on this target's session. */
+  folderWatchInstalled?: boolean | undefined
+  /** Override kinds added, updated, or released while this target's renderer was gone. */
+  missedOverrides?: Set<Adapter.Override["_tag"]> | undefined
+  /** Whether init scripts were added or released while this target's renderer was gone. */
+  missedScripts?: boolean | undefined
+  /** Whether file chooser interception was added or released while this target's renderer was gone. */
+  missedFileChooser?: boolean | undefined
+  /** Whether body collection was added or released while this target's renderer was gone. */
+  missedBodyCollection?: boolean | undefined
   /**
    * For a dedicated worker attached waiting for the debugger: done once its script has loaded, or it has ended.
    * Evaluations in its realm wait on it (`Evaluation.evaluate`).

@@ -5,7 +5,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, BrowserWorker, Deadline, Dialog, Expect, Ledger, Trace } from "@usestrider/browser"
+import { Browser, BrowserWorker, Deadline, Dialog, Expect, Ledger, Route, Trace } from "@usestrider/browser"
 import * as BrowserCdp from "@usestrider/browser/cdp/Browser"
 import * as Page from "@usestrider/browser/cdp/Page"
 import * as Runtime from "@usestrider/browser/cdp/Runtime"
@@ -2169,6 +2169,89 @@ describe("Chromium adapter, CDP only", () => {
                 fetch("/headers").then((response) => response.json())
               ).pipe(Deadline.within("5 seconds"))
               assert.strictEqual(headers["x-after-crash"], "present")
+            }).pipe(Effect.provide(Chromium.layerConnect(`http://127.0.0.1:${port}`)))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "reconciles routes, init scripts, and released headers after a crashed cross-site frame reloads",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const { launched } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: false,
+              executablePath: executable
+            })
+            const { port, browserPath } = yield* DevToolsActivePort.read(launched.userDataDir)
+            const other = yield* CdpConnection.make(yield* Transport.webSocket(`ws://127.0.0.1:${port}${browserPath}`))
+            yield* Target.setDiscoverTargets({ discover: true }).pipe(Protocol.on(other.browser))
+            yield* Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              const routed: Array<string> = []
+              yield* page.route(`${served.crossSite}/**`, ({ request }) =>
+                Effect.sync(() => {
+                  routed.push(request.url)
+                }).pipe(Effect.andThen(Route.continue)))
+              yield* page.addInitScript({ source: "window.__runs = (window.__runs ?? 0) + 1; window.__s1 = true" })
+              const headerScope = yield* Scope.make()
+              yield* Effect.addFinalizer(() => Scope.close(headerScope, Exit.void))
+              yield* page.emulate({ extraHTTPHeaders: { "x-before-crash": "present" } }).pipe(
+                Scope.provide(headerScope)
+              )
+              const child = `${served.crossSite}/fixture?html=${encodeURIComponent("<p>child</p>")}`
+              const url = `${served.origin}/fixture?html=${encodeURIComponent(`<iframe src="${child}"></iframe>`)}`
+              yield* page.goto(url, { waitUntil: "load" })
+              const before = yield* Target.getTargets({}).pipe(Protocol.on(other.browser))
+              const iframe = before.targetInfos.find((info) => info.type === "iframe")
+              assert.isDefined(iframe)
+              const crashed = yield* other.browser.subscribe(Target.targetCrashed)
+              const { sessionId } = yield* Target.attachToTarget({ targetId: iframe!.targetId, flatten: true }).pipe(
+                Protocol.on(other.browser)
+              )
+              yield* Page.crash().pipe(Protocol.on(yield* other.session(sessionId)), Effect.exit, Effect.forkChild)
+              yield* crashed.pipe(Stream.filter((event) => event.targetId === iframe!.targetId), Stream.runHead)
+              assert.strictEqual(yield* page.title, "")
+              // Release header and add a second init script while the cross-site frame is crashed
+              yield* Scope.close(headerScope, Exit.void)
+              yield* page.addInitScript({ source: "window.__runs = (window.__runs ?? 0) + 1; window.__s2 = true" })
+                .pipe(
+                  Deadline.within("5 seconds")
+                )
+              routed.length = 0
+              const navigateIframe = (html: string) =>
+                page.evaluateInMainWorld((next: string) =>
+                  new Promise<void>((resolve) => {
+                    const iframe = document.querySelector("iframe")!
+                    iframe.onload = () => resolve()
+                    iframe.src = next
+                  }), `${served.crossSite}/fixture?html=${encodeURIComponent(html)}`).pipe(
+                    Deadline.within("5 seconds")
+                  )
+              yield* navigateIframe("<p>recovered</p>")
+              assert.strictEqual(
+                yield* page.frame(page.locator("iframe")).locator("p").readText.pipe(Deadline.within("5 seconds")),
+                "recovered"
+              )
+              assert.isTrue(routed.some((candidate) => candidate.includes("recovered")))
+              const frame = yield* page.frame(page.locator("iframe")).resolve
+              const headers = yield* frame.evaluateInMainWorld(() =>
+                fetch("/headers").then((response) => response.json())
+              ).pipe(Deadline.within("5 seconds"))
+              assert.isUndefined(headers["x-before-crash"])
+              // Navigate once more so the reconciled init-script bundle runs on a fresh document without duplicating s1
+              yield* navigateIframe("<p>next</p>")
+              assert.strictEqual(
+                yield* page.frame(page.locator("iframe")).locator("p").readText.pipe(Deadline.within("5 seconds")),
+                "next"
+              )
+              const nextFrame = yield* page.frame(page.locator("iframe")).resolve
+              const runs = yield* nextFrame.evaluateInMainWorld(() => ({
+                runs: (window as unknown as { __runs?: number }).__runs,
+                s1: (window as unknown as { __s1?: boolean }).__s1,
+                s2: (window as unknown as { __s2?: boolean }).__s2
+              })).pipe(Deadline.within("5 seconds"))
+              assert.deepStrictEqual(runs, { runs: 2, s1: true, s2: true })
             }).pipe(Effect.provide(Chromium.layerConnect(`http://127.0.0.1:${port}`)))
           }),
         timeout

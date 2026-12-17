@@ -44,6 +44,7 @@ const control: ProtocolClient.FoldControl = {
   session: () => undefined,
   received: () => undefined,
   end: () => {},
+  failPending: () => {},
   run: (effect) => effect
 }
 
