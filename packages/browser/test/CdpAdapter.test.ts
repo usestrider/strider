@@ -7417,6 +7417,8 @@ describe("CDP paused cross-site iframe initialization", () => {
                   ? { browserContextIds: [] }
                   : command.method === "Debugger.setInstrumentationBreakpoint"
                   ? { breakpointId: "bp-1" }
+                  : command.method === "Runtime.evaluate"
+                  ? { result: { type: "string", value: "installed" } }
                   : {}
                 yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
               }
@@ -7458,6 +7460,59 @@ describe("CDP paused cross-site iframe initialization", () => {
           assert.notStrictEqual(first.name, second.name)
 
           const detaches = () => first.commands.filter((command) => command.method === "Target.detachFromTarget")
+
+          // Verify the watcher expression keeps the binding on `pending` and deletes it in `finally` on both install
+          // and a throwing install (e.g. classic top-level hoisted `function serviceWorker() {}`).
+          yield* first.browser.receive({
+            sessionId: "SW",
+            method: "Debugger.paused",
+            params: { callFrames: [], reason: "instrumentation" }
+          })
+          yield* drain
+          const evaluate = first.commands.find((command) =>
+            command.sessionId === "SW" && command.method === "Runtime.evaluate"
+          )
+          assert.isDefined(evaluate)
+          const expression = evaluate.params?.expression
+          assert.isString(expression)
+          const runWatch = new Function(`return ${expression}`) as (this: Record<string, unknown>) => unknown
+
+          const pendingGlobal: Record<string, unknown> = { [first.name]: () => {}, serviceWorker: null }
+          assert.strictEqual(runWatch.call(pendingGlobal), "pending")
+          assert.isTrue(Object.hasOwn(pendingGlobal, first.name))
+
+          const hoistedGlobal: Record<string, unknown> = { [first.name]: () => {}, serviceWorker: function() {} }
+          assert.throws(() => runWatch.call(hoistedGlobal))
+          assert.isFalse(Object.hasOwn(hoistedGlobal, first.name))
+
+          let state = "activated"
+          const listeners: Array<() => void> = []
+          const reported: Array<string> = []
+          const etProto = {
+            addEventListener(_type: string, listener: () => void) {
+              listeners.push(listener)
+            },
+            removeEventListener(_type: string, listener: () => void) {
+              const index = listeners.indexOf(listener)
+              if (index >= 0) listeners.splice(index, 1)
+            }
+          }
+          const swProto = Object.create(etProto)
+          Object.defineProperty(swProto, "state", { get: () => state })
+          const version = Object.create(swProto)
+          const liveGlobal: Record<string, unknown> = {
+            [first.name]: (payload: string) => {
+              reported.push(payload)
+            },
+            serviceWorker: version
+          }
+          assert.strictEqual(runWatch.call(liveGlobal), "installed")
+          assert.isFalse(Object.hasOwn(liveGlobal, first.name))
+          assert.strictEqual(reported.length, 0)
+          state = "redundant"
+          for (const listener of [...listeners]) listener()
+          assert.deepStrictEqual(reported, [""])
+          assert.strictEqual(listeners.length, 0)
 
           yield* first.browser.receive({
             sessionId: "SW",
