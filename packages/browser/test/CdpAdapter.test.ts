@@ -7487,6 +7487,16 @@ describe("CDP paused cross-site iframe initialization", () => {
           assert.throws(() => runWatch.call(hoistedGlobal))
           assert.isFalse(Object.hasOwn(hoistedGlobal, first.name))
 
+          // At connect the worker has already run and may have replaced the version accessor.
+          const runningGlobal = {
+            [first.name]: () => {},
+            get serviceWorker(): never {
+              throw new Error("version unavailable")
+            }
+          }
+          assert.throws(() => runWatch.call(runningGlobal), "version unavailable")
+          assert.isFalse(Object.hasOwn(runningGlobal, first.name), "a failed version read left the binding installed")
+
           let state = "activated"
           const listeners: Array<() => void> = []
           const reported: Array<string> = []
