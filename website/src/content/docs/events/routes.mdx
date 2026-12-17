@@ -276,7 +276,8 @@ prevents the configured pair from being used; a failed handler also keeps the ex
 With neither credentials nor an auth route, the page gets the server's own `401` response on Firefox, and `goto`
 returns it. On Chromium the navigation fails with `net::ERR_INVALID_AUTH_CREDENTIALS`, unless the context was
 created with `cancelChallenges: true`, which gets the server's `401` there too, at the cost of pausing every document
-the context loads. On WebKit the navigation waits until it times out.
+the context loads. On WebKit the navigation never commits: it either waits until it times out or fails as cancelled
+(`NavigationFailed`).
 
 ```ts
 import { Page, Route } from "@usestrider/browser"

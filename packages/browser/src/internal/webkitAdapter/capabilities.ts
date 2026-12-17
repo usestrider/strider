@@ -9,6 +9,12 @@ import * as Adapter from "../adapter.ts"
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
 
 /**
+ * Why stock WebKit refuses HTTP authentication challenge cancellation.
+ */
+export const noChallenges =
+  "a challenge waits on the MiniBrowser or is cancelled, and nothing over the inspector or Automation can answer it"
+
+/**
  * Why stock WebKit refuses permission grants and resets.
  */
 export const noPermissions =
@@ -98,9 +104,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("interception.request", "partial", ["a page a service worker controls sends its requests past it"]),
       entry("interception.response", "partial", ["a page a service worker controls sends its requests past it"]),
       entry("interception.auth", "unsupported", ["WebKit answers challenges from credentials set in advance"]),
-      entry("network.challenges", "unsupported", [
-        "a challenge waits on the MiniBrowser, and neither the inspector nor Automation can answer it"
-      ]),
+      entry("network.challenges", "unsupported", [noChallenges]),
       entry("interception.responseBody", "unsupported", [
         "WebKit's Network.getResponseBody has no content for a response paused there"
       ]),
