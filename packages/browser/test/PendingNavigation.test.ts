@@ -1795,4 +1795,111 @@ describe("PendingNavigation", () => {
         })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
       })
   )
+
+  it.effect(
+    "releases the input permit via detached disarm when a dragTo source child frame starts navigating while target resolves NotReady",
+    () =>
+      Effect.gen(function*() {
+        const child = Target.NavigableId.make("child")
+        const childDoc1 = Target.DocumentId.make("child-doc-1")
+        const resolvingTarget = yield* Deferred.make<void>()
+        const targetRelease = yield* Deferred.make<void>()
+        const disarmStarted = yield* Deferred.make<void>()
+        let disarmAnswered = false
+        const h = yield* makeHarness({
+          guardVerdicts: "__strider_guard__",
+          contentFrame: () => Effect.succeedSome(child),
+          onEvaluate: (document, _realm, call) => {
+            if (call.functionDeclaration === Engine.element) {
+              return Effect.succeed({
+                _tag: "Value",
+                value: {
+                  type: "array",
+                  value: [
+                    { type: "node", node: { document, binding: "iframe" } },
+                    { type: "string", value: "iframe-identity" }
+                  ]
+                }
+              })
+            }
+            if (call.functionDeclaration !== Engine.run) return undefined
+            const arg = call.arguments[0]
+            if (arg?._tag !== "Value" || arg.value.type !== "string") return undefined
+            const request = JSON.parse(arg.value.value) as Engine.Request
+            if (
+              request.op === "act" &&
+              request.steps[0]?._tag === "Css" &&
+              request.steps[0].selector === "#target"
+            ) {
+              return Deferred.succeed(resolvingTarget, undefined).pipe(
+                Effect.andThen(Deferred.await(targetRelease)),
+                Effect.as({
+                  _tag: "Value" as const,
+                  value: {
+                    type: "string" as const,
+                    value: JSON.stringify({
+                      _tag: "NotReady",
+                      reason: { _tag: "NoMatch" },
+                      history: [{ _tag: "NoMatch" }],
+                      scrolled: false,
+                      checked: true
+                    })
+                  }
+                })
+              )
+            }
+            if (request.op === "disarm" && document === childDoc1) {
+              return Deferred.succeed(disarmStarted, undefined).pipe(
+                Effect.andThen(Effect.never),
+                Effect.map((never) => {
+                  disarmAnswered = true
+                  return never
+                })
+              )
+            }
+            return undefined
+          },
+          onEngine: (_document, request) =>
+            request.op === "frame"
+              ? {
+                _tag: "Frame",
+                held: true,
+                scrolled: false,
+                covered: null,
+                scroll: { x: 0, y: 0 },
+                origin: { x: 0, y: 0 },
+                viewport: { left: 0, top: 0, right: 100, bottom: 100 }
+              }
+              : undefined
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+          yield* h.commitNavigation(child, "loaded", childDoc1, "https://example.com/child")
+          const drag = yield* page.frame(page.locator("iframe")).locator("#source").dragTo(page.locator("#target"))
+            .pipe(
+              Deadline.within("5 seconds"),
+              Effect.forkScoped
+            )
+          yield* Deferred.await(resolvingTarget)
+          yield* h.startNavigation(child, "nav-source-not-ready", "https://example.com/child-2")
+          yield* Deferred.succeed(targetRelease, undefined)
+          yield* Deferred.await(disarmStarted)
+          const click = yield* page.locator("#other").click().pipe(
+            Deadline.within("200 millis"),
+            Effect.result,
+            Effect.forkScoped
+          )
+          yield* TestClock.adjust("50 millis")
+          const earlyClick = click.pollUnsafe()
+          yield* TestClock.adjust("200 millis")
+          const clickResult = yield* Fiber.join(click)
+          assert.isDefined(earlyClick, "main-frame click should finish promptly before its deadline")
+          assert(clickResult._tag === "Success", String(clickResult))
+          assert.isFalse(disarmAnswered)
+          assert.isUndefined(drag.pollUnsafe())
+          assert.isTrue((yield* Handles.page(page).entry.state.get).navigating.some((n) => n.frame === child))
+        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+      })
+  )
 })
