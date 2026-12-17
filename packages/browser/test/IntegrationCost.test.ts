@@ -1,8 +1,9 @@
 import { assert, describe, it } from "@effect/vitest"
 import { spawnSync } from "node:child_process"
-import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 import type { Snapshot } from "../../../scripts/integration-budget.ts"
 import {
   changedLines,
@@ -15,6 +16,7 @@ import {
   measureCommand,
   namePattern,
   noChanges,
+  parseRuns,
   type Plan,
   renderReport,
   select,
@@ -654,6 +656,150 @@ describe("integration cost", () => {
         )
       } finally {
         rmSync(out, { recursive: true, force: true })
+      }
+    })
+
+    it("parses --runs in both space-separated and equals forms without defaulting explicit invalid values", () => {
+      assert.strictEqual(parseRuns([]), 5)
+      assert.strictEqual(parseRuns(["--plan", "plan.json", "--job", "firefox"]), 5)
+      assert.strictEqual(parseRuns(["--runs", "3"]), 3)
+      assert.strictEqual(parseRuns(["--runs=3"]), 3)
+      assert.isTrue(Number.isNaN(parseRuns(["--runs"])))
+      assert.isTrue(Number.isNaN(parseRuns(["--runs", ""])))
+      assert.isTrue(Number.isNaN(parseRuns(["--runs", "   "])))
+      assert.isTrue(Number.isNaN(parseRuns(["--runs="])))
+      assert.isTrue(Number.isNaN(parseRuns(["--runs=   "])))
+      assert.isTrue(Number.isNaN(parseRuns(["--runs", "--out", "/tmp"])))
+      assert.strictEqual(parseRuns(["--runs", "1.5"]), 1.5)
+      assert.strictEqual(parseRuns(["--runs", "0"]), 0)
+      assert.strictEqual(parseRuns(["--runs", "-1"]), -1)
+      assert.isTrue(Number.isNaN(parseRuns(["--runs", "3", "--runs"])))
+      assert.strictEqual(parseRuns(["--runs", "", "--runs", "3"]), 3)
+      assert.strictEqual(parseRuns(["--runs", "--runs", "3"]), 3)
+      assert.isTrue(Number.isNaN(parseRuns(["--runs=3", "--runs="])))
+      assert.strictEqual(parseRuns(["--runs=", "--runs=3"]), 3)
+    })
+
+    it("handles omitted, valid, invalid, and repeated --runs flags in measure CLI", () => {
+      const dir = mkdtempSync(join(tmpdir(), "integration-cost-measure-cli-"))
+      try {
+        const file = join(dir, "plan.json")
+        writeFileSync(file, JSON.stringify({ ...plan, targets: [] }))
+
+        for (
+          const [label, args] of [
+            ["omitted", (out: string) => ["measure", "--plan", file, "--job", "firefox", "--out", out]],
+            ["space", (out: string) => ["measure", "--plan", file, "--job", "firefox", "--out", out, "--runs", "3"]],
+            ["equals", (out: string) => ["measure", "--plan", file, "--job", "firefox", "--out", out, "--runs=3"]],
+            [
+              "repeated-valid-last",
+              (
+                out: string
+              ) => ["measure", "--plan", file, "--job", "firefox", "--out", out, "--runs", "", "--runs", "3"]
+            ],
+            [
+              "missing-before-out-then-valid",
+              (out: string) => ["measure", "--plan", file, "--job", "firefox", "--runs", "--out", out, "--runs=3"]
+            ]
+          ] as const
+        ) {
+          const out = join(dir, `ok-${label}`)
+          main(args(out))
+          assert.isTrue(existsSync(join(out, "firefox")), `expected ${label} to succeed and create job dir`)
+        }
+
+        for (
+          const [label, args, pattern] of [
+            [
+              "blank",
+              (out: string) => ["measure", "--plan", file, "--job", "firefox", "--out", out, "--runs", "   "],
+              /Invalid run count \(NaN\): expected a positive integer\./
+            ],
+            [
+              "equals-empty",
+              (out: string) => ["measure", "--plan", file, "--job", "firefox", "--out", out, "--runs="],
+              /Invalid run count \(NaN\): expected a positive integer\./
+            ],
+            [
+              "equals-blank",
+              (out: string) => ["measure", "--plan", file, "--job", "firefox", "--out", out, "--runs=   "],
+              /Invalid run count \(NaN\): expected a positive integer\./
+            ],
+            [
+              "before-out",
+              (out: string) => ["measure", "--plan", file, "--job", "firefox", "--runs", "--out", out],
+              /Invalid run count \(NaN\): expected a positive integer\./
+            ],
+            [
+              "fractional",
+              (out: string) => ["measure", "--plan", file, "--job", "firefox", "--out", out, "--runs", "1.5"],
+              /Invalid run count \(1\.5\): expected a positive integer\./
+            ],
+            [
+              "zero",
+              (out: string) => ["measure", "--plan", file, "--job", "firefox", "--out", out, "--runs", "0"],
+              /Invalid run count \(0\): expected a positive integer\./
+            ],
+            [
+              "negative",
+              (out: string) => ["measure", "--plan", file, "--job", "firefox", "--out", out, "--runs", "-1"],
+              /Invalid run count \(-1\): expected a positive integer\./
+            ],
+            [
+              "repeated-missing-last",
+              (out: string) => ["measure", "--plan", file, "--job", "firefox", "--out", out, "--runs", "3", "--runs"],
+              /Invalid run count \(NaN\): expected a positive integer\./
+            ]
+          ] as const
+        ) {
+          const out = join(dir, `bad-${label}`)
+          assert.throws(() => main(args(out)), pattern, `expected ${label} to reject`)
+          assert.isFalse(existsSync(join(out, "firefox")), `expected ${label} not to create job dir`)
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    })
+
+    it("parses --runs in the report CLI without defaulting explicit missing or blank values", () => {
+      const dir = mkdtempSync(join(tmpdir(), "integration-cost-report-cli-"))
+      try {
+        const script = fileURLToPath(new URL("../../../scripts/integration-cost.ts", import.meta.url))
+        const file = join(dir, "plan.json")
+        const measurements = join(dir, "measurements")
+        const emptyBin = join(dir, "empty-bin")
+        mkdirSync(measurements, { recursive: true })
+        mkdirSync(emptyBin, { recursive: true })
+        writeFileSync(file, JSON.stringify({ ...plan, pr: null }))
+
+        const env = {
+          ...process.env,
+          GITHUB_REPOSITORY: "o/r",
+          GITHUB_STEP_SUMMARY: "",
+          PATH: emptyBin
+        }
+        const runReport = (extra: Array<string>) =>
+          spawnSync(
+            process.execPath,
+            [script, "report", "--plan", file, "--measurements", measurements, ...extra],
+            { env, encoding: "utf8" }
+          )
+
+        const omitted = runReport([])
+        assert.strictEqual(omitted.status, 0, omitted.stderr)
+        assert.include(omitted.stdout, "5 runs requested per target")
+        assert.notInclude(omitted.stdout, "invalid requested run count")
+        assert.notInclude(omitted.stdout, "Requested run count")
+
+        for (const extra of [["--runs"], ["--runs", ""], ["--runs", "   "], ["--runs="]]) {
+          const result = runReport(extra)
+          assert.strictEqual(result.status, 0, result.stderr)
+          assert.include(result.stdout, "invalid requested run count `NaN`")
+          assert.include(result.stdout, "Requested run count (NaN) is invalid; expected a positive integer.")
+          assert.notInclude(result.stdout, "5 runs requested per target")
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
       }
     })
 
