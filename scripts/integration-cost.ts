@@ -712,6 +712,34 @@ const flag = (args: Array<string>, name: string) => {
   const at = args.indexOf(`--${name}`)
   return at === -1 ? undefined : args[at + 1] || undefined
 }
+
+/**
+ * Parses `--runs` (or `--runs=<value>`) from CLI arguments, defaulting to 5 only when omitted and returning `NaN` for
+ * an explicit missing, empty, or whitespace-only value.
+ */
+export function parseRuns(args: Array<string>): number {
+  let seen = false
+  let raw: string | undefined
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    if (arg === "--runs") {
+      seen = true
+      const next = args[i + 1]
+      if (next !== undefined && !next.startsWith("--")) {
+        raw = next
+        i++
+      } else {
+        raw = undefined
+      }
+    } else if (arg.startsWith("--runs=")) {
+      seen = true
+      raw = arg.slice("--runs=".length)
+    }
+  }
+  if (!seen) return 5
+  if (raw === undefined || raw.trim() === "") return Number.NaN
+  return Number(raw)
+}
 const output = (name: string, value: string) => {
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${name}=${value}\n`)
 }
@@ -913,7 +941,7 @@ export function reportCommand(plan: Plan, measurements: string, runs: number) {
 export function main(argv: Array<string>) {
   const [command, ...args] = argv
   const readPlan = () => JSON.parse(readFileSync(flag(args, "plan") ?? "integration-cost-plan.json", "utf8")) as Plan
-  const runs = Number(flag(args, "runs") ?? 5)
+  const runs = parseRuns(args)
   if (command === "plan") {
     const plan = planCommand(args)
     writeFileSync(flag(args, "out") ?? "integration-cost-plan.json", `${JSON.stringify(plan, null, 2)}\n`)
