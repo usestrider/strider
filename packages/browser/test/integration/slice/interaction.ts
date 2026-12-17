@@ -1846,6 +1846,41 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       }
 
       it.effect(
+        "scrolls an explicit position on a large element into view in an odd-sized scrollport",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // An odd scrollport puts the centered scroll target at a half-pixel (N + 0.5). overflow:hidden has no
+            // scrollbars, so its client box is 201x201 on every platform regardless of scrollbar metrics.
+            const button = `<button id="go" style="width:6000px;height:6000px;border-width:8px">Go</button>`
+            const record =
+              `<output id="out"></output><script>go.onclick=e=>out.textContent=JSON.stringify({trusted:e.isTrusted,x:e.offsetX,y:e.offsetY})</script>`
+            const container = yield* fixture(() =>
+              `<!doctype html><div style="width:201px;height:201px;overflow:hidden">${button}</div>${record}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(container.url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 1900, y: 1910 } }).pipe(Deadline.within("1 second"))
+            const containerClick = JSON.parse(yield* page.locator("#out").readText)
+            let viewportClick = { trusted: true, x: 1900, y: 1910 }
+            if (yield* supports("emulation.viewport")) {
+              const doc = yield* fixture(() => `<!doctype html>${button}${record}`)
+              yield* page.emulate({ viewport: { width: 641, height: 481 } })
+              yield* page.goto(doc.url, { waitUntil: "load" })
+              yield* page.locator("#go").click({ position: { x: 1900, y: 1910 } }).pipe(Deadline.within("1 second"))
+              viewportClick = JSON.parse(yield* page.locator("#out").readText)
+            }
+            assert.deepStrictEqual(
+              { container: containerClick, viewport: viewportClick },
+              {
+                container: { trusted: true, x: 1900, y: 1910 },
+                viewport: { trusted: true, x: 1900, y: 1910 }
+              }
+            )
+          })),
+        timeout
+      )
+
+      it.effect(
         "clicks an explicit position in the visible corner of a horizontally mirrored scroller",
         () =>
           Effect.scoped(Effect.gen(function*() {
