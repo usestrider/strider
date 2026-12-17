@@ -118,70 +118,109 @@ export const take = (
     const stitch = (
       node: Engine.SnapNode,
       document: Target.DocumentId,
+      frame: Target.NavigableId,
       generation: number,
       before: ReadonlyArray<Engine.Step>,
       name: string,
-      level: number
+      level: number,
+      entries: Table
     ): Effect.Effect<Engine.SnapNode, Runtime.SendFailure> =>
       Effect.gen(function*() {
         const ref = node.ref === null ? null : `${name}${node.ref}`
-        const own: ReadonlyArray<Engine.Step> = [...before, {
+        const iframeStep: Engine.Step = {
           _tag: "Ref",
           document,
           generation,
           ref: node.ref ?? ""
-        }]
-        if (ref !== null) table.set(ref, own)
+        }
+        const own: ReadonlyArray<Engine.Step> = [...before, iframeStep]
+        if (ref !== null) entries.set(ref, own)
         let children: ReadonlyArray<Engine.SnapNode>
         if (frames && node.frame && node.ref !== null && (depth === null || level < depth)) {
-          children = yield* frameTree(own, level)
+          children = yield* frameTree(document, frame, iframeStep, own, level, entries)
         } else {
           children = yield* Effect.forEach(
             node.children,
-            (child) => stitch(child, document, generation, before, name, level + 1)
+            (child) => stitch(child, document, frame, generation, before, name, level + 1, entries)
           )
         }
         return { ...node, ref, children }
       })
     /** The tree of the frame an iframe holds, its root's children under the iframe; none when it has no document. */
-    const frameTree = Effect.fnUntraced(function*(iframe: ReadonlyArray<Engine.Step>, level: number) {
-      const found = yield* Runtime.element(owner.runtime, owner.page, iframe, id, at)
-      if (found._tag !== "Found") return []
+    const frameTree = Effect.fnUntraced(function*(
+      parentDocument: Target.DocumentId,
+      parentFrame: Target.NavigableId,
+      iframeStep: Engine.Step,
+      iframe: ReadonlyArray<Engine.Step>,
+      level: number,
+      entries: Table
+    ): Effect.fn.Return<ReadonlyArray<Engine.SnapNode>, Runtime.SendFailure> {
+      if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, parentFrame) !== undefined) return []
+      const found = yield* Effect.raceFirst(
+        Runtime.elementInDocument(owner.runtime, owner.page, parentDocument, [iframeStep], id),
+        Runtime.navigationPending(owner.page, parentFrame)
+      )
+      if (Option.isNone(found) || found.value._tag !== "Found") return []
       // A frame the browser can't name is left out; the deadline ends the snapshot
-      const frame = yield* owner.runtime.model.adapter.contentFrame(found.node).pipe(
-        Effect.catch((error) =>
-          Deadline.isTimeout(error) ? Effect.fail<Runtime.SendFailure>({ _tag: "Deadline" }) : Effect.succeedNone
-        )
+      const frame = yield* Effect.raceFirst(
+        owner.runtime.model.adapter.contentFrame(found.value.node).pipe(
+          Effect.catch((error) =>
+            Deadline.isTimeout(error) ? Effect.fail<Runtime.SendFailure>({ _tag: "Deadline" }) : Effect.succeedNone
+          )
+        ),
+        Runtime.navigationPending(owner.page, parentFrame)
       )
       if (Option.isNone(frame)) return []
-      if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, frame.value) !== undefined) return []
-      const document = yield* owner.runtime.model.documentOf(frame.value)
-      if (Option.isNone(document)) return []
-      const inner = yield* Effect.raceFirst(
-        Runtime.sendToDocument(owner.runtime, owner.page, document.value, {
+      const childFrame = frame.value
+      if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, childFrame) !== undefined) return []
+      const subtree = Effect.gen(function*() {
+        const document = yield* owner.runtime.model.documentOf(childFrame)
+        if (Option.isNone(document)) {
+          return Option.none<{ readonly children: ReadonlyArray<Engine.SnapNode>; readonly refs: Table }>()
+        }
+        const inner = yield* Runtime.sendToDocument(owner.runtime, owner.page, document.value, {
           op: "snapshot",
           steps: null,
           interactivity,
           provenance,
           depth: depth === null ? null : depth - level
-        }, id).pipe(Effect.orElseSucceed(() => Option.none<Engine.Response>())),
-        Runtime.navigationPending<Engine.Response>(owner.page, frame.value)
+        }, id).pipe(Effect.orElseSucceed(() => Option.none<Engine.Response>()))
+        if (Option.isNone(inner) || inner.value._tag !== "Snapshot") return Option.none()
+        const root = inner.value.root
+        const generation = inner.value.generation
+        const name = frameName(document.value, generation)
+        const refs: Table = new Map()
+        const children = yield* Effect.forEach(
+          root.children,
+          (child) =>
+            stitch(child, document.value, childFrame, generation, [...iframe, { _tag: "Frame" }], name, level + 1, refs)
+        )
+        return Option.some({ children, refs })
+      })
+      const resolved = yield* Effect.raceFirst(
+        subtree,
+        Runtime.navigationPending(owner.page, childFrame)
       )
-      if (Option.isNone(inner) || inner.value._tag !== "Snapshot") return []
-      const root = inner.value.root
-      const generation = inner.value.generation
-      const name = frameName(document.value, generation)
-      return yield* Effect.forEach(
-        root.children,
-        (child) => stitch(child, document.value, generation, [...iframe, { _tag: "Frame" }], name, level + 1)
-      )
+      if (Option.isNone(resolved)) return []
+      for (const [ref, steps] of resolved.value.refs) entries.set(ref, steps)
+      return resolved.value.children
     })
     // A locator inside a frame is snapshotted in the frame's document, whose refs carry its prefix as in the page's
     const top = yield* owner.runtime.model.documentOf(owner.page.id)
     const rootName = Option.isSome(top) && top.value !== answer.routed.document
       ? frameName(answer.routed.document, response.generation)
       : ""
-    const stitched = yield* stitch(response.root, answer.routed.document, response.generation, prefix, rootName, 0)
+    const rootFrame = answer.routed.hops.at(-1)?.frame ?? owner.page.id
+    const stitched = yield* stitch(
+      response.root,
+      answer.routed.document,
+      rootFrame,
+      response.generation,
+      prefix,
+      rootName,
+      0,
+      table
+    )
     const root = options?.interactiveOnly === true ? prune(stitched) ?? { ...stitched, children: [] } : stitched
     return {
       _tag: "Taken",

@@ -1532,13 +1532,13 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               } else if (mode === "drag target") {
                 assert(target instanceof LocatorImpl)
                 const point = yield* target.pointOf(undefined, undefined, {}).pipe(Operation.named("test.dragTarget"))
-                assert(Option.isSome(point))
+                assert(point._tag === "Point")
                 const expected = yield* page.evaluateInMainWorld(() => {
                   const rect = document.querySelector("iframe")!.contentDocument!.querySelector("#go")!
                     .getClientRects()[0]!
                   return { x: 20 + (rect.left + rect.right) / 2, y: 20 + (rect.top + rect.bottom) / 2 }
                 })
-                assert.deepStrictEqual({ x: point.value.x, y: point.value.y }, expected)
+                assert.deepStrictEqual({ x: point.point.x, y: point.point.y }, expected)
               } else {
                 const error = yield* target.click({
                   position: mode === "explicit covered" ? { x: 2, y: 2 } : undefined

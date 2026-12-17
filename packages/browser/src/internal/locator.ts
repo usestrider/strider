@@ -1273,9 +1273,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           )
           const budget = record.budget
           // A label stands for its file input
-          const found = yield* Runtime.element(owner.runtime, owner.page, this.steps, id, budget.at, true).pipe(
-            Effect.mapError((failure) => this.sendFailure("Locator.setInputFiles", failure, record))
-          )
+          const found = yield* Runtime.elementOrNavigating(owner.runtime, owner.page, this.steps, id, budget.at, true)
+            .pipe(
+              Effect.mapError((failure) => this.sendFailure("Locator.setInputFiles", failure, record))
+            )
+          if (found._tag === "Navigating") return { navigating: found.frame } as const
           // The input went between the checks and now: check again
           if (found._tag !== "Found") return { retry: { _tag: "NoMatch" } } as const
           if (given._tag === "Made") {
@@ -1340,7 +1342,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               ),
               "gesture" as const
             )
-            : Effect.andThen(io.disarm, this.syntheticDrag(to, options, record, io.unconfirmed)),
+            : Effect.andThen(io.disarmNavigating, this.syntheticDrag(to, options, record, io.unconfirmed)),
         position: options?.position
       }
     ).pipe(
@@ -1386,9 +1388,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             (from) => FileInputImpl.transferred(owner.runtime, from as Exclude<typeof from, { _tag: "Remote" }>)
           ).pipe(Effect.mapError((reason) => this.error(operation, reason, id)))
           const budget = record.budget
-          const found = yield* Runtime.element(owner.runtime, owner.page, this.steps, id, budget.at).pipe(
+          const found = yield* Runtime.elementOrNavigating(owner.runtime, owner.page, this.steps, id, budget.at).pipe(
             Effect.mapError((failure) => this.sendFailure(operation, failure, record))
           )
+          if (found._tag === "Navigating") return { navigating: found.frame } as const
           // The element went between the checks and now: check again
           if (found._tag !== "Found") return { retry: { _tag: "NoMatch" } } as const
           const timedOut = io.unconfirmed(
@@ -1458,10 +1461,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return Effect.gen({ self: this }, function*() {
       const budget = record.budget
       const resolve = (locator: LocatorImpl) =>
-        Runtime.element(owner.runtime, owner.page, locator.steps, id, budget.at).pipe(
+        Runtime.elementOrNavigating(owner.runtime, owner.page, locator.steps, id, budget.at).pipe(
           Effect.mapError((failure) => this.sendFailure(operation, failure, record)),
           Effect.flatMap((found) =>
-            found._tag === "Found"
+            found._tag === "Found" || found._tag === "Navigating"
               ? Effect.succeed(found)
               : Effect.fail(this.error(
                 operation,
@@ -1471,7 +1474,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           )
         )
       const source = yield* resolve(this)
+      if (source._tag === "Navigating") return { navigating: source.frame } as const
       const target = yield* resolve(to)
+      if (target._tag === "Navigating") return { navigating: target.frame } as const
       if (source.routed.document !== target.routed.document) {
         return yield* Effect.fail(this.error(
           operation,
@@ -1779,7 +1784,15 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
    * A drag target's point, with visibility/viewport checks and without pointer coverage or stability checks, as a
    * check of the drag's `attempt`.
    */
-  pointOf(position: Mouse.Point | undefined, rendered: boolean | undefined, attempt: object) {
+  pointOf(position: Mouse.Point | undefined, rendered: boolean | undefined, attempt: object): Effect.Effect<
+    | {
+      readonly _tag: "Point"
+      readonly point: { readonly x: number; readonly y: number; readonly frame?: Target.NavigableId }
+    }
+    | { readonly _tag: "NotReady" }
+    | Runtime.Navigating,
+    Locator.LocatorError | Target.TargetGone | Deadline.Timeout
+  > {
     return Effect.gen({ self: this }, function*() {
       yield* Access.check(this.owner.grant)
       // A drag's target, found inside the drag: its record, and its deadline
@@ -1805,25 +1818,24 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         true,
         attempt
       ).pipe(Effect.mapError((failure) => this.sendFailure("Locator.dragTo", failure, record)))
-      if ("_tag" in answer) return Option.none()
+      if ("_tag" in answer) {
+        return answer._tag === "Navigating" ? answer : { _tag: "NotReady" } as const
+      }
       const response = answer.response
-      if (response._tag !== "Ready" || response.point === null) return Option.none()
-      if (answer.routed.hops.length === 0) return Option.some(response.point)
+      if (response._tag !== "Ready" || response.point === null) return { _tag: "NotReady" } as const
+      if (answer.routed.hops.length === 0) return { _tag: "Point", point: response.point } as const
       const translated = yield* this.translate(
         answer.routed,
         response.point,
         { inViewport: true, receivesPointer: false },
         id
       ).pipe(Effect.mapError((failure) => this.sendFailure("Locator.dragTo", failure, record)))
-      if (translated._tag === "Navigating") {
-        yield* Runtime.awaitNavigations(this.owner.page, translated.frame, id, record.budget.at).pipe(
-          Effect.mapError((failure) => this.sendFailure("Locator.dragTo", failure, record))
-        )
-        return Option.none()
-      }
+      if (translated._tag === "Navigating") return translated
       // The frame the point is in, which decides where the gesture's input is sent
       const frame = answer.routed.hops.at(-1)!.frame
-      return translated._tag === "Point" ? Option.some({ ...translated.point, frame }) : Option.none()
+      return translated._tag === "Point"
+        ? { _tag: "Point", point: { ...translated.point, frame } } as const
+        : { _tag: "NotReady" } as const
     })
   }
 
@@ -1925,7 +1937,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       readonly checked?: boolean
       /** The drag's destination point, checked in the action's attempt. */
       readonly target?: (attempt: object) => Effect.Effect<
-        Option.Option<{ readonly x: number; readonly y: number; readonly frame?: Target.NavigableId }>,
+        | {
+          readonly _tag: "Point"
+          readonly point: { readonly x: number; readonly y: number; readonly frame?: Target.NavigableId }
+        }
+        | { readonly _tag: "NotReady" }
+        | Runtime.Navigating,
         unknown
       >
       /** For an HTML drag: send the gesture, or say it was done another way. */
@@ -1933,9 +1950,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         record: Operation.Record,
         io: {
           readonly disarm: Effect.Effect<Option.Option<string>>
+          readonly disarmNavigating: Effect.Effect<void>
           readonly unconfirmed: (hint: string) => () => Deadline.Timeout
         }
-      ) => Effect.Effect<"gesture" | "done", Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
+      ) => Effect.Effect<
+        "gesture" | "done" | { readonly navigating: Target.NavigableId },
+        Locator.LocatorError | Target.TargetGone | Deadline.Timeout
+      >
       readonly position?: Mouse.Point | undefined
       readonly button?: Mouse.Button | undefined
     } = {}
@@ -1956,8 +1977,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         Effect.gen({ self: this }, function*() {
           const state = owner.page.inputState
           // A drag the page dispatches carries its modifiers in its events, which every backend can
-          if (ready.draggable && extra.draggable !== undefined && (yield* extra.draggable(record, io)) === "done") {
-            return "done" as const
+          if (ready.draggable && extra.draggable !== undefined) {
+            const dragged = yield* extra.draggable(record, io)
+            if (dragged === "done") return "done" as const
+            if (dragged !== "gesture") return dragged
           }
           if (Input.anyModifier(state, options?.modifiers)) {
             yield* this.requires(operation, "input.pointerModifiers", record.id)
@@ -1967,19 +1990,25 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           }
           let target: { readonly x: number; readonly y: number; readonly frame?: Target.NavigableId } | undefined
           if (extra.target !== undefined) {
-            const point = yield* extra.target(io.attempt).pipe(Effect.catch((failure) =>
+            const resolved = yield* extra.target(io.attempt).pipe(Effect.catch((failure) =>
               Deadline.isTimeout(failure) || Target.isTargetGone(failure) ||
                 Locator.isLocatorError(failure) && failure.reason._tag === "LocatorHandlerFailed" ?
                 Effect.fail(failure) :
-                Effect.succeed(Option.none())
+                Effect.succeed({ _tag: "NotReady" } as const)
             ))
-            if (Option.isNone(point)) {
+            if (resolved._tag === "Navigating") {
+              if (guard) {
+                yield* io.disarmNavigating
+              }
+              return { navigating: resolved.frame } as const
+            }
+            if (resolved._tag !== "Point") {
               if (guard) {
                 yield* io.disarm
               }
               return { retry: { _tag: "NoMatch" } } as const
             }
-            target = point.value
+            target = resolved.point
           }
           const events = gesture(state, ready.point!, target)
           yield* io.send(events, target === undefined ? [] : [target.frame ?? this.owner.page.id])
@@ -2390,6 +2419,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         ) => Effect.Effect<void, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
         /** Removes the guard the round armed: what stopped the gesture, if anything did. */
         readonly disarm: Effect.Effect<Option.Option<string>>
+        /** Removes the guard before releasing the input permit to wait for a pending navigation. */
+        readonly disarmNavigating: Effect.Effect<void>
         /** The attempt this input belongs to, which any further check of the action's shares. */
         readonly attempt: object
         /**
@@ -2412,7 +2443,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       },
       record: Operation.Record
     ) => Effect.Effect<
-      "done" | { readonly retry: Engine.NotReady },
+      "done" | { readonly retry: Engine.NotReady } | { readonly navigating: Target.NavigableId },
       Locator.LocatorError | Target.TargetGone | Deadline.Timeout
     >,
     extra: {
@@ -2539,9 +2570,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       // waited on at the top of `attempts` once any input permit has been released
       let navigatingFrame: Target.NavigableId | undefined
       /** A round's answer: ready, with its point in the page's viewport, or not yet. */
-      const settle = (answer: Runtime.Answer | { readonly _tag: "Restart" }) =>
+      const settle = (answer: Runtime.Answer | { readonly _tag: "Restart" } | Runtime.Navigating) =>
         Effect.gen({ self: this }, function*() {
-          if ("_tag" in answer) return Option.none<Ready>()
+          if ("_tag" in answer) {
+            if (answer._tag === "Navigating") navigatingFrame = answer.frame
+            return Option.none<Ready>()
+          }
           const response = answer.response
           switch (response._tag) {
             case "Strict":
@@ -2764,20 +2798,33 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             )
             if ("_tag" in answer) {
               record.markNotSent()
+              if (answer._tag === "Navigating") navigatingFrame = answer.frame
               return "again" as const
             }
             const disarm = this.disarm(answer.routed.document, guardId, id)
+            const sourceFrameOf = (routed: Runtime.Routed): Target.NavigableId =>
+              routed.hops.at(-1)?.frame ?? owner.page.id
+            const disarmBeforeRetry = (sourceFrame: Target.NavigableId): Effect.Effect<void> => {
+              if (Option.isNone(verdict)) return Effect.ignore(disarm)
+              return Effect.gen({ self: this }, function*() {
+                const removal = yield* disarm.pipe(
+                  Operation.detached,
+                  Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true })
+                )
+                if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, sourceFrame) !== undefined) {
+                  return
+                }
+                yield* Effect.raceFirst(
+                  Fiber.join(removal).pipe(Effect.asVoid),
+                  Runtime.navigationPending(owner.page, sourceFrame).pipe(Effect.asVoid)
+                )
+              })
+            }
             const again = yield* settle(answer).pipe(
               // A guard the round armed comes off when the point outside its frame wasn't ready
               Effect.tap((ready) =>
                 Option.isNone(ready) && apply && answer.response._tag === "Ready"
-                  ? Option.isSome(verdict) && navigatingFrame !== undefined
-                    ? disarm.pipe(
-                      Operation.detached,
-                      Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true }),
-                      Effect.asVoid
-                    )
-                    : Effect.ignore(disarm)
+                  ? disarmBeforeRetry(sourceFrameOf(answer.routed))
                   : Effect.void
               )
             )
@@ -2808,6 +2855,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             const done = yield* perform(again.value.response, {
               send: send(again.value),
               disarm,
+              disarmNavigating: disarmBeforeRetry(sourceFrameOf(again.value.routed)),
               disarmSent: this.disarmSent(
                 answer.routed.document,
                 guardId,
@@ -2831,6 +2879,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 )
             }, record)
             if (done === "done") return { done: again.value.response }
+            if ("navigating" in done) {
+              record.markNotSent()
+              input.stopped()
+              navigatingFrame = done.navigating
+              return "again" as const
+            }
             // The guard stopped the gesture before the page saw it: nothing happened, so check again
             record.markNotSent()
             input.stopped()
