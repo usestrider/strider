@@ -33,12 +33,16 @@ import {
   frameOf,
   type PageEntry,
   pageOf,
+  type PendingDrag,
   type PointerTarget,
   realmOf,
   rendererGone,
   type State,
   type TargetEntry
 } from "./state.ts"
+
+const isLivePending = (pending: PendingDrag | undefined): pending is PendingDrag =>
+  pending !== undefined && !pending.dead && !pending.source.ended && !rendererGone(pending.source)
 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers.on(Input.dragIntercepted, (params, { state, target }) => {
@@ -53,7 +57,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           return
         }
         state.pendingDrag.delete(pageId)
-        if (pending.dead || pending.source.ended || rendererGone(pending.source)) return
+        if (!isLivePending(pending)) return
       }
       state.drags.set(pageId, {
         data: params.data,
@@ -214,14 +218,18 @@ type DragStartOutcome =
 
 /**
  * Drops an intercepted drag whose source crashed or ended during identification, or arms `pendingDrag` to drop a
- * late `Input.dragIntercepted` that has not arrived yet.
+ * late `Input.dragIntercepted` that has not arrived yet, without displacing a live drag or live `pendingDrag` from
+ * another source.
  */
 const dropOrphanedDrag = (state: State, page: PageEntry, source: TargetEntry) => {
   const current = state.drags.get(page.id)
   if (current !== undefined) {
     if (current.source === undefined || current.source === source) state.drags.delete(page.id)
   } else if (!page.ended) {
-    state.pendingDrag.set(page.id, { source, dead: true })
+    const existing = state.pendingDrag.get(page.id)
+    if (!isLivePending(existing) || existing.source === source) {
+      state.pendingDrag.set(page.id, { source, dead: true })
+    }
   }
 }
 
@@ -754,8 +762,9 @@ export const dispatchInput = Effect.fnUntraced(
           yield* leaveSessions(state, page, captured.target, modifierBits(event.modifiers))
           const arrived = state.drags.get(page.id)
           if (arrived !== undefined) {
-            if (!sent.target.ended && !rendererGone(sent.target)) {
-              yield* dragEvents(state, page, arrived, event, sent)
+            const target = holder !== undefined ? yield* aim(event.x, event.y) : sent
+            if (state.drags.get(page.id) === arrived && !target.target.ended && !rendererGone(target.target)) {
+              yield* dragEvents(state, page, arrived, event, target)
             }
             break
           }
@@ -769,9 +778,7 @@ export const dispatchInput = Effect.fnUntraced(
             priorPending.holding = undefined
             if (consume && heldAnnouncements.length > 0 && state.pendingDrag.get(page.id) === priorPending) {
               state.pendingDrag.delete(page.id)
-              if (
-                !priorPending.dead && !priorPending.source.ended && !rendererGone(priorPending.source) && !page.ended
-              ) {
+              if (isLivePending(priorPending) && !page.ended) {
                 const latest = heldAnnouncements.at(-1)!
                 latest.source = priorPending.source
                 state.drags.set(page.id, latest)
@@ -786,7 +793,8 @@ export const dispatchInput = Effect.fnUntraced(
               mouseCommand(event, captured).pipe(
                 onCaptured,
                 Effect.tapError((error) =>
-                  error.reason._tag === "SessionEnded" || captured.target.ended || rendererGone(captured.target)
+                  (error.reason._tag === "SessionEnded" || captured.target.ended || rendererGone(captured.target)) &&
+                    (!isLivePending(priorPending) || captured.target === priorPending.source)
                     ? Effect.sync(() => {
                       settleHeld(false)
                       dropOrphanedDrag(state, page, captured.target)
@@ -860,9 +868,13 @@ export const dispatchInput = Effect.fnUntraced(
             }
             break
           }
-          const crashedTarget = started.find((outcome) => outcome._tag === "Crashed")?.target ??
+          const crashedTarget = (priorPending !== undefined &&
+              started.some((outcome) => outcome._tag === "Crashed" && outcome.target === priorPending.source)
+            ? priorPending.source
+            : undefined) ??
+            started.find((outcome) => outcome._tag === "Crashed")?.target ??
             (captured.target.ended || rendererGone(captured.target) ? captured.target : undefined)
-          if (crashedTarget !== undefined) {
+          if (crashedTarget !== undefined && (!isLivePending(priorPending) || crashedTarget === priorPending.source)) {
             settleHeld(false)
             dropOrphanedDrag(state, page, crashedTarget)
             break

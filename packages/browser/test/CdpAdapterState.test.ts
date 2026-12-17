@@ -3086,8 +3086,7 @@ describe("CDP crash session cleanup", () => {
                 if (outcome === "bothCrashed" && childAEvalCount === 2) {
                   return Effect.fail(
                     new Protocol.ProtocolError({
-                      reason: new Protocol.SessionEnded({ why: "crashed" }),
-                      command: "Runtime.evaluate"
+                      reason: new Protocol.SessionEnded({ why: "crashed" })
                     })
                   )
                 }
@@ -3119,8 +3118,7 @@ describe("CDP crash session cleanup", () => {
               if (command.method === "Runtime.evaluate") {
                 return Effect.fail(
                   new Protocol.ProtocolError({
-                    reason: new Protocol.SessionEnded({ why: "crashed" }),
-                    command: "Runtime.evaluate"
+                    reason: new Protocol.SessionEnded({ why: "crashed" })
                   })
                 )
               }
