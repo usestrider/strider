@@ -1542,11 +1542,14 @@ written, in exactly those launches.
 ## Chromium's startup window is a launch option, off by default
 
 `Chromium.LaunchOptions` has `startupWindow`, `false` by default. Without it, a launch passes
-`--no-startup-window` and starts with no page; callers open one with `newPage`. With `true`, the launch keeps
-Chromium's first tab in the default context, listed in `defaultContext.pages` at launch, and the default context's
-session cookies last while that window is open. `true` with `--no-startup-window` in `args` is refused with
-`InvalidInput` before the browser starts. The `strider` command launches with the window, so `strider tabs` and
-the `tabs` tool still list the first tab. Firefox and stock WebKit keep their first tab.
+`--no-startup-window` and starts with no page; callers open one with `newPage`, and a page among `args` (or custom
+profile `args`) is refused with `InvalidInput` before the browser starts. With `true`, the launch keeps Chromium's
+first tab in the default context—at `about:blank`, or at a page among `args` in place of `about:blank`—listed in
+`defaultContext.pages` at launch, and the default context's session cookies last while that window is open. `true`
+with `--no-startup-window` (or `-no-startup-window`) in `args` or a custom launch profile's `args` is refused with
+`InvalidInput` before the browser starts. The `strider` command
+launches with the window, so `strider tabs` and the `tabs` tool still list the first tab. Firefox and stock WebKit
+keep their first tab.
 
 Measured on CI (`benchmarks.yml`, Chromium 155.0.8059.79 against Playwright 1.64.1, 40 pairs per case), the window
 cost about 125 ms of launch plus first page: without it, launch took 0.641× and first page 0.743× as long, and
@@ -2494,7 +2497,9 @@ decoded body, it is collected only for a subscription that asks ([Pay for what y
 it fails with `BodyUnavailable` rather than hanging, so a body the browser dropped reads as an error. Unlike one, no
 deadline bounds it, since a body that never ends is what it is for. On Chromium, chunks come from a buffer in the
 renderer that keeping bodies past a navigation turns off, so a streamed collection doesn't keep them past one, and a
-page where another collection does reads its streamed bodies whole at their end. Rejected: a late
+page where another collection does reads its streamed bodies whole at their end. None of this applies to a response a
+route fulfilled: its body is the bytes the route sent, kept with its hop and read as one chunk whatever the browser
+kept. Rejected: a late
 `NetworkResponse.body(target, response)` read of any delivered response, which would need every body kept without a
 subscription asking for it.
 

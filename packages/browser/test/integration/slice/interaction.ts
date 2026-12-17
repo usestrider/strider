@@ -3707,6 +3707,84 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      // An input that wasn't focused takes the keys at the start of its value, whatever selection it kept from
+      // before or a browser makes as it gains focus.
+      it.effect(
+        "press and pressSequentially type at the start of an input that wasn't focused",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="kept" value="hello"><input id="keptSequence" value="hello"><input id="fresh" value="hello"><input id="freshSequence" value="hello"><input id="redirected" value="hello"><button id="away">away</button><script>for (const id of ["kept", "keptSequence", "redirected"]) { const input = document.getElementById(id); input.focus(); input.setSelectionRange(2, 4) } const away = document.getElementById("away"); away.focus(); document.getElementById("redirected").addEventListener("focus", () => away.focus())</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#kept").press("w")
+              // An input already focused keeps its caret, so the next key follows the last
+              yield* page.locator("#kept").press("x")
+              yield* page.locator("#keptSequence").pressSequentially("world")
+              yield* page.locator("#fresh").press("w")
+              yield* page.locator("#freshSequence").pressSequentially("world")
+              // When a focus handler moves focus elsewhere, press fails before touching the input's selection
+              const redirected = yield* page.locator("#redirected").press("w").pipe(Effect.flip)
+              assert(isFocusMiss(redirected), String(redirected))
+              assert.deepStrictEqual({
+                kept: yield* page.locator("#kept").readValue,
+                keptSequence: yield* page.locator("#keptSequence").readValue,
+                fresh: yield* page.locator("#fresh").readValue,
+                freshSequence: yield* page.locator("#freshSequence").readValue,
+                redirected: yield* page.evaluateInMainWorld(() => {
+                  const input = document.getElementById("redirected") as HTMLInputElement
+                  return { value: input.value, start: input.selectionStart, end: input.selectionEnd }
+                })
+              }, {
+                kept: "wxhello",
+                keptSequence: "worldhello",
+                fresh: "whello",
+                freshSequence: "worldhello",
+                redirected: { value: "hello", start: 2, end: 4 }
+              })
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("press and pressSequentially preserve an unfocused number input's value", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<input id="single" type="number" value="2"><input id="sequence" type="number" value="2">`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#single").press("1")
+            yield* page.locator("#sequence").pressSequentially("13")
+            assert.deepStrictEqual({
+              single: yield* page.locator("#single").readValue,
+              sequence: yield* page.locator("#sequence").readValue
+            }, { single: "12", sequence: "132" })
+          }))
+        }), timeout)
+
+      it.effect("press preserves a document selection when focusing a checkbox", () =>
+        Effect.gen(function*() {
+          // Stock WebKit clears a prior document selection natively when focus() activates a checkbox in a focused
+          // window; selecting inside the focus listener keeps a selection in place when the typing caret fallback runs.
+          const { url } = yield* fixture(() =>
+            `<p id="text">selected paragraph</p><input id="check" type="checkbox"><script>const selectText = () => { const range = document.createRange(); range.selectNodeContents(document.getElementById("text")); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range) }; selectText(); document.getElementById("check").addEventListener("focus", selectText)</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#check").press("Space")
+            assert.isTrue(yield* page.locator("#check").isChecked)
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => getSelection()?.toString()),
+              "selected paragraph"
+            )
+          }))
+        }), timeout)
+
       // JavaScript callers bypass the string type, including inside Redacted.
       for (
         const [label, value] of [

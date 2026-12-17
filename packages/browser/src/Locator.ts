@@ -2159,6 +2159,11 @@ export interface Locator extends ReadonlyLocator {
    * above it, where the frame that leads to the element may have the focus. To send keys to whichever element has the
    * focus, use `page.keyboard`.
    *
+   * An `<input>` that wasn't focused gets its caret at the start of its value first, so the key goes there rather
+   * than over a selection it kept or one the browser makes on focus; a focused input, a textarea, and editable content
+   * keep their caret and selection. On Firefox, an input whose type has no selection API, such as `number` or
+   * `email`, keeps its caret where it last was.
+   *
    * **Example** (Submitting a search with Enter)
    *
    * ```ts import.meta.vitest
@@ -2191,6 +2196,11 @@ export interface Locator extends ReadonlyLocator {
    * the root element (`<html>`) when it has the focus. For an element in a frame, the same holds in each document
    * above it, where the frame that leads to the element may have the focus. To send keys to whichever element has the
    * focus, use `page.keyboard`.
+   *
+   * An `<input>` that wasn't focused gets its caret at the start of its value first, so the text goes there rather
+   * than over a selection it kept or one the browser makes on focus; a focused input, a textarea, and editable content
+   * keep their caret and selection. On Firefox, an input whose type has no selection API, such as `number` or
+   * `email`, keeps its caret where it last was.
    *
    * **Example** (Typing into an autocomplete)
    *
