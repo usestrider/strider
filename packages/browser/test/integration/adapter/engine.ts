@@ -3428,10 +3428,14 @@ export const engine = (backend: Backend) =>
             const { send } = yield* open(
               backend,
               `<style>select, select::picker(select) { appearance: base-select }</style>
-<select><div><option>Nested</option></div></select>`
+<select><div><option>Nested</option></div><optgroup style="visibility:hidden"><option style="visibility:visible">Revealed</option></optgroup></select>`
             )
             assert.strictEqual(
               count(yield* send({ op: "count", steps: [role("option", text("Nested", true))] })),
+              1
+            )
+            assert.strictEqual(
+              count(yield* send({ op: "count", steps: [role("option", text("Revealed", true))] })),
               1
             )
             const snapshot = yield* send({
@@ -3443,7 +3447,10 @@ export const engine = (backend: Backend) =>
             assert(snapshot._tag === "Snapshot")
             assert.deepStrictEqual(
               snapshot.root.children.map((child) => [child.role, child.name]),
-              [[{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "Nested" }]]
+              [
+                [{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "Nested" }],
+                [{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "Revealed" }]
+              ]
             )
           }), timeout)
 
@@ -3466,9 +3473,13 @@ export const engine = (backend: Backend) =>
 
         it.effect("matches role tokens ASCII case-insensitively", () =>
           Effect.gen(function*() {
-            const { send } = yield* open(backend, `<div role="Button">Mixed</div><div role="LINK x">Upper</div>`)
+            const { send } = yield* open(
+              backend,
+              `<div role="Button">Mixed</div><div role="LINK x">Upper</div><div data-t role="Generic" aria-label="No name">Text</div>`
+            )
             assert.strictEqual(count(yield* send({ op: "count", steps: [role("button", text("Mixed", true))] })), 1)
             assert.strictEqual(count(yield* send({ op: "count", steps: [role("link", text("Upper", true))] })), 1)
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [""])
           }), timeout)
 
         it.effect("names and describes from references set as elements", () =>
