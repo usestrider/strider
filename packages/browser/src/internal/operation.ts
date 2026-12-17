@@ -114,7 +114,7 @@ export const answered = <A, E, R>(record: Record, call: Effect.Effect<A, E, R>) 
         const reason = exit.cause.reasons.length === 1 ? exit.cause.reasons[0] : undefined
         const error = reason !== undefined && Cause.isFailReason(reason) ? reason.error : undefined
         finish(
-          // An input write that failed before writing any input sent nothing
+          // An operation that failed before reaching the page sent nothing
           error instanceof AdapterError && error.unsent === true
             ? { _tag: "NotSent" }
             : error instanceof AdapterError && error.reason._tag === "Protocol" &&
