@@ -404,7 +404,8 @@ export type ScreenshotOptions = ScreenshotFormat & {
  * `animations: "disabled"` gives a capture that doesn't depend on when it was taken.
  *
  * Each locator in `mask` hides every element it matches, in its own frame, behind a box of `maskColor` over the
- * element's border box, in every area a capture takes: the viewport, the full page, or an element, except in a
+ * element's border box (or for an element with `display: contents`, over the bounds of what it renders), in every area
+ * a capture takes: the viewport, the full page, or an element, except in a
  * frame from another site on Chromium (see Gotchas). A locator that
  * matches nothing hides nothing and isn't an error. A `maskColor` that isn't a CSS color fails the capture with
  * `InvalidInput` before any box is drawn.

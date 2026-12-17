@@ -869,6 +869,9 @@ export interface ReadonlyLocator
    *
    * **Details**
    *
+   * An element with `display: contents` has no box of its own: its box is the bounds of what it renders, its
+   * children's boxes and its text's lines, and `None` when it renders nothing.
+   *
    * Reads immediately without scrolling, focusing, or waiting for visibility. Hidden and transparent elements
    * retain their boxes, including zero-size boxes. The browser's own axis-aligned rect is composed through
    * child frames, including borders and padding; scrolling can make coordinates negative. Target transforms,
@@ -1199,7 +1202,8 @@ export interface ReadonlyLocator
  * move the point rather than the element: a point outside the visible part of the viewport or of an ancestor whose
  * scrolling moves it is scrolled to the centre of that part, even when the element is partly in view, and a covered
  * point is aligned at the edges and centre in turn. Disabling `receivesPointer` preserves the scrolling for clipping;
- * disabling `inViewport` prevents both. Explicit positions remain padding-box offsets.
+ * disabling `inViewport` prevents both. Explicit positions remain padding-box offsets, or for an element with
+ * `display: contents`, offsets from the top left of the bounds of what it renders.
  *
  * Each action documents which checks it runs. An override is recorded in the action's span. `stable` waits for
  * the element's box to stay the same for 2 animation frames, or as many as `{ frames }` says, and a timeout says
@@ -1216,14 +1220,17 @@ export interface ReadonlyLocator
  * not make an action wait for a fade-in.
  *
  * The action's `visible` check requires CSS visibility, content visibility, and a nonempty box. An element with
- * `display: contents` has no box, so it needs a visible child element or visible text instead. Pointer actions
- * also check that the point receives input. Non-pointer actions do not hit-test: `fill` and `clear` check enabled,
+ * `display: contents` has no box, so it needs a visible child element or visible text instead, and its action
+ * point, its scrolling, and its viewport checks use what it renders. Pointer actions also check that the point receives input. Non-pointer actions do not hit-test: `fill` and `clear` check enabled,
  * editable, and not inert; `focus`, `press`, and `pressSequentially` check not inert; `blur` has no checks by default; `selectOption` checks enabled;
  * `selectText` checks only visibility; `scrollIntoView` checks stability, and waits for the element to have a layout box,
  * or a `display: contents` element for content it shows to have one.
  * `setInputFiles` runs no readiness checks.
  *
  * **Gotchas**
+ *
+ * Text directly in a `display: contents` element may not be scrolled into reach inside a container that is skewed
+ * and scrolls on one axis only, so an action on such an element can wait until its deadline.
  *
  * On Chromium, pointer input into a cross-site frame goes to that frame without the browser hit-testing the pages
  * around it, so `receivesPointer` is what stops it at an element of a parent page drawn over the frame. With
@@ -1337,7 +1344,8 @@ export interface DispatchEventOptions {
  */
 export interface PointerOptions extends ActionOptions {
   /**
-   * Where to point, from the top left of the element's padding box.
+   * Where to point, from the top left of the element's padding box, or for an element with `display: contents`,
+   * which has no box, from the top left of the bounds of what it renders.
    * With `inViewport` enabled, the point itself is scrolled into view, in the page and in each scrolling ancestor,
    * so a point far inside an element larger than the viewport is reached. A point already in view, with the element
    * painted there, scrolls nothing. Otherwise each ancestor with more content than fits is tried by scrolling it,
@@ -1447,7 +1455,8 @@ export interface ClickOptions extends DblclickOptions {
  */
 export interface DragOptions extends PointerOptions {
   /**
-   * Where to drop, from the top left of the target's padding box.
+   * Where to drop, from the top left of the target's padding box, or for a target with `display: contents`, from
+   * the top left of the bounds of what it renders.
    * The target is checked without `receivesPointer`: its default is the first geometric fragment centre,
    * even when covered. It follows the same viewport/frame clipping and rounding rules as `position`.
    *
@@ -1529,7 +1538,8 @@ export interface DropPayload {
  */
 export interface DropOptions extends ActionOptions {
   /**
-   * Where to drop, from the top left of the element's padding box. The drop's events go to the element at that
+   * Where to drop, from the top left of the element's padding box, or for an element with `display: contents`,
+   * from the top left of the bounds of what it renders. The drop's events go to the element at that
    * point when it is inside the target, and to the target otherwise.
    *
    * @default the centre of the element's bounding box
@@ -2039,12 +2049,13 @@ export interface Locator extends ReadonlyLocator {
    *
    * An element with `visibility: hidden` or no height is scrolled to. One with no layout box, such as one under
    * `display: none`, makes the action wait for it to get one, whatever its `checks`, and time out with "The element
-   * isn't visible".
+   * isn't visible". A `display: contents` element has no box of its own, waits for content it shows to have one,
+   * and scrolls to what it renders.
    *
    * **Gotchas**
    *
-   * A `display: contents` element has no box of its own. When content it shows has one, the action succeeds but
-   * doesn't scroll to that content.
+   * Text directly in a `display: contents` element may not be scrolled into reach inside a container that is skewed
+   * and scrolls on one axis only.
    *
    * **Example** (Scrolling to the footer)
    *
