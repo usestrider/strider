@@ -22,6 +22,8 @@ const emulatedDevices = [
     },
     'capabilities': ['touch', 'mobile'],
     'user-agent': 'Mozilla/5.0 (Linux; Android 14) Chrome/%s Mobile Safari/537.36',
+    'user-agent-metadata':
+        {'platform': 'Android', 'platformVersion': '14', 'architecture': '', 'model': 'Phone', 'mobile': true},
     'type': 'phone',
   },
   {
@@ -91,6 +93,13 @@ describe("Devices", () => {
     assert.strictEqual(list[0]!.userAgent, "Mozilla/5.0 (Linux; Android 14) Chrome/155.0.0.0 Mobile Safari/537.36")
     assert.strictEqual(list[2]!.userAgent, "Mozilla/5.0 (iPad)")
     assert.isFalse("userAgent" in list[4]!)
+  })
+
+  it("keeps a device's client hints in each orientation, and leaves them out where it has none", () => {
+    const hints = { platform: "Android", platformVersion: "14", architecture: "", model: "Phone", mobile: true }
+    assert.deepStrictEqual(list[0]!.clientHints, hints)
+    assert.deepStrictEqual(list[1]!.clientHints, hints)
+    assert.isFalse("clientHints" in list[2]!)
   })
 
   it("reads a localized title from UIStrings, and keeps touch only where the device has it", () => {

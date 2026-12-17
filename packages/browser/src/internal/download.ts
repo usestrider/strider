@@ -56,7 +56,7 @@ export const make = (runtime: Runtime.Runtime, entry: Model.DownloadEntry): Down
   /** Waits for the download to end, under the deadline in force: where it was written, once completed. */
   const completed = Effect.fnUntraced(function*(operation: string) {
     const record = yield* Operation.record
-    record.observe((yield* entry.state.get).status)
+    record.observeValue((yield* entry.state.get).status)
     const terminal = yield* entry.state.changes.pipe(
       Stream.map((state) => state.status),
       Stream.filter((status) => status._tag !== "InProgress"),
@@ -177,7 +177,12 @@ export const make = (runtime: Runtime.Runtime, entry: Model.DownloadEntry): Down
         yield* lock.withPermits(1)(Effect.suspend(() =>
           deleted
             ? Effect.fail(deletedFailure("Download.saveAs"))
-            : fs.copyFile(path, to).pipe(Effect.catch((error) => unreadable("Download.saveAs", error.message)))
+            : Option.match(runtime.path, {
+              // Without the program's Path, the parent can't be read by the host's rules, so none is created
+              onNone: () => fs.copyFile(path, to),
+              onSome: (paths) =>
+                Effect.andThen(fs.makeDirectory(paths.dirname(to), { recursive: true }), fs.copyFile(path, to))
+            }).pipe(Effect.catch((error) => unreadable("Download.saveAs", error.message)))
         ))
       }).pipe(
         Operation.named("Download.saveAs", { attributes: { "browser.download.id": entry.id, "browser.path": to } })
