@@ -27,7 +27,7 @@ import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as BrowserWorker from "../BrowserWorker.ts"
 import * as Deadline from "../Deadline.ts"
-import type * as Diagnostics from "../Diagnostics.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import type * as Download from "../Download.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import type * as NetworkConnection from "../NetworkConnection.ts"
@@ -42,6 +42,7 @@ import type * as Clock from "./clock.ts"
 import * as Engine from "./engine.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import * as Spans from "./spans.ts"
 
 /** The utility world the engine runs in. */
 export const utilityWorld: Adapter.World = { _tag: "Isolated", name: "__strider_utility__" }
@@ -123,7 +124,12 @@ export type SendFailure =
    * The deadline passed; `hint` says why when the page never had a document to send to, and `error` is the
    * operation's `Timeout` when a wait outside the page ran out.
    */
-  | { readonly _tag: "Deadline"; readonly hint?: string | undefined; readonly error?: Deadline.Timeout | undefined }
+  | {
+    readonly _tag: "Deadline"
+    readonly hint?: string | undefined
+    readonly error?: Deadline.Timeout | undefined
+    readonly pendingNavigation?: true | undefined
+  }
 
 /** The reason for an operation on a page whose open dialog nothing will decide. */
 export const promptBlocking = (prompt: Model.UndecidedPrompt, dispatched: boolean): Reason.PromptBlocking =>
@@ -155,6 +161,133 @@ const gone = (target: Target.Description, reason: Target.CloseReason, id: Diagno
   _tag: "Gone",
   error: new Target.TargetGone({ target, reason, diagnostics: Operation.diagnostics(id) })
 })
+
+/**
+ * The latest cross-document navigation currently under way in `frame` or any of its ancestors up to `page` (always
+ * including `page`), or `undefined` when none is pending. A child frame's navigation does not block its parent or
+ * sibling frames; an ancestor's or the main frame's blocks every descendant frame.
+ */
+export const pendingNavigation = (
+  state: Model.PageState,
+  page: Target.NavigableId,
+  frame: Target.NavigableId
+): Model.PendingNavigation | undefined => {
+  if (state.navigating.length === 0) return undefined
+  if (frame === page) return state.navigating.findLast((each) => each.frame === page)
+  const chain = new Set<Target.NavigableId>([page, frame])
+  let current = frame
+  while (current !== page) {
+    const entry = state.frames.find((each) => each.id === current)
+    if (entry === undefined || chain.has(entry.parent)) break
+    chain.add(entry.parent)
+    current = entry.parent
+  }
+  return state.navigating.findLast((each) => chain.has(each.frame))
+}
+
+/** The timeout hint naming a pending cross-document navigation, its URL redacted under `preset`. */
+export const pendingNavigationHint = (
+  page: Model.PageEntry,
+  pending: Model.PendingNavigation,
+  preset: Diagnostics.Preset
+): string => {
+  const noun = pending.frame === page.id ? "page" : "frame"
+  const shown = pending.url === "" ? "" : Spans.redactUrl(pending.url, preset)
+  return shown === ""
+    ? `Waiting for the ${noun}'s pending navigation (${pending.navigation}) to end`
+    : `Waiting for the ${noun}'s pending navigation to "${shown}" (${pending.navigation}) to end`
+}
+
+/**
+ * Succeeds with `None` as soon as a cross-document navigation is pending in `frame` or any of its ancestors.
+ * Raced against pure-read routed calls so a navigation that starts right after `awaitNavigations` returns loops
+ * cleanly back into `awaitNavigations`.
+ */
+export const navigationPending = <A = never>(
+  page: Model.PageEntry,
+  frame: Target.NavigableId
+): Effect.Effect<Option.Option<A>> =>
+  page.state.changes.pipe(
+    Stream.filter((state) => pendingNavigation(state, page.id, frame) !== undefined),
+    Stream.runHead,
+    Effect.flatMap(Option.match({
+      onNone: () => Effect.never,
+      onSome: () => Effect.succeed(Option.none<A>())
+    }))
+  )
+
+/**
+ * Waits until no cross-document navigation is pending in `frame` or any of its ancestors (including the page's main
+ * frame), within `at`. Returns immediately without allocating a stream when none is pending. Fails with
+ * `PromptBlocking` when an undecided dialog opens, `TargetGone` if the page closes, or `Deadline` naming the
+ * pending navigation when `at` passes first. If a child frame detaches while waiting, returns normally so the
+ * caller handles `Missing` or `FrameDetached`.
+ */
+export const awaitNavigations = (
+  page: Model.PageEntry,
+  frame: Target.NavigableId,
+  id: Diagnostics.OperationId,
+  at: MonotonicInstant.MonotonicInstant
+): Effect.Effect<void, SendFailure> =>
+  Effect.suspend(() => {
+    const initial = page.state.getUnsafe()
+    if (initial.navigating.length === 0) return Effect.void
+    const first = pendingNavigation(initial, page.id, frame)
+    if (first === undefined) return Effect.void
+    let latest: Model.PendingNavigation = first
+    return Effect.gen(function*() {
+      if (initial.status._tag === "Closed") {
+        return yield* Effect.fail(gone({ _tag: "Page", id: page.id }, initial.status.reason, id))
+      }
+      if (initial.status._tag === "Open" && Option.isSome(initial.status.undecided)) {
+        return yield* Effect.fail<SendFailure>({
+          _tag: "Reason",
+          reason: promptBlocking(initial.status.undecided.value, false)
+        })
+      }
+      const preset = yield* Diagnostics.CurrentPreset
+      const currentRecord = yield* Operation.current
+      const hintNow = () =>
+        pendingNavigationHint(page, pendingNavigation(page.state.getUnsafe(), page.id, frame) ?? latest, preset)
+      if ((yield* BrowserClock.left(at)) <= 0) {
+        return yield* Effect.fail<SendFailure>({ _tag: "Deadline", hint: hintNow(), pendingNavigation: true })
+      }
+      const wait = page.state.changes.pipe(
+        Stream.filter((state) => {
+          if (state.status._tag === "Closed") return true
+          if (frame !== page.id && !state.frames.some((each) => each.id === frame)) return true
+          const pending = pendingNavigation(state, page.id, frame)
+          if (pending !== undefined) {
+            latest = pending
+            return false
+          }
+          return true
+        }),
+        Stream.runHead
+      )
+      const outcome = yield* Effect.raceFirst(
+        wait.pipe(BrowserClock.until(at)),
+        promptBlocked(page)
+      ).pipe(
+        Effect.onInterrupt(() =>
+          Effect.sync(() => {
+            if (Option.isSome(currentRecord)) currentRecord.value.pendingNavigation = hintNow()
+          })
+        )
+      )
+      if (Option.isSome(currentRecord)) currentRecord.value.pendingNavigation = undefined
+      if (Option.isNone(outcome)) {
+        return yield* Effect.fail<SendFailure>({
+          _tag: "Deadline",
+          hint: hintNow(),
+          pendingNavigation: true
+        })
+      }
+      if (Option.isSome(outcome.value) && outcome.value.value.status._tag === "Closed") {
+        return yield* Effect.fail(gone({ _tag: "Page", id: page.id }, outcome.value.value.status.reason, id))
+      }
+    })
+  })
 
 /** A page's open state, waiting while it is still opening; a closed page is gone. */
 export const openState = (page: Model.PageEntry, id: Diagnostics.OperationId) =>
@@ -526,6 +659,7 @@ const frameElements: ReadonlyArray<Engine.Step> = [{ _tag: "Css", selector: "ifr
  */
 const descendants = (
   runtime: Runtime,
+  page: Model.PageEntry,
   document: Target.DocumentId,
   id: Diagnostics.OperationId,
   hops: ReadonlyArray<Hop> = []
@@ -546,10 +680,11 @@ const descendants = (
         )
       )
       if (Option.isNone(frame)) continue
+      if (pendingNavigation(page.state.getUnsafe(), page.id, frame.value) !== undefined) continue
       const child = yield* runtime.model.documentOf(frame.value)
       if (Option.isNone(child)) continue
       const path = [...hops, { document, steps, frame: frame.value, identity }]
-      found.push({ document: child.value, hops: path }, ...yield* descendants(runtime, child.value, id, path))
+      found.push({ document: child.value, hops: path }, ...yield* descendants(runtime, page, child.value, id, path))
     }
     return found
   })
@@ -562,16 +697,19 @@ type Search =
 
 /**
  * Tests `steps` in `document` and in the document of each frame under it: they go on in the one with matches, and
- * more than one is a strictness failure, whichever loaded first. A frame with no document yet is skipped. Steps that begin with a snapshot's ref go to the ref's own document, when it is one of these.
+ * more than one is a strictness failure, whichever loaded first. A frame with no document yet or a pending
+ * cross-document navigation is skipped. Steps that begin with a snapshot's ref go to the ref's own document, when
+ * it is one of these.
  */
 const search = (
   runtime: Runtime,
+  page: Model.PageEntry,
   document: Target.DocumentId,
   steps: ReadonlyArray<Engine.Step>,
   id: Diagnostics.OperationId
 ): Effect.Effect<Search, SendFailure> =>
   Effect.gen(function*() {
-    const documents = [{ document, hops: [] as ReadonlyArray<Hop> }, ...yield* descendants(runtime, document, id)]
+    const documents = [{ document, hops: [] as ReadonlyArray<Hop> }, ...yield* descendants(runtime, page, document, id)]
     const enter = (each: (typeof documents)[number]): Search => ({ _tag: "One", ...each })
     const first = steps[0]
     if (first !== undefined && first._tag === "Ref") {
@@ -613,10 +751,12 @@ type Route =
 
 const route = (
   runtime: Runtime,
+  page: Model.PageEntry,
   top: Target.DocumentId,
   frames: ReadonlyArray<ReadonlyArray<Engine.Step>>,
   scroll: boolean,
   id: Diagnostics.OperationId,
+  at: MonotonicInstant.MonotonicInstant,
   validationSteps: ReadonlyArray<Engine.Step>
 ): Effect.Effect<Option.Option<Route>, SendFailure> =>
   Effect.gen(function*() {
@@ -626,28 +766,38 @@ const route = (
     const parts = [...frames, ...(searched ? [[{ _tag: "AnyFrame" } as const, ...last]] : [])]
     for (const [index, part] of parts.entries()) {
       let steps = part
+      const currentFrame = hops.at(-1)?.frame ?? page.id
       if (part[0]?._tag === "AnyFrame") {
         steps = part.slice(1)
-        const found = yield* search(runtime, document, steps, id)
-        if (found._tag !== "One") {
+        const found = yield* Effect.raceFirst(
+          Effect.map(search(runtime, page, document, steps, id), Option.some),
+          navigationPending(page, currentFrame)
+        )
+        if (Option.isNone(found)) return Option.none()
+        if (found.value._tag !== "One") {
           const routed = { document, hops }
           return Option.some<Route>(
-            found._tag === "None" ? { _tag: "Missing", routed } : { _tag: "Answer", routed, response: found.response }
+            found.value._tag === "None"
+              ? { _tag: "Missing", routed }
+              : { _tag: "Answer", routed, response: found.value.response }
           )
         }
-        hops.push(...found.hops)
-        document = found.document
+        hops.push(...found.value.hops)
+        document = found.value.document
       }
       if (index === frames.length) break
       const stale = replaced(document, steps)
       if (Option.isSome(stale)) {
         return Option.some<Route>({ _tag: "Answer", routed: { document, hops }, response: stale.value })
       }
-      const found = yield* elementIn(runtime, document, steps, {
-        scroll,
-        identify: true,
-        ...(hops.length === 0 ? { validationSteps } : {})
-      }, id)
+      const found = yield* Effect.raceFirst(
+        elementIn(runtime, document, steps, {
+          scroll,
+          identify: true,
+          ...(hops.length === 0 ? { validationSteps } : {})
+        }, id),
+        navigationPending(page, hops.at(-1)?.frame ?? page.id)
+      )
       if (Option.isNone(found)) {
         return Option.none()
       }
@@ -668,6 +818,13 @@ const route = (
       )
       if (Option.isNone(frame)) return Option.none()
       if (Option.isNone(frame.value)) return Option.some<Route>({ _tag: "Missing", routed })
+      yield* awaitNavigations(page, frame.value.value, id, at)
+      const currentTop = page.state.getUnsafe()
+      if (
+        currentTop.status._tag !== "Open" ||
+        currentTop.status.document.id !== top ||
+        Option.isNone(runtime.model.document(document))
+      ) return Option.none()
       const next = yield* runtime.model.documentOf(frame.value.value)
       if (Option.isNone(next)) return Option.some<Route>({ _tag: "Missing", routed })
       const identity = found.value.identity
@@ -694,6 +851,7 @@ const routing = <A, E = never, R = never>(
   Effect.gen(function*() {
     const { frames, last } = split(steps)
     while (true) {
+      yield* awaitNavigations(page, page.id, id, at)
       if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<SendFailure>({ _tag: "Deadline" })
       const open = yield* openState(page, id).pipe(
         BrowserClock.until(at),
@@ -707,7 +865,7 @@ const routing = <A, E = never, R = never>(
           onSome: Effect.succeed
         }))
       )
-      const routed = yield* route(runtime, open.document.id, frames, scroll, id, steps)
+      const routed = yield* route(runtime, page, open.document.id, frames, scroll, id, at, steps)
       if (Option.isNone(routed)) continue
       const answered = yield* answer(routed.value, last)
       if (Option.isSome(answered)) return answered.value
@@ -906,7 +1064,12 @@ export const sendRouted = (
               )
           )
         )
-        return yield* owned.pipe(
+        const targetFrame = routed.hops.at(-1)?.frame ?? page.id
+        const interruptOnNavigation = !(request.op === "act" && request.apply)
+        const settled = interruptOnNavigation
+          ? Effect.raceFirst(owned, navigationPending(page, targetFrame))
+          : owned
+        return yield* settled.pipe(
           Effect.flatMap(Option.match({
             onNone: () => Effect.succeedNone,
             onSome: (value) =>
@@ -1039,10 +1202,12 @@ export const sendCooperative = <E, R>(
           const top = yield* openState(page, id)
           const again = yield* route(
             runtime,
+            page,
             top.document.id,
             split(request.steps ?? []).frames,
             request.op === "act",
             id,
+            at,
             request.steps ?? []
           )
           if (
@@ -1116,7 +1281,12 @@ export const sendCooperative = <E, R>(
           }
           return Option.none()
         })
-        return yield* drive.pipe(
+        const targetFrame = destination.hops.at(-1)?.frame ?? page.id
+        const interruptOnNavigation = !(request.op === "act" && request.apply)
+        const driven = interruptOnNavigation
+          ? Effect.raceFirst(drive, navigationPending(page, targetFrame))
+          : drive
+        return yield* driven.pipe(
           BrowserClock.until(at),
           Effect.flatMap((answer) =>
             Option.isNone(answer) || answer.value === "Expired"
@@ -1337,7 +1507,11 @@ export const element = (
       if (Option.isSome(stale)) {
         return Effect.succeedSome({ _tag: "Response", response: stale.value, routed: route.routed })
       }
-      return elementIn(runtime, route.routed.document, last, null, id).pipe(
+      const targetFrame = route.routed.hops.at(-1)?.frame ?? page.id
+      return Effect.raceFirst(
+        elementIn(runtime, route.routed.document, last, null, id),
+        navigationPending<Element>(page, targetFrame)
+      ).pipe(
         Effect.flatMap(Option.match({
           onNone: () => Effect.succeedNone,
           onSome: (found) =>
@@ -1396,13 +1570,17 @@ export const elements = (
           }
           const stale = replaced(routed.document, last)
           if (Option.isSome(stale)) return Option.some({ _tag: "Response" as const, response: stale.value, routed })
-          const result = yield* callInDocument(
-            runtime,
-            routed.document,
-            Engine.element,
-            JSON.stringify({ steps: last, all: true }),
-            id,
-            true
+          const targetFrame = routed.hops.at(-1)?.frame ?? page.id
+          const result = yield* Effect.raceFirst(
+            callInDocument(
+              runtime,
+              routed.document,
+              Engine.element,
+              JSON.stringify({ steps: last, all: true }),
+              id,
+              true
+            ),
+            navigationPending(page, targetFrame)
           )
           if (Option.isNone(result)) return Option.none()
           const value = result.value

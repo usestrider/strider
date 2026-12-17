@@ -939,7 +939,7 @@ export const make = Effect.fnUntraced(function*(options: {
               navigatingPages.set(fact.navigation, page.value)
               yield* update(page.value.state, (state) => ({
                 ...state,
-                navigating: [...state.navigating, { navigation: fact.navigation, frame: fact.navigable }]
+                navigating: [...state.navigating, { navigation: fact.navigation, frame: fact.navigable, url: fact.url }]
               }))
             }
           }

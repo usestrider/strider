@@ -423,6 +423,13 @@ export interface FrameEntry {
   readonly name: Option.Option<string>
 }
 
+/** A cross-document navigation currently under way in a frame. */
+export interface PendingNavigation {
+  readonly navigation: PageNavigation.Id
+  readonly frame: Target.NavigableId
+  readonly url: Url.Url
+}
+
 /** Everything about a page that changes: what the browser says of it, and the caller's settings for it. */
 export interface PageState {
   /** Active dialog details, independent of the bounded event history. */
@@ -436,7 +443,7 @@ export interface PageState {
    * The navigations to a new document under way in the page's frames, its main frame's included, from their start
    * to their end. A browser may answer nothing evaluated in a frame's document until such a navigation commits.
    */
-  readonly navigating: ReadonlyArray<{ readonly navigation: PageNavigation.Id; readonly frame: Target.NavigableId }>
+  readonly navigating: ReadonlyArray<PendingNavigation>
   /**
    * The scope that releases the page, when the library owns it (CONCEPTS.md §3): its creator's, or for a popup,
    * its opener's; a transfer moves it.

@@ -405,7 +405,7 @@ const storageFailure = (operation: string, record: Operation.Record) =>
     return record.timeout(
       record.dispatch._tag === "MayHaveBeenSent"
         ? Option.some("The page didn't answer before the deadline; a write may have happened")
-        : Option.none()
+        : Option.fromUndefinedOr(failure.hint)
     )
   }
   const reason = failure.reason

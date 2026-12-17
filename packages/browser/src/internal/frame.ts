@@ -25,7 +25,7 @@ import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as PageImpl from "./page.ts"
 import type { Readable } from "./readable.ts"
-import type * as Runtime from "./runtime.ts"
+import * as Runtime from "./runtime.ts"
 import * as Urls from "./urls.ts"
 import * as Watchable from "./watchable.ts"
 
@@ -153,6 +153,20 @@ export const make = (owner: Owner): Frame.Frame => {
   ): Effect.Effect<PageImpl.Realm, Evaluation.Failure> =>
     Effect.gen(function*() {
       while (true) {
+        yield* Runtime.awaitNavigations(entry, frame, id, at).pipe(
+          Effect.mapError((failure): Evaluation.Failure =>
+            failure._tag === "Gone"
+              ? {
+                _tag: "Gone",
+                error: new Target.TargetGone({
+                  target,
+                  reason: failure.error.reason,
+                  diagnostics: failure.error.diagnostics
+                })
+              }
+              : Evaluation.fromSend(failure)
+          )
+        )
         if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<Evaluation.Failure>({ _tag: "Deadline" })
         const current = yield* state.changes.pipe(
           Stream.filter((each) =>
@@ -170,11 +184,14 @@ export const make = (owner: Owner): Frame.Frame => {
             Effect.flatMap((error) => Effect.fail<Evaluation.Failure>({ _tag: "Gone", error }))
           )
         }
-        const found = yield* Evaluation.documentRealm(runtime, document.value, world, id).pipe(
-          Effect.map(Option.some),
-          Effect.catch((failure) =>
-            failure._tag === "Gone" ? Effect.succeed(Option.none<Target.RealmId>()) : Effect.fail(failure)
-          )
+        const found = yield* Effect.raceFirst(
+          Evaluation.documentRealm(runtime, document.value, world, id).pipe(
+            Effect.map(Option.some),
+            Effect.catch((failure) =>
+              failure._tag === "Gone" ? Effect.succeed(Option.none<Target.RealmId>()) : Effect.fail(failure)
+            )
+          ),
+          Runtime.navigationPending(entry, frame)
         )
         if (Option.isSome(found)) return { realm: found.value, document }
       }

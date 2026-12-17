@@ -396,7 +396,7 @@ export const evaluateIn = <E, B, R>(
           ? record.timeout(Option.some(
             record.dispatch._tag === "MayHaveBeenSent"
               ? `The ${target.noun} didn't answer before the deadline; the function may still be running`
-              : `The ${target.noun} had no document to evaluate in before the deadline`
+              : failure.hint ?? `The ${target.noun} had no document to evaluate in before the deadline`
           ))
           : target.error(operation, failure.reason, id)
       ),
@@ -728,7 +728,10 @@ export const make = (owner: PageOwner): Page.Page => {
           failure._tag === "Timeout" ? failure : failure._tag === "Gone" ? failure.error : failure._tag === "Deadline"
             ? record.timeout(
               Option.some(
-                "The document did not finish replacement and readiness before the deadline; scripts and requests may still be running"
+                record.dispatch._tag === "MayHaveBeenSent"
+                  ? "The document did not finish replacement and readiness before the deadline; scripts and requests may still be running"
+                  : failure.hint ??
+                    "The document did not finish replacement and readiness before the deadline; scripts and requests may still be running"
               )
             )
             : pageError("Page.setContent", failure.reason, record.id)
