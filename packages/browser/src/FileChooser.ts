@@ -408,6 +408,26 @@ const FileChooserErrorTypeId = "~@usestrider/browser/FileChooser/FileChooserErro
 /**
  * Error when a selection doesn't fit the chooser or the input that opened it can't be read.
  *
+ * **Example** (Canceling when a selection doesn't fit the chooser)
+ *
+ * ```ts import.meta.vitest
+ * import { FileChooser, FileInput, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const attachFiles = Effect.fn("attachFiles")(
+ *   function*(page: Page.Page, files: ReadonlyArray<FileInput.FileInput>) {
+ *     yield* FileChooser.handle(
+ *       page,
+ *       (chooser) =>
+ *         FileChooser.choose(files)(chooser).pipe(
+ *           Effect.catchReason("FileChooserError", "InvalidInput", () => chooser.cancel)
+ *         )
+ *     )
+ *     yield* page.getByRole("button", { name: "Attach" }).click()
+ *   }
+ * )
+ * ```
+ *
  * @stability unstable
  * @category errors
  * @since 0.1.0
