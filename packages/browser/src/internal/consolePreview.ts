@@ -313,35 +313,22 @@ const isStackWithAt = (tail: string, abbreviated: boolean, afterRepeat: boolean)
 }
 
 /**
- * Fallback: removes trailing V8 frames from `description` by scanning backwards with `lastIndexOf` in one linear pass
- * and constant auxiliary state.
+ * Fallback: removes contiguous trailing V8 frames from `description` by scanning backwards with `lastIndexOf` in one
+ * linear pass and constant auxiliary state, stopping at the first non-frame chunk.
  */
 const stripTrailingFrames = (description: string, abbreviated: boolean): string => {
   const len = description.length
-  if (abbreviated && description.endsWith("…")) {
-    let cut = len
-    let end = len
-    while (end >= SEP.length) {
-      const pos = description.lastIndexOf(SEP, end - SEP.length)
-      if (pos === -1) break
-      const raw = description.slice(pos + SEP.length, end)
-      if (end === len) {
-        if (isSingleFrame(stripCutPrefix(raw)) || (raw.length > 1 && raw.indexOf("\n") === -1)) {
-          cut = pos
-        }
-      } else if (isSingleFrame(raw)) {
-        cut = pos
-      }
-      end = pos
-    }
-    return cut === len ? description : description.slice(0, cut)
-  }
+  const truncated = abbreviated && description.endsWith("…")
   let cut = len
   let end = len
   while (end >= SEP.length) {
     const pos = description.lastIndexOf(SEP, end - SEP.length)
     if (pos === -1) break
-    if (!isSingleFrame(description.slice(pos + SEP.length, end))) break
+    const raw = description.slice(pos + SEP.length, end)
+    const isFrame = truncated && end === len
+      ? isSingleFrame(stripCutPrefix(raw)) || (raw.length > 1 && raw.indexOf("\n") === -1)
+      : isSingleFrame(raw)
+    if (!isFrame) break
     cut = pos
     end = pos
   }
