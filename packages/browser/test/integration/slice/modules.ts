@@ -928,6 +928,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           // Error reads as an Error whose message is the value
           const throws: ReadonlyArray<readonly [string, string, string]> = [
             [`const e = new Error("x"); e.name = "AbortError"; throw e`, "AbortError", "x"],
+            [`throw new TypeError()`, "TypeError", ""],
             [`throw new DOMException("bad", "AbortError")`, "AbortError", "bad"],
             [`const e = new Error("unnamed"); e.name = ""; throw e`, ...emptyErrorNameReads[name]],
             [`const e = new Error("hyphenated"); e.name = "my-name"; throw e`, "my-name", "hyphenated"],
