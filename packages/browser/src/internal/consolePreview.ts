@@ -104,59 +104,85 @@ const parenthesized = String.raw`(?:${withinFrame} )?${parenthesizedLocation}`
 const bare = String.raw`(?:${evalLocation}|${urlLocation}|${wasmLocation}|<anonymous>|native)`
 const frame = String.raw`\n {4}at (?:${parenthesized}|${bare})`
 
-/** A frame's line V8 cut short when it abbreviated a description with `…`, or the next frame's shortened prefix. */
+/**
+ * A frame's line V8 cut short when it abbreviated a description with `…`: single-line before any complete frame or
+ * repeated message (so a multiline message cut on a non-`    at ` line stays intact), single- or multiline after a
+ * repeated message, any trailing `    at …` segment once a complete frame or repeated message has matched, or the next
+ * frame's shortened prefix.
+ */
 const cutFrame = String.raw`\n {4}at [^\n]+…`
+const cutAfterFrame = String.raw`\n {4}at [\s\S]*…`
+const cutFirstAfterRepeat = String.raw`\n {4}at ${withinFrame}…`
 const cutFramePrefix = String.raw`(?:|\n(?: {0,4}| {4}a| {4}at| {4}at ))…`
 
 /** Frames at the end of a description, and a description's tail that is frames alone, whole or abbreviated. */
 const frames = new RegExp(String.raw`(?:${frame})+$`)
-const abbreviatedFrames = new RegExp(String.raw`(?:(?:${frame})+(?:${cutFramePrefix}|${cutFrame})?|${cutFrame})$`)
+const abbreviatedFrames = new RegExp(
+  String.raw`(?:(?:${frame})+(?:${cutFramePrefix}|${cutAfterFrame})?|${cutFrame})$`
+)
 const onlyFrames = new RegExp(String.raw`^(?:${frame})*$`)
 const onlyAbbreviatedFrames = new RegExp(
-  String.raw`^(?:(?:${frame})+(?:${cutFramePrefix}|${cutFrame})?|${cutFrame})$`
+  String.raw`^(?:(?:${frame})+(?:${cutFramePrefix}|${cutAfterFrame})?|${cutFrame})$`
 )
-const onlyAfterRepeat = new RegExp(String.raw`^(?:${frame})*(?:${cutFramePrefix}|${cutFrame})?$`)
+const onlyAfterRepeat = new RegExp(
+  String.raw`^(?:(?:${frame})+(?:${cutFramePrefix}|${cutAfterFrame})?|${cutFramePrefix}|${cutFirstAfterRepeat})?$`
+)
+const onlyCutAfterFrame = new RegExp(String.raw`^${cutAfterFrame}$`)
 
 const singleFrame = new RegExp(String.raw`^(?:${parenthesized}|${bare})$`)
 const parenthesizedEnd = new RegExp(String.raw`^${parenthesized}$`)
-const evalWithAt = new RegExp(
-  String
-    .raw`^(?:(?:[\s\S]* )?\(eval at [\s\S]+, (?:${urlLocation}|<anonymous>)\)|eval at [\s\S]+, (?:${urlLocation}|<anonymous>))$`
-)
+const evalEndParen = new RegExp(String.raw`, (?:${urlLocation}|<anonymous>)\)$`)
+const evalEndBare = new RegExp(String.raw`, (?:${urlLocation}|<anonymous>)$`)
 const trailingCutPrefix = new RegExp(String.raw`${cutFramePrefix}$`)
 
-/** Whether a tail consists solely of V8 stack frames when a method or `eval at …` name itself contains `\n    at `. */
+/**
+ * Whether a tail consists solely of V8 stack frames when a method or `eval at …` name itself contains `\n    at `,
+ * scanned in a single linear pass with constant state. Once a complete frame has matched in an abbreviated preview,
+ * any trailing `…`-terminated segment (single- or multiline) is accepted as a cut frame.
+ */
 const isStackWithAt = (tail: string, abbreviated: boolean): boolean => {
   if (tail === "") return true
   if (abbreviated && tail === "…") return true
   if (!tail.startsWith("\n    at ")) return false
   const chunks = tail.slice("\n    at ".length).split("\n    at ")
-  let pending = ""
+  let pending: "none" | "name" | "evalParen" | "evalBare" = "none"
   let completed = 0
   for (let i = 0; i < chunks.length; i++) {
     const last = i === chunks.length - 1
     const raw = chunks[i]!
-    if (abbreviated && last && pending === "" && (completed > 0 && raw === "…" || /^[^\n]+…$/.test(raw))) {
-      return true
+    if (abbreviated && last) {
+      if (completed > 0 && raw.endsWith("…")) return true
+      if (pending === "none" && /^[^\n]+…$/.test(raw)) return true
     }
     const chunk = abbreviated && last ? raw.replace(trailingCutPrefix, "") : raw
-    if (pending === "") {
+    if (pending === "none") {
       if (singleFrame.test(chunk)) {
         completed++
         continue
       }
-      pending = raw
-    } else {
-      const candidate = `${pending}\n    at ${chunk}`
-      if (parenthesizedEnd.test(chunk) || evalWithAt.test(candidate)) {
-        pending = ""
+      pending = raw.startsWith("(eval at ") || raw.includes(" (eval at ")
+        ? "evalParen"
+        : raw.startsWith("eval at ")
+        ? "evalBare"
+        : "name"
+    } else if (pending === "name") {
+      if (parenthesizedEnd.test(chunk)) {
+        pending = "none"
         completed++
-      } else {
-        pending = `${pending}\n    at ${raw}`
+      } else if (raw.startsWith("(eval at ") || raw.includes(" (eval at ")) {
+        pending = "evalParen"
       }
+    } else if (pending === "evalParen") {
+      if (evalEndParen.test(chunk)) {
+        pending = "none"
+        completed++
+      }
+    } else if (evalEndBare.test(chunk)) {
+      pending = "none"
+      completed++
     }
   }
-  return pending === "" && completed > 0
+  return pending === "none" && completed > 0
 }
 
 /**
@@ -165,9 +191,10 @@ const isStackWithAt = (tail: string, abbreviated: boolean): boolean => {
  * message's lines from there on come twice, once ending the message and once starting the stack, before the frames.
  * So the message ends where what follows its first such line repeats (whole, or cut short with `…` in an abbreviated
  * preview) and only frames come after; a message whose own last lines are frames can lose them. Inside a preview, V8
- * abbreviates a description to 100 characters with `…`, which can cut a frame's line, the next frame's prefix, or the
- * repeated message suffix short. Pass 1 matches frames without `\n    at ` inside their names; if it finds no match,
- * Pass 2 falls back to `isStackWithAt` for frames whose method or `eval at …` name contains `\n    at `.
+ * abbreviates a description to 100 characters with `…`, which can cut a frame's line (including a multiline caller
+ * name once a complete frame or repeated message has matched), the next frame's prefix, or the repeated message suffix
+ * short. Pass 1 matches frames without `\n    at ` inside their names; if it finds no match, Pass 2 falls back to
+ * `isStackWithAt` for frames whose method or `eval at …` name contains `\n    at `.
  */
 const v8Message = (description: string, abbreviated: boolean): string => {
   const start = description.indexOf("\n    at ")
@@ -179,12 +206,20 @@ const v8Message = (description: string, abbreviated: boolean): string => {
   const repeats: Array<number> = []
   for (let repeat = tail.indexOf("\n    at ", 1); repeat !== -1; repeat = tail.indexOf("\n    at ", repeat + 1)) {
     repeats.push(repeat)
+  }
+  for (let i = repeats.length - 1; i >= 0; i--) {
+    const repeat = repeats[i]!
     const lines = tail.slice(0, repeat)
     if (tail.startsWith(lines, repeat) && isAfterRepeat.test(tail.slice(2 * repeat))) {
       return description.slice(0, start) + lines
     }
-    if (truncated && lines.startsWith(tail.slice(repeat, -1)) && !isStackWithAt(lines, false)) {
-      return description.slice(0, start) + lines
+  }
+  if (truncated) {
+    for (const repeat of repeats) {
+      const lines = tail.slice(0, repeat)
+      if (lines.startsWith(tail.slice(repeat, -1)) && !isStackWithAt(lines, false)) {
+        return description.slice(0, start) + lines
+      }
     }
   }
   for (let i = repeats.length - 1; i >= 0; i--) {
@@ -192,7 +227,8 @@ const v8Message = (description: string, abbreviated: boolean): string => {
     const lines = tail.slice(0, repeat)
     if (
       tail.startsWith(lines, repeat) && !isStackWithAt(lines, false) &&
-      isStackWithAt(tail.slice(2 * repeat), abbreviated)
+      (isStackWithAt(tail.slice(2 * repeat), abbreviated) ||
+        (truncated && onlyCutAfterFrame.test(tail.slice(2 * repeat))))
     ) {
       return description.slice(0, start) + lines
     }
