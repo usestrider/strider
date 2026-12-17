@@ -31,12 +31,17 @@ const topLevel = new Set(["global code", "module code", "eval code"])
 
 /**
  * WebKit's frames as the wire's frames, with JavaScriptCore's name for a script's top level, `global code` (or a
- * module's or an `eval`'s), read as no name, as the other engines send it.
+ * module's or an `eval`'s), read as no name, as the other engines send it, and its `"undefined"` URL placeholder for
+ * an unnamed script's throwing frame read as no URL.
  */
 export const wireFrames = <Frame extends Kit.WireFrame>(
   frames: ReadonlyArray<Frame> | undefined
 ): ReadonlyArray<Frame> | undefined =>
-  frames?.map((frame) => topLevel.has(frame.functionName) ? { ...frame, functionName: "" } : frame)
+  frames?.map((frame) => {
+    const functionName = topLevel.has(frame.functionName) ? "" : frame.functionName
+    const url = frame.url === "undefined" ? "" : frame.url
+    return functionName === frame.functionName && url === frame.url ? frame : { ...frame, functionName, url }
+  })
 
 /** WebKit's frames, innermost first; its lines and columns are 1-based. */
 const stackFrames = (frames: ReadonlyArray<Kit.WireFrame> | undefined) => Kit.stackFrames(wireFrames(frames), 1)
@@ -137,7 +142,8 @@ const uncaught = (
   const text = rejection ? message.text.slice("Unhandled Promise Rejection: ".length) : message.text
   const colon = text.indexOf(": ")
   const realm = worker?.realm ?? mainRealmOf(target)
-  const stackTrace = stackFrames(message.stackTrace?.callFrames)
+  const frames = wireFrames(message.stackTrace?.callFrames)
+  const stackTrace = Kit.stackFrames(frames, 1)
   state.buffer.emit({
     _tag: "UncaughtException",
     realm: Option.fromUndefinedOr(realm?.id),
@@ -148,7 +154,7 @@ const uncaught = (
       // WebKit sends the exception's text and frames but not the thrown value, so nothing tells an Error from another
       // value, such as a string: the stack is written from the frames, under the text WebKit reports, which is the
       // value as a string
-      stack: stackTrace.length > 0 ? Option.some(Kit.formatStack("", text, stackTrace)) : Option.none(),
+      stack: stackTrace.length > 0 ? Option.some(Kit.v8Stack(text, Kit.v8Frames(frames, 1))) : Option.none(),
       stackTrace,
       location: stackTrace.length > 0 ? Kit.topLocation(stackTrace) : messageLocation(message),
       origin: worker?.realm !== undefined

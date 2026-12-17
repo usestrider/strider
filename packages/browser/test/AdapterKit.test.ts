@@ -779,25 +779,46 @@ describe("carried header changes", () => {
   })
 })
 
-describe("formatStack", () => {
-  // A frame as a wire sends it, 1-based; a script with no URL sends ""
-  const frame = (functionName: string, url: string, lineNumber: number, columnNumber: number) =>
-    Kit.stackFrames([{ functionName, url, lineNumber, columnNumber }], 1)[0]!
-
-  it("writes a stack as V8 does, with an unnamed frame's place alone", () => {
+describe("v8Frames and v8Stack", () => {
+  it("writes a stack as V8 does for named and unnamed frames from 0-based and 1-based wires", () => {
+    const zeroBased = Kit.v8Frames([
+      { functionName: "b", url: "https://a.test/s.js", lineNumber: 5, columnNumber: 8 },
+      { functionName: "", url: "https://a.test/s.js", lineNumber: 0, columnNumber: 0 }
+    ], 0)
+    const oneBased = Kit.v8Frames([
+      { functionName: "b", url: "https://a.test/s.js", lineNumber: 6, columnNumber: 9 },
+      { functionName: "", url: "https://a.test/s.js", lineNumber: 1, columnNumber: 1 }
+    ], 1)
+    assert.deepStrictEqual(zeroBased, oneBased)
     assert.strictEqual(
-      Kit.formatStack("TypeError", "bad", [
-        frame("b", "https://a.test/s.js", 6, 9),
-        frame("", "https://a.test/s.js", 1, 1)
-      ]),
+      Kit.v8Stack("TypeError: bad", zeroBased),
       "TypeError: bad\n    at b (https://a.test/s.js:6:9)\n    at https://a.test/s.js:1:1"
     )
   })
 
-  it("writes <anonymous> for a script with no URL, and the name alone for an empty message", () => {
+  it("keeps relative sourceURL names, writes <anonymous> for empty URLs, and handles positionless native frames", () => {
+    const frames = Kit.v8Frames([
+      { functionName: "a", url: "myscript.js", lineNumber: 3, columnNumber: 9 },
+      { functionName: "", url: "myscript.js", lineNumber: 1, columnNumber: 1 },
+      { functionName: "eval", url: "[native code]", lineNumber: 0, columnNumber: 0 },
+      { functionName: "", url: "[wasm code]", lineNumber: 0, columnNumber: 0 },
+      { functionName: "nativeHelper", url: "", lineNumber: 0, columnNumber: 0 },
+      { functionName: "f", url: "", lineNumber: 2, columnNumber: 3 },
+      { functionName: "", url: "", lineNumber: 4, columnNumber: 5 }
+    ], 1)
     assert.strictEqual(
-      Kit.formatStack("Error", "", [frame("f", "", 1, 2), frame("", "", 3, 4)]),
-      "Error\n    at f (<anonymous>:1:2)\n    at <anonymous>:3:4"
+      Kit.v8Stack("Error", frames),
+      [
+        "Error",
+        "    at a (myscript.js:3:9)",
+        "    at myscript.js:1:1",
+        "    at eval",
+        "    at <anonymous>",
+        "    at nativeHelper",
+        "    at f (<anonymous>:2:3)",
+        "    at <anonymous>:4:5"
+      ].join("\n")
     )
+    assert.deepStrictEqual(Kit.v8Frames(undefined, 0), [])
   })
 })

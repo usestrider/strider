@@ -427,15 +427,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           kind: details.text.startsWith("Uncaught (in promise)") ? "unhandledRejection" : "thrown",
           name: primitive ? "Error" : exception?.className ?? (colon > 0 ? first.slice(0, colon) : "Error"),
           message: colon > 0 ? first.slice(colon + 2) : first,
-          // V8's own stack where it sent the exception object. A script from another origin with no CORS has its
-          // exception sent without one, so nothing tells an Error from another thrown value: the stack is written
-          // from its frames, as V8 writes it, under the text V8 reports, which is the value as a string
+          // V8's own stack where it sent the exception object. A script from another origin with no CORS, or a timer
+          // started by evaluated code, has its exception sent without one, so nothing tells an Error from another
+          // thrown value: the stack is written from its frames, as V8 writes it, under the text V8 reports, which is
+          // the value as a string
           stack: primitive
             ? Option.none()
             : exception !== undefined
             ? rest.length > 0 ? Option.some(description) : Option.none()
             : stackTrace.length > 0
-            ? Option.some(Kit.formatStack("", first, stackTrace))
+            ? Option.some(Kit.v8Stack(first, Kit.v8Frames(details.stackTrace?.callFrames, 0)))
             : Option.none(),
           stackTrace,
           location,

@@ -809,25 +809,6 @@ export const stackFrames = (
     scriptId: frame.scriptId === undefined || frame.scriptId === "" ? Option.none() : Option.some(frame.scriptId)
   }))
 
-/**
- * An error's stack as V8 writes one, from its name, message and frames, innermost first: the header `Name: message`
- * (the name alone where the message is empty), then a line for each frame, `    at fn (url:line:column)` for a named
- * one and `    at url:line:column` for an unnamed one, such as a script's top level, with `<anonymous>` for the URL of
- * a script that has none.
- */
-export const formatStack = (
-  name: string,
-  message: string,
-  frames: ReadonlyArray<ConsoleMessage.StackFrame>
-): string =>
-  [
-    name === "" ? message : message === "" ? name : `${name}: ${message}`,
-    ...frames.map((frame) => {
-      const place = `${Option.getOrElse(frame.url, () => "<anonymous>")}:${frame.line}:${frame.column}`
-      return frame.functionName === "" ? `    at ${place}` : `    at ${frame.functionName} (${place})`
-    })
-  ].join("\n")
-
 /** A frame of a stack to write as V8 does: one with no line or column, as stock WebKit gives some, writes none. */
 export interface V8Frame {
   readonly functionName: string
@@ -836,6 +817,30 @@ export interface V8Frame {
   readonly line?: number | undefined
   readonly column?: number | undefined
 }
+
+/**
+ * A wire's stack frames as `V8Frame`s, innermost first, with 1-based lines and columns: CDP's and BiDi's are 0-based
+ * (`base` 0), WebKit's 1-based. Non-empty URLs stay as sent so a relative `sourceURL` name (such as `myscript.js`) is
+ * preserved even where `stackFrames` leaves `url` empty; native or positionless frames (such as WebKit's
+ * `[native code]` at `0:0`) omit `line` and `column` so `v8Stack` writes only their name.
+ */
+export const v8Frames = (
+  frames: ReadonlyArray<WireFrame> | undefined,
+  base: 0 | 1
+): Array<V8Frame> =>
+  (frames ?? []).map((frame) => {
+    const line = frame.lineNumber + 1 - base
+    const column = frame.columnNumber + 1 - base
+    if (frame.url === "[native code]" || frame.url === "[wasm code]" || (line <= 0 && column <= 0)) {
+      return { functionName: frame.functionName, url: Option.none() }
+    }
+    return {
+      functionName: frame.functionName,
+      url: frame.url === "" ? Option.none() : Option.some(frame.url),
+      line,
+      column
+    }
+  })
 
 /**
  * A stack as V8 writes `error.stack`: the error's `header` (`Error: boom`), then a line a frame, innermost first:

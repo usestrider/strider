@@ -433,7 +433,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // BiDi's frames name no script. Firefox names code run by `eval` or `Function` by the script that ran it
       // (`https://example.com/ line 1 > eval`), which is not the code's own URL, and an evaluation's code by the
       // page's address
-      const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames.map(ownUrl), 0)
+      const wireFrames = params.stackTrace?.callFrames.map(ownUrl)
+      const stackTrace = Kit.stackFrames(wireFrames, 0)
       const location = Kit.topLocation(stackTrace)
       const origin: L1Target.EventOrigin = navigable !== undefined
         ? { _tag: "Page", page: navigable.page.id }
@@ -501,7 +502,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             // A thrown value that isn't an Error has no stack in the page
             stack: primitive || stackTrace.length === 0
               ? Option.none()
-              : Option.some(Kit.formatStack(name, message, stackTrace)),
+              : Option.some(
+                Kit.v8Stack(message === "" ? name : `${name}: ${message}`, Kit.v8Frames(wireFrames, 0))
+              ),
             stackTrace,
             location,
             origin,
