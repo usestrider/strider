@@ -260,7 +260,27 @@ export const AxTree: Capability<AxTreeReader> = make("AxTree")
  * navigation or a detach can still intervene before start; the read does not guarantee that the page stays active.
  * Chromium shares the stream with other screencasts and video recordings. Each frame is acknowledged after
  * all consumers take it or release their scopes. Close the scope when you stop reading, so other consumers
- * can continue. Joining an idle active stream first receives its latest image.
+ * can continue. Joining an idle active stream first receives its latest image. On Chromium earlier than 160,
+ * starting a screencast before the page's first paint, or navigating while one is running, can suppress
+ * Chromium's passive refresh frames for the rest of that stream. Because Chromium discards the first frame
+ * at a new size while reconfiguring capture, no resized image arrives unless a later repaint supplies a new
+ * frame, while passive refreshes remain blocked. Wait for the page to paint before starting the screencast,
+ * or trigger a repaint after resizing, on Chromium earlier than 160.
+ *
+ * **Example** (Capturing frames during an action)
+ *
+ * ```ts import.meta.vitest
+ * import { Capability, Page } from "@usestrider/browser"
+ * import { Effect, Stream } from "effect"
+ *
+ * const captureFrames = Effect.fn("captureFrames")(function*(page: Page.Page) {
+ *   const screencast = yield* page.capability(Capability.Screencast)
+ *   return yield* screencast.frames.pipe(
+ *     Stream.interruptWhen(page.getByRole("button", { name: "Start" }).click()),
+ *     Stream.runCollect
+ *   )
+ * }, Effect.scoped)
+ * ```
  *
  * @stability unstable
  * @category constants
@@ -305,7 +325,11 @@ export const Screencast: Capability<ScreencastControl> = make("Screencast")
  * same way when the context has no downloads directory. A `size` that isn't positive integers, an `fps` that isn't
  * finite and positive, a relative `path`, a `path` in a directory that doesn't exist or that names a directory,
  * and with `overwrite: false` an existing file, fail with `InvalidInput` before recording starts. Firefox fails
- * a fractional `fps` with `Unsupported`.
+ * a fractional `fps` with `Unsupported`. On Chromium earlier than 160, starting a recording or an underlying
+ * screencast before the page's first paint, or navigating while one is running, can suppress Chromium's passive
+ * refresh frames for the rest of that stream. Because Chromium discards the first frame at a new size while
+ * reconfiguring capture, no resized image is recorded unless a later repaint supplies a new frame, while
+ * passive refreshes remain blocked.
  *
  * **Example** (Recording a checkout)
  *
