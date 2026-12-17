@@ -7777,6 +7777,76 @@ describe("CDP response body chunks", () => {
 })
 
 describe("CDP shared worker script patterns", () => {
+  it.effect("releases the page's auth pause record when a shared worker finishes loading its script", () =>
+    Effect.gen(function*() {
+      const continued = yield* Deferred.make<void>()
+      const wire = {
+        ...session,
+        send: (command: { method: string }) =>
+          command.method === "Fetch.continueRequest"
+            ? Deferred.succeed(continued, undefined).pipe(Effect.as({}))
+            : Effect.succeed({})
+      } as unknown as ProtocolClient.Session
+      const { state, page, target } = yield* withPage(wire)
+      Object.assign(target, { page })
+      state.targets.set(wire, target)
+      state.registry.add({ _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/routed`],
+        phases: ["request", "auth"]
+      }, state.ids.registration())
+      yield* Declare.carryIntercepts(state, target)
+      const worker: State.TargetEntry = {
+        ...target,
+        page: undefined,
+        kind: "shared_worker",
+        targetId: "W1",
+        session: { ...session, key: "worker" as Protocol.SessionKey },
+        interceptsWritten: yield* Deferred.make<void>()
+      }
+      state.targetsById.set(worker.targetId, worker)
+      state.targets.set(worker.session, worker)
+      state.workerContexts.set(worker, page.context)
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const url = `${origin}/worker.js`
+      const start = sent(url)
+      const pageEvent = { state, target, received: 0 }
+      handlers.apply("Network.requestWillBeSent", {
+        ...start,
+        requestId: worker.targetId,
+        loaderId: "",
+        documentURL: url,
+        type: "Script"
+      }, pageEvent)
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "F1",
+        networkId: worker.targetId,
+        frameId: "T1",
+        resourceType: "Other",
+        request: start.request
+      }, pageEvent)
+      yield* Deferred.succeed(worker.interceptsWritten!, undefined)
+      yield* state.buffer.flush
+      yield* Deferred.await(continued)
+
+      // Chromium reports the script's response and completion on the shared worker's session, under the same Network id.
+      const workerEvent = { state, target: worker, received: 0 }
+      handlers.apply("Network.responseReceived", {
+        ...landed,
+        requestId: worker.targetId,
+        loaderId: "",
+        type: "Script",
+        frameId: undefined,
+        response: { ...landed.response, url }
+      }, workerEvent)
+      handlers.apply("Network.loadingFinished", {
+        requestId: worker.targetId,
+        timestamp: 2,
+        encodedDataLength: 20
+      }, workerEvent)
+      assert.isFalse(target.unroutedAuthPauses?.has("F1") ?? false)
+    }).pipe(Effect.scoped))
+
   for (const phase of ["request", "auth"] as const) {
     it.effect(`does not add an Other pattern when the ${phase} pattern already pauses every request`, () =>
       Effect.gen(function*() {
