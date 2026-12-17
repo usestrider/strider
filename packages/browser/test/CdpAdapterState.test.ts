@@ -4520,7 +4520,10 @@ describe("CDP credential interception hold", () => {
         send: (command: { method: string; params: unknown }) => {
           calls.push({ method: command.method, params: command.params })
           if (command.method === "Fetch.enable" && ++writes === 1) {
-            return Deferred.succeed(firstSent, undefined).pipe(Effect.andThen(Deferred.await(firstReply)), Effect.as({}))
+            return Deferred.succeed(firstSent, undefined).pipe(
+              Effect.andThen(Deferred.await(firstReply)),
+              Effect.as({})
+            )
           }
           return Effect.succeed({})
         }

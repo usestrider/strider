@@ -2533,7 +2533,8 @@ export const declarations = (
           yield* route.remove
           yield* page.route(
             `${origin}/narrow`,
-            () => Route.provideCredentials({ username: "strider", password: Redacted.make("secret") }),
+            () =>
+              Route.provideCredentials({ username: "strider", password: Redacted.make("secret") }),
             { phase: "auth" }
           )
           const narrow = yield* page.goto(`${origin}/narrow`, { waitUntil: "load" }).pipe(Deadline.within("5 seconds"))
