@@ -965,6 +965,7 @@ export const start = Effect.fnUntraced(function*(
       yield* recorder.flush
       const { files: bodies, log } = HarImpl.logOf(
         recorder.entries,
+        recorder.loads,
         recorder.clock,
         {
           detail: "full",
