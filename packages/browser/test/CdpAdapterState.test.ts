@@ -1356,6 +1356,182 @@ describe("CDP crash session cleanup", () => {
         }).pipe(Effect.scoped)
       )
   )
+
+  it.effect(
+    "clears input capture and pointer state on iframe crash so reload does not route stale input back to the iframe",
+    () =>
+      Effect.gen(function*() {
+        const parentSent: Array<string> = []
+        const childSent: Array<string> = []
+        const mainSession = {
+          ...session,
+          key: "main",
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            Effect.sync(() => {
+              parentSent.push(command.method)
+              if (command.method === "DOM.getNodeForLocation") return { backendNodeId: 1 }
+              if (command.method === "DOM.describeNode") return { node: { frameId: "T1" } }
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const childSession = {
+          ...session,
+          key: "child",
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            Effect.sync(() => {
+              childSent.push(command.method)
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const fixture = yield* withPage(mainSession)
+        const state: State.State = {
+          ...fixture.state,
+          control: { ...control, sync: () => {} }
+        }
+        const { page, target: parent } = fixture
+        Object.assign(parent, { page })
+        state.targets.set(mainSession, parent)
+        state.targetsById.set("T1", parent)
+        const mainFrame = state.frames.get("T1")!
+        const frame = Tree.addFrame(state, "child", mainFrame, parent)
+        const child: State.TargetEntry = {
+          ...parent,
+          kind: "iframe",
+          targetId: "child",
+          session: childSession,
+          frame,
+          page,
+          configured: true
+        }
+        frame.owner = child
+        state.targets.set(childSession, child)
+        state.targetsById.set("child", child)
+
+        state.pressedOn.set(page.id, { target: child, x: 10, y: 10 })
+        state.touchCapture.set(page.id, { target: child, x: 10, y: 10 })
+        state.pointerOn.set(page.id, child)
+        state.pressedIn.set(page.id, [mainFrame, frame])
+
+        const handlers = Targets.register(Kit.handlers<State.Event>())
+        handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 1 })
+        assert.isFalse(state.pressedOn.has(page.id))
+        assert.isFalse(state.touchCapture.has(page.id))
+        assert.isFalse(state.pointerOn.has(page.id))
+        assert.deepStrictEqual(state.pressedIn.get(page.id), [mainFrame])
+
+        handlers.apply("Inspector.targetReloadedAfterCrash", {}, { state, target: child, received: 2 })
+        assert.isFalse(State.rendererGone(child))
+        yield* state.buffer.flush
+        parentSent.length = 0
+        childSent.length = 0
+
+        const modifiers = { alt: false, control: false, meta: false, shift: false }
+        yield* CdpInput.dispatchInput(state, page.id, [{
+          _tag: "Mouse",
+          type: "up",
+          x: 10,
+          y: 10,
+          button: "left",
+          buttons: 0,
+          clickCount: 1,
+          modifiers
+        }])
+        yield* CdpInput.dispatchInput(state, page.id, [
+          { _tag: "Touch", type: "move", points: [{ id: 1, x: 10, y: 10 }], modifiers },
+          { _tag: "Touch", type: "end", points: [], modifiers }
+        ])
+        yield* CdpInput.dispatchInput(state, page.id, [{
+          _tag: "Mouse",
+          type: "move",
+          x: 15,
+          y: 15,
+          button: "none",
+          buttons: 0,
+          clickCount: 0,
+          modifiers
+        }])
+        assert.deepStrictEqual(childSent, [])
+        assert.deepStrictEqual(
+          parentSent.filter((method) => method.startsWith("Input.")),
+          [
+            "Input.dispatchMouseEvent",
+            "Input.dispatchTouchEvent",
+            "Input.dispatchTouchEvent",
+            "Input.dispatchMouseEvent"
+          ]
+        )
+      }).pipe(Effect.scoped)
+  )
+
+  it.effect(
+    "restores frame.owner immediately on Inspector.targetReloadedAfterCrash before snapshot completes",
+    () =>
+      Effect.gen(function*() {
+        let syncStarted: Effect.Effect<ProtocolClient.Synced, ProtocolClient.SyncFailed> | undefined
+        const frameTreeStarted = yield* Deferred.make<void>()
+        const frameTreeReply = yield* Deferred.make<never, Protocol.ProtocolError>()
+        const childSession = {
+          ...session,
+          key: "child",
+          start: () => Effect.succeed(Effect.never),
+          sendSequenced: (command: Protocol.Command<string, unknown, unknown>) =>
+            command.method === "Page.getFrameTree"
+              ? Deferred.succeed(frameTreeStarted, undefined).pipe(Effect.andThen(Deferred.await(frameTreeReply)))
+              : Effect.succeed({ result: {}, received: 1 })
+        } as unknown as ProtocolClient.Session
+        const fixture = yield* withPage()
+        const state: State.State = {
+          ...fixture.state,
+          control: {
+            ...control,
+            sync: (_, run) => {
+              syncStarted = run
+            }
+          }
+        }
+        const { page, target: parent } = fixture
+        Object.assign(parent, { page })
+        state.targets.set(parent.session, parent)
+        state.targetsById.set("T1", parent)
+        const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, parent)
+        const child: State.TargetEntry = {
+          ...parent,
+          kind: "iframe",
+          targetId: "child",
+          session: childSession,
+          frame,
+          page,
+          configured: true
+        }
+        frame.owner = child
+        state.targets.set(childSession, child)
+        state.targetsById.set("child", child)
+
+        const handlers = Network.register(Targets.register(Kit.handlers<State.Event>()))
+        handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 1 })
+        assert.strictEqual(frame.owner, parent)
+
+        // Start a document navigation request while crashed (owned by parent) to confirm handOver on reload too.
+        handlers.apply("Network.requestWillBeSent", {
+          ...sent("https://child.test/recovered"),
+          requestId: "doc-reload",
+          loaderId: "doc-reload",
+          frameId: "child",
+          type: "Document"
+        }, { state, target: parent, received: 2 })
+        const docRequest = state.requests.get(State.requestKey(parent, "doc-reload"))
+        assert.isDefined(docRequest)
+        assert.strictEqual(docRequest!.target, parent)
+
+        handlers.apply("Inspector.targetReloadedAfterCrash", {}, { state, target: child, received: 3 })
+        assert.isDefined(syncStarted)
+        const syncing = yield* syncStarted!.pipe(Effect.forkChild)
+        yield* Deferred.await(frameTreeStarted)
+        assert.strictEqual(frame.owner, child)
+        assert.strictEqual(docRequest!.target, child)
+        yield* Fiber.interrupt(syncing)
+      }).pipe(Effect.scoped)
+  )
 })
 
 it.effect("refuses a status-only response change when the response pause has only a network error", () =>
