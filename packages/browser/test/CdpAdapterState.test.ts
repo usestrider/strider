@@ -5482,6 +5482,81 @@ describe("CDP credential interception hold", () => {
       yield* Deferred.succeed(firstReply, undefined)
       yield* Fiber.join(writing)
     }).pipe(Effect.scoped))
+
+  it.effect("drops a dedicated-worker script attempt when the worker ends after responseReceived and before loadingFinished", () =>
+    Effect.gen(function*() {
+      const calls: Array<{ method: string; params: unknown }> = []
+      const mock = {
+        ...session,
+        send: (command: { method: string; params: unknown }) =>
+          Effect.sync(() => {
+            calls.push({ method: command.method, params: command.params })
+            return {}
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page, target } = yield* withPage(mock)
+      Object.assign(target, { page })
+      const parent = target
+      const worker: State.TargetEntry = {
+        ...target,
+        page,
+        kind: "worker",
+        attachedBy: parent,
+        session: { ...mock, key: "worker" as Protocol.SessionKey }
+      }
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const scriptUrl = `${origin}/worker.js`
+      const scriptSent = {
+        ...sent(scriptUrl),
+        type: "Script",
+        loaderId: "",
+        documentURL: scriptUrl
+      }
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "F1",
+        networkId: "R1",
+        frameId: "T1",
+        resourceType: "Script",
+        request: scriptSent.request
+      }, { state, target: parent, received: 0 })
+      handlers.apply("Network.requestWillBeSent", scriptSent, { state, target: parent, received: 0 })
+      handlers.apply("Fetch.authRequired", {
+        requestId: "F1",
+        frameId: "T1",
+        resourceType: "Script",
+        request: scriptSent.request,
+        authChallenge: { source: "Server", origin, scheme: "basic", realm: "worker" }
+      }, { state, target: parent, received: 0 })
+      const obligation = [...state.obligations.values()].find((entry) =>
+        entry._tag === "PausedRequest" && entry.phase === "auth"
+      )!
+      yield* Obligations.resolve(state, obligation.id, {
+        _tag: "ProvideCredentials",
+        username: "user",
+        password: "secret",
+        once: true
+      })
+      const scope = State.credentialsScope(parent)
+      assert.strictEqual(state.credentialsAttempted.get(scope)?.get("R1"), parent)
+      calls.length = 0
+      handlers.apply("Network.responseReceived", { ...landed, requestId: "R1" }, {
+        state,
+        target: worker,
+        received: 0
+      })
+      yield* state.buffer.flush
+      assert.strictEqual(state.requests.get(State.requestKey(parent, "R1"))?.responder, worker)
+      assert.isTrue(calls.some((command) => command.method === "Fetch.disable"))
+      assert.isTrue(state.credentialsAttempted.get(scope)?.has("R1"))
+      assert.isUndefined(state.credentialsAttempted.get(scope)?.get("R1"))
+      state.targets.set(worker.session, worker)
+      Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+      assert.isFalse(page.ended)
+      assert.isFalse(
+        state.credentialsAttempted.get(scope)?.has("R1") ?? false,
+        "a worker ending before loadingFinished must clear its script request's attempt entry"
+      )
+    }))
 })
 
 describe("CDP proxy and website challenge separation", () => {
