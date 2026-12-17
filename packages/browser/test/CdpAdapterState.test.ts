@@ -1532,6 +1532,283 @@ describe("CDP crash session cleanup", () => {
         yield* Fiber.interrupt(syncing)
       }).pipe(Effect.scoped)
   )
+
+  it.effect(
+    "clears an HTML drag started in a crashed iframe so Escape dispatches a normal key event on the parent",
+    () =>
+      Effect.gen(function*() {
+        const parentSent: Array<{ readonly method: string; readonly params: unknown }> = []
+        const childSent: Array<{ readonly method: string; readonly params: unknown }> = []
+        const mainSession = {
+          ...session,
+          key: "main",
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            Effect.sync(() => {
+              parentSent.push({ method: command.method, params: command.params })
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const childSession = {
+          ...session,
+          key: "child",
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            Effect.sync(() => {
+              childSent.push({ method: command.method, params: command.params })
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const fixture = yield* withPage(mainSession)
+        const state: State.State = {
+          ...fixture.state,
+          control: { ...control, sync: () => {} }
+        }
+        const { page, target: parent } = fixture
+        Object.assign(parent, { page })
+        state.targets.set(mainSession, parent)
+        state.targetsById.set("T1", parent)
+        const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, parent)
+        const child: State.TargetEntry = {
+          ...parent,
+          kind: "iframe",
+          targetId: "child",
+          session: childSession,
+          frame,
+          page,
+          configured: true
+        }
+        frame.owner = child
+        state.targets.set(childSession, child)
+        state.targetsById.set("child", child)
+
+        state.drags.set(page.id, {
+          data: { items: [], dragOperationsMask: 1 },
+          source: child,
+          entered: true,
+          at: { target: child, x: 10, y: 10 },
+          stale: false
+        })
+
+        const handlers = Targets.register(Kit.handlers<State.Event>())
+        handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 1 })
+        assert.isFalse(state.drags.has(page.id))
+
+        handlers.apply("Inspector.targetReloadedAfterCrash", {}, { state, target: child, received: 2 })
+        yield* state.buffer.flush
+        assert.isFalse(state.drags.has(page.id))
+        parentSent.length = 0
+        childSent.length = 0
+
+        const modifiers = { alt: false, control: false, meta: false, shift: false }
+        yield* CdpInput.dispatchInput(state, page.id, [
+          { _tag: "Key", type: "down", key: "Escape", code: "Escape", text: Option.none(), modifiers, autoRepeat: false },
+          { _tag: "Key", type: "up", key: "Escape", code: "Escape", text: Option.none(), modifiers, autoRepeat: false }
+        ])
+        assert.deepStrictEqual(childSent, [])
+        assert.deepStrictEqual(
+          parentSent.map((command) => command.method),
+          ["Input.dispatchKeyEvent", "Input.dispatchKeyEvent"]
+        )
+      }).pipe(Effect.scoped)
+  )
+
+  it.effect(
+    "preserves a parent-owned HTML drag when a hovered or unrelated iframe crashes and cancels on the live parent",
+    () =>
+      Effect.gen(function*() {
+        const parentSent: Array<{ readonly method: string; readonly params: unknown }> = []
+        const childSent: Array<{ readonly method: string; readonly params: unknown }> = []
+        const otherChildSent: Array<{ readonly method: string; readonly params: unknown }> = []
+        const mainSession = {
+          ...session,
+          key: "main",
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            Effect.sync(() => {
+              parentSent.push({ method: command.method, params: command.params })
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const childSession = {
+          ...session,
+          key: "child",
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            Effect.sync(() => {
+              childSent.push({ method: command.method, params: command.params })
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const otherChildSession = {
+          ...session,
+          key: "other-child",
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            Effect.sync(() => {
+              otherChildSent.push({ method: command.method, params: command.params })
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const fixture = yield* withPage(mainSession)
+        const state: State.State = {
+          ...fixture.state,
+          control: { ...control, sync: () => {} }
+        }
+        const { page, target: parent } = fixture
+        Object.assign(parent, { page })
+        state.targets.set(mainSession, parent)
+        state.targetsById.set("T1", parent)
+        const mainFrame = state.frames.get("T1")!
+        const childFrame = Tree.addFrame(state, "child", mainFrame, parent)
+        const child: State.TargetEntry = {
+          ...parent,
+          kind: "iframe",
+          targetId: "child",
+          session: childSession,
+          frame: childFrame,
+          page,
+          configured: true
+        }
+        childFrame.owner = child
+        state.targets.set(childSession, child)
+        state.targetsById.set("child", child)
+
+        const otherFrame = Tree.addFrame(state, "other-child", mainFrame, parent)
+        const otherChild: State.TargetEntry = {
+          ...parent,
+          kind: "iframe",
+          targetId: "other-child",
+          session: otherChildSession,
+          frame: otherFrame,
+          page,
+          configured: true
+        }
+        otherFrame.owner = otherChild
+        state.targets.set(otherChildSession, otherChild)
+        state.targetsById.set("other-child", otherChild)
+
+        const handlers = Targets.register(Kit.handlers<State.Event>())
+        const modifiers = { alt: false, control: false, meta: false, shift: false }
+
+        // Parent-owned drag hovering over a child iframe that crashes
+        state.drags.set(page.id, {
+          data: { items: [], dragOperationsMask: 1 },
+          source: parent,
+          entered: true,
+          at: { target: child, x: 10, y: 10 },
+          stale: false
+        })
+        handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 1 })
+        const hovered = state.drags.get(page.id)
+        assert.isDefined(hovered)
+        assert.strictEqual(hovered!.source, parent)
+        assert.isUndefined(hovered!.at)
+        assert.isFalse(hovered!.entered)
+        parentSent.length = 0
+        childSent.length = 0
+        yield* CdpInput.dispatchInput(state, page.id, [
+          { _tag: "Key", type: "down", key: "Escape", code: "Escape", text: Option.none(), modifiers, autoRepeat: false },
+          { _tag: "Key", type: "up", key: "Escape", code: "Escape", text: Option.none(), modifiers, autoRepeat: false }
+        ])
+        assert.deepStrictEqual(childSent, [])
+        assert.deepStrictEqual(parentSent, [{
+          method: "Input.dispatchDragEvent",
+          params: { type: "dragCancel", x: -1, y: -1, data: { items: [], dragOperationsMask: 1 } }
+        }])
+        assert.isFalse(state.drags.has(page.id))
+
+        // Parent-owned drag wholly on the parent is untouched when an unrelated child iframe crashes
+        state.drags.set(page.id, {
+          data: { items: [], dragOperationsMask: 1 },
+          source: parent,
+          entered: true,
+          at: { target: parent, x: 20, y: 30 },
+          stale: false
+        })
+        handlers.apply("Inspector.targetCrashed", {}, { state, target: otherChild, received: 2 })
+        const onParent = state.drags.get(page.id)
+        assert.isDefined(onParent)
+        assert.strictEqual(onParent!.source, parent)
+        assert.isTrue(onParent!.entered)
+        assert.deepStrictEqual(onParent!.at, { target: parent, x: 20, y: 30 })
+        parentSent.length = 0
+        otherChildSent.length = 0
+        yield* CdpInput.dispatchInput(state, page.id, [
+          { _tag: "Key", type: "down", key: "Escape", code: "Escape", text: Option.none(), modifiers, autoRepeat: false },
+          { _tag: "Key", type: "up", key: "Escape", code: "Escape", text: Option.none(), modifiers, autoRepeat: false }
+        ])
+        assert.deepStrictEqual(otherChildSent, [])
+        assert.deepStrictEqual(parentSent, [
+          {
+            method: "Input.dispatchDragEvent",
+            params: { type: "dragOver", x: -1, y: -1, data: { items: [], dragOperationsMask: 1 } }
+          },
+          {
+            method: "Input.dispatchDragEvent",
+            params: { type: "dragCancel", x: 20, y: 30, data: { items: [], dragOperationsMask: 1 } }
+          }
+        ])
+      }).pipe(Effect.scoped)
+  )
+
+  it.effect("clears carried redirect-header entries for a crashed iframe without disturbing live targets", () =>
+    Effect.gen(function*() {
+      const childSent: Array<string> = []
+      const mainSession = {
+        ...session,
+        key: "main",
+        start: () => Effect.succeed(Effect.succeed({ result: {}, received: 1 }))
+      } as unknown as ProtocolClient.Session
+      const childSession = {
+        ...session,
+        key: "child",
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.sync(() => {
+            childSent.push(command.method)
+            return {}
+          }),
+        start: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.sync(() => {
+            childSent.push(command.method)
+            return Effect.succeed({ result: {}, received: 1 })
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page, target: parent } = yield* withPage(mainSession)
+      Object.assign(parent, { page })
+      state.targets.set(mainSession, parent)
+      state.targetsById.set("T1", parent)
+      const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, parent)
+      const child: State.TargetEntry = {
+        ...parent,
+        kind: "iframe",
+        targetId: "child",
+        session: childSession,
+        frame,
+        page,
+        configured: true,
+        rendererChecked: Deferred.makeUnsafe()
+      }
+      Deferred.doneUnsafe(child.rendererChecked!, Effect.void)
+      frame.owner = child
+      state.targets.set(childSession, child)
+      state.targetsById.set("child", child)
+
+      const routeScope = yield* Scope.make()
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: ["https://child.test/*"],
+        phases: ["request"]
+      }).pipe(Scope.provide(routeScope))
+      state.carried.set("child-req", { target: child, change: { set: { "x-carried": "1" }, removed: [] } })
+      state.carried.set("parent-req", { target: parent, change: { set: { "x-parent": "1" }, removed: [] } })
+      yield* Declare.carryIntercepts(state, child)
+
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 1 })
+      assert.isFalse(state.carried.has("child-req"))
+      assert.isTrue(state.carried.has("parent-req"))
+
+      yield* state.buffer.flush
+      childSent.length = 0
+      yield* Scope.close(routeScope, Exit.void)
+      assert.deepStrictEqual(childSent, ["Fetch.disable"])
+    }).pipe(Effect.scoped))
 })
 
 it.effect("refuses a status-only response change when the response pause has only a network error", () =>
