@@ -121,7 +121,8 @@ const video = Effect.fnUntraced(function*(
           new Reason.BackendFailure({
             kind: "Rejected",
             method: "FileSystem",
-            hint: `The recording stays at ${path}: it couldn't be moved to ${target}: ${error.message}`
+            hint: `The recording couldn't be moved to ${target}: ${error.message}`,
+            file: path
           }),
           Operation.idNow()
         )

@@ -13,6 +13,7 @@
  * entry (`Runtime`), so `newPage`, a context's `pages` and `Popup` hand out the same `Page`, and every event
  * module the same `Download`, `BrowserWorker` or `NetworkConnection`.
  */
+import type * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Equal from "effect/Equal"
@@ -61,10 +62,12 @@ import * as Guarded from "./guarded.ts"
 import * as Handles from "./handles.ts"
 import * as Handoff from "./handoff.ts"
 import * as InitScripts from "./initScripts.ts"
+import * as Launch from "./launch.ts"
 import * as Model from "./model.ts"
 import * as Navigation from "./navigation.ts"
 import * as Operation from "./operation.ts"
 import * as PageImpl from "./page.ts"
+import * as Paths from "./paths.ts"
 import * as Proxy from "./proxy.ts"
 import * as Routes from "./routes.ts"
 import * as Runtime from "./runtime.ts"
@@ -232,7 +235,7 @@ const makeContext = (
     cookies: Storage.cookieJar(runtime, entry.id, StorageStates.cookieRecorder(entry)),
     setStorageState: (state) =>
       StorageStates.replaceState(runtime, context, entry, state, { recovered: access.recovered }),
-    exportStorageState: StorageStates.exportState(runtime, entry.id),
+    exportStorageState: Effect.suspend(() => StorageStates.exportState(runtime, context, entry)),
     clock: Clock.make({
       runtime,
       scope: declared,
@@ -545,6 +548,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       const created = contexts.get(entry.id)
       if (created !== undefined) return created
       const grant = yield* Access.acquire("control", { _tag: "UserContext" })
+      // Its storage's history is recorded while any control of it lasts
+      yield* StorageStates.track(runtime, entry, { replaceable: false })
       const pages = new WeakMap<Model.PageEntry, Page.Page>()
       const context: UserContext.UserContext = makeContext(runtime, entry, {
         grant: Option.some(grant),
@@ -731,20 +736,24 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       const adopt = mode !== undefined && "context" in mode && mode.adopt === true
       const ownership = mode !== undefined && "context" in mode ? mode.ownership : undefined
       const committed = () => ownership === undefined || ownership.committed
+      // A context Strider creates takes the backend's focus where its options name none; one it adopts keeps its own
+      const focus = mode !== undefined && "context" in mode ? options?.focus : options?.focus ?? adapter.defaultFocus
       let handle: UserContext.UserContext | undefined
       let previous: UserContext.UserContext | undefined
       // A partition the backend can't set fails the context before it exists: nothing is applied partly
       if (options?.storageState !== undefined) {
         yield* StorageStates.refuseUnsupportedOpfs(runtime, options.storageState, id, operation)
         yield* StorageStates.refuseNamelessCookies(runtime, options.storageState, id, operation)
+        yield* StorageStates.refuseInsecureSameSiteNone(options.storageState, id, operation)
         const partitions = yield* StorageStates.unsupportedPartitions(runtime, options.storageState)
         if (partitions.length > 0) {
           return yield* Effect.fail(contextError(
             operation,
             new StorageState.Incompatible({
               partitions,
-              hint: `${runtime.backend} can't set a cookie in these partitions (cookies.partitioned, or ` +
-                `cookies.partitioned.crossSiteAncestor for one with a cross-site ancestor)`
+              hint: `${runtime.backend} can't restore these partitions (cookies.partitioned, ` +
+                `cookies.partitioned.crossSiteAncestor for a cookie with a cross-site ancestor, or ` +
+                `storageState.partitioned.crossSiteAncestor for an origin partitioned on its own site)`
             }),
             id
           ))
@@ -792,19 +801,34 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
           id
         ))
       }
-      const reportsDownloads = reports("downloads")
-      const asked = options?.downloads ?? (!adopt && reportsDownloads ? "temporary" : "none")
-      if (typeof asked === "object" && !/^(\/|[A-Za-z]:[\\/])/.test(asked.directory)) {
+      if (options?.cancelChallenges === true && !reports("network.challenges")) {
         return yield* Effect.fail(contextError(
           operation,
-          new Reason.InvalidInput({
-            input: "downloads",
-            expected: "an absolute directory, which the browser writes to",
-            hint: `${asked.directory} isn't one`
+          new Reason.Unsupported({
+            capability: "network.challenges",
+            backend: runtime.backend,
+            hint: "This backend can't pause an authentication challenge"
           }),
           id
         ))
       }
+      const reportsDownloads = reports("downloads")
+      const asked = options?.downloads ?? (!adopt && reportsDownloads ? "temporary" : "none")
+      // The browser runs in a working directory of its own, so a relative directory is resolved here, against the
+      // program's, before the browser sees it
+      const directory = typeof asked !== "object" || Paths.isAbsolute(asked.directory)
+        ? undefined
+        : Option.isSome(runtime.path)
+        ? runtime.path.value.resolve(asked.directory)
+        : yield* Effect.fail(contextError(
+          operation,
+          new Reason.InvalidInput({
+            input: "downloads",
+            expected: "an absolute directory, or a relative one with Effect's Path in the browser's layer",
+            hint: `${asked.directory} is relative, and the browser's layer was built without Effect's Path`
+          }),
+          id
+        ))
       // A temporary one is in the ledger while it exists, forgotten after it is removed
       const ledger = yield* Ledger.CurrentLedger
       let made: string | undefined
@@ -814,7 +838,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       const downloads = asked === "deny" || asked === "none"
         ? Option.none<string>()
         : typeof asked === "object"
-        ? Option.some(asked.directory)
+        ? Option.some(directory ?? asked.directory)
         : Option.isNone(runtime.fileSystem)
         ? Option.none<string>()
         : Option.some(
@@ -863,14 +887,15 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
             certificateProxy,
             acceptInsecureCerts: options?.acceptInsecureCerts ?? false,
             reclaimable,
-            focusEmulated: options?.focus === "emulated",
+            focusEmulated: focus === "emulated",
             // A viewport without a scale declares the default of 1; with no viewport, the context takes the scale of a
             // viewport for every context
             deviceScaleFactor: options?.emulation?.viewport === undefined
               ? undefined
               : options.emulation.viewport.deviceScaleFactor ?? 1,
             requestTiming: options?.requestTiming,
-            requestSizes: options?.requestSizes
+            requestSizes: options?.requestSizes,
+            downloadsDeclared: asked === "deny" || Option.isSome(downloads)
           })).pipe(
             Effect.catch(failed),
             Effect.flatMap((id) =>
@@ -892,7 +917,10 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       if (mode === undefined || !("context" in mode)) {
         model.removedWith(entry, ownerScope, () => committed() && !(reclaimable && Handoff.leavesOpen(ownerScope)))
       }
-      if (options?.storageStateTracking === true) yield* StorageStates.track(runtime, entry, options.storageState)
+      yield* StorageStates.track(runtime, entry, {
+        state: options?.storageState,
+        replaceable: options?.storageStateTracking === true
+      })
       const created = entry.id
       // Owned contexts decide dialogs no handler claims at once, and cancel file choosers no handler answers
       // (CONCEPTS.md §5)
@@ -945,8 +973,11 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
         )
       }
       // A challenge no route answers gets the server's response, never the browser's prompt, which nothing answers
-      // headless, wherever the backend can pause one (QUIRKS.md, Q95 and Q252)
-      if (!adopt && reports("network.challenges")) {
+      // headless (QUIRKS.md, Q95 and Q252). By default only where pausing challenges pauses nothing else: on
+      // Chromium it pauses every document, which keeps request interception on and slows every request
+      const fully = capabilities.some((entry) => entry.name === "network.challenges" && entry.status === "supported")
+      const cancelsChallenges = reports("network.challenges") && (options?.cancelChallenges ?? fully)
+      if (cancelsChallenges && !adopt) {
         yield* adapter.declare(scope, { _tag: "Challenges", retiring: () => retiring }).pipe(Effect.catch(failed))
       }
       if (asked === "deny") {
@@ -965,17 +996,22 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       // This setup's directory replaces an earlier setup's, as a reclaim's does; its downloads keep their own.
       // A reclaim that fails before it commits rolls its declarations back, and the earlier directory with them
       const priorDownloads = entry.downloads
+      const priorChallenges = entry.cancelsChallenges
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {
-          if (!committed()) entry.downloads = priorDownloads
+          if (committed()) return
+          entry.downloads = priorDownloads
+          entry.cancelsChallenges = priorChallenges
         })
       )
+      // An adopted context declares nothing here, but it records what its claim said, so a later claim keeps it
+      entry.cancelsChallenges = cancelsChallenges
       entry.downloads = asked !== "deny" && Option.isSome(downloads)
         ? { path: downloads.value, temporary: asked === "temporary" }
         : undefined
       // The options that are declarations, held for the context's life, before its first page
-      if (options?.emulation !== undefined || options?.focus === "emulated" || options?.bypassCSP === true) {
-        const fields = Emulation.fields(options.emulation ?? {}, !(mode !== undefined && "context" in mode))
+      if (options?.emulation !== undefined || focus === "emulated" || options?.bypassCSP === true) {
+        const fields = Emulation.fields(options?.emulation ?? {}, !(mode !== undefined && "context" in mode))
         if (!Array.isArray(fields)) {
           return yield* Effect.fail(contextError(operation, fields as Reason.InvalidInput, id))
         }
@@ -983,10 +1019,10 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
           { runtime, scope, operation, retiring: () => retiring },
           [
             ...fields,
-            ...(options.focus === "emulated"
+            ...(focus === "emulated"
               ? [{ capability: "emulation.focus", override: { _tag: "FocusEmulation", enabled: true } } as const]
               : []),
-            ...(options.bypassCSP === true
+            ...(options?.bypassCSP === true
               ? [{ capability: "bypassCSP", override: { _tag: "BypassCsp", enabled: true } } as const]
               : [])
           ],
@@ -1210,7 +1246,7 @@ export const layerLaunched = <E, R>(
   refuseDefault?: (options: UserContext.Options) => Reason.Unsupported | undefined
 ): Layer.Layer<
   Browser.Browser,
-  E | UserContext.UserContextError | Deadline.Timeout,
+  E | Browser.BrowserError | UserContext.UserContextError | Deadline.Timeout,
   Exclude<R, Scope.Scope>
 > =>
   Layer.effect(BrowserService.Browser)(Effect.gen(function*() {
@@ -1226,24 +1262,50 @@ export const layerLaunched = <E, R>(
       const unsupported = refuseProxy(proxy)
       if (unsupported !== undefined) return yield* refuse(unsupported)
     }
-    const { browser, scope } = yield* build((sink) => connect(sink, proxy))
-    if (defaultContext !== undefined) {
-      // In the browser's scope, which closes as the layer's does
-      yield* configureDefault.get(browser)!(rest).pipe(Scope.provide(scope))
-    }
-    return browser
+    // What the layer runs in, before the launch's operation and span, for the model, which outlives the launch
+    const outside = yield* Effect.context<never>()
+    // The whole launch is one operation, under the deadline in force: the process's start, its readiness, the
+    // connection, and the default context's configuration. A launch that fails closes the browser it started
+    return yield* Effect.gen(function*() {
+      const record = yield* Operation.record
+      return yield* Launch.bound(
+        record,
+        Effect.gen(function*() {
+          const { browser, scope } = yield* build((sink) => connect(sink, proxy), outside)
+          if (defaultContext !== undefined) {
+            yield* Launch.waiting("the default context's configuration")
+            // In the browser's scope, which closes as the layer's does
+            yield* configureDefault.get(browser)!(rest).pipe(
+              Scope.provide(scope),
+              Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause)))
+            )
+          }
+          return browser
+        })
+      )
+    }).pipe(Operation.named("Browser.launch"))
   }))
 
 const build = Effect.fnUntraced(function*<E, R>(
-  connect: (sink: Adapter.Sink) => Effect.Effect<Adapter.AdapterConnection, E, R>
+  connect: (sink: Adapter.Sink) => Effect.Effect<Adapter.AdapterConnection, E, R>,
+  outside?: Context.Context<never>
 ) {
   // The browser lives in a scope of its own, and the closing mark is the outer scope's last finalizer, so it runs
   // before anything the browser's scope gained, such as a context's process or a page, closes
   const outer = yield* Effect.scope
   const inner = yield* Scope.fork(outer)
-  const { sink, attach, closing } = yield* Model.make().pipe(Scope.provide(inner))
-  yield* Effect.addFinalizer(() => closing)
-  const adapter = yield* connect(sink).pipe(Scope.provide(inner))
-  const model = yield* attach(adapter).pipe(Scope.provide(inner))
-  return { browser: yield* make(model).pipe(Scope.provide(inner)), scope: inner }
+  return yield* Effect.gen(function*() {
+    // The model outlives a launch: its fold keeps the context it's made in for every step it applies and the handlers
+    // those run, so it's made in the layer's in place of the launch's, with none of its operation, deadline or span
+    const made = Model.make().pipe(Scope.provide(inner))
+    const { sink, attach, closing } =
+      yield* (outside === undefined ? made : Effect.updateContext(made, (_: Context.Context<never>) => outside))
+    yield* Effect.addFinalizer(() => closing)
+    const adapter = yield* connect(sink).pipe(Scope.provide(inner))
+    const model = yield* attach(adapter).pipe(Scope.provide(inner))
+    return { browser: yield* make(model).pipe(Scope.provide(inner)), scope: inner }
+  }).pipe(
+    // A build that fails or is interrupted, as at a launch's deadline, closes what it started, such as the browser
+    Effect.onExit((exit) => Exit.isFailure(exit) ? Scope.close(inner, exit) : Effect.void)
+  )
 })

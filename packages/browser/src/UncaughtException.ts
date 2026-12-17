@@ -12,7 +12,7 @@
  * @stability unstable
  * @since 0.1.0
  */
-import * as Effect from "effect/Effect"
+import type * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
@@ -38,7 +38,13 @@ import type * as UserContext from "./UserContext.ts"
  *   while the page shows a dialog or runs a long script.
  * - A thrown value that isn't an `Error`, such as a string, `undefined`, `null` or a plain object, reads as an
  *   `Error` whose `message` is the value as text, such as `"undefined"`.
- * - `stack` is the browser's, where it gives one.
+ * - `stack` is the error's stack in the format Chromium writes `error.stack` in, on every browser: the error's text,
+ *   such as `TypeError: message`, then a line for each frame, `    at fn (url:line:column)`, or `    at url:line:column`
+ *   for a script's top level. Chromium's is the page's own where it sends what was thrown; elsewhere, and on Chromium
+ *   for a script from another origin or a timer that evaluated code started, it is written from the browser's reported
+ *   frames (keeping a script's `sourceURL` name even when it isn't an absolute URL, where `stackTrace` has no `url`),
+ *   so its lines and columns are that browser's. A thrown value that isn't an `Error`, such as a string, has none,
+ *   except where the browser doesn't say what was thrown (Gotchas).
  * - `stackTrace` is the stack it was thrown from, the innermost frame first, and empty where the browser sent none.
  * - `location` is where it was thrown: the top frame's, or where there are no frames, as for a script that doesn't
  *   parse, the script's URL, line, and column as the browser reports them. It is `none` where the browser names no
@@ -46,19 +52,24 @@ import type * as UserContext from "./UserContext.ts"
  *
  * **Gotchas**
  *
- * - Firefox and stock WebKit send only the text the browser renders for the error, `name: message`, so `name` is
- *   what comes before its first `": "`: a name that contains `": "` is cut there, and a thrown `undefined` reads the
- *   same as a thrown string `"undefined"`. Stock WebKit renders a thrown string as itself and an error whose name is
- *   empty as its bare message, so there a name with whitespace in it is not read as one, an empty name reads as an
- *   `Error` whose `message` is the text, and a thrown string such as `"code: text"` reads as an error named `code`.
- * - Chromium sends an error's own `name` and `message`, but an inherited `name` only as the first line of its
- *   description of the error, `name: message`. That line names the error's class instead where the inherited
- *   `name` is empty, isn't a string, or is the `Error` a subclass gets: an uncaught
+ * - Firefox (WebDriver BiDi) and stock WebKit never send the value a script threw, and Chromium doesn't for a script
+ *   from another origin loaded without CORS or a timer started by code that `page.evaluate` or
+ *   `page.evaluateInMainWorld` ran, such as `setTimeout(() => { throw "oops" })`: they send only the exception's text
+ *   (`name: message`) and its frames. Because nothing there tells an `Error` from another thrown value, `name` is what
+ *   comes before the first `": "` (cutting a name that contains `": "` there), a thrown `undefined` reads the same as
+ *   a thrown string `"undefined"`, and every such exception with frames has a `stack`, written from its frames under
+ *   its text — so a thrown string such as `"oops"` reads `oops` (or `uncaught exception: oops` on Firefox) followed by
+ *   its frames. Only Chromium where it sends the exception object gives a value that isn't an `Error` no `stack`
+ *   (`exceptions.thrownValue`).
+ * - Stock WebKit renders a thrown string as itself and an error whose name is empty as its bare message, so there a
+ *   name with whitespace in it is not read as one, an empty name reads as an `Error` whose `message` is the text, and
+ *   a thrown string such as `"code: text"` reads as an error named `code`.
+ * - Where Chromium sends the exception object, it sends an error's own `name` and `message`, but an inherited `name`
+ *   only as the first line of its description of the error, `name: message`. That line names the error's class instead
+ *   where the inherited `name` is empty, isn't a string, or is the `Error` a subclass gets: an uncaught
  *   `class ValidationError extends Error {}` reads as `ValidationError` there, and as `Error` on Firefox and stock
  *   WebKit. An inherited `name` containing `": "` is cut there when the error has no own `message`, or when it also
  *   contains the start of a long message (over 100 characters).
- * - Chromium sends an error thrown by code that `evaluateInMainWorld` or `evaluate` ran, as from a timer it set,
- *   only as that description's text, so its `name` is what comes before the first `": "`.
  *
  * **Example** (Where a page's script failed to parse)
  *

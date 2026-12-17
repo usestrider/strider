@@ -21,7 +21,7 @@
  * @stability unstable
  * @since 0.1.0
  */
-import * as Effect from "effect/Effect"
+import type * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
@@ -355,9 +355,9 @@ export type Source = typeof Source.Type
  * `%f` as printf does (`1.250000`). An object reads as a preview of its value, as the browser's developer tools
  * print it: `console.log([1, 2, 3], {a: 1}, window)` reads `[1, 2, 3] {a: 1} Window`. A preview shows an object's
  * first five properties and an array's first hundred items, with `…` for the rest; inside it, a string is quoted
- * and an object reads as its class (`{b: Object}`). An `Error` reads as its browser describes it, which on Chromium
- * includes its stack, and a function, a symbol, a date, or an instance of a class can read differently from one
- * browser to another. `source` says whether the
+ * and an object reads as its class (`{b: Object}`). An `Error` reads as its name and its whole message, without its
+ * stack (`Error: boom`), except inside a preview on Firefox, where it reads as its class (`[Error]`). A function, a
+ * symbol, a date, or an instance of a class can read differently from one browser to another. `source` says whether the
  * page or the browser wrote it, and for the page, which `console` method it called.
  *
  * `stackTrace` is the stack the message was written from, the innermost frame first, and empty where the browser
@@ -373,6 +373,16 @@ export type Source = typeof Source.Type
  * compares with the test's own `Date.now()` only when that is the same machine, and a page's `Date`, which a page
  * clock can set, doesn't move it. `at` is when Strider received the message, by Strider's monotonic clock, which
  * orders it among the other events Strider reports but never reads as a date.
+ *
+ * **Gotchas**
+ *
+ * Chromium sends an `Error`'s message and stack as one text, so on Chromium a line of the message that starts with
+ * four spaces and `at ` can be lost, in two cases. A message whose own last lines are stack frames, as when it embeds
+ * another error's stack, can lose them: `console.log(new Error("failed\n    at load (app.js:1:2)"))` reads
+ * `Error: failed`. And Chromium and stock WebKit shorten a long `Error` inside a preview around 100 characters, ending
+ * it with `…`; when Chromium cuts it partway through a line that starts with four spaces and `at `, that line can be
+ * lost, as it can't be told from a cut stack frame: `console.log([new Error("boom\n    at " + "x".repeat(200))])` reads
+ * `[Error: boom]`.
  *
  * **Example** (How long after navigating a page logged an error)
  *

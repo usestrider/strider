@@ -158,7 +158,7 @@ export const toolkit = (name: string, backend: Layer.Layer<Browser.Browser, unkn
                 { waitUntil: "load" }
               )
               const snapshot = yield* page.snapshot()
-              const [field] = [...snapshot.refs.values()].filter((node) =>
+              const field = [...snapshot.refs.values()].find((node) =>
                 node.role._tag === "Inferred" && node.role.evidence.includes("password")
               )
               assert.deepEqual(field!.name, { _tag: "Accessible", value: "Secret hint" })
@@ -474,6 +474,59 @@ export const toolkit = (name: string, backend: Layer.Layer<Browser.Browser, unkn
       )
 
       it.effect(
+        "exports a framed password query independently of earlier snapshots",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const html = "<iframe srcdoc='<input type=password>'></iframe>"
+            const url = `${served.origin}/fixture?html=${encodeURIComponent(html)}`
+            const recorded = yield* SharedContext.newPage
+            yield* recorded.goto(url)
+            yield* Expect.toHaveCount(recorded.frame(recorded.locator("iframe")).locator("input"), 1)
+            yield* recorded.snapshot()
+            yield* recorded.goto(url)
+            yield* Expect.toHaveCount(recorded.frame(recorded.locator("iframe")).locator("input"), 1)
+            const snapshot = yield* recorded.snapshot()
+            const node = [...snapshot.refs.values()].find((each) =>
+              each.role._tag === "Inferred" && each.role.evidence.includes("password")
+            )!
+            const query = ExportTest.locatorOf("page", Option.getOrThrow(node.ref), snapshot)
+            const replay = yield* SharedContext.newPage
+            yield* replay.goto(url)
+            yield* Expect.toHaveCount(replay.frame(replay.locator("iframe")).locator("input"), 1)
+            const locator = yield* exportedLocator(query, replay)
+            assert.strictEqual(yield* locator.count, 1, query)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "exported frame places include frames whose controls were hidden",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const html = "<iframe srcdoc='<input type=password data-frame=other hidden>'></iframe>" +
+              "<iframe srcdoc='<input type=password data-frame=target>'></iframe>"
+            const recorded = yield* SharedContext.newPage
+            yield* recorded.goto(`${served.origin}/fixture?html=${encodeURIComponent(html)}`)
+            yield* Expect.toHaveCount(recorded.frame(recorded.locator("iframe").nth(0)).locator("input"), 1)
+            yield* Expect.toHaveCount(recorded.frame(recorded.locator("iframe").nth(1)).locator("input"), 1)
+            const snapshot = yield* recorded.snapshot()
+            const node = [...snapshot.refs.values()].find((each) =>
+              each.role._tag === "Inferred" && each.role.evidence.includes("password")
+            )!
+            const query = ExportTest.locatorOf("page", Option.getOrThrow(node.ref), snapshot)
+            const replay = yield* SharedContext.newPage
+            yield* replay.goto(`${served.origin}/fixture?html=${encodeURIComponent(html.replace(" hidden", ""))}`)
+            yield* Expect.toHaveCount(replay.frame(replay.locator("iframe").nth(0)).locator("input"), 1)
+            yield* Expect.toHaveCount(replay.frame(replay.locator("iframe").nth(1)).locator("input"), 1)
+            const locator = yield* exportedLocator(query, replay)
+            assert.deepEqual(yield* locator.readAttribute("data-frame"), Option.some("target"), query)
+          })),
+        timeout
+      )
+
+      it.effect(
         "exports an unnamed password query selecting a nested recorded frame",
         () =>
           Effect.scoped(Effect.gen(function*() {
@@ -552,7 +605,7 @@ export const toolkit = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             const field = "<label>Late secret<input type=\"password\"></label>"
             yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(field)}`, { waitUntil: "load" })
             const snapshot = yield* page.snapshot()
-            const [node] = [...snapshot.refs.values()].filter((each) =>
+            const node = [...snapshot.refs.values()].find((each) =>
               each.role._tag === "Inferred" && each.role.evidence.includes("password")
             )
             const query = ExportTest.locatorOf("page", Option.getOrThrow(node!.ref), snapshot)
@@ -602,7 +655,7 @@ export const toolkit = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             )
             yield* Expect.toHaveCount(page.frame(page.locator("iframe")).getByLabel("Framed secret"), 1)
             const snapshot = yield* page.snapshot()
-            const [node] = [...snapshot.refs.values()].filter((each) =>
+            const node = [...snapshot.refs.values()].find((each) =>
               each.role._tag === "Inferred" && each.role.evidence.includes("password")
             )
             const query = ExportTest.locatorOf("page", Option.getOrThrow(node!.ref), snapshot)

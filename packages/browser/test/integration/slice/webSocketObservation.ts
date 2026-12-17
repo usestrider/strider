@@ -60,11 +60,20 @@ const handshakes = (entries: ReadonlyArray<any>) =>
 
 const pingPong = [["send", "ping"], ["receive", "ping"]]
 
-/** Opens the page's socket, lets it send, and waits for its close. */
+/**
+ * Opens the page's socket, lets it send, and waits for its close, as the page script reports it: its reports can
+ * reach Strider after the page saw the close, as on WebKit.
+ */
 const exchange = Effect.fnUntraced(function*(page: Page.Page) {
+  const watched = yield* NetworkConnection.next(
+    page,
+    { kind: "webSocket" },
+    (connection) => Effect.succeed(connection.observedBy === "script")
+  )
   yield* page.evaluateInMainWorld(() => (window as any).connect())
   yield* page.evaluateInMainWorld(() => (window as any).release())
   yield* page.evaluateInMainWorld(() => (window as any).closed)
+  yield* (yield* watched).closed
 })
 
 /** How many connections one socket gives while a script watches it: the browser's own report too, where it has one. */
@@ -73,9 +82,6 @@ const reports = Effect.map(supports("networkConnections"), (native) => (native ?
 export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} WebSocket observation`, () => {
     layer(backend, { excludeTestServices: true, timeout })((it) => {
-      // Chromium's and WebKit's recordings have no entry for a WebSocket's handshake, so the script's frames have none
-      // to attach to there: these cases are expected to fail on them until those recordings have one.
-      const withHandshakeEntry = name === "Firefox" ? it.effect : it.effect.fails
       it.effect(
         "reports a watched socket's messages both ways and its clean close, once per reporter",
         () =>
@@ -83,7 +89,9 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             const { origin } = yield* site
             const page = yield* Browser.newPage()
             yield* page.observeWebSockets({ implementation: "script" })
-            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`, {
+              waitUntil: "load"
+            })
             const count = yield* reports
             const connections = yield* NetworkConnection.stream(page, { kind: "webSocket" })
             yield* page.evaluateInMainWorld(() => (window as any).connect())
@@ -217,7 +225,9 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             const { origin } = yield* site
             const page = yield* Browser.newPage()
             const registration = yield* page.observeWebSockets({ implementation: "script" })
-            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`, {
+              waitUntil: "load"
+            })
             const opened = yield* NetworkConnection.next(page, { observedBy: "script" })
             yield* page.evaluateInMainWorld(() => (window as any).connect())
             const connection = yield* opened
@@ -238,7 +248,9 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             const { origin } = yield* site
             const page = yield* Browser.newPage()
             yield* page.observeWebSockets({ implementation: "script" })
-            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`, {
+              waitUntil: "load"
+            })
             const native = yield* supports("networkConnections")
             const fromScript = yield* NetworkConnection.stream(page, { kind: "webSocket", observedBy: "script" })
             const fromBrowser = native
@@ -261,7 +273,7 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
         timeout
       )
 
-      withHandshakeEntry(
+      it.effect(
         "records a HAR's WebSocket frames from the page script, and one source's alone",
         () =>
           Effect.gen(function*() {
@@ -274,7 +286,9 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             }
             const script = yield* Har.record(page, { content: "embed", webSocketFrames: { implementation: "script" } })
             const browser = native ? yield* Har.record(page, { content: "embed", webSocketFrames: true }) : undefined
-            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`, {
+              waitUntil: "load"
+            })
             yield* exchange(page)
             const out = directory()
             const read = Effect.fnUntraced(function*(recording: Har.Recording, fileName: string) {
@@ -289,7 +303,76 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
         timeout
       )
 
-      withHandshakeEntry(
+      it.effect(
+        "records WebSocket frames when event history is disabled",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const context = yield* Browser.newContext({ eventLog: 0 })
+            const page = yield* context.newPage
+            const native = yield* supports("webSocketFrames")
+            if (!native) {
+              const error = yield* Effect.flip(Har.record(page, { content: "embed", webSocketFrames: true }))
+              assert.strictEqual(error._tag === "HarError" ? error.reason._tag : error._tag, "Unsupported")
+            }
+            const script = yield* Har.record(page, { content: "embed", webSocketFrames: { implementation: "script" } })
+            const browser = native ? yield* Har.record(page, { content: "embed", webSocketFrames: true }) : undefined
+            const watched = yield* NetworkConnection.next(page, { kind: "webSocket", observedBy: "script" })
+            const html = opener("/ws", "ping") + "<script>window.connect(); window.release()</script>"
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(html)}`)
+            yield* (yield* watched).closed
+            const out = directory()
+            const read = Effect.fnUntraced(function*(recording: Har.Recording, fileName: string) {
+              const file = path.join(out, fileName)
+              yield* recording.exportHar(file)
+              return handshakes(JSON.parse(fs.readFileSync(file, "utf8")).log.entries)
+            })
+            const once = (observedBy: "script" | undefined) => [{ observedBy, messages: pingPong }]
+            assert.deepStrictEqual(yield* read(script, "script.har"), once("script"))
+            if (browser !== undefined) assert.deepStrictEqual(yield* read(browser, "browser.har"), once(undefined))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "records an iframe WebSocket in both script and native HARs",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* Browser.newPage()
+            const native = yield* supports("webSocketFrames")
+            if (!native) {
+              const error = yield* Effect.flip(Har.record(page, { content: "embed", webSocketFrames: true }))
+              assert.strictEqual(error._tag === "HarError" ? error.reason._tag : error._tag, "Unsupported")
+            }
+            const script = yield* Har.record(page, { content: "embed", webSocketFrames: { implementation: "script" } })
+            const browser = native ? yield* Har.record(page, { content: "embed", webSocketFrames: true }) : undefined
+            const child = `${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`
+            // The frame's document, not its initial blank one, defines the socket's functions
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(`<iframe src="${child}"></iframe>`)}`, {
+              waitUntil: "load"
+            })
+            yield* page.evaluateInMainWorld(() => {
+              const child = document.querySelector("iframe")!.contentWindow as any
+              ;(window as any).connect = () => child.connect()
+              ;(window as any).release = () => child.release()
+              ;(window as any).closed = child.closed
+            })
+            yield* exchange(page)
+            const out = directory()
+            const read = Effect.fnUntraced(function*(recording: Har.Recording, fileName: string) {
+              const file = path.join(out, fileName)
+              yield* recording.exportHar(file)
+              return handshakes(JSON.parse(fs.readFileSync(file, "utf8")).log.entries)
+            })
+            const once = (observedBy: "script" | undefined) => [{ observedBy, messages: pingPong }]
+            if (browser !== undefined) assert.deepStrictEqual(yield* read(browser, "browser.har"), once(undefined))
+            assert.deepStrictEqual(yield* read(script, "script.har"), once("script"))
+          }),
+        timeout
+      )
+
+      it.effect(
         "records a context HAR's WebSocket frames from the page script with the timing it asks for",
         () =>
           Effect.gen(function*() {
@@ -300,19 +383,28 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
               content: "embed",
               webSocketFrames: { implementation: "script", timing: "bestEffort" }
             })
-            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`, {
+              waitUntil: "load"
+            })
             yield* exchange(page)
             const file = path.join(directory(), "context.har")
             yield* recording.exportHar(file)
+            const log = JSON.parse(fs.readFileSync(file, "utf8")).log
             assert.deepStrictEqual(
-              handshakes(JSON.parse(fs.readFileSync(file, "utf8")).log.entries),
+              handshakes(log.entries),
               [{ observedBy: "script", messages: pingPong }]
+            )
+            assert.deepStrictEqual(
+              log.entries.filter((entry: any) => entry._resourceType === "webSocket").map((entry: any) =>
+                entry.pageref
+              ),
+              [page.id]
             )
           }),
         timeout
       )
 
-      withHandshakeEntry(
+      it.effect(
         "records a trace's WebSocket frames from the page script where the browser has none",
         () =>
           Effect.gen(function*() {
@@ -321,7 +413,9 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             const native = yield* supports("webSocketFrames")
             yield* page.observeWebSockets({ implementation: "script" })
             const trace = yield* Trace.record(page, { network: true })
-            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`, {
+              waitUntil: "load"
+            })
             yield* exchange(page)
             const file = path.join(directory(), "trace.zip")
             yield* trace.exportTrace(file)
@@ -338,6 +432,10 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
               recorded,
               [{ observedBy: native ? undefined : "script", messages: pingPong }]
             )
+            assert.deepStrictEqual(
+              entries.filter((entry) => entry._resourceType === "webSocket").map((entry) => entry.pageref),
+              [page.id]
+            )
           }),
         timeout
       )
@@ -347,7 +445,9 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
           const { origin } = yield* site
           const page = yield* Browser.newPage()
           yield* page.observeWebSockets({ implementation: "script" })
-          yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws-refused", "ping"))}`)
+          yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws-refused", "ping"))}`, {
+            waitUntil: "load"
+          })
           const count = yield* reports
           const connections = yield* NetworkConnection.stream(page, { kind: "webSocket" })
           yield* page.evaluateInMainWorld(() => (window as any).connect())
@@ -367,7 +467,9 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
           const { origin } = yield* site
           const page = yield* Browser.newPage()
           yield* page.observeWebSockets({ implementation: "script" })
-          yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws-sink", "ping"))}`)
+          yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws-sink", "ping"))}`, {
+            waitUntil: "load"
+          })
           // Only the script's report omits it; the browser's carries it whole
           const opened = yield* NetworkConnection.next(page, { kind: "webSocket" }, (connection) =>
             Effect.succeed(connection.observedBy === "script"))
@@ -390,7 +492,9 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             const { origin } = yield* site
             const page = yield* Browser.newPage()
             yield* page.context.observeWebSockets({ implementation: "script", timing: "bestEffort" })
-            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`, {
+              waitUntil: "load"
+            })
             const count = yield* reports
             const connections = yield* NetworkConnection.stream(page, { kind: "webSocket" })
             yield* page.evaluateInMainWorld(() => (window as any).connect())
@@ -410,7 +514,9 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
           Effect.gen(function*() {
             const { origin } = yield* site
             const page = yield* Browser.newPage()
-            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`, {
+              waitUntil: "load"
+            })
             if (!(yield* supports("networkConnections"))) {
               const error = yield* Effect.flip(NetworkConnection.stream(page, { kind: "webSocket" }))
               assert.strictEqual(error.reason._tag, "Unsupported")

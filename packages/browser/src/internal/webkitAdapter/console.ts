@@ -24,6 +24,28 @@ import {
   type WorkerEntry
 } from "./state.ts"
 
+// ── Frames ────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** JavaScriptCore's names for a frame that runs no function, which the other engines leave unnamed. */
+const topLevel = new Set(["global code", "module code", "eval code"])
+
+/**
+ * WebKit's frames as the wire's frames, with JavaScriptCore's name for a script's top level, `global code` (or a
+ * module's or an `eval`'s), read as no name, as the other engines send it, and its `"undefined"` URL placeholder for
+ * an unnamed script's throwing frame read as no URL.
+ */
+export const wireFrames = <Frame extends Kit.WireFrame>(
+  frames: ReadonlyArray<Frame> | undefined
+): ReadonlyArray<Frame> | undefined =>
+  frames?.map((frame) => {
+    const functionName = topLevel.has(frame.functionName) ? "" : frame.functionName
+    const url = frame.url === "undefined" ? "" : frame.url
+    return functionName === frame.functionName && url === frame.url ? frame : { ...frame, functionName, url }
+  })
+
+/** WebKit's frames, innermost first; its lines and columns are 1-based. */
+const stackFrames = (frames: ReadonlyArray<Kit.WireFrame> | undefined) => Kit.stackFrames(wireFrames(frames), 1)
+
 // ── Messages ──────────────────────────────────────────────────────────────────────────────────────────────
 
 /** The realm of a page's main frame, for what WebKit doesn't attribute to one. */
@@ -80,7 +102,7 @@ const consoleMessage = (
     realmOfObject(state, target, message.parameters?.find((parameter) => parameter.objectId !== undefined)?.objectId) ??
     mainRealmOf(target)
   if (realm === undefined) return
-  const stackTrace = Kit.stackFrames(message.stackTrace?.callFrames, 1)
+  const stackTrace = stackFrames(message.stackTrace?.callFrames)
   // Only where a subscriber asked for them does a message keep its arguments, each object as a handle
   const args = message.parameters !== undefined && state.registry.consoleArguments(placement(target.page))
     ? consoleArguments(state, realm, message.parameters)
@@ -92,7 +114,7 @@ const consoleMessage = (
     message: new ConsoleMessage.ConsoleMessage({
       level: Kit.consoleLevel(message.level),
       text: message.parameters !== undefined && message.parameters.length > 0
-        ? ConsoleFormat.format(message.parameters.map(Kit.argumentOf))
+        ? ConsoleFormat.format(message.parameters.map(Kit.argumentOf("webkit")))
         : message.text,
       location: stackTrace.length > 0 ? Kit.topLocation(stackTrace) : messageLocation(message),
       stackTrace,
@@ -123,7 +145,7 @@ const uncaught = (
   const colon = text.indexOf(": ")
   const named = colon > 0 && !/\s/.test(text.slice(0, colon))
   const realm = worker?.realm ?? mainRealmOf(target)
-  const frames = message.stackTrace?.callFrames ?? []
+  const frames = wireFrames(message.stackTrace?.callFrames)
   const stackTrace = Kit.stackFrames(frames, 1)
   state.buffer.emit({
     _tag: "UncaughtException",
@@ -132,16 +154,10 @@ const uncaught = (
       kind: rejection ? "unhandledRejection" : "thrown",
       name: named ? text.slice(0, colon) : "Error",
       message: named ? text.slice(colon + 2) : text,
-      stack: frames.length === 0 ? Option.none() : Option.some(
-        [
-          text,
-          ...frames.map((frame) =>
-            `    at ${
-              frame.functionName === "" ? "<anonymous>" : frame.functionName
-            } (${frame.url}:${frame.lineNumber}:${frame.columnNumber})`
-          )
-        ].join("\n")
-      ),
+      // WebKit sends the exception's text and frames but not the thrown value, so nothing tells an Error from another
+      // value, such as a string: the stack is written from the frames, under the text WebKit reports, which is the
+      // value as a string
+      stack: stackTrace.length > 0 ? Option.some(Kit.v8Stack(text, Kit.v8Frames(frames, 1))) : Option.none(),
       stackTrace,
       location: stackTrace.length > 0 ? Kit.topLocation(stackTrace) : messageLocation(message),
       origin: worker?.realm !== undefined

@@ -107,7 +107,7 @@ const instrument = (transport: Transport.Transport): Transport.Transport => {
 }
 
 const layer = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-  const { transport } = yield* ChromiumLauncher.launch({ executablePath })
+  const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath })
   return yield* CdpAdapter.connect(instrument(transport), { sink, ownership: "launched" })
 })).pipe(Layer.provideMerge(NodeServices.layer))
 const site = await start()

@@ -4,7 +4,7 @@
  * the cases around it that the design says how to handle.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Deadline, Expect, Locator, NetworkRequest, PageNavigation } from "@usestrider/browser"
+import { Browser, Deadline, Expect, Locator, NetworkRequest, PageNavigation, Route } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
@@ -14,7 +14,12 @@ import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { site } from "../adapter/harness.ts"
-import { cachesFetches, endsUnloadablePageNavigation, reloadAsksFramesForFresh } from "./capabilities.ts"
+import {
+  cachesFetches,
+  endsUnloadablePageNavigation,
+  fetchesSiteIcon,
+  reloadAsksFramesForFresh
+} from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -166,6 +171,39 @@ export const slice = (
           }))
         }), timeout)
 
+      it.effect("commits an error status whose response has an empty body", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          for (const status of [404, 500]) {
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const navigation = yield* page.goto(`${served.origin}/empty-status?status=${status}`)
+              assert(navigation._tag === "Committed" && Option.isSome(navigation.response), String(navigation))
+              assert.strictEqual(navigation.response.value.status, status)
+            }))
+          }
+        }), timeout)
+
+      it.effect("fails a goto that a later goto replaces before its response arrives as superseded", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const stalled = "/fixture?html=stalled&superseded-goto"
+          // Its answer is held until the scope closes
+          yield* served.hold(stalled).pipe(Effect.asVoid)
+          const next = yield* fixture("<title>next</title>")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const first = yield* page.goto(`${served.origin}${stalled}`).pipe(Effect.forkScoped)
+            yield* served.requested(stalled)
+            const second = yield* page.goto(next)
+            assert(second._tag === "Committed", String(second))
+            const failed = yield* Fiber.join(first).pipe(Deadline.within("1 second"), Effect.flip)
+            assert(failed._tag === "PageError", String(failed))
+            assert.strictEqual(failed.reason._tag, "NavigationSuperseded", failed.message)
+            assert.strictEqual(yield* page.title, "next")
+          }))
+        }), timeout)
+
       it.effect("fails at once on a URL whose scheme the browser can't navigate to", () =>
         Effect.gen(function*() {
           const served = yield* site
@@ -256,6 +294,51 @@ export const slice = (
           }))
         }), timeout)
 
+      it.effect("reloads past the cache for a frame the reloaded page creates after the reload has committed", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const blocker = "/cached.js?reload-bypass-blocker"
+          const childScript = "/cached.js?reload-bypass-late"
+          const child = `/fixture?html=${encodeURIComponent(`<script src="${childScript}"></script>`)}`
+          const url = `${served.origin}/fixture?html=${
+            encodeURIComponent(
+              `<script src="${blocker}"></script><iframe src="${child.replaceAll("&", "&amp;")}"></iframe>`
+            )
+          }`
+          const sent = (path: string) =>
+            served.served.filter((request) =>
+              request.path === path
+            )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // The site holds the script before the frame, so the parser creates the frame only once the reload,
+            // waiting for no more than its commit, has returned; the page goes on loading the frame and its script
+            yield* Effect.scoped(Effect.gen(function*() {
+              const release = yield* served.hold(blocker)
+              const reloaded = yield* page.reload({ bypassCache: true, waitUntil: "commit" })
+              assert(reloaded._tag === "Committed", String(reloaded))
+              yield* release
+            }))
+            // The page's load waits for the frame's, which waits for its script
+            yield* Effect.suspend(() =>
+              page.evaluateInMainWorld(() =>
+                document.readyState
+              )
+            ).pipe(
+              Effect.repeat({
+                until: (state) =>
+                  state === "complete",
+                schedule: Schedule.spaced("10 millis")
+              })
+            )
+            assert.strictEqual(sent(childScript).length, 2, "the cached child script is fetched again")
+            if (reloadAsksFramesForFresh[name as keyof typeof reloadAsksFramesForFresh] ?? true) {
+              assert.strictEqual(sent(childScript)[1]!.headers["cache-control"], "no-cache")
+            }
+          }))
+        }), timeout)
+
       it.effect("returns to the cache once a reload past it is interrupted", () =>
         Effect.gen(function*() {
           const served = yield* site
@@ -332,6 +415,65 @@ export const slice = (
             // A request to the site after the load marks the end of what the page reported
             yield* page.evaluateInMainWorld((url) => void fetch(url, { mode: "no-cors" }).catch(() => {}), sentinel)
             assert.deepStrictEqual(Array.from(yield* Fiber.join(collected)), [sentinel])
+          }))
+        }), timeout)
+
+      it.effect("routes a page embed requesting /favicon.ico", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const icon = `${served.origin}/favicon.ico`
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const routed: Array<string> = []
+            yield* page.route(
+              "**/favicon.ico",
+              ({ request }) => Effect.sync(() => routed.push(request.url)).pipe(Effect.andThen(Route.fallthrough))
+            )
+            yield* page.goto(
+              `${served.origin}/fixture?html=${
+                encodeURIComponent("<link rel=\"icon\" href=\"data:,\"><embed src=\"/favicon.ico\" type=\"image/png\">")
+              }`,
+              { waitUntil: "load" }
+            )
+            yield* served.requested("/favicon.ico").pipe(Deadline.within("5 seconds"))
+            // CDP calls this Image/parser in Network, but Other in Fetch.requestPaused.
+            assert.deepStrictEqual(routed, [icon])
+          }))
+        }), timeout)
+
+      it.effect("reports no request for the browser's own /favicon.ico, and does for the page's", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const url = `${served.origin}/fixture?html=${encodeURIComponent("<p>no icon declared</p>")}`
+          const icon = `${served.origin}/favicon.ico`
+          const sentinel = `${served.origin}/json?after=icon`
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const routed: Array<string> = []
+            yield* page.route("**/favicon.ico", ({ request }) =>
+              Effect.sync(() =>
+                routed.push(request.url)
+              ).pipe(Effect.andThen(Route.fallthrough)))
+            const requests = yield* NetworkRequest.stream(page)
+            const collected = yield* requests.pipe(
+              Stream.map((request) =>
+                request.url
+              ),
+              Stream.takeUntil((url) => url === sentinel),
+              Stream.runCollect,
+              Effect.forkChild
+            )
+            yield* page.goto(url, { waitUntil: "load" })
+            // The site answers the icon, so a browser that asks for one has asked before the page's own fetch
+            if (fetchesSiteIcon[name as keyof typeof fetchesSiteIcon] ?? true) {
+              yield* served.requested("/favicon.ico").pipe(Deadline.within("5 seconds"))
+            }
+            yield* page.evaluateInMainWorld(async ([icon, sentinel]) => {
+              await fetch(icon)
+              void fetch(sentinel).catch(() => {})
+            }, [icon, sentinel] as const)
+            assert.deepStrictEqual(Array.from(yield* Fiber.join(collected)), [url, icon, sentinel])
+            assert.deepStrictEqual(routed, [icon])
           }))
         }), timeout)
 
@@ -445,6 +587,235 @@ root.querySelector("#inner").attachShadow({mode:"open"}).innerHTML = "<button>Ne
             yield* page.locator("#hidden").pipe(Expect.toBeInViewport({ inViewport: false }))
             yield* page.locator("#edge").pipe(Expect.toBeInViewport({ inViewport: false }))
             yield* page.locator("#missing").pipe(Expect.toBeInViewport({ inViewport: false }))
+          }))
+        }), timeout)
+
+      it.effect("clicks display: contents text below the fold and an explicit position via scrollToPoint", () =>
+        Effect.gen(function*() {
+          const url = yield* fixture(`<style>body{margin:0}</style>
+<div style="margin:200px 0 0 40px">
+  <div id="tall" style="display:contents">
+    <div style="width:100px;height:2300px"></div>
+    <button style="display:block;width:100px;height:60px" onclick="document.getElementById('pos').textContent = 'hit'">bottom</button>
+  </div>
+</div>
+<div style="height:1000px"></div>
+<span id="go" style="display:contents" onclick="document.getElementById('out').textContent = 'clicked'">far text</span>
+<p id="out">not clicked</p><p id="pos"></p>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#tall").click({ position: { x: 20, y: 2330 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(yield* page.locator("#pos").readText, "hit")
+            assert.isAbove(
+              yield* page.evaluateInMainWorld(() =>
+                scrollY
+              ),
+              1500
+            )
+            yield* page.evaluateInMainWorld(() =>
+              scrollTo(0, 0)
+            )
+            yield* page.locator("#go").click().pipe(Deadline.within("1 second"))
+            assert.strictEqual(yield* page.locator("#out").readText, "clicked")
+          }))
+        }), timeout)
+
+      it.effect("scrolls display: contents text and zero-height children below the fold into view", () =>
+        Effect.gen(function*() {
+          const url = yield* fixture(
+            `<div style="height:3000px"></div><span id="go" style="display:contents">far text</span>
+<div id="zero" style="display:contents"><div style="height:0"></div></div>
+<div style="height:3000px"></div>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").scrollIntoView().pipe(Deadline.within("1 second"))
+            assert.isAbove(
+              yield* page.evaluateInMainWorld(() =>
+                scrollY
+              ),
+              2000
+            )
+            yield* page.evaluateInMainWorld(() =>
+              scrollTo(0, 0)
+            )
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                scrollY
+              ),
+              0
+            )
+            yield* page.locator("#zero").scrollIntoView().pipe(Deadline.within("1 second"))
+            assert.isAbove(
+              yield* page.evaluateInMainWorld(() =>
+                scrollY
+              ),
+              2000
+            )
+          }))
+        }), timeout)
+
+      it.effect("measures display: contents text for toBeInViewport and boundingBox", () =>
+        Effect.gen(function*() {
+          const url = yield* fixture(`<style>body{margin:0}</style>
+<span id="near" style="display:contents">near text</span>
+<div style="margin:60px 0 0 120px"><span id="text-drop" style="display:contents">drop text</span></div>
+<div id="drag-source" draggable="true" style="display:contents"><div id="drag-child" style="position:absolute;left:150px;top:140px;width:80px;height:40px">drag me</div></div>
+<div id="drop-zone" style="display:contents"><div id="drop-child" style="position:absolute;left:300px;top:160px;width:100px;height:60px">drop here</div></div>
+<div id="shadow-zone" style="display:contents"><span id="slotted-child" style="position:absolute;left:250px;top:240px;width:80px;height:40px">slotted</span></div>
+<div style="height:3000px"></div><span id="far" style="display:contents">far text</span>
+<script>
+  const log = window.__events = []
+  const record = (kind, on) => (event) => {
+    if (kind === "drop") event.preventDefault()
+    const leaf = event.composedPath()[0]
+    log.push({ kind, on, target: leaf && leaf.id ? leaf.id : "", x: event.clientX, y: event.clientY })
+  }
+  const accept = (event) => event.preventDefault()
+  const textDrop = document.getElementById("text-drop")
+  textDrop.addEventListener("dragover", accept)
+  textDrop.addEventListener("drop", record("drop", "text-drop"))
+  const dragSource = document.getElementById("drag-source")
+  dragSource.addEventListener("dragstart", record("dragstart", "drag-source"))
+  const dropZone = document.getElementById("drop-zone")
+  dropZone.addEventListener("dragover", accept)
+  dropZone.addEventListener("drop", record("drop", "drop-zone"))
+  const shadowZone = document.getElementById("shadow-zone")
+  const shadow = shadowZone.attachShadow({ mode: "open" })
+  shadow.innerHTML = '<div id="shadow-child" style="position:absolute;left:150px;top:240px;width:80px;height:40px">shadow</div><slot style="display:contents"></slot>'
+  shadowZone.addEventListener("dragover", accept)
+  shadowZone.addEventListener("drop", record("drop", "shadow-zone"))
+</script>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const box = yield* page.locator("#near").boundingBox
+            const inViewport = yield* page.locator("#near").pipe(
+              Expect.toBeInViewport(),
+              Deadline.within("1 second"),
+              Effect.exit
+            )
+            assert(Option.isSome(box), "no bounding box")
+            assert.isAbove(box.value.width, 0, JSON.stringify(box.value))
+            assert.isAbove(box.value.height, 0, JSON.stringify(box.value))
+            assert.isAtMost(box.value.y, 50, JSON.stringify(box.value))
+            assert(Exit.isSuccess(inViewport), String(inViewport))
+            yield* page.locator("#far").pipe(Expect.toBeInViewport({ inViewport: false }), Deadline.within("1 second"))
+
+            const textBoxOption = yield* page.locator("#text-drop").boundingBox
+            assert(Option.isSome(textBoxOption), "no text-drop bounding box")
+            const textBox = textBoxOption.value
+            assert.isAtLeast(textBox.x, 100, JSON.stringify(textBox))
+            assert.isAtLeast(textBox.y, 50, JSON.stringify(textBox))
+
+            yield* page.locator("#text-drop").drop({ data: { "text/plain": "a" } }).pipe(Deadline.within("1 second"))
+            yield* page.locator("#text-drop").drop(
+              { data: { "text/plain": "b" } },
+              { position: { x: 8, y: 4 } }
+            ).pipe(Deadline.within("1 second"))
+            yield* page.locator("#drop-zone").drop({ data: { "text/plain": "c" } }).pipe(Deadline.within("1 second"))
+            yield* page.locator("#drop-zone").drop(
+              { data: { "text/plain": "d" } },
+              { position: { x: 15, y: 20 } }
+            ).pipe(Deadline.within("1 second"))
+            yield* page.locator("#shadow-zone").drop(
+              { data: { "text/plain": "e" } },
+              { position: { x: 20, y: 20 } }
+            ).pipe(Deadline.within("1 second"))
+            yield* page.locator("#shadow-zone").drop(
+              { data: { "text/plain": "f" } },
+              { position: { x: 120, y: 20 } }
+            ).pipe(Deadline.within("1 second"))
+            yield* page.locator("#drag-source").dragTo(page.locator("#drop-zone"), { html: "synthetic" }).pipe(
+              Deadline.within("1 second")
+            )
+            yield* page.locator("#drag-source").dragTo(page.locator("#drop-zone"), {
+              html: "synthetic",
+              position: { x: 12, y: 9 },
+              targetPosition: { x: 25, y: 15 }
+            }).pipe(Deadline.within("1 second"))
+            yield* page.locator("#drag-source").dragTo(page.locator("#text-drop"), { html: "synthetic" }).pipe(
+              Deadline.within("1 second")
+            )
+
+            const events = yield* page.evaluateInMainWorld(() =>
+              (window as unknown as {
+                __events: Array<{ kind: string; on: string; target: string; x: number; y: number }>
+              }).__events
+            )
+            assert.strictEqual(events.length, 12, JSON.stringify(events))
+            const near = (actual: number, expected: number, label: string) =>
+              assert.isAtMost(Math.abs(actual - expected), 1, `${label}: got ${actual}, expected ${expected}`)
+
+            // Default and explicit drop on text-only display: contents fall back to the element with rendered bounds
+            assert.strictEqual(events[0]!.target, "text-drop", JSON.stringify(events[0]))
+            near(events[0]!.x, textBox.x + textBox.width / 2, "text-drop centre x")
+            near(events[0]!.y, textBox.y + textBox.height / 2, "text-drop centre y")
+            assert.strictEqual(events[1]!.target, "text-drop", JSON.stringify(events[1]))
+            near(events[1]!.x, textBox.x + 8, "text-drop position x")
+            near(events[1]!.y, textBox.y + 4, "text-drop position y")
+
+            // Light-DOM child under display: contents receives drop at rendered centre and explicit offset
+            assert.strictEqual(events[2]!.target, "drop-child", JSON.stringify(events[2]))
+            near(events[2]!.x, 350, "drop-zone centre x")
+            near(events[2]!.y, 190, "drop-zone centre y")
+            assert.strictEqual(events[3]!.target, "drop-child", JSON.stringify(events[3]))
+            near(events[3]!.x, 315, "drop-zone position x")
+            near(events[3]!.y, 180, "drop-zone position y")
+
+            // Shadow and slotted children under display: contents receive drop at rendered offsets
+            assert.strictEqual(events[4]!.target, "shadow-child", JSON.stringify(events[4]))
+            near(events[4]!.x, 170, "shadow-child position x")
+            near(events[4]!.y, 260, "shadow-child position y")
+            assert.strictEqual(events[5]!.target, "slotted-child", JSON.stringify(events[5]))
+            near(events[5]!.x, 270, "slotted-child position x")
+            near(events[5]!.y, 260, "slotted-child position y")
+
+            // Synthetic drag from and to display: contents with default centres
+            assert.strictEqual(events[6]!.kind, "dragstart", JSON.stringify(events[6]))
+            near(events[6]!.x, 190, "synthetic dragstart centre x")
+            near(events[6]!.y, 160, "synthetic dragstart centre y")
+            assert.strictEqual(events[7]!.kind, "drop", JSON.stringify(events[7]))
+            assert.strictEqual(events[7]!.target, "drop-child", JSON.stringify(events[7]))
+            near(events[7]!.x, 350, "synthetic drop centre x")
+            near(events[7]!.y, 190, "synthetic drop centre y")
+
+            // Synthetic drag with explicit position and targetPosition
+            assert.strictEqual(events[8]!.kind, "dragstart", JSON.stringify(events[8]))
+            near(events[8]!.x, 162, "synthetic dragstart position x")
+            near(events[8]!.y, 149, "synthetic dragstart position y")
+            assert.strictEqual(events[9]!.kind, "drop", JSON.stringify(events[9]))
+            assert.strictEqual(events[9]!.target, "drop-child", JSON.stringify(events[9]))
+            near(events[9]!.x, 325, "synthetic drop targetPosition x")
+            near(events[9]!.y, 175, "synthetic drop targetPosition y")
+
+            // Synthetic drag onto text-only display: contents target falls back to target with rendered centre
+            assert.strictEqual(events[10]!.kind, "dragstart", JSON.stringify(events[10]))
+            near(events[10]!.x, 190, "synthetic dragstart to text x")
+            near(events[10]!.y, 160, "synthetic dragstart to text y")
+            assert.strictEqual(events[11]!.kind, "drop", JSON.stringify(events[11]))
+            assert.strictEqual(events[11]!.target, "text-drop", JSON.stringify(events[11]))
+            near(events[11]!.x, textBox.x + textBox.width / 2, "synthetic drop text-drop x")
+            near(events[11]!.y, textBox.y + textBox.height / 2, "synthetic drop text-drop y")
+          }))
+        }), timeout)
+
+      it.effect("clips display: contents viewport ratios through a child iframe", () =>
+        Effect.gen(function*() {
+          const url = yield* fixture(
+            `<iframe style="position:absolute;top:3000px" srcdoc='<span id="go" style="display:contents">hello</span><span id="boxed">hello</span>'></iframe>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const frame = page.frame(page.locator("iframe"))
+            yield* frame.locator("#boxed").pipe(
+              Expect.toBeInViewport({ inViewport: false }),
+              Deadline.within("1 second")
+            )
+            yield* frame.locator("#go").pipe(Expect.toBeInViewport({ inViewport: false }), Deadline.within("1 second"))
           }))
         }), timeout)
 

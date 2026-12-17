@@ -1,7 +1,7 @@
 /** Caller-local files must cross the connection; browser-host paths must stay paths. */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Deadline, FileChooser, FileInput, FilePath, Page, Target } from "@usestrider/browser"
+import { Browser, Deadline, FileChooser, FileInput, FilePath, type Page, type Target } from "@usestrider/browser"
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -13,7 +13,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { vi } from "vitest"
-import * as Adapter from "../src/internal/adapter.ts"
+import type * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as Evaluation from "../src/internal/evaluation.ts"
 import * as Execution from "../src/internal/execution.ts"
@@ -233,7 +233,7 @@ describe("FileInput across a connection", () => {
               // Without a captured FileSystem, a folder can't be told from a file here: the path goes to the adapter,
               // which refuses it at its own boundary
               const failure = ownership === "launched"
-                ? source === "folder" || (source === "unreadable" && operation === "Locator.setInputFiles")
+                ? source === "folder" || source === "unreadable"
                 : source === "missing-services" || unreadable || source === "mixed" ||
                   source === "changed-cardinality" ||
                   (source === "no-element" && operation === "FileChooser.choose")
@@ -307,7 +307,7 @@ describe("FileInput across a connection", () => {
                     ? [file, file]
                     : source === "folder-without-services"
                     ? [directory]
-                    : [source === "unreadable" ? path.join(directory, "missing.txt") : file]
+                    : [file]
                 )
                 assert.strictEqual(
                   evaluations.length,
