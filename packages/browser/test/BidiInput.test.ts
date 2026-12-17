@@ -109,6 +109,16 @@ describe("BiDi setFilesError", () => {
     }
   })
 
+  it("reads the Firefox error code from the exception when the filename contains a directory error code", () => {
+    const path = "/tmp/conformance.ts.NS_ERROR_FILE_IS_DIRECTORY.missing.txt"
+    const error = setFilesError([path])(
+      unsupportedSetFiles(
+        `Failed to add file ${path} ([Exception... "File error: Not found"  nsresult: "0x80520012 (NS_ERROR_FILE_NOT_FOUND)"  location: "<unknown>"  data: no])`
+      )
+    )
+    assert.deepInclude(error.reason, { _tag: "FileUnreadable", path })
+  })
+
   it("reports a folder refusal as Unsupported naming upload.folders", () => {
     const error = setFilesError(["/tmp/folder"])(
       unsupportedSetFiles(

@@ -2353,6 +2353,10 @@ export const conformance = (backend: Backend) =>
             if (Exit.isFailure(set)) {
               const error = Cause.squash(set.cause) as { readonly reason?: unknown }
               assert.deepInclude(error.reason, { _tag: "FileUnreadable", path: missing })
+              yield* world.adapter.resolve(again.obligation, { _tag: "Cancel" })
+              const ended = yield* world.facts.when("ObligationEnded", (fact) =>
+                fact.obligation === again.obligation)
+              assert.strictEqual(ended.reason, "resolved")
             } else {
               // Stock WebKit appends to a multiple input's files rather than replacing them
               assert.strictEqual(
