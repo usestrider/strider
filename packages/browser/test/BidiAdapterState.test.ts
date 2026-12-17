@@ -10711,6 +10711,23 @@ describe("Firefox held challenge round-trip release and credential cache predict
     }
   })
 
+  it.effect("reports a 401 with only Proxy-Authenticate at headers even after the origin has authenticated", () =>
+    Effect.gen(function*() {
+      const { state, page, facts } = yield* withPage({})
+      const url = "http://cached.test/resource"
+      State.rememberCredentialTarget(state, page.context, State.originCredentialTarget(url))
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      handlers.apply("network.beforeRequestSent", requestParams("R1", url), { state })
+      handlers.apply("network.responseStarted", challengeResponse("R1", url, 401, "Proxy-Authenticate"), { state })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "ResponseReceived").map((fact) => fact.response.status),
+        [
+          401
+        ]
+      )
+    }))
+
   it.effect("releases an uncached 401 after a browsingContext.getTree round trip when no authRequired arrives", () =>
     Effect.gen(function*() {
       const reply = yield* Deferred.make<unknown>()
