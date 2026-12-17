@@ -80,7 +80,7 @@ it.effect("matches same-URL script connections to handshakes from their own page
     })
   ))
 
-it.effect("keeps same-URL iframe messages with their handshake when request reports arrive in reverse order", () =>
+it.effect("keeps same-URL iframe handshakes with no messages under script observation when handshakes name no frame", () =>
   harness(() =>
     Effect.gen(function*() {
       const context = yield* Browser.newContext()
@@ -154,11 +154,261 @@ it.effect("keeps same-URL iframe messages with their handshake when request repo
       assert.deepStrictEqual(
         recorder.entries.map((entry) => ({
           hop: String(entry.request.hop),
+          observedBy: Option.getOrUndefined(entry.observedBy),
           frames: entry.frames.map((frame) => frame.payload)
         })),
         [
-          { hop: "two", frames: [{ _tag: "Text", text: "two" }] },
-          { hop: "one", frames: [{ _tag: "Text", text: "one" }] }
+          { hop: "two", observedBy: undefined, frames: [] },
+          { hop: "one", observedBy: undefined, frames: [] }
+        ]
+      )
+    })
+  ))
+
+it.effect("detaches script messages when a second same-URL handshake or connection makes the page match ambiguous", () =>
+  harness(() =>
+    Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      const found = Handles.target(context)
+      const target = found.behind.entry as Model.ContextEntry
+      const page = { id: Target.NavigableId.make("page") } as Model.PageEntry
+      const end = yield* Deferred.make<Model.HopEnd>()
+      const runtime = found.behind.runtime
+      const { recorder } = yield* Har.start(
+        {
+          ...runtime,
+          model: {
+            ...runtime.model,
+            hop: () => Option.some({ page: Option.some(page), end } as Model.HopEntry)
+          }
+        },
+        target,
+        {
+          content: "omit",
+          requestBodies: false,
+          matches: () => true,
+          webSocketFrames: "script",
+          inFlightAtStop: "markIncomplete"
+        },
+        yield* Effect.scope
+      )
+      const request = (hop: string, path: string) =>
+        new NetworkRequest.NetworkRequest({
+          hop: NetworkRequest.HopId.make(hop),
+          method: "GET",
+          url: Url.Url.make(`http://example.com/${path}`),
+          resourceType: "webSocket",
+          headers: Headers.empty,
+          cause: Option.none(),
+          initiator: { _tag: "Unattributed" },
+          at: 0 as NetworkRequest.NetworkRequest["at"]
+        })
+      const open = Effect.fnUntraced(function*(id: string, path: string) {
+        const connection: Model.ConnectionEntry = {
+          id: NetworkConnection.Id.make(id),
+          kind: "webSocket",
+          url: Url.Url.make(`ws://example.com/${path}`),
+          observedBy: "script",
+          openedAt: DateTime.nowUnsafe(),
+          page,
+          frame: Target.NavigableId.make(id),
+          frames: Events.make({ _tag: "Page", id: Target.NavigableId.make("page") }, () => 100),
+          closed: yield* Deferred.make<Target.CloseReason>()
+        }
+        Events.publish(target.events.connection, connection)
+        return connection
+      })
+      const send = (connection: Model.ConnectionEntry, text: string) =>
+        Events.publish(
+          connection.frames,
+          new NetworkConnection.Frame({
+            direction: "sent",
+            payload: { _tag: "Text", text },
+            at: 0 as NetworkConnection.Frame["at"]
+          })
+        )
+
+      // Handshakes first, then script connections
+      Events.publish(target.events.request, request("first-a", "handshakes-first"))
+      Events.publish(target.events.request, request("first-b", "handshakes-first"))
+      yield* Effect.yieldNow
+      const firstA = yield* open("first-a", "handshakes-first")
+      const firstB = yield* open("first-b", "handshakes-first")
+      yield* Effect.yieldNow
+      send(firstA, "a")
+      send(firstB, "b")
+
+      // Interleaved: one connection matches one handshake and sends a frame, then the second frame's socket arrives
+      const interA = yield* open("inter-a", "interleaved")
+      Events.publish(target.events.request, request("inter-b", "interleaved"))
+      yield* Effect.yieldNow
+      send(interA, "early")
+      yield* Effect.yieldNow
+      const interB = yield* open("inter-b", "interleaved")
+      Events.publish(target.events.request, request("inter-a", "interleaved"))
+      yield* Effect.yieldNow
+      send(interA, "late-a")
+      send(interB, "late-b")
+
+      // Missed earlier socket: a handshake arrives before the script's socket and its own handshake
+      Events.publish(target.events.request, request("missed", "with-missed"))
+      yield* Effect.yieldNow
+      const seen = yield* open("seen", "with-missed")
+      yield* Effect.yieldNow
+      send(seen, "from-seen")
+      yield* Effect.yieldNow
+      Events.publish(target.events.request, request("seen", "with-missed"))
+      yield* Effect.yieldNow
+
+      assert.deepStrictEqual(
+        recorder.entries.map((entry) => ({
+          hop: String(entry.request.hop),
+          observedBy: Option.getOrUndefined(entry.observedBy),
+          frames: entry.frames.map((frame) => frame.payload)
+        })),
+        [
+          { hop: "first-a", observedBy: undefined, frames: [] },
+          { hop: "first-b", observedBy: undefined, frames: [] },
+          { hop: "inter-b", observedBy: undefined, frames: [] },
+          { hop: "inter-a", observedBy: undefined, frames: [] },
+          { hop: "missed", observedBy: undefined, frames: [] },
+          { hop: "seen", observedBy: undefined, frames: [] }
+        ]
+      )
+    })
+  ))
+
+it.effect("matches same-URL iframe handshakes when the handshake names its frame or the browser names the handshake", () =>
+  harness(() =>
+    Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      const found = Handles.target(context)
+      const target = found.behind.entry as Model.ContextEntry
+      const page = { id: Target.NavigableId.make("page") } as Model.PageEntry
+      const end = yield* Deferred.make<Model.HopEnd>()
+      const runtime = {
+        ...found.behind.runtime,
+        model: {
+          ...found.behind.runtime.model,
+          hop: () => Option.some({ page: Option.some(page), end } as Model.HopEntry)
+        }
+      }
+      const { recorder: script } = yield* Har.start(
+        runtime,
+        target,
+        {
+          content: "omit",
+          requestBodies: false,
+          matches: () => true,
+          webSocketFrames: "script",
+          inFlightAtStop: "markIncomplete"
+        },
+        yield* Effect.scope
+      )
+      const { recorder: browser } = yield* Har.start(
+        runtime,
+        target,
+        {
+          content: "omit",
+          requestBodies: false,
+          matches: () => true,
+          webSocketFrames: "browser",
+          inFlightAtStop: "markIncomplete"
+        },
+        yield* Effect.scope
+      )
+      const scriptConnections: Array<Model.ConnectionEntry> = []
+      const browserConnections: Array<Model.ConnectionEntry> = []
+      for (const id of ["one", "two"]) {
+        const fromScript: Model.ConnectionEntry = {
+          id: NetworkConnection.Id.make(`script-${id}`),
+          kind: "webSocket",
+          url: Url.Url.make("ws://example.com/framed"),
+          observedBy: "script",
+          openedAt: DateTime.nowUnsafe(),
+          page,
+          frame: Target.NavigableId.make(id),
+          frames: Events.make({ _tag: "Page", id: page.id }, () => 100),
+          closed: yield* Deferred.make<Target.CloseReason>()
+        }
+        scriptConnections.push(fromScript)
+        Events.publish(target.events.connection, fromScript)
+
+        const fromBrowser: Model.ConnectionEntry = {
+          id: NetworkConnection.Id.make(`browser-${id}`),
+          kind: "webSocket",
+          url: Url.Url.make("ws://example.com/unattributed"),
+          observedBy: "browser",
+          openedAt: DateTime.nowUnsafe(),
+          page,
+          handshake: NetworkRequest.HopId.make(`browser-${id}`),
+          frames: Events.make({ _tag: "Page", id: page.id }, () => 100),
+          closed: yield* Deferred.make<Target.CloseReason>()
+        }
+        browserConnections.push(fromBrowser)
+        Events.publish(target.events.connection, fromBrowser)
+      }
+      yield* Effect.yieldNow
+      for (const id of ["two", "one"]) {
+        Events.publish(
+          target.events.request,
+          new NetworkRequest.NetworkRequest({
+            hop: NetworkRequest.HopId.make(`framed-${id}`),
+            method: "GET",
+            url: Url.Url.make("http://example.com/framed"),
+            resourceType: "webSocket",
+            headers: Headers.empty,
+            cause: Option.none(),
+            initiator: { _tag: "Document", navigable: Target.NavigableId.make(id), navigation: Option.none() },
+            at: 0 as NetworkRequest.NetworkRequest["at"]
+          })
+        )
+        Events.publish(
+          target.events.request,
+          new NetworkRequest.NetworkRequest({
+            hop: NetworkRequest.HopId.make(`browser-${id}`),
+            method: "GET",
+            url: Url.Url.make("ws://example.com/unattributed"),
+            resourceType: "webSocket",
+            headers: Headers.empty,
+            cause: Option.none(),
+            initiator: { _tag: "Unattributed" },
+            at: 0 as NetworkRequest.NetworkRequest["at"]
+          })
+        )
+        yield* Effect.yieldNow
+      }
+      for (const connection of [...scriptConnections, ...browserConnections]) {
+        Events.publish(
+          connection.frames,
+          new NetworkConnection.Frame({
+            direction: "sent",
+            payload: { _tag: "Text", text: String(connection.id) },
+            at: 0 as NetworkConnection.Frame["at"]
+          })
+        )
+      }
+      yield* Effect.yieldNow
+      assert.deepStrictEqual(
+        script.entries.filter((entry) => entry.request.url.endsWith("/framed")).map((entry) => ({
+          hop: String(entry.request.hop),
+          observedBy: Option.getOrUndefined(entry.observedBy),
+          frames: entry.frames.map((frame) => frame.payload)
+        })),
+        [
+          { hop: "framed-two", observedBy: "script", frames: [{ _tag: "Text", text: "script-two" }] },
+          { hop: "framed-one", observedBy: "script", frames: [{ _tag: "Text", text: "script-one" }] }
+        ]
+      )
+      assert.deepStrictEqual(
+        browser.entries.filter((entry) => entry.request.url.endsWith("/unattributed")).map((entry) => ({
+          hop: String(entry.request.hop),
+          observedBy: Option.getOrUndefined(entry.observedBy),
+          frames: entry.frames.map((frame) => frame.payload)
+        })),
+        [
+          { hop: "browser-two", observedBy: "browser", frames: [{ _tag: "Text", text: "browser-two" }] },
+          { hop: "browser-one", observedBy: "browser", frames: [{ _tag: "Text", text: "browser-one" }] }
         ]
       )
     })

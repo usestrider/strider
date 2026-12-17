@@ -32,7 +32,6 @@ import * as FiberSet from "effect/FiberSet"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Scope from "effect/Scope"
-import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Types from "effect/Types"
 import type * as Deadline from "../Deadline.ts"
@@ -181,6 +180,67 @@ export const start = (
       target.events.request,
       (entry) => settings.matches(entry.value.url)
     ).pipe(Scope.provide(own))
+    interface Observed {
+      readonly connection: Model.ConnectionEntry
+      readonly url: string
+      readonly frames: Array<NetworkConnection.Frame>
+      handshake: Recorded | undefined
+      ambiguous: boolean
+    }
+    const handshakes: Array<Recorded> = []
+    const observed: Array<Observed> = []
+    // A handshake is the connection's when it has its URL and came from its page, and its frame where both know it:
+    // Chromium's and WebKit's handshakes in a page's own process name no frame
+    const matches = (item: Observed, each: Recorded): boolean => {
+      if (socketUrl(each.request.url) !== item.url) return false
+      // The browser's own connection names its handshake
+      if (item.connection.handshake !== undefined) return each.request.hop === item.connection.handshake
+      const frame = NetworkRequest.frame(each.request)
+      const sameFrame = item.connection.frame !== undefined && Option.contains(frame, item.connection.frame)
+      if (item.connection.frame !== undefined && Option.isSome(frame) && !sameFrame) return false
+      // A handshake whose hop names no page belongs to the page of its frame, the page's own for a main frame
+      const page = Option.flatMap(each.hop, (hop) => hop.page).pipe(
+        Option.map((page) => page.id),
+        Option.orElse(() => sameFrame ? Option.some(item.connection.page.id) : frame)
+      )
+      return Option.contains(page, item.connection.page.id)
+    }
+    const detach = (item: Observed) => {
+      if (item.handshake !== undefined) {
+        item.handshake.frames.length = 0
+        item.handshake.observedBy = Option.none()
+        item.handshake = undefined
+      }
+      item.frames.length = 0
+      item.ambiguous = true
+    }
+    // Attach frames only when one connection and one handshake match each other uniquely; a second matching
+    // connection or handshake detaches any earlier frames so a HAR never attributes one socket's messages to another
+    const reconcile = () => {
+      for (const item of observed) {
+        if (item.ambiguous) continue
+        const candidates = handshakes.filter((each) => matches(item, each))
+        if (candidates.length === 0) continue
+        if (candidates.length > 1) {
+          detach(item)
+          continue
+        }
+        const handshake = candidates[0]!
+        const claimants = observed.filter((other) => matches(other, handshake))
+        if (claimants.length > 1) {
+          for (const other of claimants) detach(other)
+          continue
+        }
+        if (item.handshake !== handshake) {
+          item.handshake = handshake
+          handshake.observedBy = Option.some(item.connection.observedBy)
+          if (item.frames.length > 0) {
+            handshake.frames.push(...item.frames)
+            item.frames.length = 0
+          }
+        }
+      }
+    }
     yield* Effect.gen(function*() {
       while (true) {
         const entry = yield* Queue.take(queue)
@@ -196,6 +256,10 @@ export const start = (
           done: Deferred.makeUnsafe<void>()
         }
         entries.push(recorded)
+        if (settings.webSocketFrames !== undefined && recorded.request.resourceType === "webSocket") {
+          handshakes.push(recorded)
+          reconcile()
+        }
         // Followed before it is counted, so a wait woken by the count finds it in flight
         yield* FiberSet.run(hops, follow(recorded))
         yield* SubscriptionRef.set(count, entries.length)
@@ -222,47 +286,35 @@ export const start = (
             )
         }
       ).pipe(Scope.provide(own))
-      // Each handshake takes one connection's frames
-      const claimed = new Set<Recorded>()
-      // A handshake is the connection's when it has its URL and came from its page, and its frame where both know it:
-      // Chromium's and WebKit's handshakes in a page's own process name no frame
-      const unclaimed = (connection: Model.ConnectionEntry, url: string) =>
-        entries.find((each) => {
-          if (claimed.has(each) || each.request.resourceType !== "webSocket" || socketUrl(each.request.url) !== url) {
-            return false
-          }
-          // The browser's own connection names its handshake
-          if (connection.handshake !== undefined) return each.request.hop === connection.handshake
-          const frame = NetworkRequest.frame(each.request)
-          const sameFrame = connection.frame !== undefined && Option.contains(frame, connection.frame)
-          if (connection.frame !== undefined && Option.isSome(frame) && !sameFrame) return false
-          // A handshake whose hop names no page belongs to the page of its frame, the page's own for a main frame
-          const page = Option.flatMap(each.hop, (hop) => hop.page).pipe(
-            Option.map((page) => page.id),
-            Option.orElse(() => sameFrame ? Option.some(connection.page.id) : frame)
-          )
-          return Option.contains(page, connection.page.id)
-        })
-      const attach = Effect.fnUntraced(function*(connection: Model.ConnectionEntry) {
-        const frames = captured.get(connection)!
-        captured.delete(connection)
-        // A page script reports its socket as it is created, before the browser reports the handshake's request
-        const url = socketUrl(connection.url)
-        const handshake = unclaimed(connection, url) ?? (yield* SubscriptionRef.changes(count).pipe(
-          Stream.map(() => unclaimed(connection, url)),
-          Stream.filter((each): each is Recorded => each !== undefined),
-          Stream.runHead,
-          Effect.map(Option.getOrUndefined)
-        ))
-        if (handshake === undefined) return
-        claimed.add(handshake)
-        handshake.observedBy = Option.some(connection.observedBy)
-        while (true) handshake.frames.push((yield* Queue.take(frames)).value)
+      const readFrames = Effect.fnUntraced(function*(
+        item: Observed,
+        frames: Queue.Dequeue<Events.Entry<NetworkConnection.Frame>, Events.Failure>
+      ) {
+        while (!item.ambiguous) {
+          const frame = (yield* Queue.take(frames)).value
+          if (item.ambiguous) return
+          if (item.handshake !== undefined) item.handshake.frames.push(frame)
+          else item.frames.push(frame)
+        }
       })
       yield* Effect.gen(function*() {
         while (true) {
           const connection = (yield* Queue.take(connections)).value
-          yield* attach(connection).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
+          const frames = captured.get(connection)!
+          captured.delete(connection)
+          if (stopped) continue
+          const item: Observed = {
+            connection,
+            url: socketUrl(connection.url),
+            frames: [],
+            handshake: undefined,
+            ambiguous: false
+          }
+          observed.push(item)
+          reconcile()
+          if (!item.ambiguous) {
+            yield* readFrames(item, frames).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
+          }
         }
       }).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
     }
