@@ -161,7 +161,10 @@ const explainBudget = 1000
  */
 const explain = (subject: InPage, id: Diagnostics.OperationId): Effect.Effect<Explained> => {
   const none: Explained = { nearest: Option.none(), suggestions: [] }
-  if (subject.steps.length === 0) return Effect.succeed(none)
+  if (
+    subject.steps.length === 0 ||
+    Runtime.pendingNavigation(subject.page.state.getUnsafe(), subject.page.id, subject.page.id) !== undefined
+  ) return Effect.succeed(none)
   // After the expectation's deadline, under a budget of its own
   return Effect.flatMap(
     Operation.record,
@@ -257,10 +260,10 @@ const expectUsing = (
     let provisional = false
     // The locator handler trigger whose wait to be hidden the deadline ended, if one's did, kept on the operation
     const handlerTrigger = () => record.handlerWait
-    const failed = (handlerFailure?: Reason.LocatorHandlerFailed) =>
+    const failed = (handlerFailure?: Reason.LocatorHandlerFailed, skipExplain = false) =>
       Effect.flatMap(
         // A count or absence is about matching nothing, and a title has no locator: nothing to explain
-        handlerFailure !== undefined || expectation._tag === "Count" || expectation._tag === "Hidden" ||
+        skipExplain || handlerFailure !== undefined || expectation._tag === "Count" || expectation._tag === "Hidden" ||
           expectation._tag === "Detached" || expectation._tag === "Title" || expectation._tag === "URL"
           ? Effect.succeed<Explained>({ nearest: Option.none(), suggestions: [] })
           : explain(subject, id),
@@ -286,7 +289,10 @@ const expectUsing = (
       const left = record.left()
       if (left <= 0 && checks > 0) return yield* failed()
       checks++
-      const response: Engine.Response | { readonly error: string; readonly final: boolean } | null = yield* execute(
+      const response:
+        | Engine.Response
+        | { readonly error: string; readonly final: boolean }
+        | { readonly deadline: boolean; readonly pendingNavigation: boolean } = yield* execute(
         checks === 1 ? 0 : Runtime.roundCap(left),
         record,
         provisional
@@ -295,7 +301,8 @@ const expectUsing = (
         Effect.catch((
           failure
         ): Effect.Effect<
-          { readonly error: string; readonly final: boolean } | null,
+          | { readonly error: string; readonly final: boolean }
+          | { readonly deadline: boolean; readonly pendingNavigation: boolean },
           Target.TargetGone | Deadline.Timeout | Expect.ExpectationFailed
         > =>
           failure._tag === "Timeout" || failure._tag === "TargetGone" ?
@@ -307,13 +314,13 @@ const expectUsing = (
             : failure._tag === "Deadline"
             ? Effect.sync(() => {
               if (failure.hint !== undefined) Operation.appendObservation(history, { error: failure.hint })
-              return null
+              return { deadline: true, pendingNavigation: failure.pendingNavigation === true }
             })
             // A dialog nothing will decide holds the page until someone else decides it
             : Effect.succeed({ error: failure.reason.message, final: failure.reason._tag === "PromptBlocking" })
         )
       )
-      if (response === null) return yield* failed()
+      if ("deadline" in response) return yield* failed(undefined, response.pendingNavigation)
       provisional = !("error" in response) && response._tag === "Expected" && response.provisional === true
       if ("error" in response) {
         Operation.appendObservation(history, { error: response.error })
