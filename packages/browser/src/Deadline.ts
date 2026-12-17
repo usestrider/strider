@@ -20,6 +20,7 @@ import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 import * as Diagnostics from "./Diagnostics.ts"
 import * as BrowserClock from "./internal/browserClock.ts"
+import * as Observations from "./internal/observations.ts"
 import type * as MonotonicInstant from "./MonotonicInstant.ts"
 
 /**
@@ -206,7 +207,18 @@ const TimeoutTypeId = "~@usestrider/browser/Deadline/Timeout"
  * an event its filter accepts came before the wait subscribed, the hint names it after that; with a `where`, it says
  * the predicate wasn't checked against that event, since the predicate isn't run at the deadline. The
  * message ends with the hint when there is one, so the failure says what the operation waited on wherever it's
- * printed.
+ * printed. Without a hint, it ends with "last observed" and a kind when the `_tag` of `last`'s value is one of the
+ * fixed kinds Strider's actions record, such as `NotVisible`, `Inert`, or `InputBusy`. The tag alone decides, so a
+ * value recorded with `Operation.observe` is named too when it has one of those tags. Only the kind's name is shown,
+ * never the value's other fields, and any other value, tagged or not, stays out of the message and is read from
+ * `last`.
+ *
+ * `url` is the URL the operation was asked to load, such as `Page.goto`'s, and `None` for an operation that loads
+ * none. A `Timeout` constructed without it, or decoded from data without it, such as one an earlier release
+ * serialized, has `None` too. It is shown as `Diagnostics.CurrentPreset` shows URLs when the operation starts: under
+ * the default, `"strict"`, without credentials or fragment and with each query value `REDACTED`; under `"local"`,
+ * whole. The message names it after the phase, as in `Page.goto timed out while dispatchedUnconfirmed, navigating to
+ * "https://shop.example.com/cart?session=REDACTED"`.
  *
  * **Example** (Recovering when a click may have happened)
  *
@@ -243,12 +255,26 @@ export class Timeout extends Schema.TaggedError<Timeout>(TimeoutTypeId)("Timeout
   last: Schema.Option(Diagnostics.ObservedValue),
   history: Schema.Array(Diagnostics.ObservedValue),
   hint: Schema.Option(Schema.String),
+  /**
+   * The URL the operation was asked to load, as the diagnostics preset showed it when the operation started.
+   * Construction and decoding supply `None` when it is omitted.
+   *
+   * @default Option.none()
+   */
+  url: Schema.Option(Schema.String).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(Option.none())),
+    Schema.withConstructorDefault(Effect.succeed(Option.none()))
+  ),
   diagnostics: Diagnostics.Diagnostics
 }) {
   readonly [TimeoutTypeId] = TimeoutTypeId
   override get message(): string {
-    const base = `${this.operation} timed out while ${this.phase}`
-    return Option.isSome(this.hint) ? `${base}: ${this.hint.value}` : base
+    const phase = `${this.operation} timed out while ${this.phase}`
+    const base = Option.isSome(this.url) ? `${phase}, navigating to "${this.url.value}"` : phase
+    if (Option.isSome(this.hint)) return `${base}: ${this.hint.value}`
+    // Only a kind from Strider's fixed set is named, never a field: any other value can be page or user data
+    const kind = Option.match(this.last, { onNone: () => undefined, onSome: ({ value }) => Observations.kindOf(value) })
+    return kind === undefined ? base : `${base}: last observed ${kind}`
   }
 }
 

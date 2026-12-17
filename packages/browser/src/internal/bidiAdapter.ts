@@ -19,6 +19,7 @@
  *   whose delayed destruction must not be confused with initial about:blank realm reuse.
  */
 import * as Effect from "effect/Effect"
+import type * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
@@ -74,7 +75,7 @@ export const capabilities = (
       entry("network.sizes", "partial", [
         "context opt-in; native counts only; ambiguous cache and redirect evidence unavailable"
       ]),
-      entry("network.sizes.request", "unsupported", ["no proven native sent-byte counts"]),
+      entry("network.sizes.request", "partial", ["sent header bytes only; no proven native sent body counts"]),
       entry("browser.close", "supported"),
       entry("network.sizes.responseHeaders", "supported"),
       entry("network.sizes.responseBody", "supported"),
@@ -97,7 +98,7 @@ export const capabilities = (
         "a loopback proxy per context, which forwards plain HTTP unchanged; needs a launched Firefox; not with proxy"
       ]),
       entry("userContexts.proxy", "supported", [
-        "http, socks5 and socks4 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback stays direct, link-local goes through the proxy"
+        "http, socks5 and socks4 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback and link-local go through the proxy, except loopback on an attached Firefox whose profile doesn't set network.proxy.allow_hijacking_localhost"
       ]),
       entry("userContexts.proxy.socks4", "supported", ["names are resolved at the proxy (SOCKS4a)"]),
       entry("userContexts.proxy.https", "unsupported", ["BiDi proxy settings have no TLS connection to the proxy"]),
@@ -182,6 +183,7 @@ export const capabilities = (
         "opaque partition reachability across surviving descendants and workers is not established; replacement conservatively refuses for the context lifetime"
       ]),
       entry("storageState.partitioned", "supported"),
+      entry("storageState.partitioned.crossSiteAncestor", "supported"),
       entry("popups.opener", "supported"),
       entry("network.responseBody.terminalRedirect", "unsupported", [
         "Firefox does not answer network.getData for a terminal response with status 301, 302, 303, 307, or 308 without a Location header"
@@ -273,6 +275,9 @@ export const capabilities = (
       entry("cookies", "supported"),
       entry("permissions", "supported", ["granted per origin; reset sets the ones granted here back to prompt"]),
       entry("permissions.anyOrigin", "unsupported", ["WebDriver BiDi grants a permission to one origin"]),
+      entry("permissions.localNetwork", "unsupported", [
+        "Firefox has no local-network-access, local-network or loopback-network permission and refuses their names; it doesn't hold back a public page's requests to a loopback address"
+      ]),
       entry("interception.responseBody", "unsupported", [
         "Firefox's network.getData doesn't answer for a response paused as it starts until it's continued"
       ]),
@@ -295,6 +300,7 @@ export const capabilities = (
         "a dedicated worker's requests send the browser's own user-agent header; its navigator.userAgent is emulated " +
         "as the worker starts"
       ]),
+      entry("emulation.clientHints", "unsupported", ["Firefox doesn't implement user-agent client hints"]),
       entry("emulation.locale", "supported"),
       entry("emulation.timezone", "supported"),
       entry("emulation.geolocation", "supported"),
@@ -384,6 +390,11 @@ export interface ConnectOptions extends Adapter.ConnectOptions {
    * @default false
    */
   readonly allowSystemAccess?: boolean | undefined
+  /**
+   * What the launched browser's files are read through: a recording's file is checked for a frame before it is
+   * handed back. Without it, a launched browser's connection refuses to record video.
+   */
+  readonly fileSystem?: FileSystem.FileSystem | undefined
 }
 
 // ── The fold ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -434,7 +445,10 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
     }),
   ended: (_session, reason) =>
     Effect.suspend(() => {
-      if (reason.why === "connectionLost") State.releaseProxy(state)
+      if (reason.why === "connectionLost") {
+        State.releaseProxy(state)
+        Capture.screencastsLost(state)
+      }
       if (reason.why === "connectionLost" || reason.why === "modelUnavailable") {
         const why: L1Target.CloseReason = reason.why === "connectionLost"
           ? Kit.closed(state)
@@ -466,7 +480,15 @@ export const connect: (
     const client = yield* ProtocolClient.make(transport, BidiWire.wire, {
       fold: (control) => {
         buffer.connect(control)
-        state = State.make({ cleanupScope, connect: options, ids: Kit.makeIds(), buffer, control, root: () => root })
+        state = State.make({
+          cleanupScope,
+          connect: options,
+          ids: Kit.makeIds(),
+          buffer,
+          control,
+          root: () => root,
+          fileSystem: options.fileSystem
+        })
         return fold(state)
       }
     })
@@ -475,14 +497,11 @@ export const connect: (
     const on = Protocol.on(root)
 
     const failConnect = (error: Protocol.ProtocolError) =>
-      Launch.fail(
-        new Browser.ConnectionFailed({
-          stage: "handshake",
-          hint: error.message.includes("Maximum number of active sessions")
-            ? `${error.message}: Firefox allows one WebDriver BiDi session at a time, and another client holds it; a session ends with session.end, not when its connection closes, or with the browser`
-            : error.message
-        }),
-        "connect"
+      Launch.handshakeFailed(
+        error,
+        error.message.includes("Maximum number of active sessions")
+          ? ": Firefox allows one WebDriver BiDi session at a time, and another client holds it; a session ends with session.end, not when its connection closes, or with the browser"
+          : ""
       )
     let product = "WebDriver BiDi"
     let version = ""
@@ -564,7 +583,13 @@ export const connect: (
     // before `session.end`, and the connection stays open until the process exits
     if (options.ownership === "launched" && options.exited !== undefined) {
       const exited = options.exited
-      yield* Effect.addFinalizer(() => Launch.closeGracefully("Firefox.close", BidiBrowser.close().pipe(on), exited))
+      yield* Effect.addFinalizer(() =>
+        Launch.closeGracefully(
+          "Firefox.close",
+          Effect.andThen(Capture.stopScreencasts(state), BidiBrowser.close().pipe(on)),
+          exited
+        )
+      )
     }
     // A browser Strider didn't launch outlives the connection: the blank tabs that keep its windows, Strider's own,
     // close before the session ends
@@ -579,11 +604,14 @@ export const connect: (
       info,
       capabilities: capabilitySet,
       pauseScope: "context",
+      continueKeepsCookie: true,
+      defaultFocus: "system",
       closing: Kit.closing(state),
       closeBrowser: () =>
         Kit.closeBrowser(
           state,
-          BidiBrowser.close().pipe(on),
+          // Firefox leaves an empty file of a screencast running as it exits, so each is stopped first
+          Effect.andThen(Capture.stopScreencasts(state), BidiBrowser.close().pipe(on)),
           options.ownership === "launched" && options.exited !== undefined ? options.exited : client.closed
         ),
       // Its `historyUpdated` is also what a `history.pushState` to the same URL sends
@@ -650,6 +678,7 @@ export const connect: (
       setCookies: (context, list) => Storage.setCookies(state, context, list),
       deleteCookies: (context, list) => Storage.deleteCookies(state, context, list),
       clearCookies: (context) => Storage.clearCookies(state, context),
+      permissionNames: (name) => [name],
       grantPermissions: (context, origin, permissions, setting) =>
         Storage.grantPermissions(state, context, origin, permissions, setting),
       resetPermissions: (context) => Storage.resetPermissions(state, context),

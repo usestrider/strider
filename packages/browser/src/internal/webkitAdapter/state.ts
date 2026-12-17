@@ -30,6 +30,8 @@ import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as Groups from "../objectGroups.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
+import type * as RequestSizes from "../requestSizes.ts"
+import type * as RequestTiming from "../requestTiming.ts"
 import * as Retired from "../retired.ts"
 import type * as WebKitAutomation from "../webkitAutomation.ts"
 import * as WebKitWire from "../webkitWire.ts"
@@ -37,8 +39,8 @@ import * as WebKitWire from "../webkitWire.ts"
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
 export interface ContextEntry {
-  readonly requestSizes?: Map<string, import("../requestSizes.ts").Collector> | undefined
-  readonly requestTiming?: Map<string, import("../requestTiming.ts").Collector> | undefined
+  readonly requestSizes?: Map<string, RequestSizes.Collector> | undefined
+  readonly requestTiming?: Map<string, RequestTiming.Collector> | undefined
   readonly id: UserContext.Id
   /** WebKit's id; the default context's too, once a page in it reports it. */
   browserContextId: string | undefined
@@ -147,8 +149,12 @@ export interface RealmEntry extends Kit.RealmNode {
 
 /** Why a realm's page is closing, once a close command or its context's removal closes it. */
 export const closingOf = (state: State, realm: RealmEntry) => (): L1Target.CloseReason | undefined =>
-  realm.target.page.closing ??
-    (realm.target.page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
+  closingReason(state, realm.target.page)
+
+/** Why a page is closing, as far as the adapter knows: by command, with its context, or with the browser. */
+export const closingReason = (state: State, page: PageEntry): L1Target.CloseReason | undefined =>
+  page.closing ??
+    (page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
 
 export interface NavigationEntry extends Kit.NavigationNode {
   readonly frame: FrameEntry
@@ -199,8 +205,22 @@ export interface RequestEntry {
   readonly cause: Option.Option<NetworkRequest.Cause>
   /** Each hop's body, as `Network.requestWillBeSent` carried it, text (Q164; Q221). */
   readonly postData: Array<string | undefined>
+  /** The current hop's method, from its request event. */
+  method: string
   /** The current hop's headers as the request event gave them, which leave its cookies out (Q158). */
   requestHeaders: Network.Headers
+  /**
+   * The hop a route paused at its request phase: its response carries no headers as sent, so they wait for
+   * `Network.loadingFinished`'s metrics.
+   */
+  pausedHop?: NetworkRequest.HopId | undefined
+  /**
+   * The headers WebKit accepted a route's continue of the paused hop with, which a redirect or a failure, reported
+   * with no headers as sent, falls back to. They lack what the network adds, such as `Content-Length` and `Host`.
+   */
+  routedHeaders?: Network.Headers | undefined
+  /** The paused hop's headers as sent are still to be reported. */
+  sentPending?: boolean | undefined
   /**
    * A document's response body, read as its load finished where a body collection is declared: WebKit forgets it
    * once the page navigates on (Q179).
@@ -299,9 +319,11 @@ export interface State extends Kit.Ending {
   readonly pairedHandles: Set<string>
   readonly pairing: Semaphore.Semaphore
   /**
-   * Held while a page is given emulated focus and the browser's other emulated pages are checked, so that one page's
-   * activation never falls between another's activation and its check. One per launched browser, since every
+   * Held while a page is given emulated focus and the browser's other emulated pages are checked, and while a page
+   * created under the system's focus is given it, which nothing checks, so that one page's activation never falls
+   * between another's activation and its check. One per launched browser, since every
    * context's process puts its windows on the same display, whose window manager moves focus across all of them.
+   * Taken only through `withFocusPermit`, which waits for it no longer than the operation's deadline.
    */
   readonly focusPermit: Semaphore.Semaphore
   /** The window's size less the viewport's, measured once per process: its toolbar. */

@@ -51,7 +51,7 @@ it.effect("allocates a bridge declaration only in the requesting context and rem
       const sibling = yield* Browser.newContext()
       assert.strictEqual(installations, 0)
       assert.strictEqual(evaluations, 0)
-      const route = yield* first.routeWebSocket("**", () => Effect.void, { implementation: "script" })
+      const route = yield* first.routeWebSocket("**", (socket) => socket.fail, { implementation: "script" })
       assert.strictEqual(installations, 1)
       assert.strictEqual(active.size, 1)
       assert.deepStrictEqual([...active.values()], [{ _tag: "UserContext", context: first.id }])
@@ -176,7 +176,7 @@ it.effect("drains rejected constructor lookups before processing another admissi
     )
     yield* Effect.gen(function*() {
       const context = yield* Browser.newContext()
-      const registration = yield* context.routeWebSocket("**", () => Effect.void, { implementation: "script" })
+      const registration = yield* context.routeWebSocket("**", (socket) => socket.fail, { implementation: "script" })
       const realm = Target.RealmId.make("R-constructors")
       for (let id = 1; id <= 16; id++) {
         yield* bridge.captured(realm, "shim" as Adapter.HandleId)
@@ -234,7 +234,7 @@ it.effect("rejects new sends as soon as close is observed while retaining reserv
       const context = yield* Browser.newContext()
       const registration = yield* context.routeWebSocket(
         "**",
-        (socket) => Deferred.succeed(captured, socket).pipe(Effect.asVoid),
+        (socket) => Deferred.succeed(captured, socket).pipe(Effect.andThen(socket.fail)),
         { implementation: "script" }
       )
       const realm = Target.RealmId.make("R-closed")
@@ -314,7 +314,7 @@ it.effect("ends owned connections even when the browser cannot acknowledge remov
       const context = yield* Browser.newContext()
       const registration = yield* context.routeWebSocket(
         "**",
-        (socket) => Deferred.succeed(captured, socket).pipe(Effect.asVoid),
+        (socket) => Deferred.succeed(captured, socket).pipe(Effect.andThen(socket.fail)),
         { implementation: "script" }
       )
       const realm = Target.RealmId.make("R-unacknowledged")

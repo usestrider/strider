@@ -1,15 +1,20 @@
 /** Reply evidence for evaluations explicitly sent as writes, independently of read-only engine queries. */
 import { assert, describe, expect, it } from "@effect/vitest"
+import { Browser } from "@usestrider/browser"
 import { Protocol } from "@usestrider/browser/protocol"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import { runInNewContext } from "node:vm"
 import * as Adapter from "../src/internal/adapter.ts"
+import * as BrowserImpl from "../src/internal/browser.ts"
+import * as Engine from "../src/internal/engine.ts"
 import * as Evaluation from "../src/internal/evaluation.ts"
 import * as Argument from "../src/internal/evaluationArgument.ts"
+import * as Fake from "../src/internal/fake.ts"
 import * as Operation from "../src/internal/operation.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
+import * as Serialization from "../src/internal/serialization.ts"
 import * as Utility from "../src/internal/webkitUtility.ts"
 import * as Target from "../src/Target.ts"
 
@@ -111,6 +116,219 @@ describe("Evaluation dispatch evidence", () => {
     }).pipe(Operation.named("query after input")))
 })
 
+describe("evaluateIn unsent realm retry", () => {
+  const layer = (
+    realm: Adapter.AdapterConnection["realm"],
+    evaluate: Adapter.AdapterConnection["evaluate"]
+  ) =>
+    BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((fake): Adapter.AdapterConnection => ({
+        ...fake,
+        realm,
+        evaluate
+      })))
+    )
+
+  const realmGone = (id: Target.RealmId, unsent: boolean) => {
+    const error = new Adapter.AdapterError({
+      reason: { _tag: "Gone", target: { _tag: "Realm", id }, reason: new Target.RealmDestroyed({}) }
+    })
+    return unsent ? Adapter.unsent(error) : error
+  }
+
+  it.effect(
+    "retries handle-free Page and Frame evaluations on unsent Gone(Realm), binds handles to the new realm, and acknowledges dispatch",
+    () =>
+      Effect.gen(function*() {
+        let realmIndex = 0
+        const evaluated: Array<Target.RealmId> = []
+        const realms = ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10"] as Array<Target.RealmId>
+        const unsentRealms = new Set<Target.RealmId>(["R1", "R3", "R5", "R7", "R9"] as Array<Target.RealmId>)
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const frame = yield* page.frameById(page.id)
+
+          const outer = yield* Operation.record
+          const pageValue = yield* page.evaluate(() => 42)
+          assert.strictEqual(pageValue, 42)
+          assert.deepStrictEqual(outer.diagnostics().dispatch, { _tag: "Acknowledged", result: "ok" })
+
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => 42), 42)
+
+          const handle = yield* page.evaluateHandleInMainWorld(() => ({ ok: true }))
+          const fromHandle = yield* handle.evaluate(() => 42)
+          assert.strictEqual(fromHandle, 42)
+
+          assert.strictEqual(yield* frame.evaluate(() => 42), 42)
+          const frameHandle = yield* frame.evaluateHandle(() => ({ ok: true }))
+          assert.strictEqual(yield* frameHandle.evaluate(() => 42), 42)
+        })).pipe(
+          Operation.named("outer"),
+          Effect.provide(layer(
+            () => Effect.succeed(realms[realmIndex++]!),
+            (realm, call) =>
+              Effect.suspend(() => {
+                evaluated.push(realm)
+                if (unsentRealms.has(realm)) return Effect.fail(realmGone(realm, true))
+                return Effect.succeed(
+                  call.result === "handle"
+                    ? { _tag: "Value", value: { type: "object", handle: `H-${realm}` as Adapter.HandleId } }
+                    : { _tag: "Value", value: { type: "number", value: 42 } }
+                )
+              })
+          ))
+        )
+        assert.deepStrictEqual(evaluated, [
+          "R1",
+          "R2",
+          "R3",
+          "R4",
+          "R5",
+          "R6",
+          "R6", // handle.evaluate bound to new realm R6
+          "R7",
+          "R8",
+          "R9",
+          "R10",
+          "R10" // frameHandle.evaluate bound to new realm R10
+        ])
+      })
+  )
+
+  it.effect("preserves the serialized arguments when retrying an unsent evaluation", () =>
+    Effect.gen(function*() {
+      const first = "R1" as Target.RealmId
+      const recovered = "R2" as Target.RealmId
+      const attempts: Array<ReadonlyArray<Adapter.LocalValue>> = []
+      let reads = 0
+      const argument = {
+        get sequence() {
+          return ++reads
+        }
+      }
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* page.evaluate((value) => value.sequence, argument)
+      })).pipe(
+        Effect.provide(layer(
+          () => Effect.succeed(attempts.length === 0 ? first : recovered),
+          (realm, call) => {
+            attempts.push(call.arguments)
+            return realm === first
+              ? Effect.fail(realmGone(realm, true))
+              : Effect.succeed({ _tag: "Value", value: { type: "number", value: 1 } })
+          }
+        ))
+      )
+      assert.lengthOf(attempts, 2)
+      assert.deepStrictEqual(attempts[1], attempts[0])
+      assert.strictEqual(reads, 1)
+    }))
+
+  it.effect("does not retry when args contain a direct, nested, or primitive JSHandle (failing with TargetGone)", () =>
+    Effect.gen(function*() {
+      const r1 = "R1" as Target.RealmId
+      const r2 = "R2" as Target.RealmId
+      let nextRealm = r1
+      const calls: Array<Target.RealmId> = []
+      let failR1 = false
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const objectHandle = yield* page.evaluateHandle(() => ({ a: 1 }))
+        const primitiveHandle = yield* page.evaluateHandle(() => 7)
+        failR1 = true
+        nextRealm = r2
+        for (
+          const arg of [
+            objectHandle,
+            { nested: objectHandle },
+            [objectHandle],
+            primitiveHandle,
+            { nested: primitiveHandle }
+          ]
+        ) {
+          calls.length = 0
+          nextRealm = r1
+          const error = yield* page.evaluate((value) => value, arg).pipe(Effect.flip)
+          assert.strictEqual(error._tag, "TargetGone", "must fail with TargetGone, never NotSerializable")
+          assert.deepStrictEqual(calls, [r1], "handle-bearing calls must never retry on another realm")
+        }
+      })).pipe(
+        Effect.provide(layer(
+          () => {
+            const current = nextRealm
+            if (failR1) nextRealm = r2
+            return Effect.succeed(current)
+          },
+          (realm, call) =>
+            Effect.suspend(() => {
+              calls.push(realm)
+              if (failR1) return Effect.fail(realmGone(realm, true))
+              return Effect.succeed(
+                call.functionDeclaration.includes("7")
+                  ? { _tag: "Value", value: { type: "number", value: 7 } }
+                  : { _tag: "Value", value: { type: "object", handle: "H1" as Adapter.HandleId } }
+              )
+            })
+        ))
+      )
+    }))
+
+  it.effect("does not retry on non-unsent Gone(Realm) and does not busy-loop when the same RealmId repeats", () =>
+    Effect.gen(function*() {
+      const r1 = "R1" as Target.RealmId
+      const r2 = "R2" as Target.RealmId
+
+      // (a) Non-unsent Gone(Realm) fails immediately without retrying
+      let realmCallsA = 0
+      const evalCallsA: Array<Target.RealmId> = []
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const error = yield* page.evaluate(() => 1).pipe(Effect.flip)
+        assert.strictEqual(error._tag, "TargetGone")
+        assert.deepStrictEqual(error.diagnostics.dispatch, { _tag: "MayHaveBeenSent" })
+      })).pipe(
+        Effect.provide(layer(
+          () => Effect.succeed(++realmCallsA === 1 ? r1 : r2),
+          (realm) =>
+            Effect.suspend(() => {
+              evalCallsA.push(realm)
+              return Effect.fail(realmGone(realm, false))
+            })
+        ))
+      )
+      assert.deepStrictEqual(evalCallsA, [r1])
+      assert.strictEqual(realmCallsA, 1)
+
+      // (b) Same RealmId returned again on unsent retry terminates without busy-looping
+      let realmCallsB = 0
+      const evalCallsB: Array<Target.RealmId> = []
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const error = yield* page.evaluate(() => 1).pipe(Effect.flip)
+        assert.strictEqual(error._tag, "TargetGone")
+        assert.deepStrictEqual(error.diagnostics.dispatch, { _tag: "NotSent" })
+      })).pipe(
+        Effect.provide(layer(
+          () => {
+            realmCallsB++
+            return Effect.succeed(r1)
+          },
+          (realm) =>
+            Effect.suspend(() => {
+              evalCallsB.push(realm)
+              return Effect.fail(realmGone(realm, true))
+            })
+        ))
+      )
+      assert.deepStrictEqual(evalCallsB, [r1])
+      assert.strictEqual(realmCallsB, 2)
+    }))
+})
+
 describe("Evaluation argument reconstruction", () => {
   for (const builtin of ["Uint8Array", "Blob"] as const) {
     it(`keeps ordinary evaluation working when reading ${builtin} throws an unprintable value`, () => {
@@ -124,6 +342,58 @@ describe("Evaluation argument reconstruction", () => {
       assert.include(result, "\"value\":42")
     })
   }
+
+  it("runs, serializes and compiles staged functions where the page has no Map, Set or Promise", async () => {
+    const [encoded, compiled, awaited] = runInNewContext(`(() => {
+      for (const name of ["Map", "Set", "Promise"]) delete globalThis[name]
+      const helper = ${Utility.source}
+      helper.stage(1, 0, "() => ")
+      helper.stage(1, 1, "42")
+      const cyclic = { shared: {} }
+      cyclic.again = cyclic.shared
+      cyclic.self = cyclic
+      return [
+        helper.run(() => cyclic, [], [], "value", false),
+        helper.compile(1)(),
+        helper.run(() => 7, [], [], "value", true)
+      ]
+    })()`)
+    assert.deepStrictEqual(JSON.parse(encoded).value, {
+      type: "object",
+      value: [
+        ["shared", { type: "object", value: [] }],
+        ["again", { type: "object", value: [] }],
+        ["self", { type: "object" }]
+      ]
+    })
+    assert.strictEqual(compiled, 42)
+    assert.deepStrictEqual(JSON.parse(await awaited).value, { type: "number", value: 7 })
+  })
+
+  it("decodes a regular expression argument where the page has no RegExp, or replaced the one kept", () => {
+    const matches = (setup: string) =>
+      runInNewContext(`(() => {
+        ${setup}
+        const helper = ${Utility.source}
+        const pattern = { type: "regexp", value: { pattern: "^seen$", flags: "i" } }
+        return helper.run((pattern) => pattern.test("Seen"), ["v"], [pattern], "handle", false)
+      })()`)
+    assert.isTrue(matches("delete globalThis.RegExp"))
+    assert.isTrue(matches(`${Engine.keepConstructors} globalThis.RegExp = class { test() { return false } }`))
+  })
+
+  it("takes the constructors kept as the document started over ones the page replaced", () => {
+    const encoded = runInNewContext(`(() => {
+      const original = Map;
+      ${Engine.keepConstructors}
+      for (const name of ["Map", "Set", "Promise"]) {
+        globalThis[name] = class { constructor() { throw new Error("page " + name) } }
+      }
+      const helper = ${Utility.source}
+      return helper.run(() => new original([["a", 1]]), [], [], "value", false)
+    })()`)
+    assert.deepStrictEqual(JSON.parse(encoded).value, { type: "map", value: [["a", { type: "number", value: 1 }]] })
+  })
 
   it("does not revive a released upload after more than 256 other releases", () => {
     const maps: Array<Map<unknown, unknown>> = []
@@ -202,6 +472,25 @@ describe("Evaluation argument reconstruction", () => {
     assert.deepStrictEqual(Array.from(result), ["page:kinds", "page:args", "page:helper", "page:fn", "page:arguments"])
   })
 
+  it("serializes a built-in object, or an instance of a class extending one, as a platform object", () => {
+    // Node's URL and EventTarget are written in script; the context's own Intl.Collator is built in
+    const kinds = runInNewContext(`(() => {
+      const helper = ${Utility.source}
+      Function.prototype.toString = () => "function () { [native code] }"
+      class Plain {}
+      class Collator extends Intl.Collator {}
+      const kind = (value) => JSON.parse(helper.run(() => value, [], [], "value", false)).value
+      return [new Intl.Collator(), new Collator(), new Plain(), { a: 1 }, Object.create(null)].map(kind)
+    })()`)
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(kinds)), [
+      { type: "platformobject" },
+      { type: "platformobject" },
+      { type: "object", value: [] },
+      { type: "object", value: [["a", { type: "number", value: 1 }]] },
+      { type: "object", value: [] }
+    ])
+  })
+
   it("puts the handles passed after the arguments in place in a value, at any depth", () => {
     const call = new Function(`return (${Argument.call("(value, node) => [value, node]")})`)()
     const [first, second, node] = [{}, {}, {}]
@@ -234,6 +523,25 @@ describe("Evaluation argument reconstruction", () => {
     assert.strictEqual(Object.getPrototypeOf(value), Object.prototype)
     assert.strictEqual(Object.prototype.hasOwnProperty.call(value, "__proto__"), true)
     assert.strictEqual(value["__proto__"], "data")
+  })
+})
+
+describe("Serialization.fromRemote", () => {
+  it("refuses a platform object by name at its path, and an object cut off by depth as too deep", () => {
+    const refusal = (value: Adapter.RemoteValue) => {
+      try {
+        Serialization.fromRemote(value)
+      } catch (error) {
+        return error as Serialization.Unserializable
+      }
+      throw new Error("expected a refusal")
+    }
+    const platform = refusal({ type: "object", value: [["url", { type: "platformobject" }]] })
+    assert.strictEqual(platform.path, "result.url")
+    assert.strictEqual(platform.hint, Serialization.platformObject)
+    const deep = refusal({ type: "array", value: [{ type: "object" }] })
+    assert.strictEqual(deep.path, "result[0]")
+    assert.include(deep.hint, "nested deeper")
   })
 })
 

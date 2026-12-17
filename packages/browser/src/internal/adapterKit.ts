@@ -41,12 +41,14 @@ import * as FiberSet from "effect/FiberSet"
 import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
+import * as Semaphore from "effect/Semaphore"
 import * as ConsoleMessage from "../ConsoleMessage.ts"
 import * as NetworkRequest from "../NetworkRequest.ts"
 import type * as PageNavigation from "../PageNavigation.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import * as Target from "../Target.ts"
 import * as Adapter from "./adapter.ts"
+import * as BrowserOwnedHeaders from "./browserOwnedHeaders.ts"
 import type * as ConsoleFormat from "./consoleFormat.ts"
 import * as ConsolePreview from "./consolePreview.ts"
 import type * as ProtocolClient from "./protocolClient.ts"
@@ -169,13 +171,16 @@ export const realmGone = (
 /**
  * A command in a realm that failed: `Gone` where the realm ended or its session did, as when its page closed
  * while the command was in flight, or where the browser no longer holds the object the command named (its
- * context was discarded before the event that retires the realm arrived); the protocol's error otherwise.
+ * context was discarded before the event that retires the realm arrived); the protocol's error otherwise. A command
+ * whose reply missed its deadline stays `NoReply`, whatever its realm did meanwhile: nothing said whether it ran.
  */
 export const realmFailure =
   (realm: RealmNode, closing?: () => Target.CloseReason | undefined) =>
   (error: Protocol.ProtocolError): Adapter.AdapterError =>
-    realm.ended || error.reason._tag === "SessionEnded" ||
-      (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchObject")
+    error.reason._tag !== "NoReply" && (
+        realm.ended || error.reason._tag === "SessionEnded" ||
+        (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchObject")
+      )
       ? realmGone(realm, closing)
       : protocolError(error)
 
@@ -283,6 +288,11 @@ export interface FactBuffer {
    */
   readonly later: (effect: Effect.Effect<unknown, unknown>) => void
   /**
+   * As `later`, but started only once every fact emitted before it has been delivered, however many flushes a place
+   * `hold` took keeps them back: for a command that must not overtake those facts.
+   */
+  readonly afterDelivery: (effect: Effect.Effect<unknown, unknown>) => void
+  /**
    * Starts work now that outlives the operation starting it, such as a watch on a page, in the connection's scope:
    * its failure is ignored, and it ends with the connection. From the fold, use `later`.
    */
@@ -292,7 +302,18 @@ export interface FactBuffer {
    * value.
    */
   readonly waitFor: <A>(check: () => A | undefined) => Effect.Effect<A>
-  /** Delivers the facts so far, wakes what they satisfy, and starts what `later` queued. */
+  /** Whether any emitted fact is still held or being delivered to the sink. */
+  readonly hasPending: () => boolean
+  /**
+   * Waits until every fact emitted so far has been delivered to the sink, returning at once when nothing is held or
+   * in flight.
+   */
+  readonly delivered: Effect.Effect<void>
+  /**
+   * Delivers the facts so far, wakes what they satisfy, and starts what `later` queued. Flushes deliver one at a
+   * time: one that overlaps another waits for it, so it returns once the facts the other took are delivered too.
+   * The sink must never flush.
+   */
   readonly flush: Effect.Effect<void>
   /** Runs `facts` in the worker after every event received so far, then flushes (`FoldControl.run`). */
   readonly run: (facts: () => void) => Effect.Effect<void>
@@ -305,37 +326,104 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
   Effect.map(FiberSet.makeRuntime<never, unknown, unknown>(), (fork) => {
     // A place `hold` took: `facts` is undefined until it is filled
     interface Place {
-      facts: Array<Adapter.Fact | Place> | undefined
+      facts: Array<Entry> | undefined
     }
-    const out: Array<Adapter.Fact | Place> = []
+    // Where `afterDelivery` was called: its work starts once the facts before it are delivered
+    interface Mark {
+      readonly start: Effect.Effect<unknown, unknown>
+    }
+    // A caller waiting for every fact emitted so far to be delivered
+    interface DeliveryWaiter {
+      readonly resume: () => void
+    }
+    type Entry = Adapter.Fact | Place | Mark | DeliveryWaiter
+    const out: Array<Entry> = []
     // Where facts go: `out`, or a place being filled
     let into = out
+    let inFlight = false
     let queued: Array<Effect.Effect<unknown, unknown>> = []
     const waiters = new Set<() => void>()
     let control: ProtocolClient.FoldControl | undefined
     const emit = (fact: Adapter.Fact): void => void into.push(fact)
-    const isPlace = (entry: Adapter.Fact | Place): entry is Place => !("_tag" in entry)
-    // The facts ready to deliver, in order, up to the first place not filled yet, which stays with what follows it
-    const ready = (): Array<Adapter.Fact> => {
+    // The facts ready to deliver, in order, with each delivery waiter kept right after the last fact emitted before
+    // it, and the work marked among them, up to the first place not filled yet, which stays with what follows it
+    const ready = () => {
+      const starts: Array<Effect.Effect<unknown, unknown>> = []
+      let facts = false
       let index = 0
       while (index < out.length) {
         const entry = out[index]!
-        if (!isPlace(entry)) index++
-        else if (entry.facts === undefined) break
+        if ("_tag" in entry) {
+          facts = true
+          index++
+        } else if ("start" in entry) {
+          starts.push(entry.start)
+          out.splice(index, 1)
+        } else if ("resume" in entry) {
+          index++
+        } else if (entry.facts === undefined) break
         else out.splice(index, 1, ...entry.facts)
       }
-      return out.splice(0, index) as Array<Adapter.Fact>
+      return { facts, items: out.splice(0, index) as Array<Adapter.Fact | DeliveryWaiter>, starts }
     }
+    // One flush delivers at a time, so a flush that overlaps another, as one an operation runs beside the worker's
+    // does, takes nothing and starts nothing until the facts before it are applied. What a flush wakes can flush in
+    // turn, so it wakes it once the next may deliver.
+    const delivering = Semaphore.makeUnsafe(1)
+    const deliver = Effect.suspend(() => {
+      const { facts, items, starts } = ready()
+      if (!facts) {
+        for (const item of items) {
+          if ("resume" in item) item.resume()
+        }
+        return Effect.succeed({ starts })
+      }
+      inFlight = true
+      return Effect.forEach(items, (item) => ("_tag" in item ? sink(item) : Effect.sync(item.resume)), {
+        discard: true
+      }).pipe(
+        Effect.ensuring(Effect.sync(() => {
+          inFlight = false
+        })),
+        Effect.as({ starts })
+      )
+    })
+    // A flush waiting its turn has taken nothing, so its caller can still interrupt it. `withPermit` takes the turn and
+    // registers its release in one step, so no interruption keeps the turn. Facts a flush took are in no other, so it
+    // delivers them all, and once its turn is over starts what waits on them, even if its caller is interrupted.
     const flush = Effect.suspend(() => {
-      const facts = ready()
-      return Effect.forEach(facts, sink, { discard: true }).pipe(
-        Effect.andThen(Effect.sync(() => {
+      let delivered: {
+        readonly starts: ReadonlyArray<Effect.Effect<unknown, unknown>>
+      } | undefined
+      return deliver.pipe(
+        Effect.map((result) => void (delivered = result)),
+        Effect.uninterruptible,
+        delivering.withPermit,
+        Effect.ensuring(Effect.sync(() => {
+          if (delivered === undefined) return
           for (const waiter of Array.from(waiters)) waiter()
           const list = queued
           queued = []
           for (const effect of list) fork(Effect.ignore(effect))
+          for (const effect of delivered.starts) fork(Effect.ignore(effect))
         }))
       )
+    })
+    const hasPending = () => out.length > 0 || inFlight
+    const delivered: Effect.Effect<void> = Effect.suspend(() => {
+      if (out.length === 0) return inFlight ? delivering.withPermit(Effect.void) : Effect.void
+      return Effect.callback<void>((resume) => {
+        if (out.length === 0) {
+          resume(inFlight ? delivering.withPermit(Effect.void) : Effect.void)
+          return
+        }
+        const entry: DeliveryWaiter = { resume: () => resume(Effect.void) }
+        out.push(entry)
+        return Effect.sync(() => {
+          const index = out.indexOf(entry)
+          if (index >= 0) out.splice(index, 1)
+        })
+      })
     })
     return {
       emit,
@@ -353,7 +441,7 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
         into.push(place)
         return (first) => {
           if (place.facts !== undefined) return
-          const facts: Array<Adapter.Fact | Place> = []
+          const facts: Array<Entry> = []
           const outer = into
           into = facts
           try {
@@ -365,6 +453,7 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
         }
       },
       later: (effect) => void queued.push(effect),
+      afterDelivery: (effect) => void into.push({ start: effect }),
       start: (effect) => void fork(Effect.ignore(effect)),
       waitFor: <A>(check: () => A | undefined) =>
         Effect.callback<A>((resume) => {
@@ -379,6 +468,8 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
           waiters.add(waiter)
           return Effect.sync(() => void waiters.delete(waiter))
         }),
+      hasPending,
+      delivered,
       flush,
       run: (facts) =>
         Effect.suspend(() => {
@@ -549,7 +640,8 @@ export const neverStarted = (
         navigation: options.navigation,
         navigable: options.navigable,
         url: Urls.reported(options.url),
-        initiatedAs: "crossDocument"
+        initiatedAs: "crossDocument",
+        sameDocument: false
       })
       buffer.emit({
         _tag: "NavigationEnded",
@@ -639,17 +731,17 @@ const own = (headers: Readonly<Record<string, string>>, name: string) => Object.
 const lowered = (headers: Readonly<Record<string, string>>): Record<string, string> =>
   Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]))
 
-// The length belongs to each hop's own body, which the browser sets
-const withoutLength = (headers: Record<string, string>) =>
-  Object.fromEntries(Object.entries(headers).filter(([name]) => name !== "content-length"))
+// A route can't change the browser's own headers, such as each hop's own body's length or its cookies
+const withoutBrowserOwned = (headers: Record<string, string>) =>
+  Object.fromEntries(Object.entries(headers).filter(([name, value]) => !BrowserOwnedHeaders.owned(name, value)))
 
 /** The change from `paused` to `sent`, or `undefined` when there is none. */
 export const headerChange = (
   sent: Readonly<Record<string, string>>,
   paused: Readonly<Record<string, string>>
 ): HeaderChange | undefined => {
-  const after = withoutLength(lowered(sent))
-  const before = withoutLength(lowered(paused))
+  const after = withoutBrowserOwned(lowered(sent))
+  const before = withoutBrowserOwned(lowered(paused))
   const set = Object.fromEntries(
     Object.entries(after).filter(([name, value]) => !own(before, name) || before[name] !== value)
   )
@@ -716,6 +808,52 @@ export const stackFrames = (
     column: frame.columnNumber + 1 - base,
     scriptId: frame.scriptId === undefined || frame.scriptId === "" ? Option.none() : Option.some(frame.scriptId)
   }))
+
+/** A frame of a stack to write as V8 does: one with no line or column, as stock WebKit gives some, writes none. */
+export interface V8Frame {
+  readonly functionName: string
+  /** As the browser gives it, since a script's `sourceURL` may be any name, such as `app.js`. */
+  readonly url: Option.Option<string>
+  readonly line?: number | undefined
+  readonly column?: number | undefined
+}
+
+/**
+ * A stack as V8 writes `error.stack`: the error's `header` (`Error: boom`), then a line a frame, innermost first:
+ * `    at fn (url:line:column)`, or `    at url:line:column` for an unnamed function, with `<anonymous>` for a script
+ * with no URL. A frame with no position writes only its name, `    at fn`, or `    at <anonymous>` when unnamed.
+ */
+export const v8Stack = (header: string, frames: ReadonlyArray<V8Frame>): string =>
+  [
+    header,
+    ...frames.map((frame) => {
+      if (frame.line === undefined || frame.column === undefined) {
+        return `    at ${frame.functionName === "" ? "<anonymous>" : frame.functionName}`
+      }
+      const place = `${Option.getOrElse(frame.url, () => "<anonymous>")}:${frame.line}:${frame.column}`
+      return frame.functionName === "" ? `    at ${place}` : `    at ${frame.functionName} (${place})`
+    })
+  ].join("\n")
+
+/**
+ * What a frame's place starts with in SpiderMonkey's and JSC's `error.stack`: a URL, JSC's `[native code]`, or nothing
+ * but a position where the script has no URL.
+ */
+const framePlace =
+  /@(?=[a-z][a-z\d+.-]*:\/\/|(?:about|blob|data|javascript):|\[(?:native|wasm) code\]$|(?::\d+:\d+)?$)/i
+
+/**
+ * A `fn@place` line of SpiderMonkey's or JSC's `error.stack`, as its function's name and its place. Either may hold an
+ * `@`, as a method named `load@file` or a URL with `pkg@1.0` does, so the line divides at the first one a URL follows.
+ * A script named by a relative `sourceURL`, such as `app.js`, has none, and its line divides at the first `@`.
+ */
+export const frameParts = (line: string): { readonly functionName: string; readonly place: string } => {
+  const url = line.search(framePlace)
+  const at = url < 0 ? line.indexOf("@") : url
+  return at < 0
+    ? { functionName: line, place: "" }
+    : { functionName: line.slice(0, at), place: line.slice(at + 1) }
+}
 
 /** An initiator as every wire sends one: its type, a parser's place in the document, and a script's stack. */
 export interface WireInitiator {

@@ -8,7 +8,9 @@
  * - **The gate.** A target starts paused once its page asks (`Target.setPauseOnStart`). While it is, the adapter
  *   enables `Page`, `Network`, `Console` and `Worker`, takes the resource tree (the snapshot the session is synced
  *   with), enables `Runtime`, applies the declarations in force, and resumes it with `Target.resume`, in a
- *   finalizer. A worker waits the same way until `Worker.initialized`.
+ *   finalizer. On a launched browser, a page's first target also keeps its document's constructors for the engine
+ *   (`keepConstructors`), since the bootstrap script doesn't run there. A worker waits the same way until
+ *   `Worker.initialized`.
  */
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
@@ -25,6 +27,7 @@ import * as Target from "../../webkit-stock-protocol/Target.ts"
 import * as Worker from "../../webkit-stock-protocol/Worker.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as Engine from "../engine.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
 import * as Envelope from "../webkitEnvelope.ts"
@@ -33,6 +36,7 @@ import { focusEmulated, pageHandleOf } from "./automation.ts"
 import { mainRealmOf } from "./console.ts"
 import { configureTarget } from "./declare.ts"
 import {
+  closingReason,
   type Event,
   eventContext,
   eventOf,
@@ -202,10 +206,7 @@ export const endedEvent = (
     ? Kit.closed(state)
     : reason.why === "modelUnavailable"
     ? new L1Target.ModelUnavailable({})
-    : page.closing ??
-      (page.context.removing
-        ? new L1Target.PageClosed({ by: "userContextRemoved" })
-        : state.browserEnd ?? new L1Target.PageClosed({ by: "script" }))
+    : closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
   endPage(state, page, why, `webkit: the page proxy's session ended (${reason.why})`)
 }
 
@@ -277,7 +278,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       state.control.sync(session, workerGate(state, worker))
     })
     .on(Worker.workerTerminated, () => {
-      // The worker's session ends with it, and its end carries everything
+      // The worker's session ends with it, and its end carries everything. WebKit can omit this event when the
+      // page's main document is replaced, so that commit ends the page's workers too (`commit`, in `tree.ts`)
     })
 
 // ── The gate ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -352,9 +354,15 @@ export const snapshot = Effect.fnUntraced(function*(
   yield* Runtime.enable().pipe(on)
   yield* Worker.enable().pipe(on)
   // An adopted page's document loaded before we came, and no event will say how far: it's asked (QUIRKS.md,
-  // Q201)
+  // Q201). The bootstrap script doesn't run in a page's first document, so on a launched browser the same read keeps
+  // its constructors for the engine, before the page is ready for its caller
   const readyState = first
-    ? yield* Runtime.evaluate({ expression: "document.readyState", returnByValue: true }).pipe(
+    ? yield* Runtime.evaluate({
+      expression: `${
+        state.automation === undefined ? "" : Engine.keepConstructors + Engine.keepWindow(false)
+      } document.readyState`,
+      returnByValue: true
+    }).pipe(
       on,
       Effect.map(({ result }) => result.value as unknown),
       Effect.option

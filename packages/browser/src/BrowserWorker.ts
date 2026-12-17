@@ -11,7 +11,7 @@
  * @stability unstable
  * @since 0.1.0
  */
-import * as Effect from "effect/Effect"
+import type * as Effect from "effect/Effect"
 import type * as Inspectable from "effect/Inspectable"
 import type * as Pipeable from "effect/Pipeable"
 import * as Predicate from "effect/Predicate"
@@ -64,6 +64,12 @@ export interface ObservedBrowserWorker extends Pipeable.Pipeable, Inspectable.In
   readonly url: Url.Url
   /**
    * Waits as long as the worker lives, then gives the reason it ended.
+   *
+   * **Gotchas**
+   *
+   * On WebKit, a dedicated worker ends when its page's main document is replaced, whichever frame started it: WebKit
+   * can omit the worker's end then, and doesn't say which frame started it. It has ended by the time the new document
+   * is reported. A frame's own navigation leaves it running.
    *
    * **Example** (Logging when a worker ends)
    *

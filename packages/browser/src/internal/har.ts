@@ -22,7 +22,8 @@
  *   textual and its bytes are valid UTF-8, and base64 otherwise. A request's `bodySize` is 0 where it sent no
  *   body and -1 where its body wasn't read. A `Set-Cookie`'s `Max-Age` gives its `expires`, ahead of `Expires`,
  *   and a cookie with no `=` has the name `""`. A response's `bodySize` is its body as sent, content-coded,
- *   without transfer framing, and `_transferSize` the whole response as received: the hop's end's counts, by
+ *   without transfer framing, `_transferSize` the whole response as received, and each `headersSize` its
+ *   header block as sent or received: the hop's end's counts, by
  *   `requestSizes.ts`'s rules, and -1 where the backend has none; `compression` follows from the body's. The creator's version is the package's, generated into `version.ts`.
  * - **Minimal detail** keeps what a timeline needs: it leaves out headers, cookies, `postData`, timings, pages,
  *   the server's address and TLS details, and sizes: both `bodySize`s are -1, and neither `_transferSize` nor
@@ -63,6 +64,7 @@ import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Recordings from "./recordings.ts"
 import type * as Runtime from "./runtime.ts"
+import * as SentHeaders from "./sentHeaders.ts"
 import * as Version from "./version.ts"
 import * as WebSocketObservations from "./webSocketObservations.ts"
 
@@ -95,6 +97,8 @@ export interface Settings {
   readonly content: "embed" | "attach" | "omit"
   /** Whether requests' bodies are read, which only an export that can include them needs. */
   readonly requestBodies: boolean
+  /** Requests whose response bodies aren't read, by resource type, such as a trace's scripts. */
+  readonly skipResponses?: ReadonlyArray<NetworkRequest.ResourceType> | undefined
   readonly matches: (url: string) => boolean
   /** Whose WebSocket frames are recorded, the browser's or the page script's, or none. */
   readonly webSocketFrames: NetworkConnection.ObservedBy | undefined
@@ -120,7 +124,8 @@ export const collect = (
   found: ReturnType<typeof Handles.target>,
   bodies: ReadonlyArray<"request" | "response">,
   limit: ByteSize.ByteSize,
-  id: Diagnostics.OperationId
+  id: Diagnostics.OperationId,
+  skipResponses?: ReadonlyArray<NetworkRequest.ResourceType> | undefined
 ): Effect.Effect<void, Reason.BackendFailure | Reason.Unsupported | Deadline.Timeout, Scope.Scope> => {
   const scope: Adapter.DeclarationScope = found._tag === "Page"
     ? { _tag: "Page", page: (found.behind.entry as Model.PageEntry).id }
@@ -128,7 +133,8 @@ export const collect = (
   return runtime.model.adapter.declare(scope, {
     _tag: "BodyCollection",
     bodies,
-    maxBytes: ByteSize.toNumberUnsafe(limit)
+    maxBytes: ByteSize.toNumberUnsafe(limit),
+    ...(skipResponses === undefined || skipResponses.length === 0 ? {} : { skipResponses })
   })
     .pipe(
       Effect.asVoid,
@@ -177,12 +183,16 @@ export const start = (
       recorded.end = Option.some(end)
       // A body the browser didn't keep is left out, as a response's is
       if (settings.requestBodies) {
-        recorded.requestBody = yield* runtime.model.adapter.requestBody(recorded.request.hop).pipe(Effect.option)
+        // A body a route sent is its own: the browser gives back the one the page made
+        const given = Option.flatMap((yield* hop.state.get).continued, (continued) => continued.body)
+        recorded.requestBody = Option.isSome(given)
+          ? Option.some(Option.filter(given, (body) => body.length > 0))
+          : yield* runtime.model.adapter.requestBody(recorded.request.hop).pipe(Effect.option)
       }
       const response = (yield* hop.state.get).response
       if (
         settings.content !== "omit" && end._tag === "Finished" && Option.isSome(response) &&
-        hasBody(response.value.status)
+        hasBody(response.value.status) && settings.skipResponses?.includes(recorded.request.resourceType) !== true
       ) {
         recorded.body = yield* runtime.model.adapter.responseBody(recorded.request.hop).pipe(
           Effect.option
@@ -561,7 +571,13 @@ export const entryOf = (
   // The headers as the network sent and received them, where the backend reports them apart (CDP's ExtraInfo)
   const sent = Option.flatMap(received_, (state) => state.sent)
   const received = Option.flatMap(received_, (state) => state.received)
-  const requestFields = Option.getOrElse(sent, () => request.headerFields)
+  const requestFields = Option.isSome(recorded.hop) && Option.isSome(received_)
+    ? SentHeaders.of(recorded.hop.value, received_.value)
+    : Option.getOrElse(sent, () => request.headerFields)
+  // The URL and method as sent, which a route's changes can make other than the page's
+  const continued = Option.flatMap(received_, (state) => state.continued)
+  const url = Option.match(continued, { onNone: () => request.url, onSome: (continued) => continued.url })
+  const method = Option.match(continued, { onNone: () => request.method, onSome: (continued) => continued.method })
   const responseFields = Option.match(response, {
     onNone: () => [],
     onSome: (response) => Option.getOrElse(received, () => response.headerFields)
@@ -569,6 +585,11 @@ export const entryOf = (
   const requestHeaders = HeaderFields.headersOf(requestFields) as Readonly<Record<string, string>>
   const responseHeaders: Readonly<Record<string, string | undefined>> = HeaderFields.headersOf(responseFields)
   const finished = Option.flatMap(end, (end) => end._tag === "Finished" ? Option.some(end) : Option.none())
+  // A failed hop keeps the header blocks counted before it failed, but no body or transfer total
+  const headerBytes = Option.flatMap(
+    end,
+    (end) => end._tag === "Finished" || end._tag === "Failed" ? Option.some(end) : Option.none()
+  )
   const bodyBytes = Option.flatMap(finished, (end) => end.bodyBytes)
   const endedAt = Option.flatMap(end, (end) => end._tag === "Forgotten" ? Option.none() : Option.some(end.at))
   const wait = Option.match(response, {
@@ -663,14 +684,16 @@ export const entryOf = (
     startedDateTime: Recordings.wallTime(clock, request.at),
     time,
     request: {
-      method: request.method,
-      url: urlOf(request.url, writing),
+      method,
+      url: urlOf(url, writing),
       httpVersion,
       cookies: minimal ? [] : requestCookies(requestHeaders, writing),
       headers: minimal ? [] : headersOf(requestFields, writing),
-      queryString: queryOf(request.url),
+      queryString: queryOf(url),
       ...(Option.isSome(sentBody) ? { postData: sentBody.value.postData } : {}),
-      headersSize: -1,
+      headersSize: minimal
+        ? -1
+        : Option.getOrElse(Option.flatMap(headerBytes, (end) => end.requestHeadersBytes), () => -1),
       // 0 for a request that sent no body, and -1 where its body wasn't read or the HAR is minimal
       bodySize: minimal ? -1 : Option.match(recorded.requestBody, {
         onNone: () => -1,
@@ -689,7 +712,9 @@ export const entryOf = (
       headers: minimal ? [] : headersOf(responseFields, writing),
       content,
       redirectURL: status >= 300 && status < 400 ? (responseHeaders.location ?? "") : "",
-      headersSize: -1,
+      headersSize: minimal
+        ? -1
+        : Option.getOrElse(Option.flatMap(headerBytes, (end) => end.responseHeadersBytes), () => -1),
       bodySize: minimal ? -1 : Option.getOrElse(bodyBytes, () => -1),
       ...(minimal ? {} : {
         _transferSize: Option.getOrElse(

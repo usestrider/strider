@@ -48,7 +48,7 @@ export type EvaluationReason =
  * a local evaluation timer has no adapter timeout, so the consuming operation supplies its own.
  */
 export type Failure =
-  | { readonly _tag: "Gone"; readonly error: Target.TargetGone }
+  | { readonly _tag: "Gone"; readonly error: Target.TargetGone; readonly unsent?: true | undefined }
   | { readonly _tag: "Reason"; readonly reason: EvaluationReason }
   | { readonly _tag: "Deadline"; readonly error?: Deadline.Timeout | undefined }
 
@@ -59,7 +59,11 @@ const fromAdapter = (
   backend: string
 ): Failure => {
   const mapped = Operation.fromAdapter(error, id, backend)
-  return mapped._tag === "Timeout" ? { _tag: "Deadline", error: mapped.error } : mapped
+  if (mapped._tag === "Timeout") return { _tag: "Deadline", error: mapped.error }
+  if (mapped._tag === "Gone" && !Deadline.isTimeout(error) && error.unsent === true) {
+    return { ...mapped, unsent: true }
+  }
+  return mapped
 }
 
 /** The text of a thrown value that isn't an object, as `String` gives it, or `undefined` for an object. */
@@ -120,7 +124,8 @@ const byReferenceOnly: ReadonlySet<Adapter.RemoteValue["type"]> = new Set([
   "promise",
   "typedarray",
   "arraybuffer",
-  "window"
+  "window",
+  "platformobject"
 ])
 
 /**
@@ -148,6 +153,41 @@ const admit = (handle: HandleImpl<unknown>, path: string, realm: Target.RealmId)
 }
 
 /**
+ * The arguments as local values, and whether any argument (directly or nested, including a primitive handle) was a
+ * `JSHandle` bound to `realm`. A handle crosses as itself into its own realm; anything else crosses by value, and the
+ * first that can't fails with the path to it.
+ */
+export const toLocalWithHandles = (
+  args: ReadonlyArray<unknown>,
+  realm: Target.RealmId,
+  offset = 0
+): Effect.Effect<{ readonly values: ReadonlyArray<Adapter.LocalValue>; readonly hasHandles: boolean }, Failure> =>
+  Effect.suspend(() => {
+    let hasHandles = false
+    // A nested handle stands as the remote value it holds, which carries its handle when it has a remote object
+    const nested = (value: object, path: string) => {
+      if (!(value instanceof HandleImpl)) return undefined
+      hasHandles = true
+      admit(value, path, realm)
+      return value.value
+    }
+    try {
+      const values = args.map((arg, index): Adapter.LocalValue => {
+        const path = `args[${index + offset}]`
+        if (arg instanceof HandleImpl) {
+          hasHandles = true
+          return admit(arg, path, realm)
+        }
+        return { _tag: "Value", value: Serialization.toRemote(arg, path, nested) }
+      })
+      return Effect.succeed({ values, hasHandles })
+    } catch (error) {
+      if (!(error instanceof Serialization.Unserializable)) throw error
+      return Effect.fail(notSerializable(error))
+    }
+  })
+
+/**
  * The arguments as local values. A handle crosses as itself into its own realm, whether it is an argument or nested
  * anywhere inside one; anything else crosses by value, and the first that can't fails with the path to it.
  */
@@ -156,25 +196,7 @@ export const toLocal = (
   realm: Target.RealmId,
   offset = 0
 ): Effect.Effect<ReadonlyArray<Adapter.LocalValue>, Failure> =>
-  Effect.suspend(() => {
-    // A nested handle stands as the remote value it holds, which carries its handle when it has a remote object
-    const nested = (value: object, path: string) => {
-      if (!(value instanceof HandleImpl)) return undefined
-      admit(value, path, realm)
-      return value.value
-    }
-    try {
-      return Effect.succeed(args.map((arg, index): Adapter.LocalValue => {
-        const path = `args[${index + offset}]`
-        return arg instanceof HandleImpl
-          ? admit(arg, path, realm)
-          : { _tag: "Value", value: Serialization.toRemote(arg, path, nested) }
-      }))
-    } catch (error) {
-      if (!(error instanceof Serialization.Unserializable)) throw error
-      return Effect.fail(notSerializable(error))
-    }
-  })
+  Effect.map(toLocalWithHandles(args, realm, offset), ({ values }) => values)
 
 /** A result by value, as a JavaScript value. */
 export const fromRemote = (value: Adapter.RemoteValue): Effect.Effect<unknown, Failure> =>
@@ -233,7 +255,10 @@ export interface Call {
 /** Calls a function in a realm, until the deadline: its result, or why there is none. */
 export const call = (runtime: Runtime.Runtime, options: Call): Effect.Effect<Adapter.RemoteValue, Failure> =>
   Effect.gen(function*() {
-    if (options.dispatch !== undefined) options.dispatch.markSent()
+    if (options.dispatch !== undefined) {
+      yield* Operation.applyingInput
+      yield* Operation.sending(options.dispatch)
+    }
     const call = runtime.model.adapter.evaluate(options.realm, {
       functionDeclaration: options.functionDeclaration,
       arguments: options.arguments,

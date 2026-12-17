@@ -5,9 +5,11 @@ import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Predicate from "effect/Predicate"
 import type * as Scope from "effect/Scope"
+import * as Deadline from "../Deadline.ts"
 import type * as Declaration from "../Declaration.ts"
 import * as FileChooser from "../FileChooser.ts"
 import type * as FileInput from "../FileInput.ts"
+import * as Locator from "../Locator.ts"
 import type * as Page from "../Page.ts"
 import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
@@ -133,7 +135,14 @@ export const handle = <E, R>(
 
 const setPaths = (runtime: Runtime.Runtime, obligation: Adapter.ObligationId, files: ReadonlyArray<string>) => {
   const decision: Adapter.Decision = { _tag: "SetFiles", files }
-  return Effect.as(runtime.model.adapter.resolve(obligation, decision), decision)
+  return runtime.model.adapter.resolve(obligation, decision).pipe(
+    Effect.mapError((error) =>
+      !Deadline.isTimeout(error) && error.reason._tag === "FileUnreadable"
+        ? new Locator.FileUnreadable(error.reason)
+        : error
+    ),
+    Effect.as(decision)
+  )
 }
 
 const prepareMade = Effect.fnUntraced(function*(
@@ -169,12 +178,14 @@ export const choose = (
 (chooser: FileChooser.Pending): Effect.Effect<FileChooser.Decision, FileChooser.FileChooserError> => {
   const list: ReadonlyArray<FileInput.FileInput> = Array.isArray(files) ? files : [files as FileInput.FileInput]
   if (chooser._tag === "Multiple") return chooser.select(list)
+  // No files clears the input, through the same page-side path as an empty multiple selection
+  if (list.length === 0) return decision([])
   if (list.length === 1) return chooser.select(list[0]!)
   return Effect.fail(
     new FileChooser.FileChooserError({
       reason: new Reason.InvalidInput({
         input: "files",
-        expected: "one file, for a chooser that accepts one",
+        expected: "one file or none, for a chooser that accepts one",
         hint: `${list.length} files were given, so the chooser is canceled rather than given the first`
       }),
       diagnostics: Operation.diagnosticsNow()

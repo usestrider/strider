@@ -9,6 +9,7 @@ import * as Redacted from "effect/Redacted"
 import * as Fetch from "../../cdp/Fetch.ts"
 import * as Network from "../../cdp/Network.ts"
 import * as Page from "../../cdp/Page.ts"
+import * as Runtime from "../../cdp/Runtime.ts"
 import * as NetworkRequest from "../../NetworkRequest.ts"
 import * as NetworkResponse from "../../NetworkResponse.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
@@ -23,6 +24,8 @@ import { carryIntercepts } from "./declare.ts"
 import * as Input from "./input.ts"
 import { failReasons, fetchHeaders, postData, resourceTypes } from "./mapping.ts"
 import {
+  type Answer,
+  type Attribution,
   credentialsScope,
   dropPending,
   type Event,
@@ -108,20 +111,39 @@ const onlyForWorkerScripts = (state: State, target: TargetEntry, params: Fetch.R
   )
 }
 
-const paused = (state: State, target: TargetEntry, params: Fetch.RequestPausedParams): void => {
+/**
+ * Handles a pause. Whether a request is the browser's own ask for the site's icon (`Urls.siteIcon`) only its `Network`
+ * event says, with its type and initiator: a pause names no initiator, and its resource type differs from the
+ * event's, as a page's `<embed>` of an image is `Other` here and `Image` there. A pause of a request that event left
+ * unreported goes on unseen, and one for the icon's path that came before its event waits for it
+ * (`State.undecidedPauses`), unless it is that wait's resumption, `decided`.
+ */
+const paused = (state: State, target: TargetEntry, params: Fetch.RequestPausedParams, decided = false): void => {
   if (onlyForWorkerScripts(state, target, params)) {
     // Not a request a route wants, so no route, event or attribution sees it
     state.buffer.later(Fetch.continueRequest({ requestId: params.requestId }).pipe(Protocol.on(target.session)))
     return
   }
-  if (Urls.answeredLocally(params.request.url)) {
-    // Not a request, so no route sees it
+  const unreported = params.networkId === undefined
+    ? undefined
+    : state.unreported.get(requestKey(target, params.networkId))
+  if (Urls.answeredLocally(params.request.url) || unreported !== undefined) {
+    // Not a request of the page's, so no route sees it, nor its authentication challenge
+    unreported?.add(requestKey(target, params.requestId))
     const on = Protocol.on(target.session)
     state.buffer.later(
       params.responseStatusCode !== undefined || params.responseErrorReason !== undefined
         ? Fetch.continueResponse({ requestId: params.requestId }).pipe(on)
         : Fetch.continueRequest({ requestId: params.requestId }).pipe(on)
     )
+    return
+  }
+  const known = params.networkId === undefined ? undefined : requestOfPause(state, target, params.networkId)
+  if (!decided && known === undefined && params.networkId !== undefined && Urls.iconPath(params.request.url)) {
+    state.undecidedPauses.set(requestKey(target, params.networkId), {
+      target,
+      resume: () => paused(state, target, params, true)
+    })
     return
   }
   const proxy = target.page?.context.proxy ?? state.workerContexts.get(target)?.proxy
@@ -131,7 +153,6 @@ const paused = (state: State, target: TargetEntry, params: Fetch.RequestPausedPa
       target.proxyAuth.set(params.requestId, { networkId: params.networkId, attempted: false })
     }
   }
-  const known = params.networkId === undefined ? undefined : requestOfPause(state, target, params.networkId)
   // Fetch ids identify requests, while a Network id spans a redirect chain. A matching Fetch id
   // survives a URL override and both pause phases. Otherwise a different observed id or URL belongs
   // to a later hop, whose Network event can still be waiting. An initial Network hop
@@ -262,8 +283,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Fetch.authRequired, (params, { state, target }) => {
       if (target === undefined) return
-      if (Urls.answeredLocally(params.request.url)) {
-        // Not a request, so no route sees it
+      if (
+        Urls.answeredLocally(params.request.url) ||
+        [...state.unreported.values()].some((pauses) => pauses.has(requestKey(target, params.requestId)))
+      ) {
+        // Not a request of the page's, so no route sees it
         state.buffer.later(
           Fetch.continueWithAuth({ requestId: params.requestId, authChallengeResponse: { response: "Default" } })
             .pipe(Protocol.on(target.session))
@@ -346,12 +370,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target === undefined || page === undefined) return
       const prompt = state.ids.prompt()
       const obligation = state.ids.obligation()
+      const frame = frameOf(state, params.frameId)
       state.obligations.set(obligation, {
         _tag: "Prompt",
         id: obligation,
         prompt,
         target,
-        beforeUnload: params.type === "beforeunload"
+        beforeUnload: params.type === "beforeunload",
+        frame,
+        renderer: frame?.owner
       })
       state.buffer.emit({
         _tag: "ObligationOpened",
@@ -398,9 +425,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Page.fileChooserOpened, (params, { state, target }) => {
       const frame = frameOf(state, params.frameId)
-      if (target === undefined || frame === undefined) return
+      // A picker no input element backs, such as showOpenFilePicker()'s, has no backendNodeId: nothing can
+      // set its files, and Chromium has already rejected the page's call with an AbortError, so it's no chooser
+      if (target === undefined || frame === undefined || params.backendNodeId === undefined) return
       const obligation = state.ids.obligation()
-      const backendNodeId = params.backendNodeId as number | undefined
+      const backendNodeId = params.backendNodeId as number
       state.obligations.set(obligation, {
         _tag: "FileChooser",
         id: obligation,
@@ -415,7 +444,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           _tag: "FileChooser",
           navigable: frame.id,
           multiple: params.mode === "selectMultiple",
-          element: backendNodeId === undefined || frame.document === undefined
+          element: frame.document === undefined
             ? Option.none()
             : Option.some({ document: frame.document.id, binding: String(backendNodeId) })
         }
@@ -436,6 +465,28 @@ const pausedOf = (state: State, id: Adapter.ObligationId) =>
         // Only a paused request has a body: L1 never asks another obligation for one
         : Effect.fail(Kit.foreign(id))
   )
+
+/**
+ * Sends a route's answer, recording the status and headers it gave, and whether it made the response, for the
+ * response event. They are recorded before the command, since Chromium can report the response before its reply, and taken back
+ * if the browser refuses it: the response is then still paused, and goes as the default sends it.
+ */
+const answering = <A, E>(
+  attribution: Attribution | undefined,
+  answer: Answer,
+  fulfilled: boolean,
+  send: Effect.Effect<A, E>
+): Effect.Effect<A, E> => {
+  if (attribution === undefined) return send
+  const before = { answered: attribution.answered, fulfilled: attribution.fulfilled }
+  attribution.answered = answer
+  if (fulfilled) attribution.fulfilled = true
+  return Effect.onError(send, () =>
+    Effect.sync(() => {
+      attribution.answered = before.answered
+      attribution.fulfilled = before.fulfilled
+    }))
+}
 
 const decide = (
   state: State,
@@ -501,7 +552,7 @@ const decide = (
           })
         )
       }
-      return Fetch.continueResponse({
+      const send = Fetch.continueResponse({
         requestId,
         ...(paused === undefined || !changed
           ? {}
@@ -513,17 +564,29 @@ const decide = (
             responseHeaders: Option.isSome(decision.headers) ? fetchHeaders(decision.headers.value) : paused.headers
           })
       }).pipe(on)
+      return changed
+        ? answering(
+          obligation.attribution,
+          { status, headers: Option.getOrUndefined(decision.headers) },
+          false,
+          send
+        )
+        : send
     }
     case "Fulfill":
-      // The browser reports what a route made as an ordinary response
-      if (obligation.attribution !== undefined) obligation.attribution.fulfilled = true
-      return Fetch.fulfillRequest({
-        requestId,
-        responseCode: decision.status,
-        responsePhrase: StatusPhrases.orStandard(decision.status, decision.statusText),
-        responseHeaders: fetchHeaders(decision.headers),
-        body: Kit.encodeBase64(decision.body)
-      }).pipe(on)
+      // The browser reports what a route made as an ordinary response, with the headers the route gave
+      return answering(
+        obligation.attribution,
+        { status: decision.status, headers: decision.headers },
+        true,
+        Fetch.fulfillRequest({
+          requestId,
+          responseCode: decision.status,
+          responsePhrase: StatusPhrases.orStandard(decision.status, decision.statusText),
+          responseHeaders: fetchHeaders(decision.headers),
+          body: Kit.encodeBase64(decision.body)
+        }).pipe(on)
+      )
     case "Fail":
       // An abort is ended by what follows it, which a route's abort lacks
       if (obligation.networkId !== undefined) {
@@ -601,15 +664,41 @@ export const resolve = Effect.fnUntraced(
               : {})
           }).pipe(on)
         )
+        // Chromium closes a refused beforeunload prompt before its close or navigation attempt has ended: that ends
+        // when the beforeunload answer of the frame that opened the prompt reaches the browser, and until then the
+        // browser folds a new close or navigation into the attempt, so it never prompts and never happens. The
+        // frame's renderer sends that answer before it can run a command of the session that owned the frame as the
+        // prompt opened, on the same ordered channel, so this command's reply comes back only once the refusal has
+        // ended the attempt. The prompt is answered on the page's session, which for a frame out of process is
+        // another renderer's.
+        if (obligation.beforeUnload && decision._tag === "Dismiss") {
+          const frame = obligation.frame
+          const renderer = obligation.renderer
+          // A frame the adapter never saw has no session to order against
+          if (frame === undefined || renderer === undefined) return yield* Effect.fail(Kit.foreign(obligation.prompt))
+          // Chromium treats a frame removed before its answer as letting the close go on, which doesn't end the
+          // attempt the refusal was for, so a removed frame confirms nothing. Neither does a renderer whose session
+          // has ended: the frame's owner now is another renderer, whose reply says nothing of this one's answer.
+          // Either can happen with the command in flight, so both are checked again once it returns: a frame in its
+          // page's process can be removed while the page's session lives on and replies, and a session that ends
+          // fails the command before the adapter has marked the renderer ended.
+          const gone = Kit.ended({ _tag: "Frame", id: frame.id })
+          const lost = () => frame.removed || renderer.ended
+          if (lost()) return yield* Effect.fail(gone)
+          yield* Runtime.getIsolateId().pipe(
+            Protocol.on(renderer.session),
+            Effect.mapError((error) => lost() || error.reason._tag === "SessionEnded" ? gone : Kit.protocolError(error))
+          )
+          if (lost()) return yield* Effect.fail(gone)
+        }
         return
       }
       case "FileChooser": {
-        state.obligations.delete(id)
-        if (
-          decision._tag === "SetFiles" && obligation.backendNodeId !== undefined && obligation.document !== undefined
-        ) {
+        // A refused decision leaves the obligation for the cancel fallback that follows
+        if (decision._tag === "SetFiles" && obligation.document !== undefined) {
           yield* Input.setFileInputFiles(state, obligation.document, obligation.backendNodeId, decision.files)
         }
+        state.obligations.delete(id)
         yield* state.buffer.run(() =>
           state.buffer.emit({
             _tag: "ObligationEnded",

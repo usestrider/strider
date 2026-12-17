@@ -1,10 +1,10 @@
 /**
- * Where Chromium opens a page: a window of its own by default, and a tab where the context emulates focus, which
- * keeps a page behind another rendering, so it stays usable without `activate`.
+ * Where Chromium opens a page: a tab where the context emulates focus, as it does by default, which keeps a page
+ * behind another rendering, so it stays usable without `activate`, and a window of its own under system focus.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser } from "@usestrider/browser"
+import { Browser, Deadline, Popup } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
@@ -126,15 +126,49 @@ describe("Chromium page placement", () => {
       { timeout: 60_000 }
     )
 
-    it.effect("opens a page in a window of its own by default", () =>
+    it.effect("opens a page in a window of its own under system focus", () =>
       Effect.gen(function*() {
         const created: Array<Record<string, unknown>> = []
         yield* Effect.scoped(Effect.gen(function*() {
-          const context = yield* Browser.newContext()
+          const context = yield* Browser.newContext({ focus: "system" })
+          yield* context.newPage
           yield* context.newPage
         })).pipe(Effect.provide(recording(created)))
-        assert.deepStrictEqual(created.map((params) => params.newWindow), [true])
+        assert.deepStrictEqual(created.map((params) => params.newWindow), [true, true])
       }), { timeout: 60_000 })
+
+    it.effect(
+      "emulates focus by default, opening pages as tabs, and a popup's opener keeps drawing frames",
+      () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const created: Array<Record<string, unknown>> = []
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext()
+            const opener = yield* context.newPage
+            yield* opener.goto(
+              `${origin}/fixture?html=${
+                encodeURIComponent("<button onclick=\"window.open('about:blank')\">Open</button>")
+              }`,
+              { waitUntil: "load" }
+            )
+            const popup = yield* Popup.next(opener)
+            yield* opener.getByText("Open").click()
+            yield* popup
+            // The popup opens as a tab over its opener, which still draws frames, with no activate
+            const frames = yield* opener.evaluateInMainWorld(() =>
+              new Promise<number>((resolve) => {
+                let count = 0
+                const step = () => ++count === 3 ? resolve(count) : requestAnimationFrame(step)
+                requestAnimationFrame(step)
+              })
+            ).pipe(Deadline.within("5 seconds"))
+            assert.strictEqual(frames, 3)
+          })).pipe(Effect.provide(recording(created)))
+          assert.deepStrictEqual(created.map((params) => params.newWindow), [undefined])
+        }),
+      { timeout: 60_000 }
+    )
 
     it.effect(
       "opens pages as tabs where the context emulates focus, and one behind another still renders and acts",

@@ -30,6 +30,7 @@ import * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
+import * as Responses from "./responses.ts"
 import {
   closingOf,
   contextKey,
@@ -40,6 +41,7 @@ import {
   placement,
   placementOf,
   realmEnd,
+  type RealmEntry,
   realmOf,
   type State
 } from "./state.ts"
@@ -66,6 +68,7 @@ type Opaque =
   | "typedarray"
   | "arraybuffer"
   | "window"
+  | "platformobject"
 
 const opaque: ReadonlySet<string> = new Set<Opaque>([
   "symbol",
@@ -78,7 +81,8 @@ const opaque: ReadonlySet<string> = new Set<Opaque>([
   "promise",
   "typedarray",
   "arraybuffer",
-  "window"
+  "window",
+  "platformobject"
 ])
 
 const isOpaque = (type: string): type is Opaque => opaque.has(type)
@@ -440,13 +444,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
 
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────
 
-export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.DocumentId, world: Adapter.World) {
+const matchesWorld = (realm: RealmEntry, world: Adapter.World): boolean =>
+  realm.world._tag === world._tag &&
+  (world._tag === "Main" || (realm.world._tag === "Isolated" && realm.world.name === world.name))
+
+/** Finds or creates a document's realm without waiting for held facts to reach the model. */
+export const ensureRealm = Effect.fnUntraced(function*(state: State, id: L1Target.DocumentId, world: Adapter.World) {
   const document = yield* documentOf(state, id)
-  const find = () =>
-    [...document.realms].find((realm) =>
-      !realm.ended && realm.world._tag === world._tag &&
-      (world._tag === "Main" || (realm.world._tag === "Isolated" && realm.world.name === world.name))
-    )
+  const find = () => [...document.realms].find((realm) => !realm.ended && matchesWorld(realm, world))
   const replaced = () => Kit.gone({ _tag: "Document", id }, new L1Target.DocumentReplaced({}))
   if (world._tag === "Main") {
     // The main world's realm is reported a moment after the document commits: wait for it, or the document's end
@@ -470,13 +475,32 @@ export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.Docu
   const created = state.realmsByContext.get(contextKey(frame.owner, executionContextId as number))
   // The creation is addressed to the frame, not the document: a commit meanwhile makes the new realm the
   // replacement's, which is not the realm asked for, and the requested document is gone.
-  if (created === undefined || !state.documents.has(id) || !document.realms.has(created)) {
+  if (created === undefined || created.ended || !state.documents.has(id) || !document.realms.has(created)) {
     return yield* Effect.fail(replaced())
   }
   return created.id
 })
 
-export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.RealmId, call: Adapter.EvaluationCall) {
+export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.DocumentId, world: Adapter.World) {
+  const found = yield* ensureRealm(state, id, world)
+  yield* Responses.waitDelivered(
+    state,
+    world._tag === "Main" ? "Runtime.executionContextCreated" : "Page.createIsolatedWorld"
+  )
+  const document = yield* documentOf(state, id)
+  const entry = yield* realmOf(state, found)
+  if (!document.realms.has(entry) || !matchesWorld(entry, world)) {
+    return yield* Effect.fail(Kit.gone({ _tag: "Document", id }, new L1Target.DocumentReplaced({})))
+  }
+  return entry.id
+})
+
+const runEvaluate = Effect.fnUntraced(function*(
+  state: State,
+  id: L1Target.RealmId,
+  call: Adapter.EvaluationCall,
+  waitForDelivery: boolean
+) {
   // A dedicated worker's evaluations wait until its script has loaded or it has ended (`workerGate` in
   // targets.ts); the operation's deadline bounds the wait, and an ended worker's realm is gone when looked up again
   const held = (yield* realmOf(state, id)).target.scriptLoaded
@@ -494,25 +518,28 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
   const nodes = new Map<string, string>()
   const resultIds = new Set<string>()
   let cleanup: Fiber.Fiber<void> | undefined
+  const releaseObjects = (ids: ReadonlySet<string>): Effect.Effect<Fiber.Fiber<void> | undefined> =>
+    Effect.suspend(() => {
+      // A closing connection owns teardown of its realms; never start unowned work or wait here.
+      if (ids.size === 0 || state.cleanupScope.state._tag === "Closed") return Effect.succeed(undefined)
+      const work = Effect.forEach(
+        ids,
+        (objectId) => Runtime.releaseObject({ objectId: objectId as Runtime.RemoteObjectId }).pipe(on, Effect.ignore),
+        { discard: true }
+      ).pipe(
+        Operation.detached,
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.void
+            : Effect.logWarning("CDP evaluation object cleanup failed", cause)
+        ),
+        Effect.interruptible
+      )
+      return Effect.forkIn(work, state.cleanupScope, { startImmediately: true })
+    })
   const handoff = Effect.suspend(() => {
     const ids = new Set([...nodes.values(), ...resultIds])
-    // A closing connection owns teardown of its realms; never start unowned work or wait here.
-    if (ids.size === 0 || state.cleanupScope.state._tag === "Closed") return Effect.void
-    const work = Effect.forEach(
-      ids,
-      (objectId) => Runtime.releaseObject({ objectId: objectId as Runtime.RemoteObjectId }).pipe(on, Effect.ignore),
-      { discard: true }
-    ).pipe(
-      Operation.detached,
-      Effect.catchCause((cause) =>
-        Cause.hasInterruptsOnly(cause)
-          ? Effect.void
-          : Effect.logWarning("CDP evaluation object cleanup failed", cause)
-      ),
-      Effect.interruptible
-    )
-    return work.pipe(
-      Effect.forkIn(state.cleanupScope, { startImmediately: true }),
+    return releaseObjects(ids).pipe(
       Effect.tap((fiber) =>
         Effect.sync(() => {
           cleanup = fiber
@@ -619,50 +646,85 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
             )
           )
         )
-      if (call.result === "value" && call.releaseResult === true) {
+      if (call.result === "handle" || (call.result === "value" && call.releaseResult === true)) {
         if (reply.result.objectId !== undefined) resultIds.add(reply.result.objectId)
         const exception = reply.exceptionDetails?.exception?.objectId
         if (exception !== undefined) resultIds.add(exception)
       }
-      const documentOf = (loaderId: string) => state.documentsByLoader.get(loaderId)?.id
-      const value = (object: Runtime.RemoteObject): Adapter.RemoteValue => {
-        const serialized = object.deepSerializedValue ?? shallow(object)
-        if (call.result === "handle" && object.objectId !== undefined) {
-          const handle = state.ids.handle()
-          state.handles.set(handle, { target: realm.target, realm, objectId: object.objectId, group: call.group })
-          if (call.group !== undefined) Groups.join(state.groups, call.group, handle)
-          const held = withHandle(
-            toRemoteValue(object.deepSerializedValue ?? { type: heldType(object) }, documentOf),
-            handle
-          )
-          // `idOnly` serializes no node: its description names it, for the handle's preview
-          return held.type === "node" && held.value === undefined
-            ? { ...held, value: Adapter.describedNode(object.description) }
-            : held
+      if (waitForDelivery && state.buffer.hasPending()) {
+        // Any facts folded before the reply that a held document response kept back must reach the model before the
+        // evaluation returns. Handle objects stay in `resultIds` until ownership transfers below, so a deadline,
+        // interruption, or realm end releases any un-handed object through `handoff` without registering a handle.
+        yield* Responses.waitDelivered(state, "Runtime.callFunctionOn", { at, timeout }).pipe(restore)
+      }
+      const transferred = call.result === "handle"
+        ? reply.exceptionDetails !== undefined
+          ? reply.exceptionDetails.exception?.objectId
+          : reply.result.objectId
+        : undefined
+      if (transferred !== undefined) {
+        if (realm.ended || !state.realms.has(id)) {
+          return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
         }
-        return toRemoteValue(serialized, documentOf)
+        resultIds.delete(transferred)
       }
-      if (reply.exceptionDetails !== undefined) {
-        const details = reply.exceptionDetails
-        return {
-          _tag: "Exception",
-          text: details.exception?.description ?? details.text,
-          exception: details.exception === undefined ? { type: "undefined" } : value(details.exception),
-          stack: Option.fromUndefinedOr(details.exception?.description)
-        } satisfies Adapter.RemoteResult
-      }
-      return { _tag: "Value", value: value(reply.result) } satisfies Adapter.RemoteResult
+      return { reply, transferred }
     }).pipe(
-      // Ownership transfers while masked; the caller's finalizer never waits for the browser.
+      // Un-handed objects are released while masked; the caller's finalizer never waits for the browser.
       Effect.ensuring(handoff),
-      Effect.flatMap((result) =>
-        cleanup === undefined
-          ? Effect.succeed(result)
-          : restore(Fiber.await(cleanup)).pipe(Effect.as(result))
+      Effect.flatMap(({ reply, transferred }) =>
+        Effect.gen(function*() {
+          if (cleanup !== undefined) {
+            yield* restore(Fiber.await(cleanup)).pipe(
+              Effect.onInterrupt(() =>
+                transferred === undefined ? Effect.void : Effect.asVoid(releaseObjects(new Set([transferred])))
+              )
+            )
+          }
+          if (transferred !== undefined && (realm.ended || !state.realms.has(id))) {
+            yield* releaseObjects(new Set([transferred]))
+            return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
+          }
+          const documentOf = (loaderId: string) => state.documentsByLoader.get(loaderId)?.id
+          const value = (object: Runtime.RemoteObject): Adapter.RemoteValue => {
+            const serialized = object.deepSerializedValue ?? shallow(object)
+            if (call.result === "handle" && object.objectId !== undefined) {
+              const handle = state.ids.handle()
+              state.handles.set(handle, { target: realm.target, realm, objectId: object.objectId, group: call.group })
+              if (call.group !== undefined) Groups.join(state.groups, call.group, handle)
+              const held = withHandle(
+                toRemoteValue(object.deepSerializedValue ?? { type: heldType(object) }, documentOf),
+                handle
+              )
+              // `idOnly` serializes no node: its description names it, for the handle's preview
+              return held.type === "node" && held.value === undefined
+                ? { ...held, value: Adapter.describedNode(object.description) }
+                : held
+            }
+            return toRemoteValue(serialized, documentOf)
+          }
+          if (reply.exceptionDetails !== undefined) {
+            const details = reply.exceptionDetails
+            return {
+              _tag: "Exception",
+              text: details.exception?.description ?? details.text,
+              exception: details.exception === undefined ? { type: "undefined" } : value(details.exception),
+              stack: Option.fromUndefinedOr(details.exception?.description)
+            } satisfies Adapter.RemoteResult
+          }
+          return { _tag: "Value", value: value(reply.result) } satisfies Adapter.RemoteResult
+        })
       )
     )
   )
 })
+
+/** Evaluates in a realm without waiting for held facts to reach the model; for adapter-internal callers. */
+export const evaluateNow = (state: State, id: L1Target.RealmId, call: Adapter.EvaluationCall) =>
+  runEvaluate(state, id, call, false)
+
+export const evaluate = (state: State, id: L1Target.RealmId, call: Adapter.EvaluationCall) =>
+  runEvaluate(state, id, call, true)
 
 /**
  * The kind of an object an `idOnly` call holds, which CDP gives as a type and a subtype (`object`, `array`), as a
@@ -723,10 +785,17 @@ export const releaseHandles = (state: State, list: ReadonlyArray<Adapter.HandleI
 
 /**
  * A round trip on the frame's session: `Runtime.getIsolateId` changes nothing, and once its reply is in, the
- * worker folds every event received before it, on any session of the connection.
+ * worker folds every event received before it, on any session of the connection, and waits for any held facts to
+ * reach the model. Because `settled` has error type `never`, inside an operation `boundedAdapter.ts` interrupts the
+ * delivery wait at the active operation's deadline (`ProtocolClient.CommandDeadline`); outside an operation, the wait
+ * runs under `Protocol.CommandTimeout` and ignores expiry so it still returns cleanly.
  */
 export const settled = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId) {
   const frame = yield* Effect.option(frameById(state, id))
   if (Option.isSome(frame)) yield* Effect.ignore(Runtime.getIsolateId().pipe(Protocol.on(frame.value.owner.session)))
   yield* state.buffer.run(() => {})
+  if (!state.buffer.hasPending()) return
+  const deadline = yield* ProtocolClient.CommandDeadline
+  if (Option.isSome(deadline)) yield* state.buffer.delivered
+  else yield* Effect.ignore(Responses.waitDelivered(state, "Runtime.getIsolateId"))
 })

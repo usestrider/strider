@@ -28,13 +28,15 @@ import * as Kit from "../adapterKit.ts"
 import * as Cleanup from "../declarationCleanup.ts"
 import * as Declarations from "../declarations.ts"
 import * as Operation from "../operation.ts"
-import * as ProtocolClient from "../protocolClient.ts"
+import type * as ProtocolClient from "../protocolClient.ts"
 import * as TimeZone from "../timeZone.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
-import { contextLock, downloadDirectory, forgetRetiredFrames } from "./state.ts"
 import {
   type ContextEntry,
+  contextLock,
+  downloadDirectory,
+  forgetRetiredFrames,
   type PageEntry,
   pageless,
   placement,
@@ -184,7 +186,7 @@ const viewport = (
         Stream.mapEffect(() =>
           dimensions(state, target).pipe(Effect.tap((value) =>
             Effect.sync(() => {
-              if (Option.isSome(operation)) operation.value.observe(value)
+              if (Option.isSome(operation)) operation.value.observeValue(value)
             })
           ))
         ),
@@ -202,6 +204,20 @@ const zoneForCdp = (timeZone: string) => {
   const zone = TimeZone.parse(timeZone)
   return zone === undefined ? timeZone : TimeZone.cdp(zone)
 }
+
+/**
+ * A user-agent override's string, platform, and client hints, as both domains take them. Without
+ * `userAgentMetadata`, Chromium sends no client hints for an override; with it and no brands, it keeps its own
+ * brands. With no override in force the string is empty, which Chromium takes as none, so its own user agent and
+ * client hints come back while `acceptLanguage` still applies: sending its default string would be an override
+ * without client hints.
+ */
+const userAgentFields = (userAgent: Adapter.Override | undefined) =>
+  userAgent?._tag !== "UserAgent" ? { userAgent: "" } : {
+    userAgent: userAgent.userAgent,
+    ...(Option.isSome(userAgent.platform) ? { platform: userAgent.platform.value } : {}),
+    ...(Option.isSome(userAgent.clientHints) ? { userAgentMetadata: userAgent.clientHints.value } : {})
+  }
 
 const applyOverride = (
   state: State,
@@ -226,10 +242,7 @@ const applyOverride = (
     const userAgent = effective.get("UserAgent")
     const locale = effective.get("Locale")
     const combined = Emulation.setUserAgentOverride({
-      userAgent: userAgent?._tag === "UserAgent" ? userAgent.userAgent : state.defaultUserAgent,
-      ...(userAgent?._tag === "UserAgent" && Option.isSome(userAgent.platform)
-        ? { platform: userAgent.platform.value }
-        : {}),
+      ...userAgentFields(userAgent),
       ...(locale?._tag === "Locale" ? { acceptLanguage: locale.locale } : {})
     }).pipe(on)
     if (kind === "UserAgent") return combined
@@ -809,10 +822,7 @@ const workerOverride = (
       const userAgent = effective.get("UserAgent")
       const locale = effective.get("Locale")
       return Network.setUserAgentOverride({
-        userAgent: userAgent?._tag === "UserAgent" ? userAgent.userAgent : state.defaultUserAgent,
-        ...(userAgent?._tag === "UserAgent" && Option.isSome(userAgent.platform)
-          ? { platform: userAgent.platform.value }
-          : {}),
+        ...userAgentFields(userAgent),
         ...(locale?._tag === "Locale" ? { acceptLanguage: locale.locale } : {})
       }).pipe(on)
     }

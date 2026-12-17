@@ -15,14 +15,14 @@ import * as ByteSize from "effect/ByteSize"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import { dual } from "effect/Function"
-import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage"
+import type * as HttpIncomingMessage from "effect/http/HttpIncomingMessage"
 import type * as HttpMethod from "effect/http/HttpMethod"
 import * as Predicate from "effect/Predicate"
 import * as Redactable from "effect/Redactable"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
-import * as Stream from "effect/Stream"
-import * as Deadline from "./Deadline.ts"
+import type * as Stream from "effect/Stream"
+import type * as Deadline from "./Deadline.ts"
 import * as Diagnostics from "./Diagnostics.ts"
 import * as NetworkResponseImpl from "./internal/networkResponse.ts"
 import * as ReasonCause from "./internal/reasonCause.ts"
@@ -31,7 +31,7 @@ import * as MonotonicInstant from "./MonotonicInstant.ts"
 import * as NetworkRequest from "./NetworkRequest.ts"
 import type * as Page from "./Page.ts"
 import * as Reason from "./Reason.ts"
-import * as Subscription from "./Subscription.ts"
+import type * as Subscription from "./Subscription.ts"
 import type * as Target from "./Target.ts"
 import * as Url from "./Url.ts"
 import type * as UserContext from "./UserContext.ts"
@@ -190,6 +190,8 @@ export class SecurityDetails extends Schema.Class<SecurityDetails>(
  * - Firefox and WebKit can report a field sent more than once as one value already joined with `, `, which stays
  *   one field. WebKit's `Set-Cookie` is split back into a field per cookie, at each `, ` a `name=` follows.
  * - `servedBy` says what answered: the network, a cache, a service worker, or a route.
+ * - `headers` and `headerFields` are what the page received, `Set-Cookie` included. For a response a route
+ *   fulfilled, or continued with new headers, they are the route's.
  * - `statusText` is the status line's reason phrase as the browser reports it, empty for HTTP/2 and later.
  * - `httpVersion` is the protocol as the browser names it, such as `http/1.1` or `h2`. It's `None` where the
  *   browser doesn't report it with the response, as WebKit doesn't: it reports it only when the response ends.
@@ -306,7 +308,9 @@ export interface CapturedResponse<B> extends NetworkResponse, HttpIncomingMessag
  *
  * **Gotchas**
  *
- * The body is readable while the subscription's scope is open; it isn't kept once that scope closes.
+ * The body is readable while the subscription's scope is open; it isn't kept once that scope closes. On Chromium,
+ * a dedicated worker's script body goes with the worker: once the worker ends, reading it fails with
+ * `BodyUnavailable`, `why: "evicted"`, so read it while the worker runs.
  *
  * On Firefox and WebKit, a textual response's body, such as JavaScript or HTML, is the text the browser decoded, so
  * bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body that isn't valid UTF-8
@@ -469,6 +473,12 @@ export const withBodyLimit: {
  * cause `Deadline.Timeout`; close the scopes owning all response-body collection before navigating if preserving
  * the body is unnecessary. Navigation started by page scripts or input is outside this coordination.
  *
+ * **Gotchas**
+ *
+ * On Firefox, a response served from its cache has no body to read, such as a stylesheet a reload takes from the
+ * memory cache: reading it fails with `BodyUnavailable`, `why: "notCollected"`. Chromium and WebKit return the body
+ * of a response served from their cache.
+ *
  * **Example** (Waiting for the cart's response)
  *
  * ```ts import.meta.vitest
@@ -555,6 +565,12 @@ export const next: {
  *
  * On Firefox and WebKit, a textual body is the text the browser decoded, not always the bytes the server sent (see
  * `CapturedResponse`, `network.responseBody.textBytes`).
+ *
+ * **Gotchas**
+ *
+ * On Firefox, a response served from its cache has no body to read, such as a stylesheet a reload takes from the
+ * memory cache: reading it fails with `BodyUnavailable`, `why: "notCollected"`. Chromium and WebKit return the body
+ * of a response served from their cache.
  *
  * **Example** (Logging server errors)
  *
@@ -651,7 +667,8 @@ export const history = (
  *
  * **Details**
  *
- * - `notCollected`: no subscription asked for it.
+ * - `notCollected`: no subscription asked for it, or the browser kept none: Firefox keeps no body for a response
+ *   served from its cache.
  * - `evicted`: the browser discarded it, or too many requests were in flight for Strider to keep it, before it
  *   was read.
  * - `redirect`: redirect hops have no body.

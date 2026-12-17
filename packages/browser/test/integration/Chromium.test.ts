@@ -26,6 +26,7 @@ import * as ChromiumLauncher from "../../src/internal/chromiumLauncher.ts"
 import * as DevToolsActivePort from "../../src/internal/devToolsActivePort.ts"
 import * as ProtocolClient from "../../src/internal/protocolClient.ts"
 import { assertPinned, chromium } from "./browsers.ts"
+import { freePort, heldPort, listening } from "./ports.ts"
 import { fixtures, record } from "./record.ts"
 
 const executable = chromium.executable
@@ -108,6 +109,57 @@ describe("Chromium over CDP", () => {
           timeout
         )
       }
+
+      for (const debugging of ["pipe", "port"] as const) {
+        it.effect(
+          `listens on the debugging port the caller's args set, launched over the ${debugging}`,
+          () =>
+            Effect.gen(function*() {
+              const port = yield* freePort
+              const launcher = debugging === "pipe" ? ChromiumLauncher.launch : ChromiumLauncher.launchWithPort
+              const { transport } = yield* launcher({
+                startupWindow: false,
+                executablePath: executable,
+                args: [`--remote-debugging-port=${port}`]
+              })
+              yield* Browser.getVersion().pipe(Protocol.on((yield* CdpConnection.make(transport)).browser))
+              assert.isTrue(yield* listening(port), `nothing listens on ${port}`)
+            }),
+          timeout
+        )
+      }
+
+      it.effect(
+        "fails naming the debugging port the caller's args set when launched over a port another process holds",
+        () =>
+          Effect.gen(function*() {
+            const port = yield* heldPort
+            const error = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: false,
+              executablePath: executable,
+              args: [`--remote-debugging-port=${port}`]
+            }).pipe(Effect.flip)
+            assert(error._tag === "BrowserError" && error.reason._tag === "ConnectionFailed", String(error))
+            assert.include(error.reason.hint, `port ${port}`)
+          }),
+        timeout
+      )
+
+      it.effect(
+        "names the last debugging port when duplicate switches select a busy port",
+        () =>
+          Effect.gen(function*() {
+            const port = yield* heldPort
+            const error = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: false,
+              executablePath: executable,
+              args: ["--remote-debugging-port=0", `--remote-debugging-port=${port}`]
+            }).pipe(Effect.flip)
+            assert(error._tag === "BrowserError" && error.reason._tag === "ConnectionFailed", String(error))
+            assert.include(error.reason.hint, `port ${port}`)
+          }),
+        timeout
+      )
 
       it.effect("drives a page over the pipe", () =>
         Effect.gen(function*() {
