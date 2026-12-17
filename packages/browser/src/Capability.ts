@@ -260,7 +260,11 @@ export const AxTree: Capability<AxTreeReader> = make("AxTree")
  * navigation or a detach can still intervene before start; the read does not guarantee that the page stays active.
  * Chromium shares the stream with other screencasts and video recordings. Each frame is acknowledged after
  * all consumers take it or release their scopes. Close the scope when you stop reading, so other consumers
- * can continue. Joining an idle active stream first receives its latest image.
+ * can continue. Joining an idle active stream first receives its latest image. On Chromium earlier than 160,
+ * starting a screencast before the page's first paint, or navigating while one is running, can stop Chromium
+ * from sending refresh frames for the rest of that screencast; after a viewport resize, Chromium drops the
+ * first resized frame and delivers none until the page repaints again. Wait for the page to paint before
+ * starting the screencast, or repaint after resizing, on Chromium earlier than 160.
  *
  * @stability unstable
  * @category constants
@@ -305,7 +309,10 @@ export const Screencast: Capability<ScreencastControl> = make("Screencast")
  * same way when the context has no downloads directory. A `size` that isn't positive integers, an `fps` that isn't
  * finite and positive, a relative `path`, a `path` in a directory that doesn't exist or that names a directory,
  * and with `overwrite: false` an existing file, fail with `InvalidInput` before recording starts. Firefox fails
- * a fractional `fps` with `Unsupported`.
+ * a fractional `fps` with `Unsupported`. On Chromium earlier than 160, starting a recording or an underlying
+ * screencast before the page's first paint, or navigating while one is running, can stop Chromium from sending
+ * refresh frames for the rest of that stream; after a viewport resize, Chromium drops the first resized frame
+ * and records no resized image until the page repaints again.
  *
  * **Example** (Recording a checkout)
  *
