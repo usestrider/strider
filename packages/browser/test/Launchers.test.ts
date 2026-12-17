@@ -574,6 +574,138 @@ describe("Chromium launcher", () => {
         assert.notInclude(windowed, "--no-startup-window")
       }))
 
+    it.effect("with the startup window, opens about:blank as the first tab unless an argument of the caller's is a page", () =>
+      Effect.sync(() => {
+        assert.strictEqual(
+          ChromiumLauncher.argsFor({ startupWindow: true, args: ["--window-size=800,600"] }, "/p", "pipe").at(-1),
+          "about:blank"
+        )
+        const args = ChromiumLauncher.argsFor(
+          { startupWindow: true, args: ["--lang=de", "http://127.0.0.1/"] },
+          "/p",
+          "pipe"
+        )
+        assert.notInclude(args, "about:blank")
+        assert.strictEqual(args.at(-1), "--user-data-dir=/p")
+        assert.notInclude(
+          ChromiumLauncher.argsFor({ startupWindow: true, profileArgs: ["file:///start.html"] }, "/p", "pipe"),
+          "about:blank"
+        )
+      }))
+
+    for (
+      const [transport, launch] of [
+        ["pipe", ChromiumLauncher.launch],
+        ["port", ChromiumLauncher.launchWithPort]
+      ] as const
+    ) {
+      it.effect(`over ${transport}, refuses a page in args or profileArgs when startupWindow is false`, () =>
+        Effect.gen(function*() {
+          const fromArgs = yield* Effect.scoped(launch({
+            executablePath: "/nowhere/chrome",
+            startupWindow: false,
+            args: ["--lang=de", "http://127.0.0.1/"]
+          })).pipe(flipLaunch, Effect.provide(NodeSocket.layerWebSocketConstructor))
+          assert(fromArgs.reason._tag === "InvalidInput")
+          assert.strictEqual(fromArgs.reason.input, "args")
+          assert.include(fromArgs.reason.hint, "startupWindow: true")
+          assert.deepStrictEqual(fromArgs.diagnostics.progress.map((step) => step.step), ["check the options"])
+
+          const fromProfile = yield* Effect.scoped(launch({
+            executablePath: "/nowhere/chrome",
+            startupWindow: false,
+            profileArgs: ["file:///start.html"]
+          })).pipe(flipLaunch, Effect.provide(NodeSocket.layerWebSocketConstructor))
+          assert(fromProfile.reason._tag === "InvalidInput")
+          assert.strictEqual(fromProfile.reason.input, "profile")
+          assert.include(fromProfile.reason.hint, "startupWindow: true")
+          assert.deepStrictEqual(fromProfile.diagnostics.progress.map((step) => step.step), ["check the options"])
+
+          // Switches alone pass the conflict check and reach the executable check
+          const switchesOnly = yield* Effect.scoped(launch({
+            executablePath: "/nowhere/chrome",
+            startupWindow: false,
+            profileArgs: ["--disable-extensions"],
+            args: ["--lang=de", "--window-size=800,600"]
+          })).pipe(flipLaunch, Effect.provide(NodeSocket.layerWebSocketConstructor))
+          assert.strictEqual(switchesOnly.reason._tag, "ExecutableNotFound")
+        }))
+
+      it.effect(`over ${transport}, refuses --no-startup-window in args or profileArgs when startupWindow is true`, () =>
+        Effect.gen(function*() {
+          for (
+            const raw of ["--no-startup-window", "-no-startup-window", " --no-startup-window", "--no-startup-window=1"]
+          ) {
+            const fromArgs = yield* Effect.scoped(launch({
+              executablePath: "/nowhere/chrome",
+              startupWindow: true,
+              args: ["--lang=de", raw]
+            })).pipe(flipLaunch, Effect.provide(NodeSocket.layerWebSocketConstructor))
+            assert(fromArgs.reason._tag === "InvalidInput", raw)
+            assert.strictEqual(fromArgs.reason.input, "args", raw)
+            assert.include(fromArgs.reason.hint, JSON.stringify(raw), raw)
+            assert.deepStrictEqual(fromArgs.diagnostics.progress.map((step) => step.step), ["check the options"], raw)
+          }
+
+          for (const raw of ["--no-startup-window", "-no-startup-window"]) {
+            const fromProfile = yield* Effect.scoped(launch({
+              executablePath: "/nowhere/chrome",
+              startupWindow: true,
+              profileArgs: [raw]
+            })).pipe(flipLaunch, Effect.provide(NodeSocket.layerWebSocketConstructor))
+            assert(fromProfile.reason._tag === "InvalidInput", raw)
+            assert.strictEqual(fromProfile.reason.input, "profile", raw)
+            assert.include(fromProfile.reason.hint, JSON.stringify(raw), raw)
+            assert.deepStrictEqual(
+              fromProfile.diagnostics.progress.map((step) => step.step),
+              ["check the options"],
+              raw
+            )
+          }
+
+          // After `--`, the switch is an operand and reaches the executable check
+          for (
+            const options of [
+              { args: ["--", "--no-startup-window"] },
+              { profileArgs: ["--"], args: ["--no-startup-window"] }
+            ] as const
+          ) {
+            const afterTerminator = yield* Effect.scoped(launch({
+              executablePath: "/nowhere/chrome",
+              startupWindow: true,
+              ...options
+            })).pipe(flipLaunch, Effect.provide(NodeSocket.layerWebSocketConstructor))
+            assert.strictEqual(afterTerminator.reason._tag, "ExecutableNotFound")
+          }
+        }))
+    }
+
+    it.effect("reads whether args remove Chromium's startup window under Chromium's switch rules", () =>
+      Effect.sync(() => {
+        for (
+          const args of [
+            ["--no-startup-window"],
+            ["-no-startup-window"],
+            [" --no-startup-window "],
+            ["--no-startup-window=1"],
+            ["--lang=de", "-no-startup-window=1"]
+          ]
+        ) {
+          assert.isTrue(ChromiumLauncher.removesStartupWindow(args), JSON.stringify(args))
+        }
+        for (
+          const args of [
+            undefined,
+            [],
+            ["--lang=de"],
+            ["--", "--no-startup-window"],
+            ["--", "-no-startup-window"]
+          ]
+        ) {
+          assert.isFalse(ChromiumLauncher.removesStartupWindow(args), JSON.stringify(args))
+        }
+      }))
+
     it.effect("states a fine pointer with hover when headless, before the caller's arguments, and not when headed", () =>
       Effect.sync(() => {
         const [pointer] = ChromiumLauncher.headlessPointerArgs
@@ -1393,6 +1525,32 @@ describe("Firefox launcher", () => {
           assert.include(FirefoxLauncher.argsFor({}, "/p"), "--headless")
         }))
 
+      it.effect("leaves the first tab to Firefox, whose startup page is about:blank unless the profile sets it", () =>
+        Effect.sync(() => {
+          assert.notInclude(FirefoxLauncher.argsFor({ args: ["-width", "800"] }, "/p"), "about:blank")
+          assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor("", ""), FirefoxLauncher.startupPagePrefs)
+          // A profile whose prefs.js or user.js lines set either one keeps Firefox's own startup, so neither is written
+          assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor(`user_pref("browser.startup.page", 3);\n`, ""), {})
+          assert.deepStrictEqual(
+            FirefoxLauncher.startupPrefsFor("", `user_pref("browser.startup.homepage", "https://example.com/");`),
+            {}
+          )
+          // A name that only starts with one of theirs is another preference
+          assert.deepStrictEqual(
+            FirefoxLauncher.startupPrefsFor(`user_pref("browser.startup.homepage_override.mstone", "ignore");`, ""),
+            FirefoxLauncher.startupPagePrefs
+          )
+        }))
+
+      it.effect("ignores commented-out startup preferences", () =>
+        Effect.sync(() => {
+          const commented = `/* Disabled startup settings:
+user_pref("browser.startup.page", 3);
+user_pref("browser.startup.homepage", "https://example.com/");
+*/`
+          assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor("", commented), FirefoxLauncher.startupPagePrefs)
+        }))
+
       it.effect("leaves out its own debugging port when the caller's args set one", () =>
         Effect.sync(() => {
           const forms = [
@@ -1406,7 +1564,7 @@ describe("Firefox launcher", () => {
           for (const args of forms) {
             const all = FirefoxLauncher.argsFor({ args }, "/p")
             assert.notInclude(all, "--remote-debugging-port=0", args.join(" "))
-            assert.deepStrictEqual(all.slice(-args.length - 1, -1), args)
+            assert.deepStrictEqual(all.slice(-args.length), args)
           }
           assert.deepStrictEqual(forms.map(FirefoxLauncher.debuggingPort), [
             "9470",
@@ -1575,17 +1733,21 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
 
   /**
    * Launches a Firefox that runs `running` as it starts and `exiting` as it's stopped, which is when a real one writes
-   * `prefs.js`, and that reports no endpoint, so the launch fails; then closes the launch's scope.
+   * `prefs.js`, and fails before a session starts; with `ready: true`, it reports a BiDi endpoint first so close takes
+   * back any earlier launch's blocks too.
    */
   const session = <E, R>(
     profile: string,
     settings: FirefoxLauncher.Settings,
-    { exiting, running }: {
+    { exiting, ready, running }: {
       readonly running?: Effect.Effect<void, E, R>
       readonly exiting?: Effect.Effect<void, E, R>
+      readonly ready?: boolean
     }
   ) => {
-    const stderr = Stream.empty
+    const stderr = ready === true
+      ? Stream.make(new TextEncoder().encode("WebDriver BiDi listening on ws://127.0.0.1:0\n"))
+      : Stream.empty
     const spawner = ChildProcessSpawner.make(() =>
       Effect.gen(function*() {
         yield* Effect.addFinalizer(() => (exiting ?? Effect.void).pipe(Effect.orDie))
@@ -1605,11 +1767,20 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
         })
       }) as Effect.Effect<ChildProcessSpawner.ChildProcessHandle, never, Scope.Scope>
     )
-    return FirefoxLauncher.launch({ executablePath: process.execPath, userDataDir: profile, ...settings }).pipe(
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      Effect.scoped,
-      flipLaunch
-    )
+    const launched = FirefoxLauncher.launch({ executablePath: process.execPath, userDataDir: profile, ...settings })
+      .pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)
+      )
+    return (ready === true
+      ? launched.pipe(
+        Effect.provideService(Socket.WebSocketConstructor, () => {
+          throw new Error("scripted socket refusal")
+        })
+      )
+      : launched).pipe(
+        Effect.scoped,
+        flipLaunch
+      )
   }
   const profileOf = Effect.flatMap(
     FileSystem.FileSystem,
@@ -1829,6 +2000,59 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
             assert.strictEqual(error.reason.stage, "refused")
             assert.deepStrictEqual(yield* fs.readDirectory(profile), [name])
           }
+        }).pipe(Effect.scoped))
+
+      it.effect("writes startup page defaults when a kept profile sets neither, and takes them back on close", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const profile = yield* profileOf
+          yield* write(`${profile}/prefs.js`, `${header}user_pref("a.mine", 1);\n`)
+          yield* session(profile, {}, {
+            running: Effect.gen(function*() {
+              const userJs = yield* read(`${profile}/user.js`)
+              assert.include(userJs, `user_pref("browser.startup.page", 0);`)
+              assert.include(userJs, `user_pref("browser.startup.homepage", "about:blank");`)
+            }),
+            exiting: write(
+              `${profile}/prefs.js`,
+              `${header}user_pref("a.mine", 1);\nuser_pref("browser.startup.page", 0);\n` +
+                `user_pref("browser.startup.homepage", "about:blank");\n`
+            )
+          })
+          assert.strictEqual(yield* read(`${profile}/prefs.js`), `${header}user_pref("a.mine", 1);\n`)
+          assert.deepStrictEqual(yield* fs.readDirectory(profile), ["prefs.js"])
+        }).pipe(Effect.scoped))
+
+      it.effect("recovers leftover startup page defaults from a killed launch before deciding what to write", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const profile = yield* profileOf
+          const before = `${header}user_pref("a.mine", 1);\n`
+          const saved = `${before}user_pref("browser.startup.page", 0);\n` +
+            `user_pref("browser.startup.homepage", "about:blank");\n`
+          yield* write(`${profile}/prefs.js`, before)
+          let left = ""
+          yield* session(profile, {}, {
+            running: Effect.map(read(`${profile}/user.js`), (text) => {
+              left = text ?? ""
+            })
+          })
+          // Simulate a killed launch leaving Strider's startup defaults in both user.js and prefs.js
+          yield* write(`${profile}/prefs.js`, saved)
+          yield* write(`${profile}/user.js`, left)
+          yield* session(profile, {}, {
+            ready: true,
+            running: Effect.gen(function*() {
+              // Recovery restored prefs.js first, so the next launch still writes startupPagePrefs
+              assert.strictEqual(yield* read(`${profile}/prefs.js`), before)
+              const userJs = yield* read(`${profile}/user.js`)
+              assert.include(userJs, `user_pref("browser.startup.page", 0);`)
+              assert.include(userJs, `user_pref("browser.startup.homepage", "about:blank");`)
+            }),
+            exiting: write(`${profile}/prefs.js`, saved)
+          })
+          assert.strictEqual(yield* read(`${profile}/prefs.js`), before)
+          assert.deepStrictEqual(yield* fs.readDirectory(profile), ["prefs.js"])
         }).pipe(Effect.scoped))
 
       it.effect("closes when taking them back dies, and leaves its block", () =>
@@ -2462,7 +2686,30 @@ describe("WebKit launcher", () => {
           const handshake = behavior(ports.indexOf(port)).closeHandshake
           if (handshake !== undefined) {
             const sent = yield* Deferred.make<void>()
-            const commands = [yield* Deferred.make<number>(), yield* Deferred.make<number>()]
+            const commands = [
+              yield* Deferred.make<number>(),
+              yield* Deferred.make<number>(),
+              yield* Deferred.make<number>()
+            ]
+            // The session's contexts before the first window is claimed, then the two windows the launch takes
+            const methods = [
+              "Automation.getBrowsingContexts",
+              "Automation.createBrowsingContext",
+              "Automation.createBrowsingContext"
+            ]
+            const results = [
+              {
+                contexts: [{
+                  handle: "window-2",
+                  active: false,
+                  url: "",
+                  windowSize: { width: 1024, height: 768 },
+                  windowOrigin: { x: 0, y: 0 }
+                }]
+              },
+              { handle: "window-2", presentation: "Window" },
+              { handle: "window-3", presentation: "Window" }
+            ]
             let command = 0
             let read = 0
             const frame = (label: string, type: string, values: GVariant.Value) => {
@@ -2487,13 +2734,13 @@ describe("WebKit launcher", () => {
                     [[1n, "Automation", "", "", false], [2n, "WebPage", "", "", false]]
                   ]))
                 }
-                if (step === 2 || step === 3) {
+                if (step >= 2 && step <= 4) {
                   return Deferred.await(commands[step - 2]!).pipe(
                     Effect.map((id) =>
                       frame("SendMessageToFrontend", "(tts)", [
                         1n,
                         1n,
-                        JSON.stringify({ id, result: { handle: `window-${step}`, presentation: "Window" } })
+                        JSON.stringify({ id, result: results[step - 2] })
                       ])
                     )
                   )
@@ -2517,7 +2764,7 @@ describe("WebKit launcher", () => {
                     GVariant.Value
                   >
                   const message = JSON.parse(values[2] as string)
-                  assert.strictEqual(message.method, "Automation.createBrowsingContext")
+                  assert.strictEqual(message.method, methods[command])
                   Deferred.doneUnsafe(commands[command++]!, Effect.succeed(message.id))
                 }
               })
@@ -2563,7 +2810,7 @@ describe("WebKit launcher", () => {
             "10 seconds"
           ).pipe(Effect.timeout("1 second"))
           assert.strictEqual(result.ports.length, 1)
-          assert.strictEqual(result.written.length, stage === "before anchor announcement" ? 5 : 1)
+          assert.strictEqual(result.written.length, stage === "before anchor announcement" ? 6 : 1)
           assert.deepStrictEqual(result.closed, result.ports)
           assert.deepStrictEqual(result.stopped, [0])
           assert(result.exit._tag === "Failure")
