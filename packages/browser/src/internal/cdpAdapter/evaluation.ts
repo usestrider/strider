@@ -485,8 +485,9 @@ const exceptionParts = (
     return { name: "Error", message: exception.description ?? "", stack: Option.none() }
   }
   const description = exception.description ?? text
+  const ownProperty = (key: string) => exception.preview?.properties.find((each) => each.name === key)
   const own = (key: string) => {
-    const property = exception.preview?.properties.find((each) => each.name === key)
+    const property = ownProperty(key)
     return property !== undefined && property.type !== "object" && property.type !== "function" &&
         property.type !== "accessor" && property.value !== undefined
       ? property
@@ -496,9 +497,9 @@ const exceptionParts = (
   const name = ownName !== undefined && !shortened(ownName) ? ownName : undefined
   const ownMessageProperty = own("message")
   const ownMessage = ownMessageProperty?.value
-  const hint = stackHint(description, own("stack"))
+  const hint = stackHint(description, ownProperty("stack"))
   const message = ownMessageProperty !== undefined && ownMessageProperty.type === "string" && ownMessage !== undefined
-    ? messageAt(description, ownMessage, name, hint)
+    ? messageAt(description, ownMessage, name, hint, callFrames)
     : undefined
   if (message !== undefined) {
     return {
@@ -507,7 +508,7 @@ const exceptionParts = (
       stack: description.startsWith(frameLine, message.end) ? Option.some(description) : Option.none()
     }
   }
-  const frames = stackStart(description, hint)
+  const frames = stackStart(description, name, hint, callFrames)
   const head = description.slice(0, frames)
   const stack = frames < description.length ? Option.some(description) : Option.none()
   // An empty or non-string own message isn't in the description, so `head` is the bare name and must not split on `: `
@@ -527,34 +528,39 @@ const exceptionParts = (
 }
 
 const frameLine = "\n    at "
+const v8FrameLine = /^    at .+(?::\d+:\d+\)?| \((?:<anonymous>|native)\))$/
 
 /** Whether V8 shortened a preview's string, which it does past 100 characters: its first 50, `…`, and its last 49. */
 const shortened = (value: string): boolean => value.length === 100 && value[50] === "…"
 
 type StackHint =
   | { readonly _tag: "Exact"; readonly index: number }
-  | { readonly _tag: "Prefix"; readonly prefix: string; readonly maxIndex: number }
-  | { readonly _tag: "Unknown" }
+  | { readonly _tag: "Prefix"; readonly header: string; readonly prefix: string; readonly maxIndex: number }
+  | { readonly _tag: "Unknown"; readonly headerPrefix: string | undefined }
 
 /**
  * What an Error preview's own `stack` property tells us about where V8 appended stack frames to `description`: V8
- * appends `e.stack.slice(e.stack.indexOf("\n    at "))` when `e.stack` is a string containing `"\n    at "`, and
- * appends nothing otherwise.
+ * appends `e.stack.slice(e.stack.indexOf("\n    at "))` only when `e.stack` is a primitive string containing
+ * `"\n    at "`. Any non-string own `stack` (objects including `null` and boxed strings, functions, user accessors,
+ * and non-string primitives) causes V8 to append no frames (`Exact` at `description.length`). For a shortened string
+ * `stack`, `Prefix` carries the header before its first `"\n    at "` alongside the frame prefix, and `Unknown`
+ * retains the 50-character `headerPrefix` when the first `"\n    at "` falls past the preview prefix.
  */
 const stackHint = (
   description: string,
   ownStackProperty: Runtime.PropertyPreview | undefined
 ): StackHint => {
-  if (ownStackProperty === undefined) return { _tag: "Unknown" }
+  if (ownStackProperty === undefined) return { _tag: "Unknown", headerPrefix: undefined }
   if (ownStackProperty.type !== "string") return { _tag: "Exact", index: description.length }
-  const ownStack = ownStackProperty.value!
+  const ownStack = ownStackProperty.value
+  if (ownStack === undefined) return { _tag: "Unknown", headerPrefix: undefined }
   if (!shortened(ownStack)) {
     const at = ownStack.indexOf(frameLine)
     if (at < 0) return { _tag: "Exact", index: description.length }
     const tail = ownStack.slice(at)
     return description.endsWith(tail)
       ? { _tag: "Exact", index: description.length - tail.length }
-      : { _tag: "Unknown" }
+      : { _tag: "Unknown", headerPrefix: undefined }
   }
   const stackPrefix = ownStack.slice(0, 50)
   const stackSuffix = ownStack.slice(51)
@@ -564,40 +570,168 @@ const stackHint = (
     const tail = stackSuffix.slice(suffixAt)
     return description.endsWith(tail)
       ? { _tag: "Exact", index: description.length - tail.length }
-      : { _tag: "Unknown" }
+      : { _tag: "Unknown", headerPrefix: undefined }
   }
   const at = stackPrefix.indexOf(frameLine)
   if (at >= 0) {
-    return { _tag: "Prefix", prefix: stackPrefix.slice(at), maxIndex: description.length - (100 - at) }
+    return {
+      _tag: "Prefix",
+      header: stackPrefix.slice(0, at),
+      prefix: stackPrefix.slice(at),
+      maxIndex: description.length - (100 - at)
+    }
   }
-  return { _tag: "Unknown" }
+  return { _tag: "Unknown", headerPrefix: stackPrefix }
 }
 
 /**
- * Where V8's appended stack frames start in `description` when `message` wasn't matched from the preview (`0` to
- * `description.length`, where `description.length` means no frames were appended).
+ * Whether `e.stack` could have included the error's message before its first `"\n    at "` so that V8's
+ * `description` repeats the message's tail after `firstFrame`. When `ownStack`'s header disagrees with the message
+ * prefix in `description` (for example, an inherited `E.prototype.message` whose V8 `stack` starts with bare
+ * `"Error\n    at ..."`, or a rewritten stack with an unrelated header), no repeated tail can exist.
  */
-const stackStart = (description: string, hint: StackHint): number => {
+const canRepeatTail = (
+  description: string,
+  hint: StackHint,
+  firstFrame: number,
+  messageStart: number | undefined
+): boolean => {
+  if (messageStart === undefined || messageStart > firstFrame || hint._tag === "Exact") return false
+  if (hint._tag === "Prefix") {
+    const msgBefore = description.slice(messageStart, firstFrame)
+    return hint.header === msgBefore || hint.header.endsWith(`: ${msgBefore}`)
+  }
+  if (hint.headerPrefix === undefined) return true
+  const msg = description.slice(messageStart)
+  if (msg.startsWith(hint.headerPrefix) || description.startsWith(hint.headerPrefix)) return true
+  for (
+    let colon = hint.headerPrefix.indexOf(": ");
+    colon >= 0;
+    colon = hint.headerPrefix.indexOf(": ", colon + 1)
+  ) {
+    if (msg.startsWith(hint.headerPrefix.slice(colon + 2))) return true
+  }
+  return false
+}
+
+const isNativeFrameLine = (line: string): boolean => line.endsWith(" (<anonymous>)") || line.endsWith(" (native)")
+
+const matchesCallFrame = (line: string, frame: Runtime.CallFrame): boolean => {
+  const lineNumber = frame.lineNumber + 1
+  const columnNumber = frame.columnNumber + 1
+  if (lineNumber <= 0 && columnNumber <= 0) return line.startsWith("    at ")
+  const place = `${frame.url === "" ? "<anonymous>" : frame.url}:${lineNumber}:${columnNumber}`
+  return line.endsWith(` ${place}`) || line.endsWith(`(${place})`) || line.endsWith(`, ${place})`)
+}
+
+/**
+ * Offset in `description` where the real V8 stack frames matching `details.stackTrace.callFrames` begin. Walks
+ * backward over trailing contiguous `"\n    at "` lines, skipping native frames omitted from `callFrames` after the
+ * top frame matches. Prefers the earliest trailing offset matching every frame in `callFrames`; falls back to
+ * `firstFrame` when `description`'s frames are a prefix of `callFrames` (e.g. `Error.stackTraceLimit` truncation).
+ */
+const realFramesStart = (
+  description: string,
+  firstFrame: number,
+  callFrames: ReadonlyArray<Runtime.CallFrame> | undefined
+): number | undefined => {
+  if (callFrames === undefined || callFrames.length === 0) return undefined
+  const offsets: Array<number> = []
+  const lines: Array<string> = []
+  let lineEnd = description.length
+  while (lineEnd > 0) {
+    const nl = description.lastIndexOf("\n", lineEnd - 1)
+    if (nl < 0 || !description.startsWith(frameLine, nl)) break
+    offsets.push(nl)
+    lines.push(description.slice(nl + 1, lineEnd))
+    lineEnd = nl
+  }
+  if (offsets.length === 0) return undefined
+  offsets.reverse()
+  lines.reverse()
+  const matchFrom = (start: number): number | undefined => {
+    let frameIndex = 0
+    for (let i = start; i < lines.length; i++) {
+      const line = lines[i]!
+      if (frameIndex < callFrames.length && matchesCallFrame(line, callFrames[frameIndex]!)) {
+        frameIndex++
+        continue
+      }
+      if (frameIndex > 0 && isNativeFrameLine(line)) continue
+      return undefined
+    }
+    return frameIndex > 0 ? frameIndex : undefined
+  }
+  for (let start = 0; start < lines.length; start++) {
+    if (matchFrom(start) === callFrames.length) return offsets[start]
+  }
+  if (offsets[0] === firstFrame && matchFrom(0) !== undefined) return offsets[0]
+  return undefined
+}
+
+/** Whether every line in a candidate repeated tail has V8's location-frame or native-frame shape. */
+const allV8Frames = (tail: string): boolean =>
+  tail.startsWith(frameLine) && tail.slice(1).split("\n").every((line) => v8FrameLine.test(line))
+
+/**
+ * Where V8's appended stack frames start in `description` when `message` wasn't matched from the preview (`0` to
+ * `description.length`, where `description.length` means no frames were appended). Uses `stackHint`, `callFrames`,
+ * and `canRepeatTail` so repeated recursive frames are not absorbed into `message`, while genuine V8 repeated-tail
+ * messages still split at the boundary between the message and its echoed tail.
+ */
+const stackStart = (
+  description: string,
+  name: string | undefined,
+  hint: StackHint,
+  callFrames: ReadonlyArray<Runtime.CallFrame> | undefined
+): number => {
   if (hint._tag === "Exact") return hint.index
   const firstFrame = description.indexOf(frameLine)
   if (firstFrame < 0) return description.length
+  const colon = name !== undefined && description.startsWith(`${name}: `)
+    ? name.length
+    : description.indexOf(": ")
+  const messageStart = colon >= 0 && colon + 2 <= firstFrame ? colon + 2 : undefined
   const boundary = hint._tag === "Prefix" ? hint.prefix : frameLine
   const maxStart = hint._tag === "Prefix" ? hint.maxIndex : description.length
-  // V8 builds an Error's description as `name: message` plus `stack` from its first `\n    at `; when `message`
-  // itself contains `\n    at `, the tail from that line repeats verbatim right after the message.
-  for (
-    let end = description.indexOf(boundary, firstFrame + frameLine.length);
-    end >= 0 && end <= maxStart;
-    end = description.indexOf(boundary, end + 1)
-  ) {
-    const tail = description.slice(firstFrame, end)
-    const after = end + tail.length
-    if (
-      description.startsWith(tail, end) &&
-      (after === description.length || description.startsWith(frameLine, after)) &&
-      !description.startsWith(tail, after)
+  const matchesHint = (index: number): boolean =>
+    hint._tag !== "Prefix" || (index <= maxStart && description.startsWith(hint.prefix, index))
+  const repeatable = canRepeatTail(description, hint, firstFrame, messageStart)
+  const realStart = realFramesStart(description, firstFrame, callFrames)
+  if (realStart !== undefined) {
+    if (repeatable && firstFrame < realStart) {
+      const length = realStart - firstFrame
+      if (length % 2 === 0) {
+        const half = length / 2
+        const end = firstFrame + half
+        if (
+          description.slice(firstFrame, end) === description.slice(end, realStart) &&
+          matchesHint(end)
+        ) {
+          return end
+        }
+      }
+    }
+    if (matchesHint(realStart)) return realStart
+  }
+  if (repeatable) {
+    // V8 builds an Error's description as `name: message` plus `stack` from its first `\n    at `; when `message`
+    // itself contains `\n    at `, the tail from that line repeats verbatim right after the message.
+    for (
+      let end = description.indexOf(boundary, firstFrame + frameLine.length);
+      end >= 0 && end <= maxStart;
+      end = description.indexOf(boundary, end + 1)
     ) {
-      return end
+      const tail = description.slice(firstFrame, end)
+      const after = end + tail.length
+      if (
+        !allV8Frames(tail) &&
+        description.startsWith(tail, end) &&
+        (after === description.length || description.startsWith(frameLine, after)) &&
+        !description.startsWith(tail, after)
+      ) {
+        return end
+      }
     }
   }
   if (hint._tag === "Prefix") {
@@ -609,13 +743,16 @@ const stackStart = (description: string, hint: StackHint): number => {
 
 /**
  * Where an Error's message is in its description, after `name: `, from the preview's message, whole or shortened: it
- * ends where the frames start, or at the end, so a message line that looks like a frame stays in it.
+ * ends where the frames start, or at the end, so a message line that looks like a frame stays in it. Combines
+ * `stackHint`, `callFrames`, `canRepeatTail`, and `allV8Frames` so duplicated top frames are not absorbed into a
+ * shortened message while genuine repeated-tail messages keep their full text.
  */
 const messageAt = (
   description: string,
   message: string,
   name: string | undefined,
-  hint: StackHint
+  hint: StackHint,
+  callFrames: ReadonlyArray<Runtime.CallFrame> | undefined
 ): { readonly start: number; readonly end: number } | undefined => {
   // An empty message leaves nothing to find; the description is then the bare name
   if (message === "") return undefined
@@ -640,34 +777,63 @@ const messageAt = (
     const maxEnd = hint._tag === "Prefix" ? hint.maxIndex : description.length
     const firstFrame = description.indexOf(frameLine, start)
     if (firstFrame >= 0) {
-      if (
-        hint._tag === "Prefix" &&
-        firstFrame >= start + prefix.length + suffix.length &&
+      const minEnd = start + prefix.length + suffix.length
+      const firstFrameMatchesSuffix = firstFrame >= minEnd &&
         firstFrame <= maxEnd &&
-        description.startsWith(suffix, firstFrame - suffix.length) &&
-        description.startsWith(hint.prefix, firstFrame)
-      ) {
+        description.startsWith(suffix, firstFrame - suffix.length)
+      if (hint._tag === "Prefix" && firstFrameMatchesSuffix && description.startsWith(hint.prefix, firstFrame)) {
         return { start, end: firstFrame }
       }
-      // V8 builds an Error's description as `name: message` plus `stack` from its first `\n    at `; when `message`
-      // itself contains `\n    at `, the tail from that line repeats verbatim right after the message.
-      const searchFrom = Math.min(maxEnd, description.length) - suffix.length
-      if (searchFrom >= start + prefix.length) {
-        for (
-          let at = description.lastIndexOf(suffix, searchFrom);
-          at >= start + prefix.length;
-          at = description.lastIndexOf(suffix, at - 1)
+      const repeatable = canRepeatTail(description, hint, firstFrame, start)
+      const realStart = realFramesStart(description, firstFrame, callFrames)
+      if (realStart !== undefined) {
+        if (repeatable && firstFrame < realStart) {
+          const length = realStart - firstFrame
+          if (length % 2 === 0) {
+            const half = length / 2
+            const end = firstFrame + half
+            if (
+              end >= minEnd &&
+              end <= maxEnd &&
+              description.startsWith(suffix, end - suffix.length) &&
+              description.startsWith(boundary, end) &&
+              description.slice(firstFrame, end) === description.slice(end, realStart)
+            ) {
+              return { start, end }
+            }
+          }
+        }
+        if (
+          realStart >= minEnd &&
+          realStart <= maxEnd &&
+          description.startsWith(suffix, realStart - suffix.length) &&
+          description.startsWith(boundary, realStart)
         ) {
-          const end = at + suffix.length
-          if (end <= firstFrame) break
-          if (!description.startsWith(boundary, end)) continue
-          const tail = description.slice(firstFrame, end)
-          const after = end + tail.length
-          if (
-            description.startsWith(tail, end) &&
-            (after === description.length || description.startsWith(frameLine, after))
+          return { start, end: realStart }
+        }
+      }
+      if (repeatable) {
+        // V8 builds an Error's description as `name: message` plus `stack` from its first `\n    at `; when `message`
+        // itself contains `\n    at `, the tail from that line repeats verbatim right after the message.
+        const searchFrom = Math.min(maxEnd, description.length) - suffix.length
+        if (searchFrom >= start + prefix.length) {
+          for (
+            let at = description.lastIndexOf(suffix, searchFrom);
+            at >= start + prefix.length;
+            at = description.lastIndexOf(suffix, at - 1)
           ) {
-            return { start, end }
+            const end = at + suffix.length
+            if (end <= firstFrame) break
+            if (!description.startsWith(boundary, end)) continue
+            const tail = description.slice(firstFrame, end)
+            const after = end + tail.length
+            if (
+              (!firstFrameMatchesSuffix || !allV8Frames(tail)) &&
+              description.startsWith(tail, end) &&
+              (after === description.length || description.startsWith(frameLine, after))
+            ) {
+              return { start, end }
+            }
           }
         }
       }
