@@ -262,9 +262,9 @@ const interceptsWritten = (target: TargetEntry): void => {
 
 /**
  * Drops per-target network, pause, auth, carried-header, drag, and input capture/pointer state and returns an
- * out-of-process frame to its parent.
+ * out-of-process frame to its parent. Returns whether any carried redirect-header entries were dropped.
  */
-const dropTargetState = (state: State, target: TargetEntry) => {
+const dropTargetState = (state: State, target: TargetEntry): boolean => {
   // Its requests' `ExtraInfo` and ends can't come now: their held responses go with the headers they have
   releaseHeld(
     state,
@@ -298,9 +298,6 @@ const dropTargetState = (state: State, target: TargetEntry) => {
       droppedCarried = true
     }
   }
-  if (droppedCarried && !target.ended && target.kind === "iframe") {
-    state.buffer.later(carryIntercepts(state, target).pipe(Effect.ignore))
-  }
   // An out-of-process frame whose renderer crashed or detached moves back under its parent until it reloads
   const frame = target.kind === "iframe" ? target.frame : undefined
   if (frame !== undefined && !frame.removed && frame.parent !== undefined && frame.owner === target) {
@@ -328,6 +325,7 @@ const dropTargetState = (state: State, target: TargetEntry) => {
       if (request.target === target) attempted?.delete(request.requestId)
     }
   }
+  return droppedCarried
 }
 
 /**
@@ -357,7 +355,7 @@ const crashed = (state: State, target: TargetEntry, evidence: string, received: 
 
 const rendererEnded = (state: State, target: TargetEntry) => {
   Deferred.doneUnsafe(target.rendererChecked ??= Deferred.makeUnsafe(), Effect.void)
-  dropTargetState(state, target)
+  const droppedCarried = dropTargetState(state, target)
   const pageEnd = target.page === undefined ? undefined : state.endedPages.get(target.page.id)
   for (const realm of Array.from(state.realms.values())) {
     if (realm.target === target) {
@@ -365,7 +363,13 @@ const rendererEnded = (state: State, target: TargetEntry) => {
     }
   }
   const session = target.session
-  state.buffer.later(Effect.sync(() => state.control.failPending(session, "crashed")))
+  state.buffer.later(
+    Effect.sync(() => state.control.failPending(session, "crashed")).pipe(
+      Effect.andThen(() =>
+        droppedCarried && !target.ended ? carryIntercepts(state, target).pipe(Effect.ignore) : Effect.void
+      )
+    )
+  )
 }
 
 /**
