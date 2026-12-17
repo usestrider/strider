@@ -53,8 +53,9 @@ export interface Settings {
   /** The whole browser's proxy, which the default context uses. */
   readonly proxy?: Adapter.ProxyOptions | undefined
   /**
-   * Open Chromium's startup window, with its first tab at `about:blank`; without it, `--no-startup-window`. Every
-   * launch states it: `Chromium.layer` passes its own default, `false`.
+   * Open Chromium's startup window, with its first tab at `about:blank` (or a page among arguments); without it,
+   * `--no-startup-window`, refusing a page among arguments. Every launch states it: `Chromium.layer` passes its own
+   * default, `false`.
    */
   readonly startupWindow: boolean
 }

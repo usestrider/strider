@@ -59,8 +59,9 @@ export interface LaunchOptions extends Browser.LaunchOptions {
   /**
    * Open Chromium's startup window, with its first tab, at launch. With `false`, the launch passes
    * `--no-startup-window` and the browser starts with no page: open one with `Browser.newPage`. With `true`, the
-   * default context starts with one page at `about:blank`, which `browser.defaultContext.pages` lists once Strider
-   * has attached to it; wait for it with `pages.waitFor`.
+   * default context starts with one page at `about:blank`, or at a page among `args` (or a custom launch profile's
+   * `args`) in place of `about:blank`, which `browser.defaultContext.pages` lists once Strider has attached to it;
+   * wait for it with `pages.waitFor`.
    *
    * **When to use**
    *
@@ -73,7 +74,9 @@ export interface LaunchOptions extends Browser.LaunchOptions {
    * last page closes while the browser runs. Keeping a page open, using a context of your own from
    * `Browser.newContext`, or setting `startupWindow: true` keeps them. With `true`, an `args` entry of
    * `--no-startup-window` fails the launch with `InvalidInput` before the browser starts; with `false`, the same
-   * entry changes nothing. The startup window costs about a tenth of a second of launch and first page.
+   * entry changes nothing, while a page among `args` (or a custom launch profile's `args`), an argument that doesn't
+   * start with `-`, fails the launch with `InvalidInput` before the browser starts, saying to set
+   * `startupWindow: true`. The startup window costs about a tenth of a second of launch and first page.
    *
    * **Example** (Launching with no page, and opening one)
    *

@@ -1525,11 +1525,13 @@ written, in exactly those launches.
 ## Chromium's startup window is a launch option, off by default
 
 `Chromium.LaunchOptions` has `startupWindow`, `false` by default. Without it, a launch passes
-`--no-startup-window` and starts with no page; callers open one with `newPage`. With `true`, the launch keeps
-Chromium's first tab in the default context, listed in `defaultContext.pages` at launch, and the default context's
-session cookies last while that window is open. `true` with `--no-startup-window` in `args` is refused with
-`InvalidInput` before the browser starts. The `strider` command launches with the window, so `strider tabs` and
-the `tabs` tool still list the first tab. Firefox and stock WebKit keep their first tab.
+`--no-startup-window` and starts with no page; callers open one with `newPage`, and a page among `args` (or custom
+profile `args`) is refused with `InvalidInput` before the browser starts. With `true`, the launch keeps Chromium's
+first tab in the default context—at `about:blank`, or at a page among `args` in place of `about:blank`—listed in
+`defaultContext.pages` at launch, and the default context's session cookies last while that window is open. `true`
+with `--no-startup-window` in `args` is refused with `InvalidInput` before the browser starts. The `strider` command
+launches with the window, so `strider tabs` and the `tabs` tool still list the first tab. Firefox and stock WebKit
+keep their first tab.
 
 Measured on CI (`benchmarks.yml`, Chromium 155.0.8059.79 against Playwright 1.64.1, 40 pairs per case), the window
 cost about 125 ms of launch plus first page: without it, launch took 0.641× and first page 0.743× as long, and

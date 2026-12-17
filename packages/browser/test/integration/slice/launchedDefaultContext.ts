@@ -380,9 +380,7 @@ export const launchedDefaultContext = (
           for (const page of yield* defaultContext.pages) {
             yield* page.close()
             assert.strictEqual(
-              yield* page.closed.pipe(Effect.map((reason) =>
-                reason._tag
-              )),
+              yield* page.closed.pipe(Effect.map((reason) => reason._tag)),
               "PageClosed"
             )
           }

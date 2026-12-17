@@ -453,14 +453,16 @@ export interface LaunchOptions {
    *
    * **Details**
    *
-   * A page among them opens as the browser's first tab, in place of `about:blank`. On Chromium, that is with
+   * A page among them opens as the browser's first tab, in place of `about:blank`. On Chromium, that requires
    * `startupWindow: true`, and a page is an argument that doesn't start with `-`; a switch's value is joined to it
-   * with `=`, as in `--window-size=800,600`. Firefox reads its own arguments, so a value it takes apart, as in
-   * `-width 800`, is never a page; with none, it opens its startup page, which a launch makes `about:blank` by writing
-   * `browser.startup.page` `0` and `browser.startup.homepage` `"about:blank"`, unless the profile directory's
-   * `prefs.js` or `user.js` sets either one already, so a kept profile's session restore or home page stays; the
-   * launch's `prefs` set them over both, and closing the browser takes the preferences a launch wrote back. WebKit's
-   * MiniBrowser reads its own arguments too, and opens `about:blank` when none is a page.
+   * with `=`, as in `--window-size=800,600`. With `startupWindow: false` (the default), a page among `args` or a
+   * custom launch profile's `args` fails the launch with `InvalidInput` before Chromium starts, saying to set
+   * `startupWindow: true`. Firefox reads its own arguments, so a value it takes apart, as in `-width 800`, is never a
+   * page; with none, it opens its startup page, which a launch makes `about:blank` by writing `browser.startup.page`
+   * `0` and `browser.startup.homepage` `"about:blank"`, unless the profile directory's `prefs.js` or `user.js` sets
+   * either one already, so a kept profile's session restore or home page stays; the launch's `prefs` set them over
+   * both, and closing the browser takes the preferences a launch wrote back. WebKit's MiniBrowser reads its own
+   * arguments too, and opens `about:blank` when none is a page.
    *
    * On Chromium and Firefox, a `--remote-debugging-port=N` here opens a debugging port at a known number, so
    * another client can connect to the browser there. Firefox listens on it in place of the port it would otherwise
