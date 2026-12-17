@@ -691,6 +691,8 @@ export interface State extends Kit.Ending {
   readonly workerContexts: Map<TargetEntry, ContextEntry>
   /** Service workers Strider detached from once redundant, by target id, until Chromium destroys them. */
   readonly releasedWorkers: Map<string, TargetEntry>
+  /** The per-connection non-identifier binding name a service worker calls once redundant. */
+  readonly redundantBinding: string
   /** Targets attached now existed before the connection: they are adopted. */
   attachedAtConnect: boolean
   /** The service and shared workers attached at connect, whose first syncs the connect waits for. */
@@ -779,6 +781,7 @@ export const make = (options: {
     escapeCanceled: new Set(),
     workerContexts: new Map(),
     releasedWorkers: new Map(),
+    redundantBinding: `__strider:service-worker-redundant:${crypto.randomUUID()}`,
     attachedAtConnect: true,
     connectWorkers: [],
     launchProxy: false
