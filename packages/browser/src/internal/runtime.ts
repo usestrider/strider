@@ -597,7 +597,9 @@ export const elementIn = (
     /** Answer the iframe with its identity, as a frame hop keeps it. */
     readonly identify?: boolean
   } | null,
-  id: Diagnostics.OperationId
+  id: Diagnostics.OperationId,
+  /** Answer the control the element stands for, as a form action acts on: a label's control. */
+  control = false
 ): Effect.Effect<Option.Option<Element>, SendFailure> =>
   callInDocument(
     runtime,
@@ -608,7 +610,8 @@ export const elementIn = (
       frame: frame !== null,
       scroll: frame?.scroll ?? false,
       ...(frame?.validationSteps === undefined ? {} : { validationSteps: frame.validationSteps }),
-      ...(frame?.identify === true ? { identify: true } : {})
+      ...(frame?.identify === true ? { identify: true } : {}),
+      ...(control ? { control: true } : {})
     }),
     id,
     frame?.identify === true ? true : undefined
@@ -1536,7 +1539,9 @@ export const element = (
   page: Model.PageEntry,
   steps: ReadonlyArray<Engine.Step>,
   id: Diagnostics.OperationId,
-  at: MonotonicInstant.MonotonicInstant
+  at: MonotonicInstant.MonotonicInstant,
+  /** Answer the control the element stands for, as a form action acts on: a label's control. */
+  control = false
 ): Effect.Effect<Found, SendFailure> =>
   Effect.raceFirst(
     routing(runtime, page, steps, false, id, at, (route, last): Effect.Effect<Option.Option<Found>, SendFailure> => {
@@ -1552,7 +1557,7 @@ export const element = (
       }
       const targetFrame = route.routed.hops.at(-1)?.frame ?? page.id
       return Effect.raceFirst(
-        elementIn(runtime, route.routed.document, last, null, id),
+        elementIn(runtime, route.routed.document, last, null, id, control),
         navigationPending<Element>(page, targetFrame)
       ).pipe(
         Effect.flatMap(Option.match({
