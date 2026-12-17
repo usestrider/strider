@@ -200,24 +200,42 @@ const dropCarried = (state: State, networkId: string) => {
 }
 
 /**
+ * The credential-attempt maps a request's `Network` id can sit in: every scope when a shared worker's main script
+ * reports on the worker after pausing on its creating page or frame, otherwise the target's own credentials scope.
+ */
+const attemptedScopes = (state: State, target: TargetEntry, networkId: string) => {
+  if (target.kind === "shared_worker" && networkId === target.targetId) {
+    return [...state.credentialsAttempted.values()]
+  }
+  const attempted = state.credentialsAttempted.get(credentialsScope(target))
+  return attempted === undefined ? [] : [attempted]
+}
+
+/**
  * Releases a chain's temporary interception hold once its final response headers arrive, keeping the attempt record
  * until the request ends.
  */
 const releaseAttemptHold = (state: State, target: TargetEntry, networkId: string) => {
-  const attempted = state.credentialsAttempted.get(credentialsScope(target))
-  const held = attempted?.get(networkId)
-  if (held === undefined) return
-  attempted!.set(networkId, undefined)
-  state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
+  const heldTargets = new Set<TargetEntry>()
+  for (const attempted of attemptedScopes(state, target, networkId)) {
+    const held = attempted.get(networkId)
+    if (held === undefined) continue
+    attempted.set(networkId, undefined)
+    if (!held.ended) heldTargets.add(held)
+  }
+  for (const held of heldTargets) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
 }
 
 /** A request's chain needs no attempt record or interception hold once it ends. */
 const dropAttempted = (state: State, target: TargetEntry, networkId: string) => {
-  const attempted = state.credentialsAttempted.get(credentialsScope(target))
-  if (attempted === undefined || !attempted.has(networkId)) return
-  const held = attempted.get(networkId)
-  attempted.delete(networkId)
-  if (held !== undefined) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
+  const heldTargets = new Set<TargetEntry>()
+  for (const attempted of attemptedScopes(state, target, networkId)) {
+    if (!attempted.has(networkId)) continue
+    const held = attempted.get(networkId)
+    attempted.delete(networkId)
+    if (held !== undefined && !held.ended) heldTargets.add(held)
+  }
+  for (const held of heldTargets) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
 }
 
 /**
@@ -257,7 +275,7 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
   const routed = state.routeFailed.delete(key)
   const request = state.requests.get(key)
   dropProxyAuth(target, request, requestId)
-  dropUnroutedAuthPauses(target, request, requestId)
+  dropUnroutedAuthPauses(state, target, request, requestId)
   if (request === undefined) {
     // Chromium sends no `Network.requestWillBeSent` for a navigation it blocks before sending its request, as one the
     // page's content security policy refuses; its `Network.loadingFailed` carries the navigation's loader id, on the
@@ -678,7 +696,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       if (awaited(Network.responseReceived.method, params.requestId, params, event)) return
       releaseAttemptHold(state, target, params.requestId)
       const request = state.requests.get(requestKey(target, params.requestId))
-      dropUnroutedAuthPauses(target, request, params.requestId)
+      dropUnroutedAuthPauses(state, target, request, params.requestId)
       if (request === undefined) return
       if (target.kind === "worker" && request.target !== target) request.responder = target
       if (request.workerScript) unannouncedRedirects(state, request, params.response)
@@ -736,7 +754,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       state.unreported.delete(key)
       const request = state.requests.get(key)
       dropProxyAuth(target, request, params.requestId)
-      dropUnroutedAuthPauses(target, request, params.requestId)
+      dropUnroutedAuthPauses(state, target, request, params.requestId)
       // A request the next commit already ended stays failed
       if (request === undefined || Deferred.isDoneUnsafe(request.finished)) return
       const sizes = request.frame?.page.context.requestSizes?.get(request.hop)

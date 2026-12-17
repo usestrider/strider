@@ -87,7 +87,9 @@ const heldFor = (state: State, target: TargetEntry, params: Fetch.RequestPausedP
   if (params.networkId === undefined || params.responseStatusCode !== undefined) return undefined
   if (params.responseErrorReason !== undefined) return undefined
   const worker = state.targetsById.get(params.networkId)
-  return worker?.kind === "shared_worker" ? worker.interceptsWritten : undefined
+  return worker?.kind === "shared_worker" && worker.interceptsWritten !== undefined
+    ? { worker, written: worker.interceptsWritten }
+    : undefined
 }
 
 /**
@@ -173,10 +175,11 @@ const paused = (
   target: TargetEntry,
   params: Fetch.RequestPausedParams,
   decided = false,
-  widened = false
+  widened = false,
+  recordUnrouted = true
 ): void => {
   if (onlyForWorkerScripts(state, target, params)) {
-    if (!Urls.answeredLocally(params.request.url)) {
+    if (recordUnrouted && !Urls.answeredLocally(params.request.url)) {
       ;(target.unroutedAuthPauses ??= new Map()).set(params.requestId, params.networkId)
     }
     // Not a request a route wants, so no route, event or attribution sees it
@@ -203,7 +206,7 @@ const paused = (
   if (!decided && known === undefined && params.networkId !== undefined && Urls.iconPath(params.request.url)) {
     state.undecidedPauses.set(requestKey(target, params.networkId), {
       target,
-      resume: () => paused(state, target, params, true, fromCatchAll)
+      resume: () => paused(state, target, params, true, fromCatchAll, recordUnrouted)
     })
     return
   }
@@ -230,6 +233,7 @@ const paused = (
     : "request"
   if (phase === "response") target.unroutedAuthPauses?.delete(params.requestId)
   else if (
+    recordUnrouted &&
     fromCatchAll &&
     !websiteChallengeCovered(state, target, params.request.url, params.resourceType, params.networkId)
   ) {
@@ -348,8 +352,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         (params.redirectedRequestId !== undefined &&
           target.unroutedAuthPauses?.has(params.redirectedRequestId) === true)
       state.buffer.later(
-        Deferred.await(held).pipe(Effect.andThen(state.buffer.run(() => {
-          if (!target.ended) paused(state, target, params, false, fromCatchAll)
+        Deferred.await(held.written).pipe(Effect.andThen(state.buffer.run(() => {
+          if (!target.ended) paused(state, target, params, false, fromCatchAll, !held.worker.ended)
         })))
       )
     })

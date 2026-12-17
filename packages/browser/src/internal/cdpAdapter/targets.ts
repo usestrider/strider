@@ -279,8 +279,22 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
     state.awaitingInitiator.delete(key)
     state.earlyHeaders.delete(key)
   }
-  if (target.page === undefined) state.credentialsAttempted.delete(credentialsScope(target))
-  else {
+  if (target.page === undefined) {
+    state.credentialsAttempted.delete(credentialsScope(target))
+    if (target.kind === "shared_worker") {
+      // A shared worker's main script pauses on its creating page or frame under `target.targetId`, while its
+      // lifecycle ends here on the worker target.
+      dropUnroutedAuthPauses(state, target, undefined, target.targetId)
+      const surviving = new Set<TargetEntry>()
+      for (const attempted of state.credentialsAttempted.values()) {
+        if (!attempted.has(target.targetId)) continue
+        const held = attempted.get(target.targetId)
+        attempted.delete(target.targetId)
+        if (held !== undefined && held !== target && !held.ended) surviving.add(held)
+      }
+      for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
+    }
+  } else {
     // A worker or frame target ending inside a live page can no longer finish its requests, so their chains'
     // attempts go with it; the page's other chains keep theirs, and any surviving target that held interception for
     // those chains is reconciled.
@@ -288,7 +302,7 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
     const surviving = new Set<TargetEntry>()
     for (const request of state.requests.values()) {
       if (request.target !== target && request.responder !== target) continue
-      dropUnroutedAuthPauses(target, request, request.requestId)
+      dropUnroutedAuthPauses(state, target, request, request.requestId)
       if (attempted !== undefined) {
         const held = attempted.get(request.requestId)
         attempted.delete(request.requestId)
