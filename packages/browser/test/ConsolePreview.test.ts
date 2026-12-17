@@ -320,6 +320,55 @@ describe("ConsolePreview.remote", () => {
     assert.strictEqual(ConsolePreview.remote({ type: "object", subtype: "error", description }, "v8"), "Error: boom")
   })
 
+  it("handles ambiguous eval-prefixed names, commas before eval, and boundary frame syntax", () => {
+    const error = (description: string) =>
+      ConsolePreview.remote({ type: "object", subtype: "error", className: "Error", description }, "v8")
+    // Multiline method names starting with `(eval at ` or containing ` (eval at `
+    assert.strictEqual(
+      error("Error: boom\n    at (eval at first\n    at second (a.js:1:51)\n    at a.js:1:105"),
+      "Error: boom"
+    )
+    assert.strictEqual(
+      error("Error: boom\n    at foo (eval at first\n    at second (a.js:1:51)\n    at a.js:1:105"),
+      "Error: boom"
+    )
+    // Real eval whose outer caller name itself contains a parenthesized location chunk
+    assert.strictEqual(
+      error(
+        "Error: boom\n    at eval (eval at first\n    at second (a.js:1:54)\n    at third (b.js:1:2), <anonymous>:1:1)\n    at a.js:1:103"
+      ),
+      "Error: boom"
+    )
+    // Comma before `(eval at ` on the same line
+    assert.strictEqual(
+      error("Error: boom\n    at foo, bar (eval at x, a.js:1:2)\n    at a.js:1:105"),
+      "Error: boom"
+    )
+    assert.strictEqual(
+      error("Error: boom\n    at foo, bar (eval at x, <anonymous>)\n    at a.js:1:105"),
+      "Error: boom"
+    )
+    // Valid parenthesized WebAssembly frames with a non-empty URL prefix or no prefix
+    assert.strictEqual(
+      error("Error: boom\n    at (a:wasm-function[0]:0x1a)\n    at run (wasm-function[0]:0x1a)\n    at a.js:1:105"),
+      "Error: boom"
+    )
+    // Rejected non-frames: empty Wasm prefix before `:`, empty eval origin, and missing space before `(` after newline
+    for (
+      const line of [
+        "    at fn (:wasm-function[0]:0x1a)",
+        "    at (:wasm-function[0]:0x1a)",
+        "    at eval (eval at , <anonymous>)",
+        "    at first\n(a.js:1:2)"
+      ]
+    ) {
+      assert.strictEqual(
+        error(`Error: boom\n${line}\n${line}\n    at <anonymous>:1:20`),
+        `Error: boom\n${line}`
+      )
+    }
+  })
+
   it("keeps a message line ending in a comma and an anonymous marker", () => {
     // Chromium 155's console argument for new Error("boom\n    at detail, <anonymous>").
     const message = "Error: boom\n    at detail, <anonymous>"
