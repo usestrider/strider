@@ -3,6 +3,10 @@
  * long as the browser, with the launch profile's preferences in its `user.js`, and a WebSocket to the WebDriver BiDi
  * endpoint Firefox reports on stderr.
  *
+ * Firefox takes a preference in `user.js` for one the user set, and saves it into `prefs.js` as it quits. So in a
+ * profile directory the caller keeps, a launch records what it overrides and takes its preferences back once Firefox
+ * has exited (`takeBack`).
+ *
  * Firefox's remote agent also applies its own recommended preferences for automation
  * (`remote.prefs.recommended`); the profiles here only state, visibly, the ones a run depends on.
  */
@@ -34,7 +38,9 @@ export interface Settings {
   readonly profilePrefs?: Prefs | undefined
   /** The caller's preferences, written after every other, so their values win. */
   readonly prefs?: Prefs | undefined
-  /** Added after ours. */
+  /**
+   * Added after ours. A `--remote-debugging-port` here replaces ours, `=0`, so Firefox listens on the caller's port.
+   */
   readonly args?: ReadonlyArray<string> | undefined
   /** Passes `--remote-allow-system-access`, opening the privileged channel the BiDi adapter uses. @default false */
   readonly allowSystemAccess?: boolean | undefined
@@ -59,10 +65,30 @@ export interface Options extends Settings {
   readonly executablePath: string
 }
 
-/** The arguments a launch passes. */
+/**
+ * The debugging port Firefox uses for arguments that set one, if any, read as Firefox 158's remote agent reads it
+ * (`#handleRemoteDebuggingPortFlag` in `RemoteAgent.sys.mjs`): the first `--remote-debugging-port` or
+ * `-remote-debugging-port`, whose value, after `=` or as the next argument, is converted with `Number`, so `+12345`,
+ * `0x3039` and `1e4` are ports and an empty value is `0`, a port Firefox picks. Firefox splits `--flag=value` into two
+ * arguments first, and takes one that starts with `-` as a flag, so a value that starts with `-` counts as none either
+ * way. Without a value, or with one `Number` can't read, Firefox keeps its default, 9222.
+ */
+export const debuggingPort = (args: ReadonlyArray<string>): string | undefined => {
+  const index = args.findIndex((arg) => /^--?remote-debugging-port(=|$)/i.test(arg))
+  if (index === -1) return undefined
+  const [, equals] = args[index]!.split(/=(.*)/s)
+  const value = equals ?? args[index + 1]
+  const port = value === undefined || value.startsWith("-") ? Number.NaN : Number(value)
+  return Number.isNaN(port) ? "9222" : String(port)
+}
+
+/**
+ * The arguments a launch passes. Firefox takes the first `--remote-debugging-port` it's given, so ours, `=0`, which
+ * lets Firefox pick a free port, is left out when the caller's `args` set one.
+ */
 export const argsFor = (options: Settings, profile: string): ReadonlyArray<string> => [
   ...(options.headless ?? true ? ["--headless"] : []),
-  "--remote-debugging-port=0",
+  ...(debuggingPort(options.args ?? []) === undefined ? ["--remote-debugging-port=0"] : []),
   "--no-remote",
   ...(options.allowSystemAccess === true ? ["--remote-allow-system-access"] : []),
   "--profile",
@@ -107,8 +133,8 @@ export const prefsFor = (options: Settings): Prefs => {
 export const untaggedPdfPrefs: Prefs = { "accessibility.tagged_pdf_output.enabled": false }
 
 /**
- * Lets a context's proxy carry loopback traffic, which a client certificate context needs for local sites. Every
- * other proxied context lists loopback in its bypass, so loopback stays direct there (`bidiAdapter/contexts.ts`).
+ * Lets a context's proxy carry loopback traffic, so a proxied context sends local destinations through its proxy
+ * unless its bypass list names them, and a client certificate context reaches local sites through its own.
  */
 export const loopbackProxyPrefs: Prefs = { "network.proxy.allow_hijacking_localhost": true }
 
@@ -132,46 +158,392 @@ const profileBlock = {
   end: "// End of Strider's launch profile"
 }
 
-/** A `user.js`'s lines outside a block of Strider's. */
-const outside = (lines: ReadonlyArray<string>, block: typeof profileBlock): ReadonlyArray<string> => {
-  const start = lines.indexOf(block.start)
-  const end = lines.indexOf(block.end, start)
-  return start === -1 || end === -1 ? lines : [...lines.slice(0, start), ...lines.slice(end + 1)]
+/** A `user_pref` statement of a `prefs.js` or `user.js`: what it sets, how it's written, and where it is. */
+interface Statement {
+  readonly name: string
+  readonly value: Prefs[string]
+  /** As written, with the final semicolon if it has none. */
+  readonly text: string
+  readonly start: number
+  readonly end: number
 }
 
-/** A block of Strider's that sets preferences, or nothing when it sets none. */
-const blockOf = (block: typeof profileBlock, prefs: Prefs): string => {
+// The scanners below step through the text rather than match a repetition, which a long comment or string would
+// exhaust the stack with
+
+/** Where a comment that starts at `at` ends: the line's end, or past a block comment's; `at` when none starts there. */
+const commentEnd = (text: string, at: number): number => {
+  if (text.startsWith("/*", at)) {
+    const end = text.indexOf("*/", at + 2)
+    return end === -1 ? text.length : end + 2
+  }
+  if (text[at] !== "#" && !text.startsWith("//", at)) return at
+  let end = at
+  while (end < text.length && text[end] !== "\n" && text[end] !== "\r") end++
+  return end
+}
+
+/** Where the whitespace and comments from `at` end. */
+const gapEnd = (text: string, at: number): number => {
+  let end = at
+  while (end < text.length) {
+    const next = /\s/.test(text[end]!) ? end + 1 : commentEnd(text, end)
+    if (next === end) break
+    end = next
+  }
+  return end
+}
+
+/** Past the closing quote of the string that opens at `at`; `undefined` when it's never closed. */
+const stringEnd = (text: string, at: number): number | undefined => {
+  for (let index = at + 1; index < text.length; index++) {
+    if (text[index] === "\\") index++
+    else if (text[index] === text[at]) return index + 1
+  }
+  return undefined
+}
+
+/** Past the string, number, or boolean at `at`; `undefined` when there's none. */
+const literalEnd = (text: string, at: number): number | undefined => {
+  if (text[at] === "\"" || text[at] === "'") return stringEnd(text, at)
+  let end = at
+  while (end < text.length && /[-+\w.]/.test(text[end]!)) end++
+  return end === at ? undefined : end
+}
+
+const escapes: Readonly<Record<string, string>> = { n: "\n", r: "\r", t: "\t", b: "\b", f: "\f" }
+
+/** The text a quoted string stands for, whether Firefox or `JSON.stringify` escaped it. */
+const unquoted = (quoted: string): string =>
+  quoted.slice(1, -1).replace(
+    /\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|([\s\S]))/g,
+    (_, two: string | undefined, four: string | undefined, other: string) => {
+      const code = two ?? four
+      return code === undefined ? escapes[other] ?? other : String.fromCharCode(Number.parseInt(code, 16))
+    }
+  )
+
+/** The statement that starts at `start`, whose `user_pref` ends at `at`; `undefined` when it isn't a whole one. */
+const statementAt = (text: string, start: number, at: number): Statement | undefined => {
+  const open = gapEnd(text, at)
+  if (text[open] !== "(") return undefined
+  const nameStart = gapEnd(text, open + 1)
+  if (text[nameStart] !== "\"" && text[nameStart] !== "'") return undefined
+  const nameEnd = stringEnd(text, nameStart)
+  if (nameEnd === undefined) return undefined
+  const comma = gapEnd(text, nameEnd)
+  if (text[comma] !== ",") return undefined
+  const valueStart = gapEnd(text, comma + 1)
+  const valueEnd = literalEnd(text, valueStart)
+  if (valueEnd === undefined) return undefined
+  const close = gapEnd(text, valueEnd)
+  if (text[close] !== ")") return undefined
+  const literal = text.slice(valueStart, valueEnd)
+  const value = literal[0] === "\"" || literal[0] === "'"
+    ? unquoted(literal)
+    : literal === "true" || literal === "false"
+    ? literal === "true"
+    : Number(literal)
+  if (Number.isNaN(value)) return undefined
+  const semicolon = gapEnd(text, close + 1)
+  const ended = text[semicolon] === ";"
+  const end = ended ? semicolon + 1 : close + 1
+  return {
+    name: unquoted(text.slice(nameStart, nameEnd)),
+    value,
+    text: `${text.slice(start, end)}${ended ? "" : ";"}`,
+    start,
+    end
+  }
+}
+
+/**
+ * The `user_pref` statements of a `prefs.js` or `user.js`, in order, outside comments, which Firefox's parser skips:
+ * from `//` or `#` to the line's end, and block comments. Either quote style is read, and a missing semicolon.
+ */
+export const statements = (text: string): ReadonlyArray<Statement> => {
+  const found: Array<Statement> = []
+  const next = /["'#]|\/[/*]|\buser_pref/g
+  for (let match = next.exec(text); match !== null; match = next.exec(text)) {
+    const start = match.index
+    if (match[0] === "user_pref") {
+      const statement = statementAt(text, start, next.lastIndex)
+      if (statement === undefined) continue
+      found.push(statement)
+      next.lastIndex = statement.end
+    } else {
+      // Nothing inside a comment or a stray string is a statement, and a string never closed runs to the end
+      next.lastIndex = match[0] === "\"" || match[0] === "'"
+        ? stringEnd(text, start) ?? text.length
+        : commentEnd(text, start)
+    }
+  }
+  return found
+}
+
+/** What a launch did to a profile's saved preferences: the values it wrote, and the statements they replaced. */
+interface Overrides {
+  readonly written: ReadonlyMap<string, Prefs[string]>
+  /** The `prefs.js` statement each had; a preference that isn't here wasn't set. */
+  readonly before: ReadonlyMap<string, string>
+}
+
+/**
+ * A `prefs.js` with a launch's preferences taken back. One that still has the value the launch wrote gets its old
+ * statement back, or goes when it had none. So does one Firefox left out, as it does a preference set to Firefox's
+ * default. One with any other value was changed while Firefox ran, and stays.
+ */
+export const restoredPrefsJs = (saved: string, { before, written }: Overrides): string => {
+  const all = statements(saved)
+  // The last statement for a preference is the one in force
+  const current = new Map(all.map((statement) => [statement.name, statement]))
+  let restored = ""
+  let at = 0
+  for (const statement of all) {
+    const last = current.get(statement.name)!
+    if (!written.has(statement.name) || last.value !== written.get(statement.name)) continue
+    const old = last === statement ? before.get(statement.name) : undefined
+    restored += saved.slice(at, statement.start) + (old ?? "")
+    at = statement.end
+    // A statement alone on its line takes the line with it
+    if (old === undefined && (restored === "" || restored.endsWith("\n"))) {
+      if (saved.startsWith("\r\n", at)) at += 2
+      else if (saved[at] === "\n") at += 1
+    }
+  }
+  restored += saved.slice(at)
+  for (const name of written.keys()) {
+    const old = before.get(name)
+    if (old === undefined || current.has(name)) continue
+    restored += `${restored === "" || restored.endsWith("\n") ? "" : "\n"}${old}\n`
+  }
+  return restored
+}
+
+/** Where a block of Strider's is in a `user.js`'s lines, from its first line to past its last. */
+const rangeOf = (lines: ReadonlyArray<string>, block: typeof profileBlock): readonly [number, number] | undefined => {
+  const start = lines.indexOf(block.start)
+  const end = lines.indexOf(block.end, start)
+  return start === -1 || end === -1 ? undefined : [start, end + 1]
+}
+
+/** A `user.js`'s lines outside a block of Strider's. */
+const outside = (lines: ReadonlyArray<string>, block: typeof profileBlock): ReadonlyArray<string> => {
+  const range = rangeOf(lines, block)
+  return range === undefined ? lines : [...lines.slice(0, range[0]), ...lines.slice(range[1])]
+}
+
+/** A `user.js` without Strider's blocks: the caller's own. */
+export const ownUserJs = (text: string): string =>
+  outside(outside(text.split("\n"), defaultsBlock), profileBlock).join("\n")
+
+/**
+ * A `user.js` with each block of Strider's replaced by the one `earlier` has, or taken out when it has none; what is
+ * outside the blocks stays.
+ */
+const withBlocksOf = (text: string, earlier: string): string => {
+  const from = earlier.split("\n")
+  return [defaultsBlock, profileBlock].reduce((lines: ReadonlyArray<string>, block) => {
+    const range = rangeOf(lines, block)
+    if (range === undefined) return lines
+    const old = rangeOf(from, block)
+    return [...lines.slice(0, range[0]), ...(old === undefined ? [] : from.slice(...old)), ...lines.slice(range[1])]
+  }, text.split("\n")).join("\n")
+}
+
+/** Starts a comment in a block that records, as a JSON string, the `prefs.js` statement a preference there replaced. */
+const recorded = "// Saved before this launch: "
+
+/** A block of Strider's that sets preferences, with the statements they replaced, or nothing when it sets none. */
+const blockOf = (block: typeof profileBlock, prefs: Prefs, before: Overrides["before"]): string => {
   const lines = userJs(prefs)
-  return lines === "" ? "" : `${block.start}\n${lines}${block.end}\n`
+  if (lines === "") return ""
+  const old = Object.keys(prefs).flatMap((name) => {
+    const statement = before.get(name)
+    return statement === undefined ? [] : [`${recorded}${JSON.stringify(statement)}\n`]
+  })
+  return `${block.start}\n${old.join("")}${lines}${block.end}\n`
+}
+
+/** The values in force of the preferences a launch writes around a `user.js`'s own lines. */
+const writtenAround = (own: string, defaults: Iterable<[string, Prefs[string]]>, prefs: typeof defaults) => {
+  // A line of the caller's overrides a default, so its value there isn't the launch's
+  const theirs = new Set(statements(own).map(({ name }) => name))
+  return new Map([...[...defaults].filter(([name]) => !theirs.has(name)), ...prefs])
+}
+
+/** What a launch overrides in a profile, from its `prefs.js` and its own `user.js` lines before the launch. */
+export const overridesOf = (saved: string, own: string, prefs: Prefs, defaults: Prefs): Overrides => {
+  const written = writtenAround(own, Object.entries(defaults), Object.entries(prefs))
+  return {
+    written,
+    before: new Map(statements(saved).filter(({ name }) => written.has(name)).map(({ name, text }) => [name, text]))
+  }
+}
+
+/**
+ * What the launch that left its blocks in a `user.js` overrode, as when its program was killed before it could take
+ * them back; `undefined` when there are none. A block that records no statement for a preference, as one from a
+ * version that recorded none, says it wasn't set.
+ */
+export const leftOverrides = (userJs: string): Overrides | undefined => {
+  const lines = userJs.split("\n")
+  const [defaults, profile] = [defaultsBlock, profileBlock].map((block) => {
+    const range = rangeOf(lines, block)
+    return range === undefined ? [] : lines.slice(...range)
+  }) as [Array<string>, Array<string>]
+  if (defaults.length === 0 && profile.length === 0) return undefined
+  const entries = (block: ReadonlyArray<string>) =>
+    statements(block.join("\n")).map(({ name, value }): [string, Prefs[string]] => [name, value])
+  const before = new Map<string, string>()
+  for (const line of [...defaults, ...profile]) {
+    // A JSON string is read as a quoted one, so a line someone edited sets nothing rather than failing the launch
+    const statement = line.startsWith(recorded) ? statements(unquoted(line.slice(recorded.length)))[0] : undefined
+    if (statement !== undefined) before.set(statement.name, statement.text)
+  }
+  return { written: writtenAround(ownUserJs(userJs), entries(defaults), entries(profile)), before }
 }
 
 /**
  * A profile's `user.js` around the lines it had: the defaults in a block before them, and the launch profile's
- * preferences in a block after them. Firefox applies `user.js` in order, the last line for a preference winning, so a
- * line of a profile directory you own overrides a default, and the launch profile's preferences override it. A later
- * launch replaces both blocks instead of adding others.
+ * preferences in a block after them, each with the `prefs.js` statements it replaces, as comments. Firefox applies
+ * `user.js` in order, the last line for a preference winning, so a line of a profile directory you own overrides a
+ * default, and the launch profile's preferences override it. A block already there is replaced.
  */
-export const profileUserJs = (existing: string, prefs: Prefs, defaults: Prefs = {}): string => {
-  const kept = outside(outside(existing.split("\n"), defaultsBlock), profileBlock).join("\n").replace(/\n+$/, "")
-  return `${blockOf(defaultsBlock, defaults)}${kept === "" ? "" : `${kept}\n`}${blockOf(profileBlock, prefs)}`
+export const profileUserJs = (
+  existing: string,
+  prefs: Prefs,
+  defaults: Prefs = {},
+  before: Overrides["before"] = new Map()
+): string => {
+  const own = ownUserJs(existing)
+  let end = own.length
+  while (own[end - 1] === "\n") end--
+  const kept = own.slice(0, end)
+  return `${blockOf(defaultsBlock, defaults, before)}${kept === "" ? "" : `${kept}\n`}${
+    blockOf(profileBlock, prefs, before)
+  }`
 }
+
+/**
+ * Firefox's command line: it reads a switch with one dash or two, in any case. A launch manages the profile, which
+ * `-profile` names by its directory and `-P` by its name; Firefox reads only the first copy of `-profile`.
+ */
+export const commandLine: Launch.CommandLine = {
+  ignoreCase: true,
+  trims: false,
+  terminator: false,
+  owned: [{ switches: ["-profile", "--profile", "-P", "--P"], sets: "the profile", option: "userDataDir" }]
+}
+
+/** A profile's file, or `undefined` when it isn't there. */
+const readProfileFile = (file: string) =>
+  Effect.flatMap(FileSystem.FileSystem, (fs) => fs.readFileString(file)).pipe(
+    Effect.catch((error) => error.reason._tag === "NotFound" ? Effect.succeed(undefined) : Effect.fail(error))
+  )
+
+/**
+ * Takes a launch's preferences back from a profile's `prefs.js`. The file is replaced by a rename, so a program killed
+ * meanwhile leaves the old one or the new one, whole; it keeps its mode, and a link to it stays one.
+ */
+const restorePrefsJs = Effect.fnUntraced(function*(profile: string, saved: string, overrides: Overrides) {
+  const restored = restoredPrefsJs(saved, overrides)
+  if (restored === saved) return restored
+  const fs = yield* FileSystem.FileSystem
+  const file = yield* fs.realPath(`${profile}/prefs.js`)
+  const mode = (yield* fs.stat(file)).mode & 0o7777
+  const temporary = `${file}.strider`
+  yield* fs.writeFileString(temporary, restored, { mode }).pipe(
+    // The mode a file is created with loses what the process's umask takes
+    Effect.andThen(fs.chmod(temporary, mode)),
+    Effect.andThen(fs.rename(temporary, file)),
+    Effect.onError(() => Effect.ignore(fs.remove(temporary, { force: true })))
+  )
+  return restored
+})
+
+/** A profile directory the caller keeps, as a launch found it, and what the launch writes there. */
+interface Kept {
+  readonly profile: string
+  /** Its `user.js` without Strider's blocks; `undefined` when there was none. */
+  readonly own: string | undefined
+  /** Its `user.js` as it was, when an earlier launch left its blocks there; `undefined` otherwise. */
+  readonly left: string | undefined
+  readonly userJs: string
+  readonly overrides: Overrides
+}
+
+/**
+ * Takes back what a launch wrote in a profile directory the caller keeps, once its Firefox has exited and saved the
+ * profile. Only then does `user.js` lose its blocks, so a failure on the way leaves them for the next launch there.
+ *
+ * A launch whose Firefox reported no endpoint (`ready` is false) puts back the blocks an earlier launch left. That
+ * launch's Firefox may still be running, which locks the directory, and will save its preferences as it quits: its
+ * blocks are then the only record of what they replaced. Taking the same preferences back twice changes nothing.
+ */
+const takeBack = Effect.fnUntraced(function*({ left, overrides, own, profile, userJs }: Kept, ready: boolean) {
+  const fs = yield* FileSystem.FileSystem
+  const saved = yield* readProfileFile(`${profile}/prefs.js`)
+  if (saved !== undefined) yield* restorePrefsJs(profile, saved, overrides)
+  const current = yield* readProfileFile(`${profile}/user.js`)
+  if (current === undefined) return
+  const untouched = current === userJs
+  const restored = ready || left === undefined
+    ? untouched ? own ?? "" : ownUserJs(current)
+    : untouched
+    ? left
+    : withBlocksOf(current, left)
+  if (restored === current) return
+  yield* restored === "" && own === undefined
+    ? fs.remove(`${profile}/user.js`)
+    : fs.writeFileString(`${profile}/user.js`, restored)
+})
+
+/**
+ * Reads a profile directory the caller keeps, after taking back from its `prefs.js` what an earlier launch left
+ * there, as one whose program was killed does. This launch's blocks replace the earlier ones in `user.js`.
+ */
+const readKept = Effect.fnUntraced(function*(profile: string, prefs: Prefs, defaults: Prefs) {
+  const existing = yield* readProfileFile(`${profile}/user.js`)
+  const saved = (yield* readProfileFile(`${profile}/prefs.js`)) ?? ""
+  const earlier = existing === undefined ? undefined : leftOverrides(existing)
+  const before = earlier === undefined || saved === "" ? saved : yield* restorePrefsJs(profile, saved, earlier)
+  // A user.js that held only an earlier launch's blocks is one Strider made
+  const text = existing === undefined ? "" : ownUserJs(existing)
+  const own = existing === undefined || (text === "" && earlier !== undefined) ? undefined : text
+  const overrides = overridesOf(before, text, prefs, defaults)
+  return {
+    profile,
+    own,
+    left: earlier === undefined ? undefined : existing,
+    overrides,
+    userJs: profileUserJs(text, prefs, defaults, overrides.before)
+  } satisfies Kept
+})
 
 /** Launches Firefox and connects to its WebDriver BiDi endpoint. */
 export const launch = Effect.fnUntraced(function*(options: Options) {
+  yield* Launch.checkArgs([{ input: "args", args: options.args }], commandLine)
   const fs = yield* FileSystem.FileSystem
   const path = yield* Launch.executable(options.executablePath)
   const profile = yield* Launch.profileDirectory(options, "strider-firefox-")
-  // A profile directory of the caller's keeps the preferences its user.js already sets
-  const existing = options.userDataDir === undefined
-    ? ""
-    : yield* fs.readFileString(`${profile}/user.js`).pipe(Effect.orElseSucceed(() => ""))
   const prefs = prefsFor(options)
   const args = argsFor(options, profile)
   yield* Effect.annotateCurrentSpan({
     "browser.launch.args": args,
     "browser.launch.prefs": JSON.stringify({ ...untaggedPdfPrefs, ...prefs })
   })
-  yield* fs.writeFileString(`${profile}/user.js`, profileUserJs(existing, prefs, untaggedPdfPrefs)).pipe(
+  let ready = false
+  yield* Effect.gen(function*() {
+    if (options.userDataDir === undefined) {
+      return yield* fs.writeFileString(`${profile}/user.js`, profileUserJs("", prefs, untaggedPdfPrefs))
+    }
+    const kept = yield* readKept(profile, prefs, untaggedPdfPrefs)
+    // Before the browser starts, so it runs after the process release, once Firefox has exited and saved its profile.
+    // Closing never fails for it, not even by a defect: what it couldn't take back is left to the next launch
+    yield* Effect.addFinalizer(() => Effect.ignoreCause(takeBack(kept, ready)))
+    yield* fs.writeFileString(`${profile}/user.js`, kept.userJs)
+  }).pipe(
     Effect.catch((error) =>
       Launch.fail(
         new Browser.ConnectionFailed({ stage: "refused", hint: `Couldn't write the profile: ${error.message}` }),
@@ -192,12 +564,18 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
     BrowserClock.onLive
   )
   if (Option.isNone(listening)) {
+    const port = debuggingPort(options.args ?? [])
     return yield* Launch.notReady(
       launched,
-      `It didn't report a WebDriver BiDi endpoint within ${Duration.format(Duration.fromInputUnsafe(timeout))}`,
+      `It didn't report a WebDriver BiDi endpoint within ${Duration.format(Duration.fromInputUnsafe(timeout))}${
+        port === undefined || port === "0"
+          ? ""
+          : `; Firefox exits when it can't listen on port ${port}, the one its args select, as when another process listens there`
+      }`,
       deadline
     )
   }
+  ready = true
   const transport = yield* Transport.webSocket(`${listening.value[1]}/session`).pipe(
     Effect.catch((error) =>
       Launch.fail(new Browser.ConnectionFailed({ stage: "refused", hint: error.message }), "connect")

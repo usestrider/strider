@@ -66,6 +66,7 @@ type Opaque =
   | "typedarray"
   | "arraybuffer"
   | "window"
+  | "platformobject"
 
 const opaque: ReadonlySet<string> = new Set<Opaque>([
   "symbol",
@@ -78,7 +79,8 @@ const opaque: ReadonlySet<string> = new Set<Opaque>([
   "promise",
   "typedarray",
   "arraybuffer",
-  "window"
+  "window",
+  "platformobject"
 ])
 
 const isOpaque = (type: string): type is Opaque => opaque.has(type)
@@ -171,8 +173,13 @@ const toRemoteValue = (
   }
 }
 
-/** Whether native CDP would lose data inside this value. Top-level undefined has a native argument form. */
+/**
+ * Whether native CDP would lose data inside this value, or can't carry it, as a handle nested in it. Top-level
+ * undefined has a native argument form.
+ */
 const requiresDecoder = (value: Adapter.RemoteValue, nested = false): boolean => {
+  // A handle nested in the value crosses beside it, for the decoder to put in place
+  if ("handle" in value && value.handle !== undefined) return true
   switch (value.type) {
     case "undefined":
       return nested
@@ -528,15 +535,23 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       }
       // Decide from values, never callback source: ordinary engine requests are strings (or have no arguments).
       const reconstruct = call.arguments.some((local) => local._tag === "Value" && requiresDecoder(local.value))
+      const handle = (handle: Adapter.HandleId): Runtime.CallArgument | undefined => {
+        const entry = state.handles.get(handle)
+        return entry === undefined ? undefined : { objectId: entry.objectId as Runtime.RemoteObjectId }
+      }
+      // The handles nested in values, passed after the arguments
+      const references: Array<Runtime.CallArgument> = []
       const reply = yield* Effect.forEach(call.arguments, (local) =>
         Kit.argument<Runtime.CallArgument>(local, {
           ids: state.ids,
           realm: id,
-          value: (value) => reconstruct ? { value } : value.type === "undefined" ? {} : { value: Kit.plain(value) },
-          handle: (handle) => {
-            const entry = state.handles.get(handle)
-            return entry === undefined ? undefined : { objectId: entry.objectId as Runtime.RemoteObjectId }
+          value: (value) => {
+            if (!reconstruct) return value.type === "undefined" ? {} : { value: Kit.plain(value) }
+            const decoded = Kit.withReferences(value, references.length)
+            for (const nested of decoded.handles) references.push(handle(nested) ?? {})
+            return { value: decoded.value }
           },
+          handle,
           node: (node) => {
             const objectId = nodes.get(node.binding)
             return objectId === undefined ? undefined : { objectId: objectId as Runtime.RemoteObjectId }
@@ -549,7 +564,8 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
               arguments: reconstruct ?
                 [
                   { value: call.arguments.map((argument) => argument._tag === "Value" ? "v" : "h") },
-                  ...args
+                  ...args,
+                  ...references
                 ] :
                 args,
               awaitPromise: call.awaitPromise,

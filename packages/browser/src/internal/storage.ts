@@ -116,6 +116,7 @@ const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput
   }
   let domain: string
   let path: string
+  let secure = input.secure ?? false
   if (input.scope.url !== undefined) {
     const parsed = HttpUrl.fromString(input.scope.url)
     if (Result.isFailure(parsed)) {
@@ -124,6 +125,8 @@ const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput
     const url = parsed.success
     domain = url.hostname
     path = defaultPath(url.pathname)
+    // A cookie for an https URL is Secure unless the caller says otherwise, so SameSite=None, which needs Secure, is kept
+    secure = input.secure ?? url.protocol === "https:"
   } else {
     domain = input.scope.domain
     path = input.scope.path
@@ -137,6 +140,10 @@ const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput
     if (Option.isNone(when)) return invalid("expires", "a date", "It isn't one")
     expires = Option.some(DateTime.toEpochMillis(when.value) / 1000)
   }
+  // Every browser refuses a SameSite=None cookie that isn't Secure, so it could never be stored
+  if (input.sameSite === "none" && !secure) {
+    return invalid("sameSite", "\"lax\" or \"strict\", for a cookie that isn't Secure", "SameSite=None needs Secure")
+  }
   const partition = input.partitionKey
   return {
     name: input.name,
@@ -145,7 +152,7 @@ const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput
     path,
     expires,
     httpOnly: input.httpOnly ?? false,
-    secure: input.secure ?? false,
+    secure,
     sameSite: Option.map(Option.fromUndefinedOr(input.sameSite), capitalized),
     partitionKey: partition === undefined || partition._tag === "Unpartitioned"
       ? Option.none()

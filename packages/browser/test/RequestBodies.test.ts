@@ -1,6 +1,6 @@
 /** Request body subscriptions without a browser: ownership, decoding and scoped collection. */
 import { assert, describe, it } from "@effect/vitest"
-import { Deadline, NetworkRequest, Page, Target, Url } from "@usestrider/browser"
+import { Deadline, NetworkRequest, type Page, type Target, type Url } from "@usestrider/browser"
 import * as ByteSize from "effect/ByteSize"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -21,6 +21,7 @@ const sent = (headers: Record<string, string> = {}) =>
     hop: "request.0" as NetworkRequest.HopId,
     method: "POST",
     url: "https://example.test/send" as Url.Url,
+    headerFields: [],
     headers: Headers.fromInput(headers),
     resourceType: "fetch",
     cause: Option.none(),

@@ -75,12 +75,14 @@ interface Response {
   readonly bodySize?: number | null | undefined
   readonly content?: { readonly size: number } | undefined
 }
-export const bidi = (native: Response, complete: boolean): Sizes => {
+/** Firefox's sizes from its response, and its request's header block as sent, which it counts exactly. */
+export const bidi = (native: Response, requestHeaders: number | null | undefined, complete: boolean): Sizes => {
   if (native.fromCache || native.status === 304) return empty()
   // Firefox's `bodySize` is the content-coded body without transfer framing, which `bytesReceived` counts
   const body = complete ? count(native.bodySize) : Option.none<number>()
   return new Sizes({
     ...empty(),
+    requestHeadersSize: count(requestHeaders),
     responseHeadersSize: count(native.headersSize),
     responseTransferSize: complete ? count(native.bytesReceived) : Option.none(),
     responseBodySize: body,
@@ -89,16 +91,31 @@ export const bidi = (native: Response, complete: boolean): Sizes => {
   })
 }
 /**
- * What a hop's end says of its response's bytes, by the same rules as its `Sizes`: `transferBytes` as
- * transferred, headers and framing and all, and `bodyBytes`, its body's own length, content-coded, without transfer
- * framing; `None` where the backend doesn't report it.
+ * What any hop's end says of its header blocks, by the same rules as its `Sizes`: `requestHeadersBytes` as sent
+ * and `responseHeadersBytes` as received, whether the hop finished or failed; `None` where the backend doesn't
+ * report them.
  */
-export interface Transferred {
+export interface HeaderBytes {
+  readonly requestHeadersBytes: Option.Option<number>
+  readonly responseHeadersBytes: Option.Option<number>
+}
+export const noHeaders: HeaderBytes = { requestHeadersBytes: Option.none(), responseHeadersBytes: Option.none() }
+export const headerBytes = (sizes: Sizes): HeaderBytes => ({
+  requestHeadersBytes: sizes.requestHeadersSize,
+  responseHeadersBytes: sizes.responseHeadersSize
+})
+/**
+ * What a finished hop's end says of its bytes, by the same rules as its `Sizes`: its header blocks;
+ * `transferBytes`, the response as transferred, headers and framing and all; and `bodyBytes`, its body's own
+ * length, content-coded, without transfer framing; `None` where the backend doesn't report them.
+ */
+export interface Transferred extends HeaderBytes {
   readonly transferBytes: Option.Option<number>
   readonly bodyBytes: Option.Option<number>
 }
-export const unknown: Transferred = { transferBytes: Option.none(), bodyBytes: Option.none() }
+export const unknown: Transferred = { ...noHeaders, transferBytes: Option.none(), bodyBytes: Option.none() }
 export const transferred = (sizes: Sizes): Transferred => ({
+  ...headerBytes(sizes),
   transferBytes: sizes.responseTransferSize,
   bodyBytes: sizes.responseBodySize
 })

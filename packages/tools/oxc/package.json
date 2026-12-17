@@ -1,0 +1,17 @@
+{
+  "name": "@usestrider/oxc",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Vendored Effect Oxlint configuration and custom rules",
+  "exports": {
+    "./package.json": "./package.json",
+    "./oxlint": "./src/oxlint/index.ts",
+    "./oxlint/rules/*": "./src/oxlint/rules/*.ts",
+    "./oxlintrc.json": "./oxlintrc.json"
+  },
+  "dependencies": {
+    "@oxlint/plugins": "1.89.0",
+    "typescript": "~6.0.3"
+  }
+}

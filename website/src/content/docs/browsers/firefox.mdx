@@ -34,7 +34,11 @@ const AdasFirefox = Firefox.layer({
 ```
 
 - It runs `--headless` (unless `headless: false`), `--remote-debugging-port=0`, `--no-remote`, `--profile` with a
-  temporary profile, then your `args`.
+  temporary profile, then your `args`. A `--remote-debugging-port` in your `args` replaces the `=0`, so Firefox
+  listens on your port instead of one it picks; Strider holds Firefox's one WebDriver BiDi session, so another client
+  can connect there but can't start a session while the browser is open.
+- Strider manages the profile, so a `-profile` or `-P` in your `args`, with one dash or two, in any case, fails with
+  [`InvalidInput`](/docs/errors#three-kinds-of-failure) before Firefox starts. Pass `userDataDir` instead.
 - Headless Firefox has no pointing device, so a headless launch also writes `ui.primaryPointerCapabilities` and
   `ui.allPointerCapabilities` as 6, whatever the launch profile, unless the profile sets them: a page matches
   `(hover: hover)` and `(pointer: fine)`, as it does with a mouse.
@@ -55,10 +59,14 @@ const AdasFirefox = Firefox.layer({
   background timer throttling, for pages that run side by side.
 - A `userDataDir` of your own is never deleted. Its `user.js` keeps its own preferences; Strider's go in a block
   after them, and its defaults, such as `accessibility.tagged_pdf_output.enabled`, in a block before them, so a line
-  of yours sets them otherwise. Both blocks are replaced at each launch. Firefox saves the preferences a launch writes,
-  the headless pointer preferences and your `prefs` included, into the directory's `prefs.js`, so a later launch in
-  that directory keeps them, a launch
-  with a window too.
+  of yours sets them otherwise.
+- Closing the browser takes back every preference the launch wrote to a `userDataDir`, the headless pointer's and your
+  `prefs` included: both blocks leave `user.js`, and each preference Firefox saved into `prefs.js` gets the value it had
+  before, or is unset. A preference changed to another value while Firefox ran stays, as do cookies, storage, and
+  history. If your program is killed first, or taking them back fails, which doesn't fail the close, the next launch in
+  that directory takes them back.
+- A launch reads a `userDataDir`'s `user.js` and `prefs.js` before it writes there. If either file exists but can't be
+  read, the layer fails with [`ConnectionFailed`](/docs/api/browser/Browser#ConnectionFailed), at the stage `refused`.
 - Closing the layer's scope asks Firefox to quit and waits up to five seconds for it to exit, since Firefox writes
   cookies and localStorage to the profile as it quits. A Firefox still running after that is stopped with signals.
 
@@ -82,7 +90,8 @@ const ZoomedFirefox = Firefox.layer({
   preference, yours wins. Overriding one of Strider's turns off what it gives: `dom.testing.testutils.enabled: false`
   makes [`page.collectGarbage`](/docs/api/browser/Page#Page.collectGarbage) fail.
 - Only Firefox's layer takes them; Chromium and WebKit have no preferences to set.
-- In a `userDataDir`, Firefox saves them into `prefs.js` with the rest, so a later launch there keeps them.
+- In a `userDataDir`, they last as long as the launch. To keep a preference there for every launch, set it in the
+  directory's own `user.js`.
 
 ## Pages as windows
 
@@ -173,7 +182,9 @@ The capability `initScripts.reusedWindow` is `partial` here.
 
 **Bodies need a subscription first.** BiDi keeps a body only if collection was set up before the request started,
 by a subscription with [`body`](/docs/events/network#decoding-bodies) or by
-[`Har.record`](/docs/tools/recordings#har-files).
+[`Har.record`](/docs/tools/recordings#har-files). Firefox keeps no body for a response it serves from its cache, such
+as a stylesheet a reload takes from the memory cache, so reading one fails with `BodyUnavailable`,
+`why: "notCollected"`.
 
 **Pointer events land on whole pixels.** Strider sends the exact point an action picks, for mouse and touch
 input, but Firefox delivers it at the nearest whole pixel, so a click at a fractional point, such as an explicit `position` in a box at a
@@ -251,7 +262,7 @@ const recordCheckout = Effect.fn("recordCheckout")(function*(page: Page.Page) {
     yield* page.getByRole("button", { name: "Pay" }).click()
     return recording
   }))
-  return yield* video.file // written once the recording's scope closes
+  return yield* video.file // written once the recording's scope, its page, or the browser closes
 })
 ```
 

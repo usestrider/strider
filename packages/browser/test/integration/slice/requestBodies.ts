@@ -1,6 +1,6 @@
 /** Native request collection, before responses finish, with per-subscription limits and representation refusals. */
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Har, NetworkRequest, Page } from "@usestrider/browser"
+import { Browser, Har, NetworkRequest, type Page } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import type * as Layer from "effect/Layer"

@@ -64,7 +64,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // already ended. A document request aborted before any response, as for a URL whose scheme the browser
       // won't load, then ended its navigation. A download is decided from a response, so it isn't one of these.
       // An error status with no body whose error page never committed ended its navigation too
-      for (const navigation of [...frame.navigations.values()]) {
+      for (const navigation of Array.from(frame.navigations.values())) {
         if (navigation.sameDocument || navigation.failed === undefined) continue
         if (navigation.failed === "net::ERR_ABORTED" && navigation.responded) continue
         endNavigation(
@@ -97,7 +97,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         commit(
           state,
           frame,
-          { loaderId: f.loaderId, url, origin: f.securityOrigin },
+          { loaderId: f.loaderId, url, origin: f.securityOrigin, name: f.name },
           () => ({ _tag: "ErrorPage", navigation: failed.id }),
           failed,
           "cdp:Page.frameNavigated"
@@ -119,7 +119,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const document = commit(
         state,
         frame,
-        { loaderId: f.loaderId, url, origin: f.securityOrigin },
+        { loaderId: f.loaderId, url, origin: f.securityOrigin, name: f.name },
         (navigation) =>
           restored && previous !== undefined
             ? { _tag: "Restored", navigation: navigation!.id, from: previous.id }
@@ -177,6 +177,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const document = state.frames.get(params.frame.id)?.document
       if (document === undefined) return
       document.generation++
+      // `document.open()` starts the document loading again, and it reports its lifecycle anew
+      document.readiness = undefined
       state.buffer.emit({ _tag: "DocumentOpened", document: document.id, generation: document.generation })
     })
     .on(Page.lifecycleEvent, (params, { state }) => {
@@ -189,11 +191,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.documentsByLoader.set(params.loaderId, document)
       }
       if (document.loaderId !== params.loaderId) return
-      if (params.name === "DOMContentLoaded") {
-        state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness: "interactive" })
-      } else if (params.name === "load") {
-        state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness: "complete" })
-      }
+      const readiness = params.name === "DOMContentLoaded"
+        ? "interactive"
+        : params.name === "load"
+        ? "complete"
+        : undefined
+      // `Page.setLifecycleEventsEnabled` replays the events a document already had, so a resync reports a loaded
+      // document's `DOMContentLoaded` again: a fact that doesn't move the document forward is dropped
+      if (readiness === undefined || document.readiness === "complete" || document.readiness === readiness) return
+      document.readiness = readiness
+      state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness })
     })
 
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────

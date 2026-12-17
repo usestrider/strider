@@ -20,7 +20,9 @@ import { declarations } from "./declarations.ts"
 import { events } from "./events.ts"
 import { interaction } from "./interaction.ts"
 import { modules } from "./modules.ts"
+import { pendingNavigation } from "./pendingNavigation.ts"
 import { recordings } from "./recordings.ts"
+import { repeatedHeaders } from "./repeatedHeaders.ts"
 import { requestBodies } from "./requestBodies.ts"
 import { requestSizes } from "./requestSizes.ts"
 import { requestTiming } from "./requestTiming.ts"
@@ -32,6 +34,7 @@ import { serviceWorkers } from "./serviceWorkers.ts"
 import { sharedContextChecks } from "./sharedContextChecks.ts"
 import { slice } from "./slice.ts"
 import { stalledReadProbes } from "./stalledReadProbes.ts"
+import { storageExport } from "./storageExport.ts"
 import { storageReplacement } from "./storageReplacement.ts"
 import { styleTags } from "./styleTags.ts"
 import { tooling } from "./tooling.ts"
@@ -72,8 +75,10 @@ locatorHandlers("Chromium", backend)
 requestBodies("Chromium", backend)
 requestTiming("Chromium", backend)
 
+storageExport("Chromium", windowed)
 storageReplacement("Chromium", windowed)
 requestSizes("Chromium", backend)
+repeatedHeaders("Chromium", backend)
 responseStreams("Chromium", backend)
 sharedContextChecks("Chromium", backend)
 
@@ -88,3 +93,4 @@ serviceWorkers("Chromium", backend)
 serviceWorkerBlocking("Chromium", backend)
 baseUrl("Chromium", backend)
 childFrames("Chromium", backend)
+pendingNavigation("Chromium", backend)

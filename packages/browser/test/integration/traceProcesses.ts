@@ -2,6 +2,7 @@
 import { ChildProcess } from "node:child_process"
 import type { Readable, Writable } from "node:stream"
 import { connection } from "./failureTrace.ts"
+import { watch as watchGroup } from "./groupProbe.ts"
 import { enabled as nativeEnabled, recordNative } from "./nativeCrash.ts"
 import { processCapture } from "./nativeInputProcess.ts"
 import { settings as stallProbe, watch as watchStall } from "./stallProbe.ts"
@@ -83,6 +84,8 @@ if (!prototype[patched]) {
     this.emit = function(event: string, ...values: Array<unknown>) {
       if (event === "exit") stall?.exited()
       if (event === "exit") trace("process-exit", { code: values[0], signal: values[1] })
+      // A detached child, as the launcher spawns a browser, leads a group of its own that closing it must end.
+      if (event === "exit") watchGroup(this.pid, trace)
       if (event === "error") trace("process-error", String(values[0]))
       return emit.call(this, event, ...values)
     }
