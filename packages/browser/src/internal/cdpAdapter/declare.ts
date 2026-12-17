@@ -590,14 +590,13 @@ const writeIntercepts = Effect.fnUntraced(function*(
   const proxyAuth = context.proxy?.credentials !== undefined
   const challenges = state.registry.challenges(where)
   const carrying = [...state.carried.values()].some((entry) => entry.target === target)
-  // A chain credentials were sent for keeps its challenges answered here until it ends, so a later one is cancelled
-  // and the page gets the server's response, even once the route that answered has gone: without the interceptor,
-  // Chromium fails the request with `net::ERR_INVALID_AUTH_CREDENTIALS`
+  // A chain credentials were sent for keeps its challenges answered here until its final response headers arrive,
+  // it fails, or its target ends, so a later challenge is cancelled and the page gets the server's response, even
+  // once the route that answered has gone or only matched an earlier hop: without the interceptor, Chromium fails
+  // the request with `net::ERR_INVALID_AUTH_CREDENTIALS`
   const attempting = [...(state.credentialsAttempted.get(credentialsScope(target))?.values() ?? [])].some((entry) =>
     entry === target
   )
-  const key = JSON.stringify({ intercepts, challenges, proxyAuth, carrying, attempting })
-  if (key === target.intercepts) return
   // Chromium fetches a shared worker's main script through the session of the frame that created the worker, as a
   // request of type `Other`, and builds the worker's loader once that script has been fetched: a `Fetch.enable` on
   // the worker's own session that reaches the browser later is answered but never applied, so the worker's requests
@@ -614,11 +613,11 @@ const writeIntercepts = Effect.fnUntraced(function*(
   // document is, a pause a page's load hardly notices; pausing every request would cost each of them a round trip
   // (QUIRKS.md, Q254)
   const patterns = [
-    ...[...new Set([...intercepts.request, ...intercepts.auth])].map((urlPattern) => ({
-      urlPattern,
-      requestStage: "Request" as const
-    })),
-    ...(proxyAuth || carrying || attempting ? [{ urlPattern: "*", requestStage: "Request" as const }] : []),
+    ...[...new Set([...intercepts.request, ...intercepts.auth, ...(proxyAuth || carrying || attempting ? ["*"] : [])])]
+      .map((urlPattern) => ({
+        urlPattern,
+        requestStage: "Request" as const
+      })),
     ...(holdsWorkerScripts
       ? [{ urlPattern: "*", resourceType: "Other" as const, requestStage: "Request" as const }]
       : []),
@@ -627,6 +626,9 @@ const writeIntercepts = Effect.fnUntraced(function*(
       : []),
     ...intercepts.response.map((urlPattern) => ({ urlPattern, requestStage: "Response" as const }))
   ]
+  const handleAuthRequests = intercepts.auth.length > 0 || challenges || proxyAuth || attempting
+  const key = JSON.stringify({ patterns, holdsWorkerScripts, handleAuthRequests })
+  if (key === target.intercepts) return
   // Enabled only while a pattern needs it, since Chromium slows every request while its interceptor is installed,
   // whatever it pauses. Enabled from disabled, the reply comes before the page has the interceptor: Chromium sends
   // the frame its new loaders one way, so a request the page starts meanwhile goes past. A command the page answers
@@ -670,7 +672,7 @@ const writeIntercepts = Effect.fnUntraced(function*(
   } else {
     const enable = Fetch.enable({
       patterns: patterns.length > 0 ? patterns : [{ urlPattern: nothing, requestStage: "Request" as const }],
-      handleAuthRequests: intercepts.auth.length > 0 || challenges || proxyAuth || attempting
+      handleAuthRequests
     })
     if (live && !worker && !fetchEnabled.has(target)) yield* tracked(interceptorInstalled(state, target, enable))
     else yield* tracked(enable.pipe(on))
@@ -681,9 +683,10 @@ const writeIntercepts = Effect.fnUntraced(function*(
 
 /**
  * Pauses every request on `target` while a redirect chain there carries a continue's header change, or was sent
- * credentials, so each later hop can carry the change, or have its challenge cancelled, whatever its URL, and goes
- * back to the declared patterns once none does. Only a page that changed a request's headers or answered a
- * challenge pays for it, and only while that request is in flight.
+ * credentials and still awaits its final response headers, so each later hop can carry the change, or have its
+ * challenge cancelled, whatever its URL, and goes back to the declared patterns once none does (for credentials,
+ * at `Network.responseReceived`, failure, or target end). Only a page that changed a request's headers or answered
+ * a challenge pays for it, and only while that window lasts.
  */
 export const carryIntercepts = (state: State, target: TargetEntry) =>
   target.kind === "worker" || target.page === undefined

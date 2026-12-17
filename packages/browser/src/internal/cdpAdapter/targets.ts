@@ -33,7 +33,7 @@ import * as Kit from "../adapterKit.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
-import { configureDedicatedWorker, configureTarget, configureWorker, type Setup } from "./declare.ts"
+import { carryIntercepts, configureDedicatedWorker, configureTarget, configureWorker, type Setup } from "./declare.ts"
 import * as HostBridge from "./hostBridge.ts"
 import * as Input from "./input.ts"
 import { frameUrl, targetKind } from "./mapping.ts"
@@ -272,10 +272,21 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   if (target.page === undefined) state.credentialsAttempted.delete(credentialsScope(target))
   else {
     // A worker or frame target ending inside a live page can no longer finish its requests, so their chains'
-    // attempts go with it; the page's other chains keep theirs
+    // attempts go with it; the page's other chains keep theirs, and any surviving target that held interception for
+    // those chains is reconciled.
     const attempted = state.credentialsAttempted.get(credentialsScope(target))
-    for (const request of state.requests.values()) {
-      if (request.target === target) attempted?.delete(request.requestId)
+    if (attempted !== undefined) {
+      const surviving = new Set<TargetEntry>()
+      for (const request of state.requests.values()) {
+        if (request.target !== target) continue
+        const held = attempted.get(request.requestId)
+        attempted.delete(request.requestId)
+        if (held !== undefined && held !== target && !held.ended) surviving.add(held)
+      }
+      for (const [networkId, held] of attempted) {
+        if (held === target) attempted.set(networkId, undefined)
+      }
+      for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
     }
   }
   state.targets.delete(session)

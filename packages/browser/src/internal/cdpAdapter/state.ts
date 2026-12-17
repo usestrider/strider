@@ -590,11 +590,12 @@ export interface State extends Kit.Ending {
    */
   readonly bodyStreams: Set<PageEntry | ContextEntry>
   /**
-   * The `Network` ids of request chains credentials were sent for, by `credentialsScope`, each with the target
-   * whose interceptor answered the challenge. A Fetch pause names its chain before Network reports it, so the one
-   * attempt is counted from the first pause.
+   * The `Network` ids of request chains credentials were sent for, by `credentialsScope`, each mapped to the target
+   * holding interception while the chain can still challenge or redirect, or `undefined` once its response headers
+   * have arrived and the hold has been released while attempt bookkeeping stays until completion. A Fetch pause names
+   * its chain before Network reports it, so the one attempt is counted from the first pause.
    */
-  readonly credentialsAttempted: Map<string, Map<string, TargetEntry>>
+  readonly credentialsAttempted: Map<string, Map<string, TargetEntry | undefined>>
   /** ExtraInfo that came before its request, by request key; a few hundred at most. */
   readonly earlyHeaders: Map<string, Array<ExtraInfo>>
   /** Requests the browser answers itself (`data:`, `blob:`), by request key, until they end: their ExtraInfo is dropped; a few hundred at most. */

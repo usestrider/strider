@@ -91,16 +91,33 @@ const heldFor = (state: State, target: TargetEntry, params: Fetch.RequestPausedP
 }
 
 /**
+ * The `Network` id of a challenged hop, from its request record or, if its `Network.requestWillBeSent` hasn't
+ * arrived yet (as for a dedicated worker paused on its parent page), from its pending pause attribution.
+ */
+const authNetworkId = (state: State, target: TargetEntry, requestId: string) => {
+  const direct = requestPausedAs(state, target, requestId)
+  if (direct !== undefined) return direct.requestId
+  const pending = [...state.pendingAttribution].find(([, entry]) =>
+    entry.pausedOn === target && entry.fetchId === requestId
+  )
+  return pending?.[0].slice(requestKey(target, "").length)
+}
+
+/**
  * Whether a pause was caught only by the pattern a frame's session has to hold a shared worker's main script
  * (`writeIntercepts`): a request of type `Other` as it starts that no route or authentication pattern wants. A
  * later write's catch-all can be in effect while an earlier write that added the pattern awaits its reply, so a
- * pause that catch-all wants is excluded too: a hop of a redirect chain on this target carrying a header change,
- * and any pause in a context with proxy credentials.
+ * pause that catch-all wants is excluded too: a hop of a redirect chain on this target carrying a header change or
+ * awaiting its credentialed response, and any pause in a context with proxy credentials.
  */
 const onlyForWorkerScripts = (state: State, target: TargetEntry, params: Fetch.RequestPausedParams) => {
   if (target.holdsWorkerScripts !== true || params.resourceType !== "Other") return false
   if (params.responseStatusCode !== undefined || params.responseErrorReason !== undefined) return false
   if (params.networkId !== undefined && state.carried.get(params.networkId)?.target === target) return false
+  if (
+    params.networkId !== undefined &&
+    state.credentialsAttempted.get(credentialsScope(target))?.get(params.networkId) === target
+  ) return false
   const proxy = target.page?.context.proxy ?? state.workerContexts.get(target)?.proxy
   if (proxy?.credentials !== undefined) return false
   const where = placementOf(state, target)
@@ -291,22 +308,29 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         )
         return
       }
-      if (params.authChallenge.source === "Server" && proxy?.credentials !== undefined) {
-        const where = placementOf(state, target)
-        const intercepts = where === undefined ? undefined : state.registry.intercepts(where)
-        const covered =
-          (where !== undefined && params.resourceType === "Document" && state.registry.challenges(where)) ||
-          [...(intercepts?.request ?? []), ...(intercepts?.auth ?? [])].some((pattern) =>
-            Declarations.glob(pattern).test(params.request.url)
-          )
-        // Proxy authentication expands Fetch to every request. Preserve the browser's previous website-auth
-        // behavior outside the request/auth patterns and document challenge policy that already covered it.
-        if (!covered) {
-          state.buffer.later(
-            Fetch.continueWithAuth({ requestId: params.requestId, authChallengeResponse: { response: "Default" } })
-              .pipe(Protocol.on(target.session))
-          )
-          return
+      if (params.authChallenge.source === "Server") {
+        const attempted = state.credentialsAttempted.get(credentialsScope(target))
+        const attempting = attempted !== undefined && [...attempted.values()].some((held) => held === target)
+        if (proxy?.credentials !== undefined || attempting) {
+          const where = placementOf(state, target)
+          const intercepts = where === undefined ? undefined : state.registry.intercepts(where)
+          const networkId = authNetworkId(state, target, params.requestId)
+          const alreadyAttempted = networkId !== undefined && attempted?.has(networkId) === true
+          const covered = alreadyAttempted ||
+            (where !== undefined && params.resourceType === "Document" && state.registry.challenges(where)) ||
+            [...(intercepts?.request ?? []), ...(intercepts?.auth ?? [])].some((pattern) =>
+              Declarations.glob(pattern).test(params.request.url)
+            )
+          // Proxy authentication or an in-flight credential hold expands Fetch to every request. Preserve the
+          // browser's previous website-auth behavior outside the request/auth patterns, document challenge policy
+          // and attempted chains that already covered it.
+          if (!covered) {
+            state.buffer.later(
+              Fetch.continueWithAuth({ requestId: params.requestId, authChallengeResponse: { response: "Default" } })
+                .pipe(Protocol.on(target.session))
+            )
+            return
+          }
         }
       }
       const obligation = state.ids.obligation()
@@ -573,27 +597,7 @@ const decide = (
       }
       return Fetch.failRequest({ requestId, errorReason: failReasons[decision.error] }).pipe(on)
     case "ProvideCredentials": {
-      if (decision.once === true) {
-        const direct = requestPausedAs(state, obligation.target, requestId)
-        // Dedicated-worker Network events can arrive on the worker session while Fetch pauses arrive
-        // on its parent page. Before its Network event, the pending attribution supplies the native Network id.
-        const pending = direct === undefined ?
-          [...state.pendingAttribution].find(([, entry]) =>
-            entry.pausedOn === obligation.target && entry.fetchId === requestId
-          ) :
-          undefined
-        const networkId = direct?.requestId ?? pending?.[0].slice(requestKey(obligation.target, "").length)
-        // The attempt is counted by the request's chain from its first pause, since Chromium can challenge a
-        // request before its Network event comes, on the page's session or its worker's
-        const scope = credentialsScope(obligation.target)
-        const attempted = state.credentialsAttempted.get(scope)
-        if (networkId === undefined || attempted?.has(networkId) === true) {
-          return Fetch.continueWithAuth({ requestId, authChallengeResponse: { response: "CancelAuth" } }).pipe(on)
-        }
-        if (attempted === undefined) state.credentialsAttempted.set(scope, new Map([[networkId, obligation.target]]))
-        else attempted.set(networkId, obligation.target)
-      }
-      return Fetch.continueWithAuth({
+      const send = Fetch.continueWithAuth({
         requestId,
         authChallengeResponse: {
           response: "ProvideCredentials",
@@ -601,6 +605,29 @@ const decide = (
           password: Redacted.make(decision.password)
         }
       }).pipe(on)
+      if (decision.once !== true) return send
+      const networkId = authNetworkId(state, obligation.target, requestId)
+      // The attempt is counted by the request's chain from its first pause, since Chromium can challenge a
+      // request before its Network event comes, on the page's session or its worker's
+      const scope = credentialsScope(obligation.target)
+      let attempted = state.credentialsAttempted.get(scope)
+      if (networkId === undefined || attempted?.has(networkId) === true) {
+        return Fetch.continueWithAuth({ requestId, authChallengeResponse: { response: "CancelAuth" } }).pipe(on)
+      }
+      if (attempted === undefined) {
+        attempted = new Map()
+        state.credentialsAttempted.set(scope, attempted)
+      }
+      attempted.set(networkId, obligation.target)
+      const map = attempted
+      return carryIntercepts(state, obligation.target).pipe(
+        Effect.onError(() =>
+          Effect.sync(() => {
+            if (map.get(networkId) === obligation.target) map.delete(networkId)
+          })
+        ),
+        Effect.andThen(send)
+      )
     }
     case "DefaultAuth":
     case "CancelAuth":

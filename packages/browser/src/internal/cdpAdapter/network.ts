@@ -196,13 +196,25 @@ const dropCarried = (state: State, networkId: string) => {
   state.buffer.later(carryIntercepts(state, carried.target).pipe(Effect.ignore))
 }
 
-/** A request's chain needs no challenge answered once it ends, and its target pauses only what it declared again. */
-const dropAttempted = (state: State, target: TargetEntry, networkId: string) => {
+/**
+ * Releases a chain's temporary interception hold once its final response headers arrive, keeping the attempt record
+ * until the request ends.
+ */
+const releaseAttemptHold = (state: State, target: TargetEntry, networkId: string) => {
   const attempted = state.credentialsAttempted.get(credentialsScope(target))
   const held = attempted?.get(networkId)
   if (held === undefined) return
-  attempted!.delete(networkId)
+  attempted!.set(networkId, undefined)
   state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
+}
+
+/** A request's chain needs no attempt record or interception hold once it ends. */
+const dropAttempted = (state: State, target: TargetEntry, networkId: string) => {
+  const attempted = state.credentialsAttempted.get(credentialsScope(target))
+  if (attempted === undefined || !attempted.has(networkId)) return
+  const held = attempted.get(networkId)
+  attempted.delete(networkId)
+  if (held !== undefined) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
 }
 
 /**
@@ -536,6 +548,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       const { state, target } = event
       if (target === undefined) return
       if (awaited(Network.responseReceived.method, params.requestId, params, event)) return
+      releaseAttemptHold(state, target, params.requestId)
       const request = state.requests.get(requestKey(target, params.requestId))
       if (request === undefined) return
       request.network = servedBy(request, params.response) === "network" && params.response.status !== 304
