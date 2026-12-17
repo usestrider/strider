@@ -384,6 +384,25 @@ export const declarations = (
         timeout
       )
 
+      it.effect("gives a popup opened by a cross-site iframe its requested size", () =>
+        Effect.gen(function*() {
+          if (name !== "Chromium") return
+          const { crossSite, origin } = yield* site
+          const context = yield* Browser.newContext({ emulation: { viewport: { width: 700, height: 700 } } })
+          const page = yield* context.newPage
+          const target = fixtureUrl(crossSite, "<h1>Popup</h1>")
+          const child = fixtureUrl(
+            crossSite,
+            `<button onclick="window.open('${target}', '_blank', 'width=600,height=300')">Open popup</button>`
+          )
+          yield* page.goto(fixtureUrl(origin, `<iframe src="${child}"></iframe>`), { waitUntil: "load" })
+          const opened = yield* Popup.next(page)
+          yield* page.anyFrame.getByRole("button", { name: "Open popup" }).click()
+          const popup = yield* opened
+          yield* popup.getByRole("heading").pipe(Expect.toHaveText("Popup"))
+          assert.deepStrictEqual(yield* size(popup), [600, 300])
+        }), timeout)
+
       it.effect("gives a popup opened without window features its context's viewport", () =>
         Effect.gen(function*() {
           if (!(yield* supports("emulation.viewport")) || !(yield* supports("popups.opener"))) {
