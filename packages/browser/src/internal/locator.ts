@@ -15,6 +15,7 @@
  * link in the flat tree, or else the element, which a form field or editable element always is), the page never sees it, and the action checks again. With the check off,
  * nothing is armed, and the input lands on whatever is at the point.
  */
+import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -1387,12 +1388,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           if (found._tag === "Navigating") return { navigating: found.frame } as const
           // The input went between the checks and now: check again
           if (found._tag !== "Found") return { retry: { _tag: "NoMatch" } } as const
+          const targetFrame = found.routed.hops.at(-1)?.frame ?? owner.page.id
           if (given._tag === "Made") {
             const timedOut = io.unconfirmed("The page didn't answer before the deadline; the files may have been set")
-            record.markSent()
-            yield* FileInputImpl.setMade(owner.runtime, found.node, given.files, {
+            const outcome = yield* FileInputImpl.setMade(owner.runtime, found.node, given.files, {
               dispatch: record,
               page: Option.some(owner.page),
+              frame: targetFrame,
               at: budget.at,
               id
             }).pipe(Effect.mapError((failure) =>
@@ -1402,9 +1404,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 ? timedOut()
                 : this.error("Locator.setInputFiles", failure.reason, id)
             ))
+            if (outcome !== "done") return { navigating: outcome.frame } as const
             return "done" as const
           }
-          const targetFrame = found.routed.hops.at(-1)?.frame ?? owner.page.id
           if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, targetFrame) !== undefined) {
             return { navigating: targetFrame } as const
           }
@@ -1515,6 +1517,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           if (found._tag === "Navigating") return { navigating: found.frame } as const
           // The element went between the checks and now: check again
           if (found._tag !== "Found") return { retry: { _tag: "NoMatch" } } as const
+          const targetFrame = found.routed.hops.at(-1)?.frame ?? owner.page.id
           const timedOut = io.unconfirmed(
             "The page didn't answer before the deadline; the drop's events may have been sent"
           )
@@ -1523,6 +1526,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             position: options?.position === undefined ? null : { x: options.position.x, y: options.position.y },
             dispatch: record,
             page: Option.some(owner.page),
+            frame: targetFrame,
             at: budget.at,
             id
           }).pipe(Effect.mapError((failure) =>
@@ -1532,6 +1536,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               ? timedOut()
               : this.error(operation, failure.reason, id, record.dispatch)
           ))
+          if (typeof outcome === "object") return { navigating: outcome.frame } as const
           if (outcome === "unsupported") {
             record.markNotSent()
             return yield* Effect.fail(this.unsupportedDrag(operation, id))
@@ -2133,12 +2138,24 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           }
           let target: { readonly x: number; readonly y: number; readonly frame?: Target.NavigableId } | undefined
           if (extra.target !== undefined) {
-            const resolved = yield* extra.target(io.attempt).pipe(Effect.catch((failure) =>
-              Deadline.isTimeout(failure) || Target.isTargetGone(failure) ||
-                Locator.isLocatorError(failure) && failure.reason._tag === "LocatorHandlerFailed" ?
-                Effect.fail(failure) :
-                Effect.succeed({ _tag: "NotReady" } as const)
-            ))
+            if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, io.sourceFrame) !== undefined) {
+              if (guard) {
+                yield* io.disarm
+              }
+              return { navigating: io.sourceFrame } as const
+            }
+            const resolved = yield* Effect.raceFirst(
+              extra.target(io.attempt).pipe(Effect.catch((failure) =>
+                Deadline.isTimeout(failure) || Target.isTargetGone(failure) ||
+                  Locator.isLocatorError(failure) && failure.reason._tag === "LocatorHandlerFailed" ?
+                  Effect.fail(failure) :
+                  Effect.succeed({ _tag: "NotReady" } as const)
+              )),
+              Effect.as(
+                Runtime.navigationPending(owner.page, io.sourceFrame),
+                { _tag: "Navigating" as const, frame: io.sourceFrame }
+              )
+            )
             if (resolved._tag === "Navigating") {
               if (guard) {
                 yield* io.disarm
@@ -2169,9 +2186,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             ? { retry: { _tag: "Intercepted", by: blocked.value } as Engine.NotReady }
             : "done" as const
         }).pipe(
-          // A guard left armed would stop the page's next gesture: any failure after arming it removes it
-          Effect.onError(() =>
-            guard ? io.disarm : Effect.void
+          // A guard left armed would stop the page's next gesture: non-interrupt failures await disarm on
+          // non-navigating frames, while interrupts detach immediately via underPermit's ensuring finalizer.
+          Effect.onError((cause) =>
+            guard && !Cause.hasInterruptsOnly(cause) ? io.disarm : Effect.void
           )
         )
     )
@@ -2257,7 +2275,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         record.dispatch
       )
     let outcomes: ReadonlyArray<Extract<Engine.Response, { _tag: "FillGuard" }>> | undefined
-    let remainingCleanup: ReadonlyArray<Target.DocumentId> | undefined
+    let remainingCleanup: ReadonlyArray<(typeof targets)[number]> | undefined
     const armed: Array<(typeof targets)[number]> = []
     const disarm = Effect.forEach(documents, (document) => call(document, { op: "fillDisarm", guard })).pipe(
       Effect.tap((answers) =>
@@ -2279,10 +2297,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       if (watch !== undefined) {
         yield* Fiber.interrupt(watch).pipe(Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true }))
       }
-      const pending = new Set<Target.DocumentId>(
-        armedTargets
-          .filter((entry) => Runtime.pendingNavigation(page.state.getUnsafe(), page.id, entry.frame) === undefined)
-          .map((entry) => entry.document)
+      const pending = new Set<(typeof targets)[number]>(
+        armedTargets.filter((entry) =>
+          Runtime.pendingNavigation(page.state.getUnsafe(), page.id, entry.frame) === undefined
+        )
       )
       remainingCleanup = [...pending]
       let navigated: Target.NavigableId | undefined
@@ -2298,7 +2316,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true })
         )
         if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, entry.frame) !== undefined) {
-          pending.delete(entry.document)
+          pending.delete(entry)
           remainingCleanup = [...pending]
           navigated ??= entry.frame
           continue
@@ -2309,11 +2327,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         ).pipe(BrowserClock.until(record.budget.at))
         if (Option.isSome(settled)) {
           if (settled.value._tag === "Navigating") {
-            pending.delete(entry.document)
+            pending.delete(entry)
             remainingCleanup = [...pending]
             navigated ??= entry.frame
           } else if (Exit.isSuccess(settled.value.exit)) {
-            pending.delete(entry.document)
+            pending.delete(entry)
             remainingCleanup = [...pending]
           }
         }
@@ -2321,7 +2339,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       if (pending.size === 0) {
         outcomes = []
       }
-      return navigated
+      return navigated ??
+        (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined
+          ? targetFrame
+          : undefined)
     }).bind(this)
     // The browser answers for its own insertion or key alike whether it went in or the guard stopped it. Only the
     // guards know which, and the page may close before they are asked, so a wait sent before the target's is armed
@@ -2340,9 +2361,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             : undefined
           const guards: Array<Extract<Engine.Response, { _tag: "FillGuard" }>> = []
           for (const target of targets) {
-            if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, target.frame) !== undefined) {
+            if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
               yield* cleanupPreInput(armed, watch)
-              return { navigating: target.frame } as const
+              return { navigating: targetFrame } as const
             }
             armed.push(target)
             const reply = yield* Effect.raceFirst(
@@ -2356,11 +2377,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 }),
                 (value) => ({ _tag: "Guard" as const, value })
               ),
-              Effect.as(Runtime.navigationPending(page, target.frame), { _tag: "Navigating" as const })
+              Effect.as(Runtime.navigationPending(page, targetFrame), { _tag: "Navigating" as const })
             )
             if (reply._tag === "Navigating") {
               yield* cleanupPreInput(armed, watch)
-              return { navigating: target.frame } as const
+              return { navigating: targetFrame } as const
             }
             guards.push(reply.value)
           }
@@ -2421,21 +2442,43 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         }),
       () => {
         if (outcomes !== undefined) return Effect.void
-        const cleanupDocs = remainingCleanup ?? armed.map((target) => target.document)
-        if (cleanupDocs.length === 0) return Effect.void
+        const cleanupTargets = remainingCleanup ?? armed
+        if (cleanupTargets.length === 0) return Effect.void
         return Effect.gen({ self: this }, function*() {
-          // Close the permit while we still own it. Taking it again in the cleanup fiber would queue
-          // behind already waiting input, which must not run through the guard we are removing.
-          yield* this.owner.page.input.resize(0)
+          const toAwait = cleanupTargets.filter((entry) =>
+            Runtime.pendingNavigation(page.state.getUnsafe(), page.id, entry.frame) === undefined
+          )
+          const holdPermit = toAwait.length > 0
+          // Close the permit while we still own it when any non-navigating document still needs guard removal.
+          // Taking it again in the cleanup fiber would queue behind already waiting input, which must not run
+          // through the guard we are removing.
+          if (holdPermit) {
+            yield* this.owner.page.input.resize(0)
+          }
           yield* Effect.gen({ self: this }, function*() {
             const cleanup = yield* Operation.record
-            const results = yield* Effect.forEach(cleanupDocs, (document) =>
+            const removals = yield* Effect.forEach(cleanupTargets, (entry) =>
               Runtime.releaseInDocument(
                 this.owner.runtime,
-                document,
+                entry.document,
                 { op: "fillDisarm", guard },
                 cleanup.id
-              ).pipe(Effect.exit))
+              ).pipe(
+                Operation.detached,
+                Effect.exit,
+                Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true }),
+                Effect.map((removal) => ({ entry, removal }))
+              ))
+            if (!holdPermit) return
+            const results = yield* Effect.forEach(removals, ({ entry, removal }) => {
+              if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, entry.frame) !== undefined) {
+                return Effect.succeed(Exit.void)
+              }
+              return Effect.raceFirst(
+                Fiber.join(removal),
+                Effect.as(Runtime.navigationPending(page, entry.frame), Exit.void)
+              )
+            })
             const failed = results.find(Exit.isFailure)
             if (failed !== undefined) return yield* Effect.failCause(failed.cause)
             yield* this.owner.page.input.resize(1)
@@ -2502,14 +2545,20 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     document: Target.DocumentId,
     guard: string,
     id: Diagnostics.OperationId,
-    decided: Deferred.Deferred<string | null> | undefined
+    decided: Deferred.Deferred<string | null> | undefined,
+    onDisarmed?: () => void
   ) {
-    if (decided === undefined) return this.disarm(document, guard, id)
+    if (decided === undefined) {
+      return this.disarm(document, guard, id).pipe(
+        Effect.tap(() => Effect.sync(() => onDisarmed?.()))
+      )
+    }
     return Effect.gen({ self: this }, function*() {
       const removal = yield* this.disarm(document, guard, id).pipe(
         Operation.detached,
         Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true })
       )
+      onDisarmed?.()
       return yield* Effect.raceFirst(
         Fiber.join(removal),
         Effect.map(Deferred.await(decided), Option.fromNullishOr)
@@ -2666,6 +2715,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           lands?: ReadonlyArray<Target.NavigableId>,
           more?: boolean
         ) => Effect.Effect<void, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
+        /** The frame holding the routed source element for this attempt. */
+        readonly sourceFrame: Target.NavigableId
         /** Removes the guard the round armed before releasing the input permit or switching paths. */
         readonly disarm: Effect.Effect<void>
         /** The attempt this input belongs to, which any further check of the action's shares. */
@@ -3034,106 +3085,140 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           const underPermit = Effect.fnUntraced(function*(this: LocatorImpl, stability?: string) {
             const apply = options?.trial !== true
             const guardId = Option.isSome(verdict) ? verdict.value.request.token : `${owner.page.id}:${++guardTokens}`
-            const answer = yield* round(
-              Runtime.roundCap(record.left()),
-              apply,
-              stability,
-              true,
-              false,
-              Option.isSome(verdict) ? verdict.value.request : undefined,
-              guardId
-            )
-            if ("_tag" in answer) {
-              record.markNotSent()
-              if (answer._tag === "Navigating") navigatingFrame = answer.frame
-              return "again" as const
-            }
-            const disarm = this.disarm(answer.routed.document, guardId, id)
+            let armedDoc: Target.DocumentId | undefined
+            const disarmDetached = (document: Target.DocumentId) =>
+              Runtime.releaseInDocument(owner.runtime, document, { op: "disarm", guard: guardId }, id).pipe(
+                Operation.detached,
+                Effect.ignore,
+                Effect.forkIn(owner.runtime.model.scope, { startImmediately: true })
+              )
             const sourceFrameOf = (routed: Runtime.Routed): Target.NavigableId =>
               routed.hops.at(-1)?.frame ?? owner.page.id
             const disarmBeforeRetry = (sourceFrame: Target.NavigableId): Effect.Effect<void> =>
               Effect.gen({ self: this }, function*() {
-                const removal = yield* disarm.pipe(
-                  Operation.detached,
-                  Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true })
-                )
+                if (armedDoc === undefined) return
+                const doc = armedDoc
+                armedDoc = undefined
+                const removal = yield* disarmDetached(doc)
                 if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, sourceFrame) !== undefined) {
                   return
                 }
                 yield* Effect.raceFirst(
                   Fiber.join(removal).pipe(Effect.asVoid),
-                  Runtime.navigationPending(owner.page, sourceFrame).pipe(Effect.asVoid)
+                  Effect.raceFirst(
+                    Runtime.navigationPending(owner.page, sourceFrame).pipe(Effect.asVoid),
+                    Runtime.promptBlocked(owner.page).pipe(Effect.ignore)
+                  )
                 ).pipe(BrowserClock.until(record.budget.at), Effect.asVoid)
               })
-            const again = yield* settle(answer).pipe(
-              // A guard the round armed comes off when the point outside its frame wasn't ready
-              Effect.tap((ready) =>
-                Option.isNone(ready) && apply && answer.response._tag === "Ready"
-                  ? disarmBeforeRetry(sourceFrameOf(answer.routed))
-                  : Effect.void
+            return yield* Effect.gen({ self: this }, function*() {
+              const answer = yield* round(
+                Runtime.roundCap(record.left()),
+                apply,
+                stability,
+                true,
+                false,
+                Option.isSome(verdict) ? verdict.value.request : undefined,
+                guardId
+              ).pipe(
+                Effect.tap((result) =>
+                  Effect.sync(() => {
+                    if (
+                      !("_tag" in result) && apply && action._tag === "Point" && action.guard &&
+                      result.response._tag === "Ready"
+                    ) {
+                      armedDoc = result.routed.document
+                    }
+                  })
+                )
               )
-            )
-            if (Option.isNone(again)) return "again" as const
-            // A trial stops at the last check, holding the permit as the action would
-            if (options?.trial === true) return { done: again.value.response }
-            // Input sent to the focused element starts at the page's top document: each document on the way to the
-            // element's must have the focus on the iframe that leads there, or, for keys, on nothing in particular
-            const response = again.value.response
-            if (
-              again.value.routed.hops.length > 0 &&
-              ((action._tag === "Focus" && action.recipient === true) ||
-                (action._tag === "Fill" && response._tag === "Ready" && response.fill !== "set"))
-            ) {
-              const focused = yield* this.framesFocused(
-                operation,
-                again.value.routed,
-                action._tag === "Focus",
-                record,
-                id
-              )
-              if (focused !== "focused") {
-                if (focused !== "moved") navigatingFrame = focused.frame
+              if ("_tag" in answer) {
+                record.markNotSent()
+                if (answer._tag === "Navigating") navigatingFrame = answer.frame
                 return "again" as const
               }
-            }
-            unconfirmed = sentInput
-            const done = yield* perform(again.value.response, {
-              send: send(again.value),
-              disarm: disarmBeforeRetry(sourceFrameOf(again.value.routed)),
-              disarmSent: this.disarmSent(
-                answer.routed.document,
-                guardId,
-                id,
-                Option.isSome(verdict) ? verdict.value.decided : undefined
-              ),
-              attempt,
-              unconfirmed: (said) => {
-                unconfirmed = said
-                return () =>
-                  record.timeout(record.dispatch._tag === "MayHaveBeenSent" ? Option.some(said) : Option.none())
-              },
-              guardFill: (events) =>
-                this.guardFill(
+              const again = yield* settle(answer).pipe(
+                // A guard the round armed comes off when the point outside its frame wasn't ready
+                Effect.tap((ready) =>
+                  Option.isNone(ready) && armedDoc !== undefined
+                    ? disarmBeforeRetry(sourceFrameOf(answer.routed))
+                    : Effect.void
+                )
+              )
+              if (Option.isNone(again)) return "again" as const
+              // A trial stops at the last check, holding the permit as the action would
+              if (options?.trial === true) return { done: again.value.response }
+              // Input sent to the focused element starts at the page's top document: each document on the way to the
+              // element's must have the focus on the iframe that leads there, or, for keys, on nothing in particular
+              const response = again.value.response
+              if (
+                again.value.routed.hops.length > 0 &&
+                ((action._tag === "Focus" && action.recipient === true) ||
+                  (action._tag === "Fill" && response._tag === "Ready" && response.fill !== "set"))
+              ) {
+                const focused = yield* this.framesFocused(
                   operation,
                   again.value.routed,
+                  action._tag === "Focus",
                   record,
-                  events,
-                  () => input.delivered() === true,
-                  send(again.value)
+                  id
                 )
-            }, record)
-            if (done === "done") return { done: again.value.response }
-            if ("navigating" in done) {
+                if (focused !== "focused") {
+                  if (focused !== "moved") navigatingFrame = focused.frame
+                  return "again" as const
+                }
+              }
+              unconfirmed = sentInput
+              const sourceFrame = sourceFrameOf(again.value.routed)
+              const done = yield* perform(again.value.response, {
+                send: send(again.value),
+                sourceFrame,
+                disarm: disarmBeforeRetry(sourceFrame),
+                disarmSent: this.disarmSent(
+                  answer.routed.document,
+                  guardId,
+                  id,
+                  Option.isSome(verdict) ? verdict.value.decided : undefined,
+                  () => {
+                    armedDoc = undefined
+                  }
+                ),
+                attempt,
+                unconfirmed: (said) => {
+                  unconfirmed = said
+                  return () =>
+                    record.timeout(record.dispatch._tag === "MayHaveBeenSent" ? Option.some(said) : Option.none())
+                },
+                guardFill: (events) =>
+                  this.guardFill(
+                    operation,
+                    again.value.routed,
+                    record,
+                    events,
+                    () => input.delivered() === true,
+                    send(again.value)
+                  )
+              }, record)
+              if (done === "done") return { done: again.value.response }
+              if ("navigating" in done) {
+                record.markNotSent()
+                input.stopped()
+                navigatingFrame = done.navigating
+                return "again" as const
+              }
+              // The guard stopped the gesture before the page saw it: nothing happened, so check again
               record.markNotSent()
               input.stopped()
-              navigatingFrame = done.navigating
+              record.observe(done.retry)
               return "again" as const
-            }
-            // The guard stopped the gesture before the page saw it: nothing happened, so check again
-            record.markNotSent()
-            input.stopped()
-            record.observe(done.retry)
-            return "again" as const
+            }).pipe(
+              Effect.ensuring(Effect.suspend(() => {
+                if (armedDoc === undefined) return Effect.void
+                const doc = armedDoc
+                armedDoc = undefined
+                return Effect.asVoid(disarmDetached(doc))
+              }))
+            )
           }).bind(this)
           const permitted = Effect.gen(function*() {
             if (reuseStability) {

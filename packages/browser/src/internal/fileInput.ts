@@ -1,6 +1,7 @@
 /** Shared preparation of caller-local files, in-memory files and browser-host paths. */
 import * as Effect from "effect/Effect"
 import * as Encoding from "effect/encoding/Base64"
+import * as Fiber from "effect/Fiber"
 import * as Mime from "effect/http/Mime"
 import * as Option from "effect/Option"
 import * as SubscriptionRef from "effect/SubscriptionRef"
@@ -230,6 +231,40 @@ function discardUpload(collector: Collector) {
   collector.files.length = 0
 }
 
+/**
+ * Releases a page-side collector handle and clears its buffered parts. When scoped to a frame under an input permit,
+ * runs detached in the model scope and stops waiting as soon as the frame has a pending cross-document navigation
+ * while still waiting synchronously when not navigating.
+ */
+const releaseCollector = (
+  runtime: Runtime.Runtime,
+  call: (
+    fn: Function,
+    args: ReadonlyArray<Adapter.LocalValue>,
+    result?: "value" | "handle",
+    at?: MonotonicInstant.MonotonicInstant
+  ) => Effect.Effect<Adapter.RemoteValue, Evaluation.Failure>,
+  handle: Adapter.HandleId,
+  page: Option.Option<Model.PageEntry>,
+  frame: Target.NavigableId | undefined
+): Effect.Effect<void> => {
+  const release = Operation.detached(Effect.gen(function*() {
+    const at = yield* BrowserClock.after(1000)
+    yield* call(discardUpload, [{ _tag: "Handle", handle }], "value", at).pipe(Effect.ignore)
+    yield* runtime.model.adapter.releaseHandles([handle]).pipe(BrowserClock.until(at), Effect.ignore)
+  })).pipe(Effect.ignore)
+  if (frame === undefined || Option.isNone(page)) return release
+  const entry = page.value
+  return Effect.gen(function*() {
+    const fiber = yield* Effect.forkIn(release, runtime.model.scope, { startImmediately: true })
+    if (Runtime.pendingNavigation(entry.state.getUnsafe(), entry.id, frame) !== undefined) return
+    yield* Effect.raceFirst(
+      Effect.asVoid(Fiber.join(fiber)),
+      Effect.asVoid(Runtime.navigationPending(entry, frame))
+    )
+  })
+}
+
 /** Validate native multi-file selection before dispatch; single-file inputs cannot rely on every backend to refuse. */
 export const validateCount = Effect.fnUntraced(
   function*(runtime: Runtime.Runtime, node: Adapter.NodeBinding, count: number, options: {
@@ -274,6 +309,7 @@ export const prepareMade = Effect.fnUntraced(
   function*(runtime: Runtime.Runtime, node: Adapter.NodeBinding, files: ReadonlyArray<TransferFile>, options: {
     readonly dispatch: Operation.Record
     readonly page: Option.Option<Model.PageEntry>
+    readonly frame?: Target.NavigableId | undefined
     readonly at: MonotonicInstant.MonotonicInstant
     readonly id: Diagnostics.OperationId
   }) {
@@ -318,10 +354,11 @@ export const prepareMade = Effect.fnUntraced(
       const encoded = (files as ReadonlyArray<Made>).map((file) =>
         [file.name, file.mimeType, file.lastModified, Encoding.encode(file.data)] as const
       )
+      const local = yield* Evaluation.toLocal([encoded], realm)
       const commitAll = Effect.fnUntraced(function*() {
         const result = yield* call(
           uploadAll,
-          [{ _tag: "Node", node }, ...yield* Evaluation.toLocal([encoded], realm)],
+          [{ _tag: "Node", node }, ...local],
           "value",
           options.at,
           options.dispatch
@@ -330,17 +367,18 @@ export const prepareMade = Effect.fnUntraced(
       })
       return commitAll()
     }
-    const collector = yield* Effect.acquireRelease(
-      call(beginUpload, [{ _tag: "Node", node }, ...yield* Evaluation.toLocal([files.length], realm)], "handle"),
-      (value) => {
-        if (!("handle" in value) || value.handle === undefined) return Effect.void
-        const handle = value.handle
-        return Operation.detached(Effect.gen(function*() {
-          const at = yield* BrowserClock.after(1000)
-          yield* call(discardUpload, [{ _tag: "Handle", handle }], "value", at).pipe(Effect.ignore)
-          yield* runtime.model.adapter.releaseHandles([handle]).pipe(BrowserClock.until(at), Effect.ignore)
-        })).pipe(Effect.ignore)
-      }
+    const count = yield* Evaluation.toLocal([files.length], realm)
+    const collector = yield* Effect.uninterruptibleMask((restore) =>
+      Effect.flatMap(
+        restore(call(beginUpload, [{ _tag: "Node", node }, ...count], "handle")),
+        (value) =>
+          "handle" in value && value.handle !== undefined
+            ? Effect.as(
+              Effect.addFinalizer(() => releaseCollector(runtime, call, value.handle!, options.page, options.frame)),
+              value
+            )
+            : Effect.succeed(value)
+      )
     )
     if (!("handle" in collector) || collector.handle === undefined) return yield* Effect.fail(invalid())
     const handle: Adapter.LocalValue = { _tag: "Handle", handle: collector.handle }
@@ -401,12 +439,30 @@ export const setMade = Effect.fnUntraced(
   function*(runtime: Runtime.Runtime, node: Adapter.NodeBinding, files: ReadonlyArray<TransferFile>, options: {
     readonly dispatch: Operation.Record
     readonly page: Option.Option<Model.PageEntry>
+    readonly frame?: Target.NavigableId | undefined
     readonly at: MonotonicInstant.MonotonicInstant
     readonly id: Diagnostics.OperationId
   }) {
-    const completed = yield* Effect.scoped(Effect.flatMap(prepareMade(runtime, node, files, options), (apply) => apply))
-      .pipe(BrowserClock.until(options.at))
+    const page = Option.getOrUndefined(options.page)
+    const frame = options.frame
+    const navigatingNow = () =>
+      page !== undefined && frame !== undefined &&
+      Runtime.pendingNavigation(page.state.getUnsafe(), page.id, frame) !== undefined
+    if (navigatingNow()) return { _tag: "Navigating", frame: frame! } as const
+    const completed = yield* Effect.scoped(Effect.gen(function*() {
+      const prepared = page !== undefined && frame !== undefined
+        ? yield* Effect.raceFirst(
+          Effect.map(prepareMade(runtime, node, files, options), (apply) => ({ _tag: "Ready" as const, apply })),
+          Effect.as(Runtime.navigationPending(page, frame), { _tag: "Navigating" as const, frame })
+        )
+        : { _tag: "Ready" as const, apply: yield* prepareMade(runtime, node, files, options) }
+      if (prepared._tag === "Navigating") return prepared
+      if (navigatingNow()) return { _tag: "Navigating" as const, frame: frame! }
+      yield* prepared.apply
+      return "done" as const
+    })).pipe(BrowserClock.until(options.at))
     if (Option.isNone(completed)) return yield* Effect.fail({ _tag: "Deadline" as const })
+    return completed.value
   }
 )
 
@@ -539,15 +595,36 @@ export const drop = Effect.fnUntraced(
     readonly position: { readonly x: number; readonly y: number } | null
     readonly dispatch: Operation.Record
     readonly page: Option.Option<Model.PageEntry>
+    readonly frame?: Target.NavigableId | undefined
     readonly at: MonotonicInstant.MonotonicInstant
     readonly id: Diagnostics.OperationId
   }) {
-    const realm = yield* Evaluation.documentRealm(
-      runtime,
-      node.document,
-      yield* Runtime.ownWorld(runtime, Evaluation.isolatedWorld),
-      options.id
-    )
+    const page = Option.getOrUndefined(options.page)
+    const frame = options.frame
+    const navigatingNow = () =>
+      page !== undefined && frame !== undefined &&
+      Runtime.pendingNavigation(page.state.getUnsafe(), page.id, frame) !== undefined
+    const raceNav = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      page !== undefined && frame !== undefined
+        ? Effect.raceFirst(
+          Effect.map(effect, (value) => ({ _tag: "Value" as const, value })),
+          Effect.as(Runtime.navigationPending(page, frame), { _tag: "Navigating" as const, frame })
+        )
+        : Effect.map(effect, (value) => ({ _tag: "Value" as const, value }))
+    if (navigatingNow()) return { _tag: "Navigating", frame: frame! } as const
+    const setup = yield* raceNav(Effect.gen(function*() {
+      const realm = yield* Evaluation.documentRealm(
+        runtime,
+        node.document,
+        yield* Runtime.ownWorld(runtime, Evaluation.isolatedWorld),
+        options.id
+      )
+      const rest = yield* Evaluation.toLocal([options.position, options.data], realm, 2)
+      const empty = files.length === 0 ? (yield* Evaluation.toLocal([null], realm))[0]! : undefined
+      return { realm, rest, empty }
+    }))
+    if (setup._tag === "Navigating") return setup
+    const { realm, rest, empty } = setup.value
     const call = Effect.fnUntraced(function*(
       fn: Function,
       args: ReadonlyArray<Adapter.LocalValue>,
@@ -568,38 +645,49 @@ export const drop = Effect.fnUntraced(
         at
       })
     })
-    const rest = yield* Evaluation.toLocal([options.position, options.data], realm, 2)
     const dispatch = (collector: Adapter.LocalValue) =>
       call(dropCollected, [collector, { _tag: "Node", node }, ...rest], "value", options.at, options.dispatch).pipe(
         Effect.flatMap(dropOutcome)
       )
-    if (files.length === 0) return yield* dispatch((yield* Evaluation.toLocal([null], realm))[0]!)
-    return yield* Effect.scoped(Effect.gen(function*() {
-      const collector = yield* Effect.acquireRelease(
-        call(beginDrop, [], "handle"),
-        (value) => {
-          if (!("handle" in value) || value.handle === undefined) return Effect.void
-          const handle = value.handle
-          return Operation.detached(Effect.gen(function*() {
-            const at = yield* BrowserClock.after(1000)
-            yield* call(discardUpload, [{ _tag: "Handle", handle }], "value", at).pipe(Effect.ignore)
-            yield* runtime.model.adapter.releaseHandles([handle]).pipe(BrowserClock.until(at), Effect.ignore)
-          })).pipe(Effect.ignore)
-        }
-      )
-      if (!("handle" in collector) || collector.handle === undefined) {
-        return yield* Effect.fail({
-          _tag: "Reason" as const,
-          reason: new Reason.BackendFailure({
-            kind: "IncompatibleResponse",
-            method: "Locator.drop",
-            hint: "The page made no collector for the dropped files"
+    if (files.length === 0) {
+      if (navigatingNow()) return { _tag: "Navigating", frame: frame! }
+      return yield* dispatch(empty!)
+    }
+    const completed = yield* Effect.scoped(Effect.gen(function*() {
+      const staged = yield* raceNav(Effect.gen(function*() {
+        const collector = yield* Effect.uninterruptibleMask((restore) =>
+          Effect.flatMap(
+            restore(call(beginDrop, [], "handle")),
+            (value) =>
+              "handle" in value && value.handle !== undefined
+                ? Effect.as(
+                  Effect.addFinalizer(() =>
+                    releaseCollector(runtime, call, value.handle!, options.page, options.frame)
+                  ),
+                  value
+                )
+                : Effect.succeed(value)
+          )
+        )
+        if (!("handle" in collector) || collector.handle === undefined) {
+          return yield* Effect.fail({
+            _tag: "Reason" as const,
+            reason: new Reason.BackendFailure({
+              kind: "IncompatibleResponse",
+              method: "Locator.drop",
+              hint: "The page made no collector for the dropped files"
+            })
           })
-        })
-      }
-      const handle: Adapter.LocalValue = { _tag: "Handle", handle: collector.handle }
-      for (const file of files) yield* sendFile(runtime, call, handle, realm, file)
-      return yield* dispatch(handle)
-    }))
+        }
+        const handle: Adapter.LocalValue = { _tag: "Handle", handle: collector.handle }
+        for (const file of files) yield* sendFile(runtime, call, handle, realm, file)
+        return handle
+      }))
+      if (staged._tag === "Navigating") return staged
+      if (navigatingNow()) return { _tag: "Navigating" as const, frame: frame! }
+      return yield* dispatch(staged.value)
+    })).pipe(BrowserClock.until(options.at))
+    if (Option.isNone(completed)) return yield* Effect.fail({ _tag: "Deadline" as const })
+    return completed.value
   }
 )

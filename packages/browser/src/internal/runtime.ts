@@ -19,6 +19,7 @@ import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import type * as FileSystem from "effect/FileSystem"
 import * as Filter from "effect/Filter"
 import * as Option from "effect/Option"
@@ -1129,6 +1130,47 @@ const prepareRound = Effect.fnUntraced(function*(
   return { _tag: "Prepared", clip } as const
 })
 
+/**
+ * Prepares the engine realm for an applying round while racing pending navigation in `targetFrame`.
+ * Runs before the applying wire call so cold realm setup cannot hold the page's input permit across a stalled
+ * cross-document navigation.
+ */
+const prepareApplyingRealm = Effect.fnUntraced(function*(
+  runtime: Runtime,
+  page: Model.PageEntry,
+  document: Target.DocumentId,
+  targetFrame: Target.NavigableId,
+  id: Diagnostics.OperationId
+): Effect.fn.Return<
+  | { readonly _tag: "Realm"; readonly realm: Target.RealmId }
+  | { readonly _tag: "Navigating"; readonly frame: Target.NavigableId }
+  | { readonly _tag: "Moved" },
+  SendFailure
+> {
+  if (pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
+    return { _tag: "Navigating", frame: targetFrame }
+  }
+  const outcome = yield* Effect.raceFirst(
+    engineRealm(runtime, document).pipe(
+      Effect.map((realm) => ({ _tag: "Realm" as const, realm })),
+      Effect.catch((error: Adapter.AdapterError | Deadline.Timeout) => {
+        if (isMoved(error)) {
+          return Cache.invalidate(runtime.engineRealms, document).pipe(
+            Effect.as({ _tag: "Moved" as const })
+          )
+        }
+        return Effect.fail(fromAdapter(error, id, runtime.backend))
+      })
+    ),
+    Effect.as(navigationPending(page, targetFrame), { _tag: "Navigating" as const, frame: targetFrame })
+  )
+  if (outcome._tag === "Navigating") return outcome
+  if (pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
+    return { _tag: "Navigating", frame: targetFrame }
+  }
+  return outcome
+})
+
 const sendRoutedImpl = (
   runtime: Runtime,
   page: Model.PageEntry,
@@ -1169,6 +1211,13 @@ const sendRoutedImpl = (
         // Backends without isolated worlds retain the existing shared-world engine path.
         const directTitle = request.op === "title" && !(yield* makesNoWorlds(runtime))
         const applying = request.op === "act" && request.apply && Engine.appliesInRound(request.action)
+        let applyingRealm: Target.RealmId | undefined
+        if (!directTitle && applying && !waitForNavigation) {
+          const readyRealm = yield* prepareApplyingRealm(runtime, page, routed.document, targetFrame, id)
+          if (readyRealm._tag === "Navigating") return Option.some<Navigating>(readyRealm)
+          if (readyRealm._tag === "Moved") return Option.none()
+          applyingRealm = readyRealm.realm
+        }
         const guardedPoint = request.op === "act" && request.apply &&
             request.action._tag === "Point" && request.action.guard && request.action.guardId !== undefined
           ? request.action.guardId
@@ -1209,7 +1258,7 @@ const sendRoutedImpl = (
             id,
             undefined,
             !applying,
-            engineRealm(runtime, routed.document),
+            applyingRealm !== undefined ? Effect.succeed(applyingRealm) : engineRealm(runtime, routed.document),
             undefined,
             // A round that applies an action checks and applies it in one call
             applying,
@@ -1362,9 +1411,12 @@ export const sendCooperative = <E, R>(
           ? request.action.guardId
           : undefined
         const command = (
-          value: Payload<Engine.CooperativeCommand>
-        ): Effect.Effect<Option.Option<Engine.CooperativeResponse>, SendFailure> =>
-          Effect.flatMap(
+          value: Payload<Engine.CooperativeCommand>,
+          preparedRealm?: Target.RealmId
+        ): Effect.Effect<Option.Option<Engine.CooperativeResponse>, SendFailure> => {
+          // Only an authorized non-restart resume can check and apply; `start`, `restart`, and cleanup never mutate.
+          const commandApplies = applying && value.command === "resume" && value.decision !== "restart"
+          return Effect.flatMap(
             callInDocument(
               runtime,
               destination.document,
@@ -1388,13 +1440,11 @@ export const sendCooperative = <E, R>(
               }),
               id,
               undefined,
-              !applying,
-              engineRealm(runtime, destination.document),
+              !commandApplies,
+              preparedRealm !== undefined ? Effect.succeed(preparedRealm) : engineRealm(runtime, destination.document),
               undefined,
-              // Only the resume authorized to check and apply acts; `start` only opens the session, and the
-              // round can still be refused before its check
-              applying && value.command === "resume" && value.decision !== "restart",
-              applying && Engine.focusesInRound(request.action)
+              commandApplies,
+              commandApplies && Engine.focusesInRound(request.action)
             ),
             (reply) => {
               if (Option.isNone(reply)) return Effect.succeed(Option.none<Engine.CooperativeResponse>())
@@ -1415,6 +1465,7 @@ export const sendCooperative = <E, R>(
               )
             }
           )
+        }
         // Evidence collection/acknowledgement is bounded cleanup, never another readiness check.
         const cleanupCommand = (value: Payload<Engine.CooperativeCommand>) =>
           command(value).pipe(
@@ -1477,6 +1528,19 @@ export const sendCooperative = <E, R>(
           ) return { _tag: "Changed" as const }
           return { _tag: "Same" as const, route: again.value }
         })
+        let navigated = false
+        const navigationResult = () =>
+          waitForNavigation
+            ? Option.none<Answer | { readonly _tag: "Restart" } | Navigating>()
+            : Option.some<Answer | { readonly _tag: "Restart" } | Navigating>({
+              _tag: "Navigating",
+              frame: targetFrame
+            })
+        const raceNavigation = <A, E2, R2>(effect: Effect.Effect<A, E2, R2>) =>
+          Effect.raceFirst(
+            Effect.map(effect, (value) => ({ _tag: "Value" as const, value })),
+            Effect.as(navigationPending(page, targetFrame), { _tag: "Navigating" as const })
+          )
         const drive = Effect.gen(function*() {
           const budget = yield* BrowserClock.left(at)
           const current = retarget(
@@ -1487,11 +1551,32 @@ export const sendCooperative = <E, R>(
             routed._tag === "Missing"
           ) as Engine.CooperativeRequest
           started = true
-          let reply = yield* command({ command: "start", request: current, budget, final: options?.final === true })
+          const initial = yield* raceNavigation(
+            command({ command: "start", request: current, budget, final: options?.final === true })
+          )
+          if (initial._tag === "Navigating") {
+            navigated = true
+            return navigationResult()
+          }
+          let reply = initial.value
           while (Option.isSome(reply)) {
             const response = reply.value
             if (response._tag === "Done") {
-              if (response.retained === true) yield* cleanupCommand({ command: "cancel" })
+              if (response.retained === true) {
+                if (!waitForNavigation) {
+                  const cancel = yield* Effect.ignore(cleanupCommand({ command: "cancel" })).pipe(
+                    Effect.forkIn(runtime.model.scope, { startImmediately: true })
+                  )
+                  if (pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) === undefined) {
+                    yield* Effect.raceFirst(
+                      Effect.asVoid(Fiber.join(cancel)),
+                      Effect.asVoid(navigationPending(page, targetFrame))
+                    )
+                  }
+                } else {
+                  yield* cleanupCommand({ command: "cancel" })
+                }
+              }
               completed = true
               return Option.some({ response: response.response, routed: destination })
             }
@@ -1501,12 +1586,17 @@ export const sendCooperative = <E, R>(
             }
             if (response._tag === "Departed") return Option.none()
             if (response._tag === "Disposed") {
-              const checked = yield* unchangedRoute
+              const checked = yield* raceNavigation(unchangedRoute)
               if (checked._tag === "Navigating") {
+                navigated = true
                 completed = true
-                return Option.some(checked)
+                return navigationResult()
               }
-              if (checked._tag === "Changed") return Option.none()
+              if (checked.value._tag === "Navigating") {
+                completed = true
+                return Option.some(checked.value)
+              }
+              if (checked.value._tag === "Changed") return Option.none()
 
               return yield* Effect.fail<SendFailure>({
                 _tag: "Reason",
@@ -1518,55 +1608,95 @@ export const sendCooperative = <E, R>(
                 })
               })
             }
-            const decision = yield* beforeCheck(destination, response.final)
+            const checkedDecision = yield* raceNavigation(beforeCheck(destination, response.final))
+            if (checkedDecision._tag === "Navigating") {
+              navigated = true
+              return navigationResult()
+            }
+            const decision = checkedDecision.value
             const left = yield* BrowserClock.left(at)
             if (left <= 0) return "Expired" as const
             if (decision === "restart") {
-              reply = yield* command({ command: "resume", token: response.token, left, decision })
+              const restarted = yield* raceNavigation(
+                command({ command: "resume", token: response.token, left, decision })
+              )
+              if (restarted._tag === "Navigating") {
+                navigated = true
+                return navigationResult()
+              }
+              reply = restarted.value
               continue
             }
-            const again = yield* unchangedRoute
-            if (again._tag === "Navigating") return Option.some(again)
-            if (again._tag === "Changed") return Option.none()
+            const again = yield* raceNavigation(unchangedRoute)
+            if (again._tag === "Navigating") {
+              navigated = true
+              return navigationResult()
+            }
+            if (again.value._tag === "Navigating") {
+              navigated = true
+              return Option.some(again.value)
+            }
+            if (again.value._tag === "Changed") return Option.none()
             // A handler invalidates viewport coordinates as well as samples and resolved elements.
             if (decision === "invalidate") {
-              prepared = yield* prepareRound(runtime, page, request, again.route, id, waitForNavigation)
-              if (prepared._tag === "Navigating") return Option.some(prepared)
+              const reprepared = yield* raceNavigation(
+                prepareRound(runtime, page, request, again.value.route, id, waitForNavigation)
+              )
+              if (reprepared._tag === "Navigating") {
+                navigated = true
+                return navigationResult()
+              }
+              prepared = reprepared.value
+              if (prepared._tag === "Navigating") {
+                navigated = true
+                return Option.some(prepared)
+              }
               if (prepared._tag === "Moved") return Option.none()
               if (prepared._tag === "Answer") return Option.some(prepared.answer)
             }
-            reply = yield* command({
-              command: "resume",
+            const resumePayload = {
+              command: "resume" as const,
               token: response.token,
               left,
               decision,
               ...(prepared._tag === "Prepared" && prepared.clip !== undefined ? { clip: prepared.clip } : {})
-            })
+            }
+            if (!applying) {
+              const resumed = yield* raceNavigation(command(resumePayload))
+              if (resumed._tag === "Navigating") {
+                navigated = true
+                return navigationResult()
+              }
+              reply = resumed.value
+            } else {
+              let applyingRealm: Target.RealmId | undefined
+              if (!waitForNavigation) {
+                if (pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
+                  navigated = true
+                  return navigationResult()
+                }
+                const readyRealm = yield* prepareApplyingRealm(runtime, page, destination.document, targetFrame, id)
+                if (readyRealm._tag === "Navigating") {
+                  navigated = true
+                  return navigationResult()
+                }
+                if (readyRealm._tag === "Moved") return Option.none()
+                applyingRealm = readyRealm.realm
+              }
+              reply = yield* command(resumePayload, applyingRealm)
+            }
           }
-          return !waitForNavigation && pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined
-            ? Option.some<Navigating>({ _tag: "Navigating", frame: targetFrame })
-            : Option.none()
+          if (!waitForNavigation && pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
+            navigated = true
+            return Option.some<Navigating>({ _tag: "Navigating", frame: targetFrame })
+          }
+          return Option.none()
         })
-        const interruptOnNavigation = !applying
-        const driven = interruptOnNavigation
-          ? Effect.raceFirst(
-            Effect.map(drive, (value) => ({ _tag: "Driven" as const, value })),
-            Effect.as(navigationPending(page, targetFrame), { _tag: "Navigating" as const })
-          )
-          : Effect.map(drive, (value) => ({ _tag: "Driven" as const, value }))
-        return yield* driven.pipe(
+        return yield* drive.pipe(
           BrowserClock.until(at),
           Effect.flatMap((answer) => {
             if (Option.isNone(answer)) return timedOut()
-            if (answer.value._tag === "Navigating") {
-              return waitForNavigation
-                ? Effect.succeedNone
-                : Effect.succeedSome<Answer | { readonly _tag: "Restart" } | Navigating>({
-                  _tag: "Navigating",
-                  frame: targetFrame
-                })
-            }
-            return answer.value.value === "Expired" ? timedOut() : Effect.succeed(answer.value.value)
+            return answer.value === "Expired" ? timedOut() : Effect.succeed(answer.value)
           }),
           Effect.ensuring(Effect.suspend(() => {
             if (!started || completed) return Effect.void
@@ -1579,10 +1709,10 @@ export const sendCooperative = <E, R>(
                 Effect.asVoid
               )
             const cancel = Effect.ignore(cleanupCommand({ command: "cancel" }))
-            const cleanup =
-              !waitForNavigation && pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined
-                ? cancel.pipe(Effect.forkIn(runtime.model.scope, { startImmediately: true }), Effect.asVoid)
-                : cancel
+            const cleanup = navigated ||
+                (!waitForNavigation && pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined)
+              ? cancel.pipe(Effect.forkIn(runtime.model.scope, { startImmediately: true }), Effect.asVoid)
+              : cancel
             return Effect.andThen(disarm, cleanup)
           })),
           Effect.raceFirst(promptBlocked(page))
