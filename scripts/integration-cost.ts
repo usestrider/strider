@@ -5,10 +5,11 @@
  * - `plan [--base <ref>] [--out <file>]`: the cases the branch adds, changes or removes against the merge base with its
  *   pull request's base (or `--base`), listed per Linux job with `vitest list` at both commits.
  * - `measure --plan <file> --job <job> [--runs <n>] [--out <dir>]`: runs one job's new files whole, and its new and
- *   changed cases by exact full name a file at a time, `n` times, keeping the timing reporter's snapshot of each run.
- * - `report --plan <file> [--measurements <dir>]`: the medians and ranges, the totals against the nightly's goals from
- *   the last scheduled run, and the removed cases' nightly time; written to the job summary and to one comment on the
- *   pull request, which later runs edit.
+ *   changed cases by exact full name a file at a time, `n` times (a positive integer, defaulting to 5), keeping the
+ *   timing reporter's snapshot of each run.
+ * - `report --plan <file> [--measurements <dir>] [--runs <n>]`: the medians and ranges, the totals against the
+ *   nightly's goals from the last scheduled run, and the removed cases' nightly time; written to the job summary and to
+ *   one comment on the pull request, which later runs edit.
  */
 import { execFileSync } from "node:child_process"
 import {
@@ -455,19 +456,28 @@ export interface ReportInput {
   notes: Array<string>
 }
 
+const isValidRuns = (runs: number) => Number.isInteger(runs) && runs >= 1
+
 export function renderReport({ plan, runs, measured, nightly, notes }: ReportInput): string {
+  const validRuns = isValidRuns(runs)
+  const runClause = validRuns
+    ? `${runs} ${runs === 1 ? "run" : "runs"} requested per target`
+    : `invalid requested run count \`${runs}\``
   const lines = [
     marker,
     "## Integration cost",
     "",
-    `What this change's new and changed integration cases add to the nightly, measured ${runs} ${
-      runs === 1 ? "time" : "times"
-    } each on hosted Linux runners at \`${plan.head.slice(0, 12)}\`, against \`${
+    `What this change's new and changed integration cases add to the nightly (${runClause} on hosted Linux runners at \`${
+      plan.head.slice(0, 12)
+    }\`, against \`${
       plan.mergeBase?.slice(0, 12)
-    }\`. A new file is timed whole, with its setup; a case by its own duration. Informational; not a gate.`,
+    }\`). A new file is timed whole, with its setup; a case by its own duration. Informational; not a gate.`,
     ""
   ]
   const all = [...notes, ...plan.notes]
+  if (!validRuns) {
+    all.push(`Requested run count (${runs}) is invalid; expected a positive integer.`)
+  }
   const label = (target: Target) =>
     target.name === undefined
       ? `\`${short(target.file)}\` (whole file)`
@@ -489,7 +499,7 @@ export function renderReport({ plan, runs, measured, nightly, notes }: ReportInp
         } | ${ran} | ${before} |`
       )
       const count = recorded(m)
-      if (count < runs) {
+      if (validRuns && count < runs) {
         all.push(
           `${m.target.job}: ${what} recorded ${count} of ${runs} expected ${runs === 1 ? "run" : "runs"}.`
         )
@@ -532,7 +542,7 @@ export function renderReport({ plan, runs, measured, nightly, notes }: ReportInp
       added: total(spreads.filter((x): x is Spread => x !== undefined)),
       removed: gone.reduce((n, c) => n + (c.seconds ?? 0), 0),
       partial: missingTarget || spreads.some((x) => x === undefined) || gone.some((c) => c.seconds === undefined),
-      incomplete: !(runs >= 1) || mine.some((m) => recorded(m) < runs || m.seconds.length < runs)
+      incomplete: !validRuns || mine.some((m) => recorded(m) < runs || m.seconds.length < runs)
     })
   }
   if (perJob.size > 0) {
@@ -570,6 +580,8 @@ export function renderReport({ plan, runs, measured, nightly, notes }: ReportInp
             goals.job,
             t.partial
               ? "partial sum"
+              : !validRuns
+              ? "invalid run count"
               : t.incomplete
               ? "incomplete measurements"
               : !plan.complete
@@ -597,6 +609,8 @@ export function renderReport({ plan, runs, measured, nightly, notes }: ReportInp
           goals.aggregate,
           sum.partial
             ? "partial sum"
+            : !validRuns
+            ? "invalid run count"
             : sum.incomplete
             ? "incomplete measurements"
             : !plan.complete
@@ -607,7 +621,7 @@ export function renderReport({ plan, runs, measured, nightly, notes }: ReportInp
         )
       } |`,
       "",
-      "A job's nightly time is its GitHub elapsed time, setup included; the aggregate is file execution summed over the four jobs. A changed case adds its measured time less its nightly time. A sum marked partial leaves out a case that wasn't measured, or whose nightly time is unknown, so it isn't compared with the goal; nor is a total when fewer than the expected runs passed or were recorded, nor a job whose nightly evidence is incomplete, nor any total when a job couldn't be listed or a changed case couldn't be selected.",
+      "A job's nightly time is its GitHub elapsed time, setup included; the aggregate is file execution summed over the four jobs. A changed case adds its measured time less its nightly time. A sum marked partial leaves out a case that wasn't measured, or whose nightly time is unknown, so it isn't compared with the goal; nor is a total when the requested run count is invalid or fewer than the expected runs passed or were recorded, nor a job whose nightly evidence is incomplete, nor any total when a job couldn't be listed or a changed case couldn't be selected.",
       ""
     )
   }
@@ -795,6 +809,9 @@ export function planCommand(args: Array<string>): Plan {
 }
 
 export function measureCommand(plan: Plan, job: Job, runs: number, out: string) {
+  if (!isValidRuns(runs)) {
+    throw new Error(`Invalid run count (${runs}): expected a positive integer.`)
+  }
   mkdirSync(join(out, job), { recursive: true })
   const targets = plan.targets.filter((t) => t.job === job)
   const files = Array.from(new Set(targets.filter((t) => t.name === undefined).map((t) => t.file)))

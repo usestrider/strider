@@ -11,6 +11,7 @@ import {
   type Listed,
   marker,
   measure,
+  measureCommand,
   namePattern,
   noChanges,
   type Plan,
@@ -577,6 +578,65 @@ describe("integration cost", () => {
       )
       assert.lengthOf(totals, 2)
       for (const row of totals) assert.include(row, "no conclusion")
+    })
+
+    it("reaches goal verdicts for a removed-only job with a valid repetition count", () => {
+      const report = renderReport({
+        plan: { ...plan, targets: [], notes: [] },
+        runs: 3,
+        measured: [],
+        nightly: { ...nightly, issues: {} },
+        notes: []
+      })
+      assert.include(report, "3 runs requested per target")
+      assert.notInclude(report, "measured 3 times each")
+      assert.include(
+        report,
+        "| firefox | 0.00 / 0.00 / 0.00 | 0.50 | 1000.00 | 999.50 | under goal (1200 s elapsed) |"
+      )
+      assert.include(
+        report,
+        "| **Aggregate file execution** | 0.00 / 0.00 / 0.00 | 0.50 | 3290.00 | 3289.50 | under goal (3300 s) |"
+      )
+      assert.notInclude(report, "Not measured or unavailable:")
+    })
+
+    it("withholds verdicts and notes invalid repetition counts without emitting expected-run phrases", () => {
+      for (const invalid of [0, Number.NaN, Number.POSITIVE_INFINITY]) {
+        const report = renderReport({
+          plan: { ...plan, targets: [plan.targets[0]!], removed: [], notes: [] },
+          runs: invalid,
+          measured: [{ target: plan.targets[0]!, seconds: [1], outcomes: { passed: 1 }, nightly: undefined }],
+          nightly: { ...nightly, issues: {} },
+          notes: []
+        })
+        const totals = report.split("\n").filter((row) =>
+          row.startsWith("| firefox | 1.00 /") || row.startsWith("| **Aggregate file execution**")
+        )
+        assert.lengthOf(totals, 2)
+        for (const row of totals) {
+          assert.include(row, "no conclusion (invalid run count)")
+          assert.notInclude(row, "under goal")
+        }
+        assert.include(report, `invalid requested run count \`${invalid}\``)
+        assert.include(report, `- Requested run count (${invalid}) is invalid; expected a positive integer.`)
+        assert.notInclude(report, `measured ${invalid}`)
+        assert.notInclude(report, `of ${invalid} expected`)
+      }
+    })
+
+    it("rejects non-integer or non-positive repetition counts in measureCommand", () => {
+      const out = mkdtempSync(join(tmpdir(), "integration-cost-measure-"))
+      try {
+        for (const invalid of [1.5, 0, Number.POSITIVE_INFINITY]) {
+          assert.throws(
+            () => measureCommand(plan, "firefox", invalid, out),
+            /expected a positive integer/
+          )
+        }
+      } finally {
+        rmSync(out, { recursive: true, force: true })
+      }
     })
 
     it("preserves samples and withholds goal verdicts when a repetition fails", () => {
