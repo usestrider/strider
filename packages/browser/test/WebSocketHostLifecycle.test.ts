@@ -1,5 +1,5 @@
 import { assert, it } from "@effect/vitest"
-import { Browser, Deadline, Target, WebSocketRoute } from "@usestrider/browser"
+import { Browser, Deadline, Target, type WebSocketRoute } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -16,7 +16,7 @@ it.effect("releases every accepted payload in a pulled batch when removal interr
   harness((getBridge) =>
     Effect.gen(function*() {
       const context = yield* Browser.newContext()
-      const registration = yield* context.routeWebSocket("**", () => Effect.void, { implementation: "script" })
+      const registration = yield* context.routeWebSocket("**", (socket) => socket.fail, { implementation: "script" })
       const bridge = getBridge()
       const realm = Target.RealmId.make("R-batch")
       const origin = { _tag: "Worker" as const, realm }
@@ -71,7 +71,7 @@ it.effect("rejects a queued constructor after its realm destruction has complete
         const registration = yield* context.routeWebSocket("**", (socket) =>
           Effect.sync(() => {
             admitted.push(socket)
-          }), { implementation: "script" })
+          }).pipe(Effect.andThen(socket.fail)), { implementation: "script" })
         const bridge = getBridge()
         const realm = Target.RealmId.make("R-ended")
         const origin = { _tag: "Worker" as const, realm }
@@ -118,7 +118,7 @@ it.effect("rejects a queued constructor after its realm destruction has complete
         bridge.ended(realm)
         // The fault consumer is serial: reaching the following faultRealm
         // command proves the preceding destroyed event has finished.
-        yield* bridge.captured(faultSentinel, "sentinel" as import("../src/internal/adapter.ts").HandleId)
+        yield* bridge.captured(faultSentinel, "sentinel" as Adapter.HandleId)
         bridge.failed(faultSentinel)
         yield* Deferred.await(faultsFinished)
         yield* Deferred.succeed(fetchRelease, undefined)
@@ -138,7 +138,7 @@ for (const failure of ["defect", "interrupt"] as const) {
     harness((getBridge) =>
       Effect.gen(function*() {
         const context = yield* Browser.newContext()
-        const registration = yield* context.routeWebSocket("**", () => Effect.void, { implementation: "script" })
+        const registration = yield* context.routeWebSocket("**", (socket) => socket.fail, { implementation: "script" })
         const bridge = getBridge()
         const realm = Target.RealmId.make("R-release")
         const started = yield* Deferred.make<void>()
@@ -173,7 +173,9 @@ it.effect("rejects late dead-realm payloads and duplicate destruction without re
       const captured = yield* Deferred.make<WebSocketRoute.Connection>()
       const replacement = yield* Deferred.make<WebSocketRoute.Connection>()
       const registration = yield* context.routeWebSocket("**", (socket) =>
-        Deferred.succeed(socket.id.endsWith(":replacement") ? replacement : captured, socket).pipe(Effect.asVoid), {
+        Deferred.succeed(socket.id.endsWith(":replacement") ? replacement : captured, socket).pipe(
+          Effect.andThen(socket.fail)
+        ), {
         implementation: "script"
       })
       const bridge = getBridge()
@@ -213,7 +215,7 @@ it.effect("bounds removal when an accepted fetch and its release never complete"
   harness((getBridge) =>
     Effect.gen(function*() {
       const context = yield* Browser.newContext()
-      const registration = yield* context.routeWebSocket("**", () => Effect.void, { implementation: "script" })
+      const registration = yield* context.routeWebSocket("**", (socket) => socket.fail, { implementation: "script" })
       const bridge = getBridge()
       const realm = Target.RealmId.make("R-stuck-release")
       const fetching = yield* Deferred.make<void>()
@@ -247,7 +249,7 @@ it.effect("discards every accepted payload when bridge teardown fails", () =>
   harness((getBridge) =>
     Effect.gen(function*() {
       const context = yield* Browser.newContext()
-      const registration = yield* context.routeWebSocket("**", () => Effect.void, { implementation: "script" })
+      const registration = yield* context.routeWebSocket("**", (socket) => socket.fail, { implementation: "script" })
       const bridge = getBridge()
       yield* Scope.addFinalizer(bridge.scope, Effect.die("bridge teardown failed"))
       const realm = Target.RealmId.make("R-teardown-failure")
@@ -276,7 +278,7 @@ it.effect("releases a stalled payload at the route budget and proceeds to anothe
       const context = yield* Browser.newContext()
       const received = yield* Deferred.make<WebSocketRoute.Connection>()
       const registration = yield* context.routeWebSocket("**", (socket) =>
-        Deferred.succeed(received, socket).pipe(Effect.asVoid), { implementation: "script" })
+        Deferred.succeed(received, socket).pipe(Effect.andThen(socket.fail)), { implementation: "script" })
       const bridge = getBridge()
       const stuck = Target.RealmId.make("R-stalled")
       const next = Target.RealmId.make("R-progress")
@@ -326,7 +328,7 @@ it.effect("retires a missing WebKit payload context before its realm-end notific
     (getBridge) =>
       Effect.gen(function*() {
         const context = yield* Browser.newContext()
-        const registration = yield* context.routeWebSocket("**", () => Effect.void, { implementation: "script" })
+        const registration = yield* context.routeWebSocket("**", (socket) => socket.fail, { implementation: "script" })
         const realm = Target.RealmId.make("R-missing-payload-context")
         const released = yield* Deferred.make<void>()
         // The console object belongs to the old document; its fetch can lose the context before the commit event.
@@ -353,7 +355,7 @@ it.effect("retires a missing WebKit payload context before its realm-end notific
         getBridge().ended(realm)
         getBridge().ended(realm)
         const next = Target.RealmId.make("R-replacement-payload-context")
-        const replacement = yield* context.routeWebSocket("**", () => Effect.void, { implementation: "script" })
+        const replacement = yield* context.routeWebSocket("**", (socket) => socket.fail, { implementation: "script" })
         yield* getBridge().captured(next, "replacement" as Adapter.HandleId)
         yield* registration.remove
         assert.deepStrictEqual(handlesReleased, ["shim"], "the late event must not release the old holder twice")
@@ -382,7 +384,7 @@ for (const kind of ["other error", "other realm", "other target"] as const) {
     return harness((getBridge) =>
       Effect.gen(function*() {
         const context = yield* Browser.newContext()
-        const registration = yield* context.routeWebSocket("**", () => Effect.void, { implementation: "script" })
+        const registration = yield* context.routeWebSocket("**", (socket) => socket.fail, { implementation: "script" })
         const realm = Target.RealmId.make("R-payload-guard")
         const released = yield* Deferred.make<void>()
         const gone = Kit.gone(

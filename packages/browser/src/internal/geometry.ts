@@ -136,7 +136,7 @@ export const dom = function(
     }
   }
   const rectangle = (
-    r: DOMRect
+    r: { readonly left: number; readonly top: number; readonly right: number; readonly bottom: number }
   ): Q => [{ x: r.left, y: r.top }, { x: r.right, y: r.top }, { x: r.right, y: r.bottom }, { x: r.left, y: r.bottom }]
   if (kind === "bounds" && getComputedStyle(element).display === "contents") {
     // An element with `display: contents` has no box: its bounds are those of what it renders in the flat tree, its
@@ -165,7 +165,7 @@ export const dom = function(
     if (rects.length === 0) return finish(empty)
     const left = Math.min(...rects.map((r) => r.left)), top = Math.min(...rects.map((r) => r.top))
     const right = Math.max(...rects.map((r) => r.right)), bottom = Math.max(...rects.map((r) => r.bottom))
-    return finish({ ...empty, quads: [rectangle(new DOMRect(left, top, right - left, bottom - top))] })
+    return finish({ ...empty, quads: [rectangle({ left, top, right, bottom })] })
   }
   if (element.getClientRects().length === 0) return finish(empty)
   const style = getComputedStyle(element)

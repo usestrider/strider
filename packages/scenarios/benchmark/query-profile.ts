@@ -12,6 +12,7 @@ import { createRequire } from "node:module"
 import * as os from "node:os"
 import * as path from "node:path"
 import { type CDPSession, chromium, type Page as PWPage } from "playwright-core"
+import type * as Adapter from "../../browser/src/internal/adapter.ts"
 import * as BrowserImpl from "../../browser/src/internal/browser.ts"
 import * as CdpAdapter from "../../browser/src/internal/cdpAdapter.ts"
 import * as Launcher from "../../browser/src/internal/chromiumLauncher.ts"
@@ -101,7 +102,7 @@ const instrument = (underlying: Transport.Transport): Transport.Transport => ({
   }))
 })
 const layer = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-  const launched = yield* Launcher.launch({ executablePath })
+  const launched = yield* Launcher.launch({ startupWindow: true, executablePath })
   transport = launched.transport
   return yield* CdpAdapter.connect(instrument(transport), { sink, ownership: "launched" })
 })).pipe(Layer.provideMerge(NodeServices.layer))
@@ -160,7 +161,7 @@ const encoded = new Function(
 const decodeEncoded = (value: string) => {
   const parsed = sync("alternative.JSON.parse", () => JSON.parse(value)) as {
     batch: number
-    value: import("../../browser/src/internal/adapter.ts").RemoteValue
+    value: Adapter.RemoteValue
   }
   assert.equal(parsed.batch, 0)
   return sync("alternative.fromRemote", () => Serialization.fromRemote(parsed.value))

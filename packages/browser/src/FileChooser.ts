@@ -8,21 +8,28 @@
  *
  * **Gotchas**
  *
- * - On Firefox the input gets a `cancel` event as the chooser opens, before any decision; the files a handler
- *   chooses still arrive after it, with `input` and `change` (`fileChooser`).
- * - On a backend without the `fileChooser` capability, such as WebKit, no chooser is reported: `next`, `stream`,
- *   `history`, and `handle` fail with `Unsupported`, and the browser cancels the chooser itself.
+ * - A picker no file input backs, such as `showOpenFilePicker()`'s, is not a chooser and is never reported. On
+ *   Chromium, in a context Strider creates, the page's call is rejected with an `AbortError`.
+ * - On Firefox and launched stock WebKit the input gets a `cancel` event as the chooser opens, before any
+ *   decision; the files a handler chooses still arrive after it, with `input` and `change` (`fileChooser`).
+ * - On a backend without the `fileChooser` capability, such as attached stock WebKit, no chooser is reported:
+ *   `next`, `stream`, `history`, and `handle` fail with `Unsupported`, and the chooser is left to the browser.
+ * - On launched stock WebKit, files given by path to an input that isn't in the document are refused
+ *   (`fileChooser.detachedInput`), and the chooser is canceled and reported as an `AutoResolution`.
+ * - On launched stock WebKit, a chooser whose input wasn't identified, one inside a closed shadow root that no
+ *   script opens with `click` or `showPicker`, is reported without its input, and files for it are refused
+ *   (`fileChooser`): the chooser is canceled and reported as an `AutoResolution`.
  *
  * @stability unstable
  * @since 0.1.0
  */
-import * as Effect from "effect/Effect"
+import type * as Effect from "effect/Effect"
 import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
 import type * as Deadline from "./Deadline.ts"
-import * as Declaration from "./Declaration.ts"
+import type * as Declaration from "./Declaration.ts"
 import * as Diagnostics from "./Diagnostics.ts"
 import type * as FileInput from "./FileInput.ts"
 import * as FileChooserImpl from "./internal/fileChooser.ts"
@@ -123,7 +130,7 @@ export interface Filter {
  *
  * **Gotchas**
  *
- * On a backend without the `fileChooser` capability, such as WebKit, it fails at once with `SubscriptionError`,
+ * On a backend without the `fileChooser` capability, such as attached stock WebKit, it fails at once with `SubscriptionError`,
  * reason `Unsupported`.
  *
  * **Example** (Checking that a picker takes several files)
@@ -159,7 +166,7 @@ export const next = <PE = never, PR = never>(
  *
  * **Gotchas**
  *
- * On a backend without the `fileChooser` capability, such as WebKit, it fails at once with `SubscriptionError`,
+ * On a backend without the `fileChooser` capability, such as attached stock WebKit, it fails at once with `SubscriptionError`,
  * reason `Unsupported`.
  *
  * **Example** (Logging every chooser a page opens)
@@ -203,7 +210,7 @@ export const stream = <PE = never, PR = never>(
  *
  * **Gotchas**
  *
- * On a backend without the `fileChooser` capability, such as WebKit, it fails with `SubscriptionError`, reason
+ * On a backend without the `fileChooser` capability, such as attached stock WebKit, it fails with `SubscriptionError`, reason
  * `Unsupported`.
  *
  * **Example** (Whether a page has opened a picker)
@@ -248,7 +255,7 @@ export const history = (
  *
  * - A handler that fails, is interrupted, or runs out of time leaves the chooser canceled, reported as an
  *   `AutoResolution`, and its failure is logged at Effect's `References.UnhandledLogLevel`.
- * - On a backend without the `fileChooser` capability, such as WebKit, it fails at once with `DeclarationError`,
+ * - On a backend without the `fileChooser` capability, such as attached stock WebKit, it fails at once with `DeclarationError`,
  *   reason `Unsupported`: no chooser would reach the handler.
  *
  * **Example** (Uploading through the page's own picker)
@@ -276,18 +283,18 @@ export const handle = <E, R>(
 /** Sets made files on a chooser's input, then lets the chooser go. */
 
 /**
- * A handler that selects `files`.
+ * A handler that selects `files`, or clears the input when `files` is empty.
  *
  * **Gotchas**
  *
  * A `Single` chooser given several files fails the handler with `InvalidInput`, so the chooser is canceled
- * rather than given the first file.
+ * rather than given the first file. Given none, it clears the input, as a `Multiple` chooser does.
  *
  * Launched local files use native paths, with `Path` needed only for relative paths, and may combine with
  * remote paths. Attached local files transfer through captured `FileSystem` and `Path` services and may combine
  * with bytes. Native paths and transferred files cannot be mixed. Transfer and reads share the handler's original
- * deadline; failures are reported and cancel the chooser. Transferred files and empty multiple selections need
- * the browser to identify the chooser input; otherwise the decision fails with `Unsupported`. See `FileInput.local`
+ * deadline; failures are reported and cancel the chooser. Transferred files and empty selections need the
+ * browser to identify the chooser input; otherwise the decision fails with `Unsupported`. See `FileInput.local`
  * for deployment caveats and the known stock WebKit native replacement limitation.
  *
  * On Chromium, a folder's files arrive once the browser has listed the folder, and the handler's decision learns
@@ -310,6 +317,19 @@ export const handle = <E, R>(
  *   const photos = [FileInput.local("./front.jpg"), FileInput.local("./back.jpg")]
  *   yield* FileChooser.handle(page, FileChooser.choose(photos))
  *   yield* page.getByRole("button", { name: "Add photos" }).click()
+ * })
+ * ```
+ *
+ * **Example** (Clearing a file input through its chooser)
+ *
+ * ```ts import.meta.vitest
+ * import { FileChooser, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const removeAvatar = Effect.fn("removeAvatar")(function*(page: Page.Page) {
+ *   // The avatar input takes one file; choosing none empties it
+ *   yield* FileChooser.handle(page, FileChooser.choose([]))
+ *   yield* page.getByRole("button", { name: "Change avatar" }).click()
  * })
  * ```
  *
