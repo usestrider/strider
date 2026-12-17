@@ -863,15 +863,14 @@ describe("CDP crash session cleanup", () => {
         const childSession = {
           ...session,
           key: "child",
-          send: (command: Protocol.Command<string, unknown, unknown>) =>
-            Effect.gen(function*() {
-              writes.push(command.method)
-              if (command.method === "Fetch.disable") {
-                yield* Deferred.succeed(disabling, undefined)
-                yield* Deferred.await(disabled)
-              }
-              return {}
-            })
+          send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+            writes.push(command.method)
+            if (command.method === "Fetch.disable") {
+              yield* Deferred.succeed(disabling, undefined)
+              yield* Deferred.await(disabled)
+            }
+            return {}
+          })
         } as unknown as ProtocolClient.Session
         const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, parent)
         const child: State.TargetEntry = {
@@ -7812,6 +7811,178 @@ it.effect("registers proxy authentication for an Other pause while an earlier wo
     yield* Deferred.succeed(firstReply, undefined)
     yield* Fiber.join(writing)
   }).pipe(Effect.scoped))
+
+describe("CDP interception write tracking", () => {
+  it.effect("sends Fetch.disable when a route is released while its Fetch.enable is still in flight", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const enabling = yield* Deferred.make<void>()
+        const enableReply = yield* Deferred.make<void>()
+        const writes: Array<string> = []
+        let enables = 0
+        const wire = {
+          ...session,
+          start: () => Effect.succeed(Effect.succeed({})),
+          send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+            if (
+              command.method === "Fetch.enable" || command.method === "Fetch.disable" ||
+              command.method === "Runtime.evaluate"
+            ) {
+              writes.push(command.method)
+            }
+            if (command.method === "Fetch.enable" && ++enables === 1) {
+              yield* Deferred.succeed(enabling, undefined)
+              yield* Deferred.await(enableReply)
+            }
+            return {}
+          })
+        } as unknown as ProtocolClient.Session
+        const { state, page, target } = yield* withPage(wire)
+        Object.assign(target, { page })
+        state.targets.set(wire, target)
+        const route = Declare.declare(state, { _tag: "Page", page: page.id }, {
+          _tag: "Intercept",
+          patterns: ["https://inflight.test/*"],
+          phases: ["request"]
+        })
+        const routeScope = yield* Scope.make()
+        const declaring = yield* route.pipe(Scope.provide(routeScope), Effect.forkChild)
+        yield* Deferred.await(enabling)
+        yield* Scope.close(routeScope, Exit.void)
+        yield* drain
+        assert.deepStrictEqual(writes, ["Fetch.enable", "Fetch.disable"])
+        yield* Deferred.succeed(enableReply, undefined)
+        yield* Fiber.join(declaring)
+        assert.deepStrictEqual(writes, ["Fetch.enable", "Fetch.disable"])
+        // Interception remains disabled after the stale Fetch.enable reply, so re-declaring re-installs it.
+        yield* route
+        assert.deepStrictEqual(writes, ["Fetch.enable", "Fetch.disable", "Fetch.enable", "Runtime.evaluate"])
+      }).pipe(Effect.scoped)
+    ))
+
+  it.effect("resets target.intercepts when the latest Fetch.disable fails so later writes re-sync", () =>
+    Effect.gen(function*() {
+      const writes: Array<string> = []
+      let failDisable = false
+      const wire = {
+        ...session,
+        start: () => Effect.succeed(Effect.succeed({})),
+        send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+          if (
+            command.method === "Fetch.enable" || command.method === "Fetch.disable" ||
+            command.method === "Runtime.evaluate"
+          ) {
+            writes.push(command.method)
+          }
+          if (command.method === "Fetch.disable" && failDisable) {
+            failDisable = false
+            return yield* Effect.fail(
+              new Protocol.ProtocolError({
+                reason: new Protocol.NoReply({ method: "Fetch.disable", timeout: Duration.zero })
+              })
+            )
+          }
+          return {}
+        })
+      } as unknown as ProtocolClient.Session
+      const { state, page, target } = yield* withPage(wire)
+      Object.assign(target, { page })
+      state.targets.set(wire, target)
+      const route = Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: ["https://failed-disable.test/*"],
+        phases: ["request"]
+      })
+
+      const first = yield* Scope.make()
+      yield* route.pipe(Scope.provide(first))
+      failDisable = true
+      yield* Scope.close(first, Exit.void)
+      assert.strictEqual(target.intercepts, "pending")
+      yield* Declare.restoreContext(state, page.context)
+      assert.notStrictEqual(target.intercepts, "pending")
+      assert.deepStrictEqual(writes, ["Fetch.enable", "Runtime.evaluate", "Fetch.disable", "Fetch.disable"])
+
+      writes.length = 0
+      const second = yield* Scope.make()
+      yield* route.pipe(Scope.provide(second))
+      failDisable = true
+      yield* Scope.close(second, Exit.void)
+      assert.strictEqual(target.intercepts, "pending")
+      yield* route
+      assert.notStrictEqual(target.intercepts, "pending")
+      assert.deepStrictEqual(writes, [
+        "Fetch.enable",
+        "Runtime.evaluate",
+        "Fetch.disable",
+        "Fetch.enable",
+        "Runtime.evaluate"
+      ])
+    }).pipe(Effect.scoped, Effect.provideService(Logger.CurrentLoggers, new Set())))
+
+  it.effect("waits for an in-flight same-key interception write to settle and retries if it fails", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const firstSent = yield* Deferred.make<void>()
+        const firstReply = yield* Deferred.make<void>()
+        const secondSent = yield* Deferred.make<void>()
+        const secondReply = yield* Deferred.make<void>()
+        let enables = 0
+        const wire = {
+          ...session,
+          start: () => Effect.succeed(Effect.succeed({})),
+          send: (command: Protocol.Command<string, unknown, unknown>) => {
+            if (command.method !== "Fetch.enable") return Effect.succeed({})
+            const attempt = ++enables
+            if (attempt === 1) {
+              return Deferred.succeed(firstSent, undefined).pipe(
+                Effect.andThen(Deferred.await(firstReply)),
+                Effect.andThen(Effect.fail(
+                  new Protocol.ProtocolError({
+                    reason: new Protocol.NoReply({ method: "Fetch.enable", timeout: Duration.zero })
+                  })
+                ))
+              )
+            }
+            if (attempt === 2) {
+              return Deferred.succeed(secondSent, undefined).pipe(
+                Effect.andThen(Deferred.await(secondReply)),
+                Effect.as({})
+              )
+            }
+            return Effect.succeed({})
+          }
+        } as unknown as ProtocolClient.Session
+        const { state, page, target } = yield* withPage(wire)
+        Object.assign(target, { page })
+        state.targets.set(wire, target)
+        const challenge = Declare.declare(state, { _tag: "Page", page: page.id }, { _tag: "Challenges" })
+
+        const first = yield* challenge.pipe(Effect.exit, Effect.forkChild)
+        yield* Deferred.await(firstSent)
+        const second = yield* challenge.pipe(Effect.forkChild)
+        yield* drain
+        assert.isUndefined(second.pollUnsafe())
+        assert.strictEqual(enables, 1)
+
+        yield* Deferred.succeed(firstReply, undefined)
+        const firstExit = yield* Fiber.join(first)
+        assert.isTrue(Exit.isFailure(firstExit))
+        yield* Deferred.await(secondSent)
+        assert.strictEqual(enables, 2)
+
+        const third = yield* challenge.pipe(Effect.forkChild)
+        yield* drain
+        assert.isUndefined(third.pollUnsafe())
+        assert.strictEqual(enables, 2)
+
+        yield* Deferred.succeed(secondReply, undefined)
+        yield* Fiber.join(second)
+        yield* Fiber.join(third)
+        assert.strictEqual(enables, 2)
+      }).pipe(Effect.scoped)
+    ))
+})
 
 it.effect("keeps Runtime.exceptionThrown stack only for error objects when CDP sends the exception value", () =>
   Effect.gen(function*() {
