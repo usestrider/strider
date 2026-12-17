@@ -5,7 +5,7 @@
  * navigation to end and names it (redacted) if the deadline passes first.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Deadline, PageNavigation } from "@usestrider/browser"
+import { Browser, Deadline, NetworkRequest, PageNavigation } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
@@ -219,11 +219,12 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
               ),
               { waitUntil: "load" }
             )
+            const slowRequest = yield* NetworkRequest.next(page, { url: "**/slow" })
             const going = yield* Effect.forkChild(
               page.goto(`${served.origin}/slow`, { waitUntil: "load" }).pipe(Effect.ignore),
               { startImmediately: true }
             )
-            yield* served.requested("/slow")
+            yield* Effect.all([served.requested("/slow"), slowRequest], { concurrency: "unbounded" })
 
             const evaluating = yield* Effect.forkChild(
               page.evaluateInMainWorld(() => (window as any).which as string),
@@ -250,11 +251,12 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
             yield* Fiber.join(going)
 
             // A 204 navigation leaves the document in place and lets waiting actions proceed once it ends
+            const noContentRequest = yield* NetworkRequest.next(page, { url: "**/no-content" })
             const noContent = yield* Effect.forkChild(
               page.goto(`${served.origin}/no-content`, { waitUntil: "load" }).pipe(Effect.ignore),
               { startImmediately: true }
             )
-            yield* served.requested("/no-content")
+            yield* Effect.all([served.requested("/no-content"), noContentRequest], { concurrency: "unbounded" })
             const after204 = yield* Effect.forkChild(
               page.evaluateInMainWorld(() => (window as any).clicked as string),
               { startImmediately: true }
@@ -276,11 +278,12 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
             const page = yield* Browser.newPage()
             yield* page.goto(served.fixture(`<button id="btn">Start</button>`), { waitUntil: "load" })
             const nextNav = yield* PageNavigation.next(page)
+            const stallRequest = yield* NetworkRequest.next(page, { url: "**/stall*" })
             const going = yield* Effect.forkChild(
               page.goto(`${served.origin}/stall?token=secret#frag`, { waitUntil: "load" }).pipe(Effect.ignore),
               { startImmediately: true }
             )
-            yield* served.requested("/stall")
+            yield* Effect.all([served.requested("/stall"), stallRequest], { concurrency: "unbounded" })
 
             const clickError = yield* page.locator("#btn").click().pipe(
               Deadline.within("300 millis"),
@@ -328,11 +331,12 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
             const childId = (yield* page.frames).children[0]!.id
             const childHandle = yield* page.frameById(childId)
             const nextChildNav = yield* PageNavigation.next(page, { frames: "all", url: "**/child-stall" })
+            const childRequest = yield* NetworkRequest.next(page, { url: "**/child-stall" })
             const childGoing = yield* Effect.forkChild(
               childHandle.goto(`${served.origin}/child-stall`).pipe(Effect.ignore),
               { startImmediately: true }
             )
-            yield* served.requested("/child-stall")
+            yield* Effect.all([served.requested("/child-stall"), childRequest], { concurrency: "unbounded" })
 
             // Main-frame evaluation and click proceed immediately while child iframe is navigating
             assert.strictEqual(yield* page.evaluateInMainWorld(() => "main-ok"), "main-ok")
