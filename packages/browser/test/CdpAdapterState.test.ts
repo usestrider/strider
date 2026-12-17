@@ -1924,17 +1924,22 @@ describe("CDP crash session cleanup", () => {
   )
 
   it.effect(
-    "skips Runtime.releaseObject in dragStarted when the iframe crashes during DOM.describeNode",
+    "releases the mouse normally after an intercepted drag source crashes during DOM.describeNode",
     () =>
       withProtocolScheduler((drain) =>
         Effect.gen(function*() {
           const describing = yield* Deferred.make<void>()
           const describeReply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
           const released: Array<string> = []
+          const parentInput: Array<string> = []
           const mainSession = {
             ...session,
             key: "main",
-            send: () => Effect.succeed({})
+            send: (command: Protocol.Command<string, { readonly type?: string }, unknown>) =>
+              Effect.sync(() => {
+                if (command.params.type !== undefined) parentInput.push(command.params.type)
+                return {}
+              })
           } as unknown as ProtocolClient.Session
           const childSession = {
             ...session,
@@ -2028,14 +2033,30 @@ describe("CDP crash session cleanup", () => {
           yield* drain
           yield* Deferred.await(describing)
 
-          const handlers = Targets.register(Kit.handlers<State.Event>())
-          handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 1 })
+          const handlers = CdpInput.register(Targets.register(Kit.handlers<State.Event>()))
+          handlers.apply("Input.dragIntercepted", { data: { items: [], dragOperationsMask: 1 } }, {
+            state,
+            target: parent,
+            received: 1
+          })
+          handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 2 })
           yield* state.buffer.flush
           yield* drain
           yield* Fiber.join(moving)
           yield* drain
 
           assert.deepStrictEqual(released, [])
+          yield* CdpInput.dispatchInput(state, page.id, [{
+            _tag: "Mouse",
+            type: "up",
+            x: 10,
+            y: 10,
+            button: "left",
+            buttons: 0,
+            clickCount: 1,
+            modifiers
+          }], { frame: page.id, origin: { x: 0, y: 0 }, path: [] })
+          assert.deepStrictEqual(parentInput, ["mouseReleased"])
         }).pipe(Effect.scoped)
       )
   )
