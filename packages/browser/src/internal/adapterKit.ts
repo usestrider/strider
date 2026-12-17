@@ -615,6 +615,25 @@ export const take = (expectations: Expectations, url: string): Expected | undefi
 }
 
 /**
+ * The navigation that replaced one the browser cancelled before announcing the replacement's start: the earliest
+ * sent of the navigable's navigate commands still waiting for their navigation to start, replied or not, when the
+ * adapter processes the cancel (`waiting`, in the order they were sent), other than the cancelled navigation's own.
+ * Navigating a frame aborts the navigation in progress there, and Firefox and stock WebKit report that abort before
+ * the new navigation starts. The caller reads `waiting` as it processes the cancel and, for a failure it resolves
+ * later, keeps that list. The replacement's later start takes the command's expectation, so it reports under the same
+ * id.
+ */
+export const replacement = (
+  waiting: Iterable<PageNavigation.Id>,
+  navigation: PageNavigation.Id
+): PageNavigation.Id | undefined => {
+  for (const id of waiting) {
+    if (id !== navigation) return id
+  }
+  return undefined
+}
+
+/**
  * A command that never started its navigation: once the events before its reply are folded (`drained`), its
  * expectation is taken back and the navigation reported started and failed, in one step of the worker. An event
  * that announced it first took the expectation, and then nothing is reported here (QUIRKS.md, Q233).
