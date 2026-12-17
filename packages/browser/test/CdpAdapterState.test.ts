@@ -1083,6 +1083,7 @@ describe("CDP crash session cleanup", () => {
         assert.deepStrictEqual(childSent, [])
 
         // 3. captured and leaveSessions drop a crashed iframe rather than sending Input.dispatchMouseEvent to it.
+        yield* state.buffer.flush
         yield* CdpInput.dispatchInput(state, page.id, [{
           _tag: "Mouse",
           type: "move",
