@@ -10645,7 +10645,7 @@ it.effect("keeps a reload whose start is folded after its null navigation reply"
     assert.isEmpty(state.cache.reloads)
   }))
 
-describe("Firefox held challenge round-trip release and credential cache prediction", () => {
+describe("Firefox held challenge handling", () => {
   const requestParams = (
     request: string,
     url: string,
@@ -10711,64 +10711,177 @@ describe("Firefox held challenge round-trip release and credential cache predict
     }
   })
 
-  it.effect("reports a 401 with only Proxy-Authenticate at headers even after the origin has authenticated", () =>
+  it.effect("reports a 401 with only Proxy-Authenticate at headers", () =>
     Effect.gen(function*() {
-      const { state, page, facts } = yield* withPage({})
+      const { state, facts } = yield* withPage({})
       const url = "http://cached.test/resource"
-      State.rememberCredentialTarget(state, page.context, State.originCredentialTarget(url))
       const handlers = Network.register(Kit.handlers<State.Event>())
       handlers.apply("network.beforeRequestSent", requestParams("R1", url), { state })
       handlers.apply("network.responseStarted", challengeResponse("R1", url, 401, "Proxy-Authenticate"), { state })
       yield* state.buffer.flush
+      assert.isUndefined(state.requests.get("R1")?.challenge)
       assert.deepStrictEqual(
-        facts.filter((fact) => fact._tag === "ResponseReceived").map((fact) => fact.response.status),
-        [
-          401
-        ]
+        facts.filter((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived").map((fact) =>
+          fact._tag === "ResponseReceived" ? fact.response.status : fact._tag
+        ),
+        ["HopHeaders", 401]
       )
     }))
 
-  it.effect("releases an uncached 401 after a browsingContext.getTree round trip when no authRequired arrives", () =>
+  it.effect("emits a 407 with only WWW-Authenticate immediately without proxyAttempts, and holds it with proxyAttempts", () =>
     Effect.gen(function*() {
-      const reply = yield* Deferred.make<unknown>()
-      const sent: Array<{ method: string; params: unknown }> = []
+      const sent: Array<string> = []
       const root = {
         key: undefined,
-        send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
-          sent.push({ method: command.method, params: command.params })
-          if (command.method === "browsingContext.getTree") return yield* Deferred.await(reply)
-          return {}
-        }),
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          sent.push(command.method)
+          return Effect.succeed({})
+        },
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { state, page, facts } = yield* withPage({}, {}, root)
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const url = "http://proxy.test/resource"
+      // Without a prior proxy attempt, a 407 carrying only WWW-Authenticate is not a challenge
+      handlers.apply("network.beforeRequestSent", requestParams("R1", url), { state })
+      handlers.apply("network.responseStarted", challengeResponse("R1", url, 407, "WWW-Authenticate"), { state })
+      yield* state.buffer.flush
+      assert.isUndefined(state.requests.get("R1")?.challenge)
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "ResponseReceived").map((fact) => fact.response.status),
+        [407]
+      )
+      // With a prior proxy attempt (Firefox's stale-407 rule), a 407 carrying WWW-Authenticate is held
+      page.context.proxyAttempts = new Set(["R2"])
+      handlers.apply("network.beforeRequestSent", requestParams("R2", url), { state })
+      handlers.apply("network.responseStarted", challengeResponse("R2", url, 407, "WWW-Authenticate"), { state })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      assert.isDefined(state.requests.get("R2")?.challenge)
+      assert.isFalse(sent.includes("browsingContext.getTree"))
+      assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
+      handlers.apply("network.responseCompleted", challengeResponse("R2", url, 407, "WWW-Authenticate"), { state })
+      yield* state.buffer.flush
+      assert.isUndefined(state.requests.get("R2")?.challenge)
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "ResponseReceived").map((fact) => fact.response.status),
+        [407, 407]
+      )
+    }))
+
+  for (const settlement of ["unblocked", "cancel", "default", "completed", "failed"] as const) {
+    it.effect(`holds a challenged 401 without probing and settles it on ${settlement}`, () =>
+      Effect.gen(function*() {
+        const sent: Array<string> = []
+        const root = {
+          key: undefined,
+          send: (command: Protocol.Command<string, unknown, unknown>) => {
+            sent.push(command.method)
+            return Effect.succeed({})
+          },
+          drainObserved: Effect.void
+        } as unknown as ProtocolClient.Session
+        const { state, facts } = yield* withPage({}, {}, root)
+        const registration = state.ids.registration()
+        state.intercepts.set(registration, {
+          registration,
+          bidi: "auth" as State.InterceptEntry["bidi"],
+          scope: { _tag: "Browser" },
+          globs: [],
+          phases: ["auth"]
+        })
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const url = "http://challenge.test/auth"
+        const base = challengeResponse("R1", url)
+        handlers.apply("network.beforeRequestSent", requestParams("R1", url), { state })
+        handlers.apply("network.responseStarted", base, { state })
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+        assert.isFalse(sent.includes("browsingContext.getTree"))
+        assert.isDefined(state.requests.get("R1")?.challenge)
+        assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
+        if (settlement === "unblocked") {
+          handlers.apply("network.authRequired", { ...base, isBlocked: false }, { state })
+        } else if (settlement === "cancel" || settlement === "default") {
+          handlers.apply("network.authRequired", { ...base, isBlocked: true, intercepts: ["auth"] }, { state })
+          yield* state.buffer.flush
+          assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+          const obligation = [...state.obligations.keys()][0]!
+          yield* Obligations.resolve(state, obligation, {
+            _tag: settlement === "cancel" ? "CancelAuth" : "DefaultAuth"
+          })
+        } else if (settlement === "completed") {
+          handlers.apply("network.responseCompleted", base, { state })
+        } else {
+          handlers.apply("network.fetchError", { ...requestParams("R1", url), errorText: "NS_BINDING_ABORTED" }, {
+            state
+          })
+        }
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+        assert.isFalse(sent.includes("browsingContext.getTree"))
+        assert.isUndefined(state.requests.get("R1")?.challenge)
+        const headersIndex = facts.findIndex((fact) => fact._tag === "HopHeaders")
+        const responseIndex = facts.findIndex((fact) => fact._tag === "ResponseReceived")
+        assert.isAtLeast(headersIndex, 0)
+        assert.isBelow(headersIndex, responseIndex)
+        const received = facts[responseIndex]
+        assert(received?._tag === "ResponseReceived")
+        assert.strictEqual(received.response.status, 401)
+        if (settlement === "completed") {
+          const finishedIndex = facts.findIndex((fact) => fact._tag === "RequestFinished")
+          assert.isAbove(finishedIndex, responseIndex)
+        } else if (settlement === "failed") {
+          const failedIndex = facts.findIndex((fact) => fact._tag === "RequestFailed")
+          assert.isAbove(failedIndex, responseIndex)
+        }
+      }))
+  }
+
+  it.effect("holds a response-phase paused 401 that no route matches without probing", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          sent.push(command.method)
+          return Effect.succeed({})
+        },
         drainObserved: Effect.void
       } as unknown as ProtocolClient.Session
       const { state, facts } = yield* withPage({}, {}, root)
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "other" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [/\/other$/],
+        phases: ["response"]
+      })
       const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://uncached.test/omit"), { state })
-      handlers.apply("network.responseStarted", challengeResponse("R1", "http://uncached.test/omit"), { state })
+      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://unmatched.test/a"), { state })
+      handlers.apply("network.responseStarted", {
+        ...challengeResponse("R1", "http://unmatched.test/a"),
+        isBlocked: true,
+        intercepts: ["other"]
+      }, { state })
       yield* state.buffer.flush
-      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived" || fact._tag === "HopHeaders"))
       yield* Effect.yieldNow
-      assert.deepStrictEqual(sent, [{ method: "browsingContext.getTree", params: { root: "C1", maxDepth: 0 } }])
-      yield* Deferred.succeed(reply, { contexts: [] })
-      yield* Effect.yieldNow
-      const received = facts.filter((fact) => fact._tag === "ResponseReceived")
-      assert.strictEqual(received.length, 1)
-      if (received[0]?._tag === "ResponseReceived") assert.strictEqual(received[0].response.status, 401)
-      const headersIndex = facts.findIndex((fact) => fact._tag === "HopHeaders")
-      const responseIndex = facts.findIndex((fact) => fact._tag === "ResponseReceived")
-      assert.isAtLeast(headersIndex, 0)
-      assert.isBelow(headersIndex, responseIndex)
+      assert.deepStrictEqual(sent, ["network.continueResponse"])
+      assert.isDefined(state.requests.get("R1")?.challenge)
+      assert.isFalse(state.requests.get("R1")?.challenge?.pendingContinue)
+      assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
     }))
 
-  it.effect("keeps a 401 held when authRequired arrives before the round-trip reply", () =>
+  it.effect("holds HopHeaders on a 401 across ProvideCredentials and retry until the authenticated responseStarted", () =>
     Effect.gen(function*() {
-      const reply = yield* Deferred.make<unknown>()
+      const sent: Array<string> = []
       const root = {
         key: undefined,
-        send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
-          if (command.method === "browsingContext.getTree") return yield* Deferred.await(reply)
-          return {}
-        }),
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          sent.push(command.method)
+          return Effect.succeed({})
+        },
         drainObserved: Effect.void
       } as unknown as ProtocolClient.Session
       const { state, facts } = yield* withPage({}, {}, root)
@@ -10781,178 +10894,45 @@ describe("Firefox held challenge round-trip release and credential cache predict
         phases: ["auth"]
       })
       const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://prompted.test/auth"), { state })
-      handlers.apply("network.responseStarted", challengeResponse("R1", "http://prompted.test/auth"), { state })
-      yield* state.buffer.flush
-      yield* Effect.yieldNow
-      handlers.apply("network.authRequired", {
-        ...challengeResponse("R1", "http://prompted.test/auth"),
-        isBlocked: true,
-        intercepts: ["auth"]
-      }, { state })
-      yield* state.buffer.flush
-      yield* Deferred.succeed(reply, { contexts: [] })
-      yield* Effect.yieldNow
-      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
-    }))
-
-  it.effect("does not release a probing 401 when its target becomes cached before the round trip replies or before probing starts", () =>
-    Effect.gen(function*() {
-      const getTreeReply = yield* Deferred.make<unknown>()
-      const continueReply = yield* Deferred.make<unknown>()
-      const sent: Array<string> = []
-      const root = {
-        key: undefined,
-        send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
-          sent.push(command.method)
-          if (command.method === "browsingContext.getTree") return yield* Deferred.await(getTreeReply)
-          if (command.method === "network.continueResponse") return yield* Deferred.await(continueReply)
-          return {}
-        }),
-        drainObserved: Effect.void
-      } as unknown as ProtocolClient.Session
-      const { state, page, facts } = yield* withPage({}, {}, root)
-      const registration = state.ids.registration()
-      state.intercepts.set(registration, {
-        registration,
-        bidi: "other" as State.InterceptEntry["bidi"],
-        scope: { _tag: "Browser" },
-        globs: [/\/other$/],
-        phases: ["response"]
-      })
-      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-      // Case 1: getTree is already in flight when another request caches the origin
-      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://race.test/a"), { state })
-      handlers.apply("network.responseStarted", challengeResponse("R1", "http://race.test/a"), { state })
-      yield* state.buffer.flush
-      yield* Effect.yieldNow
-      assert.deepStrictEqual(sent, ["browsingContext.getTree"])
-      State.rememberCredentialTarget(state, page.context, "origin:http://race.test")
-      yield* Deferred.succeed(getTreeReply, { contexts: [] })
-      yield* Effect.yieldNow
-      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
-      assert.isDefined(state.requests.get("R1")?.challenge)
-      // Case 2: paused at responseStarted (!wanted) while another request caches the origin before continueResponse replies
-      handlers.apply("network.beforeRequestSent", requestParams("R2", "http://race-paused.test/a"), { state })
-      handlers.apply("network.responseStarted", {
-        ...challengeResponse("R2", "http://race-paused.test/a"),
-        isBlocked: true,
-        intercepts: ["other"]
-      }, { state })
-      yield* state.buffer.flush
-      yield* Effect.yieldNow
-      assert.deepStrictEqual(sent, ["browsingContext.getTree", "network.continueResponse"])
-      State.rememberCredentialTarget(state, page.context, "origin:http://race-paused.test")
-      yield* Deferred.succeed(continueReply, {})
-      yield* Effect.yieldNow
-      // probeChallenge must see the cached target before sending a second browsingContext.getTree
-      assert.deepStrictEqual(sent, ["browsingContext.getTree", "network.continueResponse"])
-      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
-      assert.isDefined(state.requests.get("R2")?.challenge)
-    }))
-
-  it.effect("ignores a stale round-trip reply after a replacement responseStarted", () =>
-    Effect.gen(function*() {
-      const firstReply = yield* Deferred.make<unknown>()
-      const secondReply = yield* Deferred.make<unknown>()
-      let calls = 0
-      const root = {
-        key: undefined,
-        send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
-          if (command.method === "browsingContext.getTree") {
-            return yield* Deferred.await(++calls === 1 ? firstReply : secondReply)
-          }
-          return {}
-        }),
-        drainObserved: Effect.void
-      } as unknown as ProtocolClient.Session
-      const { state, facts } = yield* withPage({}, {}, root)
-      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://stale.test/auth"), { state })
-      handlers.apply("network.responseStarted", challengeResponse("R1", "http://stale.test/auth"), { state })
-      yield* state.buffer.flush
-      yield* Effect.yieldNow
-      // Replacement challenge on the same request supersedes the first probe
-      handlers.apply("network.responseStarted", challengeResponse("R1", "http://stale.test/auth"), { state })
-      yield* state.buffer.flush
-      yield* Effect.yieldNow
-      yield* Deferred.succeed(firstReply, { contexts: [] })
-      yield* Effect.yieldNow
-      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
-      yield* Deferred.succeed(secondReply, { contexts: [] })
-      yield* Effect.yieldNow
-      assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
-    }))
-
-  it.effect("holds a 401 without probing when the target has cached credentials from provideCredentials, user:pass, or a late retry", () =>
-    Effect.gen(function*() {
-      const sent: Array<string> = []
-      const root = {
-        key: undefined,
-        send: (command: Protocol.Command<string, unknown, unknown>) => {
-          sent.push(command.method)
-          return Effect.succeed({ contexts: [] })
-        },
-        drainObserved: Effect.void
-      } as unknown as ProtocolClient.Session
-      const { state, facts } = yield* withPage({}, {}, root)
-      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-      // 1. URL carrying user:pass records the origin
-      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://user:pass@urlcreds.test/a"), { state })
-      handlers.apply("network.responseStarted", challengeResponse("R1", "http://urlcreds.test/a"), { state })
-      yield* state.buffer.flush
-      yield* Effect.yieldNow
-      assert.isFalse(sent.includes("browsingContext.getTree"))
-      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
-      // 2. Late retry after an already-released 401 records the origin so the next 401 stays held
-      handlers.apply("network.beforeRequestSent", requestParams("R2", "http://surprise.test/a"), { state })
-      handlers.apply("network.responseStarted", challengeResponse("R2", "http://surprise.test/a"), { state })
-      yield* state.buffer.flush
-      yield* Effect.yieldNow
-      assert.strictEqual(sent.filter((method) => method === "browsingContext.getTree").length, 1)
-      assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
-      // Firefox retries R2 anyway -> remembers origin:http://surprise.test
-      handlers.apply("network.beforeRequestSent", requestParams("R2", "http://surprise.test/a"), { state })
-      yield* state.buffer.flush
-      // Next challenge to http://surprise.test stays held with no getTree probe
-      handlers.apply("network.beforeRequestSent", requestParams("R3", "http://surprise.test/b"), { state })
-      handlers.apply("network.responseStarted", challengeResponse("R3", "http://surprise.test/b"), { state })
-      yield* state.buffer.flush
-      yield* Effect.yieldNow
-      assert.strictEqual(sent.filter((method) => method === "browsingContext.getTree").length, 1)
-      assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
-    }))
-
-  it.effect("holds HopHeaders on a 401 until the credentials retry's responseStarted supplies authenticated headers", () =>
-    Effect.gen(function*() {
-      const { state, page, facts } = yield* withPage({ "browsingContext.getTree": { contexts: [] } })
-      State.rememberCredentialTarget(state, page.context, "origin:http://retry-headers.test")
-      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
       const unauth = [{ name: "x-attempt", value: { type: "string" as const, value: "1" } }]
       const auth = [
         { name: "x-attempt", value: { type: "string" as const, value: "2" } },
         { name: "authorization", value: { type: "string" as const, value: "Basic c3RyaWRlcjpzZWNyZXQ=" } }
       ]
-      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://retry-headers.test/a", 0, unauth), {
-        state
-      })
+      const url = "http://retry-headers.test/a"
+      handlers.apply("network.beforeRequestSent", requestParams("R1", url, 0, unauth), { state })
       handlers.apply(
         "network.responseStarted",
-        challengeResponse("R1", "http://retry-headers.test/a", 401, "WWW-Authenticate", unauth),
+        challengeResponse("R1", url, 401, "WWW-Authenticate", unauth),
         { state }
       )
       yield* state.buffer.flush
       assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
-      // Retry at the same redirectCount emits no HopHeaders yet and drops the held 401
-      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://retry-headers.test/a", 0, auth), {
-        state
+      handlers.apply("network.authRequired", {
+        ...challengeResponse("R1", url, 401, "WWW-Authenticate", unauth),
+        isBlocked: true,
+        intercepts: ["auth"]
+      }, { state })
+      yield* state.buffer.flush
+      const obligation = [...state.obligations.keys()][0]!
+      yield* Obligations.resolve(state, obligation, {
+        _tag: "ProvideCredentials",
+        username: "strider",
+        password: "secret"
       })
       yield* state.buffer.flush
+      assert.isDefined(state.requests.get("R1")?.challenge)
+      assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
+      // Retry at the same redirectCount emits no second RequestSent and no HopHeaders yet, and drops the held 401
+      handlers.apply("network.beforeRequestSent", requestParams("R1", url, 0, auth), { state })
+      yield* state.buffer.flush
+      assert.strictEqual(facts.filter((fact) => fact._tag === "RequestSent").length, 1)
+      assert.isUndefined(state.requests.get("R1")?.challenge)
       assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
       handlers.apply("network.responseStarted", {
-        ...requestParams("R1", "http://retry-headers.test/a", 0, auth),
+        ...requestParams("R1", url, 0, auth),
         response: {
-          url: "http://retry-headers.test/a",
+          url,
           protocol: "http/1.1",
           status: 200,
           statusText: "OK",
@@ -10966,6 +10946,7 @@ describe("Firefox held challenge round-trip release and credential cache predict
         }
       }, { state })
       yield* state.buffer.flush
+      assert.isFalse(sent.includes("browsingContext.getTree"))
       const hopHeaders = facts.filter((fact) => fact._tag === "HopHeaders")
       assert.strictEqual(hopHeaders.length, 1)
       assert(hopHeaders[0]?._tag === "HopHeaders")
@@ -10981,26 +10962,37 @@ describe("Firefox held challenge round-trip release and credential cache predict
 
   it.effect("emits a held challenge before NavigableRemoved when its page closes", () =>
     Effect.gen(function*() {
-      const { state, page, facts } = yield* withPage({ "browsingContext.getTree": { contexts: [] } })
-      State.rememberCredentialTarget(state, page.context, "origin:http://closing.test")
+      const sent: Array<string> = []
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          sent.push(command.method)
+          return Effect.succeed({})
+        },
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { state, page, facts } = yield* withPage({}, {}, root)
       const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
       handlers.apply("network.beforeRequestSent", requestParams("R1", "http://closing.test/omit"), { state })
       handlers.apply("network.responseStarted", challengeResponse("R1", "http://closing.test/omit"), { state })
       yield* state.buffer.flush
-      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+      yield* Effect.yieldNow
+      assert.isFalse(sent.includes("browsingContext.getTree"))
+      assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
       Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
       yield* state.buffer.flush
+      const headersIndex = facts.findIndex((fact) => fact._tag === "HopHeaders")
       const responseIndex = facts.findIndex((fact) => fact._tag === "ResponseReceived")
       const removedIndex = facts.findIndex((fact) => fact._tag === "NavigableRemoved")
-      assert.isAtLeast(responseIndex, 0)
+      assert.isAtLeast(headersIndex, 0)
+      assert.isBelow(headersIndex, responseIndex)
       assert.isBelow(responseIndex, removedIndex)
     }))
 
-  it.effect("continues a response-phase paused 401 with pendingContinue, clearing on error and probing on success", () =>
+  it.effect("continues a response-phase paused 401 with pendingContinue, clearing on error and staying held after reply", () =>
     Effect.gen(function*() {
       const continueSent = yield* Deferred.make<void>()
       const continueReply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
-      const getTreeReply = yield* Deferred.make<unknown>()
       const sent: Array<string> = []
       let continueCalls = 0
       const root = {
@@ -11023,7 +11015,6 @@ describe("Firefox held challenge round-trip release and credential cache predict
             yield* Deferred.succeed(continueSent, undefined)
             return yield* Deferred.await(continueReply)
           }
-          if (command.method === "browsingContext.getTree") return yield* Deferred.await(getTreeReply)
           return {}
         }),
         drainObserved: Effect.void
@@ -11039,14 +11030,11 @@ describe("Firefox held challenge round-trip release and credential cache predict
       })
       const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
       const reqHeaders = [{ name: "x-sent", value: { type: "string" as const, value: "yes" } }]
+      const base = challengeResponse("R1", "http://routed-401.test/a", 401, "WWW-Authenticate", reqHeaders)
       handlers.apply("network.beforeRequestSent", requestParams("R1", "http://routed-401.test/a", 0, reqHeaders), {
         state
       })
-      handlers.apply("network.responseStarted", {
-        ...challengeResponse("R1", "http://routed-401.test/a", 401, "WWW-Authenticate", reqHeaders),
-        isBlocked: true,
-        intercepts: ["route"]
-      }, { state })
+      handlers.apply("network.responseStarted", { ...base, isBlocked: true, intercepts: ["route"] }, { state })
       yield* state.buffer.flush
       const entry = state.requests.get("R1")!
       assert.isUndefined(entry.challenge)
@@ -11062,7 +11050,7 @@ describe("Firefox held challenge round-trip release and credential cache predict
       assert(Exit.isFailure(refused))
       assert.isUndefined(entry.challenge)
       assert.isUndefined(entry.answering)
-      // 2. Fallback Continue installs entry.challenge with pendingContinue: true and probes only after reply
+      // 2. Fallback Continue installs entry.challenge with pendingContinue: true and stays held after reply
       const resolving = yield* Obligations.resolve(state, obligation, {
         _tag: "Continue",
         overrides: Option.none()
@@ -11072,16 +11060,15 @@ describe("Firefox held challenge round-trip release and credential cache predict
       assert.isDefined(pending)
       assert.isTrue(pending.pendingContinue)
       assert.isUndefined(entry.answering)
-      assert.isFalse(sent.includes("browsingContext.getTree"))
       yield* Deferred.succeed(continueReply, {})
       assert(Exit.isSuccess(yield* Fiber.join(resolving)))
       yield* Effect.yieldNow
       assert.strictEqual(state.requests.get("R1")!.challenge, pending)
       assert.isFalse(pending.pendingContinue)
-      assert.deepStrictEqual(sent.filter((m) => m === "browsingContext.getTree"), ["browsingContext.getTree"])
-      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
-      yield* Deferred.succeed(getTreeReply, { contexts: [] })
-      yield* Effect.yieldNow
+      assert.isFalse(sent.includes("browsingContext.getTree"))
+      assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
+      handlers.apply("network.responseCompleted", base, { state })
+      yield* state.buffer.flush
       const headersIndex = facts.findIndex((fact) => fact._tag === "HopHeaders")
       const responseIndex = facts.findIndex((fact) => fact._tag === "ResponseReceived")
       assert.isAtLeast(headersIndex, 0)
@@ -11142,7 +11129,7 @@ describe("Firefox held challenge round-trip release and credential cache predict
     }))
 
   for (const variant of ["status200", "strippedHeader"] as const) {
-    it.effect(`uses entry.answering without probing when a response-phase route overrides a 401 (${variant})`, () =>
+    it.effect(`uses entry.answering without holding when a response-phase route overrides a 401 (${variant})`, () =>
       Effect.gen(function*() {
         const continueSent = yield* Deferred.make<void>()
         const continueReply = yield* Deferred.make<unknown>()
@@ -11274,7 +11261,7 @@ describe("Firefox held challenge round-trip release and credential cache predict
         }
         yield* state.buffer.flush
         if (outcome === "authRequired") {
-          assert.isTrue(entry.challenge?.authRequired)
+          assert.isDefined(entry.challenge)
           assert.isFalse(entry.challenge?.pendingContinue)
         } else {
           assert.isUndefined(entry.challenge)
@@ -11308,20 +11295,6 @@ describe("Firefox held challenge round-trip release and credential cache predict
         }
       }))
   }
-
-  it.effect("remembers the origin credential target when a hidden site icon gets authRequired", () =>
-    Effect.gen(function*() {
-      const { state, page } = yield* withPage({ "network.continueWithAuth": {} })
-      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-      state.siteIcons.set("ICON1", page.bidi)
-      handlers.apply("network.authRequired", {
-        ...challengeResponse("ICON1", "http://icon-auth.test/favicon.ico"),
-        isBlocked: true,
-        intercepts: ["auth"]
-      }, { state })
-      yield* state.buffer.flush
-      assert.isTrue(State.hasCredentialTarget(state, page.context, "origin:http://icon-auth.test"))
-    }))
 
   it.effect("emits HopHeaders immediately for a non-challenge 200 paused at the response phase, with no duplicate on continue", () =>
     Effect.gen(function*() {
@@ -11366,53 +11339,6 @@ describe("Firefox held challenge round-trip release and credential cache predict
       assert.strictEqual(facts.filter((fact) => fact._tag === "HopHeaders").length, 1)
       assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
     }))
-
-  for (const failure of ["SessionEnded", "Rejected"] as const) {
-    it.effect(
-      failure === "SessionEnded"
-        ? "does not settle a probing 401 when browsingContext.getTree fails with SessionEnded"
-        : "settles a probing 401 when browsingContext.getTree fails with Rejected",
-      () =>
-        Effect.gen(function*() {
-          const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
-          const root = {
-            key: undefined,
-            send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
-              if (command.method === "browsingContext.getTree") return yield* Deferred.await(reply)
-              return {}
-            }),
-            drainObserved: Effect.void
-          } as unknown as ProtocolClient.Session
-          const { state, facts } = yield* withPage({}, {}, root)
-          const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-          handlers.apply("network.beforeRequestSent", requestParams("R1", "http://probe-err.test/a"), { state })
-          handlers.apply("network.responseStarted", challengeResponse("R1", "http://probe-err.test/a"), { state })
-          yield* state.buffer.flush
-          yield* Effect.yieldNow
-          yield* Deferred.fail(
-            reply,
-            new Protocol.ProtocolError({
-              reason: failure === "SessionEnded"
-                ? new Protocol.SessionEnded({ why: "connectionLost" })
-                : new Protocol.Rejected({
-                  method: "browsingContext.getTree",
-                  reason: "NoSuchFrame",
-                  code: "no such frame",
-                  description: "No such browsing context"
-                })
-            })
-          )
-          yield* Effect.yieldNow
-          if (failure === "SessionEnded") {
-            assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
-            assert.isDefined(state.requests.get("R1")?.challenge)
-          } else {
-            assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
-            assert.isUndefined(state.requests.get("R1")?.challenge)
-          }
-        })
-    )
-  }
 })
 
 describe("BiDi response decisions", () => {

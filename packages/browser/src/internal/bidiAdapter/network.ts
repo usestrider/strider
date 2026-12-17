@@ -16,17 +16,13 @@ import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
 import { bytesOf, fieldsOf, headersOf, resourceType } from "./mapping.ts"
-import { continued, pause, probeChallenge, requestSnapshot, settled } from "./obligations.ts"
+import { continued, pause, requestSnapshot, settled } from "./obligations.ts"
 import {
-  challengeFor,
   type Event,
-  hasCredentialTarget,
-  type HeldChallenge,
+  isChallengeResponse,
   navigableOf,
   networkContextOf,
   placement,
-  rememberCredentialTarget,
-  rememberUrlCredentials,
   type RequestEntry,
   settleChallenge,
   type State
@@ -47,7 +43,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         return
       }
       const context = networkContextOf(state, params, request)
-      rememberUrlCredentials(state, context, data.url)
       if (
         request === undefined &&
         (state.siteIcons.has(data.request) ||
@@ -67,7 +62,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         request.finished = Deferred.makeUnsafe()
         request.terminalRedirect = false
         request.challenge = undefined
-        request.releasedChallengeTarget = undefined
         request.fromCache = false
         request.headerBytes = Sizes.noHeaders
         request.fulfilled = false
@@ -79,18 +73,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       } else if (request?.challenge !== undefined && params.redirectCount === request.redirects) {
         // Firefox retries a request whose challenge got credentials under the same id and redirect count: the same
         // hop, sent again with the credentials, so the 401 or 407 wasn't its response, as Chromium reports it
-        rememberCredentialTarget(state, context, request.challenge.target)
         request.challenge = undefined
-        request.releasedChallengeTarget = undefined
         request.headerBytes = Sizes.noHeaders
         retry = true
-      } else if (request !== undefined && params.redirectCount === request.redirects) {
-        // A retry after a 401 or 407 was already released (for example, from credentials Firefox cached outside
-        // Strider): remember its target so a wrong guess happens at most once per target.
-        if (request.releasedChallengeTarget !== undefined) {
-          rememberCredentialTarget(state, context, request.releasedChallengeTarget)
-          request.releasedChallengeTarget = undefined
-        }
       } else if (request === undefined) {
         let navigation = params.navigation === null ? undefined : state.navigations.get(params.navigation)
         if (
@@ -208,10 +193,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         at: Adapter.now()
       })
       request.challenge = undefined
-      request.releasedChallengeTarget = undefined
       const context = networkContextOf(state, params, request)
-      const found = challengeFor(context, params.request.request, params.request.url, response)
-      if (found === undefined) {
+      if (!isChallengeResponse(context, params.request.request, response)) {
         for (const fact of preFacts) state.buffer.emit(fact)
         // A response a route holds is reported once the browser accepts the route's decision, as the page gets it
         const held = params.isBlocked &&
@@ -219,10 +202,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         if (!held) state.buffer.emit({ _tag: "ResponseReceived", response })
         return
       }
-      // A challenge is the hop's response unless credentials answer it, which make Firefox send the hop again
-      // (beforeRequestSent above). When Firefox may already hold cached credentials for its target, it retries only
-      // after reading the challenge's body, so it stays held; otherwise a round trip bounds whether `authRequired`
-      // followed in the same task.
+      // A challenged 401 or 407 is the hop's response unless credentials answer it, which makes Firefox send the hop
+      // again (beforeRequestSent above). Hold it and its pre-facts until Firefox answers without credentials, retries,
+      // completes or fails the hop, or closes the page.
       if (params.isBlocked) {
         pause(
           state,
@@ -232,23 +214,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           Option.some(response),
           undefined,
           undefined,
-          undefined,
           preFacts
         )
         return
       }
-      const challenge: HeldChallenge = {
-        preFacts,
-        response,
-        target: found.target,
-        context,
-        authRequired: false,
-        pendingContinue: false
-      }
-      request.challenge = challenge
-      if (!hasCredentialTarget(state, context, found.target)) {
-        state.buffer.later(probeChallenge(state, request, challenge))
-      }
+      request.challenge = { preFacts, response, pendingContinue: false }
     })
     .on(Network.responseCompleted, (params, { state }) => {
       ;(state.contextsByBidi.get(params.userContext ?? "") ?? navigableOf(state, params.context)?.context)

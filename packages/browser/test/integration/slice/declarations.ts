@@ -2507,7 +2507,7 @@ export const declarations = (
           const page = yield* Browser.newPage({
             httpCredentials: { origin, username: "strider", password: Redacted.make("secret") }
           })
-          yield* page.goto(origin)
+          yield* page.goto(origin, { waitUntil: "load" })
           yield* page.evaluate(async () => {
             for (let i = 0; i < 10; i++) {
               const cache = await caches.open("content-" + i)
@@ -2559,7 +2559,13 @@ export const declarations = (
         it.effect(label, () =>
           Effect.gen(function*() {
             // Stock WebKit waits for a 401's body before reporting its response headers.
-            if (name === "WebKit" || (mode === "unanswered challenge" && name !== "Firefox")) {
+            // On Firefox, a challenged 401 declined without prompting (such as fetch with credentials: "omit")
+            // stays held until its body ends; see "reports a credentials-omitted fetch challenge once its body ends" below.
+            if (
+              name === "WebKit" ||
+              (mode === "unanswered challenge" && name !== "Firefox") ||
+              (mode === "credentials-omitted fetch challenge" && name === "Firefox")
+            ) {
               return
             }
             const fetchWithoutCredentials = mode === "credentials-omitted fetch challenge" ||
@@ -2615,14 +2621,35 @@ export const declarations = (
             const navigation = yield* page.goto(fetchWithoutCredentials ? new URL("/", url).href : url)
               .pipe(Effect.forkScoped)
             if (sent !== undefined) {
+              let delivered = false
+              const watched = yield* next.pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    delivered = true
+                  })
+                ),
+                Effect.forkScoped
+              )
               const retained = yield* NetworkRequest.response(page.context, yield* sent)
               yield* Expect.that(
                 page.title,
                 Condition.make("received the fetch headers", (title: string) =>
                   title === "headers")
               )
+              if (name === "Firefox") {
+                yield* Effect.yieldNow
+                assert.isFalse(delivered)
+              }
               yield* page.close()
-              yield* Effect.exit(next)
+              yield* Fiber.await(watched)
+              if (name === "Firefox") {
+                const settled = yield* retained.pipe(Deadline.within("5 seconds"))
+                assert.isTrue(Option.isSome(settled))
+                if (Option.isSome(settled)) {
+                  assert.strictEqual(settled.value.status, 401)
+                }
+                return
+              }
               const settled = yield* retained.pipe(
                 Effect.catch((error) =>
                   error instanceof NetworkRequest.RequestError &&
@@ -2659,7 +2686,7 @@ export const declarations = (
           }), timeout)
       }
 
-      it.effect("reports a credentials-omitted fetch challenge on a cached origin once its body ends", () =>
+      it.effect("reports a credentials-omitted fetch challenge once its body ends", () =>
         Effect.gen(function*() {
           if (name !== "Firefox") {
             return
@@ -2669,26 +2696,17 @@ export const declarations = (
           const server = yield* Effect.acquireRelease(
             Effect.promise(() =>
               new Promise<http.Server>((resolve, reject) => {
-                const expected = `Basic ${Buffer.from("strider:secret").toString("base64")}`
                 const server = http.createServer((request, response) => {
-                  if (request.url === "/auth") {
-                    if (request.headers.authorization === expected) {
-                      response.writeHead(200, { "content-type": "text/html" })
-                      response.end(`<link rel="icon" href="data:,"><title>signed in</title>`)
-                      return
-                    }
-                    response.writeHead(401, {
-                      "content-type": "text/html",
-                      "www-authenticate": `Basic realm="cached"`
-                    })
-                    response.end(`<title>who are you?</title>`)
+                  if (request.url === "/") {
+                    response.writeHead(200, { "content-type": "text/html" })
+                    response.end(`<link rel="icon" href="data:,"><title>ready</title>`)
                     return
                   }
                   if (request.url === "/omit") {
                     pending = response
                     response.writeHead(401, {
                       "content-type": "text/html",
-                      "www-authenticate": `Basic realm="cached"`
+                      "www-authenticate": `Basic realm="streaming"`
                     })
                     response.write("<title>unauthorized</title>" + " ".repeat(4096))
                     Deferred.doneUnsafe(headersSent, Effect.void)
@@ -2713,12 +2731,18 @@ export const declarations = (
               )
           )
           const origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`
-          const page = yield* Browser.newPage({
-            httpCredentials: { origin, username: "strider", password: Redacted.make("secret") }
-          })
-          yield* page.goto(`${origin}/auth`, { waitUntil: "load" })
-          assert.strictEqual(yield* page.title, "signed in")
+          const page = yield* Browser.newPage()
+          yield* page.goto(`${origin}/`, { waitUntil: "load" })
+          let delivered = false
           const next = yield* NetworkResponse.next(page, { url: `${origin}/omit` }).pipe(Deadline.within("5 seconds"))
+          const watched = yield* next.pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                delivered = true
+              })
+            ),
+            Effect.forkScoped
+          )
           yield* page.evaluate(() => {
             void fetch("/omit", { credentials: "omit" })
               .then((response) => {
@@ -2735,10 +2759,12 @@ export const declarations = (
             Condition.make("received the fetch headers", (title: string) =>
               title === "headers")
           )
+          yield* Effect.yieldNow
+          assert.isFalse(delivered)
           yield* Effect.sync(() =>
             pending!.end()
           )
-          const response = yield* next
+          const response = yield* Fiber.join(watched)
           assert.strictEqual(response.status, 401)
           yield* Expect.that(
             page.title,
