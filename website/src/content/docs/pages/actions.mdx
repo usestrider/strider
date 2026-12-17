@@ -449,13 +449,14 @@ Launched Firefox and stock WebKit take files only, so a folder there, local or r
 file chooser and regardless of the input, is refused as `Unsupported` naming `upload.folders` before the input
 changes. Attached browsers take files only, so a local folder there fails with `InvalidInput` before anything is read.
 
-`setInputFiles`, and file choosers when the browser identifies the input, check that a selection fits its input before
-applying it. On a launched browser that takes folders (Chromium), a local folder on an input without `webkitdirectory`
-fails with `InvalidInput`; and on any browser, a local file, bytes, or more than one entry (such as multiple local
-folders or remote paths) on an input with `webkitdirectory`, and multiple files on an input without `multiple`, fail
-with `InvalidInput` without changing the existing selection or firing `input` or `change` events. Local paths are
-checked through the captured file-system [platform service](/docs/installation#platform-services), while
-[`FileInput.remote`](/docs/api/browser/FileInput#remote) paths have their kind left to the browser.
+Once folder support has been checked, `setInputFiles`, and file choosers when the browser identifies the input, check
+that a selection fits its input before applying it. A selection that does not fit fails with `InvalidInput` without
+changing the existing selection or firing `input` or `change` events: on launched Chromium, a local folder on an input
+without `webkitdirectory` or more than one local folder on an input with `webkitdirectory`; and on any browser, a local
+file, bytes, or multiple [`FileInput.remote`](/docs/api/browser/FileInput#remote) paths on an input with
+`webkitdirectory`, and multiple files on an input without `multiple`. Local paths are checked through the captured
+file-system [platform service](/docs/installation#platform-services), while `FileInput.remote` paths have their kind
+left to the browser.
 
 An upload through a file chooser, not an input, is answered with
 [`FileChooser.handle`](/docs/events/kinds#dialogs-and-file-choosers).
