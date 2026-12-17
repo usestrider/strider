@@ -198,6 +198,7 @@ export const start = (
       readonly connection: Model.ConnectionEntry
       readonly url: string
       readonly frames: Array<NetworkConnection.Frame>
+      readonly release: () => void
       handshake: Recorded | undefined
       ambiguous: boolean
     }
@@ -228,6 +229,7 @@ export const start = (
       }
       item.frames.length = 0
       item.ambiguous = true
+      item.release()
     }
     // Attach frames only when one connection and one handshake match each other uniquely; a second matching
     // connection or handshake detaches any earlier frames so a HAR never attributes one socket's messages to another
@@ -286,19 +288,35 @@ export const start = (
       const services = yield* Effect.context<never>()
       const captured = new Map<
         Model.ConnectionEntry,
-        Queue.Dequeue<Events.Entry<NetworkConnection.Frame>, Events.Failure>
+        {
+          readonly frames: Queue.Dequeue<Events.Entry<NetworkConnection.Frame>, Events.Failure>
+          readonly release: () => void
+        }
       >()
       const connections = yield* Events.recorded(
         target.events.connection,
         (entry) =>
           entry.value.kind === "webSocket" && entry.value.observedBy === settings.webSocketFrames &&
-          (WebSocketObservations.isLost(entry.value) || settings.matches(entry.value.url)),
+          (WebSocketObservations.isLost(entry.value) || settings.matches(entry.value.url) ||
+            settings.matches(socketUrl(entry.value.url))),
         {
-          queued: (entry) =>
-            captured.set(
-              entry.value,
-              Effect.runSyncWith(services)(Events.recorded(entry.value.frames, () => true).pipe(Scope.provide(own)))
+          queued: (entry) => {
+            const frameScope = Effect.runSyncWith(services)(Scope.fork(own))
+            const frames = Effect.runSyncWith(services)(
+              Events.recorded(entry.value.frames, () => true).pipe(Scope.provide(frameScope))
             )
+            let released = false
+            const release = () => {
+              if (released) return
+              released = true
+              Effect.runSyncWith(services)(
+                Scope.close(frameScope, Exit.void).pipe(
+                  Effect.andThen(Queue.clear(frames).pipe(Effect.ignore))
+                )
+              )
+            }
+            captured.set(entry.value, { frames, release })
+          }
         }
       ).pipe(Scope.provide(own))
       const readFrames = Effect.fnUntraced(function*(
@@ -315,20 +333,29 @@ export const start = (
       yield* Effect.gen(function*() {
         while (true) {
           const connection = (yield* Queue.take(connections)).value
-          const frames = captured.get(connection)!
+          const { frames, release } = captured.get(connection)!
           captured.delete(connection)
-          if (stopped) continue
+          if (stopped) {
+            release()
+            continue
+          }
           const item: Observed = {
             connection,
             url: socketUrl(connection.url),
             frames: [],
+            release,
             handshake: undefined,
             ambiguous: false
           }
           observed.push(item)
           reconcile()
           if (!item.ambiguous) {
-            yield* readFrames(item, frames).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
+            yield* readFrames(item, frames).pipe(
+              Effect.ensuring(Effect.sync(release)),
+              Effect.ignore,
+              Operation.detached,
+              Effect.forkIn(own)
+            )
           }
         }
       }).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))

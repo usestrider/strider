@@ -26,6 +26,13 @@ it.effect("matches script connections to HTTP-filtered handshakes from their own
         webSocketFrames: "script",
         inFlightAtStop: "markIncomplete"
       }, yield* Effect.scope)
+      const { recorder: wsFiltered } = yield* Har.start(found.behind.runtime, target, {
+        content: "omit",
+        requestBodies: false,
+        matches: (url) => url === "ws://example.com/ws-only",
+        webSocketFrames: "script",
+        inFlightAtStop: "markIncomplete"
+      }, yield* Effect.scope)
       const connections: Array<Model.ConnectionEntry> = []
       for (const id of ["one", "two"]) {
         const connection: Model.ConnectionEntry = {
@@ -80,6 +87,50 @@ it.effect("matches script connections to HTTP-filtered handshakes from their own
           { hop: "one", frames: [{ _tag: "Text", text: "one" }] }
         ]
       )
+      const wsConnection: Model.ConnectionEntry = {
+        id: NetworkConnection.Id.make("ws-only"),
+        kind: "webSocket",
+        url: Url.Url.make("ws://example.com/ws-only"),
+        observedBy: "script",
+        openedAt: DateTime.nowUnsafe(),
+        page: { id: Target.NavigableId.make("ws-page") } as Model.PageEntry,
+        frames: Events.make({ _tag: "Page", id: Target.NavigableId.make("ws-page") }, () => 100),
+        closed: yield* Deferred.make<Target.CloseReason>()
+      }
+      Events.publish(target.events.connection, wsConnection)
+      yield* Effect.yieldNow
+      Events.publish(
+        target.events.request,
+        new NetworkRequest.NetworkRequest({
+          hop: NetworkRequest.HopId.make("ws-only"),
+          method: "GET",
+          url: Url.Url.make("ws://example.com/ws-only"),
+          resourceType: "webSocket",
+          headerFields: [],
+          headers: Headers.empty,
+          cause: Option.none(),
+          initiator: { _tag: "Document", navigable: Target.NavigableId.make("ws-page"), navigation: Option.none() },
+          at: 0 as NetworkRequest.NetworkRequest["at"]
+        })
+      )
+      yield* Effect.yieldNow
+      Events.publish(
+        wsConnection.frames,
+        new NetworkConnection.Frame({
+          direction: "sent",
+          payload: { _tag: "Text", text: "ws-only" },
+          at: 0 as NetworkConnection.Frame["at"]
+        })
+      )
+      yield* Effect.yieldNow
+      assert.deepStrictEqual(
+        wsFiltered.entries.map((entry) => ({
+          hop: String(entry.request.hop),
+          frames: entry.frames.map((frame) => frame.payload)
+        })),
+        [{ hop: "ws-only", frames: [{ _tag: "Text", text: "ws-only" }] }]
+      )
+      assert.strictEqual(recorder.entries.length, 2)
     })
   ))
 
@@ -233,11 +284,14 @@ it.effect("detaches script messages when a second same-URL handshake or connecti
           })
         )
 
-      // Handshakes first, then script connections
+      // Handshakes first, then script connections (with a frame already queued before connection delivery)
       Events.publish(target.events.request, request("first-a", "handshakes-first"))
       Events.publish(target.events.request, request("first-b", "handshakes-first"))
       yield* Effect.yieldNow
       const firstA = yield* open("first-a", "handshakes-first")
+      const firstASubscriber = [...firstA.frames.subscribers][0]!
+      send(firstA, "before-delivery")
+      assert.strictEqual(Queue.sizeUnsafe(firstASubscriber.queue), 1)
       const firstB = yield* open("first-b", "handshakes-first")
       yield* Effect.yieldNow
       send(firstA, "a")
@@ -287,10 +341,12 @@ it.effect("detaches script messages when a second same-URL handshake or connecti
       }
       yield* Effect.yieldNow
       for (const connection of [firstA, firstB, interA, interB, seen]) {
+        assert.strictEqual(connection.frames.subscribers.size, 0, String(connection.id))
         for (const subscriber of connection.frames.subscribers) {
           assert.strictEqual(Queue.sizeUnsafe(subscriber.queue), 0, String(connection.id))
         }
       }
+      assert.strictEqual(Queue.sizeUnsafe(firstASubscriber.queue), 0)
     })
   ))
 
