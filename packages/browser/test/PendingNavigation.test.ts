@@ -2278,7 +2278,7 @@ describe("PendingNavigation", () => {
               request.action._tag === "Point" &&
               request.action.guard
             ) {
-              assert.isString(request.action.guardId)
+              assert(typeof request.action.guardId === "string")
               armedGuardIds.push(request.action.guardId)
               if (!interruptedOnce) {
                 interruptedOnce = true
