@@ -97,8 +97,10 @@ describe("ConsolePreview.remote", () => {
       error(
         "Error: boom\n    at new F (http://x/a.js:1:2)\n    at async g (file:///a.js:3:4)\n    at Array.map (<anonymous>)" +
           "\n    at h (native)\n    at async Promise.all (index 0)\n    at eval (eval at f (http://x/a.js:1:2), <anonymous>:1:1)" +
-          "\n    at eval (eval at f (http://x/a.js:1:2), <anonymous>)\n    at eval (https://example.test/a(b).js:3:8)" +
-          "\n    at https://example.test/a(b).js:3:8\n    at <anonymous>:1:5\n    at <anonymous>\n    at native"
+          "\n    at eval (eval at f (http://x/a.js:1:2), <anonymous>)\n    at eval at f (http://x/a.js:1:2), <anonymous>" +
+          "\n    at eval (https://example.test/a(b).js:3:8)\n    at https://example.test/a(b).js:3:8" +
+          "\n    at run (wasm://wasm/3f3ee306:wasm-function[1]:0x27)\n    at wasm-function[0]:0x1a" +
+          "\n    at <anonymous>:1:5\n    at <anonymous>\n    at native"
       ),
       "Error: boom"
     )
@@ -115,7 +117,9 @@ describe("ConsolePreview.remote", () => {
         "    at item index 0",
         "    at user <anonymous>",
         "    at note :1:2",
-        "    at https://example.test/a.js:1:2)"
+        "    at https://example.test/a.js:1:2)",
+        "    at see wasm-function[1]:0x27",
+        "    at fn (detail, <anonymous>)"
       ]
     ) {
       assert.strictEqual(
@@ -126,6 +130,13 @@ describe("ConsolePreview.remote", () => {
     assert.strictEqual(
       error("Error: boom\n    at a\nb\n    at a\nb\n    at f (http://x/a.js:1:2)"),
       "Error: boom\n    at a\nb"
+    )
+    // A frame-shaped message line after a non-frame `    at ` line stays via V8's repeat
+    assert.strictEqual(
+      error(
+        "Error: boom\n    at message text\n    at load (app.js:1:2)\n    at message text\n    at load (app.js:1:2)\n    at f (http://x/a.js:1:2)"
+      ),
+      "Error: boom\n    at message text\n    at load (app.js:1:2)"
     )
     // A stack that repeats a frame, as recursion does, is still frames alone
     assert.strictEqual(error("Error: boom\n    at f (x.js:1:2)\n    at f (x.js:1:2)"), "Error: boom")
@@ -186,6 +197,38 @@ describe("ConsolePreview.remote", () => {
   it("keeps one copy of the message when Chromium shortens its repeated lines", () => {
     const message = `Error: boom\n    at message text\n${"y".repeat(25)}`
     assert.strictEqual(arrayWithError(`${message}\n    at message text\n${"y".repeat(21)}…`), `[${message}]`)
+  })
+
+  it("handles shortened nested frame prefixes, recursive stacks, and repeated message cuts", () => {
+    const message = `Error: ${"x".repeat(68)}`
+    assert.strictEqual(arrayWithError(`${message}\n    at f (a.js:1:28)\n…`), `[${message}]`)
+    assert.strictEqual(arrayWithError(`${message}\n    at f (a.js:1:28)\n    at …`), `[${message}]`)
+    assert.strictEqual(arrayWithError(`${message}\n    at f (a.js:1:28)…`), `[${message}]`)
+    assert.strictEqual(
+      arrayWithError(`${message}\n    at f (a.js:1:28)\n    at f (a.js:1:…`),
+      `[${message}]`
+    )
+    assert.strictEqual(
+      arrayWithError(`${message}\n    at f (a.js:1:28)\n    at f (a.js:1:28)\n  …`),
+      `[${message}]`
+    )
+    // Repeated message cut right at the end of the second copy, or in the first frame's indentation after it
+    const repeat23 = `Error: boom\n    at message text\n${"y".repeat(23)}`
+    assert.strictEqual(
+      arrayWithError(`${repeat23}\n    at message text\n${"y".repeat(23)}…`),
+      `[${repeat23}]`
+    )
+    const repeat22 = `Error: boom\n    at message text\n${"y".repeat(22)}`
+    assert.strictEqual(
+      arrayWithError(`${repeat22}\n    at message text\n${"y".repeat(22)}\n …`),
+      `[${repeat22}]`
+    )
+    // Multi-`    at ` message cut inside its second copy's later `    at ` line
+    const multiAt = `Error: boom\n    at aaa\n    at ${"b".repeat(30)}`
+    assert.strictEqual(
+      arrayWithError(`${multiAt}\n    at aaa\n    at ${"b".repeat(20)}…`),
+      `[${multiAt}]`
+    )
   })
 
   it("removes a frame V8 cut short in a nested description only when it has begun one", () => {
