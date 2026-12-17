@@ -137,10 +137,22 @@ export const toBeVisible: Matcher<Locator.ReadonlyLocator> = (locator) => Expect
  *
  * **Details**
  *
- * Uses the browser's intersection ratio, including clipping by ancestors. A positive ratio is required even
- * when `ratio` is zero. Opacity and overlapping elements do not affect the ratio. With `inViewport: false`,
+ * Uses the browser's intersection ratio, including clipping by ancestors. An element with `display: contents` has
+ * no box, so its ratio is that of what the browser shows of what it renders: each child with a box by its own
+ * intersection, and its text by the intersection of the element that holds it, within that element's own overflow
+ * and `clip-path`. A positive ratio is required even when `ratio` is zero. Opacity and overlapping elements do not affect the ratio. With `inViewport: false`,
  * waits for the condition's inverse, and also passes when nothing matches. Multiple matches never pass.
  * Observation belongs to this expectation and is released when it ends; it does not scroll the element.
+ *
+ * **Gotchas**
+ *
+ * Text directly in a `display: contents` element is measured through the nearest element with a box that holds it,
+ * so its ratio can be wrong in three cases. Text that overflows that element's box isn't clipped by its ancestors.
+ * That element's own overflow clip is approximate when it is rotated or skewed. With a `clip-path` on it, a hit
+ * test probes the centre of each line's remaining part after that element's native intersection and overflow clip,
+ * so `pointer-events: none` on it hides the text, and where the browser's observer doesn't clip a target by its own
+ * `clip-path` (Firefox and WebKit) or a non-rectangular clip leaves that part's centre inside or outside the shape,
+ * that remaining part counts as wholly shown or wholly hidden.
  *
  * **Example** (Waiting for half a card)
  *

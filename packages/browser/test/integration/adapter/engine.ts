@@ -4224,6 +4224,168 @@ export const engine = (backend: Backend) =>
           timeout
         )
 
+        it.effect("resolves a pointer action on display: contents by its text or its children, scrolling to them", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<span id="go" style="display:contents">hello</span>
+<div id="children" style="display:contents"><button>Buy</button></div>
+<div style="height:3000px"></div><span id="far" style="display:contents">below</span>`
+            )
+            const text = yield* send(point(0))
+            assert(text._tag === "Ready", JSON.stringify(text))
+            const children = yield* send({ ...point(0), steps: [{ _tag: "Css", selector: "#children" }] })
+            assert(children._tag === "Ready", JSON.stringify(children))
+            const far = yield* send({ ...point(0), steps: [{ _tag: "Css", selector: "#far" }] })
+            assert(far._tag === "Ready", JSON.stringify(far))
+          }), timeout)
+
+        it.effect("scrolls display: contents text using a transformed container's scroll coordinates", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div style="position:absolute;top:20px;left:20px;width:200px;height:80px;overflow:auto;transform:scale(2);transform-origin:top left">
+<div style="height:1000px"></div><span id="go" style="display:contents">hello</span><div style="height:1000px"></div></div>`
+            )
+            const response = yield* send(point(0))
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
+        it.effect("scrolls display: contents text into view in a right-to-left scroller", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div dir="rtl" style="width:200px;overflow:auto;white-space:nowrap">
+<span style="display:inline-block;width:1000px"></span><span id="go" style="display:contents">hello</span></div>
+<div style="display:flex;flex-direction:column-reverse;height:80px;overflow:auto">
+<div style="flex:none;height:1000px"></div><span id="up" style="display:contents">above</span></div>`
+            )
+            const request = { ...point(0), checks: { ...all, stable: 0, receivesPointer: false } }
+            const response = yield* send(request)
+            yield* call("() => { document.getElementById('go').parentElement.scrollLeft = -1000 }", [])
+            const reachable = yield* send(request)
+            assert(reachable._tag === "Ready", JSON.stringify(reachable))
+            assert(response._tag === "Ready", JSON.stringify(response))
+            const vertical = yield* send({ ...request, steps: [{ _tag: "Css", selector: "#up" }] })
+            assert(vertical._tag === "Ready", JSON.stringify(vertical))
+          }), timeout)
+
+        it.effect("scrolls display: contents text clipped by a container inside the viewport", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div style="position:absolute;top:20px;left:20px;width:200px;height:80px;overflow:auto">
+<div style="height:200px"></div><span id="go" style="display:contents">hello</span></div>`
+            )
+            const response = yield* send(point(0))
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
+        for (
+          const [name, html, inViewport] of [
+            [
+              "ignores overflow on a boxless ancestor",
+              "<div style=\"display:contents;overflow:hidden\"><span id=\"go\" style=\"display:contents\">hello</span></div>",
+              true
+            ],
+            [
+              "clips only the overflow axis",
+              "<div style=\"width:50px;height:20px;overflow-x:clip;overflow-y:visible\"><span id=\"go\" style=\"display:contents\"><span style=\"display:block;position:relative;top:60px;width:20px;height:20px\">text</span></span></div>",
+              true
+            ],
+            [
+              "preserves a fixed child escaping overflow",
+              "<div style=\"width:50px;height:20px;overflow:hidden\"><span id=\"go\" style=\"display:contents\"><span style=\"position:fixed;left:100px;top:100px\">hello</span></span></div>",
+              true
+            ],
+            [
+              "counts ancestor clip paths",
+              "<div style=\"clip-path:inset(100%)\"><span id=\"go\" style=\"display:contents\">hello</span></div>",
+              false
+            ]
+          ] as const
+        ) {
+          it.effect(`display: contents viewport ${name}`, () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(backend, html)
+              const response = yield* send({
+                op: "expect",
+                steps: [{ _tag: "Css", selector: "#go" }],
+                expectation: { _tag: "Viewport", ratio: 0, inViewport },
+                cap: 50
+              })
+              assert(response._tag === "Expected" && response.passed, JSON.stringify(response))
+            }), timeout)
+        }
+
+        it.effect("scrolls past an empty boxed child to display: contents text", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              "<div style=\"padding-top:3000px\"><span id=\"go\" style=\"display:contents\"><span style=\"position:absolute;top:0;left:0;width:0;height:0\"></span>hello</span></div>"
+            )
+            const response = yield* send(point(0))
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
+        it.effect("scrolls display: contents text in a rotated scroller", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              "<div style=\"position:absolute;top:20px;left:220px;width:200px;height:80px;overflow:auto;transform:rotate(90deg);transform-origin:top left\"><div style=\"height:1000px\"></div><span id=\"go\" style=\"display:contents\">hello</span><div style=\"height:1000px\"></div></div>"
+            )
+            const response = yield* send(point(0))
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
+        it.effect("measures nested slotted display: contents with wrapped text and boxed children", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              "<div id=\"host\" style=\"width:100px\">one two three four five six <b>boxed</b></div>",
+              `() => { document.getElementById('host').attachShadow({mode:'open'}).innerHTML = '<span id="go" style="display:contents"><span style="display:contents"><slot></slot></span></span>' }`
+            )
+            const response = yield* send(point(0))
+            assert(response._tag === "Ready", JSON.stringify(response))
+            const viewport = yield* send({
+              op: "expect",
+              steps: [{ _tag: "Css", selector: "#go" }],
+              expectation: { _tag: "Viewport", ratio: 1, inViewport: true },
+              cap: 50
+            })
+            assert(viewport._tag === "Expected" && viewport.passed, JSON.stringify(viewport))
+          }), timeout)
+
+        it.effect("uses kept Range and ShadowRoot methods for display: contents readiness and viewport checks", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div id="host"></div>`,
+              `() => {
+                document.getElementById('host').attachShadow({mode:'open'}).innerHTML =
+                  '<div style="clip-path:inset(0)"><span id="go" style="display:contents">hello</span></div>'
+              }`
+            )
+            yield* call(
+              `() => {
+                Range.prototype.selectNodeContents = () => { throw new Error("patched selectNodeContents") }
+                Range.prototype.getClientRects = () => { throw new Error("patched getClientRects") }
+                ShadowRoot.prototype.elementFromPoint = () => { throw new Error("patched shadow elementFromPoint") }
+                ShadowRoot.prototype.elementsFromPoint = () => { throw new Error("patched shadow elementsFromPoint") }
+              }`,
+              []
+            )
+            const ready = yield* send(point(0))
+            assert(ready._tag === "Ready", JSON.stringify(ready))
+            const viewport = yield* send({
+              op: "expect",
+              steps: [{ _tag: "Css", selector: "#go" }],
+              expectation: { _tag: "Viewport", ratio: 1, inViewport: true },
+              cap: 50
+            })
+            assert(viewport._tag === "Expected" && viewport.passed, JSON.stringify(viewport))
+          }), timeout)
+
         it.effect("does not count a hidden slot's text as visible display: contents", () =>
           Effect.gen(function*() {
             const { send } = yield* open(

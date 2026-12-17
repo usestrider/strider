@@ -1060,23 +1060,18 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }), timeout)
       }
 
-      // A display: contents element has no box of its own, but its rendered content does, so the scroll doesn't wait.
-      // Whether the page then scrolls to that content isn't this case's rule.
-      it.effect(
-        "lets a display:contents element with rendered content through the scroll's box guard",
-        () =>
-          Effect.gen(function*() {
-            const { url } = yield* fixture(() =>
-              `<!doctype html><div style="height:3000px"></div><div id="target" style="display:contents"><p>Target</p></div>`
-            )
-            yield* Effect.scoped(Effect.gen(function*() {
-              const page = yield* newPage
-              yield* page.goto(url)
-              yield* page.locator("#target").scrollIntoView().pipe(Deadline.within("1 second"))
-            }))
-          }),
-        timeout
-      )
+      it.effect("scrolls a display-contents element with a rendered child into view", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<!doctype html><div style="height:3000px"></div><div id="target" style="display:contents"><p>Target</p></div><div style="height:3000px"></div>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#target").scrollIntoView().pipe(Deadline.within("1 second"))
+            assert.isAbove(yield* page.evaluateInMainWorld(() => globalThis.scrollY), 0)
+          }))
+        }), timeout)
 
       for (
         const [layout, html] of [
