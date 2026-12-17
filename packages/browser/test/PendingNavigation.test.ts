@@ -40,7 +40,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     call: Parameters<Adapter.AdapterConnection["evaluate"]>[1]
   ) => Effect.Effect<Adapter.RemoteResult, Adapter.AdapterError> | undefined
   readonly onInput?: () => Effect.Effect<void, Adapter.AdapterError>
-  readonly frameForNode?: (node: Adapter.NodeBinding) => Option.Option<Target.NavigableId>
+  readonly contentFrame?: Adapter.AdapterConnection["contentFrame"]
 } = {}) {
   let emitFact!: (fact: Adapter.Fact) => Effect.Effect<void>
   const evaluatedDocuments: Array<Target.DocumentId> = []
@@ -63,7 +63,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
           Effect.succeed(
             Target.RealmId.make(`${document}:${world._tag === "Main" ? "main" : world.name}`)
           ),
-        contentFrame: (node) => Effect.succeed(options.frameForNode ? options.frameForNode(node) : Option.none()),
+        contentFrame: options.contentFrame ?? (() => Effect.succeedNone),
         dispatchInput: () => options.onInput ? options.onInput() : Effect.void,
         evaluate: Effect.fnUntraced(function*(realm, call) {
           const document = realm.slice(0, realm.lastIndexOf(":")) as Target.DocumentId
@@ -721,6 +721,164 @@ describe("PendingNavigation", () => {
         Effect.provide(h.layer),
         Effect.provideService(BrowserClock.CurrentClock, h.clock)
       )
+    }))
+
+  it.effect("names a navigation that starts while a new frame is waiting for its first document", () =>
+    Effect.gen(function*() {
+      const h = yield* makeHarness()
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const child = Target.NavigableId.make("child")
+        yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+        const frame = yield* page.frameById(child)
+        const fiber = yield* frame.evaluate(() => 1).pipe(Deadline.within("200 millis"), Effect.flip, Effect.forkScoped)
+        yield* TestClock.adjust("50 millis")
+        yield* h.startNavigation(child, "nav-first", "https://example.com/first")
+        yield* TestClock.adjust("200 millis")
+        const error = yield* Fiber.join(fiber)
+        assert(Deadline.isTimeout(error), String(error))
+        assert.include(error.message, "nav-first")
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
+
+  it.effect("returns a child-frame predicate failure at the navigation deadline", () =>
+    Effect.gen(function*() {
+      const child = Target.NavigableId.make("child")
+      const h = yield* makeHarness({ contentFrame: () => Effect.succeedSome(child) })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+        yield* h.startNavigation(child, "nav-child", "https://example.com/slow")
+        const locator = page.frame(page.locator("iframe")).locator("button")
+        const fiber = yield* Expect.toSatisfy(locator, () => true).pipe(
+          Deadline.within("200 millis"),
+          Effect.flip,
+          Effect.forkScoped({ startImmediately: true })
+        )
+        yield* TestClock.adjust("250 millis")
+        const atDeadline = fiber.pollUnsafe()
+        yield* TestClock.adjust("1 second")
+        const error = yield* Fiber.join(fiber)
+        assert(Expect.isExpectationFailed(error), String(error))
+        assert.include(JSON.stringify(error.history), "nav-child")
+        assert.isDefined(atDeadline, "the predicate failure spent its explanation budget waiting on the child frame")
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
+
+  it.effect("names a navigation that begins while resolving an iframe's content frame", () =>
+    Effect.gen(function*() {
+      const resolving = yield* Deferred.make<void>()
+      const h = yield* makeHarness({
+        contentFrame: () => Deferred.succeed(resolving, undefined).pipe(Effect.andThen(Effect.never))
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const fiber = yield* page.frame(page.locator("iframe")).locator("button").count.pipe(
+          Deadline.within("200 millis"),
+          Effect.flip,
+          Effect.forkScoped
+        )
+        yield* Deferred.await(resolving)
+        yield* h.startNavigation(page.id, "nav-parent", "https://example.com/next")
+        yield* TestClock.adjust("250 millis")
+        const error = yield* Fiber.join(fiber)
+        assert(Deadline.isTimeout(error), String(error))
+        assert.include(error.message, "nav-parent")
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
+
+  for (const phase of ["search", "geometry"] as const) {
+    it.effect(`handles a navigation that starts during iframe ${phase}`, () =>
+      Effect.gen(function*() {
+        const child = Target.NavigableId.make("child")
+        const childDocument = Target.DocumentId.make("child-doc")
+        const reading = yield* Deferred.make<void>()
+        const h = yield* makeHarness({
+          contentFrame: () => Effect.succeedSome(child),
+          onEvaluate: (document, _realm, call) => {
+            if (call.functionDeclaration === Engine.element) {
+              return Effect.succeed({
+                _tag: "Value",
+                value: {
+                  type: "array",
+                  value: [
+                    { type: "node", node: { document, binding: "iframe" } },
+                    { type: "string", value: "iframe-identity" }
+                  ]
+                }
+              })
+            }
+            if (call.functionDeclaration !== Engine.run) return undefined
+            const arg = call.arguments[0]
+            if (arg?._tag !== "Value" || arg.value.type !== "string") return undefined
+            const request = JSON.parse(arg.value.value) as Engine.Request
+            if (phase === "search" ? document === childDocument : request.op === "frame") {
+              return Deferred.succeed(reading, undefined).pipe(Effect.andThen(Effect.never))
+            }
+            return undefined
+          },
+          onEngine: (_document, request) =>
+            request.op === "candidates"
+              ? { _tag: "Strict", candidates: [], count: 1, visible: 1 }
+              : undefined
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+          yield* h.commitNavigation(child, "loaded", childDocument, "https://example.com/child")
+          const action: Effect.Effect<number | void, unknown> = phase === "search" ?
+            page.anyFrame.locator("button").count :
+            page.frame(page.locator("iframe")).locator("button").click({ trial: true })
+          const fiber = yield* action.pipe(
+            Deadline.within("200 millis"),
+            Effect.result,
+            Effect.forkScoped
+          )
+          yield* Deferred.await(reading)
+          yield* h.startNavigation(phase === "search" ? child : page.id, "nav-frame", "https://example.com/stall")
+          yield* TestClock.adjust("250 millis")
+          const outcome = yield* Fiber.join(fiber)
+          if (phase === "search") {
+            assert(outcome._tag === "Success", String(outcome))
+            assert.strictEqual(outcome.success, 1)
+          } else {
+            assert(outcome._tag === "Failure" && Deadline.isTimeout(outcome.failure), String(outcome))
+            assert.include(outcome.failure.message, "nav-frame")
+          }
+        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+      }))
+  }
+
+  it.effect("keeps a handler's caught navigation timeout out of a later property check's history", () =>
+    Effect.gen(function*() {
+      const h = yield* makeHarness({
+        onEngine: (_doc, request) =>
+          request.op === "visible" ? { _tag: "Visible", count: 1, visible: true } : undefined,
+        onEvaluate: (_doc, _realm, call) => call.functionDeclaration === Engine.element ? Effect.never : undefined
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const other = yield* Browser.newPage()
+        yield* h.startNavigation(other.id, "nav-handler", "https://example.com/overlay")
+        let caught = false
+        yield* page.addLocatorHandler(page.locator("#overlay"), () =>
+          Effect.gen(function*() {
+            const error = yield* other.title.pipe(Deadline.within("50 millis"), Effect.flip)
+            assert(Deadline.isTimeout(error), String(error))
+            caught = true
+            yield* h.endNavigation("nav-handler", { _tag: "NoContent", status: 204, response: Option.none() })
+          }), { times: 1, noWaitAfter: true })
+        const fiber = yield* Expect.toHaveJSProperty(page.locator("button"), "disabled", true).pipe(
+          Deadline.within("300 millis"),
+          Effect.flip,
+          Effect.forkScoped
+        )
+        yield* TestClock.adjust("350 millis")
+        const error = yield* Fiber.join(fiber)
+        assert.isTrue(caught)
+        assert(Expect.isExpectationFailed(error), String(error))
+        assert.notInclude(JSON.stringify(error.history), "nav-handler")
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
     }))
 
   it.effect("does not overwrite prior toSatisfy observations when a later check times out without a pending navigation", () =>
