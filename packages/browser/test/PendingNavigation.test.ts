@@ -1933,4 +1933,476 @@ describe("PendingNavigation", () => {
         })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
       })
   )
+
+  it.effect(
+    "disarms ancestor fill guard before releasing the input permit when a child frame starts navigating during fill guard installation",
+    () =>
+      Effect.gen(function*() {
+        const child = Target.NavigableId.make("child")
+        const childDoc1 = Target.DocumentId.make("child-doc-1")
+        const childDoc2 = Target.DocumentId.make("child-doc-2")
+        const inChildFillGuard = yield* Deferred.make<void>()
+        const mainDisarmStarted = yield* Deferred.make<void>()
+        const mainDisarmRelease = yield* Deferred.make<void>()
+        const childDisarmStarted = yield* Deferred.make<void>()
+        let mainFillGuardToken: string | undefined
+        let mainFillDisarmToken: string | undefined
+        let mainDisarmCompleted = false
+        let childFillGuardAnswered = false
+        let childFillDisarmAnswered = false
+        let mainClickSawDisarmedAncestor = false
+        const h = yield* makeHarness({
+          guardVerdicts: "__strider_guard__",
+          contentFrame: () => Effect.succeedSome(child),
+          onEvaluate: (document, _realm, call) => {
+            if (call.functionDeclaration === Engine.element) {
+              return Effect.succeed({
+                _tag: "Value",
+                value: {
+                  type: "array",
+                  value: [
+                    { type: "node", node: { document, binding: "iframe" } },
+                    { type: "string", value: "iframe-identity" }
+                  ]
+                }
+              })
+            }
+            if (call.functionDeclaration !== Engine.run) return undefined
+            const arg = call.arguments[0]
+            if (arg?._tag !== "Value" || arg.value.type !== "string") return undefined
+            const request = JSON.parse(arg.value.value) as Engine.Request
+            if (request.op === "fillWatch") return Effect.never
+            if (request.op === "fillGuard") {
+              if (document === childDoc1) {
+                assert.isFalse(request.ancestor)
+                assert.strictEqual(request.guard, mainFillGuardToken)
+                return Deferred.succeed(inChildFillGuard, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                  Effect.map((never) => {
+                    childFillGuardAnswered = true
+                    return never
+                  })
+                )
+              }
+              if (document !== childDoc2) {
+                assert.isTrue(request.ancestor)
+                assert.isString(request.guard)
+                mainFillGuardToken = request.guard
+              }
+            }
+            if (request.op === "fillDisarm") {
+              if (document === childDoc1) {
+                assert.strictEqual(request.guard, mainFillGuardToken)
+                return Deferred.succeed(childDisarmStarted, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                  Effect.map((never) => {
+                    childFillDisarmAnswered = true
+                    return never
+                  })
+                )
+              }
+              if (document !== childDoc2) {
+                mainFillDisarmToken = request.guard
+                return Deferred.succeed(mainDisarmStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(mainDisarmRelease)),
+                  Effect.andThen(Effect.sync(() => {
+                    mainDisarmCompleted = true
+                  })),
+                  Effect.as({
+                    _tag: "Value" as const,
+                    value: {
+                      type: "string" as const,
+                      value: JSON.stringify({ _tag: "FillGuard", blocked: null, unsafe: false, accepted: false })
+                    }
+                  })
+                )
+              }
+            }
+            if (
+              request.op === "act" &&
+              request.apply &&
+              request.steps[0]?._tag === "Css" &&
+              request.steps[0].selector === "#other"
+            ) {
+              mainClickSawDisarmedAncestor = mainDisarmCompleted
+            }
+            return undefined
+          },
+          onEngine: (document, request) => {
+            if (request.op === "act" && request.action._tag === "Fill") {
+              return {
+                _tag: "Ready",
+                element: "<input>",
+                scrolled: false,
+                point: null,
+                draggable: false,
+                checked: null,
+                selected: null,
+                fill: request.apply ? (document === childDoc1 ? "guarded" : "set") : null
+              }
+            }
+            if (request.op === "frameFocus") return { _tag: "FrameFocus", held: true, active: null }
+            if (request.op === "fillGuard" || request.op === "fillDisarm") {
+              return { _tag: "FillGuard", blocked: null, unsafe: false, accepted: false, held: true }
+            }
+            return request.op === "frame"
+              ? {
+                _tag: "Frame",
+                held: true,
+                scrolled: false,
+                covered: null,
+                scroll: { x: 0, y: 0 },
+                origin: { x: 0, y: 0 },
+                viewport: { left: 0, top: 0, right: 100, bottom: 100 }
+              }
+              : undefined
+          }
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+          yield* h.commitNavigation(child, "loaded", childDoc1, "https://example.com/child")
+          const childFill = yield* page.frame(page.locator("iframe")).locator("#target").fill("text").pipe(
+            Deadline.within("5 seconds"),
+            Effect.forkScoped
+          )
+          yield* Deferred.await(inChildFillGuard)
+          yield* h.startNavigation(child, "nav-fill-ancestor", "https://example.com/child-2")
+          yield* Deferred.await(mainDisarmStarted)
+          const mainClick = yield* page.locator("#other").click().pipe(
+            Deadline.within("500 millis"),
+            Effect.result,
+            Effect.forkScoped
+          )
+          yield* TestClock.adjust("50 millis")
+          assert.isFalse(mainDisarmCompleted)
+          assert.isUndefined(mainClick.pollUnsafe())
+          yield* Deferred.succeed(mainDisarmRelease, undefined)
+          yield* Deferred.await(childDisarmStarted)
+          const mainResult = yield* Fiber.join(mainClick)
+          assert(mainResult._tag === "Success", String(mainResult))
+          assert.isTrue(mainDisarmCompleted)
+          assert.isTrue(mainClickSawDisarmedAncestor)
+          assert.isDefined(mainFillGuardToken)
+          assert.strictEqual(mainFillDisarmToken, mainFillGuardToken)
+          assert.isFalse(childFillGuardAnswered)
+          assert.isFalse(childFillDisarmAnswered)
+          assert.isUndefined(childFill.pollUnsafe())
+          yield* h.commitNavigation(
+            child,
+            "nav-fill-ancestor",
+            childDoc2,
+            "https://example.com/child-2",
+            Option.some(childDoc1)
+          )
+          yield* Fiber.join(childFill)
+          assert.include(h.evaluatedDocuments, childDoc2)
+        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+      })
+  )
+
+  it.effect(
+    "releases the input permit on the cooperative path when a child frame starts navigating during the final action check",
+    () =>
+      Effect.gen(function*() {
+        const child = Target.NavigableId.make("child")
+        const childDoc1 = Target.DocumentId.make("child-doc-1")
+        const childDoc2 = Target.DocumentId.make("child-doc-2")
+        const inCooperativeApply = yield* Deferred.make<void>()
+        const sessions = new Map<string, { readonly document: Target.DocumentId; readonly apply: boolean }>()
+        let completedOnChildDoc2 = false
+        const h = yield* makeHarness({
+          guardVerdicts: "__strider_guard__",
+          contentFrame: () => Effect.succeedSome(child),
+          onEvaluate: (document, _realm, call) => {
+            if (call.functionDeclaration === Engine.element) {
+              return Effect.succeed({
+                _tag: "Value",
+                value: {
+                  type: "array",
+                  value: [
+                    { type: "node", node: { document, binding: "iframe" } },
+                    { type: "string", value: "iframe-identity" }
+                  ]
+                }
+              })
+            }
+            if (call.functionDeclaration === Engine.cooperate) {
+              const arg = call.arguments[0]
+              if (arg?._tag !== "Value" || arg.value.type !== "string") return undefined
+              const command = JSON.parse(arg.value.value) as Engine.CooperativeCommand
+              if (command.command === "start") {
+                const apply = command.request.op === "act" && command.request.apply === true
+                sessions.set(command.session, { document, apply })
+                return Effect.succeed({
+                  _tag: "Value",
+                  value: {
+                    type: "string",
+                    value: JSON.stringify({
+                      _tag: "Check",
+                      token: command.session,
+                      final: command.final || apply
+                    })
+                  }
+                })
+              }
+              if (command.command === "resume") {
+                const session = sessions.get(command.session)
+                if (session?.document === childDoc1 && session.apply) {
+                  return Deferred.succeed(inCooperativeApply, undefined).pipe(Effect.andThen(Effect.never))
+                }
+                if (session?.document === childDoc2 && session.apply) {
+                  completedOnChildDoc2 = true
+                }
+                return Effect.succeed({
+                  _tag: "Value",
+                  value: {
+                    type: "string",
+                    value: JSON.stringify({
+                      _tag: "Done",
+                      response: {
+                        _tag: "Ready",
+                        element: "<button>",
+                        scrolled: false,
+                        point: { x: 10, y: 10 },
+                        draggable: false,
+                        checked: null,
+                        fill: null,
+                        selected: null
+                      }
+                    })
+                  }
+                })
+              }
+              if (command.command === "cancel") {
+                return document === childDoc1
+                  ? Effect.never
+                  : Effect.succeed({
+                    _tag: "Value",
+                    value: { type: "string", value: JSON.stringify({ _tag: "Disposed" }) }
+                  })
+              }
+              return undefined
+            }
+            if (call.functionDeclaration === Engine.run) {
+              const arg = call.arguments[0]
+              if (arg?._tag !== "Value" || arg.value.type !== "string") return undefined
+              const request = JSON.parse(arg.value.value) as Engine.Request
+              if (request.op === "disarm" && document === childDoc1) return Effect.never
+            }
+            return undefined
+          },
+          onEngine: (_document, request) => {
+            if (request.op === "visible") return { _tag: "Visible", count: 0, visible: false }
+            if (request.op === "frame") {
+              return {
+                _tag: "Frame",
+                held: true,
+                scrolled: false,
+                covered: null,
+                scroll: { x: 0, y: 0 },
+                origin: { x: 0, y: 0 },
+                viewport: { left: 0, top: 0, right: 100, bottom: 100 }
+              }
+            }
+            return undefined
+          }
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+          yield* h.commitNavigation(child, "loaded", childDoc1, "https://example.com/child")
+          yield* page.addLocatorHandler(page.locator("#overlay"), () => Effect.void)
+          const childClick = yield* page.frame(page.locator("iframe")).locator("#target").click().pipe(
+            Deadline.within("5 seconds"),
+            Effect.forkScoped
+          )
+          yield* Deferred.await(inCooperativeApply)
+          yield* h.startNavigation(child, "nav-coop", "https://example.com/child-2")
+          const mainClick = yield* page.locator("#other").click().pipe(
+            Deadline.within("200 millis"),
+            Effect.result,
+            Effect.forkScoped
+          )
+          yield* TestClock.adjust("250 millis")
+          const mainResult = yield* Fiber.join(mainClick)
+          assert(mainResult._tag === "Success", String(mainResult))
+          assert.isUndefined(childClick.pollUnsafe())
+          yield* h.commitNavigation(
+            child,
+            "nav-coop",
+            childDoc2,
+            "https://example.com/child-2",
+            Option.some(childDoc1)
+          )
+          yield* Fiber.join(childClick)
+          assert.isTrue(completedOnChildDoc2)
+        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+      })
+  )
+
+  it.effect(
+    "disarms an interrupted guarded Point applying round with its unique guard id when a navigation ends without committing",
+    () =>
+      Effect.gen(function*() {
+        const child = Target.NavigableId.make("child")
+        const childDoc1 = Target.DocumentId.make("child-doc-1")
+        const inApplyRound = yield* Deferred.make<void>()
+        const disarmReceived = yield* Deferred.make<string>()
+        const armedGuardIds: Array<string> = []
+        const disarmedGuardIds: Array<string> = []
+        let interruptedOnce = false
+        const h = yield* makeHarness({
+          contentFrame: () => Effect.succeedSome(child),
+          onEvaluate: (document, _realm, call) => {
+            if (call.functionDeclaration === Engine.element) {
+              return Effect.succeed({
+                _tag: "Value",
+                value: {
+                  type: "array",
+                  value: [
+                    { type: "node", node: { document, binding: "iframe" } },
+                    { type: "string", value: "iframe-identity" }
+                  ]
+                }
+              })
+            }
+            if (call.functionDeclaration !== Engine.run) return undefined
+            const arg = call.arguments[0]
+            if (arg?._tag !== "Value" || arg.value.type !== "string") return undefined
+            const request = JSON.parse(arg.value.value) as Engine.Request
+            if (
+              document === childDoc1 &&
+              request.op === "act" &&
+              request.apply &&
+              request.action._tag === "Point" &&
+              request.action.guard
+            ) {
+              assert.isString(request.action.guardId)
+              armedGuardIds.push(request.action.guardId)
+              if (!interruptedOnce) {
+                interruptedOnce = true
+                return Deferred.succeed(inApplyRound, undefined).pipe(Effect.andThen(Effect.never))
+              }
+            }
+            if (document === childDoc1 && request.op === "disarm") {
+              disarmedGuardIds.push(request.guard)
+              return Deferred.succeed(disarmReceived, request.guard).pipe(
+                Effect.as({
+                  _tag: "Value" as const,
+                  value: { type: "string" as const, value: JSON.stringify({ _tag: "Guarded", blocked: null }) }
+                })
+              )
+            }
+            return undefined
+          },
+          onEngine: (_document, request) =>
+            request.op === "frame"
+              ? {
+                _tag: "Frame",
+                held: true,
+                scrolled: false,
+                covered: null,
+                scroll: { x: 0, y: 0 },
+                origin: { x: 0, y: 0 },
+                viewport: { left: 0, top: 0, right: 100, bottom: 100 }
+              }
+              : undefined
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+          yield* h.commitNavigation(child, "loaded", childDoc1, "https://example.com/child")
+          const childClick = yield* page.frame(page.locator("iframe")).locator("#target").click().pipe(
+            Deadline.within("5 seconds"),
+            Effect.forkScoped
+          )
+          yield* Deferred.await(inApplyRound)
+          assert.lengthOf(armedGuardIds, 1)
+          const firstGuardId = armedGuardIds[0]!
+          yield* h.startNavigation(child, "nav-204", "https://example.com/no-content")
+          const disarmedGuard = yield* Deferred.await(disarmReceived)
+          assert.strictEqual(disarmedGuard, firstGuardId)
+          yield* h.endNavigation("nav-204", { _tag: "NoContent", status: 204, response: Option.none() })
+          yield* Fiber.join(childClick)
+          assert.lengthOf(armedGuardIds, 2)
+          assert.notStrictEqual(armedGuardIds[1], firstGuardId)
+          assert.include(disarmedGuardIds, firstGuardId)
+          assert.include(disarmedGuardIds, armedGuardIds[1]!)
+        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+      })
+  )
+
+  it.effect(
+    "releases the input permit during dispatchEvent on a navigating child iframe and dispatches once it commits",
+    () =>
+      Effect.gen(function*() {
+        const child = Target.NavigableId.make("child")
+        const childDoc1 = Target.DocumentId.make("child-doc-1")
+        const childDoc2 = Target.DocumentId.make("child-doc-2")
+        const inChildElement = yield* Deferred.make<void>()
+        const dispatchedDocs: Array<Target.DocumentId> = []
+        const h = yield* makeHarness({
+          contentFrame: () => Effect.succeedSome(child),
+          onEvaluate: (document, _realm, call) => {
+            if (call.functionDeclaration === Engine.element) {
+              if (document === childDoc1) {
+                return Deferred.succeed(inChildElement, undefined).pipe(Effect.andThen(Effect.never))
+              }
+              if (document === childDoc2) {
+                return Effect.succeed({
+                  _tag: "Value",
+                  value: { type: "node", node: { document: childDoc2, binding: "target-2" } }
+                })
+              }
+              return Effect.succeed({
+                _tag: "Value",
+                value: {
+                  type: "array",
+                  value: [
+                    { type: "node", node: { document, binding: "iframe" } },
+                    { type: "string", value: "iframe-identity" }
+                  ]
+                }
+              })
+            }
+            if (call.functionDeclaration.includes("element.dispatchEvent")) {
+              dispatchedDocs.push(document)
+              return Effect.succeed({ _tag: "Value", value: { type: "string", value: "sent" } })
+            }
+            return undefined
+          }
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+          yield* h.commitNavigation(child, "loaded", childDoc1, "https://example.com/child")
+          const dispatch = yield* page.frame(page.locator("iframe")).locator("#target").dispatchEvent("click").pipe(
+            Deadline.within("5 seconds"),
+            Effect.forkScoped
+          )
+          yield* Deferred.await(inChildElement)
+          yield* h.startNavigation(child, "nav-dispatch", "https://example.com/child-2")
+          const mainClick = yield* page.locator("#other").click().pipe(
+            Deadline.within("200 millis"),
+            Effect.result,
+            Effect.forkScoped
+          )
+          yield* TestClock.adjust("250 millis")
+          const mainResult = yield* Fiber.join(mainClick)
+          assert(mainResult._tag === "Success", String(mainResult))
+          assert.isUndefined(dispatch.pollUnsafe())
+          assert.deepStrictEqual(dispatchedDocs, [])
+          yield* h.commitNavigation(
+            child,
+            "nav-dispatch",
+            childDoc2,
+            "https://example.com/child-2",
+            Option.some(childDoc1)
+          )
+          yield* Fiber.join(dispatch)
+          assert.deepStrictEqual(dispatchedDocs, [childDoc2])
+        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+      })
+  )
 })
