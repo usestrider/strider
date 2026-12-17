@@ -81,6 +81,11 @@ export type HopId = typeof HopId.Type
 /**
  * Schema for what kind of resource a request loads.
  *
+ * **Details**
+ *
+ * A WebSocket's handshake is a `"webSocket"` request, which its 101 response ends; its messages are the
+ * `NetworkConnection`'s. Firefox names the handshake by its `http:` URL, Chromium and WebKit by its `ws:` one.
+ *
  * @stability unstable
  * @category schemas
  * @since 0.1.0
@@ -118,7 +123,10 @@ export type ResourceType = typeof ResourceType.Type
  * - `Document`: a page or frame. `navigation` is set for a navigation request and `None` for a subresource.
  * - `Worker`: a worker's realm. `navigable` is the frame whose document started a dedicated worker, and `None`
  *   for a shared or service worker, or where the browser doesn't say.
- * - `Unattributed`: nothing the browser could name, such as a service worker's fetch with no client.
+ * - `Unattributed`: nothing the browser could name, such as a service worker's fetch with no client, or a frame
+ *   the browser doesn't name, as for a WebSocket's handshake on WebKit or in a page's own process on Chromium,
+ *   whose events reach its page without naming the frame that opened the socket (on Chromium, an out-of-process
+ *   iframe supplies its frame and a worker can supply a `Worker` initiator).
  *
  * @stability unstable
  * @category schemas
@@ -287,6 +295,33 @@ export class HeaderField extends Schema.Class<HeaderField>("@usestrider/browser/
  * It stays the request as the page made it when a route changes it; `continued` gives the
  * request the route sent.
  *
+ * `wallTime` is when the browser started this hop, by the browser's wall clock, in milliseconds since the Unix
+ * epoch, so a host busy when the request event arrives doesn't move it. Each redirect hop has its own. `at` is when
+ * Strider handled the request's event, on its monotonic clock.
+ *
+ * **Gotchas**
+ *
+ * `wallTime` is always a time a `Date` can hold: a finite number within ±8.64e15. Constructing or decoding a
+ * request with another value fails. Where the browser gives no wall time, or one outside that range,
+ * `wallTime` is the host's wall clock as Strider handled the event: a hop a route paused before the browser reported
+ * its request, Chromium's unannounced dedicated-worker script redirects, a response stock WebKit served from its
+ * memory cache, and requests in `Browser.layerTest`.
+ *
+ * **Example** (When the browser started a page's document request)
+ *
+ * ```ts import.meta.vitest
+ * import { Browser, NetworkRequest } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const startedAt = Effect.fn("startedAt")(function*() {
+ *   const page = yield* Browser.newPage()
+ *   const sent = yield* NetworkRequest.next(page, { url: "https://example.com/" })
+ *   yield* page.goto("https://example.com")
+ *   const request = yield* sent
+ *   return new Date(request.wallTime).toISOString()
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -300,6 +335,7 @@ export class NetworkRequest extends Schema.Class<NetworkRequest>("@usestrider/br
   resourceType: ResourceType,
   initiator: Initiator,
   cause: Schema.Option(Cause),
+  wallTime: Schema.Finite.check(Schema.isBetween({ minimum: -8.64e15, maximum: 8.64e15 })),
   at: MonotonicInstant.MonotonicInstant
 }) {
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
@@ -506,7 +542,11 @@ export const history = (
  *
  * **Details**
  *
- * - `None` for a shared or service worker's request, and for one the browser attributed to nothing.
+ * - `None` for a shared or service worker's request, and for one the browser attributed to no frame. Such a
+ *   request can still belong to a page: on WebKit and for same-process page or iframe sockets on Chromium, WebSocket
+ *   handshakes name no frame, while their events still reach the page that opened the socket and a HAR names that
+ *   page as the entry's `pageref` (on Chromium, an out-of-process iframe supplies its frame and a worker can supply a
+ *   worker realm).
  * - The frame is the main frame for a page's own requests, so its id is the page's.
  *
  * **Example** (Telling a frame's requests from its page's)

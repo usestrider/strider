@@ -478,7 +478,12 @@ export const make = Effect.fnUntraced(function*(options: {
   /** Adds a connection a page's browser or script reported, and publishes it to its page and context. */
   const openConnection = Effect.fnUntraced(function*(
     page: Model.PageEntry,
-    fact: { readonly connection: NetworkConnection.Id; readonly kind: NetworkConnection.Kind; readonly url: Url.Url },
+    fact: {
+      readonly connection: NetworkConnection.Id
+      readonly kind: NetworkConnection.Kind
+      readonly url: Url.Url
+      readonly handshake?: NetworkRequest.HopId | undefined
+    },
     observedBy: Model.ConnectionEntry["observedBy"],
     frame?: Target.NavigableId
   ) {
@@ -499,6 +504,7 @@ export const make = Effect.fnUntraced(function*(options: {
       openedAt: DateTime.nowUnsafe(),
       page,
       frame,
+      handshake: fact.handshake,
       observedBy,
       frames: Events.make({ _tag: "Page", id: page.id }, () => context.state.getUnsafe().settings.eventLog),
       closed: yield* Deferred.make<Target.CloseReason>()
@@ -1149,7 +1155,9 @@ export const make = Effect.fnUntraced(function*(options: {
           if (initiator._tag === "Document" && Option.isSome(initiator.navigation)) {
             navigationHops.add(fact.request.hop)
           }
-          const owner = fact.request.initiator._tag === "Unattributed" && fact.context !== undefined
+          const owner = fact.page !== undefined
+            ? ownerOfPage(pageOf(fact.page))
+            : fact.request.initiator._tag === "Unattributed" && fact.context !== undefined
             ? { page: Option.none(), context: Option.fromNullishOr(contexts.get(fact.context)) }
             : ownerOfRequest(fact.request)
           if (Option.isSome(owner.context)) {

@@ -8997,6 +8997,7 @@ describe("BiDi request body identity", () => {
         resourceType: "fetch",
         cause: Option.none(),
         initiator: { _tag: "Unattributed" },
+        wallTime: 0,
         at: 0 as Request.NetworkRequest["at"]
       })
       const reading = yield* Network.captureRequestBody(state, snapshot, 100).pipe(Effect.forkChild)
@@ -10645,6 +10646,44 @@ it.effect("keeps a reload whose start is folded after its null navigation reply"
     assert.isEmpty(state.cache.reloads)
   }))
 
+it.effect("keeps each BiDi hop's wall time in request and later pause snapshots", () =>
+  Effect.gen(function*() {
+    const { state, facts } = yield* withPage()
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    const paused: Array<number> = []
+    for (const [redirectCount, timestamp] of [[0, 1_000_500], [1, 1_001_250]] as const) {
+      const params = {
+        context: "C1",
+        navigation: null,
+        timestamp,
+        redirectCount,
+        isBlocked: false,
+        request: {
+          request: "request",
+          url: `https://example.test/${redirectCount}`,
+          method: "GET",
+          headers: [],
+          destination: "",
+          bodySize: 0
+        }
+      }
+      handlers.apply("network.beforeRequestSent", params, { state })
+      const entry = [...state.requests.values()][0]!
+      // Response and auth pauses share this snapshot builder, after their later event arrives.
+      const later = { ...params, timestamp: timestamp + 500 }
+      paused.push(
+        Obligations.requestSnapshot(later as unknown as Parameters<typeof Obligations.requestSnapshot>[0], entry)
+          .wallTime
+      )
+    }
+    yield* state.buffer.flush
+    assert.deepStrictEqual(facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request.wallTime] : []), [
+      1_000_500,
+      1_001_250
+    ])
+    assert.deepStrictEqual(paused, [1_000_500, 1_001_250])
+  }).pipe(Effect.scoped))
+
 describe("Firefox held challenge handling", () => {
   const requestParams = (
     request: string,
@@ -11338,6 +11377,84 @@ describe("Firefox held challenge handling", () => {
       yield* state.buffer.flush
       assert.strictEqual(facts.filter((fact) => fact._tag === "HopHeaders").length, 1)
       assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
+    }))
+
+  it.effect("preserves the hop's wallTime across a same-hop credentials retry and its pause snapshots", () =>
+    Effect.gen(function*() {
+      const { state, facts } = yield* withPage({
+        "network.continueWithAuth": {},
+        "network.continueRequest": {},
+        "network.continueResponse": {}
+      })
+      for (const [bidi, phases] of [["auth", ["auth"]], ["req", ["request"]], ["res", ["response"]]] as const) {
+        const registration = state.ids.registration()
+        state.intercepts.set(registration, {
+          registration,
+          bidi: bidi as State.InterceptEntry["bidi"],
+          scope: { _tag: "Browser" },
+          globs: [],
+          phases: [...phases]
+        })
+      }
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const url = "http://retry-walltime.test/resource"
+      const initial = { ...requestParams("R1", url), timestamp: 1_000_500 }
+      handlers.apply("network.beforeRequestSent", initial, { state })
+      handlers.apply("network.responseStarted", { ...challengeResponse("R1", url), timestamp: 1_000_700 }, { state })
+      handlers.apply("network.authRequired", {
+        ...challengeResponse("R1", url),
+        timestamp: 1_000_750,
+        isBlocked: true,
+        intercepts: ["auth"]
+      }, { state })
+      yield* state.buffer.flush
+      const authObligation = [...state.obligations.keys()][0]!
+      yield* Obligations.resolve(state, authObligation, {
+        _tag: "ProvideCredentials",
+        username: "strider",
+        password: "secret"
+      })
+      yield* state.buffer.flush
+      // Same-hop credentials retry arrives with a later BiDi timestamp
+      const retry = {
+        ...requestParams("R1", url, 0, [
+          { name: "authorization", value: { type: "string" as const, value: "Basic c3RyaWRlcjpzZWNyZXQ=" } }
+        ]),
+        timestamp: 1_001_250,
+        isBlocked: true,
+        intercepts: ["req"]
+      }
+      handlers.apply("network.beforeRequestSent", retry, { state })
+      yield* state.buffer.flush
+      assert.strictEqual(state.requests.get("R1")?.wallTime, 1_000_500)
+      const requestObligation = [...state.obligations.keys()][0]!
+      yield* Obligations.resolve(state, requestObligation, { _tag: "Continue", overrides: Option.none() })
+      handlers.apply("network.responseStarted", {
+        ...retry,
+        timestamp: 1_001_500,
+        isBlocked: true,
+        intercepts: ["res"],
+        response: {
+          url,
+          protocol: "http/1.1",
+          status: 200,
+          statusText: "OK",
+          fromCache: false,
+          headers: [],
+          mimeType: "text/plain",
+          bytesReceived: 0,
+          headersSize: 0,
+          bodySize: 0,
+          content: { size: 0 }
+        }
+      }, { state })
+      yield* state.buffer.flush
+      const sentWallTimes = facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request.wallTime] : [])
+      const pausedWallTimes = facts.flatMap((fact) =>
+        fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" ? [fact.subject.request.wallTime] : []
+      )
+      assert.deepStrictEqual(sentWallTimes, [1_000_500])
+      assert.deepStrictEqual(pausedWallTimes, [1_000_500, 1_000_500, 1_000_500])
     }))
 })
 

@@ -5978,6 +5978,7 @@ describe("CDP request body identity", () => {
         resourceType: "fetch",
         cause: Option.none(),
         initiator: { _tag: "Unattributed" },
+        wallTime: 0,
         at: 0 as Request.NetworkRequest["at"]
       })
       const reading = yield* Network.captureRequestBody(state, snapshot, 100).pipe(Effect.forkChild)
@@ -6018,6 +6019,7 @@ describe("CDP request body fallback completeness", () => {
         resourceType: "fetch",
         cause: Option.none(),
         initiator: { _tag: "Unattributed" },
+        wallTime: 0,
         at: 0 as Request.NetworkRequest["at"]
       })
       assert.deepStrictEqual(yield* Network.captureRequestBody(state, snapshot, 100), {
@@ -6063,6 +6065,75 @@ describe("CDP request timing opt-in dispatch", () => {
       }).pipe(Effect.scoped))
   }
 })
+
+it.effect("dates each hop by its own request event's wall time", () =>
+  Effect.gen(function*() {
+    const { state, target, facts } = yield* withPage(session, false)
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    const event = { state, target, received: 0 }
+    handlers.apply("Network.requestWillBeSent", { ...sent(`${origin}/redirect`), wallTime: 1000.5 }, event)
+    handlers.apply(
+      "Network.requestWillBeSent",
+      { ...sent(`${origin}/landed`, { location: "/landed" }), wallTime: 1001.25 },
+      event
+    )
+    yield* state.buffer.flush
+    assert.deepStrictEqual(
+      facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request.wallTime] : []),
+      [1_000_500, 1_001_250]
+    )
+  }).pipe(Effect.scoped))
+
+it.effect("dates unannounced dedicated-worker script redirects from the host clock", () =>
+  Effect.gen(function*() {
+    const { state, target, facts } = yield* withPage(session, false)
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    const event = { state, target, received: 0 }
+    const startUrl = `${origin}/worker.js`
+    const landedUrl = `${origin}/worker-final.js`
+    handlers.apply("Network.requestWillBeSent", {
+      ...sent(startUrl),
+      type: "Script",
+      loaderId: "",
+      documentURL: startUrl,
+      wallTime: 1000.5
+    }, event)
+    handlers.apply("Network.responseReceivedExtraInfo", {
+      requestId: "R1",
+      statusCode: 302,
+      headers: { location: "/worker-final.js" },
+      headersText: "HTTP/1.1 302 Found\r\nlocation: /worker-final.js\r\n\r\n"
+    }, event)
+    const before = Date.now()
+    handlers.apply("Network.responseReceived", {
+      requestId: "R1",
+      loaderId: "",
+      timestamp: 11,
+      type: "Script",
+      hasExtraInfo: false,
+      response: {
+        url: landedUrl,
+        status: 200,
+        statusText: "OK",
+        headers: {},
+        mimeType: "text/javascript",
+        charset: "",
+        connectionReused: false,
+        connectionId: 0,
+        encodedDataLength: 0,
+        securityState: "unknown"
+      }
+    }, event)
+    const after = Date.now()
+    yield* state.buffer.flush
+    const requests = facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request] : [])
+    assert.strictEqual(requests.length, 2)
+    assert.strictEqual(requests[0]!.wallTime, 1_000_500)
+    assert.strictEqual(requests[1]!.url, landedUrl)
+    assert.isAtLeast(requests[1]!.wallTime, before)
+    assert.isAtMost(requests[1]!.wallTime, after)
+    assert.strictEqual(state.requests.get(State.requestKey(target, "R1"))?.wallTime, requests[1]!.wallTime)
+  }).pipe(Effect.scoped))
 
 it.effect("bounds active native baselines and clears them when their frame closes", () =>
   Effect.gen(function*() {
@@ -7165,6 +7236,118 @@ it.effect("registers proxy authentication for an Other pause while an earlier wo
     yield* Deferred.succeed(firstReply, undefined)
     yield* Fiber.join(writing)
   }).pipe(Effect.scoped))
+
+describe("WebSocket handshake lifetime", () => {
+  it.effect("releases only the terminated worker's pending WebSocket handshakes", () =>
+    Effect.gen(function*() {
+      const { state, page, target } = yield* withPage()
+      const worker: State.TargetEntry = {
+        ...target,
+        page,
+        kind: "worker",
+        targetId: "worker",
+        attachedBy: target,
+        session: { ...session, key: "worker" as Protocol.SessionKey }
+      }
+      state.targets.set(worker.session, worker)
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      for (const owner of [target, worker]) {
+        handlers.apply("Network.webSocketCreated", {
+          requestId: owner.targetId,
+          url: `ws://localhost/${owner.targetId}`
+        }, { state, target: owner, received: 0 })
+      }
+      Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+      assert.deepStrictEqual([...state.webSocketUrls.keys()], [State.requestKey(target, target.targetId)])
+    }).pipe(Effect.scoped))
+
+  it.effect("retains every pending socket URL until its handshake is sent", () =>
+    Effect.gen(function*() {
+      const { state, target, facts } = yield* withPage()
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      for (let i = 0; i < 501; i++) {
+        handlers.apply("Network.webSocketCreated", { requestId: `socket-${i}`, url: `ws://localhost/${i}` }, {
+          state,
+          target,
+          received: 0
+        })
+      }
+      handlers.apply("Network.webSocketWillSendHandshakeRequest", {
+        requestId: "socket-0",
+        timestamp: 1,
+        wallTime: 1,
+        request: { headers: {} }
+      }, { state, target, received: 0 })
+      yield* state.buffer.flush
+      const sent = facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request.url] : [])
+      assert.deepStrictEqual(sent, ["ws://localhost/0"])
+    }).pipe(Effect.scoped))
+
+  for (const first of ["Network.webSocketFrameError", "Network.webSocketClosed"]) {
+    it.effect(`ends a handshake once after ${first}`, () =>
+      Effect.gen(function*() {
+        const { state, target, facts } = yield* withPage()
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const event = { state, target, received: 0 }
+        handlers.apply("Network.webSocketCreated", { requestId: "socket", url: "ws://localhost/ws" }, event)
+        handlers.apply("Network.webSocketWillSendHandshakeRequest", {
+          requestId: "socket",
+          timestamp: 1,
+          wallTime: 1,
+          request: { headers: {} }
+        }, event)
+        handlers.apply(first, { requestId: "socket", timestamp: 2, errorMessage: "refused" }, event)
+        handlers.apply("Network.webSocketClosed", { requestId: "socket", timestamp: 3 }, event)
+        handlers.apply("Network.webSocketHandshakeResponseReceived", {
+          requestId: "socket",
+          timestamp: 4,
+          response: { status: 101, statusText: "Switching Protocols", headers: {} }
+        }, event)
+        yield* state.buffer.flush
+        assert.deepStrictEqual(
+          facts.filter((fact) => ["RequestFailed", "RequestFinished", "ResponseReceived"].includes(fact._tag)).map((
+            fact
+          ) => fact._tag),
+          ["RequestFailed"]
+        )
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("dates WebSocket handshakes from params.wallTime and falls back to the host clock when invalid", () =>
+    Effect.gen(function*() {
+      const { state, target, facts } = yield* withPage()
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target, received: 0 }
+      const before = Date.now()
+      const cases = [
+        ["valid", 1000.5],
+        ["nan", Number.NaN],
+        ["inf", Number.POSITIVE_INFINITY],
+        ["out-of-range", 8.64e12 + 1]
+      ] as const
+      for (const [id, wallTime] of cases) {
+        handlers.apply("Network.webSocketCreated", { requestId: id, url: `ws://localhost/${id}` }, event)
+        handlers.apply("Network.webSocketWillSendHandshakeRequest", {
+          requestId: id,
+          timestamp: 1,
+          wallTime,
+          request: { headers: {} }
+        }, event)
+      }
+      const after = Date.now()
+      yield* state.buffer.flush
+      const requests = facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request] : [])
+      assert.strictEqual(requests.length, cases.length)
+      assert.strictEqual(requests[0]!.wallTime, 1_000_500)
+      assert.strictEqual(state.requests.get(State.requestKey(target, "valid"))?.wallTime, 1_000_500)
+      for (let i = 1; i < cases.length; i++) {
+        const [id] = cases[i]!
+        assert.isAtLeast(requests[i]!.wallTime, before, id)
+        assert.isAtMost(requests[i]!.wallTime, after, id)
+        assert.strictEqual(state.requests.get(State.requestKey(target, id))?.wallTime, requests[i]!.wallTime, id)
+      }
+    }).pipe(Effect.scoped))
+})
 
 it.effect("keeps Runtime.exceptionThrown stack only for error objects when CDP sends the exception value", () =>
   Effect.gen(function*() {

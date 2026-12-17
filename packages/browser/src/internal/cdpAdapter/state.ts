@@ -368,6 +368,8 @@ export interface RequestEntry {
   readonly requestId: string
   redirects: number
   hop: NetworkRequest.HopId
+  /** When the browser started the current hop, by its wall clock, in milliseconds since the epoch. */
+  wallTime: number
   url: string
   readonly frame: FrameEntry | undefined
   readonly navigation: NavigationEntry | undefined
@@ -607,6 +609,16 @@ export interface State extends Kit.Ending {
   /** ExtraInfo that came before its request, by request key; a few hundred at most. */
   readonly earlyHeaders: Map<string, Array<ExtraInfo>>
   /**
+   * The URLs of WebSockets created whose handshake hasn't been sent, by request key: `webSocketCreated` names it,
+   * the handshake's request event doesn't. With each, the request id its handshake will have, which the socket's
+   * connection names when it opens. Each stays until its handshake is sent, its socket closes or fails, or its
+   * target ends.
+   */
+  readonly webSocketUrls: Map<
+    string,
+    { readonly url: string; readonly request: NetworkRequest.Id; readonly target: TargetEntry }
+  >
+  /**
    * Requests the model doesn't report, by request key, until they end: those the browser answers itself (`data:`,
    * `blob:`) and its own asks for a site's icon (`Urls.siteIcon`). Their ExtraInfo, redirects and pauses are dropped
    * too. Each has the keys of the Fetch pauses continued for it, by `Fetch` id, which an authentication challenge for
@@ -736,6 +748,7 @@ export const make = (options: {
     bodyStreams: new Set(),
     credentialsAttempted: new Map(),
     earlyHeaders: new Map(),
+    webSocketUrls: new Map(),
     unreported: new Map(),
     undecidedPauses: new Map(),
     routeFailed: new Set(),

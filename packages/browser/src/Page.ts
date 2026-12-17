@@ -404,7 +404,8 @@ export type ScreenshotOptions = ScreenshotFormat & {
  * `animations: "disabled"` gives a capture that doesn't depend on when it was taken.
  *
  * Each locator in `mask` hides every element it matches, in its own frame, behind a box of `maskColor` over the
- * element's border box, in every area a capture takes: the viewport, the full page, or an element, except in a
+ * element's border box (or for an element with `display: contents`, over the bounds of what it renders), in every area
+ * a capture takes: the viewport, the full page, or an element, except in a
  * frame from another site on Chromium (see Gotchas). A locator that
  * matches nothing hides nothing and isn't an error. A `maskColor` that isn't a CSS color fails the capture with
  * `InvalidInput` before any box is drawn.
@@ -1478,6 +1479,14 @@ export interface Page extends ReadonlyPage {
    *
    * A URL that isn't absolute, such as `"/cart"`, resolves against the context's `baseURL`, as a link in a page at
    * the base would. Without a base it fails with `InvalidInput`.
+   *
+   * **Gotchas**
+   *
+   * On Chromium, a page in any context but the browser's default one can't open the browser's own pages
+   * `chrome://apps`, `chrome://extensions`, `chrome://help`, `chrome://history`, `chrome://password-manager`, and
+   * `chrome://settings`, however the URL is spelled (`chrome:settings`, `CHROME://SETTINGS`,
+   * `view-source:chrome://settings`): Chromium exits opening them there, so `goto` fails with `Unsupported` before
+   * anything is sent. A page in the default context opens them.
    *
    * **Example** (Opening the cart once it has loaded)
    *

@@ -116,8 +116,8 @@ export interface Options {
    * `{ implementation: "script" }` as a page script reports them, on every backend, Firefox included. The script
    * watches the recording's target for as long as it records, as `observeWebSockets` does, with the same options,
    * defaults and limits, which its Gotchas list (`WebSocketObservation`): a context's recording on WebKit, or on an
-   * attached Chromium, needs `timing: "bestEffort"`. Chromium's and WebKit's recordings have no entry for a
-   * WebSocket's handshake yet, so the script's frames are recorded only on Firefox for now.
+   * attached Chromium, needs `timing: "bestEffort"`. Either way, the frames go on the entry of the socket's
+   * handshake, a request answered 101.
    *
    * @default false
    */
@@ -211,8 +211,10 @@ export interface Recording extends Declaration.Registration {
  *   `content` is `"omit"`, the response body, read as the hop finishes.
  * - Its `pages` have one page for each page of the target that loads a document while it records, even one the
  *   browser sends no request for, such as a `data:` URL, and whatever `url` filters out. A frame's request names its
- *   frame as its page. A page's `startedDateTime` is its first load or request. With `detail: "minimal"`,
- *   `pages` is empty.
+ *   frame as its page, and a request whose frame is unknown names its page where the browser ties it to one (such as
+ *   a Chromium or WebKit WebSocket handshake). An entry's `startedDateTime`, and a page's when it starts with a
+ *   request, comes from `NetworkRequest`'s `wallTime`; a page starting with a load uses wall time anchored as the
+ *   recording starts. With `detail: "minimal"`, `pages` is empty.
  * - Timings come from Strider's clock, so they mean the same on every backend: `send` is 0, `wait` runs from the
  *   request to its response, `receive` from the response to the end, and `blocked`, `dns`, `connect`, and `ssl`
  *   are -1.
@@ -269,8 +271,14 @@ export interface Recording extends Declaration.Registration {
  *   the page's `WebSocket` constructor while the recording runs: it sees only sockets opened after the recording
  *   starts, through that constructor, reports messages rather than wire frames, and leaves out a message over 1 MiB.
  *   `observeWebSockets`' Gotchas (`WebSocketObservation`) give the rest. Its entries carry `_observedBy: "script"`.
- *   It takes `observeWebSockets`' `workers` and `timing` too. Chromium's and WebKit's recordings have no entry for a
- *   WebSocket's handshake yet, so the script's frames, which attach to one, are recorded only on Firefox for now.
+ *   It takes `observeWebSockets`' `workers` and `timing` too. When a page opens more than one same-URL socket whose
+ *   handshakes can't be told apart by frame (such as in different frames on Chromium or WebKit), script observation
+ *   keeps the handshake entries with no messages; `webSocketFrames: true` stays exact.
+ * - A page script reports a socket's messages to Strider after the page has them, so an export right after the page
+ *   sees its socket close can miss the last ones, as on WebKit: wait for the script's `NetworkConnection` to close
+ *   first.
+ * - A WebSocket's handshake entry is named by the socket's `ws:` URL on Chromium and WebKit, and by its `http:` URL
+ *   on Firefox, as each browser reports it.
  * - Each recording takes one source's frames, so a socket that both the browser and a page script report, as on
  *   Chromium while `observeWebSockets` is in place, is recorded once: by the browser's report with `true`, and by
  *   the script's with `{ implementation: "script" }`.
