@@ -132,17 +132,12 @@ const overrideSize = (state: State, target: TargetEntry, override: Adapter.Overr
     ? target.windowSize
     : { width: override.width, height: override.height }
 
-const viewport = (
+const applyViewport = (
   state: State,
   target: TargetEntry,
   effective: ReadonlyMap<Adapter.Override["_tag"], Adapter.Override>
-) => {
-  // Chromium refuses the device-metrics commands on any target that isn't top-level: an out-of-process iframe takes
-  // its size from its frame in the parent page.
-  // Measuring needs a running renderer too, and an iframe waiting for the debugger has none until its setup ends.
-  if (target.kind !== "page") return Effect.void
-  const lock = target.viewportLock ??= Semaphore.makeUnsafe(1)
-  return lock.withPermits(1)(Effect.suspend(() => {
+) =>
+  Effect.suspend(() => {
     const override = (target.page === undefined ? effective : state.registry.overrides(placement(target.page))).get(
       "Viewport"
     )
@@ -189,7 +184,19 @@ const viewport = (
       )
       target.viewport = undefined
     }).pipe(Effect.scoped)
-  }))
+  })
+
+const viewport = (
+  state: State,
+  target: TargetEntry,
+  effective: ReadonlyMap<Adapter.Override["_tag"], Adapter.Override>
+) => {
+  // Chromium refuses the device-metrics commands on any target that isn't top-level: an out-of-process iframe takes
+  // its size from its frame in the parent page.
+  // Measuring needs a running renderer too, and an iframe waiting for the debugger has none until its setup ends.
+  if (target.kind !== "page") return Effect.void
+  const lock = target.viewportLock ??= Semaphore.makeUnsafe(1)
+  return lock.withPermits(1)(applyViewport(state, target, effective))
 }
 
 /** A time zone as written, which the declaration checked, in the form Chromium takes. */
@@ -765,10 +772,11 @@ const popupBaseline = Effect.fnUntraced(function*(
 const popupWindowFrame = 34
 
 /**
- * The size a popup's opener asked `window.open` for, confirmed by the popup's window: the oldest of the opener's
- * requests whose width is the window's and whose height is the window's less its frame. Requests before it opened
- * no popup, as a call the browser blocked, or one this popup's window doesn't fit, and are dropped. A popup whose
- * window fits none, as one the browser clamped to the screen, or whose window can't be read, has none.
+ * The size a popup's opener asked `window.open` for, confirmed by the popup's window: in a window other than its
+ * opener's, the oldest of the opener's requests whose width is the window's and whose height is the window's less
+ * its frame. Requests before it opened no popup, as a call the browser blocked, or one this popup's window doesn't
+ * fit, and are dropped. A tab in its opener's window, a popup whose window fits none, as one the browser clamped
+ * to the screen, or one whose own or live opener's window can't be read, has none.
  */
 const confirmedSize = Effect.fnUntraced(function*(state: State, target: TargetEntry, page: PageEntry) {
   const opener = page.openerId === undefined ? undefined : state.targetsById.get(page.openerId)
@@ -779,6 +787,10 @@ const confirmedSize = Effect.fnUntraced(function*(state: State, target: TargetEn
   )
   if (Option.isNone(window)) return undefined
   target.windowId = window.value.windowId
+  const theirs = opener.windowId === undefined && opener.ended
+    ? Option.none()
+    : yield* windowOf(state, opener).pipe(Effect.option)
+  if (Option.isSome(theirs) ? theirs.value === window.value.windowId : !opener.ended) return undefined
   const { width, height } = window.value.bounds
   const queue = opener.windowOpens
   const index = queue.findIndex((asked) => asked.width === width && asked.height + popupWindowFrame === height)
@@ -893,10 +905,15 @@ export const configureTarget = Effect.fnUntraced(
         ),
         // Viewport has its own permit and fresh registry read. Its renderer wait must not
         // hold up locale or other overrides, including when this target is still configuring.
-        Effect.suspend(() => {
-          const overrides = state.registry.overrides(placement(page))
-          return overrides.has("Viewport") ? viewport(state, target, overrides) : Effect.void
-        })
+        target.kind !== "page"
+          ? Effect.void
+          : (target.viewportLock ??= Semaphore.makeUnsafe(1)).withPermits(1)(
+            Effect.gen(function*() {
+              target.windowSize = yield* confirmedSize(state, target, page)
+              const overrides = state.registry.overrides(placement(page))
+              if (overrides.has("Viewport")) yield* applyViewport(state, target, overrides)
+            })
+          )
       ], { concurrency: "unbounded", discard: true })
     } else {
       yield* Effect.all([
