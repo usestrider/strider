@@ -165,7 +165,7 @@ class Captured<B> extends Inspectable.Class
       }))
     this.urlParamsBody = Effect.map(text, (text) => UrlParams.fromInput(new URLSearchParams(text)))
     this.arrayBuffer = Effect.sync(() => bytes.slice().buffer)
-    this.stream = Stream.succeed(bytes)
+    this.stream = Stream.suspend(() => Stream.succeed(bytes.slice()))
   }
 
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
@@ -264,7 +264,7 @@ const bodyChunks = (
       const bytes = hop.fulfilled.value
       return bytes.length > limit
         ? Stream.fail(unavailable(url, "overLimit", `The body is ${bytes.length} bytes, over BodyLimit's ${limit}`))
-        : Stream.succeed(bytes)
+        : Stream.succeed(bytes.slice())
     }
     let read = 0
     return chunks(response.hop).pipe(
@@ -311,7 +311,7 @@ const bodyBytes = Effect.fnUntraced(function*(
   // it was handed, and the page cancels some loads answered with an error status, as a stylesheet's
   if (Option.isSome(hop.fulfilled)) {
     const bytes = hop.fulfilled.value
-    return bytes.length > limit ? yield* overLimit(bytes.length) : bytes
+    return bytes.length > limit ? yield* overLimit(bytes.length) : bytes.slice()
   }
   const end = ended.value
   if (end._tag === "Failed") {
