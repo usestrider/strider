@@ -11,10 +11,11 @@
  * A service worker lives until the browser ends it. Once it is unregistered, or a newer version replaces it, Strider
  * lets go of it, so Chromium can end it and its `closed` gives the reason; one that still controls a page keeps
  * running until that page leaves it, as the Service Workers specification has it. Strider learns this from the
- * worker's own `statechange` event, through a listener added before the worker's script runs. A worker whose script
- * had already run when Strider attached, such as one already running on a browser Strider connected to, gets the
- * listener after the script's own, and there a script listener that stops the event's propagation, or a script that
- * replaced the event methods, keeps the worker running.
+ * worker's own `statechange` event, through a listener added before the worker's script runs. A classic worker with a
+ * top-level `function serviceWorker()` declaration overwrites `self.serviceWorker` before Strider's pre-script pause,
+ * and a worker whose script had already run when Strider attached—such as one already running on a browser Strider
+ * connected to—gets the listener after the script's own; in those cases, overwriting `self.serviceWorker`, replacing
+ * the event methods, or stopping `statechange` propagation keeps the worker running.
  *
  * @stability unstable
  * @since 0.1.0
