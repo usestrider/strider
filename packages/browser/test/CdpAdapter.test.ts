@@ -7449,6 +7449,7 @@ describe("CDP paused cross-site iframe initialization", () => {
             assert.isDefined(addBinding)
             const name = addBinding.params?.name
             assert.isString(name)
+            if (typeof name !== "string") throw new Error("expected string binding name")
             return { browser, commands, name }
           })
 
@@ -7475,6 +7476,7 @@ describe("CDP paused cross-site iframe initialization", () => {
           assert.isDefined(evaluate)
           const expression = evaluate.params?.expression
           assert.isString(expression)
+          if (typeof expression !== "string") throw new Error("expected string expression")
           const runWatch = new Function(`return ${expression}`) as (this: Record<string, unknown>) => unknown
 
           const pendingGlobal: Record<string, unknown> = { [first.name]: () => {}, serviceWorker: null }
@@ -7510,7 +7512,7 @@ describe("CDP paused cross-site iframe initialization", () => {
           assert.isFalse(Object.hasOwn(liveGlobal, first.name))
           assert.strictEqual(reported.length, 0)
           state = "redundant"
-          for (const listener of [...listeners]) listener()
+          for (const listener of listeners.slice()) listener()
           assert.deepStrictEqual(reported, [""])
           assert.strictEqual(listeners.length, 0)
 
