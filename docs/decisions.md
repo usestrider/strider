@@ -63,7 +63,9 @@ anything.
 
 **Outcomes come from evidence, never from a guess or a timer.** An adapter reports what the protocol showed. Firefox
 reports an unhandled rejection exactly as it reports a throw, so its exceptions are `kind: "unknown"`, not guessed
-from a missing stack, since a throw can lack one too. Nothing waits for a settling window after an action. Something
+from a missing stack, since a throw can lack one too. Where the browser doesn't send what was thrown, an exception
+keeps the frames it reports as its `stack`, so a real Error's stack isn't lost, rather than guessing from the text
+whether a string was thrown, or pausing the debugger or adding a listener in the page to learn the value. Nothing waits for a settling window after an action. Something
 would have to decide how long to keep watching: Playwright's MCP server waits 500 ms, and Chrome DevTools MCP waits
 for the DOM to stay quiet. The agent digest's boundaries are calls, not time, and it claims no causation. Whether the
 DOM changed is an explicit `snapshot.diff`. Evidence supports recovery, but it never proves the business action
@@ -141,7 +143,8 @@ once, in full, the first time a feature needs it.
 
 **A target's initialization gate never waits on another target.** A paused popup blocks its opener: `window.open`
 doesn't return until the popup resumes, and the opener's commands get no reply. Waiting on an opener, or on any other
-target, deadlocks until a timeout. Targets Strider doesn't control that attach paused are resumed at once.
+target, deadlocks until a timeout. Targets Strider doesn't control that attach paused wait on no setup commands or other
+targets; on CDP, they resume via `Synced.after` as soon as their empty initial sync unholds the session.
 
 **Paused CDP pages write their declarations before resume without waiting for renderer replies.** A page in a new
 browsing context group may need its first response before Chromium creates the renderer. Its initial sync therefore
@@ -584,11 +587,12 @@ selected element's own checked state first, preserving ARIA checkable labels eve
 a conflicting state. Only when the label has no checked state of its own do the before and after reads use the
 browser's native label association. Pointer targeting, actionability, and
 positions still belong to the selected label, so native activation decides whether the control changes; a prevented
-activation yields `StateUnchanged`. Public `isChecked` and checked expectations keep reading the selected element.
+activation yields `StateUnchanged`. Public `isChecked` and checked expectations read the same way: the selected
+element's own checked state, or else the control a label stands for, as every state read does.
 Rejected: always preferring the associated control, which changes existing ARIA label behavior; refusing labels,
 which prevents normal label activation; redirecting the pointer to the control, which
-changes the requested target and coordinates; and teaching all checked reads to follow labels, which changes the
-meaning of read and expectation APIs beyond these actions.
+changes the requested target and coordinates; and keeping checked reads on the selected element, which made a
+label's checked state readable through check but not through isChecked.
 
 ## Agents
 
@@ -804,13 +808,14 @@ establishment excludes a different server accepting that connection. A wrapper m
 fork it. We do not search descendants or fall back when the proof is unavailable. Refusal explains why and directs
 the caller to attach to an externally managed inspector HTTP endpoint. The descriptors are read only once the
 namespace's table shows a listener on the port, because the first read of a live child's descriptors after it was spawned was
-seen denied, and never on later reads. If no listener appears on the selected port, the TCP table remains readable, and no child exit is observed before the deadline, launch ends as a handshake timeout without reading descriptors. A procfs read failure, including permission
+seen denied, and never on later reads. If no listener appears on the selected port, the TCP table remains readable, and no child exit is observed before the deadline, launch ends at its deadline with the operation's `Deadline.Timeout`, without reading descriptors. A procfs read failure, including permission
 errors, can precede the child exit event, so it stops ownership attempts and closes any rejected connection before
 waiting for the actual event within the remaining launch deadline. No later collision report restarts ownership
 attempts. If no exit is observed, `ConnectionFailed` retains the original access error and uses `stage: "refused"`.
 This deliberately allows a genuine access refusal to take the rest of the launch budget; it does not use a fixed
-grace period or guess the child's state from another kernel file. An ordinary readiness timeout keeps its prior
-`stage: "handshake"`.
+grace period or guess the child's state from another kernel file. A process still starting at the deadline of the
+operation that starts it (`Browser.launch`, or `newContext` for a later context) fails with that operation's
+`Deadline.Timeout`, with the startup stages it reached.
 
 Stderr ending alone is not an exit; a live child may still start successfully. An observed exit retains
 `ProcessExited` with its exit code when available; the code can be absent, such as for a signal. Stderr contains
@@ -1323,7 +1328,15 @@ checked-state lookup. When input is needed, Enabled applies to both the selected
 checked-state source, resolved on every readiness pass including under the input permit. This uses the existing
 native, fieldset and ARIA predicate and honors the explicit enabled-check override. Reject checking only the
 pointer target: a label can receive trusted input while its disabled control cannot change state.
-Public isChecked and checked expectations continue to read only the selected element.
+
+Every other state read and form action follows one rule for which element it evaluates: a field, a link, a button,
+an ARIA button, checkbox or radio, or editable content stands for itself, and anything else inside a label stands for
+the label's control. Enabled, editable, checked and value reads, their expectations, the Enabled and Editable
+checks, fill, clear, selectOption, setInputFiles and selectText all use it; Enabled also climbs to an enclosing
+button, and a label that is itself an ARIA checkable keeps its own checked state. Visibility, the pointer target and
+the hit test stay on the selected element. A label has no enabled, checked or value state of its own, so reading
+its control's hides nothing, and one rule for every member means a caller never learns which ones follow a label;
+Playwright retargets labels the same way.
 
 Association follows only DOM parents, without crossing a shadow root. It uses the label's control, never the
 ancestor label's own ARIA state. A selected element inside a shadow root cannot borrow an outside label.
@@ -1345,7 +1358,8 @@ Slot-added controls can be inspected only in open shadow roots. A control inside
 receive input before the action fails with `StateUnchanged`.
 
 Rejected: clicking the associated input directly, which loses the selected target and its relative coordinates;
-following labels for public state reads, which expands an unrelated contract; using a slot-aware path to
+following labels only for some members, which leaves a boundary between members a caller has to learn; refusing
+labels everywhere, which would break selectText and value-list expectations on labels; using a slot-aware path to
 choose the label, which would create associations across shadow roots; replacing
 DOM guards with slot traversal, which can skip DOM ancestors; and copying Playwright's activation
 of links before reporting unchanged state, which sends input to a separate control unnecessarily.
@@ -1377,9 +1391,13 @@ passes when content it shows has one, though, unlike Playwright, Strider doesn't
 
 A connection records only whether Strider launched or attached to the browser. Launched `FileInput.local`
 retains native path upload, including absolute paths without caller services, relative paths resolved through
-captured `Path`, and mixtures with Remote paths. Locator existence checks remain conditional on captured
-`FileSystem`; chooser native paths keep their backend failure contract. Launch ownership is a practical storage
-assumption, not proof: container or wrapper launches with a different filesystem must use `FileInput.bytes`.
+captured `Path`, and mixtures with Remote paths. A Local path with no file is `FileUnreadable` naming it, through
+`Locator.setInputFiles` and a file chooser's decision alike, checked through captured `FileSystem` before the
+browser is asked, so every browser follows one rule; without `FileSystem` the browser decides, and Firefox's
+refusal is mapped to the same `FileUnreadable`. Leaving a chooser's native paths to the browser was rejected
+because Chromium and stock WebKit put a missing file on the input while Firefox refused it. Launch ownership is a
+practical storage assumption, not proof: container or wrapper launches with a different filesystem must use
+`FileInput.bytes`.
 An attached browser may be local, but always transferring there makes remote files work without further
 connection classification. Copying every launched upload was rejected because it adds many commands and browser
 storage to the common native-path case.
@@ -2269,6 +2287,22 @@ these, Playwright's `goto` and `reload` resolve to `null` for them, and the brow
 report both kinds as requests, and Firefox reports `data:` but not `blob:`. Reporting each browser's own events was
 rejected: the same page would report different requests on each backend, and a `data:` navigation would carry a
 response with no network behind it. `file:` URLs stay requests.
+
+## No requests for the browser's own site icon
+
+After a document that declares no icon loads, Firefox asks for its origin's `/favicon.ico`, and Chromium does after
+some loads; stock WebKit doesn't. Strider reports no request, response, or route pause for that ask, on any backend,
+for the same reason as the URLs the browser answers: the same page reports the same requests on every backend, and a
+catch-all route or a HAR sees only what the page asked for. Each adapter drops such a request where it receives it,
+continues any pause for it untouched, and drops its redirects with it. The test is the URL and the browser's mark
+together: Chromium's `Network` event gives its ask the type `Other` and the initiator `other`, where it gives a page's
+`fetch`, `<img>`, or `<embed>` its own type and a script or parser initiator, and Firefox gives its ask an `image`
+destination with no initiator type and no navigation, where a page's `<img>` says `img` and its `fetch` says `fetch`.
+Chromium's `Fetch` pause names no initiator and can type a page's own request `Other`, so a pause is decided by its
+request's `Network` event, and one that comes first waits for it. The URL alone, as Playwright tests it, was rejected: it hides a page's own `fetch` or `<img>` of
+`/favicon.ico`, and Playwright aborts those under interception. Turning the ask off at launch was rejected too: Firefox
+has a preference for it but Chromium has no switch, and an attached browser or a stock profile keeps asking. An icon
+the page declares with `<link rel="icon">` at another URL stays a request.
 
 ## Names from content follow the descendant rule of w3c/aria#1821
 

@@ -12,6 +12,10 @@
  *   Chromium, in a context Strider creates, the page's call is rejected with an `AbortError`.
  * - On Firefox and launched stock WebKit the input gets a `cancel` event as the chooser opens, before any
  *   decision; the files a handler chooses still arrive after it, with `input` and `change` (`fileChooser`).
+ * - A launched browser's local path with no file fails the handler's decision with `FileUnreadable` naming the
+ *   path, checked through the captured `FileSystem` before the browser is asked, and the chooser is canceled.
+ *   Without that service the browser decides: Firefox refuses it the same way, while Chromium and stock WebKit put
+ *   the file on the input and the page's read of it fails.
  * - On a backend without the `fileChooser` capability, such as attached stock WebKit, no chooser is reported:
  *   `next`, `stream`, `history`, and `handle` fail with `Unsupported`, and the chooser is left to the browser.
  * - On launched stock WebKit, files given by path to an input that isn't in the document are refused

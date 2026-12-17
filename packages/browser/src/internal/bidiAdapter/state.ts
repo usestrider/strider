@@ -24,7 +24,7 @@ import type * as PageNavigation from "../../PageNavigation.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import type * as UserContext from "../../UserContext.ts"
-import type * as Adapter from "../adapter.ts"
+import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
@@ -78,6 +78,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     readonly arrived: (realm: RealmEntry) => void
     /** Only events received before this reply may claim the same-document traversal. */
     readonly sameDocumentThrough?: number | undefined
+    /** Set when the traversal's own navigation ended in the same document. */
+    keptDocument?: boolean | undefined
   } | undefined
   /**
    * Set when a pending restoration is cancelled or its own navigation ends any way but in the same document, since that
@@ -132,6 +134,35 @@ export interface CacheHold {
   document: L1Target.DocumentId | undefined
 }
 
+/**
+ * A document's realm retired by a `NoSuchFrame` rejection while a live same-origin main realm was held pending for an
+ * in-flight navigation. Its dedicated workers — including any started while displaced that Firefox still attributes to
+ * the realm or an earlier alias — stay open until that navigation resolves: handed to the new main realm if the
+ * document stays (`regainWindow`), or ended on commit, navigable removal, explicit `script.realmDestroyed`, or when no
+ * pending same-origin main realm remains.
+ */
+export interface DisplacedRealm {
+  readonly bidi: Script.Realm
+  /** This realm's own BiDi id plus any prior aliases it carried, indexed in `state.displacedRealms`. */
+  readonly bidis: Set<Script.Realm>
+  /** This realm's own L1 id plus any prior retired L1 ids it carried, handed to `state.regainedIds` on recovery. */
+  readonly ids: Set<L1Target.RealmId>
+  readonly document: DocumentEntry
+  readonly origin: string
+  /** Whether the displaced realm was its document's main-world realm. */
+  readonly main: boolean
+  /** The dedicated workers it owned that haven't ended. */
+  readonly workers: Set<RealmEntry>
+}
+
+export type EmittedLogKind = "console" | "javascript"
+
+export interface EmittedLogEntry {
+  readonly origin: string
+  readonly world: Adapter.World
+  count: number
+}
+
 export interface DocumentEntry {
   readonly id: L1Target.DocumentId
   readonly navigable: NavigableEntry
@@ -143,6 +174,24 @@ export interface DocumentEntry {
   /** Correlated wire identities and their start bounds, retained for this document's readiness. */
   navigationStarts?: ReadonlyMap<string, number> | undefined
   readonly realms: Set<RealmEntry>
+  /** Realms retired by `NoSuchFrame` while a same-origin replacement main realm was pending. */
+  readonly displaced: Set<DisplacedRealm>
+  /**
+   * Independent bounded FIFO counts of console and javascript log entries actually emitted by live realms of this
+   * document, keyed by `logPairKey`, mirroring Firefox 158's separate `ConsoleAPIStorage` (1,000-entry, shared across
+   * the page and its dedicated workers) and `nsConsoleService` (250-entry) replay caches. Captures both pre-download
+   * entries (which Firefox 158 replays from each cache independently when a download gives the same window a new realm
+   * id) and subsequent live emissions while a replacement realm is pending. Snapshotted and reconciled by
+   * `regainWindow` against held copies (with any leftover count transferred to matching recovered realms'
+   * `regainedLogDedupe`), retained across `regainWindow` and transient pending-realm removals, cleared only on `commit`
+   * and `removeNavigable`, and never consulted on a new document `commit`.
+   */
+  readonly emittedLogs: {
+    readonly console: Map<string, EmittedLogEntry>
+    readonly javascript: Map<string, EmittedLogEntry>
+  }
+  /** Whether a main realm of this document was displaced (replacement evidence on commit). */
+  displacedMain: boolean
   hadMainRealm: boolean
   /** Reported parsed, since it was committed or last opened again. */
   interactive: boolean
@@ -151,9 +200,33 @@ export interface DocumentEntry {
 
 export interface RealmEntry extends Kit.RealmNode {
   readonly bidi: Script.Realm
+  /** Prior BiDi realm ids of the same window retired by `regainWindow`, which Firefox still names as worker owners. */
+  readonly aliases: Set<Script.Realm>
+  /** Prior L1 realm ids of the same window retired by `regainWindow`, indexed in `state.regainedIds` while live. */
+  readonly aliasIds: Set<L1Target.RealmId>
+  /** The recovered main realm that replaced this realm via `regainWindow`, if any. */
+  regainedBy?: RealmEntry | undefined
   readonly navigable: NavigableEntry | undefined
-  /** A dedicated worker's owner: the realm that started it. */
-  readonly owner?: RealmEntry | undefined
+  /** A dedicated worker's owner, which it ends with: the realm that started it, or its window's under a new id. */
+  owner?: RealmEntry | undefined
+  /** A displaced owner holding this worker open until an in-flight navigation resolves. */
+  displacedOwner?: DisplacedRealm | undefined
+  /** The dedicated workers it owns that haven't ended. */
+  readonly workers: Set<RealmEntry>
+  /**
+   * Per-held-fact regain metadata recorded while this realm is pending, applied only when `regainWindow` adopts
+   * it into the current document (never on a new document `commit`), and cleared on announcement or removal.
+   */
+  readonly heldRegain: Map<
+    Adapter.Fact,
+    { readonly kind: EmittedLogKind; readonly key: string; readonly suppressFrame: boolean }
+  >
+  /**
+   * Counts of log and exception entries already emitted for the document before `regainWindow` whose replayed or
+   * paired copy on this recovered realm had not yet arrived, keyed by `logPairKey`. Checked on live emission so late
+   * post-recovery replays or paired copies are dropped once, and cleared on displacement or removal.
+   */
+  readonly regainedLogDedupe: Map<string, number>
   readonly world: Adapter.World
   readonly origin: string
 }
@@ -179,6 +252,8 @@ export interface NavigationEntry extends Kit.NavigationNode {
   fetchFailed?: string | undefined
   /** Its document request was aborted. */
   documentAborted?: boolean | undefined
+  /** It ended as a download, with no content, or in the same document, which leaves the page's document in place. */
+  keptDocument?: boolean | undefined
   /** Its identity committed the error page of an earlier navigation, whose document it is. */
   committedOthersErrorPage?: boolean | undefined
 }
@@ -356,6 +431,12 @@ export interface State extends Kit.Ending {
   readonly captures: Set<CaptureGuard>
   readonly realms: Map<string, RealmEntry>
   readonly realmsById: Map<L1Target.RealmId, RealmEntry>
+  /** Retired BiDi realm ids aliased onto their recovered live window realm (`regainWindow`), cleared when it ends. */
+  readonly realmAliases: Map<Script.Realm, RealmEntry>
+  /** Retired L1 realm ids whose window was recovered by `regainWindow`, mapped to their live replacement realm. */
+  readonly regainedIds: Map<L1Target.RealmId, RealmEntry>
+  /** Realms displaced on `NoSuchFrame` during an in-flight navigation, indexed by BiDi realm id and any prior aliases. */
+  readonly displacedRealms: Map<Script.Realm, DisplacedRealm>
   /** The page of each dedicated worker, from its owner. */
   readonly workerPages: Map<RealmEntry, NavigableEntry>
   /**
@@ -365,6 +446,11 @@ export interface State extends Kit.Ending {
   readonly realmEnds: Set<(realm: RealmEntry, reason: L1Target.CloseReason) => void>
   readonly navigations: Map<string, NavigationEntry>
   readonly requests: Map<string, RequestEntry>
+  /**
+   * The browser's own requests for a site's icon (`Urls.siteIcon`), by BiDi id, with the context each was made for,
+   * until they end or their context is removed, so their redirects and pauses go on unreported too.
+   */
+  readonly siteIcons: Map<string, string | null>
   readonly hops: Map<NetworkRequest.HopId, RequestEntry>
   /** Retires a finished request by its BiDi id: finished requests stay answerable while there is room (Q177). */
   readonly retire: (key: string) => void
@@ -472,10 +558,14 @@ export const make = (options: {
     captures: new Set(),
     realms: new Map(),
     realmsById: new Map(),
+    realmAliases: new Map(),
+    regainedIds: new Map(),
+    displacedRealms: new Map(),
     workerPages: new Map(),
     realmEnds: new Set(),
     navigations: new Map(),
     requests,
+    siteIcons: new Map(),
     hops,
     retire: Retired.make((key: string) => {
       const request = requests.get(key)
@@ -521,6 +611,43 @@ export interface Event {
 }
 
 // ── Keys ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+export const sameWorld = (a: Adapter.World, b: Adapter.World): boolean =>
+  a._tag === b._tag && (a._tag === "Main" || (b._tag === "Isolated" && a.name === b.name))
+
+/**
+ * Maximum distinct keys retained per cache in `document.emittedLogs` (FIFO): each cache (`console` and `javascript`)
+ * is bounded independently and strictly larger than Firefox 158's observed replay caches (1,000 console entries in
+ * `ConsoleAPIStorage`, shared across the page and its dedicated workers, and 250 javascript errors in
+ * `nsConsoleService`).
+ */
+export const maxEmittedLogs = 2048
+
+/**
+ * Records that an entry of `kind` with `key` was actually emitted for `document` under `(origin, world)`, refreshing
+ * recency order on repeated keys and bounding distinct keys FIFO per cache to `maxEmittedLogs`.
+ */
+export const recordEmittedLog = (
+  document: DocumentEntry,
+  kind: EmittedLogKind,
+  origin: string,
+  world: Adapter.World,
+  key: string
+): void => {
+  const bucket = document.emittedLogs[kind]
+  const existing = bucket.get(key)
+  if (existing !== undefined) {
+    existing.count++
+    bucket.delete(key)
+    bucket.set(key, existing)
+    return
+  }
+  bucket.set(key, { origin, world, count: 1 })
+  if (bucket.size > maxEmittedLogs) {
+    const oldest = bucket.keys().next().value
+    if (oldest !== undefined) bucket.delete(oldest)
+  }
+}
 
 export const navigableOf = (state: State, context: string | null | undefined) =>
   context === null || context === undefined ? undefined : state.navigables.get(context)
@@ -605,7 +732,13 @@ export const realmOf = (state: State, id: L1Target.RealmId): Effect.Effect<Realm
     state.ids,
     state.realmsById,
     id,
-    () => Kit.gone({ _tag: "Realm", id }, new L1Target.RealmDestroyed({})),
+    () => {
+      const recovered = state.regainedIds.get(id)
+      const closing = recovered === undefined ? undefined : closingOf(state, recovered)()
+      if (closing !== undefined) return Kit.gone({ _tag: "Realm", id }, closing)
+      const error = Kit.gone({ _tag: "Realm", id }, new L1Target.RealmDestroyed({}))
+      return recovered !== undefined && !recovered.ended ? Adapter.unsent(error) : error
+    },
     (realm) => !realm.ended
   )
 

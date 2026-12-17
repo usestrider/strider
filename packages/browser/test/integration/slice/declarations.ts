@@ -48,6 +48,7 @@ import {
   cachesFetches,
   continueSendsCurrentCookies,
   fullySupports,
+  preflightRouted,
   responseRouteInFlight,
   screenFollowsViewport,
   status,
@@ -826,6 +827,75 @@ export const declarations = (
                return [await read('/api/user'), await read('/api/user', { method: 'POST' }), await read('/api/other'), echo.headers['x-test'], echo.body]`
             )
             assert.deepStrictEqual(result, [{ from: "context" }, { from: "page" }, { from: "context" }, "1", "changed"])
+          }))
+        }), timeout)
+
+      it.effect("gives a fulfilled raw body with no length the length of its bytes", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            // 20 bytes, typed, and with no content-length of the caller's
+            const body = "<p>twenty bytes!</p>"
+            yield* page.route(`${origin}/sized`, () =>
+              Route.fulfill(HttpServerResponse.raw(new TextEncoder().encode(body), { contentType: "text/html" })))
+            const navigation = yield* page.goto(`${origin}/sized`)
+            assert(navigation._tag === "Committed" && Option.isSome(navigation.response), navigation._tag)
+            assert.strictEqual(navigation.response.value.headers["content-length"], "20")
+            assert.deepStrictEqual(
+              yield* run(
+                page,
+                origin,
+                `return fetch('/sized').then(async (r) => [r.headers.get('content-length'), (await r.text()).length])`
+              ),
+              ["20", 20]
+            )
+          }))
+        }), timeout)
+
+      it.effect("fulfills HEAD with the representation length and no body", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/head`, () =>
+              Route.fulfill(HttpServerResponse.raw(new TextEncoder().encode("abc"), { contentType: "text/plain" })))
+            assert.deepStrictEqual(
+              yield* run(
+                page,
+                origin,
+                `return fetch('/head', { method: 'HEAD' }).then(async (r) => [r.headers.get('content-length'), await r.text()])`
+              ),
+              ["3", ""]
+            )
+          }))
+        }), timeout)
+
+      it.effect("fulfills HEAD at the response phase with the caller's length and no body", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("interception.responseFulfill"))) {
+            return
+          }
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const methods: Array<string> = []
+            yield* page.route(`${origin}/json`, (intercepted) => {
+              methods.push(intercepted.request.method)
+              return Route.fulfill(HttpServerResponse.raw(new TextEncoder().encode("abc"), {
+                contentType: "text/plain",
+                headers: { "content-length": "42" }
+              }))
+            }, { phase: "response" })
+            assert.deepStrictEqual(
+              yield* run(
+                page,
+                origin,
+                `return fetch('/json', { method: 'HEAD' }).then(async (r) => [r.headers.get('content-length'), await r.text()])`
+              ),
+              ["42", ""]
+            )
+            assert.deepStrictEqual(methods, ["HEAD"])
           }))
         }), timeout)
 
@@ -1856,6 +1926,133 @@ export const declarations = (
               result,
               changes ? [430, "Unknown", "yes", `{"hello":"world"}`] : [200, "OK", "yes", `{"hello":"world"}`]
             )
+          }))
+        }), timeout)
+
+      it.effect("pauses a cross-origin CORS preflight according to each backend's routing order", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const preflight = preflightRouted[name]
+          const allowOrigin = { "access-control-allow-origin": "*" }
+          const allowPreflightHeaders = {
+            ...allowOrigin,
+            "access-control-allow-methods": "PUT",
+            "access-control-allow-headers": "x-custom"
+          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const serverSeen = new Map<string, Array<string>>()
+            const recordServer = (pathname: string, method: string) => {
+              let list = serverSeen.get(pathname)
+              if (list === undefined) {
+                list = []
+                serverSeen.set(pathname, list)
+              }
+              list.push(method)
+            }
+            const corsOrigin = yield* Effect.acquireRelease(
+              Effect.callback<{ server: http.Server; origin: string }>((resume) => {
+                const server = http.createServer((request, response) => {
+                  const pathname = new URL(request.url ?? "/", "http://127.0.0.1").pathname
+                  recordServer(pathname, request.method ?? "GET")
+                  if (request.method === "OPTIONS") {
+                    if (pathname === "/fulfill-options") {
+                      response.writeHead(403)
+                      return response.end("forbidden")
+                    }
+                    response.writeHead(204, allowPreflightHeaders)
+                    return response.end()
+                  }
+                  response.writeHead(200, { ...allowOrigin, "content-type": "text/plain" })
+                  response.end("server-ok")
+                })
+                server.listen(0, "127.0.0.1", () => {
+                  const { port } = server.address() as net.AddressInfo
+                  resume(Effect.succeed({ server, origin: `http://127.0.0.1:${port}` }))
+                })
+              }),
+              ({ server }) =>
+                Effect.callback<void>((resume) => {
+                  server.closeAllConnections()
+                  server.close(() =>
+                    resume(Effect.void)
+                  )
+                })
+            ).pipe(Effect.map(({ origin }) =>
+              origin
+            ))
+
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, "<p>cors preflight routing</p>"), { waitUntil: "load" })
+
+            const fetchPut = (pathname: string) =>
+              page.evaluateInMainWorld(
+                (target: string) =>
+                  fetch(target, { method: "PUT", headers: { "x-custom": "1" } }).then(
+                    (response) =>
+                      response.text().then((body) => ({ ok: true as const, status: response.status, body })),
+                    () => ({ ok: false as const })
+                  ),
+                `${corsOrigin}${pathname}`
+              )
+
+            // 1. Continuing all requests: observe request-phase pause order
+            const continuePaused: Array<string> = []
+            yield* page.route(`${corsOrigin}/continue`, ({ request }) => {
+              continuePaused.push(request.method)
+              return Route.continue
+            })
+            assert.deepStrictEqual(yield* fetchPut("/continue"), { ok: true, status: 200, body: "server-ok" })
+            assert.deepStrictEqual(serverSeen.get("/continue"), ["OPTIONS", "PUT"])
+            assert.deepStrictEqual(
+              continuePaused,
+              preflight === "before" ? ["OPTIONS", "PUT"] : preflight === "after" ? ["PUT", "OPTIONS"] : ["PUT"]
+            )
+
+            // 2. Fulfilling PUT: skips preflight completely on Firefox and WebKit
+            const fulfillPutPaused: Array<string> = []
+            const fulfilledPut = HttpServerResponse.text("fulfilled", { headers: allowOrigin })
+            yield* page.route(`${corsOrigin}/fulfill-put`, ({ request }) => {
+              fulfillPutPaused.push(request.method)
+              return request.method === "OPTIONS" ? Route.continue : Route.fulfill(fulfilledPut)
+            })
+            assert.deepStrictEqual(yield* fetchPut("/fulfill-put"), { ok: true, status: 200, body: "fulfilled" })
+            assert.deepStrictEqual(fulfillPutPaused, preflight === "before" ? ["OPTIONS", "PUT"] : ["PUT"])
+            assert.deepStrictEqual(serverSeen.get("/fulfill-put") ?? [], preflight === "before" ? ["OPTIONS"] : [])
+
+            // 3. Fulfilling OPTIONS against a server that rejects OPTIONS
+            const fulfillOptionsPaused: Array<string> = []
+            const allowPreflight = HttpServerResponse.empty({ status: 204, headers: allowPreflightHeaders })
+            yield* page.route(`${corsOrigin}/fulfill-options`, ({ request }) => {
+              fulfillOptionsPaused.push(request.method)
+              return request.method === "OPTIONS" ? Route.fulfill(allowPreflight) : Route.continue
+            })
+            const optionsResult = yield* fetchPut("/fulfill-options")
+            if (preflight === "never") {
+              assert.deepStrictEqual(optionsResult, { ok: false })
+              assert.deepStrictEqual(fulfillOptionsPaused, ["PUT"])
+              assert.deepStrictEqual(serverSeen.get("/fulfill-options"), ["OPTIONS"])
+            } else {
+              assert.deepStrictEqual(optionsResult, { ok: true, status: 200, body: "server-ok" })
+              assert.deepStrictEqual(
+                fulfillOptionsPaused,
+                preflight === "before" ? ["OPTIONS", "PUT"] : ["PUT", "OPTIONS"]
+              )
+              assert.deepStrictEqual(serverSeen.get("/fulfill-options"), ["PUT"])
+            }
+
+            // 4. Response-phase pause order
+            const responsePaused: Array<string> = []
+            yield* page.route(
+              `${corsOrigin}/response`,
+              ({ request }) => {
+                responsePaused.push(request.method)
+                return Route.continue
+              },
+              { phase: "response" }
+            )
+            assert.deepStrictEqual(yield* fetchPut("/response"), { ok: true, status: 200, body: "server-ok" })
+            assert.deepStrictEqual(serverSeen.get("/response"), ["OPTIONS", "PUT"])
+            assert.deepStrictEqual(responsePaused, preflight === "never" ? ["PUT"] : ["OPTIONS", "PUT"])
           }))
         }), timeout)
 

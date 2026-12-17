@@ -9,7 +9,8 @@
  * document that started the worker, as `initiator` shows, and `frame` reads the frame on every backend.
  *
  * `data:` and `blob:` URLs are never reported as requests, on any backend: the browser answers them without the
- * network.
+ * network. Nor is the request the browser makes on its own for a site's `/favicon.ico` after a page loads; a page's
+ * own `fetch` or `<img>` of that URL is reported.
  *
  * @stability unstable
  * @since 0.1.0

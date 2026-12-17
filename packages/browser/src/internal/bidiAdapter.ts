@@ -269,6 +269,10 @@ export const capabilities = (
         "a script that doesn't parse has no location, since Firefox sends its syntax error with no stack and names no " +
         "script"
       ]),
+      entry("exceptions.thrownValue", "unsupported", [
+        "WebDriver BiDi sends an uncaught exception's text and frames but not the thrown value, so a thrown value " +
+        "that isn't an Error, such as a string, has a stack written from its frames"
+      ]),
       entry("network.servedBy", "partial", [
         "a cache and a service worker look alike: both are cacheOrServiceWorker (Firefox's fromCache)"
       ]),

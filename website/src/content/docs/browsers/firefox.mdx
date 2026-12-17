@@ -49,7 +49,7 @@ const AdasFirefox = Firefox.layer({
 - Every launch also writes `accessibility.tagged_pdf_output.enabled` as `false`, unless the profile, your
   [`prefs`](#preferences), or a line of your own in a `userDataDir`'s `user.js` sets it: Firefox's PDFs are untagged, as
   [`page.pdf`](/docs/api/browser/Page#Page.pdf) asks for, and printing builds no accessibility tree for them.
-- No endpoint within 30 seconds fails the layer with [`ConnectionFailed`](/docs/api/browser/Browser#ConnectionFailed), or
+- No endpoint by the launch's [deadline](/docs/deadlines) fails the layer with `Deadline.Timeout`, or
   [`ProcessExited`](/docs/api/browser/Browser#ProcessExited) if Firefox exited.
 - On Firefox, a launch profile is the preferences it writes to the profile's `user.js`; its Chromium switches are
   ignored. `LaunchProfile.automation`, the default, writes: no first-run page,
@@ -242,9 +242,20 @@ frame's to its right edge as it leaves, so every document it crosses, frames nes
 [`page.mouse`](/docs/pages/actions#the-keyboard-and-the-mouse) move outside the frame isn't sent, and the release is sent at the
 pointer's last point inside it.
 
+**A consumed user gesture isn't granted again on the next evaluation.** On Firefox, once the page uses up a user
+gesture, as by opening a file picker or a popup, the next evaluation with
+[`Page.withUserGesture`](/docs/api/browser/Page#withUserGesture) gets no gesture unless an evaluation without a
+gesture runs between them.
+
 **[Routes](/docs/events/routes) do less.** No sending a request to a new URL unless it is a navigation that keeps its scheme and host, no fulfilling at the response phase
 (changing status and headers works), and no abort reason but `"failed"`: a decision Firefox can't apply fails with
 `Unsupported`, and the request continues as it was.
+
+**Routes pause a CORS preflight only after its request continues.** At the request phase, a route matching a
+preflighted cross-origin request pauses the request first and pauses its `OPTIONS` preflight only after the request is
+continued: fulfilling the request skips the preflight completely, while continuing the request and fulfilling `OPTIONS`
+keeps the preflight from reaching the server. At the response phase, a route pauses `OPTIONS` before the request, as on
+Chromium.
 
 **Video, not frames.** [`Capability.Video`](/docs/api/browser/Capability#Video) records a WebM file into the context's downloads
 directory, or to the [`path`](/docs/tools/video#size-frame-rate-and-path) you give it; [`Capability.Screencast`](/docs/api/browser/Capability#Screencast) isn't available. A trace's

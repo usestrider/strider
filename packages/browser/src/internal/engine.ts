@@ -2096,7 +2096,7 @@ export function engine(render: (root: SnapNode) => string) {
         return "rowgroup"
       case "td": {
         const table = dom.closest(element, "table")
-        const role = table === null ? undefined : dom.getAttribute(table, "role")
+        const role = table === null ? null : explicitRole(table)
         return role === "grid" || role === "treegrid" ? "gridcell" : "cell"
       }
       case "textarea":
@@ -2125,14 +2125,20 @@ export function engine(render: (root: SnapNode) => string) {
     }
   }
 
-  const roleCache = new Map<Element, string | null>()
-  /** The first role token of the `role` attribute that is a known role. */
+  /**
+   * The role an element's `role` attribute gives it: the first of its tokens, split on ASCII whitespace and ASCII
+   * lower-cased, that names a known role, so `role="Button"` is a button; `null` when none does.
+   */
   const explicitRole = (element: Element): string | null => {
-    for (const token of (dom.getAttribute(element, "role") ?? "").split(/\s+/)) {
+    const value = dom.getAttribute(element, "role")
+    if (value === null) return null
+    for (const token of asciiLowercase(value).split(/[\t\n\f\r ]+/)) {
       if (KNOWN_ROLES.has(token)) return token
     }
     return null
   }
+
+  const roleCache = new Map<Element, string | null>()
 
   /** Shared role computation, including ARIA presentation conflict resolution and required-child inheritance. */
   const roleOf = (element: Element): string | null => {
@@ -2193,15 +2199,79 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   /**
+   * The nearest `<select>` among an element's flat-tree ancestors, or `null` outside one. Nothing inside a closed
+   * select has a box, not its options nor their content nor a container around them, so what it holds is judged by
+   * its styles and its select instead.
+   */
+  const selectOf = (element: Element): Element | null => {
+    // Every element on the way below the select shares the answer, so each ancestor is walked once per call
+    const path: Array<Element> = []
+    let found: Element | null = null
+    for (let current: Element | null = element; current !== null;) {
+      const known = selectsAbove.get(current)
+      if (known !== undefined) {
+        found = known
+        break
+      }
+      path.push(current)
+      const parent: Element | null = flatParent(current)
+      if (parent !== null && dom.localName(parent) === "select") {
+        found = parent
+        break
+      }
+      current = parent
+    }
+    for (const each of path) selectsAbove.set(each, found)
+    return found
+  }
+  const selectsAbove = new Map<Element, Element | null>()
+
+  /**
+   * Presence of an element inside a select: `absent` (pruning its subtree immediately) when the select itself is
+   * hidden from accessibility, when the element or an ancestor below the select is `display: none`, or when an
+   * ancestor up to and including the select doesn't render its child or has a box (`display !== "contents"`) and skips
+   * its content (`content-visibility: hidden`, excluding its descendants rather than the ancestor itself); otherwise
+   * `shown` when the element's own computed `visibility` is `visible` and `hidden` when not, so a `visibility: hidden`
+   * container inside a shown select still lets a walk reach a visible descendant.
+   */
+  const selectPresence = (element: Element, select: Element): "absent" | "hidden" | "shown" => {
+    if (hiddenFromAccessibility(select)) return "absent"
+    const own = getComputedStyle(element)
+    let currentStyle = own
+    for (let current: Element | null = element; current !== null && current !== select;) {
+      if (currentStyle.display === "none") return "absent"
+      const parent = flatParent(current)
+      if (parent === null) break
+      if (!rendersChild(parent, current)) return "absent"
+      const parentStyle = getComputedStyle(parent)
+      if (parentStyle.display !== "contents" && parentStyle.contentVisibility === "hidden") return "absent"
+      current = parent
+      currentStyle = parentStyle
+    }
+    return own.visibility === "visible" ? "shown" : "hidden"
+  }
+
+  /**
+   * Whether an element inside a select is hidden: the select itself is hidden from accessibility, the element or an
+   * ancestor below the select is `display: none`, an ancestor up to and including the select doesn't render its child
+   * or has a box (`display !== "contents"`) and skips its content (`content-visibility: hidden`, excluding its
+   * descendants rather than the ancestor itself), or the element's own computed `visibility` isn't `visible`.
+   */
+  const hiddenInSelect = (element: Element, select: Element): boolean => selectPresence(element, select) !== "shown"
+
+  /**
    * Excluded from the accessibility tree: `aria-hidden` on it or a flat-tree ancestor, inert, `display: none` on it or an
    * ancestor, its own `visibility: hidden`, or content an ancestor skips. A `display: contents` element keeps its
-   * semantics, so what it holds doesn't decide it.
+   * semantics, so what it holds doesn't decide it. An element inside a select, which has no box while the select is
+   * closed, is judged by its styles and then by its select.
    */
   const hiddenFromAccessibility = (element: Element): boolean => {
     for (let current: Element | null = element; current !== null; current = flatParent(current)) {
       if (dom.getAttribute(current, "aria-hidden") === "true") return true
     }
     if (inert(element)) return true
+    const select = selectOf(element)
+    if (select !== null) return hiddenInSelect(element, select)
     if (getComputedStyle(element).display === "contents") return !contentsShown(element)
     return !dom.checkVisibility(element, { visibilityProperty: true })
   }
@@ -2377,6 +2447,33 @@ export function engine(render: (root: SnapNode) => string) {
       : null
   }
 
+  /** The element-reflecting property of each ID reference attribute, read through its getter where the browser has it. */
+  const reflected = (name: string): ((element: Element) => ReadonlyArray<Element> | null) | undefined => {
+    const get = Object.getOwnPropertyDescriptor(Element.prototype, name)?.get
+    return get === undefined ? undefined : (element) => call(get, element, [])
+  }
+  const REFERENCES = {
+    "aria-describedby": reflected("ariaDescribedByElements"),
+    "aria-errormessage": reflected("ariaErrorMessageElements"),
+    "aria-labelledby": reflected("ariaLabelledByElements"),
+    "aria-owns": reflected("ariaOwnsElements")
+  }
+
+  /**
+   * The elements an ID reference attribute names: those its ids name, in order, or, when it names no ids, those set
+   * through its element-reflecting property (`ariaLabelledByElements`), which leaves the attribute empty.
+   */
+  const referencedElements = (element: Element, attribute: keyof typeof REFERENCES): Array<Element> => {
+    const ids = (dom.getAttribute(element, attribute) ?? "").split(ID_SEPARATOR).filter((id) => id !== "")
+    if (ids.length > 0) {
+      return ids.flatMap((id) => {
+        const target = byId(element, id)
+        return target === null ? [] : [target]
+      })
+    }
+    return Array.from(REFERENCES[attribute]?.(element) ?? [])
+  }
+
   const RANGE_ROLES = new Set(["meter", "progressbar", "scrollbar", "slider", "spinbutton"])
   const embeddedControlRole = (role: string | null): boolean =>
     role === "textbox" || role === "searchbox" || role === "combobox" || role === "listbox" || role === "menu" ||
@@ -2385,9 +2482,8 @@ export function engine(render: (root: SnapNode) => string) {
   /** The elements an element contains or owns through `aria-owns`, in that order. */
   const ownedDescendants = (element: Element): Array<Element> => {
     const out = Array.from(dom.querySelectorAll(element, "*"))
-    for (const id of (dom.getAttribute(element, "aria-owns") ?? "").split(ID_SEPARATOR)) {
-      const owned = id === "" ? null : byId(element, id)
-      if (owned !== null) out.push(owned, ...Array.from(dom.querySelectorAll(owned, "*")))
+    for (const owned of referencedElements(element, "aria-owns")) {
+      out.push(owned, ...Array.from(dom.querySelectorAll(owned, "*")))
     }
     return out
   }
@@ -2577,9 +2673,7 @@ export function engine(render: (root: SnapNode) => string) {
         content += runsInline(node) ? name : ` ${name} `
       }
       // Elements it owns through aria-owns follow its children
-      for (const owned of (dom.getAttribute(element, "aria-owns") ?? "").split(ID_SEPARATOR)) {
-        const target = owned === "" ? null : byId(element, owned)
-        if (target === null) continue
+      for (const target of referencedElements(element, "aria-owns")) {
         const name = nameOfElement(target, child)
         content += runsInline(target) ? name : ` ${name} `
       }
@@ -2596,18 +2690,14 @@ export function engine(render: (root: SnapNode) => string) {
     }
     // 2B: aria-labelledby, not followed twice
     if (!context.labelledBy) {
-      const ids = (dom.getAttribute(element, "aria-labelledby") ?? "").split(ID_SEPARATOR).filter((id) => id !== "")
-      const parts = ids.flatMap((id) => {
-        const target = byId(element, id)
-        return target === null ? [] : [
-          nameOfElement(target, {
-            ...context,
-            labelledBy: true,
-            hiddenReference: hiddenFromAccessibility(target),
-            embedded: "reference"
-          })
-        ]
-      })
+      const parts = referencedElements(element, "aria-labelledby").map((target) =>
+        nameOfElement(target, {
+          ...context,
+          labelledBy: true,
+          hiddenReference: hiddenFromAccessibility(target),
+          embedded: "reference"
+        })
+      )
       const joined = parts.join(" ")
       if (joined.trim() !== "") {
         nameSource(context, element, "label")
@@ -2618,9 +2708,7 @@ export function engine(render: (root: SnapNode) => string) {
     context.visited.add(element)
     const role = roleOf(element)
     // 2E: an embedded control inside another element's name contributes its value, unless it names itself
-    const id = dom.id(element)
-    const namesItself = id !== "" &&
-      (dom.getAttribute(element, "aria-labelledby") ?? "").split(ID_SEPARATOR).includes(id)
+    const namesItself = referencedElements(element, "aria-labelledby").includes(element)
     if (context.embedded !== "self" && !namesItself && embeddedControlRole(role)) {
       const value = embeddedValue(element, role, context)
       if (value.trim() !== "") context.contribution.fieldContent = true
@@ -2800,14 +2888,15 @@ export function engine(render: (root: SnapNode) => string) {
 
   /**
    * The text of an ID reference list's elements, each computed as a reference traversal, so a hidden element
-   * named there counts with its hidden content, joined by a space; `null` when no ID names an element, so the
-   * relation counts as absent.
+   * named there counts with its hidden content, joined by a space; `null` when it resolves to no element, by its ids
+   * or its element property, so the relation counts as absent.
    */
-  const referencedText = (element: Element, attribute: string, includeHidden: boolean): string | null => {
-    const targets = (dom.getAttribute(element, attribute) ?? "").split(ID_SEPARATOR).flatMap((id) => {
-      const target = id === "" ? null : byId(element, id)
-      return target === null ? [] : [target]
-    })
+  const referencedText = (
+    element: Element,
+    attribute: "aria-describedby" | "aria-errormessage",
+    includeHidden: boolean
+  ): string | null => {
+    const targets = referencedElements(element, attribute)
     return targets.length === 0
       ? null
       : targets.map((target) => nameOfElement(target, referenceContext(target, includeHidden))).join(" ")
@@ -2948,12 +3037,7 @@ export function engine(render: (root: SnapNode) => string) {
   /** The texts that label an element, as written. */
   const labelTexts = (element: Element): Array<string> => {
     const texts: Array<string> = []
-    for (
-      const id of (dom.getAttribute(element, "aria-labelledby") ?? "").split(ID_SEPARATOR).filter((id) => id !== "")
-    ) {
-      const target = byId(element, id)
-      if (target !== null) texts.push(textOfNode(target))
-    }
+    for (const target of referencedElements(element, "aria-labelledby")) texts.push(textOfNode(target))
     const label = dom.getAttribute(element, "aria-label")
     if (label !== null) texts.push(label)
     for (const each of labelsOf(element)) texts.push(textOfNode(each))
@@ -3805,11 +3889,10 @@ export function engine(render: (root: SnapNode) => string) {
     return element
   }
 
-  // Enabled as a user sees it: an element is enabled only when it and its enclosing control both are, so a span inside
-  // a disabled button is disabled, and a disabled option stays disabled whatever encloses its select
-  const enabledControl = (element: Element): boolean => enabled(element) && enabled(flatEnclosingControl(element))
-
-  const textSelectionTarget = (element: Element): Element => {
+  // The element whose state a read and a form action use: a label stands for its control. Fields, links, buttons,
+  // ARIA buttons, checkboxes and radios, and editable content stand for themselves; anything else in a label stands
+  // for the label's control.
+  const controlTarget = (element: Element): Element => {
     let target = enclosingControl(element)
     if (
       !dom.matches(
@@ -3822,6 +3905,25 @@ export function engine(render: (root: SnapNode) => string) {
     }
     return target
   }
+
+  const enabledHere = (element: Element): boolean => enabled(element) && enabled(flatEnclosingControl(element))
+
+  // Enabled as a user sees it: an element is enabled only when it, its enclosing control, and the control a label
+  // stands for all are, so a span inside a disabled button is disabled, a label of a disabled input is disabled, and a
+  // disabled option stays disabled whatever encloses its select
+  const enabledControl = (element: Element): boolean => {
+    const control = controlTarget(element)
+    return enabledHere(element) && (control === element || enabledHere(control))
+  }
+
+  /** The Editable predicate on the control an element stands for: an editable kind, enabled and not read-only. */
+  const editableControl = (element: Element): boolean => {
+    const control = controlTarget(element)
+    return editableKind(control) && enabled(control) && !readOnly(control)
+  }
+
+  // An ARIA checkable label keeps its own state; another label stands for its control
+  const checkedTarget = (element: Element): Element => checkedOf(element) === null ? controlTarget(element) : element
 
   /** Association stays in the DOM; slots can add refusals without choosing another label. */
   const checkableForAction = (element: Element): Element | null => {
@@ -4734,11 +4836,12 @@ export function engine(render: (root: SnapNode) => string) {
     const proceed = (clipped: boolean): Response | undefined => {
       // What no waiting mends fails at once
       if (element !== undefined) {
-        if (request.checks.editable && !editableKind(element)) {
+        const control = controlTarget(element)
+        if (request.checks.editable && !editableKind(control)) {
           return { _tag: "Final", final: { _tag: "NotEditable", element: describe(element) } }
         }
         if (
-          (action._tag === "Checked" && checkedOf(element) === null) ||
+          (action._tag === "Checked" && checkedOf(checkedTarget(element)) === null) ||
           (action._tag === "Point" && action.checked === true && checkableForAction(element) === null)
         ) {
           return {
@@ -4750,10 +4853,10 @@ export function engine(render: (root: SnapNode) => string) {
             }
           }
         }
-        if (action._tag === "Select" && !(element instanceof HTMLSelectElement)) {
+        if (action._tag === "Select" && !(control instanceof HTMLSelectElement)) {
           return { _tag: "Final", final: { _tag: "WrongElement", expected: "a <select>", element: describe(element) } }
         }
-        if (action._tag === "FileInput" && !(element instanceof HTMLInputElement && element.type === "file")) {
+        if (action._tag === "FileInput" && !(control instanceof HTMLInputElement && control.type === "file")) {
           return {
             _tag: "Final",
             final: { _tag: "WrongElement", expected: "a file input", element: describe(element) }
@@ -4782,7 +4885,7 @@ export function engine(render: (root: SnapNode) => string) {
             !enabledControl(checkableForAction(element) ?? element))
         )
       ) reason = { _tag: "Disabled" }
-      else if (checks.editable && readOnly(element)) reason = { _tag: "ReadOnly" }
+      else if (checks.editable && readOnly(controlTarget(element))) reason = { _tag: "ReadOnly" }
       else if (checks.notInert && (inert = inertReason(element)) !== null) reason = inert
       else if (checks.inViewport && (visibleFragment(element, request.clip) === null || clipped)) {
         reason = { _tag: "OutsideViewport" }
@@ -4823,7 +4926,8 @@ export function engine(render: (root: SnapNode) => string) {
         }
       }
       if (reason === null && element !== undefined && action._tag === "Select") {
-        const options = Array.from(element instanceof HTMLSelectElement ? element.options : [])
+        const select = controlTarget(element)
+        const options = Array.from(select instanceof HTMLSelectElement ? select.options : [])
         const missing = action.choices.find((choice) =>
           !options.some((option, index) => optionMatches(option, index, choice))
         )
@@ -4842,10 +4946,13 @@ export function engine(render: (root: SnapNode) => string) {
       if (reason === null && element !== undefined) {
         if (
           request.apply && action._tag === "Fill" && dom.designMode(document) === "on" &&
-          !(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement)
+          !(controlTarget(element) instanceof HTMLInputElement || controlTarget(element) instanceof HTMLTextAreaElement)
         ) {
           const active = deepActive()
-          if (active !== element && (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement)) {
+          if (
+            active !== controlTarget(element) &&
+            (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement)
+          ) {
             noteAction(state, { _tag: "PreparingFocus", from: describe(active) })
             active.blur()
             // Blur handlers can replace the target or change any effective check. Resolve and check again
@@ -5044,7 +5151,7 @@ export function engine(render: (root: SnapNode) => string) {
         return { ...answer, point, draggable }
       }
       case "Checked":
-        return { ...answer, checked: checkedOf(element) }
+        return { ...answer, checked: checkedOf(checkedTarget(element)) }
       case "Measure": {
         const box = dom.getBoundingClientRect(element)
         return {
@@ -5071,7 +5178,7 @@ export function engine(render: (root: SnapNode) => string) {
     if (!apply) return answer
     switch (action._tag) {
       case "SelectText": {
-        const target = textSelectionTarget(element)
+        const target = controlTarget(element)
         if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
           target.select()
           target.focus()
@@ -5097,65 +5204,68 @@ export function engine(render: (root: SnapNode) => string) {
         dom.scrollIntoView(element, { block: "center", inline: "center", behavior: "instant" })
         return answer
       case "Fill": {
-        if (invalidNumberFill(element, action.value)) {
+        // The field a label stands for takes the value; the label keeps the visibility check
+        const field = controlTarget(element)
+        if (invalidNumberFill(field, action.value)) {
           return { _tag: "Final", final: { _tag: "Refused", element: describe(element), value: action.value } }
         }
         const recheckFill = (): Response | { readonly _tag: "Retry"; readonly reason: NotReady } | undefined => {
           // Focus handlers may have changed the tree: read it afresh
           clearTreeCaches()
           let reason: NotReady | null = null
+          // The same predicates as the readiness pass, on the same elements: a focus handler can disable the label
           if (checks.visible && !rendered(element, false)) reason = { _tag: "NotVisible" }
-          else if (checks.enabled && !enabled(element)) reason = { _tag: "Disabled" }
-          else if (checks.editable && readOnly(element)) reason = { _tag: "ReadOnly" }
+          else if (checks.enabled && !enabledControl(element)) reason = { _tag: "Disabled" }
+          else if (checks.editable && readOnly(field)) reason = { _tag: "ReadOnly" }
           else if (checks.notInert) reason = inertReason(element)
           return reason === null ? undefined : { _tag: "Retry", reason }
         }
-        if (settable(element)) {
-          if (fillCandidate(element, action.value) === undefined) {
+        if (settable(field)) {
+          if (fillCandidate(field, action.value) === undefined) {
             return { _tag: "Final", final: { _tag: "Refused", element: describe(element), value: action.value } }
           }
-          element.focus()
+          field.focus()
           const focused = recheckFill()
           if (focused !== undefined) return focused
           // Focus handlers can change the type or its constraints. Use the current state before writing.
-          if (TYPED.has(element.type)) {
-            if (invalidNumberFill(element, action.value)) {
+          if (TYPED.has(field.type)) {
+            if (invalidNumberFill(field, action.value)) {
               return { _tag: "Final", final: { _tag: "Refused", element: describe(element), value: action.value } }
             }
-            selectContents(element)
+            selectContents(field)
             const selected = recheckFill()
             if (selected !== undefined) return selected
-            const miss = focusMiss(element)
-            return miss === null ? { ...answer, fill: "type" } : focusMissed(element, miss)
+            const miss = focusMiss(field)
+            return miss === null ? { ...answer, fill: "type" } : focusMissed(field, miss)
           }
-          const candidate = fillCandidate(element, action.value)
+          const candidate = fillCandidate(field, action.value)
           if (candidate === undefined) {
             return { _tag: "Final", final: { _tag: "Refused", element: describe(element), value: action.value } }
           }
-          element.value = candidate.value
-          fire(element, "input")
-          fire(element, "change")
+          field.value = candidate.value
+          fire(field, "input")
+          fire(field, "change")
           return { ...answer, fill: "set" }
         }
-        selectContents(element as HTMLElement)
+        selectContents(field as HTMLElement)
         // Focus and selection handlers can remove readiness before insertion.
-        if (checks.editable && !editableKind(element)) {
+        if (checks.editable && !editableKind(field)) {
           return { _tag: "Final", final: { _tag: "NotEditable", element: describe(element) } }
         }
         const selected = recheckFill()
         if (selected !== undefined) return selected
-        const miss = focusMiss(element)
-        if (miss !== null) return focusMissed(element, miss)
+        const miss = focusMiss(field)
+        if (miss !== null) return focusMissed(field, miss)
         return {
           ...answer,
           fill: dom.designMode(document) === "on" &&
-              !(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) ?
+              !(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) ?
             "guarded" :
             "type"
         }
       }
       case "Select": {
-        const select = element as HTMLSelectElement
+        const select = controlTarget(element) as HTMLSelectElement
         const chosen = new Set<HTMLOptionElement>()
         const options = Array.from(select.options)
         const matching = (option: HTMLOptionElement, index: number) =>
@@ -5208,7 +5318,7 @@ export function engine(render: (root: SnapNode) => string) {
           ? { _tag: "Read", value: dom.innerText(element as HTMLElement) }
           : wrong("an HTML element")
       case "Value": {
-        const value = valueOf(element)
+        const value = valueOf(controlTarget(element))
         return value === null ? wrong("an input, a textarea, or a select") : { _tag: "Read", value }
       }
       case "Html":
@@ -5216,11 +5326,11 @@ export function engine(render: (root: SnapNode) => string) {
       case "Attribute":
         return { _tag: "Read", value: dom.getAttribute(element, request.read.name) }
       case "Editable":
-        return { _tag: "Read", value: editableKind(element) && enabled(element) && !readOnly(element) }
+        return { _tag: "Read", value: editableControl(element) }
       case "Enabled":
         return { _tag: "Read", value: enabledControl(element) }
       case "Checked": {
-        const control = request.read.followLabel ? checkableForAction(element) : element
+        const control = request.read.followLabel ? checkableForAction(element) : checkedTarget(element)
         const checked = control === null ? null : checkedOf(control)
         if (
           request.read.uncheck && checked === true && control instanceof HTMLInputElement && control.type === "radio"
@@ -5380,7 +5490,7 @@ export function engine(render: (root: SnapNode) => string) {
         return { passed: !enabledControl(element), observed: enabledControl(element) ? "enabled" : "disabled" }
       case "Checked": {
         // Checked and unchecked read what isChecked reads; a mixed state is observed as indeterminate either way
-        const { checked, state } = checkedState(element)
+        const { checked, state } = checkedState(checkedTarget(element))
         return {
           passed: expectation.expected === "indeterminate"
             ? state === "mixed"
@@ -5414,7 +5524,7 @@ export function engine(render: (root: SnapNode) => string) {
         return { passed: empty, observed: empty ? "empty" : "not empty" }
       }
       case "Editable": {
-        const editable = editableKind(element) && enabled(element) && !readOnly(element)
+        const editable = editableControl(element)
         return { passed: editable, observed: editable ? "editable" : "not editable" }
       }
       case "Role": {
@@ -5434,7 +5544,7 @@ export function engine(render: (root: SnapNode) => string) {
         return { passed: expectation.not ? !matches : matches, observed: text }
       }
       case "Values": {
-        const control = textSelectionTarget(element)
+        const control = controlTarget(element)
         if (!(control instanceof HTMLSelectElement) || !control.multiple) {
           return { passed: false, observed: "not a select element with a multiple attribute" }
         }
@@ -5446,7 +5556,7 @@ export function engine(render: (root: SnapNode) => string) {
         }
       }
       case "Value": {
-        const value = valueOf(element)
+        const value = valueOf(controlTarget(element))
         const matcher = expectation.expected
         return {
           passed: value !== null &&
@@ -5819,11 +5929,8 @@ export function engine(render: (root: SnapNode) => string) {
       return false
     }
     for (const owner of documentElements()) {
-      const ids = dom.getAttribute(owner, "aria-owns")
-      if (ids === null) continue
-      for (const id of ids.split(ID_SEPARATOR)) {
-        const target = id === "" ? null : byId(owner, id)
-        if (target === null || owners.has(target) || above(owner, target)) continue
+      for (const target of referencedElements(owner, "aria-owns")) {
+        if (owners.has(target) || above(owner, target)) continue
         owners.set(target, owner)
         const list = owns.get(owner)
         if (list === undefined) owns.set(owner, [target])
@@ -5965,6 +6072,7 @@ export function engine(render: (root: SnapNode) => string) {
     hiddenDescriptionCache.clear()
     inertness = undefined
     inertAncestors.clear()
+    selectsAbove.clear()
     insideModal.clear()
     escaped = undefined
     namesFromContent.clear()
@@ -6160,14 +6268,25 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   /**
-   * How the walk reads an element: `absent` when it and its subtree add nothing, `inert` when it is inert, and
-   * otherwise whether it is shown or only holds what may be (`visibility: hidden`, a `display: contents` element).
+   * How the walk reads an element: `absent` when it and its subtree add nothing (including inside a select when the
+   * select is hidden from accessibility, the element or an ancestor below the select is `display: none`, or an
+   * ancestor up to and including the select doesn't render its child or has a box (`display !== "contents"`) and skips
+   * its content with `content-visibility: hidden`, excluding its descendants rather than the ancestor itself),
+   * `inert` when it is inert, and otherwise whether it is shown or only holds what may be (`visibility: hidden`, a
+   * `display: contents` element).
    */
   const presence = (element: Element): "absent" | "inert" | "hidden" | "shown" => {
     if (dom.getAttribute(element, "aria-hidden") === "true") return "absent"
     if (inert(element)) return "inert"
     const display = getComputedStyle(element).display
     if (display === "none") return "absent"
+    // Nothing inside a closed select has a box, so selectPresence decides it from the select's hiddenness, display:
+    // none on the element or an ancestor below the select, child rendering and skipped content (content-visibility:
+    // hidden on a non-display: contents ancestor, excluding its descendants rather than the ancestor itself) up to and
+    // including the select, and the element's own visibility, as hiddenFromAccessibility does, pruning absent subtrees
+    // immediately
+    const select = selectOf(element)
+    if (select !== null) return selectPresence(element, select)
     if (display !== "contents" && !dom.checkVisibility(element)) return "absent"
     const shown = display === "contents"
       ? contentsShown(element)
@@ -6693,6 +6812,8 @@ export function engine(render: (root: SnapNode) => string) {
       readonly scroll?: boolean
       /** For an iframe: answer it with its identity, `[element, identity]`, which later requests check. */
       readonly identify?: boolean
+      /** Answer the control the element stands for, as a form action acts on: a label's control. */
+      readonly control?: boolean
     }
     clearTreeCaches()
     let found: Array<Element>
@@ -6728,6 +6849,7 @@ export function engine(render: (root: SnapNode) => string) {
     if (request.scroll === true && !inViewport(one)) {
       dom.scrollIntoView(one, { block: "center", inline: "center", behavior: "instant" })
     }
+    if (request.control === true) return controlTarget(one)
     return request.identify === true ? [one, frameIdentity(one)] : one
   }
 
@@ -6961,6 +7083,7 @@ export function engine(render: (root: SnapNode) => string) {
       hiddenDescriptionCache.clear()
       inertness = undefined
       inertAncestors.clear()
+      selectsAbove.clear()
       insideModal.clear()
       escaped = undefined
       const name = full ? accessibleName(element, hiddenFromAccessibility(element)) : ""

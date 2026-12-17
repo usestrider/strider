@@ -94,9 +94,6 @@ export type BoundingBox = typeof BoundingBox.Type
  * Expectations fail with `ExpectationFailed`, as they do for invalid CSS selectors.
  * `disabled` is supported for every role.
  *
- * On stock WebKit, use `includeHidden: true` for native options, which the current visibility
- * rules exclude; `checkVisibility` reports false for these options.
- *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -305,10 +302,14 @@ export interface Queries<L> {
    *
    * **Details**
    *
-   * An element's role is the first token of its `role` attribute that Strider knows, or else its implicit
-   * role under HTML-AAM, and its name is computed under accname 1.2. Elements outside the accessibility tree
-   * (`aria-hidden`, `display: none`, `visibility: hidden`, the `hidden` attribute, and inert elements) aren't
-   * matched unless `includeHidden` is set, which also counts hidden descendants in their names. An element is inert
+   * An element's role is the first token of its `role` attribute that Strider knows, in any ASCII case, so
+   * `role="Button"` is a button, or else its implicit role under HTML-AAM, and its name is computed under
+   * accname 1.2. A reference such as `aria-labelledby` or `aria-describedby` names the elements its ids name, or,
+   * when it names no ids, those set through its element property, such as `ariaLabelledByElements`. Elements outside
+   * the accessibility tree (`aria-hidden`, `display: none`, `visibility: hidden`, the `hidden` attribute, and inert
+   * elements) aren't matched unless `includeHidden` is set. What a closed `<select>` holds, its options and their
+   * content, is in the tree while the select is, unless its own styles hide it or the select or an ancestor hides or
+   * skips its content. `includeHidden` also counts hidden descendants in names. An element is inert
    * when it or an ancestor has the `inert` attribute, or, while a modal dialog opened with `showModal()` is open,
    * when it is outside the topmost one. The topmost modal dialog isn't inert because of its ancestors, so it and its
    * content stay matched inside an inert subtree. The topmost is the open modal dialog that comes last in document
@@ -927,6 +928,10 @@ export interface ReadonlyLocator
   /**
    * The value of the one matching form control.
    *
+   * **Details**
+   *
+   * A match that is a label, or text inside one, stands for the label's control, whose value this reads.
+   *
    * **Example** (Reading a quantity field)
    *
    * ```ts import.meta.vitest
@@ -993,6 +998,8 @@ export interface ReadonlyLocator
    *
    * **Details**
    *
+   * A match that is a label, or text inside one, stands for the label's control, whose state this reads.
+   *
    * Text inputs, settable inputs (date, datetime-local, month, week, time, color, and range),
    * textareas, and inherited contenteditable elements qualify when enabled and not read-only.
    * Native disabled state, including disabled fieldsets, and aria-disabled="true" on the element
@@ -1029,6 +1036,8 @@ export interface ReadonlyLocator
    *
    * **Details**
    *
+   * A match that is a label, or text inside one, stands for the label's control, whose state this reads.
+   *
    * An element inside a button, or inside an element with the role `button`, `checkbox`, or `radio`, is enabled only
    * when it and the nearest such control both are. The control is found through shadow roots and the slots the
    * element is assigned to: a span inside a disabled button is disabled. Inputs, textareas, selects, and editable
@@ -1052,6 +1061,9 @@ export interface ReadonlyLocator
    * Whether the one match is checked now.
    *
    * **Details**
+   *
+   * A match that is a label, or text inside one, stands for the label's control, whose state this reads;
+   * a label that is itself an ARIA checkable keeps its own state.
    *
    * Native checkbox and radio inputs use their checked property, including when indeterminate.
    * ARIA roles checkbox, radio, switch, menuitemcheckbox, menuitemradio, option, and treeitem use
@@ -1994,6 +2006,8 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Details**
    *
+   * A match that is a label, or text inside one, stands for the label's control: the action acts on that control, and checks visibility on the match itself.
+   *
    * It's `fill("")`: the contents are selected and deleted with a key, or a value that isn't typed is set to empty.
    * Its focusing step runs as a user gesture, and it fails as `fill` does when the element doesn't keep the focus.
    *
@@ -2050,6 +2064,8 @@ export interface Locator extends ReadonlyLocator {
    * Replaces the value of an input or editable element. Checks: visible, enabled, editable, notInert.
    *
    * **Details**
+   *
+   * A match that is a label, or text inside one, stands for the label's control: the action acts on that control, and checks visibility on the match itself.
    *
    * - A text input, a textarea, or a `contenteditable` element is focused and its contents selected from an
    *   isolated world of Strider's, then the value is inserted as text, as an input method would: with no key
@@ -2229,6 +2245,8 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Details**
    *
+   * A match that is a label, or text inside one, stands for the label's control: the action acts on that control, and checks visibility on the match itself.
+   *
    * The values are those of the chosen options that are still selected once `input` and `change` have run, read
    * as they are then, in document order. The action selects every matching option on a `<select>` with
    * `multiple`, and only the matching option that comes first in the document on one without it, so that gives one
@@ -2266,6 +2284,8 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Details**
    *
+   * A match that is a label, or text inside one, stands for the label's control: the action acts on that control, and checks visibility on the match itself.
+   *
    * Launched browsers read local paths directly; relative paths require the captured Effect `Path` service.
    * Attached browsers transfer local files through captured `FileSystem` and `Path` services. A local read failure
    * is `FileUnreadable`; an element other than a file input is `WrongElement`. Launched local paths can combine
@@ -2275,7 +2295,11 @@ export interface Locator extends ReadonlyLocator {
    * multiple inputs rather than replacing an existing selection. A launched browser's local folder selects the
    * files under it, with their paths from the folder, where the capability `upload.folders` says so (Chromium);
    * Firefox and stock WebKit fail it, or a `remote` folder, with `Unsupported` before the input changes. It returns
-   * once the input holds the new files, a folder's included. See `FileInput.local` for deployment caveats.
+   * once the input holds the new files, a folder's included. A launched browser's local path with no file is
+   * `FileUnreadable`, naming the path, before the input changes: Strider checks it through the captured
+   * `FileSystem` before the browser is asked. Without that service the browser decides: Firefox refuses it the same
+   * way, while Chromium and stock WebKit put the file on the input and the page's read of it fails. See
+   * `FileInput.local` for deployment caveats.
    *
    * **Gotchas**
    *

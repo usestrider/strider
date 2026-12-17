@@ -32,6 +32,8 @@ import * as Schema from "effect/Schema"
 import type * as SchemaAST from "effect/SchemaAST"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
+import * as Tracer from "effect/Tracer"
+import * as Deadline from "../Deadline.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import * as Transport from "../protocol/Transport.ts"
@@ -39,6 +41,7 @@ import { ConnectionLost } from "../protocol/Transport.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as EndpointSource from "./endpointSource.ts"
 import * as Ingestion from "./ingestion.ts"
+import * as OperationKey from "./operationKey.ts"
 import { type Subscriber, SubscriberBuffer } from "./subscriberBuffer.ts"
 import * as Tracing from "./tracing.ts"
 
@@ -140,6 +143,15 @@ export const CommandDeadline: Context.Reference<Option.Option<MonotonicInstant.M
   { defaultValue: () => Option.none() }
 )
 
+/**
+ * Signaled by `boundedAdapter.ts` when an operation stops waiting on a creation (by deadline or interruption),
+ * so a creation that has already acquired its browser resource can stop waiting on held facts and dispose it at once.
+ */
+export const CreationAbandoned: Context.Reference<Option.Option<Deferred.Deferred<void>>> = Context.Reference(
+  "@usestrider/browser/internal/ProtocolClient/CreationAbandoned",
+  { defaultValue: () => Option.none() }
+)
+
 /** Why a session's model can't be trusted any more. */
 export type IntegrityFailure =
   | { readonly _tag: "Undecodable"; readonly method: string; readonly issue: string }
@@ -176,6 +188,11 @@ export interface Synced {
   readonly through: number
   /** Installs the snapshot into the model, in the worker, before the held events are folded. */
   readonly apply: Effect.Effect<void>
+  /**
+   * Runs in a fiber of its own once the session's snapshot and held events have folded and the session is unheld,
+   * after any overlapping syncs or resyncs settle, unless the session ended.
+   */
+  readonly after?: Effect.Effect<void> | undefined
 }
 
 /** What a fold may do to the client's sessions. */
@@ -187,7 +204,8 @@ export interface FoldControl {
    * its held events are folded first: on the snapshot, or on their own if the sync fails, unless folding them loses
    * integrity again, when the rest are dropped. A resync isn't started once the end is received, though a first sync
    * is. Overlapping syncs apply their snapshots as they complete, each with every held event after it folded on
-   * top. `live` selects events the
+   * top. Any `after` effect on `Synced` runs in a fiber of its own once the session's pending syncs and resyncs
+   * settle and it is unheld, unless the session ended. `live` selects events the
    * snapshot does not represent, whose decisions must be folded while syncing so the browser can produce the
    * snapshot. They are never replayed.
    */
@@ -463,6 +481,17 @@ interface SessionState {
   readonly handle: Session
   readonly ingest: Ingestion.Ingest
 }
+
+/**
+ * What the client's own fibers run in: the context it's made in, without the operation that made it, its deadlines
+ * or its span. The reader, the worker and the event handlers outlive that operation, such as a launch, so neither
+ * its deadline nor its span is theirs, nor is a span of a command an event handler sends a step of it.
+ */
+const apart = <R>(context: Context.Context<R>): Context.Context<R> =>
+  Context.omit(Context.Service<never, unknown>(OperationKey.CurrentKey), Tracer.ParentSpan)(context).pipe(
+    Context.add(Deadline.CurrentDeadline, Option.none()),
+    Context.add(CommandDeadline, Option.none())
+  ) as Context.Context<R>
 
 /**
  * Starts a client on a transport. The reader and the worker run in the scope; closing the scope stops them
@@ -986,4 +1015,4 @@ export const make: (
     children: (session) => Array.from(states.get(session)?.children ?? [], (child) => child.handle),
     closed: Deferred.await(closed)
   } satisfies Client
-})
+}, (self) => Effect.updateContext(self, apart))

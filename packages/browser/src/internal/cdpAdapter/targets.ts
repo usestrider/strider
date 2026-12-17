@@ -5,12 +5,14 @@
  *   session auto-attaches its out-of-process frames and its workers. A launched browser pauses every new page
  *   before its scripts run; an attached one pauses only frames and workers of pages it attached to, so a user's
  *   tab is never paused (probe 22).
- * - **The gate** writes domain enablement, the frame tree snapshot, the lifecycle and Runtime replays, which
- *   follow the snapshot so they fold on top of it, auto-attachment and the declarations before resuming a paused
- *   target, then collects their replies. Waiting for renderer replies
- *   before resume deadlocks a popup in a new browsing context group. Resume also runs on failure. The gate
- *   never waits on another target: a paused popup blocks its opener. A page's dialogs fold while its gate waits,
- *   since a dialog holds back the renderer's replies until it closes.
+ * - **The gate** runs while a target is paused. For a paused page it writes domain enablement, the frame tree
+ *   snapshot, the lifecycle and Runtime replays (which follow the snapshot so they fold on top of it),
+ *   auto-attachment and the declarations before resuming the target, then collects their replies; waiting for
+ *   renderer replies before resume deadlocks a popup in a new browsing context group. For a paused out-of-process
+ *   iframe it collects the setup and frame-tree snapshot while still paused, then resumes in `Synced.after` once
+ *   the snapshot and held events have folded and the session is unheld, so post-resume events fold in wire order.
+ *   Resume also runs on failure. The gate never waits on another target: a paused popup blocks its opener. A
+ *   page's dialogs fold while its gate waits, since a dialog holds back the renderer's replies until it closes.
  */
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -50,6 +52,8 @@ import {
   type PageEntry,
   pageless,
   placement,
+  requestScope,
+  settleUndecided,
   type State,
   type TargetEntry,
   type WorkerGate
@@ -217,8 +221,12 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       state.targets.set(session, newTarget(state, kind, info, session, undefined, undefined))
       state.control.sync(
         session,
-        resume(session, params.waitingForDebugger).pipe(
-          Effect.as({ through: 0, apply: Effect.void } satisfies ProtocolClient.Synced)
+        Effect.succeed(
+          {
+            through: 0,
+            apply: Effect.void,
+            after: params.waitingForDebugger ? resume(session, true) : undefined
+          } satisfies ProtocolClient.Synced
         )
       )
       return
@@ -244,7 +252,10 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   if (target === undefined || target.ended) return
   target.ended = true
   // Its requests' `ExtraInfo` and ends can't come now: their held responses go with the headers they have
-  releaseHeld(state, (request) => request.target === target)
+  releaseHeld(
+    state,
+    (request) => request.target === target || request.responder === target || requestScope(request.target) === target
+  )
   release(target)
   interceptsWritten(target)
   target.proxyAuth?.clear()
@@ -256,6 +267,9 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   }
   for (const [key, pending] of state.pendingAttribution) {
     if (pending.target === target) dropPending(state, key, true)
+  }
+  for (const [key, undecided] of state.undecidedPauses) {
+    if (undecided.target === target) state.undecidedPauses.delete(key)
   }
   // A preflight still waiting for the request it precedes is never reported, nor are its events
   for (const [key, waiting] of state.awaitingInitiator) {
@@ -314,15 +328,27 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
 export const lost = (state: State, session: ProtocolClient.Session) => {
   // A resync cannot recover discarded chunks. Keep independent native totals, but never publish an undercount.
   for (const request of state.requests.values()) {
-    if (request.target.session !== session) continue
+    if (request.target.session !== session && request.responder?.session !== session) continue
     const sizes = request.frame?.page.context.requestSizes?.get(request.hop)
     if (sizes !== undefined) sizes.decoded = undefined
   }
+  // A pause waiting for a request event that may have been discarded goes on as the page's request
+  settleUndecided(state, session)
   // Nor can it say whether a held response's `ExtraInfo` or end was among what it discarded, so they go now
-  releaseHeld(state, (request) => request.target.session === session)
+  releaseHeld(
+    state,
+    (request) =>
+      request.target.session === session || request.responder?.session === session ||
+      requestScope(request.target).session === session
+  )
   // A response still to come may be promised an `ExtraInfo` that was discarded before it
   for (const request of state.requests.values()) {
-    if (request.target.session === session) mayMissExtraInfo(state, request)
+    if (
+      request.target.session === session || request.responder?.session === session ||
+      requestScope(request.target).session === session
+    ) {
+      mayMissExtraInfo(state, request)
+    }
   }
   const target = state.targets.get(session)
   if (target?.kind === "page" && target.page !== undefined) {
@@ -527,10 +553,12 @@ const gate = Effect.fnUntraced(
       })
     ))
     // Only a page's setup is staged: queued and sent together with the resume. An iframe that is waiting for the
-    // debugger resumes only after its setup ends, so that setup must not await a reply from its renderer, which
-    // stays paused until then (a `Page.createIsolatedWorld` there hangs the page's load).
+    // debugger finishes its setup while still paused, then resumes in `Synced.after` once its snapshot and held
+    // events have folded and its session is unheld, so post-resume events fold in wire order rather than parking
+    // behind the sync. Its setup must not await a reply from its renderer, which stays paused until then (a
+    // `Page.createIsolatedWorld` there hangs the page's load).
     const staged = waiting && target.kind === "page"
-    return yield* snapshot(
+    const synced = yield* snapshot(
       state,
       target,
       page,
@@ -540,9 +568,10 @@ const gate = Effect.fnUntraced(
       release,
       waiting
     ).pipe(
-      staged ? Effect.onError(() => resumed ? Effect.void : release) : Effect.ensuring(release),
+      Effect.onError(() => resumed ? Effect.void : release),
       Effect.scoped
     )
+    return !staged && waiting ? { ...synced, after: release } : synced
   }
 )
 
@@ -604,7 +633,7 @@ export const webSocketGate: ContextGate = Effect.fnUntraced(
   function*(state, target, page, waiting, adopted) {
     const synced = yield* gate(state, target, page, waiting, adopted)
     return {
-      through: synced.through,
+      ...synced,
       apply: synced.apply.pipe(Effect.andThen(Effect.suspend(() => {
         HostBridge.flush(state, target)
         return state.buffer.flush
@@ -717,13 +746,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     // A service worker that stopped, as `ServiceWorker.stopWorker` stops one, starts again on the session that
     // holds it, with no new attach: `Inspector.targetCrashed`, then this event, then its old realm cleared and a new
-    // one created. It waits for the debugger as a new worker does, so it is resumed here. The rest of its gate's
-    // setup holds across the restart: the session's domains stay enabled, its interception and overrides stay
-    // written (recorded on Chromium 155). A shared worker that ends detaches, and one started again is a new target
+    // one created. It waits for the debugger as a new worker does, so it is resumed after the flush without
+    // holding the already-live session. The rest of its gate's setup holds across the restart: the session's
+    // domains stay enabled, its interception and overrides stay written (recorded on Chromium 155). A shared worker
+    // that ends detaches, and one started again is a new target
     .on(Inspector.targetReloadedAfterCrash, (_params, { state, target }) => {
       if (target?.kind !== "service_worker") return
-      state.control.sync(
-        target.session,
-        resume(target.session, true).pipe(Effect.as({ through: 0, apply: Effect.void } satisfies ProtocolClient.Synced))
-      )
+      state.buffer.later(resume(target.session, true))
     })

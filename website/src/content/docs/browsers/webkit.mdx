@@ -70,8 +70,9 @@ refuse launch with `ConnectionFailed`. A procfs read failure stops ownership att
 connection, then waits for a child exit event within the remaining launch deadline. If no exit is observed,
 refusal retains the original access error. A child exit observed during startup reports `ProcessExited`, with
 an exit code when available and stderr collected within that same deadline; its message ends with stderr's last 20
-lines. If an exited wrapper leaves descendants holding stderr open, reporting `ProcessExited` can consume the remaining launch budget. An ordinary readiness timeout uses
-the `handshake` stage; explicit ownership and access refusals use `refused`. Both errors explain the applicable
+lines. If an exited wrapper leaves descendants holding stderr open, reporting `ProcessExited` can consume the remaining launch budget. A process still starting at the
+[deadline](/docs/deadlines) fails with `Deadline.Timeout`, which lists the startup stages it reached; explicit ownership and access refusals use
+`ConnectionFailed`'s `refused` stage. `ProcessExited` and `ConnectionFailed` explain the applicable
 launch requirements and the attach alternative; use [`WebKit.layerAttach`](#attaching) with an externally managed
 inspector HTTP endpoint instead.
 
@@ -233,6 +234,10 @@ request that redirects or fails leaves it out too. Request bodies come as text. 
 [`cause`](/docs/events/request-origins#the-cause) is never `Preflight`, and a `Parser` cause has no column,
 since WebKit reports neither; a `Script` cause's stack starts with the native function the script called, such as
 `fetch`. The capability `requests.cause` is `partial` here.
+
+**[Routes](/docs/events/routes) never see CORS preflights.** Stock WebKit never pauses an `OPTIONS` preflight at either
+the request or response phase: fulfilling a preflighted cross-origin request sends no preflight, while continuing it
+sends `OPTIONS` straight to the server unrouted.
 
 **No HTTP authentication.** There's no [`auth` route](/docs/events/routes#http-authentication), and a navigation to
 a page that asks for credentials never commits, so it times out, where Firefox gives the page the server's `401`

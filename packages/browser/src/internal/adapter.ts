@@ -23,6 +23,7 @@ import type * as Stream from "effect/Stream"
 import type * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Browser from "../Browser.ts"
 import type * as ConsoleMessage from "../ConsoleMessage.ts"
+import type * as Deadline from "../Deadline.ts"
 import type * as Dialog from "../Dialog.ts"
 import type * as Download from "../Download.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
@@ -1068,12 +1069,15 @@ export type AdapterErrorReason =
   }
   | { readonly _tag: "Gone"; readonly target: TargetDescription; readonly reason: Target.CloseReason }
   | { readonly _tag: "Unsupported"; readonly capability: string; readonly hint: string }
+  /** A local file the browser was given by path and couldn't read, such as one that isn't there. */
+  | { readonly _tag: "FileUnreadable"; readonly path: string; readonly hint: string }
   | { readonly _tag: "Foreign"; readonly id: string }
   | { readonly _tag: "Protocol"; readonly error: Protocol.ProtocolError }
 
 /**
- * An adapter operation's failure. `unsent` marks an input write that failed before any of its input was written,
- * so there is nothing of it to release.
+ * An adapter operation's failure. `unsent` marks an operation that failed before reaching the page, such as an input
+ * write before any input was written or an evaluation targeting a realm already replaced before execution, so there is
+ * nothing of it to release and a handle-free retry cannot duplicate side effects.
  */
 export class AdapterError extends Data.TaggedError("AdapterError")<{
   readonly reason: AdapterErrorReason
@@ -1093,6 +1097,8 @@ export class AdapterError extends Data.TaggedError("AdapterError")<{
         return `${reason.target._tag} gone: ${reason.reason._tag}`
       case "Unsupported":
         return `Unsupported: ${reason.capability} (${reason.hint})`
+      case "FileUnreadable":
+        return `Can't read ${reason.path} (${reason.hint})`
       case "Foreign":
         return `${reason.id} wasn't minted by this connection`
       case "Protocol":
@@ -1101,7 +1107,7 @@ export class AdapterError extends Data.TaggedError("AdapterError")<{
   }
 }
 
-/** The error, marked as an input write's failure before any of its input was written. */
+/** The error, marked as a failure before the operation reached the page. */
 export const unsent = (error: AdapterError): AdapterError => new AdapterError({ reason: error.reason, unsent: true })
 
 /**
@@ -1249,9 +1255,13 @@ export interface AdapterConnection {
   readonly closeBrowser: () => Effect.Effect<void, AdapterError>
 
   // Contexts and pages
+  /**
+   * Creates a context. A backend that starts a browser process for it, as stock WebKit's launch does, fails with
+   * the calling operation's `Timeout` when that process is still starting at its deadline.
+   */
   readonly createUserContext: (
     options: UserContextOptions
-  ) => Effect.Effect<UserContext.Id, AdapterError>
+  ) => Effect.Effect<UserContext.Id, AdapterError | Deadline.Timeout>
   /**
    * Removes a context, returning once the browser has answered; its end, after its pages', is `UserContextRemoved`,
    * which L1 waits for (`Model.remove`). A second call while the removal is under way does nothing.
@@ -1303,10 +1313,15 @@ export interface AdapterConnection {
    * under the call. An answer to a call by value stands though its page closed before the adapter read it, whichever
    * the browser sent first (Firefox reports the realm's end before the answer), so a call that closed its own page
    * succeeds where the browser answers it. A call whose answer misses the command's deadline fails with that
-   * `NoReply`, its page closed or not, since nothing said whether it ran. A call that returns a handle ends with its
-   * realm, and so does a call whose realm a navigation ended. On stock WebKit, an answer still to come is waited for
-   * only when a script closed the page, and a value that holds nodes, which go with the realm and take more commands
-   * in it to read, ends with the realm however the page closed.
+   * `NoReply`, its page closed or not, since nothing said whether it ran. On Firefox, when a download replaces a
+   * same-document window realm (`regainWindow`), an initial call by value survives onto the replacement realm (so a
+   * late by-value answer, including a primitive, still resolves), and a lookup miss or pre-execution missing-realm
+   * refusal for a live replacement realm is marked `unsent` so a handle-free call can retry without repeating side
+   * effects. A call that returns a handle (whether an object or a primitive `JSHandle`) always ends with its owning
+   * realm (including across same-document recovery, with any executed handle reply arriving after the realm ended
+   * rejected without `unsent` and its root handle disowned), and so does a call whose realm a navigation ended. On
+   * stock WebKit, an answer still to come is waited for only when a script closed the page, and a value that holds
+   * nodes, which go with the realm and take more commands in it to read, ends with the realm however the page closed.
    */
   readonly evaluate: (realm: Target.RealmId, call: EvaluationCall) => Effect.Effect<RemoteResult, AdapterError>
   /**

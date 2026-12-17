@@ -18,6 +18,7 @@ import type * as ProtocolClient from "../protocolClient.ts"
 import * as Sizes from "../requestSizes.ts"
 import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
+import { wireFrames } from "./console.ts"
 import {
   type Event,
   frameKey,
@@ -209,6 +210,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         request.hop = state.ids.hop(request.id, request.redirects)
         request.url = params.request.url
         request.postData[request.redirects] = params.request.postData
+        request.method = params.request.method
         request.requestHeaders = params.request.headers
         state.hops.set(request.hop, request)
       } else {
@@ -252,8 +254,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           finished: Deferred.makeUnsafe(),
           fulfilled: false,
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
-          cause: Kit.requestCause(params.initiator, params.initiator.stackTrace?.callFrames, 1),
+          cause: Kit.requestCause(params.initiator, wireFrames(params.initiator.stackTrace?.callFrames), 1),
           postData: [params.request.postData],
+          method: params.request.method,
           requestHeaders: params.request.headers,
           kept: undefined
         }
@@ -380,8 +383,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         finished: Deferred.makeUnsafe(),
         fulfilled: false,
         resourceType: resourceTypes[resource.type] ?? "other",
-        cause: Kit.requestCause(params.initiator, params.initiator.stackTrace?.callFrames, 1),
+        cause: Kit.requestCause(params.initiator, wireFrames(params.initiator.stackTrace?.callFrames), 1),
         postData: [],
+        method: "GET",
         requestHeaders: resource.response?.requestHeaders ?? ({} as Network.Headers),
         kept: undefined
       }
