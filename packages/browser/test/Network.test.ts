@@ -940,6 +940,54 @@ describe("A HAR an export writes", () => {
     assert.deepStrictEqual(minimal.log.pages, [])
   })
 
+  it("combines loads with an unattributed WebSocket handshake's page using the earlier timestamp", () => {
+    const handshakeFirst = "N1" as Target.NavigableId
+    const loadFirst = "N2" as Target.NavigableId
+    const handshakeOnly = "N3" as Target.NavigableId
+    const handshake = (hop: string, page: Target.NavigableId, instant: number): Har.Recorded => {
+      const recorded = answered(
+        new NetworkRequest.NetworkRequest({
+          ...sent("GET", "ws://shop.example.com/socket", "text/plain", hop),
+          resourceType: "webSocket",
+          initiator: { _tag: "Unattributed" },
+          at: at(instant)
+        }),
+        { status: 101, headers: {} },
+        { request: bytes(""), response: bytes("") }
+      )
+      return {
+        ...recorded,
+        hop: Option.map(recorded.hop, (entry) => ({
+          ...entry,
+          page: Option.some({ id: page } as Model.PageEntry)
+        }))
+      }
+    }
+    const loads: ReadonlyArray<Har.Load> = [
+      { navigable: handshakeFirst, document: "D1" as Target.DocumentId, at: at(6) },
+      { navigable: loadFirst, document: "D2" as Target.DocumentId, at: at(2) }
+    ]
+    const entries = [
+      handshake("WS1", handshakeFirst, 4),
+      handshake("WS2", loadFirst, 8),
+      handshake("WS3", handshakeOnly, 10)
+    ]
+    const { log } = Har.logOf(entries, loads, clock, full([]), { name: "Chromium", version: "155" })
+    assert.deepStrictEqual(log.log.pages, [
+      { startedDateTime: "2026-10-30T00:00:00.002Z", id: loadFirst, title: loadFirst, pageTimings: {} },
+      { startedDateTime: "2026-10-30T00:00:00.004Z", id: handshakeFirst, title: handshakeFirst, pageTimings: {} },
+      { startedDateTime: "2026-10-30T00:00:00.010Z", id: handshakeOnly, title: handshakeOnly, pageTimings: {} }
+    ])
+    assert.deepStrictEqual(
+      log.log.entries.map((entry) => ({ pageref: entry.pageref, hasFrameref: "_frameref" in entry })),
+      [
+        { pageref: handshakeFirst, hasFrameref: false },
+        { pageref: loadFirst, hasFrameref: false },
+        { pageref: handshakeOnly, hasFrameref: false }
+      ]
+    )
+  })
+
   it("writes 0 as the size of a request that sent no body, and -1 where its body wasn't read", () => {
     const get = sent("GET", "https://shop.example.com/", "text/plain", "Q1.0")
     const hop = answered(get, { status: 200, headers: {} }, { request: bytes(""), response: bytes("") })

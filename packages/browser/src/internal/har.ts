@@ -7,7 +7,9 @@
  *   response's unless `content` is `omit`. A recording keeps every entry: its subscription has no bound.
  * - **Pages.** One for each navigable a top-level document committed in while the recording lived, whether or
  *   not the browser reported a request for it (a `data:` document has none), whatever the URL filter, which
- *   chooses entries; and one for each frame an entry names. A page starts at its first load or request.
+ *   chooses entries; and one for each frame or page an entry names (falling back to the hop's page where the
+ *   browser names no frame, as on a Chromium or WebKit WebSocket handshake). A page starts at its first load or
+ *   request.
  * - **Order.** A request, a load, a connection or a frame is recorded as the event is published, inside the fold
  *   (`Events.observe`), so entries, loads and frames are in the order they were published, and an event published
  *   before stopping or an export, such as a navigation's before `goto` returns, is in the HAR. Nothing published
@@ -157,6 +159,16 @@ export const collect = (
 const hasBody = (status: number) =>
   !(status >= 300 && status < 400) && status !== 204 && status !== 205 && status !== 101
 
+/**
+ * The page a recorded hop's entry belongs to: its frame where the browser names one, else the page the model folded
+ * the hop under, as a Chromium or WebKit WebSocket handshake's, whose frame is unknown.
+ */
+const pageOf = (recorded: Recorded): Option.Option<Target.NavigableId> =>
+  Option.orElse(
+    NetworkRequest.frame(recorded.request),
+    () => Option.map(Option.flatMap(recorded.hop, (hop) => hop.page), (page) => page.id)
+  )
+
 /** A WebSocket's URL with the scheme its handshake request would have, so either form compares equal. */
 const socketUrl = (url: string): string => url.replace(/^ws(s?):/, "http$1:")
 
@@ -208,48 +220,68 @@ export const start = (
       followed++
       yield* SubscriptionRef.set(count, followed)
     })
-    // Each connection's handshake, once it is claimed
-    const sockets = new Map<Model.ConnectionEntry, Recorded>()
-    // The connections whose handshake hasn't been recorded yet, and the frames they reported meanwhile
-    const waiting: Array<
-      { readonly connection: Model.ConnectionEntry; readonly frames: Array<NetworkConnection.Frame> }
-    > = []
-    // Each handshake takes one connection's frames
-    const claimed = new Set<Recorded>()
-    // A handshake is the connection's when it has its URL and came from its page, and its frame where that is known
-    const unclaimed = (connection: Model.ConnectionEntry) =>
-      entries.find((each) => {
-        if (
-          claimed.has(each) || each.request.resourceType !== "webSocket" ||
-          socketUrl(each.request.url) !== socketUrl(connection.url)
-        ) {
-          return false
-        }
-        const frame = NetworkRequest.frame(each.request)
-        if (connection.frame !== undefined && !Option.contains(frame, connection.frame)) return false
-        // A handshake whose hop names no page belongs to the page of its frame, the page's own for a main frame
-        const page = Option.flatMap(each.hop, (hop) => hop.page).pipe(
-          Option.map((page) => page.id),
-          Option.orElse(() => connection.frame === undefined ? frame : Option.some(connection.page.id))
-        )
-        return Option.contains(page, connection.page.id)
-      })
-    // Matches waiting connections to the handshakes recorded so far, the earliest connection first
-    const claim = () => {
-      for (let index = 0; index < waiting.length;) {
-        const { connection, frames } = waiting[index]!
-        const handshake = unclaimed(connection)
-        if (handshake === undefined) {
-          index++
+    interface Observed {
+      readonly connection: Model.ConnectionEntry
+      readonly url: string
+      readonly frames: Array<NetworkConnection.Frame>
+      readonly release: () => void
+      handshake: Recorded | undefined
+      ambiguous: boolean
+    }
+    const handshakes: Array<Recorded> = []
+    const observed: Array<Observed> = []
+    // A handshake is the connection's when the browser named its hop directly, or when it has its URL and came from
+    // its page, and its frame where both know it: Chromium's and WebKit's handshakes in a page's own process name no
+    // frame
+    const matches = (item: Observed, each: Recorded): boolean => {
+      // The browser's own connection names its handshake
+      if (item.connection.handshake !== undefined) return each.request.hop === item.connection.handshake
+      if (socketUrl(each.request.url) !== item.url) return false
+      const frame = NetworkRequest.frame(each.request)
+      const sameFrame = item.connection.frame !== undefined && Option.contains(frame, item.connection.frame)
+      if (item.connection.frame !== undefined && Option.isSome(frame) && !sameFrame) return false
+      // A handshake whose hop names no page belongs to the page of its frame, the page's own for a main frame
+      const page = Option.flatMap(each.hop, (hop) => hop.page).pipe(
+        Option.map((page) => page.id),
+        Option.orElse(() => sameFrame ? Option.some(item.connection.page.id) : frame)
+      )
+      return Option.contains(page, item.connection.page.id)
+    }
+    const detach = (item: Observed) => {
+      if (item.handshake !== undefined) {
+        item.handshake.frames.length = 0
+        item.handshake.observedBy = Option.none()
+        item.handshake = undefined
+      }
+      item.frames.length = 0
+      item.ambiguous = true
+      item.release()
+    }
+    // Attach frames only when one connection and one handshake match each other uniquely; a second matching
+    // connection or handshake detaches any earlier frames so a HAR never attributes one socket's messages to another
+    const reconcile = () => {
+      for (const item of observed) {
+        if (item.ambiguous) continue
+        const candidates = handshakes.filter((each) => matches(item, each))
+        if (candidates.length === 0) continue
+        if (candidates.length > 1) {
+          detach(item)
           continue
         }
-        waiting.splice(index, 1)
-        claimed.add(handshake)
-        handshake.observedBy = Option.some(connection.observedBy)
-        for (const frame of frames) handshake.frames.push(frame)
-        // Later frames go to the handshake as they are published
-        frames.length = 0
-        sockets.set(connection, handshake)
+        const handshake = candidates[0]!
+        const claimants = observed.filter((other) => matches(other, handshake))
+        if (claimants.length > 1) {
+          for (const other of claimants) detach(other)
+          continue
+        }
+        if (item.handshake !== handshake) {
+          item.handshake = handshake
+          handshake.observedBy = Option.some(item.connection.observedBy)
+          if (item.frames.length > 0) {
+            for (const frame of item.frames) handshake.frames.push(frame)
+            item.frames.length = 0
+          }
+        }
       }
     }
     // Each subscription below records an event as the fold publishes it, so the entries, the loads and a
@@ -268,8 +300,11 @@ export const start = (
         done: Deferred.makeUnsafe<void>()
       }
       entries.push(recorded)
+      if (settings.webSocketFrames !== undefined && recorded.request.resourceType === "webSocket") {
+        handshakes.push(recorded)
+        reconcile()
+      }
       Queue.offerUnsafe(unfollowed, recorded)
-      claim()
     }).pipe(Scope.provide(own))
     // A load has a page whatever its URL, as the filter chooses entries, not pages; a frame's load has none
     yield* Events.observe(
@@ -286,27 +321,47 @@ export const start = (
     ).pipe(Operation.detached, Effect.forkIn(own))
     if (settings.webSocketFrames !== undefined) {
       // The frames subscriptions are made as connections are published, so they end with the recording
-      const removals: Array<() => void> = []
+      const removals = new Set<() => void>()
       yield* Scope.addFinalizer(own, Effect.sync(() => removals.forEach((remove) => remove())))
       // One source only, so where both report a socket its frames are recorded once
       yield* Events.observe(
         target.events.connection,
         (entry) =>
           entry.value.kind === "webSocket" && entry.value.observedBy === settings.webSocketFrames &&
-          (WebSocketObservations.isLost(entry.value) || settings.matches(entry.value.url)),
+          (WebSocketObservations.isLost(entry.value) || settings.matches(entry.value.url) ||
+            settings.matches(socketUrl(entry.value.url))),
         (entry) => {
           const connection = entry.value
           if (stopped || WebSocketObservations.isLost(connection)) return
           // A page script reports its socket as it is created, before the browser reports the handshake's request
-          const pending = { connection, frames: [] as Array<NetworkConnection.Frame> }
-          removals.push(Events.observeUnsafe(connection.frames, () => true, (frame) => {
-            if (stopped) return
-            const handshake = sockets.get(connection)
-            if (handshake === undefined) pending.frames.push(frame.value)
-            else handshake.frames.push(frame.value)
-          }))
-          waiting.push(pending)
-          claim()
+          let remove: (() => void) | undefined
+          let released = false
+          const release = () => {
+            if (released) return
+            released = true
+            const stop = remove
+            remove = undefined
+            removals.delete(release)
+            stop?.()
+          }
+          const item: Observed = {
+            connection,
+            url: socketUrl(connection.url),
+            frames: [],
+            release,
+            handshake: undefined,
+            ambiguous: false
+          }
+          observed.push(item)
+          reconcile()
+          if (!item.ambiguous) {
+            remove = Events.observeUnsafe(connection.frames, () => true, (frame) => {
+              if (stopped || item.ambiguous) return
+              if (item.handshake !== undefined) item.handshake.frames.push(frame.value)
+              else item.frames.push(frame.value)
+            })
+            removals.add(release)
+          }
         }
       ).pipe(Scope.provide(own))
     }
@@ -680,7 +735,7 @@ export const entryOf = (
     })
   }
   const entry: HarLog.Entry = {
-    ...Option.match(frame, { onNone: () => ({}), onSome: (frame) => ({ pageref: frame }) }),
+    ...Option.match(pageOf(recorded), { onNone: () => ({}), onSome: (page) => ({ pageref: page }) }),
     startedDateTime: Recordings.wallTime(clock, request.at),
     time,
     request: {
@@ -775,8 +830,8 @@ export const logOf = (
   }
   for (const load of loads) see(load.navigable, load.at)
   for (const recorded of entries) {
-    const frame = NetworkRequest.frame(recorded.request)
-    if (Option.isSome(frame)) see(frame.value, recorded.request.at)
+    const page = pageOf(recorded)
+    if (Option.isSome(page)) see(page.value, recorded.request.at)
   }
   const pages = [...started].sort(([, a], [, b]) => a - b)
   const log: HarLog.Log = {
