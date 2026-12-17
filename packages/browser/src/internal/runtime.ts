@@ -250,7 +250,9 @@ export const awaitNavigations = (
       const hintNow = () =>
         pendingNavigationHint(page, pendingNavigation(page.state.getUnsafe(), page.id, frame) ?? latest, preset)
       if ((yield* BrowserClock.left(at)) <= 0) {
-        return yield* Effect.fail<SendFailure>({ _tag: "Deadline", hint: hintNow(), pendingNavigation: true })
+        const hint = hintNow()
+        if (Option.isSome(currentRecord)) currentRecord.value.notePendingNavigation(hint)
+        return yield* Effect.fail<SendFailure>({ _tag: "Deadline", hint, pendingNavigation: true })
       }
       const wait = page.state.changes.pipe(
         Stream.filter((state) => {
@@ -271,18 +273,20 @@ export const awaitNavigations = (
       ).pipe(
         Effect.onInterrupt(() =>
           Effect.sync(() => {
-            if (Option.isSome(currentRecord)) currentRecord.value.pendingNavigation = hintNow()
+            if (Option.isSome(currentRecord)) currentRecord.value.notePendingNavigation(hintNow())
           })
         )
       )
-      if (Option.isSome(currentRecord)) currentRecord.value.pendingNavigation = undefined
       if (Option.isNone(outcome)) {
+        const hint = hintNow()
+        if (Option.isSome(currentRecord)) currentRecord.value.notePendingNavigation(hint)
         return yield* Effect.fail<SendFailure>({
           _tag: "Deadline",
-          hint: hintNow(),
+          hint,
           pendingNavigation: true
         })
       }
+      if (Option.isSome(currentRecord)) currentRecord.value.notePendingNavigation(undefined)
       if (Option.isSome(outcome.value) && outcome.value.value.status._tag === "Closed") {
         return yield* Effect.fail(gone({ _tag: "Page", id: page.id }, outcome.value.value.status.reason, id))
       }

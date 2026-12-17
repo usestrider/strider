@@ -388,6 +388,12 @@ export class Record implements Operation.Operation {
     for (const parent of this.parents) parent.noteUnanswered(hint, at)
   }
 
+  /** Records or clears a pending-navigation timeout hint on this operation and its enclosing operations. */
+  notePendingNavigation(hint: string | undefined): void {
+    this.pendingNavigation = hint
+    for (const parent of this.parents) parent.notePendingNavigation(hint)
+  }
+
   /** Summarizes cleanup owned by this operation; known failure takes precedence over unfinished work. */
   noteCleanup(cleanup: Diagnostics.CleanupState): void {
     const priority = { NotNeeded: 0, Completed: 1, Pending: 2, Failed: 3 }

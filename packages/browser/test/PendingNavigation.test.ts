@@ -722,4 +722,41 @@ describe("PendingNavigation", () => {
         Effect.provideService(BrowserClock.CurrentClock, h.clock)
       )
     }))
+
+  it.effect("does not overwrite prior toSatisfy observations when a later check times out without a pending navigation", () =>
+    Effect.gen(function*() {
+      let elementCalls = 0
+      const h = yield* makeHarness({
+        onEvaluate: (_doc, _realm, call) => {
+          if (call.functionDeclaration !== Engine.element) return undefined
+          elementCalls++
+          if (elementCalls === 1) {
+            return Effect.succeed(
+              {
+                _tag: "Value",
+                value: { type: "string", value: JSON.stringify({ _tag: "NoMatch" }) }
+              } as const
+            )
+          }
+          // Subsequent element check hangs until the deadline without any pending navigation
+          return Effect.never
+        }
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const satisfyFiber = yield* Expect.toSatisfy(page.locator("#missing"), () => true).pipe(
+          Deadline.within("200 millis"),
+          Effect.flip,
+          Effect.forkScoped({ startImmediately: true })
+        )
+        yield* TestClock.adjust("250 millis")
+        const error = yield* Fiber.join(satisfyFiber)
+        assert(Expect.isExpectationFailed(error), String(error))
+        assert.deepStrictEqual(error.history.map((entry) => entry.value), [{ matches: 0 }])
+        assert.deepStrictEqual(Option.map(error.last, (entry) => entry.value), Option.some({ matches: 0 }))
+      })).pipe(
+        Effect.provide(h.layer),
+        Effect.provideService(BrowserClock.CurrentClock, h.clock)
+      )
+    }))
 })

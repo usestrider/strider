@@ -313,7 +313,9 @@ const expectUsing = (
               ? Effect.fail(failure.error)
               : failure._tag === "Deadline"
               ? Effect.sync(() => {
-                if (failure.hint !== undefined) Operation.appendObservation(history, { error: failure.hint })
+                if (failure.pendingNavigation === true && failure.hint !== undefined) {
+                  Operation.appendObservation(history, { error: failure.hint })
+                }
                 return { deadline: true, pendingNavigation: failure.pendingNavigation === true }
               })
               // A dialog nothing will decide holds the page until someone else decides it
@@ -467,7 +469,7 @@ const rechecks = (
           ? Effect.fail(failure)
           : failure._tag === "Deadline"
           ? Effect.sync(() => {
-            if (failure.hint !== undefined) onDeadline?.(failure.hint)
+            if (failure.pendingNavigation === true && failure.hint !== undefined) onDeadline?.(failure.hint)
             return false
           })
           : failure._tag === "Gone"
@@ -1065,11 +1067,9 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
           Effect.map(Option.some),
           Effect.catchIf(
             (error: E) => Deadline.isTimeout(error) && record.left() <= 0,
-            (error) => {
-              if (
-                Deadline.isTimeout(error) && error.diagnostics.dispatch._tag === "NotSent" && Option.isSome(error.hint)
-              ) {
-                Operation.appendObservation(history, { error: error.hint.value })
+            () => {
+              if (record.pendingNavigation !== undefined) {
+                Operation.appendObservation(history, { error: record.pendingNavigation })
               }
               return Effect.succeedNone
             }
@@ -1098,7 +1098,9 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
             Effect.catch((failure) =>
               failure._tag === "Deadline"
                 ? Effect.sync(() => {
-                  if (failure.hint !== undefined) Operation.appendObservation(history, { error: failure.hint })
+                  if (failure.pendingNavigation === true && failure.hint !== undefined) {
+                    Operation.appendObservation(history, { error: failure.hint })
+                  }
                   return { _tag: "Waited", changed: false } as Waited
                 })
                 : Effect.fail(impl.sendFailure(operation, failure, record))
@@ -1119,7 +1121,9 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
             ? Effect.succeed<Handled>({ _tag: "HandlerFailed", reason: failure.reason as Reason.LocatorHandlerFailed })
             : failure._tag === "Deadline"
             ? Effect.sync(() => {
-              if (failure.hint !== undefined) Operation.appendObservation(history, { error: failure.hint })
+              if (failure.pendingNavigation === true && failure.hint !== undefined) {
+                Operation.appendObservation(history, { error: failure.hint })
+              }
               return { _tag: "Expired" } as Handled
             })
             : Effect.fail(impl.sendFailure(operation, failure, record))
@@ -1317,7 +1321,9 @@ export const toHaveJSProperty = (
               return yield* Effect.fail(failed(serviced.reason))
             }
             if (serviced._tag === "Deadline") {
-              if (serviced.hint !== undefined) Operation.appendObservation(history, { error: serviced.hint })
+              if (serviced.pendingNavigation === true && serviced.hint !== undefined) {
+                Operation.appendObservation(history, { error: serviced.hint })
+              }
               return yield* Effect.fail(failed())
             }
             Operation.appendObservation(history, { error: serviced.reason.message })
@@ -1339,12 +1345,9 @@ export const toHaveJSProperty = (
             Effect.catchIf(
               (error) =>
                 Deadline.isTimeout(error) && record.left() <= 0,
-              (error) => {
-                if (
-                  Deadline.isTimeout(error) && error.diagnostics.dispatch._tag === "NotSent" &&
-                  Option.isSome(error.hint)
-                ) {
-                  Operation.appendObservation(history, { error: error.hint.value })
+              () => {
+                if (record.pendingNavigation !== undefined) {
+                  Operation.appendObservation(history, { error: record.pendingNavigation })
                 }
                 return Effect.succeedNone
               }
