@@ -7299,6 +7299,8 @@ describe("CDP paused cross-site iframe initialization", () => {
               }
               : command.method === "Target.getBrowserContexts"
               ? { browserContextIds: [] }
+              : command.method === "Debugger.setInstrumentationBreakpoint"
+              ? { breakpointId: "bp-1" }
               : {}
             yield* reply(command, result)
           }
