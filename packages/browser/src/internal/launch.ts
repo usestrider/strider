@@ -13,6 +13,7 @@ import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Stream from "effect/Stream"
 import { readFileSync } from "node:fs"
 import * as Browser from "../Browser.ts"
+import * as Deadline from "../Deadline.ts"
 import * as Diagnostics from "../Diagnostics.ts"
 import * as Ledger from "../Ledger.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
@@ -56,9 +57,12 @@ export const diagnostics = (step: string): Diagnostics.Diagnostics =>
 /** What a launch fails with. */
 export type LaunchError = Browser.BrowserError
 
+/** What a launch fails with for a reason. */
+export const failure = (reason: Browser.BrowserErrorReason, step: string): LaunchError =>
+  new Browser.BrowserError({ reason, diagnostics: diagnostics(step) })
+
 /** Fails a launch with a reason. */
-export const fail = (reason: Browser.BrowserErrorReason, step: string) =>
-  Effect.fail(new Browser.BrowserError({ reason, diagnostics: diagnostics(step) }))
+export const fail = (reason: Browser.BrowserErrorReason, step: string) => Effect.fail(failure(reason, step))
 
 /** Fails a launch whose browser refused the connection. */
 export const refused = (hint: string) => fail(new Browser.ConnectionFailed({ stage: "refused", hint }), "connect")
@@ -165,6 +169,41 @@ export interface Arguments {
 
 const asciiWhitespace = /^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g
 
+const sameSwitch = (commandLine: CommandLine, a: string, b: string) =>
+  commandLine.ignoreCase ? a.toLowerCase() === b.toLowerCase() : a === b
+
+/**
+ * Each argument before any terminator, in order, with the switch name the browser reads from it (ASCII whitespace
+ * trimmed when `commandLine.trims`, and everything before the first `=`).
+ */
+function* switchesOf(
+  inputs: ReadonlyArray<Arguments>,
+  commandLine: CommandLine
+): Iterable<{ readonly input: string; readonly raw: string; readonly name: string }> {
+  for (const { args, input } of inputs) {
+    for (const raw of args ?? []) {
+      const arg = commandLine.trims ? raw.replace(asciiWhitespace, "") : raw
+      if (commandLine.terminator && arg === "--") return
+      yield { input, raw, name: arg.split("=", 1)[0]! }
+    }
+  }
+}
+
+/**
+ * The first argument in `inputs` that matches one of `switches` under `commandLine`'s rules, or `undefined` if none
+ * does. Stops at `--` when `commandLine.terminator` is true.
+ */
+export const findSwitch = (
+  inputs: ReadonlyArray<Arguments>,
+  commandLine: CommandLine,
+  switches: ReadonlyArray<string>
+): { readonly input: string; readonly raw: string } | undefined => {
+  for (const { input, name, raw } of switchesOf(inputs, commandLine)) {
+    if (switches.some((target) => sameSwitch(commandLine, target, name))) return { input, raw }
+  }
+  return undefined
+}
+
 /**
  * Checks the arguments a launch takes from its caller before anything starts, in the order the launch passes them,
  * refusing a switch the launch manages itself, whether alone, with its value as the next argument, or as
@@ -174,20 +213,14 @@ const asciiWhitespace = /^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g
  * which the browser reads as one argument. Every argument after a terminator is an operand and not checked.
  */
 export const checkArgs = (inputs: ReadonlyArray<Arguments>, commandLine: CommandLine) => {
-  const same = (a: string, b: string) => commandLine.ignoreCase ? a.toLowerCase() === b.toLowerCase() : a === b
-  for (const { args, input } of inputs) {
-    for (const raw of args ?? []) {
-      const arg = commandLine.trims ? raw.replace(asciiWhitespace, "") : raw
-      if (commandLine.terminator && arg === "--") return Effect.void
-      const name = arg.split("=", 1)[0]!
-      for (const { option, sets, switches } of commandLine.owned) {
-        if (switches.some((owned) => same(owned, name))) {
-          return invalidInput({
-            input,
-            expected: `no ${switches.join(" or ")} switch: the launch manages ${sets}`,
-            hint: `${JSON.stringify(raw)} names ${sets}, which the launch manages; use the ${option} option instead`
-          }, "check the arguments")
-        }
+  for (const { input, name, raw } of switchesOf(inputs, commandLine)) {
+    for (const { option, sets, switches } of commandLine.owned) {
+      if (switches.some((owned) => sameSwitch(commandLine, owned, name))) {
+        return invalidInput({
+          input,
+          expected: `no ${switches.join(" or ")} switch: the launch manages ${sets}`,
+          hint: `${JSON.stringify(raw)} names ${sets}, which the launch manages; use the ${option} option instead`
+        }, "check the arguments")
       }
     }
   }
@@ -570,14 +603,86 @@ export const spawn = Effect.fnUntraced(function*(
   } satisfies Launched
 })
 
-/** The live deadline shared by endpoint readiness and any final stderr collection. */
+/** A launch's known outcome, by its operation: the failure its deadline gives way to, such as a browser's exit. */
+const decided = new WeakMap<Operation.Record, Effect.Effect<LaunchError>>()
+
+/**
+ * Notes on the launch operation, if any, the failure it already knows, such as its browser's exit: if the operation's
+ * deadline passes before the launch fails with it, as while it collects the browser's stderr, `bound` fails with this
+ * in place of the `Timeout`. A later note replaces an earlier one.
+ */
+export const decide = (known: Effect.Effect<LaunchError>): Effect.Effect<void> =>
+  Effect.map(Operation.current, (record) => {
+    if (Option.isSome(record)) decided.set(record.value, known)
+  })
+
+/** What each launch operation waits for now. */
+const waits = new WeakMap<Operation.Record, string>()
+
+/** Notes on the launch operation, if any, what the launch waits for now, so its `Timeout` says where it stopped. */
+export const waiting = (what: string): Effect.Effect<void> =>
+  Effect.map(Operation.current, (record) => {
+    if (Option.isNone(record)) return
+    waits.set(record.value, what)
+    record.value.observeValue(`Waiting for ${what}`)
+  })
+
+/**
+ * Runs `self`, a launch, as the operation `record` until its deadline. If the launch noted a known failure through
+ * `decide` before the deadline passes — such as a browser exit still collecting its stderr, or an ownership or access
+ * refusal while waiting for exit — it fails with that failure instead; any other fails with the operation's `Timeout`,
+ * its hint naming the wait it stopped in.
+ */
+export const bound = <A, E, R>(
+  record: Operation.Record,
+  self: Effect.Effect<A, E, R>
+): Effect.Effect<A, E | LaunchError | Deadline.Timeout, R> =>
+  record.bound(
+    self,
+    () => Option.map(Option.fromUndefinedOr(waits.get(record)), (what) => `The launch was waiting for ${what}`)
+  ).pipe(
+    Effect.catchIf(
+      (error): error is Deadline.Timeout =>
+        Deadline.isTimeout(error) && error.diagnostics.operationId === record.id && decided.has(record),
+      () => Effect.flatMap(decided.get(record)!, Effect.fail)
+    )
+  )
+
+/** A live deadline `timeout` from now, which a test gives a launch's readiness waits in place of the operation's. */
 export const readinessDeadline = (timeout: Duration.Input): MonotonicInstant.MonotonicInstant =>
   (BrowserClock.live.now() +
     Duration.toMillis(Duration.fromInputUnsafe(timeout)) * 1e6) as MonotonicInstant.MonotonicInstant
 
 /**
+ * When a launch's endpoint readiness and any final stderr collection end: `timeout` from now where a test gives one,
+ * else the deadline in force, the launch operation's.
+ */
+export const deadlineOf = (
+  timeout: Duration.Input | undefined
+): Effect.Effect<MonotonicInstant.MonotonicInstant> =>
+  timeout === undefined
+    ? Effect.map(Operation.budget, ({ at }) => at)
+    : Effect.sync(() => readinessDeadline(timeout))
+
+/**
+ * What a launch whose browser is still running but didn't answer fails with: the operation's `Timeout` once its
+ * deadline has passed, or `ConnectionFailed` when a shorter wait a test gave ended first, or outside any operation.
+ */
+export const unanswered = (description: string): Effect.Effect<never, LaunchError | Deadline.Timeout> =>
+  Effect.flatMap(
+    Operation.current,
+    (record): Effect.Effect<never, LaunchError | Deadline.Timeout> =>
+      Option.isSome(record) && record.value.left() === 0
+        ? Effect.fail(record.value.timeout(Option.some(`The browser didn't answer: ${description}`)))
+        : fail(
+          new Browser.ConnectionFailed({ stage: "handshake", hint: `The browser didn't answer: ${description}` }),
+          "connect"
+        )
+  )
+
+/**
  * What a launch that couldn't connect failed with: `ProcessExited` if the browser is gone, with its exit code
- * and stderr collected before the readiness deadline, or `ConnectionFailed` if it is still running.
+ * and stderr collected before the readiness deadline, or, if it is still running, what `unanswered` says.
  */
 export const notReady = Effect.fnUntraced(function*(
   launched: Launched,
@@ -585,25 +690,23 @@ export const notReady = Effect.fnUntraced(function*(
   deadline: MonotonicInstant.MonotonicInstant
 ) {
   const running = yield* launched.handle.isRunning.pipe(Effect.orElseSucceed(() => false))
-  if (running) {
-    return yield* fail(
-      new Browser.ConnectionFailed({ stage: "handshake", hint: `The browser didn't answer: ${description}` }),
-      "connect"
-    )
-  }
+  if (running) return yield* unanswered(description)
   const code = yield* launched.handle.exitCode.pipe(Effect.option)
+  const exited = Effect.map(launched.stderrTail, (stderrTail) =>
+    failure(
+      new Browser.ProcessExited({
+        code: Option.map(code, (code) => code as number),
+        stderrTail,
+        hint: `The message ends with the browser's last lines of standard error. ${description}`
+      }),
+      "connect"
+    ))
+  // The exit is known: if the operation's deadline passes while stderr drains, the launch fails with it
+  yield* decide(exited)
   // Exit can precede pipe EOF, but descendants can keep stderr open indefinitely. Drain only within the
   // readiness budget that remains; an expired budget takes the collected tail immediately, with no grace delay.
   // Timing out or interrupting this wait leaves collection owned by the launch scope.
   const remaining = BrowserClock.millisLeft(BrowserClock.live, deadline)
   if (remaining > 0) yield* launched.stderrDone.pipe(BrowserClock.timeoutOn(BrowserClock.live, remaining))
-  const stderrTail = yield* launched.stderrTail
-  return yield* fail(
-    new Browser.ProcessExited({
-      code: Option.map(code, (code) => code as number),
-      stderrTail,
-      hint: `The message ends with the browser's last lines of standard error. ${description}`
-    }),
-    "connect"
-  )
+  return yield* Effect.flatMap(exited, Effect.fail)
 })

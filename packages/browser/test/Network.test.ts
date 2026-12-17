@@ -775,6 +775,7 @@ describe("A HAR an export writes", () => {
       state: { get: Effect.succeed(state), changes: Stream.make(state), getUnsafe: () => state },
       sentKnown: Deferred.makeUnsafe<void>(),
       end: Deferred.makeUnsafe<Model.HopEnd>(),
+      fulfilled: Option.none(),
       page: Option.none(),
       context: Option.none()
     }
@@ -826,6 +827,7 @@ describe("A HAR an export writes", () => {
             headers: { "content-type": "image/png" }
           }, { request: png, response: png })
         ],
+        [],
         clock,
         {
           detail: "full",
@@ -885,7 +887,7 @@ describe("A HAR an export writes", () => {
       fs.readFileSync(path.join(import.meta.dirname, "..", "package.json"), "utf8")
     ) as { readonly version: string }
     assert.strictEqual(Version.version, version, "src/internal/version.ts is stale; run pnpm codegen")
-    const { log } = Har.logOf([], clock, full([]), { name: "Chromium", version: "155" })
+    const { log } = Har.logOf([], [], clock, full([]), { name: "Chromium", version: "155" })
     assert.deepStrictEqual(log.log.creator, { name: "Strider", version })
   })
 
@@ -901,11 +903,89 @@ describe("A HAR an export writes", () => {
         { status: 200, headers: {} },
         { request: bytes(""), response: bytes("") }
       )
-    const { log } = Har.logOf([worker(Option.some(frame))], clock, full([]), { name: "Chromium", version: "155" })
+    const { log } = Har.logOf([worker(Option.some(frame))], [], clock, full([]), { name: "Chromium", version: "155" })
     assert.deepInclude(log.log.entries[0], { pageref: frame, _frameref: frame })
     assert.deepStrictEqual(log.log.pages?.map((page) => page.id), [frame])
     const unnamed = entryOf(worker(Option.none()))
     assert.isFalse("pageref" in unnamed || "_frameref" in unnamed, "no frame the browser didn't name")
+  })
+
+  it("writes a page for each load, with or without a request, starting at its first load or request", () => {
+    const main = "N1" as Target.NavigableId
+    const other = "N2" as Target.NavigableId
+    const loads: ReadonlyArray<Har.Load> = [
+      { navigable: main, document: "D1" as Target.DocumentId, at: at(5) },
+      { navigable: other, document: "D2" as Target.DocumentId, at: at(7) },
+      { navigable: other, document: "D3" as Target.DocumentId, at: at(9) }
+    ]
+    // The main page's request came before its load; the other page has none
+    const request = answered(
+      new NetworkRequest.NetworkRequest({
+        ...sent("GET", "https://shop.example.com/", "text/html", "Q1.0"),
+        initiator: { _tag: "Worker", realm: "R1" as Target.RealmId, navigable: Option.some(main) }
+      }),
+      { status: 200, headers: {} },
+      { request: bytes(""), response: bytes("") }
+    )
+    const browser = { name: "Chromium", version: "155" }
+    const { log } = Har.logOf([request], loads, clock, full([]), browser)
+    assert.deepStrictEqual(log.log.pages, [
+      { startedDateTime: "2026-10-30T00:00:00.001Z", id: main, title: main, pageTimings: {} },
+      { startedDateTime: "2026-10-30T00:00:00.007Z", id: other, title: other, pageTimings: {} }
+    ])
+    const loadOnly = Har.logOf([], loads.slice(0, 1), clock, full([]), browser).log
+    assert.deepStrictEqual(loadOnly.log.pages?.map((page) => page.id), [main], "a load with no request")
+    assert.deepStrictEqual(loadOnly.log.entries, [])
+    const minimal = Har.logOf([request], loads, clock, { ...full([]), detail: "minimal" }, browser).log
+    assert.deepStrictEqual(minimal.log.pages, [])
+  })
+
+  it("combines loads with an unattributed WebSocket handshake's page using the earlier timestamp", () => {
+    const handshakeFirst = "N1" as Target.NavigableId
+    const loadFirst = "N2" as Target.NavigableId
+    const handshakeOnly = "N3" as Target.NavigableId
+    const handshake = (hop: string, page: Target.NavigableId, instant: number): Har.Recorded => {
+      const recorded = answered(
+        new NetworkRequest.NetworkRequest({
+          ...sent("GET", "ws://shop.example.com/socket", "text/plain", hop),
+          resourceType: "webSocket",
+          initiator: { _tag: "Unattributed" },
+          at: at(instant)
+        }),
+        { status: 101, headers: {} },
+        { request: bytes(""), response: bytes("") }
+      )
+      return {
+        ...recorded,
+        hop: Option.map(recorded.hop, (entry) => ({
+          ...entry,
+          page: Option.some({ id: page } as Model.PageEntry)
+        }))
+      }
+    }
+    const loads: ReadonlyArray<Har.Load> = [
+      { navigable: handshakeFirst, document: "D1" as Target.DocumentId, at: at(6) },
+      { navigable: loadFirst, document: "D2" as Target.DocumentId, at: at(2) }
+    ]
+    const entries = [
+      handshake("WS1", handshakeFirst, 4),
+      handshake("WS2", loadFirst, 8),
+      handshake("WS3", handshakeOnly, 10)
+    ]
+    const { log } = Har.logOf(entries, loads, clock, full([]), { name: "Chromium", version: "155" })
+    assert.deepStrictEqual(log.log.pages, [
+      { startedDateTime: "2026-10-30T00:00:00.002Z", id: loadFirst, title: loadFirst, pageTimings: {} },
+      { startedDateTime: "2026-10-30T00:00:00.004Z", id: handshakeFirst, title: handshakeFirst, pageTimings: {} },
+      { startedDateTime: "2026-10-30T00:00:00.010Z", id: handshakeOnly, title: handshakeOnly, pageTimings: {} }
+    ])
+    assert.deepStrictEqual(
+      log.log.entries.map((entry) => ({ pageref: entry.pageref, hasFrameref: "_frameref" in entry })),
+      [
+        { pageref: handshakeFirst, hasFrameref: false },
+        { pageref: loadFirst, hasFrameref: false },
+        { pageref: handshakeOnly, hasFrameref: false }
+      ]
+    )
   })
 
   it("writes 0 as the size of a request that sent no body, and -1 where its body wasn't read", () => {

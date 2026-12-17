@@ -94,9 +94,6 @@ export type BoundingBox = typeof BoundingBox.Type
  * Expectations fail with `ExpectationFailed`, as they do for invalid CSS selectors.
  * `disabled` is supported for every role.
  *
- * On stock WebKit, use `includeHidden: true` for native options, which the current visibility
- * rules exclude; `checkVisibility` reports false for these options.
- *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -305,10 +302,14 @@ export interface Queries<L> {
    *
    * **Details**
    *
-   * An element's role is the first token of its `role` attribute that Strider knows, or else its implicit
-   * role under HTML-AAM, and its name is computed under accname 1.2. Elements outside the accessibility tree
-   * (`aria-hidden`, `display: none`, `visibility: hidden`, the `hidden` attribute, and inert elements) aren't
-   * matched unless `includeHidden` is set, which also counts hidden descendants in their names. An element is inert
+   * An element's role is the first token of its `role` attribute that Strider knows, in any ASCII case, so
+   * `role="Button"` is a button, or else its implicit role under HTML-AAM, and its name is computed under
+   * accname 1.2. A reference such as `aria-labelledby` or `aria-describedby` names the elements its ids name, or,
+   * when it names no ids, those set through its element property, such as `ariaLabelledByElements`. Elements outside
+   * the accessibility tree (`aria-hidden`, `display: none`, `visibility: hidden`, the `hidden` attribute, and inert
+   * elements) aren't matched unless `includeHidden` is set. What a closed `<select>` holds, its options and their
+   * content, is in the tree while the select is, unless its own styles hide it or the select or an ancestor hides or
+   * skips its content. `includeHidden` also counts hidden descendants in names. An element is inert
    * when it or an ancestor has the `inert` attribute, or, while a modal dialog opened with `showModal()` is open,
    * when it is outside the topmost one. The topmost modal dialog isn't inert because of its ancestors, so it and its
    * content stay matched inside an inert subtree. The topmost is the open modal dialog that comes last in document
@@ -868,6 +869,9 @@ export interface ReadonlyLocator
    *
    * **Details**
    *
+   * An element with `display: contents` has no box of its own: its box is the bounds of what it renders, its
+   * children's boxes and its text's lines, and `None` when it renders nothing.
+   *
    * Reads immediately without scrolling, focusing, or waiting for visibility. Hidden and transparent elements
    * retain their boxes, including zero-size boxes. The browser's own axis-aligned rect is composed through
    * child frames, including borders and padding; scrolling can make coordinates negative. Target transforms,
@@ -926,6 +930,10 @@ export interface ReadonlyLocator
   readonly readInnerText: Effect.Effect<string, LocatorError | Target.TargetGone | Deadline.Timeout>
   /**
    * The value of the one matching form control.
+   *
+   * **Details**
+   *
+   * A match that is a label, or text inside one, stands for the label's control, whose value this reads.
    *
    * **Example** (Reading a quantity field)
    *
@@ -993,6 +1001,8 @@ export interface ReadonlyLocator
    *
    * **Details**
    *
+   * A match that is a label, or text inside one, stands for the label's control, whose state this reads.
+   *
    * Text inputs, settable inputs (date, datetime-local, month, week, time, color, and range),
    * textareas, and inherited contenteditable elements qualify when enabled and not read-only.
    * Native disabled state, including disabled fieldsets, and aria-disabled="true" on the element
@@ -1029,6 +1039,8 @@ export interface ReadonlyLocator
    *
    * **Details**
    *
+   * A match that is a label, or text inside one, stands for the label's control, whose state this reads.
+   *
    * An element inside a button, or inside an element with the role `button`, `checkbox`, or `radio`, is enabled only
    * when it and the nearest such control both are. The control is found through shadow roots and the slots the
    * element is assigned to: a span inside a disabled button is disabled. Inputs, textareas, selects, and editable
@@ -1052,6 +1064,9 @@ export interface ReadonlyLocator
    * Whether the one match is checked now.
    *
    * **Details**
+   *
+   * A match that is a label, or text inside one, stands for the label's control, whose state this reads;
+   * a label that is itself an ARIA checkable keeps its own state.
    *
    * Native checkbox and radio inputs use their checked property, including when indeterminate.
    * ARIA roles checkbox, radio, switch, menuitemcheckbox, menuitemradio, option, and treeitem use
@@ -1187,7 +1202,8 @@ export interface ReadonlyLocator
  * move the point rather than the element: a point outside the visible part of the viewport or of an ancestor whose
  * scrolling moves it is scrolled to the centre of that part, even when the element is partly in view, and a covered
  * point is aligned at the edges and centre in turn. Disabling `receivesPointer` preserves the scrolling for clipping;
- * disabling `inViewport` prevents both. Explicit positions remain padding-box offsets.
+ * disabling `inViewport` prevents both. Explicit positions remain padding-box offsets, or for an element with
+ * `display: contents`, offsets from the top left of the bounds of what it renders.
  *
  * Each action documents which checks it runs. An override is recorded in the action's span. `stable` waits for
  * the element's box to stay the same for 2 animation frames, or as many as `{ frames }` says, and a timeout says
@@ -1204,14 +1220,17 @@ export interface ReadonlyLocator
  * not make an action wait for a fade-in.
  *
  * The action's `visible` check requires CSS visibility, content visibility, and a nonempty box. An element with
- * `display: contents` has no box, so it needs a visible child element or visible text instead. Pointer actions
- * also check that the point receives input. Non-pointer actions do not hit-test: `fill` and `clear` check enabled,
+ * `display: contents` has no box, so it needs a visible child element or visible text instead, and its action
+ * point, its scrolling, and its viewport checks use what it renders. Pointer actions also check that the point receives input. Non-pointer actions do not hit-test: `fill` and `clear` check enabled,
  * editable, and not inert; `focus`, `press`, and `pressSequentially` check not inert; `blur` has no checks by default; `selectOption` checks enabled;
  * `selectText` checks only visibility; `scrollIntoView` checks stability, and waits for the element to have a layout box,
  * or a `display: contents` element for content it shows to have one.
  * `setInputFiles` runs no readiness checks.
  *
  * **Gotchas**
+ *
+ * Text directly in a `display: contents` element may not be scrolled into reach inside a container that is skewed
+ * and scrolls on one axis only, so an action on such an element can wait until its deadline.
  *
  * On Chromium, pointer input into a cross-site frame goes to that frame without the browser hit-testing the pages
  * around it, so `receivesPointer` is what stops it at an element of a parent page drawn over the frame. With
@@ -1325,7 +1344,8 @@ export interface DispatchEventOptions {
  */
 export interface PointerOptions extends ActionOptions {
   /**
-   * Where to point, from the top left of the element's padding box.
+   * Where to point, from the top left of the element's padding box, or for an element with `display: contents`,
+   * which has no box, from the top left of the bounds of what it renders.
    * With `inViewport` enabled, the point itself is scrolled into view, in the page and in each scrolling ancestor,
    * so a point far inside an element larger than the viewport is reached. A point already in view, with the element
    * painted there, scrolls nothing. Otherwise each ancestor with more content than fits is tried by scrolling it,
@@ -1435,7 +1455,8 @@ export interface ClickOptions extends DblclickOptions {
  */
 export interface DragOptions extends PointerOptions {
   /**
-   * Where to drop, from the top left of the target's padding box.
+   * Where to drop, from the top left of the target's padding box, or for a target with `display: contents`, from
+   * the top left of the bounds of what it renders.
    * The target is checked without `receivesPointer`: its default is the first geometric fragment centre,
    * even when covered. It follows the same viewport/frame clipping and rounding rules as `position`.
    *
@@ -1517,7 +1538,8 @@ export interface DropPayload {
  */
 export interface DropOptions extends ActionOptions {
   /**
-   * Where to drop, from the top left of the element's padding box. The drop's events go to the element at that
+   * Where to drop, from the top left of the element's padding box, or for an element with `display: contents`,
+   * from the top left of the bounds of what it renders. The drop's events go to the element at that
    * point when it is inside the target, and to the target otherwise.
    *
    * @default the centre of the element's bounding box
@@ -1994,6 +2016,8 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Details**
    *
+   * A match that is a label, or text inside one, stands for the label's control: the action acts on that control, and checks visibility on the match itself.
+   *
    * It's `fill("")`: the contents are selected and deleted with a key, or a value that isn't typed is set to empty.
    * Its focusing step runs as a user gesture, and it fails as `fill` does when the element doesn't keep the focus.
    *
@@ -2025,12 +2049,13 @@ export interface Locator extends ReadonlyLocator {
    *
    * An element with `visibility: hidden` or no height is scrolled to. One with no layout box, such as one under
    * `display: none`, makes the action wait for it to get one, whatever its `checks`, and time out with "The element
-   * isn't visible".
+   * isn't visible". A `display: contents` element has no box of its own, waits for content it shows to have one,
+   * and scrolls to what it renders.
    *
    * **Gotchas**
    *
-   * A `display: contents` element has no box of its own. When content it shows has one, the action succeeds but
-   * doesn't scroll to that content.
+   * Text directly in a `display: contents` element may not be scrolled into reach inside a container that is skewed
+   * and scrolls on one axis only.
    *
    * **Example** (Scrolling to the footer)
    *
@@ -2050,6 +2075,8 @@ export interface Locator extends ReadonlyLocator {
    * Replaces the value of an input or editable element. Checks: visible, enabled, editable, notInert.
    *
    * **Details**
+   *
+   * A match that is a label, or text inside one, stands for the label's control: the action acts on that control, and checks visibility on the match itself.
    *
    * - A text input, a textarea, or a `contenteditable` element is focused and its contents selected from an
    *   isolated world of Strider's, then the value is inserted as text, as an input method would: with no key
@@ -2132,6 +2159,11 @@ export interface Locator extends ReadonlyLocator {
    * above it, where the frame that leads to the element may have the focus. To send keys to whichever element has the
    * focus, use `page.keyboard`.
    *
+   * An `<input>` that wasn't focused gets its caret at the start of its value first, so the key goes there rather
+   * than over a selection it kept or one the browser makes on focus; a focused input, a textarea, and editable content
+   * keep their caret and selection. On Firefox, an input whose type has no selection API, such as `number` or
+   * `email`, keeps its caret where it last was.
+   *
    * **Example** (Submitting a search with Enter)
    *
    * ```ts import.meta.vitest
@@ -2164,6 +2196,11 @@ export interface Locator extends ReadonlyLocator {
    * the root element (`<html>`) when it has the focus. For an element in a frame, the same holds in each document
    * above it, where the frame that leads to the element may have the focus. To send keys to whichever element has the
    * focus, use `page.keyboard`.
+   *
+   * An `<input>` that wasn't focused gets its caret at the start of its value first, so the text goes there rather
+   * than over a selection it kept or one the browser makes on focus; a focused input, a textarea, and editable content
+   * keep their caret and selection. On Firefox, an input whose type has no selection API, such as `number` or
+   * `email`, keeps its caret where it last was.
    *
    * **Example** (Typing into an autocomplete)
    *
@@ -2229,6 +2266,8 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Details**
    *
+   * A match that is a label, or text inside one, stands for the label's control: the action acts on that control, and checks visibility on the match itself.
+   *
    * The values are those of the chosen options that are still selected once `input` and `change` have run, read
    * as they are then, in document order. The action selects every matching option on a `<select>` with
    * `multiple`, and only the matching option that comes first in the document on one without it, so that gives one
@@ -2266,6 +2305,8 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Details**
    *
+   * A match that is a label, or text inside one, stands for the label's control: the action acts on that control, and checks visibility on the match itself.
+   *
    * Launched browsers read local paths directly; relative paths require the captured Effect `Path` service.
    * Attached browsers transfer local files through captured `FileSystem` and `Path` services. A local read failure
    * is `FileUnreadable`; an element other than a file input is `WrongElement`. Launched local paths can combine
@@ -2275,7 +2316,11 @@ export interface Locator extends ReadonlyLocator {
    * multiple inputs rather than replacing an existing selection. A launched browser's local folder selects the
    * files under it, with their paths from the folder, where the capability `upload.folders` says so (Chromium);
    * Firefox and stock WebKit fail it, or a `remote` folder, with `Unsupported` before the input changes. It returns
-   * once the input holds the new files, a folder's included. See `FileInput.local` for deployment caveats.
+   * once the input holds the new files, a folder's included. A launched browser's local path with no file is
+   * `FileUnreadable`, naming the path, before the input changes: Strider checks it through the captured
+   * `FileSystem` before the browser is asked. Without that service the browser decides: Firefox refuses it the same
+   * way, while Chromium and stock WebKit put the file on the input and the page's read of it fails. See
+   * `FileInput.local` for deployment caveats.
    *
    * **Gotchas**
    *

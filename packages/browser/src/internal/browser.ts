@@ -13,6 +13,7 @@
  * entry (`Runtime`), so `newPage`, a context's `pages` and `Popup` hand out the same `Page`, and every event
  * module the same `Download`, `BrowserWorker` or `NetworkConnection`.
  */
+import type * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Equal from "effect/Equal"
@@ -61,6 +62,7 @@ import * as Guarded from "./guarded.ts"
 import * as Handles from "./handles.ts"
 import * as Handoff from "./handoff.ts"
 import * as InitScripts from "./initScripts.ts"
+import * as Launch from "./launch.ts"
 import * as Model from "./model.ts"
 import * as Navigation from "./navigation.ts"
 import * as Operation from "./operation.ts"
@@ -1244,7 +1246,7 @@ export const layerLaunched = <E, R>(
   refuseDefault?: (options: UserContext.Options) => Reason.Unsupported | undefined
 ): Layer.Layer<
   Browser.Browser,
-  E | UserContext.UserContextError | Deadline.Timeout,
+  E | Browser.BrowserError | UserContext.UserContextError | Deadline.Timeout,
   Exclude<R, Scope.Scope>
 > =>
   Layer.effect(BrowserService.Browser)(Effect.gen(function*() {
@@ -1260,24 +1262,50 @@ export const layerLaunched = <E, R>(
       const unsupported = refuseProxy(proxy)
       if (unsupported !== undefined) return yield* refuse(unsupported)
     }
-    const { browser, scope } = yield* build((sink) => connect(sink, proxy))
-    if (defaultContext !== undefined) {
-      // In the browser's scope, which closes as the layer's does
-      yield* configureDefault.get(browser)!(rest).pipe(Scope.provide(scope))
-    }
-    return browser
+    // What the layer runs in, before the launch's operation and span, for the model, which outlives the launch
+    const outside = yield* Effect.context<never>()
+    // The whole launch is one operation, under the deadline in force: the process's start, its readiness, the
+    // connection, and the default context's configuration. A launch that fails closes the browser it started
+    return yield* Effect.gen(function*() {
+      const record = yield* Operation.record
+      return yield* Launch.bound(
+        record,
+        Effect.gen(function*() {
+          const { browser, scope } = yield* build((sink) => connect(sink, proxy), outside)
+          if (defaultContext !== undefined) {
+            yield* Launch.waiting("the default context's configuration")
+            // In the browser's scope, which closes as the layer's does
+            yield* configureDefault.get(browser)!(rest).pipe(
+              Scope.provide(scope),
+              Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause)))
+            )
+          }
+          return browser
+        })
+      )
+    }).pipe(Operation.named("Browser.launch"))
   }))
 
 const build = Effect.fnUntraced(function*<E, R>(
-  connect: (sink: Adapter.Sink) => Effect.Effect<Adapter.AdapterConnection, E, R>
+  connect: (sink: Adapter.Sink) => Effect.Effect<Adapter.AdapterConnection, E, R>,
+  outside?: Context.Context<never>
 ) {
   // The browser lives in a scope of its own, and the closing mark is the outer scope's last finalizer, so it runs
   // before anything the browser's scope gained, such as a context's process or a page, closes
   const outer = yield* Effect.scope
   const inner = yield* Scope.fork(outer)
-  const { sink, attach, closing } = yield* Model.make().pipe(Scope.provide(inner))
-  yield* Effect.addFinalizer(() => closing)
-  const adapter = yield* connect(sink).pipe(Scope.provide(inner))
-  const model = yield* attach(adapter).pipe(Scope.provide(inner))
-  return { browser: yield* make(model).pipe(Scope.provide(inner)), scope: inner }
+  return yield* Effect.gen(function*() {
+    // The model outlives a launch: its fold keeps the context it's made in for every step it applies and the handlers
+    // those run, so it's made in the layer's in place of the launch's, with none of its operation, deadline or span
+    const made = Model.make().pipe(Scope.provide(inner))
+    const { sink, attach, closing } =
+      yield* (outside === undefined ? made : Effect.updateContext(made, (_: Context.Context<never>) => outside))
+    yield* Effect.addFinalizer(() => closing)
+    const adapter = yield* connect(sink).pipe(Scope.provide(inner))
+    const model = yield* attach(adapter).pipe(Scope.provide(inner))
+    return { browser: yield* make(model).pipe(Scope.provide(inner)), scope: inner }
+  }).pipe(
+    // A build that fails or is interrupted, as at a launch's deadline, closes what it started, such as the browser
+    Effect.onExit((exit) => Exit.isFailure(exit) ? Scope.close(inner, exit) : Effect.void)
+  )
 })

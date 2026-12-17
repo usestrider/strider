@@ -9,19 +9,24 @@ import * as Target from "@usestrider/browser/cdp/Target"
 import { Protocol, Transport } from "@usestrider/browser/protocol"
 import * as Cause from "effect/Cause"
 import * as Clock from "effect/Clock"
+import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as Logger from "effect/Logger"
+import * as Option from "effect/Option"
 import * as Result from "effect/Result"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
+import * as Tracer from "effect/Tracer"
 import * as Condition from "../src/Condition.ts"
 import * as Deadline from "../src/Deadline.ts"
 import * as Expect from "../src/Expect.ts"
 import * as Adapter from "../src/internal/adapter.ts"
+import * as Kit from "../src/internal/adapterKit.ts"
 import * as BidiWire from "../src/internal/bidiWire.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
@@ -155,6 +160,24 @@ describe("ProtocolClient reply deadlines", () => {
       assert.isAtLeast(timer.reply.now(), at, "NoReply must wait for the monotonic deadline")
       assert.isAbove(timer.sleeps(), 1)
     }))
+
+  it.effect("keeps the caller's command deadline after making the client inside a launch", () =>
+    Effect.gen(function*() {
+      const timer = earlyReplyClock()
+      const browser = yield* makeBrowser
+      const at = yield* BrowserClock.after(250).pipe(Effect.provideService(BrowserClock.CurrentClock, timer.reply))
+      const error = yield* Effect.gen(function*() {
+        const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, { replyClock: timer.clock })
+        return yield* client.root.send(Page.enable())
+      }).pipe(
+        Operation.named("Browser.launch"),
+        Effect.provideService(ProtocolClient.CommandDeadline, Option.some(at)),
+        Effect.provideService(Protocol.CommandTimeout, Duration.seconds(10)),
+        Effect.flip
+      )
+      assert.strictEqual(error.reason._tag, "NoReply")
+      assert.strictEqual(timer.reply.now(), at, "the launch command must not fall back to CommandTimeout")
+    }).pipe(Effect.scoped))
 
   for (const shorter of [false, true]) {
     it.effect(
@@ -341,6 +364,37 @@ describe("ProtocolClient", () => {
       assert.strictEqual(reason._tag === "Rejected" ? reason.target : undefined, "iframe")
       assert.include(reason.message, "Page.enable rejected on the iframe target")
     }))
+
+  it.effect("folds events apart from the operation that made the client, its deadline and its span", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const seen: Array<readonly [boolean, boolean, boolean]> = []
+      const marker = Context.Reference("test/protocol-client-background-service", { defaultValue: () => "missing" })
+      const tracer = { ...Tracer.nativeTracer }
+      const loggers = new Set([Logger.defaultLogger])
+      const { fold } = makeFold({
+        apply: Effect.fnUntraced(function*() {
+          const span = yield* Effect.serviceOption(Tracer.ParentSpan)
+          const deadline = yield* Deadline.CurrentDeadline
+          const operation = yield* Operation.current
+          seen.push([Option.isSome(span), Option.isSome(deadline), Option.isSome(operation)])
+          assert.strictEqual(yield* marker, "retained")
+          assert.strictEqual(yield* Tracer.Tracer, tracer)
+          assert.strictEqual(yield* Logger.CurrentLoggers, loggers)
+        })
+      })
+      // Made inside an operation, as a launch makes its connection's client, which outlives it
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, { fold }).pipe(
+        Operation.named("Browser.launch"),
+        Effect.provideService(marker, "retained"),
+        Effect.provideService(Tracer.Tracer, tracer),
+        Effect.provideService(Logger.CurrentLoggers, loggers)
+      )
+      yield* attach(browser, client, "S1")
+      yield* load(browser, 1)
+      yield* browser.delivered
+      assert.deepStrictEqual(seen, [[false, false, false]])
+    }).pipe(Effect.scoped))
 
   it.effect("folds only declared live decisions during sync and never replays them", () =>
     Effect.gen(function*() {
@@ -1631,7 +1685,8 @@ describe("ProtocolClient", () => {
       const rootFrame = { page, owner: pageTarget, parent: undefined }
       const parentFrame = { page, owner: parentTarget, parent: rootFrame }
       const frames = new Map<string, unknown>([["T-S1", rootFrame], ["T-S2", parentFrame]])
-      const state = { ids: {}, pages: new Map([[id, page]]), frames } as unknown as CdpState
+      const buffer = yield* Kit.makeFactBuffer(() => Effect.void)
+      const state = { ids: {}, buffer, pages: new Map([[id, page]]), frames } as unknown as CdpState
       addNested = () =>
         frames.set("T-S3", {
           page,
@@ -1722,8 +1777,10 @@ describe("ProtocolClient", () => {
       }
       const document = { id: "document-1", frame: rootFrame, realms: new Set([realm]) }
       rootFrame.document = document
+      const buffer = yield* Kit.makeFactBuffer(() => Effect.void)
       const state = {
         ids: {},
+        buffer,
         pages: new Map([[id, page]]),
         frames: new Map<string, unknown>([["T-S1", rootFrame], ["T-S2", childFrame]]),
         documents: new Map([["document-1", document]]),
