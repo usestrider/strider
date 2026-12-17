@@ -22,7 +22,7 @@ import * as NetworkResponse from "../NetworkResponse.ts"
 import type * as Page from "../Page.ts"
 import * as Reason from "../Reason.ts"
 import * as Subscription from "../Subscription.ts"
-import * as Target from "../Target.ts"
+import type * as Target from "../Target.ts"
 import type * as Url from "../Url.ts"
 import type * as UserContext from "../UserContext.ts"
 import * as Access from "./access.ts"
@@ -237,6 +237,8 @@ const bodyError = (runtime: Runtime.Runtime, url: Url.Url, error: Adapter.Adapte
     ? unavailable(url, "redirect", "A redirect hop has no body; its next hop has one")
     : error.reason._tag === "Unsupported" && error.reason.capability === "body.failed"
     ? unavailable(url, "failed", `The request failed after its response started: ${error.message}`)
+    : error.reason._tag === "Unsupported" && error.reason.capability === "network.responseBody.fromCache"
+    ? unavailable(url, "notCollected", error.reason.hint)
     : error.reason._tag === "Unsupported" && error.reason.capability === "network.responseBody.terminalRedirect"
     ? responseError(url, new Reason.Unsupported({ ...error.reason, backend: runtime.backend }))
     : unavailable(

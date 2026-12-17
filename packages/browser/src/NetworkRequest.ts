@@ -164,7 +164,10 @@ export type Initiator = typeof Initiator.Type
  *   first, with lines and columns 1-based as `ConsoleMessage.StackFrame` has them. It's empty where the browser
  *   gives no stack. On stock WebKit, the innermost frame is the native function the script called, such as
  *   `fetch`, with no URL.
- * - `Preflight`: the browser sent it as a CORS preflight for another request.
+ * - `Preflight`: the browser sent it as a CORS preflight for another request. On Chromium, a preflight's request and
+ *   response can arrive after the request it precedes has been answered; to observe one, subscribe with
+ *   `NetworkRequest.next` or `NetworkResponse.next` before starting the request rather than reading `history` once it
+ *   answers.
  * - `Other`: anything else, such as a navigation or a request the browser made of its own accord, and every
  *   request on Firefox, which reports the cause of none.
  *
@@ -280,6 +283,9 @@ export class HeaderField extends Schema.Class<HeaderField>("@usestrider/browser/
  * `initiator` is what made the request, and `cause` how it started, `None` where the browser reported nothing: a
  * request a route paused on Chromium before Chromium reported it has none.
  *
+ * It stays the request as the page made it when a route changes it; `continued` gives the
+ * request the route sent.
+ *
  * `wallTime` is when the browser started this hop, by the browser's wall clock, in milliseconds since the Unix
  * epoch, so a host busy when the request event arrives doesn't move it. Each redirect hop has its own. `at` is when
  * Strider handled the request's event, on its monotonic clock.
@@ -380,6 +386,9 @@ export interface Filter {
  * Collection also ends when borrowed inspect access is released; an expired grant fails with `TargetGone`.
  * Without `body`, this collects no body data.
  *
+ * The request, its body included, is the one the page made, and `url` and `method` match that one, even where a
+ * route changes it before it's sent; `continued` gives what the route sent.
+ *
  * Text uses the declared charset, or UTF-8 by default; unknown charsets fall back to UTF-8 and invalid sequences
  * are replaced. Stock WebKit preserves its protocol-reported text and refuses exact-byte reads; its multipart
  * reports can omit files and are refused. Chromium's multipart fallback can also omit files. A redirected hop
@@ -436,6 +445,9 @@ export const next: {
  * outstanding reads. Each body read and decoder uses the `Deadline.DefaultBudget` read at acquisition;
  * failures fail the stream. Without `body`, only immutable request metadata is delivered.
  *
+ * Each request, its body included, is the one the page made, even where a route changes it before it's sent;
+ * `continued` gives what the route sent.
+ *
  * **Example** (Logging fetches until the page closes)
  *
  * ```ts import.meta.vitest
@@ -488,6 +500,9 @@ export const stream: {
  * it caused is here once it returns, as far as the browser reported it by then and the log still keeps it.
  * The exception is a target whose state is still being read, as when it has just attached or its events
  * overflowed: its events reach the log once that read completes.
+ *
+ * Each entry is the request the page made, even where a route changed it before it was sent; `continued` gives what
+ * the route sent.
  *
  * **Example** (Counting the images a page loaded)
  *
@@ -587,12 +602,15 @@ export const toHttpClientRequest = (request: NetworkRequest): HttpClientRequest.
  * - A request's `headers` are the ones its event gives, which on Chromium and WebKit leave out what the network
  *   adds, such as `Cookie`. On Chromium this can wait for response or redirect information even after the extra
  *   headers arrive, so they cannot be confused with another redirect hop's headers. On WebKit it waits for the
- *   response. On Firefox, whose request event leaves out `Priority`, it waits for the response or the failure. The
- *   operation's deadline bounds the wait.
+ *   response, or, for a request a route paused, until its body has loaded. On Firefox, whose request event leaves
+ *   out `Priority`, it waits for the response or the failure. The operation's deadline bounds the wait.
  * - If the request finishes, fails, is canceled, is evicted from retention, or loses its frame, worker, context, page,
  *   or browser connection before its sent headers are known, this
- *   returns the available sent headers, or the request event's headers if none were reported. Those can omit
- *   network additions such as `Cookie`.
+ *   returns the available sent headers. If none were reported, it returns the headers a route sent where one changed
+ *   the request, and the request event's otherwise. Those can omit network additions such as `Cookie`.
+ * - Where a route changed the request's headers or body and the browser took the change, they are the headers the
+ *   route set, with the new body's `Content-Length`, and with those the browser adds as it sends, such as `Cookie`.
+ *   On WebKit, a routed request that redirects or fails leaves out what the network adds, such as `Host`.
  * - `target` is the page or context the request was seen on.
  * - Strider keeps the last 1000 redirect hops; for an older request, this gives its event's headers.
  * - On Chromium, a route handler can get its request before the browser has reported the request itself; this
@@ -605,7 +623,8 @@ export const toHttpClientRequest = (request: NetworkRequest): HttpClientRequest.
  * On Chromium, awaiting this before letting the same response proceed also waits until the deadline. Continue
  * the route first, then inspect sent headers outside its handler, or read `request.headers` immediately if its possible omissions are acceptable.
  *
- * WebKit never reports `Cookie` among the headers sent (`network.headersSent` is partial there).
+ * On WebKit, the headers sent include `Cookie` only for a request a route continued that finishes. Other requests,
+ * and a routed request that redirects or fails, leave it out (`network.headersSent` is partial there).
  *
  * **Example** (Checking that a request sent cookies)
  *
@@ -631,6 +650,102 @@ export const headersSent = (
   target: Page.ObservedPage | UserContext.ObservedUserContext,
   request: NetworkRequest
 ): Effect.Effect<Headers.Headers, Deadline.Timeout> => NetworkRequestImpl.headersSent(target, request)
+
+/**
+ * A request as a route's changes sent it, which `continued` reads.
+ *
+ * **Details**
+ *
+ * - `url` and `method` are the ones sent: the route's, or the page's where the route left them alone.
+ * - `headers` are the request event's with the route's changes, and a new body's `Content-Length`. As the event's do,
+ *   they can leave out what the browser adds as it sends, such as `Cookie`; `headersSent` gives those too.
+ * - `body` is the body the route set, empty when it cleared the page's, and `None` when it set none, so the page's
+ *   body, if it had one, was sent.
+ *
+ * Header values that carry credentials are redacted where it's logged or inspected, and the URL as a
+ * `NetworkRequest`'s is. The body is left out there.
+ *
+ * **Example** (Reading the body a route set)
+ *
+ * ```ts import.meta.vitest
+ * import { NetworkRequest } from "@usestrider/browser"
+ * import { Option } from "effect"
+ *
+ * const bodySet = (continued: NetworkRequest.Continued) =>
+ *   Option.map(continued.body, (bytes) => new TextDecoder().decode(bytes))
+ * ```
+ *
+ * @see {@link continued} for reading it
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export class Continued extends Schema.Class<Continued>("@usestrider/browser/NetworkRequest/Continued")({
+  url: Url.Url,
+  method: Method,
+  headers: Schema.Headers,
+  body: Schema.Option(Schema.Uint8Array)
+}) {
+  [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
+    const { body: _, ...shown } = this
+    return Redaction.withUrl("NetworkRequest.Continued", shown, context)
+  }
+}
+
+/**
+ * Reads the request a route sent in place of the one the page made, if a route changed it; never waits.
+ *
+ * **When to use**
+ *
+ * Use to check what a route's `continueWith` or `fallthroughWith` sent. The request that `next`, `stream`, and
+ * `history` give stays the one the page made, so both can be read.
+ *
+ * **Details**
+ *
+ * - `None` when no route changed the request: none matched, or they let it continue as it was, fulfilled it, or
+ *   aborted it.
+ * - `None` too when the browser couldn't send the change, so the request went on as the page made it, such as a
+ *   `fetch` continued to a new URL on Firefox.
+ * - `target` is the page or context the request was seen on.
+ * - Strider keeps the last 1000 redirect hops; for an older request, this gives `None`.
+ *
+ * **Gotchas**
+ *
+ * A request is reported before its route decides, so this gives `None` until the browser has taken the change. Read
+ * it once the response has arrived, not in the route's handler.
+ *
+ * Each redirect hop is a request of its own. On Chromium and Firefox a header change carries to the later hops, but
+ * this gives `None` for one that no route changed itself; `headersSent` gives the headers it was sent with. On stock
+ * WebKit the change reaches only the first hop (`interception.redirects`).
+ *
+ * **Example** (Checking where a route sent a request)
+ *
+ * ```ts import.meta.vitest
+ * import { NetworkRequest, Page, Route } from "@usestrider/browser"
+ * import { Effect, Option } from "effect"
+ * import { HttpClientRequest } from "effect/http"
+ *
+ * const sentToStaging = Effect.fn("sentToStaging")(function*(page: Page.Page) {
+ *   yield* page.route("https://shop.example.com/", () =>
+ *     Route.continueWith(
+ *       HttpClientRequest.setUrl("https://shop.example.com/staging")
+ *     ))
+ *   const made = yield* NetworkRequest.next(page, { url: "https://shop.example.com/" })
+ *   yield* page.goto("https://shop.example.com/")
+ *   const continued = yield* NetworkRequest.continued(page, yield* made)
+ *   return Option.map(continued, ({ method, url }) => `${method} ${url}`)
+ * })
+ * ```
+ *
+ * @see {@link headersSent} for the headers as sent, with those the browser added
+ * @stability unstable
+ * @category getters
+ * @since 0.1.0
+ */
+export const continued = (
+  target: Page.ObservedPage | UserContext.ObservedUserContext,
+  request: NetworkRequest
+): Effect.Effect<Option.Option<Continued>> => NetworkRequestImpl.continued(target, request)
 
 /**
  * A request whose collected body has been decoded; `None` means the native protocol indicates no payload.
@@ -774,9 +889,30 @@ export class MalformedBody extends Schema.Error<MalformedBody>("@usestrider/brow
  * On BiDi it is `None`: that protocol reports error text without a cancellation flag. Error text is not a
  * portable error code and is never used to infer cancellation here.
  *
+ * On Chromium, a script the browser blocks before sending its request fails with the reason it gives for the
+ * block: `csp` for one the page's content security policy refuses, and `mixed-content` for one over plain HTTP from
+ * an HTTPS page. Firefox and WebKit report no request for such a script at all. A frame's navigation the page's
+ * content security policy refuses fails on Chromium with the browser's error, `net::ERR_BLOCKED_BY_CSP`.
+ *
  * One failure is Strider's own: Chromium reports no end for a document's request that the next navigation cut off
  * by committing before that document finished loading, so the request fails as that navigation commits, with
  * `net::ERR_ABORTED` and `canceled` `Some(true)`.
+ *
+ * **Example** (Reading why a script failed to load)
+ *
+ * ```ts import.meta.vitest
+ * import { NetworkRequestEnd, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const scriptFailure = Effect.fn("scriptFailure")(
+ *   function*(page: Page.Page, url: string) {
+ *     const ended = yield* NetworkRequestEnd.next(page, { url, end: "failed" })
+ *     yield* page.goto("https://app.example.com/")
+ *     const end = yield* ended
+ *     return end._tag === "Failed" ? end.failure.errorText : undefined
+ *   }
+ * )
+ * ```
  *
  * @stability unstable
  * @category models
@@ -905,11 +1041,12 @@ export type End = Finished | Failed
 export class RequestUnavailable
   extends Schema.Error<RequestUnavailable>("@usestrider/browser/NetworkRequest/RequestUnavailable")({
     _tag: Schema.tag("RequestUnavailable"),
-    why: Schema.Literals(["notRetained", "foreignTarget", "ownerLost", "timingNotEnabled", "sizesNotEnabled"])
+    why: Schema.Literals(["notRetained", "foreignTarget", "ownerLost", "timingNotEnabled", "sizesNotEnabled"]),
+    hint: Schema.String
   })
 {
   override get message(): string {
-    return `Request observation unavailable: ${this.why}`
+    return `Request observation unavailable: ${this.why} (${this.hint})`
   }
 }
 
@@ -929,11 +1066,12 @@ export class RequestUnavailable
 export class ResponseUnavailable
   extends Schema.Error<ResponseUnavailable>("@usestrider/browser/NetworkRequest/ResponseUnavailable")({
     _tag: Schema.tag("ResponseUnavailable"),
-    why: Schema.Literals(["evicted", "foreignTarget", "released", "targetClosed"])
+    why: Schema.Literals(["evicted", "foreignTarget", "released", "targetClosed"]),
+    hint: Schema.String
   })
 {
   override get message(): string {
-    return `Request response unavailable: ${this.why}`
+    return `Request response unavailable: ${this.why} (${this.hint})`
   }
 }
 
@@ -953,11 +1091,12 @@ export class ResponseUnavailable
 export class RedirectUnavailable
   extends Schema.Error<RedirectUnavailable>("@usestrider/browser/NetworkRequest/RedirectUnavailable")({
     _tag: Schema.tag("RedirectUnavailable"),
-    why: Schema.Literals(["evicted", "foreignTarget", "unavailable", "released", "targetClosed"])
+    why: Schema.Literals(["evicted", "foreignTarget", "unavailable", "released", "targetClosed"]),
+    hint: Schema.String
   })
 {
   override get message(): string {
-    return `Redirect evidence is ${this.why}`
+    return `Redirect evidence is ${this.why} (${this.hint})`
   }
 }
 
@@ -977,11 +1116,12 @@ export class RedirectUnavailable
 export class RedirectUnknown
   extends Schema.Error<RedirectUnknown>("@usestrider/browser/NetworkRequest/RedirectUnknown")({
     _tag: Schema.tag("RedirectUnknown"),
-    why: Schema.Literals(["inFlight", "completedRedirect"])
+    why: Schema.Literals(["inFlight", "completedRedirect"]),
+    hint: Schema.String
   })
 {
   override get message(): string {
-    return `Redirect successor is unknown: ${this.why}`
+    return `Redirect successor is unknown: ${this.why} (${this.hint})`
   }
 }
 
@@ -1052,7 +1192,8 @@ export class RequestError
  *
  * | Field | Chromium | Firefox | Stock WebKit |
  * | --- | --- | --- | --- |
- * | Request headers/body | None | None | Native sent bytes |
+ * | Request headers | None | Native sent headers | Native sent bytes |
+ * | Request body | None | None | Native sent bytes |
  * | Response headers | Received headers over HTTP/1.x, with any interim 103 response's; else None | Native headers | Native headers |
  * | Response body | Decoded size where not content-coded; total less headers where content-coded over HTTP/1.x unchunked; else None | Native encoded size | Decoded size where not content-coded; received body where content-coded over HTTP/1.x unchunked; else None |
  * | Encoded entity | None | Native encoded size | None |

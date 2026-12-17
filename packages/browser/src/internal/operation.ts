@@ -22,6 +22,8 @@ import * as Reason from "../Reason.ts"
 import * as Target from "../Target.ts"
 import { AdapterError, now } from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
+import type * as Observations from "./observations.ts"
+import * as OperationKey from "./operationKey.ts"
 import * as ProtocolClient from "./protocolClient.ts"
 import * as Recorders from "./recorders.ts"
 import * as Spans from "./spans.ts"
@@ -32,7 +34,7 @@ let operations = 0
 const operationId = (): Diagnostics.OperationId => `OP${++operations}` as Diagnostics.OperationId
 
 /** `Operation.Current`'s key, the public tag's runtime identity, which `Operation.ts` declares its class with. */
-export const CurrentKey = "@usestrider/browser/Operation/Current"
+export const CurrentKey = OperationKey.CurrentKey
 
 /**
  * `Operation.Current`, by its key: the same slot in a context as the public class, which this module can't load,
@@ -89,6 +91,18 @@ export const diagnostics = (
   })
 }
 
+/**
+ * The moment an action's input is about to be applied: a native input write, a dispatching evaluation, or the
+ * cooperative engine round authorized to check and apply the action. The recordings of the operations it runs in see
+ * it the first time, before the input is sent, apart from the operation's record and deadline. Only those call sites
+ * run it; delivery tracking (`sending`, `answered`) doesn't, so creations, dismissals, and an engine round's other
+ * commands never consume it.
+ */
+export const applyingInput: Effect.Effect<void> = Recorders.atInput((self) => detached(self))
+
+/** Marks `record` sent, as `Record.markSent` does. */
+export const sending = (record: Record): Effect.Effect<void> => Effect.sync(() => record.markSent())
+
 /** A reply confirms only this call; interruption and arbitrary failures leave its delivery uncertain. */
 export const answered = <A, E, R>(record: Record, call: Effect.Effect<A, E, R>) =>
   Effect.acquireUseRelease(
@@ -100,7 +114,7 @@ export const answered = <A, E, R>(record: Record, call: Effect.Effect<A, E, R>) 
         const reason = exit.cause.reasons.length === 1 ? exit.cause.reasons[0] : undefined
         const error = reason !== undefined && Cause.isFailReason(reason) ? reason.error : undefined
         finish(
-          // An input write that failed before writing any input sent nothing
+          // An operation that failed before reaching the page sent nothing
           error instanceof AdapterError && error.unsent === true
             ? { _tag: "NotSent" }
             : error instanceof AdapterError && error.reason._tag === "Protocol" &&
@@ -241,11 +255,20 @@ export class Record implements Operation.Operation {
   readonly id: Diagnostics.OperationId
   readonly budget: Budget
   readonly clock: BrowserClock.BrowserClock
-  constructor(name: string, id: Diagnostics.OperationId, budget: Budget, clock: BrowserClock.BrowserClock) {
+  /** The URL the operation was asked to load, as the diagnostics preset showed it when the operation opened. */
+  readonly url: Option.Option<string>
+  constructor(
+    name: string,
+    id: Diagnostics.OperationId,
+    budget: Budget,
+    clock: BrowserClock.BrowserClock,
+    url: Option.Option<string> = Option.none()
+  ) {
     this.name = name
     this.id = id
     this.budget = budget
     this.clock = clock
+    this.url = url
   }
 
   /** Active writes have no reply yet; merely running steps do not hold an overlap open. */
@@ -322,8 +345,19 @@ export class Record implements Operation.Operation {
     return BrowserClock.millisLeft(this.clock, this.budget.at)
   }
 
-  /** Adds an observation to the history, unless it repeats the one before it. */
-  observe(value: unknown): void {
+  /**
+   * Adds one of Strider's own observations to the history, unless it repeats the one before it. A `Timeout`'s
+   * message names only these kinds.
+   */
+  observe(value: Observations.Observation): void {
+    appendObservation(this.history, value)
+  }
+
+  /**
+   * Adds a value the operation watched, of any type, to the history, unless it repeats the one before it. A
+   * `Timeout`'s message names it only when its `_tag` is one of the kinds `observe` takes, and never shows its fields.
+   */
+  observeValue(value: unknown): void {
     appendObservation(this.history, value)
   }
 
@@ -426,13 +460,15 @@ export class Record implements Operation.Operation {
       last,
       history: [...this.history],
       hint: Option.orElse(hint, () => Option.fromUndefinedOr(this.unanswered?.hint)),
+      url: this.url,
       diagnostics: this.diagnostics()
     })
   }
 
   /**
    * The operation's `Timeout` for one a step ran out with: named for this operation, with its budget, its latest
-   * dispatch and its steps, and the step's phase, history and hint, which say where it stopped.
+   * dispatch and its steps, and the step's phase, history and hint, which say where it stopped. Its URL is this
+   * operation's, or the step's where this operation names none.
    */
   adopt<T extends Deadline.Timeout>(step: T): T {
     return new Deadline.Timeout({
@@ -442,6 +478,7 @@ export class Record implements Operation.Operation {
       last: step.last,
       history: step.history,
       hint: step.hint,
+      url: Option.orElse(this.url, () => step.url),
       diagnostics: this.diagnostics()
     }) as T
   }
@@ -521,11 +558,18 @@ export const recordOf = (operation: Operation.Operation): Effect.Effect<Record> 
     ? Effect.succeed(operation)
     : Effect.die(new Error("Operation.Current holds an operation that Operation.fn or Operation.named didn't start"))
 
-/** A record for an operation starting now: its id, and the deadline in force, on the browser's clock. */
-export const start = (name: string): Effect.Effect<Record> =>
+/**
+ * A record for an operation starting now: its id, the deadline in force, on the browser's clock, and the URL its
+ * attributes name as `url.full`, redacted by the diagnostics preset in force as its span redacts it.
+ */
+export const start = (name: string, attributes?: Spans.Options["attributes"]): Effect.Effect<Record> =>
   Effect.gen(function*() {
     const clock = yield* Effect.service(BrowserClock.CurrentClock)
-    return new Record(name, operationId(), yield* budget, clock)
+    const full = attributes?.["url.full"]
+    const url = typeof full === "string"
+      ? Option.some(Spans.redactUrl(full, yield* Diagnostics.CurrentPreset))
+      : Option.none()
+    return new Record(name, operationId(), yield* budget, clock, url)
   })
 
 /**
@@ -603,7 +647,7 @@ const namedWith = (name: string, options: Spans.Options, fromFn: boolean) => {
   const call = namedCaller(error)
   return <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A, E, Exclude<R, Operation.Current>> =>
     Effect.gen(function*() {
-      const record = yield* start(name)
+      const record = yield* start(name, options.attributes)
       return yield* under(Effect.provideService(self, Current, record), record.budget.at).pipe(
         Effect.mapError((error) =>
           Deadline.isTimeout(error) && error.diagnostics.operationId !== record.id ? record.adopt(error) : error

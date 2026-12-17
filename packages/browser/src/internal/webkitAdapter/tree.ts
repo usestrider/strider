@@ -20,6 +20,7 @@ import {
   type NavigationEntry,
   type PageEntry,
   type RealmEntry,
+  type RequestEntry,
   settleInitialization,
   type State
 } from "./state.ts"
@@ -46,6 +47,21 @@ export const endNavigation = (
     if (state.navigations.get(navigation.loaderId) === navigation) state.navigations.delete(navigation.loaderId)
   })
 
+/**
+ * Ends a page's dedicated workers, with those they started, as its main document is replaced. WebKit can omit
+ * `Worker.workerTerminated` then, and doesn't say which frame started a worker, so all of them end with the main
+ * document. The wire ends their sessions at the same commit (`webkitWire.ts`), but a session's end waits for the
+ * worker's gate, which can outlast the commit, so the model doesn't wait for it: once a worker is dropped from
+ * `state.workers`, its session's end, and the events held for its gate, find no worker and do nothing.
+ */
+const endWorkers = (state: State, page: PageEntry, reason: L1Target.CloseReason) => {
+  for (const [session, worker] of Array.from(state.workers)) {
+    if (worker.target.page !== page) continue
+    state.workers.delete(session)
+    if (worker.realm !== undefined) removeRealm(state, worker.realm, reason)
+  }
+}
+
 const dropDocument = (state: State, document: DocumentEntry, reason: L1Target.CloseReason) => {
   for (const realm of Array.from(document.realms)) removeRealm(state, realm, reason)
   state.documents.delete(document.id)
@@ -69,9 +85,26 @@ export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.Cl
     if (frame.document !== undefined) dropDocument(state, frame.document, reason)
   })
 
+/**
+ * Drops the frameless requests a context holds, a service worker's script downloads, and their timing and sizes,
+ * once what they belong to ends: WebKit reports no end for one still loading as its target, page or context goes.
+ */
+export const releaseContextRequests = (state: State, belongs: (request: RequestEntry) => boolean) => {
+  for (const [key, request] of Array.from(state.requests)) {
+    if (request.frame !== undefined || request.context === undefined || !belongs(request)) continue
+    request.context.requestTiming?.delete(request.hop)
+    request.context.requestSizes?.delete(request.hop)
+    Deferred.doneUnsafe(request.finished, Effect.fail("Target ended"))
+    state.requests.delete(key)
+    for (let hop = 0; hop <= request.redirects; hop++) state.hops.delete(state.ids.hop(request.id, hop))
+  }
+}
+
 export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseReason, evidence: string) => {
   if (page.ended) return
   page.ended = true
+  const sessions = [page.target?.session, page.provisional?.session]
+  releaseContextRequests(state, (request) => sessions.includes(request.session))
   for (const [frameId, frame] of Array.from(state.frames)) {
     if (frame === page.main) state.frames.delete(frameId)
   }
@@ -114,6 +147,7 @@ export const commit = (
     removeFrame(state, child, new L1Target.FrameDetached({}), "webkit: the parent's document was replaced")
   }
   const old = frame.document
+  if (old !== undefined && frame.parent === undefined) endWorkers(state, frame.page, new L1Target.RealmDestroyed({}))
   const document: DocumentEntry = {
     id: state.ids.document(),
     frame,
@@ -265,7 +299,8 @@ export const startNavigationAs = (
     navigation: navigation.id,
     navigable: frame.id,
     url: Urls.reported(url),
-    initiatedAs: type
+    initiatedAs: type,
+    sameDocument
   })
   return navigation
 }

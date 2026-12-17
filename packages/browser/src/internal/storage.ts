@@ -140,6 +140,10 @@ const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput
     if (Option.isNone(when)) return invalid("expires", "a date", "It isn't one")
     expires = Option.some(DateTime.toEpochMillis(when.value) / 1000)
   }
+  // Every browser refuses a SameSite=None cookie that isn't Secure, so it could never be stored
+  if (input.sameSite === "none" && !secure) {
+    return invalid("sameSite", "\"lax\" or \"strict\", for a cookie that isn't Secure", "SameSite=None needs Secure")
+  }
   const partition = input.partitionKey
   return {
     name: input.name,

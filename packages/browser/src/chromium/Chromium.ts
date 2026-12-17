@@ -22,6 +22,7 @@ import * as CdpAdapter from "../internal/cdpAdapter.ts"
 import * as ChromiumIdentity from "../internal/chromiumIdentity.ts"
 import * as ChromiumLauncher from "../internal/chromiumLauncher.ts"
 import * as Connect from "../internal/connect.ts"
+import * as EndpointSource from "../internal/endpointSource.ts"
 import * as LaunchOptionsImpl from "../internal/launchOptions.ts"
 import * as ProxyHttpClient from "../internal/proxyHttpClient.ts"
 import * as CdpConnection from "../protocol/CdpConnection.ts"
@@ -131,6 +132,14 @@ export interface LaunchOptions extends Browser.LaunchOptions {
  * running, Strider sends SIGTERM, then SIGKILL five seconds later if it has not exited. A hung browser can take
  * roughly ten seconds to stop, plus process-group cleanup. If startup fails after spawning the browser, cleanup
  * skips the graceful-close wait and uses signals.
+ *
+ * On Linux, Chromium's crash handler can keep some of the browser's processes from ending after the browser has
+ * exited. Strider then ends that handler, and a crash dump it was still writing is lost.
+ *
+ * The launch is the `Browser.launch` operation, from starting the browser to configuring its default context, so it
+ * has the deadline around it, from `Deadline.within`, or else the default budget. A browser still starting when that
+ * deadline passes fails the layer with `Deadline.Timeout` and is stopped; one that exited fails it with
+ * `ProcessExited`.
  *
  * This best-effort shutdown helps preserve recent storage in a supplied profile; crashes and forced termination
  * can still lose writes. The layer starts the browser with the platform's `ChildProcessSpawner` and `FileSystem`,
@@ -302,9 +311,12 @@ export const layerConnect = (
       const url = yield* Connect.chromiumWebSocket(endpoint, options).pipe(Effect.provide(ProxyHttpClient.layer))
       const transport = yield* Connect.webSocket(url, options)
       const sockets = yield* Socket.WebSocketConstructor
+      // A claim connects later, from an operation that doesn't know where the endpoint came from
+      const variable = yield* EndpointSource.Variable
       const claimClient = Connect.webSocket(url, options).pipe(
         Effect.flatMap(CdpConnection.make),
         Effect.provideService(Socket.WebSocketConstructor, sockets),
+        Effect.provideService(EndpointSource.Variable, variable),
         Effect.mapError((error) =>
           Adapter.protocolError(
             new Protocol.ProtocolError({

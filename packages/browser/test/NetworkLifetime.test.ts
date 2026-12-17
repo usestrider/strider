@@ -1,6 +1,14 @@
 /** Deterministic terminal header settlement, without browser traffic or elapsed time. */
 import { assert, describe, it } from "@effect/vitest"
-import { Deadline, NetworkRequest, NetworkResponse, Page, Target, Url, UserContext } from "@usestrider/browser"
+import {
+  Deadline,
+  NetworkRequest,
+  NetworkResponse,
+  type Page,
+  Target,
+  type Url,
+  type UserContext
+} from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -49,6 +57,8 @@ describe("Request header lifetime", () => {
         hop: first.hop,
         transferBytes: Option.none(),
         bodyBytes: Option.none(),
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
         at: first.at
       })
       assert.isTrue(Deferred.isDoneUnsafe(retained.sentKnown), "eviction must release the existing header waiter")
@@ -199,7 +209,15 @@ describe("Request response lifetime", () => {
       const fiber = yield* wait.pipe(Effect.forkScoped)
       yield* Effect.yieldNow
       assert.isUndefined(fiber.pollUnsafe())
-      yield* fold.sink({ _tag: "RequestFailed", hop: sent.hop, error: "offline", canceled: false, at: sent.at })
+      yield* fold.sink({
+        _tag: "RequestFailed",
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
+        hop: sent.hop,
+        error: "offline",
+        canceled: false,
+        at: sent.at
+      })
       assert.deepStrictEqual(yield* Fiber.join(fiber), Option.none())
     })))
 
@@ -217,6 +235,8 @@ describe("Request response lifetime", () => {
         hop: sent.hop,
         transferBytes: Option.none(),
         bodyBytes: Option.none(),
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
         at: sent.at
       })
       const next = new NetworkRequest.NetworkRequest({ ...sent, hop: "request-0.1" as NetworkRequest.HopId })
@@ -233,7 +253,15 @@ describe("Request response lifetime", () => {
     Effect.scoped(Effect.gen(function*() {
       const { fold, target, sent } = yield* responseFixture
       const wait = yield* NetworkRequest.response(target, sent)
-      yield* fold.sink({ _tag: "RequestFailed", hop: sent.hop, error: "offline", canceled: false, at: sent.at })
+      yield* fold.sink({
+        _tag: "RequestFailed",
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
+        hop: sent.hop,
+        error: "offline",
+        canceled: false,
+        at: sent.at
+      })
       assert.deepStrictEqual(yield* wait, Option.none())
       yield* fold.sink({ _tag: "UserContextRemoved", context })
       assert.deepStrictEqual(yield* wait, Option.none())
@@ -243,7 +271,15 @@ describe("Request response lifetime", () => {
     Effect.scoped(Effect.gen(function*() {
       const { fold, target, sent } = yield* responseFixture
       const wait = yield* NetworkRequest.response(target, sent)
-      yield* fold.sink({ _tag: "RequestFailed", hop: sent.hop, error: "connection lost", canceled: false, at: sent.at })
+      yield* fold.sink({
+        _tag: "RequestFailed",
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
+        hop: sent.hop,
+        error: "connection lost",
+        canceled: false,
+        at: sent.at
+      })
       yield* fold.sink({ _tag: "UserContextRemoved", context })
       assert.deepStrictEqual(yield* wait, Option.none())
       assert.deepStrictEqual(yield* wait, Option.none())
@@ -323,6 +359,8 @@ describe("Request response lifetime", () => {
         hop: sent.hop,
         transferBytes: Option.none(),
         bodyBytes: Option.none(),
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
         at: sent.at
       })
       const wait = yield* NetworkRequest.response(target, sent)

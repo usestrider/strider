@@ -38,10 +38,13 @@ const LikeAUser = Chromium.layer({
   `--remote-debugging-pipe`, `--user-data-dir` with a temporary profile, and last `--no-startup-window`, so the
   browser starts with no page. With [`startupWindow: true`](/docs/browsers/performance#chromiums-startup-window), the
   last is `about:blank` instead, the startup window's first tab. Strider talks over the pipe, with no message size
-  limit and no debugging port, which [the raw protocol](#the-raw-protocol) needs.
+  limit and no debugging port, which [the raw protocol](#the-raw-protocol) needs. A `--remote-debugging-port=9222` in
+  your `args` opens that port beside the pipe, for another client to attach to.
 - Headless Chromium has no pointing device, so the `--blink-settings` makes a page match `(hover: hover)` and
   `(pointer: fine)`, as it does with a mouse. A `--blink-settings` in your `args` replaces it.
 - Don't put a URL in `args`: headless Chromium opens one page only.
+- Strider manages the profile, so a `--user-data-dir` in your `args` or a launch profile's fails with
+  [`InvalidInput`](/docs/errors#three-kinds-of-failure) before Chromium starts. Pass `userDataDir` instead.
 - `LaunchProfile.automation`, the default, turns off first-run pages, sync, updates, and background networking,
   and enables `CDPScreenshotNewSurface` to request repaint on a new surface for captures. Capture can drive
   rendering and is not guaranteed to be unobservable to the page. It also hides infobars: Chrome for Testing adds an
@@ -56,6 +59,9 @@ const LikeAUser = Chromium.layer({
 
 Closing `Chromium.layer` closes the browser it launched cleanly to preserve recent writes to a supplied
 `userDataDir`. If the browser does not exit within five seconds, Strider stops it.
+
+On Linux, Chromium's crash handler can keep some of the browser's processes from ending after the browser has exited.
+Strider then ends that handler, and a crash dump it was still writing is lost.
 
 On the tested Chromium build, capturing a minimized window temporarily produced visible/hidden visibility events
 and animation-frame callbacks while the native window stayed minimized. Both the old and new capture paths did
@@ -72,17 +78,25 @@ are unchanged.
 This capture setting has been validated on Chromium 155.0.8059.79. Other Chrome and Edge builds remain unverified.
 Recheck capture, navigation, and minimized-window behavior when changing the browser version.
 
-## Pages as windows
+## Pages as tabs
 
-Chromium renders nothing for a page behind another in its window, so each page Strider opens gets its own window.
-A popup, though, goes in front of its opener, which stops rendering, and actions on the opener time out. Call
-[`activate`](/docs/api/browser/Page#Page.activate) on the opener before going back to it:
+A context Strider creates on Chromium emulates focus by default
+([`focus: "emulated"`](/docs/tools/testing#concurrent-pages)): every page behaves as if focused, so a flow can go back
+and forth between pages, or run several at once, and Chromium opens the pages you create as tabs, which are faster to
+create and close than windows. A popup's opener keeps rendering behind it, so actions on the opener just work.
+
+Pages can tell focus is emulated, so a test of real focus or visibility makes its context with `focus: "system"`.
+Chromium renders nothing for a page behind another in its window, so under system focus each page Strider opens gets
+its own window. A popup, though, still goes in front of its opener, which stops rendering, and actions on the opener
+time out. Call [`activate`](/docs/api/browser/Page#Page.activate) on the opener before going back to it:
 
 ```ts
-import { Expect, Page, Popup } from "@usestrider/browser"
+import { Browser, Expect, Popup } from "@usestrider/browser"
 import { Effect } from "effect"
 
-const signInWithPopup = Effect.fn("signInWithPopup")(function*(page: Page.Page) {
+const signInWithPopup = Effect.fn("signInWithPopup")(function*() {
+  const context = yield* Browser.newContext({ focus: "system" })
+  const page = yield* context.newPage
   yield* page.goto("https://app.example.com")
   const popups = yield* Popup.next(page)
   yield* page.getByRole("button", { name: "Sign in with Example" }).click()
@@ -90,14 +104,8 @@ const signInWithPopup = Effect.fn("signInWithPopup")(function*(page: Page.Page) 
   yield* popup.getByRole("button", { name: "Allow" }).click()
   yield* page.activate
   yield* page.getByText("Signed in").pipe(Expect.toBeVisible)
-})
+}, Effect.scoped)
 ```
-
-For a flow that goes back and forth between pages, or runs several at once, make the context with
-[`focus: "emulated"`](/docs/tools/testing#concurrent-pages) instead: every page then behaves as if focused. Pages
-can tell, so it isn't the default. It is also the fast option for suites that don't depend on focus: Chromium opens
-the pages you create as tabs, where the default opens a window per page, so a context with many pages is created and closed
-faster.
 
 ## Attaching
 
@@ -204,6 +212,13 @@ const mockPrices = Effect.fn("mockPrices")(function*(page: Page.Page) {
 })
 ```
 
+**A CORS preflight's events can arrive after its request is answered.** Chromium reports a preflight on an independent
+protocol channel from the request it precedes, so its request and response may not be in
+[`history`](/docs/events/events#history) yet once that request answers. Subscribe with
+[`NetworkRequest.next`](/docs/api/browser/NetworkRequest#next) or
+[`NetworkResponse.next`](/docs/api/browser/NetworkResponse#next) before starting the request when you need to observe
+the preflight.
+
 **A cut-off favicon request never ends.** A HAR marks it incomplete; [`inFlightAtStop: "wait"`](/docs/tools/recordings#har-files) waits until the
 deadline.
 
@@ -212,7 +227,7 @@ deadline.
 
 **A failed navigation's document is Chromium's error page,** not a navigation of its own.
 
-**Native HTML drag and drop works.** [`html: "synthetic"`](/docs/pages/actions#dragging) works too, but Chromium ignores a script's `dropEffect`.
+**Native HTML drag and drop works,** except [between a page and a cross-site iframe](/docs/pages/actions#dragging), where only a one-move drag from the iframe onto the page drops, and the iframe fires no `dragleave` or `dragend`. [`html: "synthetic"`](/docs/pages/actions#dragging) works too, but Chromium ignores a script's `dropEffect`.
 
 **[Video](/docs/tools/video) takes a writer.** `Capability.Video` needs a
 [`VideoWriter`](/docs/api/browser/VideoWriter) on Chromium's layer, such as `VideoWriter.layerFfmpeg`; without

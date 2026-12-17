@@ -1,5 +1,5 @@
 import type { Deadline, Declaration, Expect, Locator, Page, Target } from "@usestrider/browser"
-import { Effect } from "effect"
+import type { Effect } from "effect"
 import type * as Scope from "effect/Scope"
 import { describe, expect, it } from "tstyche"
 

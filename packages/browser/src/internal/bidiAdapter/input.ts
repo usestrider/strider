@@ -446,8 +446,8 @@ export const dispatchInput = Effect.fnUntraced(
     // `no such frame`, even when every action had run, as when a click's handler removes its frame. A frame removed
     // once the input started is input that ran until the frame went: what came after has nowhere to land, so a
     // later source for it is skipped, and the buttons and keys the source releases are released on the page. A
-    // frame removed before the input started, the page's own
-    // context, or a frame whose context wasn't seen to end keeps the rejection; a page closing meanwhile ends it
+    // frame removed before the input started, or one whose context wasn't seen to end, keeps the rejection; a page
+    // closing meanwhile ends it
     const removedBefore = new Set(sources.map((source) => source.navigable).filter((each) => each.removed))
     for (const source of sources) {
       const { navigable: to, ...action } = source
@@ -461,12 +461,24 @@ export const dispatchInput = Effect.fnUntraced(
           error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame" && to.removed &&
             to.parent !== undefined && !removedBefore.has(to)
             ? ranUntilRemoved(state, source)
+            // Firefox refuses actions for a page that closed before it took them, as a press whose handler closes
+            // the page leaves its release: that is the page gone, for its reason
+            : error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame" &&
+                to.bidi === navigable.page.bidi
+            ? Effect.fail(pageGone(state, navigable.page))
             : Effect.fail(Kit.protocolError(error))
         )
       )
     }
   }
 )
+
+/** A page that closed under its input, as gone: for the reason it ended or is closing, and by script where none is known. */
+const pageGone = (state: State, page: NavigableEntry) =>
+  Kit.gone(
+    { _tag: "Page", id: page.id },
+    state.endedPages.get(page.id) ?? closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
+  )
 
 /**
  * Settles a source whose frame was removed while its input ran, as input delivered until then. A page that is
@@ -482,7 +494,7 @@ const ranUntilRemoved = Effect.fnUntraced(function*(
   const page = source.navigable.page
   const closing = closingReason(state, page)
   if (page.removed || closing !== undefined) {
-    return yield* Effect.fail(Kit.gone({ _tag: "Page", id: page.id }, closing ?? new L1Target.Vanished({})))
+    return yield* Effect.fail(pageGone(state, page))
   }
   if (source.type === "wheel") return
   const releases = source.type === "pointer"
