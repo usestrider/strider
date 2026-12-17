@@ -80,6 +80,27 @@ const refuseFolders = Effect.fnUntraced(function*(
   }
 })
 
+/**
+ * Refuses a launched browser's local path with no file, through the captured `FileSystem`, before the browser is
+ * asked: browsers differ on one, Chromium and stock WebKit putting it on the input and Firefox refusing it. Without
+ * a `FileSystem` the browser decides.
+ */
+const refuseMissing = Effect.fnUntraced(function*(
+  runtime: Runtime.Runtime,
+  sources: ReadonlyArray<Source>,
+  files: ReadonlyArray<string>
+) {
+  if (Option.isNone(runtime.fileSystem)) return
+  for (let index = 0; index < files.length; index++) {
+    if (sources[index]!._tag !== "Local") continue
+    const path = files[index]!
+    const exists = yield* runtime.fileSystem.value.exists(path).pipe(Effect.orElseSucceed(() => false))
+    if (!exists) {
+      return yield* Effect.fail(new Locator.FileUnreadable({ path, hint: "No file is at that path on this machine" }))
+    }
+  }
+})
+
 /** Select native paths for launched browsers and caller-side transfer for attached browsers. */
 export const prepare = Effect.fnUntraced(
   function*(runtime: Runtime.Runtime, files: ReadonlyArray<FileInput.FileInput>) {
@@ -115,6 +136,7 @@ export const prepare = Effect.fnUntraced(
         (from) => from._tag === "Remote" ? Effect.succeed(from.path) : resolve(from.path)
       )
       yield* refuseFolders(runtime, paths, files)
+      yield* refuseMissing(runtime, paths, files)
       return { _tag: "Paths", files } as const
     }
     const made = yield* Effect.forEach(
@@ -395,8 +417,9 @@ function beginDrop(): Collector {
 }
 /**
  * A drop the page dispatches onto the element: one `DataTransfer` with the collected files, then the data entries,
- * and untrusted `dragenter` and `dragover` at the point, `position` from the padding box or the centre, on the
- * element there when it is inside this one; then `drop` where the `dragover` was canceled, or else `dragleave`.
+ * and untrusted `dragenter` and `dragover` at the point, `position` from the padding box (or for `display: contents`,
+ * from the top left of the bounds of what it renders) or the centre, on the element there when it is inside this one
+ * in the flat tree; then `drop` where the `dragover` was canceled, or else `dragleave`.
  * Returns what came of it: `"unsupported"`, before anything is dispatched, when the document has no native
  * `DataTransfer` or `DragEvent` constructor.
  */
@@ -407,12 +430,78 @@ function dropCollected(
   entries: ReadonlyArray<readonly [string, string]>
 ) {
   if (typeof DataTransfer !== "function" || typeof DragEvent !== "function") return "unsupported"
-  const box = element.getBoundingClientRect()
+  const contents = getComputedStyle(element).display === "contents"
+  const boxOf = (node: Element) => {
+    if (!contents) return node.getBoundingClientRect()
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
+    const visit = (current: Node) => {
+      const shadow = current instanceof Element ? current.shadowRoot : null
+      const assigned = current instanceof HTMLSlotElement ? current.assignedNodes({ flatten: true }) : []
+      const children = shadow !== null
+        ? Array.from(shadow.childNodes)
+        : assigned.length > 0
+        ? assigned
+        : Array.from(current.childNodes)
+      for (const child of children) {
+        if (child instanceof Element && getComputedStyle(child).display === "contents") visit(child)
+        else if (child instanceof Element) {
+          for (const rect of child.getClientRects()) {
+            if (rect.width > 0 && rect.height > 0) {
+              if (rect.left < left) left = rect.left
+              if (rect.top < top) top = rect.top
+              if (rect.right > right) right = rect.right
+              if (rect.bottom > bottom) bottom = rect.bottom
+            }
+          }
+        } else if (child instanceof Text) {
+          const range = node.ownerDocument.createRange()
+          range.selectNodeContents(child)
+          for (const rect of range.getClientRects()) {
+            if (rect.width > 0 && rect.height > 0) {
+              if (rect.left < left) left = rect.left
+              if (rect.top < top) top = rect.top
+              if (rect.right > right) right = rect.right
+              if (rect.bottom > bottom) bottom = rect.bottom
+            }
+          }
+        }
+      }
+    }
+    visit(node)
+    return left === Infinity
+      ? node.getBoundingClientRect()
+      : { left, top, width: right - left, height: bottom - top }
+  }
+  const box = boxOf(element)
   const at = position === null
     ? { x: box.left + box.width / 2, y: box.top + box.height / 2 }
-    : { x: box.left + element.clientLeft + position.x, y: box.top + element.clientTop + position.y }
-  const hit = element.ownerDocument.elementFromPoint(at.x, at.y)
-  const over = hit !== null && (hit === element || element.contains(hit)) ? hit : element
+    : {
+      x: box.left + (contents ? 0 : element.clientLeft) + position.x,
+      y: box.top + (contents ? 0 : element.clientTop) + position.y
+    }
+  const root = element.getRootNode()
+  let hit = root instanceof ShadowRoot
+    ? root.elementFromPoint(at.x, at.y)
+    : element.ownerDocument.elementFromPoint(at.x, at.y)
+  while (hit !== null && hit.shadowRoot !== null) {
+    const shadow = hit.shadowRoot
+    const answer = shadow.elementFromPoint(at.x, at.y)
+    const inner = answer !== null && answer.getRootNode() === shadow ? answer : shadow.elementsFromPoint(at.x, at.y)[0]
+    if (inner === undefined || inner.getRootNode() !== shadow) break
+    hit = inner
+  }
+  const contains = (ancestor: Element, node: Element) => {
+    for (let current: Node | null = node; current !== null;) {
+      if (current === ancestor) return true
+      current = current instanceof Element && current.assignedSlot !== null
+        ? current.assignedSlot
+        : current instanceof ShadowRoot
+        ? current.host
+        : current.parentNode
+    }
+    return false
+  }
+  const over = hit !== null && contains(element, hit) ? hit : element
   const dataTransfer = new DataTransfer()
   if (collector !== null) {
     for (const file of collector.files) dataTransfer.items.add(file)

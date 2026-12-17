@@ -5795,12 +5795,143 @@ describe("BidiAdapter state", () => {
       const started = facts.filter((fact) => fact._tag === "NavigationStarted")
       const first = started.find((fact) => fact.url === slow)!
       assert.notStrictEqual(first.navigation, reserved)
+      // It failed with no document error while the command waited for its navigation to start: the command replaced it
       assert.deepStrictEqual(
-        ends.filter((fact) => fact.navigation === first.navigation).map((fact) => fact.outcome._tag),
-        ["Failed"]
+        ends.filter((fact) => fact.navigation === first.navigation).map((fact) => fact.outcome),
+        [{ _tag: "Superseded", by: reserved }]
       )
       assert.isEmpty(page.expected.list)
       assert.isEmpty(page.commandNavigations)
+    }))
+
+  // Synthetic ordering: the failure is received before the second command even exists. Resolving the
+  // first command's identity later cannot make that second command the cause of its already observed failure.
+  it.effect("keeps a failure received before another command was sent when its reply resolves attribution", () =>
+    Effect.gen(function*() {
+      const first = "http://example.test/refused"
+      const second = "http://example.test/later"
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      let calls = 0
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": Effect.suspend(() =>
+          ++calls === 1
+            ? Effect.gen(function*() {
+              yield* Deferred.succeed(entered, undefined)
+              yield* Deferred.await(release)
+              return { navigation: "first", url: first }
+            })
+            : Effect.succeed({ navigation: "second", url: second })
+        )
+      })
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, first, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
+      yield* Deferred.await(entered)
+      handlers.apply("browsingContext.navigationFailed", {
+        context: "C1",
+        navigation: "first",
+        url: first,
+        timestamp: 1
+      }, { state })
+      assert.lengthOf(page.pendingTerminals, 1)
+      yield* Navigation.navigate(state, page.id, second, { referrer: Option.none(), referrerPolicy: Option.none() })
+      yield* Deferred.succeed(release, undefined)
+      const failed = yield* Fiber.join(running)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === failed)
+          .map((fact) => fact.outcome._tag),
+        ["Failed"]
+      )
+    }))
+
+  // The terminal handler already recognizes a received 204 as NoContent, including before fetchError arrives.
+  it.effect("keeps a 204 navigation's no-content outcome while another command waits to start", () =>
+    Effect.gen(function*() {
+      const url = "http://example.test/204"
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": { navigation: "later", url: "http://example.test/later" }
+      })
+      const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const info = { context: "C1", navigation: "first", url, timestamp: 1 }
+      event("browsingContext.navigationStarted", info)
+      const first = state.navigations.get("first")!.id
+      const request = {
+        ...info,
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      }
+      event("network.beforeRequestSent", request)
+      event("network.responseStarted", {
+        ...request,
+        response: { url, status: 204, statusText: "", protocol: "HTTP/1.1", headers: [], fromCache: false }
+      })
+      yield* Navigation.navigate(state, page.id, "http://example.test/later", {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      event("browsingContext.navigationFailed", { ...info, timestamp: 2 })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === first)
+          .map((fact) => fact.outcome._tag),
+        ["NoContent"]
+      )
+    }))
+
+  // Synthetic ordering: a wait:none reply binds a navigation before its start is observed. The reply
+  // ends the command call, but its reservation still waits for that start when the old load fails.
+  it.effect("keeps a replied command waiting for its start ahead of a later unanswered command", () =>
+    Effect.gen(function*() {
+      const old = "http://example.test/old"
+      const first = "http://example.test/first"
+      const second = "http://example.test/second"
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      let calls = 0
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": Effect.suspend(() =>
+          ++calls === 1
+            ? Effect.succeed({ navigation: "first", url: first })
+            : Effect.gen(function*() {
+              yield* Deferred.succeed(entered, undefined)
+              yield* Deferred.await(release)
+              return { navigation: "second", url: second }
+            })
+        )
+      })
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      const event = (method: string) =>
+        handlers.apply(method, {
+          context: "C1",
+          navigation: "old",
+          url: old,
+          timestamp: 1
+        }, { state })
+      event("browsingContext.navigationStarted")
+      const previous = state.navigations.get("old")!.id
+      const earliest = yield* Navigation.navigate(state, page.id, first, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      assert.strictEqual(page.commandNavigations.get("first")!.id, earliest)
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, second, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
+      yield* Deferred.await(entered)
+      event("browsingContext.navigationFailed")
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(running)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === previous)
+          .map((fact) => fact.outcome),
+        [{ _tag: "Superseded", by: earliest }]
+      )
     }))
 
   // Reduced from Firefox 158 navigating twice to the same fixture before its first load:
@@ -9317,6 +9448,58 @@ it.effect("retires terminal BiDi responses without evicting an active redirect s
     assert.strictEqual(state.requests.size, 1000)
   }))
 
+describe("BiDi site icon lifetime", () => {
+  for (const ending of ["terminal redirect", "context close"] as const) {
+    it.effect(`forgets a hidden icon after ${ending}`, () =>
+      Effect.gen(function*() {
+        const { state, page } = yield* withPage()
+        page.document!.url = "http://site.test/"
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const params = {
+          context: "C1",
+          userContext: "default",
+          navigation: null,
+          timestamp: 1,
+          redirectCount: 0,
+          isBlocked: false,
+          request: {
+            request: "icon",
+            url: "http://site.test/favicon.ico",
+            method: "GET",
+            headers: [],
+            initiatorType: null,
+            destination: "image",
+            bodySize: 0
+          },
+          response: {
+            url: "http://site.test/favicon.ico",
+            status: 302,
+            statusText: "Found",
+            protocol: "HTTP/1.1",
+            headers: [],
+            fromCache: false,
+            bytesReceived: 0
+          }
+        }
+        handlers.apply("network.beforeRequestSent", params, { state })
+        assert.isTrue(state.siteIcons.has("icon"))
+        if (ending === "terminal redirect") {
+          // A 302 without Location ends here, as in the terminal redirect body cases below.
+          handlers.apply("network.responseStarted", params, { state })
+          handlers.apply("network.responseCompleted", params, { state })
+        } else {
+          Tree.removeNavigable(
+            state,
+            page,
+            new Target.PageClosed({ by: "command" }),
+            "bidi:browsingContext.contextDestroyed"
+          )
+        }
+        assert.isFalse(state.siteIcons.has("icon"))
+      }))
+  }
+})
+
 describe("BiDi terminal redirect body refusal", () => {
   for (
     const sample of [
@@ -10916,5 +11099,47 @@ describe("Firefox capture document replacement", () => {
       }, false)!
       const bytes = yield* CaptureGuard.guard(state, page.id, Capture.screenshot(state, page.id, options))
       assert.deepStrictEqual(Array.from(bytes), [0])
+    }))
+})
+
+describe("BiDi uncaught exception stack", () => {
+  it.effect("writes stack headers from wire text, trimming only an empty-message suffix, and drops none with frames", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = Evaluation.register(Kit.handlers<State.Event>())
+      const frame = {
+        functionName: "f",
+        url: "https://example.test/app.js",
+        lineNumber: 2,
+        columnNumber: 4
+      }
+      const line = "    at f (https://example.test/app.js:3:5)"
+      const cases = [
+        { text: "Error: ", stackTrace: { callFrames: [frame] }, expected: Option.some(`Error\n${line}`) },
+        { text: "Error: foo: ", stackTrace: { callFrames: [frame] }, expected: Option.some(`Error: foo: \n${line}`) },
+        {
+          text: "uncaught exception: named",
+          stackTrace: { callFrames: [frame] },
+          expected: Option.some(`uncaught exception: named\n${line}`)
+        },
+        { text: "x", stackTrace: { callFrames: [frame] }, expected: Option.some(`x\n${line}`) },
+        { text: "Error: no frames", stackTrace: undefined, expected: Option.none() }
+      ]
+      for (const [index, entry] of cases.entries()) {
+        handlers.apply("log.entryAdded", {
+          type: "javascript",
+          level: "error",
+          text: entry.text,
+          timestamp: index + 1,
+          source: { realm: realm.bidi, context: page.bidi },
+          ...(entry.stackTrace === undefined ? {} : { stackTrace: entry.stackTrace })
+        }, { state })
+      }
+      yield* state.buffer.flush
+      const exceptions = facts.filter((fact) => fact._tag === "UncaughtException")
+      assert.strictEqual(exceptions.length, cases.length)
+      for (const [index, entry] of cases.entries()) {
+        assert.deepStrictEqual(exceptions[index]!.exception.stack, entry.expected, entry.text)
+      }
     }))
 })

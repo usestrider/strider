@@ -23,6 +23,7 @@ import type * as CdpRuntime from "../src/cdp/Runtime.ts"
 import * as Deadline from "../src/Deadline.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
+import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Capture from "../src/internal/cdpAdapter/capture.ts"
 import * as Contexts from "../src/internal/cdpAdapter/contexts.ts"
@@ -50,8 +51,10 @@ import * as Serialization from "../src/internal/serialization.ts"
 import * as Request from "../src/NetworkRequest.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import * as Target from "../src/Target.ts"
+import * as Url from "../src/Url.ts"
 import { viewportTap } from "./integration/viewportProbe.ts"
 import { makeBrowser } from "./utils/FakeBrowser.ts"
+import { onTestClock, withProtocolScheduler } from "./utils/ProtocolScheduler.ts"
 
 const session = {
   key: "S1",
@@ -59,6 +62,15 @@ const session = {
   // Through the fake's own `send`, which a test may replace; its replies come with no events before them
   sendSequenced(this: ProtocolClient.Session, command: Protocol.Command<string, unknown, unknown>) {
     return this.send(command).pipe(Effect.map((result) => ({ result, received: 0 })))
+  },
+  sendOrdered(
+    this: ProtocolClient.Session,
+    commands: ReadonlyArray<Protocol.Command<string, unknown, void>>,
+    onWritten?: (() => void) | undefined
+  ) {
+    return Effect.forEach(commands, (command) => this.send(command), { discard: true }).pipe(
+      Effect.tap(() => Effect.sync(() => onWritten?.()))
+    )
   }
 } as unknown as ProtocolClient.Session
 
@@ -442,6 +454,699 @@ describe("CDP viewport diagnostics", () => {
     }).pipe(Effect.scoped))
 })
 
+describe("CDP operations during held fact delivery", () => {
+  const documentRealm = Effect.fnUntraced(function*(wire: ProtocolClient.Session) {
+    const { state, page, target } = yield* withPage(wire)
+    const frame = state.frames.get("T1")!
+    const document = Tree.commit(
+      state,
+      frame,
+      { loaderId: "top", url: "about:blank", origin: "null" },
+      () => ({ _tag: "InitialBlank" }),
+      undefined,
+      "initial frame tree"
+    )
+    const realm = Tree.addRealm(state, {
+      uniqueId: "utility",
+      contextId: 1,
+      target,
+      frame,
+      world: CdpInput.utilityWorld,
+      origin: "null"
+    })
+    document.realms.add(realm)
+    yield* state.buffer.flush
+    return { state, page, realm, document }
+  })
+
+  it.effect("keeps a destroyed realm's handles retired when delivery resumes", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const wire = {
+          ...session,
+          send: (command: { method: string }) =>
+            Effect.succeed(
+              command.method === "Runtime.callFunctionOn"
+                ? { result: { type: "object", objectId: "object" } }
+                : {}
+            )
+        } as unknown as ProtocolClient.Session
+        const { state, realm } = yield* documentRealm(wire)
+        const release = state.buffer.hold()
+        const evaluating = yield* Evaluation.evaluate(state, realm.id, {
+          functionDeclaration: "() => ({})",
+          arguments: [],
+          awaitPromise: true,
+          result: "handle",
+          userActivation: false,
+          group: "handles"
+        }).pipe(Effect.exit, Effect.forkChild)
+        yield* drain
+        assert.isUndefined(evaluating.pollUnsafe())
+        Tree.removeRealm(state, realm, new Target.RealmDestroyed({}))
+        release(() => {})
+        yield* state.buffer.flush
+        const result = yield* Fiber.join(evaluating)
+        assert.strictEqual(state.handles.size, 0)
+        assert.strictEqual(state.groups.size, 0)
+        assert.isTrue(Exit.isFailure(result))
+      })
+    ).pipe(Effect.scoped))
+
+  it.effect("refuses a realm lookup whose document was replaced during delivery", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { state, document, realm } = yield* documentRealm(session)
+        const release = state.buffer.hold()
+        const finding = yield* Evaluation.realm(state, document.id, CdpInput.utilityWorld).pipe(
+          Effect.exit,
+          Effect.forkChild
+        )
+        yield* drain
+        assert.isUndefined(finding.pollUnsafe())
+        const url = "https://example.test"
+        const navigation = Tree.startNavigation(state, document.frame, "next", url, "crossDocument", false)
+        Tree.removeRealm(state, realm, new Target.RealmDestroyed({}))
+        Tree.commit(
+          state,
+          document.frame,
+          { loaderId: "next", url, origin: url },
+          () => ({ _tag: "Navigation", navigation: navigation.id }),
+          navigation,
+          "frame navigated"
+        )
+        release(() => {})
+        yield* state.buffer.flush
+        const result = yield* Fiber.join(finding)
+        assert.isTrue(Exit.isFailure(result), "the requested document and realm have both ended")
+      })
+    ).pipe(Effect.scoped))
+
+  it.effect("sends a drag's held move before waiting for delivery", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const commands: Array<string> = []
+        const wire = {
+          ...session,
+          send: (command: { method: string }) =>
+            Effect.sync(() => {
+              commands.push(command.method)
+              return command.method.startsWith("Runtime.")
+                ? { result: { type: "undefined" } }
+                : {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page } = yield* documentRealm(wire)
+        const release = state.buffer.hold()
+        const input = Input.make()
+        input.buttons.add("left")
+        const moving = yield* CdpInput.dispatchInput(state, page.id, Input.move(input, { x: 20, y: 10 }, 1))
+          .pipe(Effect.forkChild)
+        yield* drain
+        assert.include(commands, "Runtime.callFunctionOn")
+        const moved = commands.includes("Input.dispatchMouseEvent")
+        release(() => {})
+        yield* state.buffer.flush
+        yield* Fiber.join(moving)
+        assert.isTrue(moved, "the drag listener must allow the move through before delivery")
+      })
+    ).pipe(Effect.scoped))
+
+  it.effect("keeps an acknowledged click release out of recovery after delivery times out", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const sent: Array<string> = []
+        const wire = {
+          ...session,
+          sendOrdered: (commands: ReadonlyArray<{ params: { type: string } }>, onWritten?: () => void) =>
+            Effect.sync(() => {
+              sent.push(...commands.map((command) => command.params.type))
+              onWritten?.()
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page } = yield* withPage(wire)
+        const release = state.buffer.hold()
+        const input = Input.make()
+        const click = Input.click(input, { x: 10, y: 20 }, "left", 1)
+        const clicking = yield* CdpInput.dispatchInput(state, page.id, click).pipe(
+          Effect.provideService(Protocol.CommandTimeout, Duration.seconds(1)),
+          Effect.flip,
+          Effect.forkChild
+        )
+        yield* drain
+        assert.deepStrictEqual(sent, ["mouseMoved", "mousePressed", "mouseReleased"])
+        yield* TestClock.adjust("1 second")
+        const error = yield* Fiber.join(clicking)
+        Input.uncertain(input, error.message, click)
+        release(() => {})
+        yield* state.buffer.flush
+        const releases: Array<Adapter.InputEvent> = []
+        yield* Input.recover(input, (events) => Effect.sync(() => void releases.push(...events)))
+        assert.deepStrictEqual(releases, [])
+      })
+    ).pipe(onTestClock, Effect.scoped))
+
+  it.effect("disposes an already created context at timeout while other facts remain held", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const commands: Array<string> = []
+        const wire = {
+          ...session,
+          send: (command: { method: string }) =>
+            Effect.sync(() => {
+              commands.push(command.method)
+              return command.method === "Target.createBrowserContext" ? { browserContextId: "created" } : {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state } = yield* withPage(wire)
+        const adapter = BoundedAdapter.make({
+          createUserContext: (options) => Contexts.createUserContext(state, options),
+          removeUserContext: (id) => Contexts.removeUserContext(state, id)
+        } as Adapter.AdapterConnection)
+        const release = state.buffer.hold()
+        const creating = yield* adapter.createUserContext({ proxy: Option.none(), acceptInsecureCerts: false }).pipe(
+          Operation.named("Browser.newContext"),
+          Deadline.within("1 second"),
+          Effect.flip,
+          Effect.forkChild
+        )
+        yield* drain
+        assert.isTrue(state.contextsByCdp.has("created"))
+        yield* TestClock.adjust("1 second")
+        const error = yield* Fiber.join(creating)
+        assert.isTrue(Deadline.isTimeout(error))
+        yield* drain
+        const disposed = commands.includes("Target.disposeBrowserContext")
+        release(() => {})
+        yield* state.buffer.flush
+        yield* drain
+        assert.include(commands, "Target.disposeBrowserContext")
+        assert.isTrue(disposed, "the browser has already confirmed the creation and can dispose it")
+      })
+    ).pipe(onTestClock, Effect.scoped))
+
+  it.effect("releases un-handed exception and result objects when a realm ends during delivery", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const released: Array<string> = []
+        const wire = {
+          ...session,
+          send: (command: { method: string; params?: { objectId?: string } }) =>
+            Effect.sync(() => {
+              if (command.method === "Runtime.releaseObject" && command.params?.objectId !== undefined) {
+                released.push(command.params.objectId)
+              }
+              return command.method === "Runtime.callFunctionOn"
+                ? {
+                  result: { type: "object", objectId: "res-obj" },
+                  exceptionDetails: {
+                    text: "Uncaught",
+                    exception: { type: "object", objectId: "exc-obj", description: "Error: boom" }
+                  }
+                }
+                : {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, realm } = yield* documentRealm(wire)
+        const release = state.buffer.hold()
+        const evaluating = yield* Evaluation.evaluate(state, realm.id, {
+          functionDeclaration: "() => { throw new Error('boom') }",
+          arguments: [],
+          awaitPromise: true,
+          result: "handle",
+          userActivation: false,
+          group: "handles"
+        }).pipe(Effect.exit, Effect.forkChild)
+        yield* drain
+        assert.isUndefined(evaluating.pollUnsafe())
+        Tree.removeRealm(state, realm, new Target.RealmDestroyed({}))
+        release(() => {})
+        yield* state.buffer.flush
+        const result = yield* Fiber.join(evaluating)
+        yield* drain
+        assert.isTrue(Exit.isFailure(result))
+        assert.strictEqual(state.handles.size, 0)
+        assert.strictEqual(state.groups.size, 0)
+        assert.sameMembers(released, ["res-obj", "exc-obj"])
+      })
+    ).pipe(Effect.scoped))
+
+  it.effect("disposes an already created page at timeout while other facts remain held", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const commands: Array<string> = []
+        let stateRef: State.State | undefined
+        const wire = {
+          ...session,
+          drainObserved: Effect.void,
+          send: (command: { method: string }) =>
+            Effect.sync(() => {
+              commands.push(command.method)
+              if (command.method === "Target.createTarget" && stateRef !== undefined) {
+                const context = stateRef.contexts.get(stateRef.defaultContext)!
+                const target: State.TargetEntry = {
+                  event: undefined as unknown as State.DispatchContext,
+                  kind: "page",
+                  targetId: "T2",
+                  session: wire,
+                  page: undefined,
+                  frame: undefined,
+                  url: "about:blank",
+                  realm: undefined,
+                  intercepts: "",
+                  scripts: new Map(),
+                  ended: false
+                }
+                target.event = State.dispatchContext(stateRef, target)
+                const page: State.PageEntry = {
+                  id: stateRef.ids.navigable(),
+                  targetId: "T2",
+                  context,
+                  target,
+                  ready: Deferred.makeUnsafe(),
+                  treeRead: Deferred.makeUnsafe(),
+                  closing: undefined,
+                  closeRequested: undefined,
+                  ended: false
+                }
+                Deferred.doneUnsafe(page.ready, Effect.void)
+                Deferred.doneUnsafe(page.treeRead, Effect.void)
+                Object.assign(target, { page })
+                stateRef.targetsById.set("T2", target)
+                stateRef.pages.set(page.id, page)
+                return { targetId: "T2" }
+              }
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state } = yield* withPage(wire)
+        stateRef = state
+        const adapter = BoundedAdapter.make({
+          createPage: (contextId) => Contexts.createPage(state, contextId),
+          closePage: (pageId, options) => Contexts.closePage(state, pageId, options)
+        } as Adapter.AdapterConnection)
+        const release = state.buffer.hold()
+        const creating = yield* adapter.createPage(state.defaultContext).pipe(
+          Operation.named("UserContext.newPage"),
+          Deadline.within("1 second"),
+          Effect.flip,
+          Effect.forkChild
+        )
+        yield* drain
+        assert.isTrue(state.targetsById.has("T2"))
+        yield* TestClock.adjust("1 second")
+        const error = yield* Fiber.join(creating)
+        assert.isTrue(Deadline.isTimeout(error))
+        yield* drain
+        const closed = commands.includes("Target.closeTarget")
+        release(() => {})
+        yield* state.buffer.flush
+        yield* drain
+        assert.isTrue(closed, "the browser has already confirmed the page and can close it")
+        assert.strictEqual(commands.filter((method) => method === "Target.closeTarget").length, 1)
+      })
+    ).pipe(onTestClock, Effect.scoped))
+
+  it.effect("disposes an already created context when interrupted before deadline while other facts remain held", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const commands: Array<string> = []
+        const wire = {
+          ...session,
+          send: (command: { method: string }) =>
+            Effect.sync(() => {
+              commands.push(command.method)
+              return command.method === "Target.createBrowserContext" ? { browserContextId: "created" } : {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state } = yield* withPage(wire)
+        const adapter = BoundedAdapter.make({
+          createUserContext: (options) => Contexts.createUserContext(state, options),
+          removeUserContext: (id) => Contexts.removeUserContext(state, id)
+        } as Adapter.AdapterConnection)
+        const release = state.buffer.hold()
+        const creating = yield* adapter.createUserContext({ proxy: Option.none(), acceptInsecureCerts: false }).pipe(
+          Operation.named("Browser.newContext"),
+          Deadline.within("10 seconds"),
+          Effect.forkChild
+        )
+        yield* drain
+        assert.isTrue(state.contextsByCdp.has("created"))
+        yield* Fiber.interrupt(creating)
+        yield* drain
+        const disposed = commands.includes("Target.disposeBrowserContext")
+        release(() => {})
+        yield* state.buffer.flush
+        yield* drain
+        assert.isTrue(disposed, "interruption abandons the delivery wait and disposes the context immediately")
+        assert.strictEqual(commands.filter((method) => method === "Target.disposeBrowserContext").length, 1)
+      })
+    ).pipe(onTestClock, Effect.scoped))
+
+  it.effect("keeps a general-path balanced gesture out of recovery after delivery times out", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const sent: Array<string> = []
+        const wire = {
+          ...session,
+          send: (command: { method: string; params?: { type?: string } }) =>
+            Effect.sync(() => {
+              sent.push(`${command.method}:${command.params?.type ?? ""}`)
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page } = yield* withPage(wire)
+        const release = state.buffer.hold()
+        const input = Input.make()
+        input.keys.push({ key: "Control", code: "ControlLeft", text: undefined })
+        const gesture = Input.click(input, { x: 10, y: 20 }, "left", 1, ["Shift"])
+        const clicking = yield* CdpInput.dispatchInput(state, page.id, gesture).pipe(
+          Effect.provideService(Protocol.CommandTimeout, Duration.seconds(1)),
+          Effect.flip,
+          Effect.forkChild
+        )
+        yield* drain
+        assert.deepStrictEqual(sent, [
+          "Input.dispatchKeyEvent:keyUp",
+          "Input.dispatchKeyEvent:rawKeyDown",
+          "Input.dispatchMouseEvent:mouseMoved",
+          "Input.dispatchMouseEvent:mousePressed",
+          "Input.dispatchMouseEvent:mouseReleased",
+          "Input.dispatchKeyEvent:keyUp",
+          "Input.dispatchKeyEvent:rawKeyDown"
+        ])
+        yield* TestClock.adjust("1 second")
+        const error = yield* Fiber.join(clicking)
+        Input.uncertain(input, error.message, gesture)
+        release(() => {})
+        yield* state.buffer.flush
+        const releases: Array<Adapter.InputEvent> = []
+        yield* Input.recover(input, (events) => Effect.sync(() => void releases.push(...events)))
+        assert.deepStrictEqual(releases, [])
+      })
+    ).pipe(onTestClock, Effect.scoped))
+
+  it.effect("still records recovery for an unclosed Mouse.hold after delivery times out", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const sent: Array<string> = []
+        const wire = {
+          ...session,
+          send: (command: { method: string; params?: { type?: string } }) =>
+            Effect.sync(() => {
+              if (command.method === "Input.dispatchMouseEvent" && command.params?.type !== undefined) {
+                sent.push(command.params.type)
+              }
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page } = yield* withPage(wire)
+        const release = state.buffer.hold()
+        const input = Input.make()
+        const hold = [Input.buttonDown(input, "left")]
+        const holding = yield* CdpInput.dispatchInput(state, page.id, hold).pipe(
+          Effect.provideService(Protocol.CommandTimeout, Duration.seconds(1)),
+          Effect.flip,
+          Effect.forkChild
+        )
+        yield* drain
+        assert.deepStrictEqual(sent, ["mousePressed"])
+        yield* TestClock.adjust("1 second")
+        const error = yield* Fiber.join(holding)
+        Input.uncertain(input, error.message, hold)
+        release(() => {})
+        yield* state.buffer.flush
+        const releases: Array<Adapter.InputEvent> = []
+        yield* Input.recover(input, (events) => Effect.sync(() => void releases.push(...events)))
+        assert.strictEqual(releases.length, 1)
+        assert.strictEqual(releases[0]?._tag, "Mouse")
+        if (releases[0]?._tag === "Mouse") {
+          assert.strictEqual(releases[0].type, "up")
+          assert.strictEqual(releases[0].button, "left")
+        }
+      })
+    ).pipe(onTestClock, Effect.scoped))
+
+  it.effect("retires an exception handle if evaluation is interrupted while releasing its other result", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const allowRelease = yield* Deferred.make<void>()
+        const released: Array<string> = []
+        const wire = {
+          ...session,
+          send: (command: { method: string; params?: { objectId?: string } }) => {
+            if (command.method === "Runtime.callFunctionOn") {
+              return Effect.succeed({
+                result: { type: "object", objectId: "result" },
+                exceptionDetails: { text: "Uncaught", exception: { type: "object", objectId: "exception" } }
+              })
+            }
+            const object = command.params?.objectId
+            if (command.method === "Runtime.releaseObject" && object !== undefined) {
+              released.push(object)
+              return Deferred.await(allowRelease).pipe(Effect.as({}))
+            }
+            return Effect.succeed({})
+          }
+        } as unknown as ProtocolClient.Session
+        const { state, realm } = yield* documentRealm(wire)
+        const evaluating = yield* Evaluation.evaluate(state, realm.id, {
+          functionDeclaration: "() => { throw new Error() }",
+          arguments: [],
+          awaitPromise: true,
+          result: "handle",
+          userActivation: false,
+          group: "handles"
+        }).pipe(Effect.forkChild)
+        yield* drain
+        assert.deepStrictEqual(released, ["result"])
+        assert.isUndefined(evaluating.pollUnsafe())
+        yield* Fiber.interrupt(evaluating)
+        yield* Deferred.succeed(allowRelease, undefined)
+        yield* drain
+        assert.strictEqual(state.handles.size, 0)
+        assert.strictEqual(state.groups.size, 0)
+        assert.sameMembers(released, ["result", "exception"])
+      })
+    ).pipe(Effect.scoped))
+
+  it.effect("sends an owed mouse release only once when its delivery wait also times out", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const sent: Array<string> = []
+        const wire = {
+          ...session,
+          send: (command: { method: string; params?: { type?: string } }) =>
+            Effect.sync(() => {
+              if (command.method === "Input.dispatchMouseEvent" && command.params?.type !== undefined) {
+                sent.push(command.params.type)
+              }
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page } = yield* withPage(wire)
+        const input = Input.make()
+        const releaseFacts = state.buffer.hold()
+        const dispatch = (events: ReadonlyArray<Adapter.InputEvent>) =>
+          CdpInput.dispatchInput(state, page.id, events).pipe(
+            Effect.provideService(Protocol.CommandTimeout, Duration.seconds(1))
+          )
+        const hold = [Input.buttonDown(input, "left")]
+        const holding = yield* dispatch(hold).pipe(Effect.flip, Effect.forkChild)
+        yield* drain
+        yield* TestClock.adjust("1 second")
+        Input.uncertain(input, (yield* Fiber.join(holding)).message, hold)
+        const recovering = yield* Input.recover(input, dispatch).pipe(Effect.forkChild)
+        yield* drain
+        assert.deepStrictEqual(sent, ["mousePressed", "mouseReleased"])
+        yield* TestClock.adjust("1 second")
+        yield* Fiber.join(recovering)
+        releaseFacts(() => {})
+        yield* state.buffer.flush
+        yield* Input.recover(input, dispatch)
+        assert.deepStrictEqual(sent, ["mousePressed", "mouseReleased"])
+      })
+    ).pipe(onTestClock, Effect.scoped))
+
+  it.effect("clears acknowledged Input.restore events on delivery timeout while keeping later owed events", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const sent: Array<string> = []
+        const wire = {
+          ...session,
+          send: (command: { method: string; params?: { type?: string; code?: string } }) =>
+            Effect.sync(() => {
+              if (command.method === "Input.dispatchMouseEvent" && command.params?.type !== undefined) {
+                sent.push(command.params.type)
+              } else if (command.method === "Input.dispatchKeyEvent" && command.params?.type !== undefined) {
+                sent.push(`${command.params.type}:${command.params.code ?? ""}`)
+              }
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page } = yield* withPage(wire)
+        const input = Input.make()
+        input.keys.push({ key: "Control", code: "ControlLeft", text: undefined })
+        const gesture = Input.click(input, { x: 10, y: 20 }, "left", 1, [])
+        Input.uncertain(input, "failed click", gesture)
+        const releaseFacts = state.buffer.hold()
+        const dispatch = (events: ReadonlyArray<Adapter.InputEvent>) =>
+          CdpInput.dispatchInput(state, page.id, events).pipe(
+            Effect.provideService(Protocol.CommandTimeout, Duration.seconds(1))
+          )
+        yield* Input.restore(input, gesture, dispatch)
+        yield* drain
+        assert.deepStrictEqual(sent, ["mouseReleased", "rawKeyDown:ControlLeft"])
+        Input.owe(input, "later release", [{ _tag: "Key", type: "up", key: "Shift", code: "ShiftLeft" }])
+        yield* TestClock.adjust("1 second")
+        yield* drain
+        yield* Input.settle(input)
+        assert.isTrue(Option.isSome(input.broken))
+        if (Option.isSome(input.broken)) {
+          assert.deepStrictEqual(input.broken.value.release, [
+            { _tag: "Key", type: "up", key: "Shift", code: "ShiftLeft" }
+          ])
+        }
+        releaseFacts(() => {})
+        yield* state.buffer.flush
+        const recovered = yield* Input.recover(input, dispatch)
+        assert.isTrue(Option.isNone(recovered))
+        assert.deepStrictEqual(sent, ["mouseReleased", "rawKeyDown:ControlLeft", "keyUp:ShiftLeft"])
+      })
+    ).pipe(onTestClock, Effect.scoped))
+
+  it.effect("preserves Deadline.Timeout from acknowledged Input.recover inside an operation while clearing broken state", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const sent: Array<string> = []
+        const wire = {
+          ...session,
+          send: (command: { method: string; params?: { type?: string } }) =>
+            Effect.sync(() => {
+              if (command.method === "Input.dispatchMouseEvent" && command.params?.type !== undefined) {
+                sent.push(command.params.type)
+              }
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page } = yield* withPage(wire)
+        const adapter = BoundedAdapter.make({
+          dispatchInput: (pageId, events, frame, lands) => CdpInput.dispatchInput(state, pageId, events, frame, lands)
+        } as Adapter.AdapterConnection)
+        const input = Input.make()
+        const releaseFacts = state.buffer.hold()
+        const hold = [Input.buttonDown(input, "left")]
+        const holding = yield* CdpInput.dispatchInput(state, page.id, hold).pipe(
+          Effect.provideService(Protocol.CommandTimeout, Duration.seconds(1)),
+          Effect.flip,
+          Effect.forkChild
+        )
+        yield* drain
+        yield* TestClock.adjust("1 second")
+        Input.uncertain(input, (yield* Fiber.join(holding)).message, hold)
+        const recovering = yield* Input.recover(input, (events) => adapter.dispatchInput(page.id, events)).pipe(
+          Operation.named("Mouse.click"),
+          Deadline.within("1 second"),
+          Effect.flip,
+          Effect.forkChild
+        )
+        yield* drain
+        assert.deepStrictEqual(sent, ["mousePressed", "mouseReleased"])
+        yield* TestClock.adjust("1 second")
+        const error = yield* Fiber.join(recovering)
+        assert.isTrue(Deadline.isTimeout(error))
+        assert.isTrue(Option.isNone(input.broken))
+        releaseFacts(() => {})
+        yield* state.buffer.flush
+        const next = yield* Input.recover(input, (events) => adapter.dispatchInput(page.id, events)).pipe(
+          Operation.named("Mouse.click"),
+          Deadline.within("1 second")
+        )
+        assert.isTrue(Option.isNone(next))
+        assert.deepStrictEqual(sent, ["mousePressed", "mouseReleased"])
+      })
+    ).pipe(onTestClock, Effect.scoped))
+
+  for (const held of [false, true]) {
+    it.effect(
+      `leaves singleClick unacknowledged when dispatchInput succeeds (${held ? "after held fact flushes" : "unheld"})`,
+      () =>
+        withProtocolScheduler((drain) =>
+          Effect.gen(function*() {
+            const { state, page } = yield* withPage()
+            const input = Input.make()
+            const click = Input.click(input, { x: 10, y: 20 }, "left", 1)
+            if (held) {
+              const releaseFacts = state.buffer.hold()
+              const dispatching = yield* CdpInput.dispatchInput(state, page.id, click).pipe(Effect.forkChild)
+              yield* drain
+              assert.isUndefined(dispatching.pollUnsafe())
+              releaseFacts(() => {})
+              yield* state.buffer.flush
+              yield* Fiber.join(dispatching)
+            } else {
+              yield* CdpInput.dispatchInput(state, page.id, click)
+            }
+            assert.isFalse(Input.isAcknowledged(click))
+            Input.uncertain(input, "rejected release", click)
+            assert.isTrue(Option.isSome(input.broken))
+          })
+        ).pipe(Effect.scoped)
+    )
+
+    it.effect(
+      `leaves general-path events unacknowledged when dispatchInput succeeds (${
+        held ? "after held fact flushes" : "unheld"
+      })`,
+      () =>
+        withProtocolScheduler((drain) =>
+          Effect.gen(function*() {
+            const { state, page } = yield* withPage()
+            const input = Input.make()
+            const press = Input.press(input, { key: "a", code: "KeyA", text: "a" })
+            if (held) {
+              const releaseFacts = state.buffer.hold()
+              const dispatching = yield* CdpInput.dispatchInput(state, page.id, press).pipe(Effect.forkChild)
+              yield* drain
+              assert.isUndefined(dispatching.pollUnsafe())
+              releaseFacts(() => {})
+              yield* state.buffer.flush
+              yield* Fiber.join(dispatching)
+            } else {
+              yield* CdpInput.dispatchInput(state, page.id, press)
+            }
+            assert.isFalse(Input.isAcknowledged(press))
+            Input.uncertain(input, "rejected release", press)
+            assert.isTrue(Option.isSome(input.broken))
+          })
+        ).pipe(Effect.scoped)
+    )
+  }
+
+  for (const path of ["singleClick", "general"] as const) {
+    it.effect(`marks ${path} events acknowledged when post-dispatch delivery wait is interrupted`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const { state, page } = yield* withPage()
+          const releaseFacts = state.buffer.hold()
+          const input = Input.make()
+          const events = path === "singleClick"
+            ? Input.click(input, { x: 10, y: 20 }, "left", 1)
+            : Input.press(input, { key: "a", code: "KeyA", text: "a" })
+          const dispatching = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.forkChild)
+          yield* drain
+          assert.isUndefined(dispatching.pollUnsafe())
+          yield* Fiber.interrupt(dispatching)
+          assert.isTrue(Input.isAcknowledged(events))
+          Input.uncertain(input, "interrupted delivery wait", events)
+          assert.isTrue(Option.isNone(input.broken))
+          releaseFacts(() => {})
+          yield* state.buffer.flush
+        })
+      ).pipe(Effect.scoped))
+  }
+})
+
 describe("CDP click cleanup", () => {
   it.effect("keeps a captured child session ending as a protocol error while the page lives", () =>
     Effect.gen(function*() {
@@ -767,6 +1472,102 @@ describe("CdpAdapter headers of a document response", () => {
 
   const responses = (facts: ReadonlyArray<Adapter.Fact>) =>
     facts.flatMap((fact) => fact._tag === "ResponseReceived" ? [fact.response] : [])
+
+  for (const gesture of ["click", "press"] as const) {
+    it.effect(`completes a ${gesture} that closes its own page while another page awaits response headers`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const fixture = yield* pendingDocument()
+          const written = yield* Deferred.make<void>()
+          const reply = yield* Deferred.make<void, Protocol.ProtocolError>()
+          const second: ProtocolClient.Session = {
+            ...session,
+            key: "S2" as Protocol.SessionKey,
+            sendOrdered: (_commands, onWritten) => {
+              if (onWritten === undefined) return Effect.void
+              return Effect.sync(onWritten).pipe(
+                Effect.andThen(Deferred.succeed(written, undefined)),
+                Effect.andThen(Deferred.await(reply))
+              )
+            }
+          }
+          const state = { ...fixture.state, control: { ...control, session: () => second } }
+          Targets.register(Kit.handlers<State.Event>()).apply("Target.attachedToTarget", {
+            sessionId: second.key,
+            waitingForDebugger: false,
+            targetInfo: { targetId: "T2", type: "page", title: "", url: "about:blank", attached: true }
+          }, { state, target: undefined, received: 0 })
+          const page = state.targets.get(second)!.page!
+          yield* Deferred.succeed(page.ready, undefined)
+          yield* Deferred.succeed(page.treeRead, undefined)
+          yield* state.buffer.flush
+          const input = Input.make()
+          const events = gesture === "click"
+            ? Input.click(input, { x: 10, y: 20 }, "left", 1)
+            : Input.press(input, { key: "a", code: "KeyA", text: "a" })
+          const dispatch = yield* CdpInput.dispatchInput(state, page.id, events).pipe(
+            Effect.provideService(Protocol.CommandTimeout, Duration.seconds(1)),
+            Effect.forkChild
+          )
+          yield* Deferred.await(written)
+          fixture.commit()
+          const reason = new Protocol.SessionEnded({ why: "detached" })
+          Targets.ended(state, second, reason)
+          yield* state.buffer.flush
+          yield* Deferred.fail(reply, new Protocol.ProtocolError({ reason }))
+          yield* drain
+          assert.isTrue(page.ended)
+          yield* TestClock.adjust("1 second")
+          yield* Fiber.join(dispatch)
+        })
+      ).pipe(onTestClock, Effect.scoped))
+  }
+
+  it.effect("completes terminal input on SessionEnded before Targets.ended marks the page ended", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const fixture = yield* pendingDocument()
+        const reason = new Protocol.SessionEnded({ why: "detached" })
+        const second: ProtocolClient.Session = {
+          ...session,
+          key: "S2" as Protocol.SessionKey,
+          sendOrdered: (_commands, onWritten) =>
+            onWritten === undefined
+              ? Effect.void
+              : Effect.sync(onWritten).pipe(
+                Effect.andThen(Effect.fail(new Protocol.ProtocolError({ reason })))
+              )
+        }
+        const state = { ...fixture.state, control: { ...control, session: () => second } }
+        Targets.register(Kit.handlers<State.Event>()).apply("Target.attachedToTarget", {
+          sessionId: second.key,
+          waitingForDebugger: false,
+          targetInfo: { targetId: "T2", type: "page", title: "", url: "about:blank", attached: true }
+        }, { state, target: undefined, received: 0 })
+        const page = state.targets.get(second)!.page!
+        yield* Deferred.succeed(page.ready, undefined)
+        yield* Deferred.succeed(page.treeRead, undefined)
+        fixture.commit()
+        yield* state.buffer.flush
+        const input = Input.make()
+        for (
+          const events of [
+            Input.click(input, { x: 10, y: 20 }, "left", 1),
+            Input.press(input, { key: "a", code: "KeyA", text: "a" })
+          ]
+        ) {
+          const dispatch = yield* CdpInput.dispatchInput(state, page.id, events).pipe(
+            Effect.provideService(Protocol.CommandTimeout, Duration.seconds(1)),
+            Effect.forkChild
+          )
+          yield* drain
+          assert.isFalse(page.ended)
+          const exit = dispatch.pollUnsafe()
+          assert.isDefined(exit)
+          assert.isTrue(Exit.isSuccess(exit))
+        }
+      })
+    ).pipe(onTestClock, Effect.scoped))
 
   it.effect("delivers a page crash before ending its session while another page awaits response headers", () =>
     Effect.gen(function*() {
@@ -1206,6 +2007,86 @@ describe("CDP events after a locally answered request", () => {
       assert.deepStrictEqual(facts.filter((fact) => fact._tag === "ObligationOpened"), [])
       assert.strictEqual(state.obligations.size, 0)
     }).pipe(Effect.scoped))
+
+  it.effect("releases an undecided favicon pause when its Network event is lost", () =>
+    Effect.gen(function*() {
+      const { state, target: pageTarget } = yield* withPage()
+      // Pageless targets resynchronize without a frame snapshot. A dropped Network event cannot be replayed.
+      const target = { ...pageTarget, kind: "service_worker" as const }
+      state.targets.set(session, target)
+      const syncs: Array<Effect.Effect<ProtocolClient.Synced, unknown>> = []
+      Object.assign(state, {
+        control: {
+          ...control,
+          sync: (_session: ProtocolClient.Session, sync: Effect.Effect<ProtocolClient.Synced, unknown>) =>
+            syncs.push(sync)
+        }
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "F1",
+        networkId: "R1",
+        resourceType: "Fetch",
+        request: sent(`${origin}/favicon.ico`).request
+      }, { state, target, received: 0 })
+      assert.strictEqual(state.undecidedPauses.size, 1)
+      // Ingestion drops queued events on overflow and calls this hook before resynchronizing the session.
+      Targets.lost(state, session)
+      for (const sync of syncs) yield* (yield* sync).apply
+      yield* state.buffer.flush
+      assert.strictEqual(state.undecidedPauses.size, 0)
+    }).pipe(Effect.scoped))
+
+  for (
+    const [whose, type, initiator] of [
+      ["the browser's own site icon", "Other", "other"],
+      ["a page's embed", "Image", "parser"]
+    ] as const
+  ) {
+    it.effect(`decides a pause that came before its Network event by that event, for ${whose}`, () =>
+      Effect.gen(function*() {
+        const { facts, state, target, page } = yield* withPage()
+        state.registry.add({ _tag: "Page", page: page.id }, {
+          _tag: "Intercept",
+          patterns: ["*"],
+          phases: ["request", "auth"]
+        }, state.ids.registration())
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const event = { state, target, received: 0 }
+        const request = { ...sent(`${origin}/favicon.ico`), type, initiator: { type: initiator } }
+        // Fetch gives both the type Other, so the pause alone can't say whose request it is
+        handlers.apply("Fetch.requestPaused", {
+          requestId: "F1",
+          networkId: "R1",
+          frameId: "T1",
+          resourceType: "Other",
+          request: request.request
+        }, event)
+        yield* state.buffer.flush
+        assert.deepStrictEqual(facts.filter((fact) => fact._tag === "ObligationOpened"), [])
+        handlers.apply("Network.requestWillBeSent", request, event)
+        handlers.apply("Fetch.authRequired", {
+          requestId: "F1",
+          frameId: "T1",
+          resourceType: "Other",
+          request: request.request,
+          authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
+        }, event)
+        yield* state.buffer.flush
+        const phases = facts.flatMap((fact) =>
+          fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" ? [fact.subject.phase] : []
+        )
+        const reported = facts.filter((fact) => fact._tag === "RequestSent").length
+        assert.strictEqual(state.undecidedPauses.size, 0)
+        if (type === "Other") {
+          assert.deepStrictEqual(phases, [])
+          assert.strictEqual(reported, 0)
+        } else {
+          assert.deepStrictEqual(phases, ["request", "auth"])
+          assert.strictEqual(reported, 1)
+        }
+      }).pipe(Effect.scoped))
+  }
 })
 
 /** Plays a redirect's events in the order given, and gives back the responses and hop headers it reported. */
@@ -5203,6 +6084,57 @@ it.effect("dates each hop by its own request event's wall time", () =>
     )
   }).pipe(Effect.scoped))
 
+it.effect("dates unannounced dedicated-worker script redirects from the host clock", () =>
+  Effect.gen(function*() {
+    const { state, target, facts } = yield* withPage(session, false)
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    const event = { state, target, received: 0 }
+    const startUrl = `${origin}/worker.js`
+    const landedUrl = `${origin}/worker-final.js`
+    handlers.apply("Network.requestWillBeSent", {
+      ...sent(startUrl),
+      type: "Script",
+      loaderId: "",
+      documentURL: startUrl,
+      wallTime: 1000.5
+    }, event)
+    handlers.apply("Network.responseReceivedExtraInfo", {
+      requestId: "R1",
+      statusCode: 302,
+      headers: { location: "/worker-final.js" },
+      headersText: "HTTP/1.1 302 Found\r\nlocation: /worker-final.js\r\n\r\n"
+    }, event)
+    const before = Date.now()
+    handlers.apply("Network.responseReceived", {
+      requestId: "R1",
+      loaderId: "",
+      timestamp: 11,
+      type: "Script",
+      hasExtraInfo: false,
+      response: {
+        url: landedUrl,
+        status: 200,
+        statusText: "OK",
+        headers: {},
+        mimeType: "text/javascript",
+        charset: "",
+        connectionReused: false,
+        connectionId: 0,
+        encodedDataLength: 0,
+        securityState: "unknown"
+      }
+    }, event)
+    const after = Date.now()
+    yield* state.buffer.flush
+    const requests = facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request] : [])
+    assert.strictEqual(requests.length, 2)
+    assert.strictEqual(requests[0]!.wallTime, 1_000_500)
+    assert.strictEqual(requests[1]!.url, landedUrl)
+    assert.isAtLeast(requests[1]!.wallTime, before)
+    assert.isAtMost(requests[1]!.wallTime, after)
+    assert.strictEqual(state.requests.get(State.requestKey(target, "R1"))?.wallTime, requests[1]!.wallTime)
+  }).pipe(Effect.scoped))
+
 it.effect("bounds active native baselines and clears them when their frame closes", () =>
   Effect.gen(function*() {
     const { state, target, page } = yield* withPage(session, true)
@@ -6303,4 +7235,233 @@ it.effect("registers proxy authentication for an Other pause while an earlier wo
     assert.deepStrictEqual(target.proxyAuth?.get("beacon"), { networkId: "beacon-network", attempted: false })
     yield* Deferred.succeed(firstReply, undefined)
     yield* Fiber.join(writing)
+  }).pipe(Effect.scoped))
+
+describe("WebSocket handshake lifetime", () => {
+  it.effect("releases only the terminated worker's pending WebSocket handshakes", () =>
+    Effect.gen(function*() {
+      const { state, page, target } = yield* withPage()
+      const worker: State.TargetEntry = {
+        ...target,
+        page,
+        kind: "worker",
+        targetId: "worker",
+        attachedBy: target,
+        session: { ...session, key: "worker" as Protocol.SessionKey }
+      }
+      state.targets.set(worker.session, worker)
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      for (const owner of [target, worker]) {
+        handlers.apply("Network.webSocketCreated", {
+          requestId: owner.targetId,
+          url: `ws://localhost/${owner.targetId}`
+        }, { state, target: owner, received: 0 })
+      }
+      Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+      assert.deepStrictEqual([...state.webSocketUrls.keys()], [State.requestKey(target, target.targetId)])
+    }).pipe(Effect.scoped))
+
+  it.effect("retains every pending socket URL until its handshake is sent", () =>
+    Effect.gen(function*() {
+      const { state, target, facts } = yield* withPage()
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      for (let i = 0; i < 501; i++) {
+        handlers.apply("Network.webSocketCreated", { requestId: `socket-${i}`, url: `ws://localhost/${i}` }, {
+          state,
+          target,
+          received: 0
+        })
+      }
+      handlers.apply("Network.webSocketWillSendHandshakeRequest", {
+        requestId: "socket-0",
+        timestamp: 1,
+        wallTime: 1,
+        request: { headers: {} }
+      }, { state, target, received: 0 })
+      yield* state.buffer.flush
+      const sent = facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request.url] : [])
+      assert.deepStrictEqual(sent, ["ws://localhost/0"])
+    }).pipe(Effect.scoped))
+
+  for (const first of ["Network.webSocketFrameError", "Network.webSocketClosed"]) {
+    it.effect(`ends a handshake once after ${first}`, () =>
+      Effect.gen(function*() {
+        const { state, target, facts } = yield* withPage()
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const event = { state, target, received: 0 }
+        handlers.apply("Network.webSocketCreated", { requestId: "socket", url: "ws://localhost/ws" }, event)
+        handlers.apply("Network.webSocketWillSendHandshakeRequest", {
+          requestId: "socket",
+          timestamp: 1,
+          wallTime: 1,
+          request: { headers: {} }
+        }, event)
+        handlers.apply(first, { requestId: "socket", timestamp: 2, errorMessage: "refused" }, event)
+        handlers.apply("Network.webSocketClosed", { requestId: "socket", timestamp: 3 }, event)
+        handlers.apply("Network.webSocketHandshakeResponseReceived", {
+          requestId: "socket",
+          timestamp: 4,
+          response: { status: 101, statusText: "Switching Protocols", headers: {} }
+        }, event)
+        yield* state.buffer.flush
+        assert.deepStrictEqual(
+          facts.filter((fact) => ["RequestFailed", "RequestFinished", "ResponseReceived"].includes(fact._tag)).map((
+            fact
+          ) => fact._tag),
+          ["RequestFailed"]
+        )
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("dates WebSocket handshakes from params.wallTime and falls back to the host clock when invalid", () =>
+    Effect.gen(function*() {
+      const { state, target, facts } = yield* withPage()
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target, received: 0 }
+      const before = Date.now()
+      const cases = [
+        ["valid", 1000.5],
+        ["nan", Number.NaN],
+        ["inf", Number.POSITIVE_INFINITY],
+        ["out-of-range", 8.64e12 + 1]
+      ] as const
+      for (const [id, wallTime] of cases) {
+        handlers.apply("Network.webSocketCreated", { requestId: id, url: `ws://localhost/${id}` }, event)
+        handlers.apply("Network.webSocketWillSendHandshakeRequest", {
+          requestId: id,
+          timestamp: 1,
+          wallTime,
+          request: { headers: {} }
+        }, event)
+      }
+      const after = Date.now()
+      yield* state.buffer.flush
+      const requests = facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request] : [])
+      assert.strictEqual(requests.length, cases.length)
+      assert.strictEqual(requests[0]!.wallTime, 1_000_500)
+      assert.strictEqual(state.requests.get(State.requestKey(target, "valid"))?.wallTime, 1_000_500)
+      for (let i = 1; i < cases.length; i++) {
+        const [id] = cases[i]!
+        assert.isAtLeast(requests[i]!.wallTime, before, id)
+        assert.isAtMost(requests[i]!.wallTime, after, id)
+        assert.strictEqual(state.requests.get(State.requestKey(target, id))?.wallTime, requests[i]!.wallTime, id)
+      }
+    }).pipe(Effect.scoped))
+})
+
+it.effect("keeps Runtime.exceptionThrown stack only for error objects when CDP sends the exception value", () =>
+  Effect.gen(function*() {
+    const { facts, page, state, target } = yield* withPage()
+    Object.assign(target, { page })
+    const handlers = Evaluation.register(Kit.handlers<State.Event>())
+    const frame = {
+      functionName: "fail",
+      scriptId: "1" as CdpRuntime.ScriptId,
+      url: "https://example.test/app.js",
+      lineNumber: 0,
+      columnNumber: 4
+    }
+    const emit = (exceptionDetails: CdpRuntime.ExceptionDetails) =>
+      handlers.apply("Runtime.exceptionThrown", {
+        timestamp: 0 as CdpRuntime.Timestamp,
+        exceptionDetails
+      }, { state, target, received: 0 })
+
+    const errorStack = "TypeError: boom\n    at fail (https://example.test/app.js:1:5)"
+    const domExceptionStack = "AbortError: bad\n    at fail (https://example.test/app.js:1:5)"
+
+    // Error object (multiline description) keeps V8's stack
+    emit({
+      exceptionId: 1,
+      text: "Uncaught",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] },
+      exception: { type: "object", subtype: "error", className: "TypeError", description: errorStack }
+    })
+    // DOMException with subtype: "error" keeps V8's stack
+    emit({
+      exceptionId: 2,
+      text: "Uncaught",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] },
+      exception: { type: "object", subtype: "error", className: "DOMException", description: domExceptionStack }
+    })
+    // Error object with single-line description (e.g., syntax error, no frames) has no stack
+    emit({
+      exceptionId: 3,
+      text: "Uncaught",
+      lineNumber: 0,
+      columnNumber: 0,
+      url: "https://example.test/bad.js",
+      exception: {
+        type: "object",
+        subtype: "error",
+        className: "SyntaxError",
+        description: "SyntaxError: Unexpected token '}'"
+      }
+    })
+    // Thrown multiline function has no stack, but preserves stackTrace
+    emit({
+      exceptionId: 4,
+      text: "Uncaught",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] },
+      exception: {
+        type: "function",
+        className: "Function",
+        description: "function example() {\n  return 1\n}"
+      }
+    })
+    // Thrown plain object (no error subtype) has no stack
+    emit({
+      exceptionId: 5,
+      text: "Uncaught",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] },
+      exception: { type: "object", className: "Object", description: "{\n  a: 1\n}" }
+    })
+    // Thrown primitive has no stack
+    emit({
+      exceptionId: 6,
+      text: "Uncaught",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] },
+      exception: { type: "string", value: "first\nsecond" }
+    })
+    // Missing exception object builds V8 stack from multiline text and callFrames
+    emit({
+      exceptionId: 7,
+      text: "Uncaught Error: first\nsecond",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] }
+    })
+
+    yield* state.buffer.flush
+    const exceptions = facts
+      .filter((fact) => fact._tag === "UncaughtException")
+      .map((fact) => fact.exception)
+    assert.strictEqual(exceptions.length, 7)
+    assert.deepStrictEqual(exceptions[0]!.stack, Option.some(errorStack))
+    assert.deepStrictEqual(exceptions[1]!.stack, Option.some(domExceptionStack))
+    assert.deepStrictEqual(exceptions[2]!.stack, Option.none())
+    assert.deepStrictEqual(exceptions[3]!.stack, Option.none())
+    assert.deepStrictEqual(exceptions[3]!.stackTrace, [{
+      functionName: "fail",
+      url: Option.some(Url.Url.make("https://example.test/app.js")),
+      line: 1,
+      column: 5,
+      scriptId: Option.some("1")
+    }])
+    assert.deepStrictEqual(exceptions[4]!.stack, Option.none())
+    assert.deepStrictEqual(exceptions[5]!.stack, Option.none())
+    assert.deepStrictEqual(
+      exceptions[6]!.stack,
+      Option.some("Error: first\nsecond\n    at fail (https://example.test/app.js:1:5)")
+    )
   }).pipe(Effect.scoped))

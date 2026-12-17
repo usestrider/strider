@@ -352,6 +352,11 @@ export type Fact =
     readonly _tag: "RequestSent"
     readonly request: NetworkRequest.NetworkRequest
     /**
+     * The page a request was sent in when its initiator names no frame: a WebSocket handshake's, whose events name
+     * the page's target but not the frame whose document opened the socket.
+     */
+    readonly page?: Target.NavigableId | undefined
+    /**
      * The context of a request whose initiator names no frame or realm but that the backend knows to be the
      * context's, as stock WebKit's download of a service worker's script: its events reach the context alone.
      */
@@ -417,6 +422,8 @@ export type Fact =
     readonly kind: NetworkConnection.Kind
     readonly url: Url.Url
     readonly navigable: Option.Option<Target.NavigableId>
+    /** A WebSocket's handshake hop, which the backend reports after the socket, with the same request id. */
+    readonly handshake?: NetworkRequest.HopId | undefined
   }
   | {
     readonly _tag: "ConnectionFrame"
@@ -1069,6 +1076,8 @@ export type AdapterErrorReason =
   }
   | { readonly _tag: "Gone"; readonly target: TargetDescription; readonly reason: Target.CloseReason }
   | { readonly _tag: "Unsupported"; readonly capability: string; readonly hint: string }
+  /** A local file the browser was given by path and couldn't read, such as one that isn't there. */
+  | { readonly _tag: "FileUnreadable"; readonly path: string; readonly hint: string }
   | { readonly _tag: "Foreign"; readonly id: string }
   | { readonly _tag: "Protocol"; readonly error: Protocol.ProtocolError }
 
@@ -1095,6 +1104,8 @@ export class AdapterError extends Data.TaggedError("AdapterError")<{
         return `${reason.target._tag} gone: ${reason.reason._tag}`
       case "Unsupported":
         return `Unsupported: ${reason.capability} (${reason.hint})`
+      case "FileUnreadable":
+        return `Can't read ${reason.path} (${reason.hint})`
       case "Foreign":
         return `${reason.id} wasn't minted by this connection`
       case "Protocol":

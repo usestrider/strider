@@ -143,6 +143,15 @@ export const CommandDeadline: Context.Reference<Option.Option<MonotonicInstant.M
   { defaultValue: () => Option.none() }
 )
 
+/**
+ * Signaled by `boundedAdapter.ts` when an operation stops waiting on a creation (by deadline or interruption),
+ * so a creation that has already acquired its browser resource can stop waiting on held facts and dispose it at once.
+ */
+export const CreationAbandoned: Context.Reference<Option.Option<Deferred.Deferred<void>>> = Context.Reference(
+  "@usestrider/browser/internal/ProtocolClient/CreationAbandoned",
+  { defaultValue: () => Option.none() }
+)
+
 /** Why a session's model can't be trusted any more. */
 export type IntegrityFailure =
   | { readonly _tag: "Undecodable"; readonly method: string; readonly issue: string }

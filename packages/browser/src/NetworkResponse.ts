@@ -6,7 +6,8 @@
  * `CapturedResponse`, whose bytes outlive the page and which Effect's `HttpIncomingMessage` decoders read.
  *
  * A response is reported to the page and context whose request it answers: when it arrives, or, with a `body`,
- * once the body has loaded, up to `BodyLimit`, and been decoded.
+ * once the body has loaded, up to `BodyLimit`, and been decoded. The body of a response a route fulfilled is the
+ * body the route sent, read even where the browser keeps no copy or the page cancels the load.
  *
  * @stability unstable
  * @since 0.1.0
@@ -255,11 +256,12 @@ export class NetworkResponse extends Schema.Class<NetworkResponse>("@usestrider/
  *
  * **Gotchas**
  *
- * On Firefox and WebKit, a textual response's body, such as JavaScript or HTML, is the text the browser decoded, so
- * bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body that isn't valid UTF-8
- * as Latin-1 text, and can drop a body's final bytes when they look like an unfinished UTF-8 character, and WebKit
- * replaces invalid bytes and drops a byte-order mark (`Browser.capabilities`, `network.responseBody.textBytes`).
- * Chromium returns the bytes as sent.
+ * On Firefox and WebKit, a textual response's body read from the browser, such as JavaScript or HTML, is the text
+ * the browser decoded, so bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body
+ * that isn't valid UTF-8 as Latin-1 text, and can drop a body's final bytes when they look like an unfinished UTF-8
+ * character, and WebKit replaces invalid bytes and drops a byte-order mark (`Browser.capabilities`,
+ * `network.responseBody.textBytes`). Chromium returns the bytes as sent, and a response a route fulfilled gives a
+ * subscription the exact bytes the route sent on every browser.
  *
  * **Example** (Hashing a script's bytes where the browser gives them exactly)
  *
@@ -301,20 +303,25 @@ export interface CapturedResponse<B> extends NetworkResponse, HttpIncomingMessag
  * `body` gives the bytes received so far, then each chunk as it arrives, and ends when the response has loaded.
  * Chromium reports chunks as they arrive, except on a page whose bodies a decoded subscription or a recording also
  * keeps, where it gives the whole body as one chunk once it has loaded; Firefox and WebKit report none, so their
- * stream always does (`Browser.capabilities`, `network.bodyChunks`). It fails with `BodyUnavailable`:
+ * stream always does (`Browser.capabilities`, `network.bodyChunks`). A response a route fulfilled gives the body
+ * the route sent, as one chunk. It fails with `BodyUnavailable`:
  * `failed` when the load fails, `evicted` when the browser no longer holds the body, `overLimit` over `BodyLimit`,
  * `redirect` for a redirect hop, and `released` once the subscription's scope has closed or its access is released. No deadline bounds it, so a body that never ends, such as an event stream's,
  * can be read as it comes. Ending the stream early stops reading it.
  *
  * **Gotchas**
  *
- * The body is readable while the subscription's scope is open; it isn't kept once that scope closes.
+ * The body is readable while the subscription's scope is open; it isn't kept once that scope closes. On Chromium,
+ * a dedicated worker's script body read from the browser goes with the worker: once the worker ends, reading it
+ * fails with `BodyUnavailable`, `why: "evicted"`, so read it while the worker runs (a script a route fulfilled is
+ * still read from the route's bytes after the worker ends).
  *
- * On Firefox and WebKit, a textual response's body, such as JavaScript or HTML, is the text the browser decoded, so
- * bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body that isn't valid UTF-8
- * as Latin-1 text, and can drop a body's final bytes when they look like an unfinished UTF-8 character, and WebKit
- * replaces invalid bytes and drops a byte-order mark (`Browser.capabilities`, `network.responseBody.textBytes`).
- * Chromium returns the bytes as sent.
+ * On Firefox and WebKit, a textual response's body read from the browser, such as JavaScript or HTML, is the text
+ * the browser decoded, so bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body
+ * that isn't valid UTF-8 as Latin-1 text, and can drop a body's final bytes when they look like an unfinished UTF-8
+ * character, and WebKit replaces invalid bytes and drops a byte-order mark (`Browser.capabilities`,
+ * `network.responseBody.textBytes`). Chromium returns the bytes as sent, and a response a route fulfilled gives a
+ * subscription the exact bytes the route sent on every browser.
  *
  * **Example** (Counting a feed's bytes as they arrive)
  *
@@ -348,8 +355,9 @@ export interface StreamedResponse extends NetworkResponse {
  *
  * **Gotchas**
  *
- * On Firefox and WebKit, a textual body is the text the browser decoded, not always the bytes the server sent (see
- * `CapturedResponse`, `network.responseBody.textBytes`).
+ * On Firefox and WebKit, a textual body read from the browser is the text the browser decoded, not always the bytes
+ * the server sent; a response a route fulfilled gives the exact bytes the route sent (see `CapturedResponse`,
+ * `network.responseBody.textBytes`).
  *
  * @stability unstable
  * @category models
@@ -397,7 +405,8 @@ export interface Filter {
  * compared is the body as sent, content-coded, without its headers or transfer framing, where the browser counts
  * it (Firefox, and Chromium and WebKit unless the body is content-coded and sent chunked or over HTTP/2 or
  * HTTP/3), and the body as read otherwise, which is decoded: a 38-byte gzip body that decodes to 4096 bytes is
- * held to the limit as 38 on Firefox and, chunked, as 4096 on Chromium and WebKit.
+ * held to the limit as 38 on Firefox and, chunked, as 4096 on Chromium and WebKit. The body of a response a route
+ * fulfilled is measured as the bytes the route sent.
  * Effect's `HttpIncomingMessage.MaxBodySize` bounds what this program reads, and is a separate setting.
  *
  * @stability unstable
@@ -459,10 +468,12 @@ export const withBodyLimit: {
  * On Firefox, a terminal response with status 301, 302, 303, 307, or 308 without a `Location` header fails body
  * collection immediately with `Unsupported`, capability `"network.responseBody.terminalRedirect"`: Firefox does
  * not answer the native body command for it. Other statuses remain readable, and Chromium and WebKit can collect
- * these terminal responses' bodies.
+ * these terminal responses' bodies. A response a route fulfilled is read from the bytes the route sent, on every
+ * browser, so it isn't refused.
  *
- * On Firefox and WebKit, a textual body is the text the browser decoded, not always the bytes the server sent (see
- * `CapturedResponse`, `network.responseBody.textBytes`).
+ * On Firefox and WebKit, a textual body read from the browser is the text the browser decoded, not always the bytes
+ * the server sent; a response a route fulfilled gives the exact bytes the route sent (see `CapturedResponse`,
+ * `network.responseBody.textBytes`).
  *
  * On WebKit, response-body collection makes navigation and reload wait for the responded, committed main
  * document to finish loading and for document body reads already started on the page to settle. Unresponded or
@@ -559,10 +570,12 @@ export const next: {
  * Collection also ends when borrowed inspect access is released; an expired grant fails with `TargetGone`.
  * Firefox terminal responses with status 301, 302, 303, 307, or 308 without a `Location` header fail body collection
  * immediately with `Unsupported`, capability `"network.responseBody.terminalRedirect"`, because Firefox does not
- * answer the native body command for them. Other statuses remain readable.
+ * answer the native body command for them. Other statuses remain readable, and a response a route fulfilled is read
+ * from the bytes the route sent, so it isn't refused.
  *
- * On Firefox and WebKit, a textual body is the text the browser decoded, not always the bytes the server sent (see
- * `CapturedResponse`, `network.responseBody.textBytes`).
+ * On Firefox and WebKit, a textual body read from the browser is the text the browser decoded, not always the bytes
+ * the server sent; a response a route fulfilled gives the exact bytes the route sent (see `CapturedResponse`,
+ * `network.responseBody.textBytes`).
  *
  * **Gotchas**
  *

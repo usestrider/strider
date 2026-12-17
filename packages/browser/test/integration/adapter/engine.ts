@@ -3377,6 +3377,211 @@ export const engine = (backend: Backend) =>
             ])
           }), timeout)
 
+        it.effect(
+          "finds the options of a closed select by role, named by their content, unless the select is hidden",
+          () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(
+                backend,
+                `<select id="shown"><option>Hi</option><option>&nbsp;HTML</option></select>
+<select style="display:none"><option>Gone</option></select>`
+              )
+              // A dropdown's options have no box, but they are in the accessibility tree while their select is
+              assert.strictEqual(count(yield* send({ op: "count", steps: [role("option")] })), 2)
+              assert.strictEqual(count(yield* send({ op: "count", steps: [role("option", text("HTML", true))] })), 1)
+              assert.strictEqual(count(yield* send({ op: "count", steps: [role("option", text("Gone"))] })), 0)
+              assert.strictEqual(count(yield* send({ op: "count", steps: [role("option", null, true)] })), 3)
+              const snapshot = yield* send({
+                op: "snapshot",
+                steps: [{ _tag: "Css", selector: "#shown" }],
+                interactivity: false,
+                depth: null
+              })
+              assert(snapshot._tag === "Snapshot")
+              assert.deepStrictEqual(
+                snapshot.root.children.map((child) => [child.role, child.name]),
+                [
+                  [{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "Hi" }],
+                  [{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "HTML" }]
+                ]
+              )
+            }),
+          timeout
+        )
+
+        it.effect("names a closed select option from its descendant content", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>select, select::picker(select) { appearance: base-select }</style>
+<select><option><span>Rich</span></option></select>`
+            )
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("option")] })), 1)
+            assert.strictEqual(
+              count(yield* send({ op: "count", steps: [role("option", text("Rich", true))] })),
+              1
+            )
+          }), timeout)
+
+        it.effect("snapshots a closed select option nested in a picker container", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>select, select::picker(select) { appearance: base-select }</style>
+<select><div><option>Nested</option></div><optgroup style="visibility:hidden"><option style="visibility:visible">Revealed</option></optgroup></select>`
+            )
+            assert.strictEqual(
+              count(yield* send({ op: "count", steps: [role("option", text("Nested", true))] })),
+              1
+            )
+            assert.strictEqual(
+              count(yield* send({ op: "count", steps: [role("option", text("Revealed", true))] })),
+              1
+            )
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "select" }],
+              interactivity: false,
+              depth: null
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(
+              snapshot.root.children.map((child) => [child.role, child.name]),
+              [
+                [{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "Nested" }],
+                [{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "Revealed" }]
+              ]
+            )
+          }), timeout)
+
+        it.effect("keeps a hidden select's explicitly visible option out of snapshots", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<select style="visibility:hidden"><option style="visibility:visible">Hidden select</option></select>`
+            )
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("option")] })), 0)
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "body" }],
+              interactivity: false,
+              depth: null
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(snapshot.root.children, [])
+          }), timeout)
+
+        it.effect("excludes options while the select or an ancestor skips rendering its content", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<select id="s" style="content-visibility:hidden"><option>Skipped</option></select>
+<select id="g"><optgroup style="content-visibility:hidden"><option>Grouped</option></optgroup></select>`
+            )
+            const snapshot = (selector: string) =>
+              send({ op: "snapshot", steps: [{ _tag: "Css", selector }], interactivity: false, depth: null })
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("option")] })), 0)
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("option", null, true)] })), 2)
+            const hiddenS = yield* snapshot("#s")
+            assert(hiddenS._tag === "Snapshot")
+            assert.deepStrictEqual(hiddenS.root.children, [])
+            const hiddenG = yield* snapshot("#g")
+            assert(hiddenG._tag === "Snapshot")
+            assert.deepStrictEqual(
+              hiddenG.root.children.map((child) => [child.role, child.children]),
+              [[{ _tag: "Aria", role: "group" }, []]]
+            )
+            const revealed = yield* call(
+              `() => {
+  document.getElementById("s").style.contentVisibility = "visible"
+  document.querySelector("#g optgroup").style.contentVisibility = "visible"
+}`,
+              []
+            )
+            assert(revealed._tag === "Value", revealed._tag === "Exception" ? revealed.text : "")
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("option")] })), 2)
+            const shownS = yield* snapshot("#s")
+            assert(shownS._tag === "Snapshot")
+            assert.deepStrictEqual(
+              shownS.root.children.map((child) => [child.role, child.name]),
+              [[{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "Skipped" }]]
+            )
+            const shownG = yield* snapshot("#g")
+            assert(shownG._tag === "Snapshot")
+            assert.deepStrictEqual(
+              shownG.root.children.map((child) => [
+                child.role,
+                child.children.map((grandchild) => [grandchild.role, grandchild.name])
+              ]),
+              [[
+                { _tag: "Aria", role: "group" },
+                [[{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "Grouped" }]]
+              ]]
+            )
+          }), timeout)
+
+        it.effect("matches role tokens ASCII case-insensitively", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div role="Button">Mixed</div><div role="LINK x">Upper</div><div data-t role="Generic" aria-label="No name">Text</div>`
+            )
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("button", text("Mixed", true))] })), 1)
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("link", text("Upper", true))] })), 1)
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [""])
+          }), timeout)
+
+        it.effect("names and describes from references set as elements", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<span id="label">Remove item</span><span id="note">Cannot be undone</span><button id="go">−</button>
+<input id="field" aria-invalid="true"><span id="problem">Too short</span>`
+            )
+            const set = yield* call(
+              `() => {
+  const button = document.getElementById("go")
+  button.ariaLabelledByElements = [document.getElementById("label")]
+  button.ariaDescribedByElements = [document.getElementById("note")]
+  document.getElementById("field").ariaErrorMessageElements = [document.getElementById("problem")]
+  // The browser reflects the references, so the attributes name no ids
+  return "ariaLabelledByElements" in Element.prototype && "ariaDescribedByElements" in Element.prototype &&
+    "ariaErrorMessageElements" in Element.prototype && button.getAttribute("aria-labelledby") === "" &&
+    button.getAttribute("aria-describedby") === "" &&
+    document.getElementById("field").getAttribute("aria-errormessage") === ""
+}`,
+              []
+            )
+            assert(set._tag === "Value", set._tag === "Exception" ? set.text : "")
+            assert.deepStrictEqual(set.value, { type: "boolean", value: true })
+            assert.strictEqual(
+              count(yield* send({ op: "count", steps: [role("button", text("Remove item", true))] })),
+              1
+            )
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [{ ...role("button"), description: text("Cannot be undone", true) }]
+                })
+              ),
+              1
+            )
+            const error = yield* send({
+              op: "expect",
+              steps: [{ _tag: "Css", selector: "#field" }],
+              cap: 0,
+              expectation: {
+                _tag: "AccessibleErrorMessage",
+                expected: { _tag: "String", value: "Too short", exact: true },
+                ignoreCase: false,
+                not: false
+              }
+            })
+            assert(error._tag === "Expected")
+            assert.deepStrictEqual([error.passed, error.observed], [true, "Too short"])
+          }), timeout)
+
         it.effect("names from a reference skip its hidden descendants unless the reference itself is hidden", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
@@ -4018,6 +4223,168 @@ export const engine = (backend: Backend) =>
             }),
           timeout
         )
+
+        it.effect("resolves a pointer action on display: contents by its text or its children, scrolling to them", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<span id="go" style="display:contents">hello</span>
+<div id="children" style="display:contents"><button>Buy</button></div>
+<div style="height:3000px"></div><span id="far" style="display:contents">below</span>`
+            )
+            const text = yield* send(point(0))
+            assert(text._tag === "Ready", JSON.stringify(text))
+            const children = yield* send({ ...point(0), steps: [{ _tag: "Css", selector: "#children" }] })
+            assert(children._tag === "Ready", JSON.stringify(children))
+            const far = yield* send({ ...point(0), steps: [{ _tag: "Css", selector: "#far" }] })
+            assert(far._tag === "Ready", JSON.stringify(far))
+          }), timeout)
+
+        it.effect("scrolls display: contents text using a transformed container's scroll coordinates", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div style="position:absolute;top:20px;left:20px;width:200px;height:80px;overflow:auto;transform:scale(2);transform-origin:top left">
+<div style="height:1000px"></div><span id="go" style="display:contents">hello</span><div style="height:1000px"></div></div>`
+            )
+            const response = yield* send(point(0))
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
+        it.effect("scrolls display: contents text into view in a right-to-left scroller", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div dir="rtl" style="width:200px;overflow:auto;white-space:nowrap">
+<span style="display:inline-block;width:1000px"></span><span id="go" style="display:contents">hello</span></div>
+<div style="display:flex;flex-direction:column-reverse;height:80px;overflow:auto">
+<div style="flex:none;height:1000px"></div><span id="up" style="display:contents">above</span></div>`
+            )
+            const request = { ...point(0), checks: { ...all, stable: 0, receivesPointer: false } }
+            const response = yield* send(request)
+            yield* call("() => { document.getElementById('go').parentElement.scrollLeft = -1000 }", [])
+            const reachable = yield* send(request)
+            assert(reachable._tag === "Ready", JSON.stringify(reachable))
+            assert(response._tag === "Ready", JSON.stringify(response))
+            const vertical = yield* send({ ...request, steps: [{ _tag: "Css", selector: "#up" }] })
+            assert(vertical._tag === "Ready", JSON.stringify(vertical))
+          }), timeout)
+
+        it.effect("scrolls display: contents text clipped by a container inside the viewport", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div style="position:absolute;top:20px;left:20px;width:200px;height:80px;overflow:auto">
+<div style="height:200px"></div><span id="go" style="display:contents">hello</span></div>`
+            )
+            const response = yield* send(point(0))
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
+        for (
+          const [name, html, inViewport] of [
+            [
+              "ignores overflow on a boxless ancestor",
+              "<div style=\"display:contents;overflow:hidden\"><span id=\"go\" style=\"display:contents\">hello</span></div>",
+              true
+            ],
+            [
+              "clips only the overflow axis",
+              "<div style=\"width:50px;height:20px;overflow-x:clip;overflow-y:visible\"><span id=\"go\" style=\"display:contents\"><span style=\"display:block;position:relative;top:60px;width:20px;height:20px\">text</span></span></div>",
+              true
+            ],
+            [
+              "preserves a fixed child escaping overflow",
+              "<div style=\"width:50px;height:20px;overflow:hidden\"><span id=\"go\" style=\"display:contents\"><span style=\"position:fixed;left:100px;top:100px\">hello</span></span></div>",
+              true
+            ],
+            [
+              "counts ancestor clip paths",
+              "<div style=\"clip-path:inset(100%)\"><span id=\"go\" style=\"display:contents\">hello</span></div>",
+              false
+            ]
+          ] as const
+        ) {
+          it.effect(`display: contents viewport ${name}`, () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(backend, html)
+              const response = yield* send({
+                op: "expect",
+                steps: [{ _tag: "Css", selector: "#go" }],
+                expectation: { _tag: "Viewport", ratio: 0, inViewport },
+                cap: 50
+              })
+              assert(response._tag === "Expected" && response.passed, JSON.stringify(response))
+            }), timeout)
+        }
+
+        it.effect("scrolls past an empty boxed child to display: contents text", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              "<div style=\"padding-top:3000px\"><span id=\"go\" style=\"display:contents\"><span style=\"position:absolute;top:0;left:0;width:0;height:0\"></span>hello</span></div>"
+            )
+            const response = yield* send(point(0))
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
+        it.effect("scrolls display: contents text in a rotated scroller", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              "<div style=\"position:absolute;top:20px;left:220px;width:200px;height:80px;overflow:auto;transform:rotate(90deg);transform-origin:top left\"><div style=\"height:1000px\"></div><span id=\"go\" style=\"display:contents\">hello</span><div style=\"height:1000px\"></div></div>"
+            )
+            const response = yield* send(point(0))
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
+        it.effect("measures nested slotted display: contents with wrapped text and boxed children", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              "<div id=\"host\" style=\"width:100px\">one two three four five six <b>boxed</b></div>",
+              `() => { document.getElementById('host').attachShadow({mode:'open'}).innerHTML = '<span id="go" style="display:contents"><span style="display:contents"><slot></slot></span></span>' }`
+            )
+            const response = yield* send(point(0))
+            assert(response._tag === "Ready", JSON.stringify(response))
+            const viewport = yield* send({
+              op: "expect",
+              steps: [{ _tag: "Css", selector: "#go" }],
+              expectation: { _tag: "Viewport", ratio: 1, inViewport: true },
+              cap: 50
+            })
+            assert(viewport._tag === "Expected" && viewport.passed, JSON.stringify(viewport))
+          }), timeout)
+
+        it.effect("uses kept Range and ShadowRoot methods for display: contents readiness and viewport checks", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div id="host"></div>`,
+              `() => {
+                document.getElementById('host').attachShadow({mode:'open'}).innerHTML =
+                  '<div style="clip-path:inset(0)"><span id="go" style="display:contents">hello</span></div>'
+              }`
+            )
+            yield* call(
+              `() => {
+                Range.prototype.selectNodeContents = () => { throw new Error("patched selectNodeContents") }
+                Range.prototype.getClientRects = () => { throw new Error("patched getClientRects") }
+                ShadowRoot.prototype.elementFromPoint = () => { throw new Error("patched shadow elementFromPoint") }
+                ShadowRoot.prototype.elementsFromPoint = () => { throw new Error("patched shadow elementsFromPoint") }
+              }`,
+              []
+            )
+            const ready = yield* send(point(0))
+            assert(ready._tag === "Ready", JSON.stringify(ready))
+            const viewport = yield* send({
+              op: "expect",
+              steps: [{ _tag: "Css", selector: "#go" }],
+              expectation: { _tag: "Viewport", ratio: 1, inViewport: true },
+              cap: 50
+            })
+            assert(viewport._tag === "Expected" && viewport.passed, JSON.stringify(viewport))
+          }), timeout)
 
         it.effect("does not count a hidden slot's text as visible display: contents", () =>
           Effect.gen(function*() {
@@ -4790,6 +5157,106 @@ document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
             assert.strictEqual(count(yield* send({ op: "count", steps: chain })), 1)
           }), timeout)
 
+        it.effect("rechecks a label's enabled state after focusing its control for fill", () =>
+          Effect.gen(function*() {
+            const { send, adapter, page } = yield* open(
+              backend,
+              // aria-disabled disables only an element whose role supports it, so the label's part is a group
+              `<label for="field"><span id="part" role="group">Date</span></label>
+<input id="field" type="date" value="2026-01-01"
+  onfocus="document.getElementById('part').setAttribute('aria-disabled', 'true')">`
+            )
+            yield* adapter.activatePage(page)
+            const response = yield* send({
+              op: "act",
+              steps: [{ _tag: "Css", selector: "#part" }],
+              checks: { ...all, editable: true, inViewport: false, stable: 0, receivesPointer: false },
+              cap: 1000,
+              action: { _tag: "Fill", value: "2026-02-02" },
+              apply: true,
+              sample: true
+            })
+            const value = yield* send({
+              op: "read",
+              steps: [{ _tag: "Css", selector: "#field" }],
+              read: { _tag: "Value" }
+            })
+            const disabled = yield* send({
+              op: "read",
+              steps: [{ _tag: "Css", selector: "#part" }],
+              read: { _tag: "Attribute", name: "aria-disabled" }
+            })
+            assert.deepStrictEqual(disabled, { _tag: "Read", value: "true" })
+            assert.deepStrictEqual(value, { _tag: "Read", value: "2026-01-01" })
+            assert(response._tag === "NotReady", JSON.stringify(response))
+            assert.deepStrictEqual(response.reason, { _tag: "Disabled" })
+          }), timeout)
+
+        it.effect("reads and acts on the control a label stands for", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<label id="off">Off <input disabled value="x"></label>
+<label id="locked">Locked <input readonly value="kept"></label>
+<label id="agree">Agree <input type="checkbox" checked></label>
+<label id="own" role="checkbox" aria-checked="false">Own <input type="checkbox" checked></label>
+<label id="name">Name <input value="Ada"></label>
+<label id="colour">Colour <select><option>Red</option><option>Blue</option></select></label>
+<label id="upload">Upload <input type="file"></label>`
+            )
+            const steps = (id: string): ReadonlyArray<Engine.Step> => [{ _tag: "Css", selector: `#${id}` }]
+            const read = Effect.fnUntraced(function*(id: string, read: Engine.Read) {
+              const response = yield* send({ op: "read", steps: steps(id), read })
+              assert(response._tag === "Read", JSON.stringify(response))
+              return response.value
+            })
+            const expect = Effect.fnUntraced(function*(id: string, expectation: Engine.Expectation) {
+              const response = yield* send({ op: "expect", steps: steps(id), cap: 0, expectation })
+              assert(response._tag === "Expected", JSON.stringify(response))
+              return response.passed
+            })
+            const edit: Engine.Checks = { ...all, editable: true, inViewport: false, stable: 0, receivesPointer: false }
+            const act = (id: string, action: Engine.Action, checks: Engine.Checks = edit) =>
+              send({ op: "act", steps: steps(id), checks, cap: 1000, action, apply: true, sample: true })
+            assert.isFalse(yield* read("off", { _tag: "Enabled" }))
+            assert.isTrue(yield* expect("off", { _tag: "Disabled" }))
+            assert.isFalse(yield* read("locked", { _tag: "Editable" }))
+            assert.isFalse(yield* expect("locked", { _tag: "Editable" }))
+            assert.isTrue(yield* read("name", { _tag: "Editable" }))
+            assert.isTrue(yield* read("agree", { _tag: "Checked" }))
+            assert.isTrue(yield* expect("agree", { _tag: "Checked", expected: "checked" }))
+            // An ARIA checkable label keeps its own state
+            assert.isFalse(yield* read("own", { _tag: "Checked" }))
+            assert.strictEqual(yield* read("name", { _tag: "Value" }), "Ada")
+            assert.isTrue(
+              yield* expect("name", { _tag: "Value", expected: { _tag: "String", value: "Ada", exact: true } })
+            )
+            const disabled = yield* act("off", { _tag: "Fill", value: "y" })
+            assert(disabled._tag === "NotReady", JSON.stringify(disabled))
+            assert.deepStrictEqual(disabled.reason, { _tag: "Disabled" })
+            const locked = yield* act("locked", { _tag: "Fill", value: "y" })
+            assert(locked._tag === "NotReady", JSON.stringify(locked))
+            assert.deepStrictEqual(locked.reason, { _tag: "ReadOnly" })
+            const filled = yield* act("name", { _tag: "Fill", value: "Grace" })
+            assert(filled._tag === "Ready", JSON.stringify(filled))
+            assert.strictEqual(filled.fill, "type")
+            const focused = yield* send({
+              op: "expect",
+              steps: [{ _tag: "Css", selector: "#name input" }],
+              cap: 0,
+              expectation: { _tag: "Focused" }
+            })
+            assert(focused._tag === "Expected" && focused.passed, JSON.stringify(focused))
+            const selected = yield* act("colour", { _tag: "Select", choices: [{ label: "Blue" }] }, {
+              ...edit,
+              editable: false
+            })
+            assert(selected._tag === "Ready", JSON.stringify(selected))
+            assert.deepStrictEqual(selected.selected, ["Blue"])
+            assert.strictEqual(yield* read("colour", { _tag: "Value" }), "Blue")
+            const upload = yield* act("upload", { _tag: "FileInput" }, { ...edit, editable: false, visible: false })
+            assert(upload._tag === "Ready", JSON.stringify(upload))
+          }), timeout)
         it.effect("checks actionability at each frame: ready, covered, disabled, scrolled into view", () =>
           Effect.gen(function*() {
             const { send } = yield* open(

@@ -742,6 +742,7 @@ describe("A HAR an export writes", () => {
     new NetworkRequest.NetworkRequest({
       ...request(method, url, { "content-type": type }),
       hop: hop as NetworkRequest.HopId,
+      wallTime: clock.wall + 1,
       at: at(1)
     })
 
@@ -776,6 +777,7 @@ describe("A HAR an export writes", () => {
       state: { get: Effect.succeed(state), changes: Stream.make(state), getUnsafe: () => state },
       sentKnown: Deferred.makeUnsafe<void>(),
       end: Deferred.makeUnsafe<Model.HopEnd>(),
+      fulfilled: Option.none(),
       page: Option.none(),
       context: Option.none()
     }
@@ -827,6 +829,7 @@ describe("A HAR an export writes", () => {
             headers: { "content-type": "image/png" }
           }, { request: png, response: png })
         ],
+        [],
         clock,
         {
           detail: "full",
@@ -886,7 +889,7 @@ describe("A HAR an export writes", () => {
       fs.readFileSync(path.join(import.meta.dirname, "..", "package.json"), "utf8")
     ) as { readonly version: string }
     assert.strictEqual(Version.version, version, "src/internal/version.ts is stale; run pnpm codegen")
-    const { log } = Har.logOf([], clock, full([]), { name: "Chromium", version: "155" })
+    const { log } = Har.logOf([], [], clock, full([]), { name: "Chromium", version: "155" })
     assert.deepStrictEqual(log.log.creator, { name: "Strider", version })
   })
 
@@ -902,11 +905,136 @@ describe("A HAR an export writes", () => {
         { status: 200, headers: {} },
         { request: bytes(""), response: bytes("") }
       )
-    const { log } = Har.logOf([worker(Option.some(frame))], clock, full([]), { name: "Chromium", version: "155" })
+    const { log } = Har.logOf([worker(Option.some(frame))], [], clock, full([]), { name: "Chromium", version: "155" })
     assert.deepInclude(log.log.entries[0], { pageref: frame, _frameref: frame })
     assert.deepStrictEqual(log.log.pages?.map((page) => page.id), [frame])
     const unnamed = entryOf(worker(Option.none()))
     assert.isFalse("pageref" in unnamed || "_frameref" in unnamed, "no frame the browser didn't name")
+  })
+
+  it("writes a page for each load, with or without a request, starting at its first load or request", () => {
+    const main = "N1" as Target.NavigableId
+    const other = "N2" as Target.NavigableId
+    const loads: ReadonlyArray<Har.Load> = [
+      { navigable: main, document: "D1" as Target.DocumentId, at: at(5) },
+      { navigable: other, document: "D2" as Target.DocumentId, at: at(7) },
+      { navigable: other, document: "D3" as Target.DocumentId, at: at(9) }
+    ]
+    // The main page's request came before its load; the other page has none
+    const request = answered(
+      new NetworkRequest.NetworkRequest({
+        ...sent("GET", "https://shop.example.com/", "text/html", "Q1.0"),
+        initiator: { _tag: "Worker", realm: "R1" as Target.RealmId, navigable: Option.some(main) }
+      }),
+      { status: 200, headers: {} },
+      { request: bytes(""), response: bytes("") }
+    )
+    const browser = { name: "Chromium", version: "155" }
+    const { log } = Har.logOf([request], loads, clock, full([]), browser)
+    assert.deepStrictEqual(log.log.pages, [
+      { startedDateTime: "2026-10-30T00:00:00.001Z", id: main, title: main, pageTimings: {} },
+      { startedDateTime: "2026-10-30T00:00:00.007Z", id: other, title: other, pageTimings: {} }
+    ])
+    const loadOnly = Har.logOf([], loads.slice(0, 1), clock, full([]), browser).log
+    assert.deepStrictEqual(loadOnly.log.pages?.map((page) => page.id), [main], "a load with no request")
+    assert.deepStrictEqual(loadOnly.log.entries, [])
+    const minimal = Har.logOf([request], loads, clock, { ...full([]), detail: "minimal" }, browser).log
+    assert.deepStrictEqual(minimal.log.pages, [])
+  })
+
+  it("combines loads with an unattributed WebSocket handshake's page using the earlier timestamp", () => {
+    const handshakeFirst = "N1" as Target.NavigableId
+    const loadFirst = "N2" as Target.NavigableId
+    const handshakeOnly = "N3" as Target.NavigableId
+    const handshake = (hop: string, page: Target.NavigableId, instant: number): Har.Recorded => {
+      const recorded = answered(
+        new NetworkRequest.NetworkRequest({
+          ...sent("GET", "ws://shop.example.com/socket", "text/plain", hop),
+          resourceType: "webSocket",
+          initiator: { _tag: "Unattributed" },
+          wallTime: clock.wall + instant,
+          at: at(instant)
+        }),
+        { status: 101, headers: {} },
+        { request: bytes(""), response: bytes("") }
+      )
+      return {
+        ...recorded,
+        hop: Option.map(recorded.hop, (entry) => ({
+          ...entry,
+          page: Option.some({ id: page } as Model.PageEntry)
+        }))
+      }
+    }
+    const loads: ReadonlyArray<Har.Load> = [
+      { navigable: handshakeFirst, document: "D1" as Target.DocumentId, at: at(6) },
+      { navigable: loadFirst, document: "D2" as Target.DocumentId, at: at(2) }
+    ]
+    const entries = [
+      handshake("WS1", handshakeFirst, 4),
+      handshake("WS2", loadFirst, 8),
+      handshake("WS3", handshakeOnly, 10)
+    ]
+    const { log } = Har.logOf(entries, loads, clock, full([]), { name: "Chromium", version: "155" })
+    assert.deepStrictEqual(log.log.pages, [
+      { startedDateTime: "2026-10-30T00:00:00.002Z", id: loadFirst, title: loadFirst, pageTimings: {} },
+      { startedDateTime: "2026-10-30T00:00:00.004Z", id: handshakeFirst, title: handshakeFirst, pageTimings: {} },
+      { startedDateTime: "2026-10-30T00:00:00.010Z", id: handshakeOnly, title: handshakeOnly, pageTimings: {} }
+    ])
+    assert.deepStrictEqual(
+      log.log.entries.map((entry) => ({ pageref: entry.pageref, hasFrameref: "_frameref" in entry })),
+      [
+        { pageref: handshakeFirst, hasFrameref: false },
+        { pageref: loadFirst, hasFrameref: false },
+        { pageref: handshakeOnly, hasFrameref: false }
+      ]
+    )
+  })
+
+  it("uses request wallTime for request-started and tied pages, and anchored wallTime for load-started pages", () => {
+    const loadFirst = "N1" as Target.NavigableId
+    const tied = "N2" as Target.NavigableId
+    const loadOnly = "N3" as Target.NavigableId
+    const delayedRequest = "N4" as Target.NavigableId
+    const entry = (hop: string, navigable: Target.NavigableId, instant: number, wallOffset: number) =>
+      answered(
+        new NetworkRequest.NetworkRequest({
+          ...sent("GET", `https://shop.example.com/${hop}`, "text/html", hop),
+          initiator: { _tag: "Document", navigable, navigation: Option.none() },
+          wallTime: clock.wall + wallOffset,
+          at: at(instant)
+        }),
+        { status: 200, headers: {} },
+        { request: bytes(""), response: bytes("") }
+      )
+    const loads: ReadonlyArray<Har.Load> = [
+      { navigable: loadFirst, document: "D1" as Target.DocumentId, at: at(10) },
+      { navigable: tied, document: "D2" as Target.DocumentId, at: at(20) },
+      { navigable: loadOnly, document: "D3" as Target.DocumentId, at: at(30) }
+    ]
+    const entries = [
+      // Load precedes this request: page keeps the load's anchored wallTime (10 ms), entry keeps request.wallTime (2 ms)
+      entry("Q1", loadFirst, 40, 2),
+      // Same monotonic instant as the load: request's browser wallTime (7 ms) wins over the load's anchored time (20 ms)
+      entry("Q2", tied, 20, 7),
+      // Host receipt delayed to 50 ms after clock anchor, while the browser started the request at 5 ms
+      entry("Q3", delayedRequest, 50, 5)
+    ]
+    const { log } = Har.logOf(entries, loads, clock, full([]), { name: "Chromium", version: "155" })
+    assert.deepStrictEqual(log.log.pages, [
+      { startedDateTime: "2026-10-30T00:00:00.010Z", id: loadFirst, title: loadFirst, pageTimings: {} },
+      { startedDateTime: "2026-10-30T00:00:00.007Z", id: tied, title: tied, pageTimings: {} },
+      { startedDateTime: "2026-10-30T00:00:00.030Z", id: loadOnly, title: loadOnly, pageTimings: {} },
+      { startedDateTime: "2026-10-30T00:00:00.005Z", id: delayedRequest, title: delayedRequest, pageTimings: {} }
+    ])
+    assert.deepStrictEqual(
+      log.log.entries.map((each) => each.startedDateTime),
+      [
+        "2026-10-30T00:00:00.002Z",
+        "2026-10-30T00:00:00.007Z",
+        "2026-10-30T00:00:00.005Z"
+      ]
+    )
   })
 
   it("writes 0 as the size of a request that sent no body, and -1 where its body wasn't read", () => {

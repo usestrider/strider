@@ -164,6 +164,8 @@ export const fromAdapter = (
       throw new Error("InvalidInput must be mapped by the operation whose input it names")
     case "CaptureInvalidated":
       throw new Error("CaptureInvalidated must be mapped by the capture operation")
+    case "FileUnreadable":
+      throw new Error("FileUnreadable must be mapped by the operation that gave the files")
     case "ViewportMismatch":
       return {
         _tag: "Reason",
@@ -694,7 +696,8 @@ export const detached = <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A
   self.pipe(
     Effect.updateContext((context: Context.Context<R>) => Context.omit(Current)(context) as Context.Context<R>),
     Effect.provideService(Deadline.CurrentDeadline, Option.none()),
-    Effect.provideService(ProtocolClient.CommandDeadline, Option.none())
+    Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
+    Effect.provideService(ProtocolClient.CreationAbandoned, Option.none())
   )
 
 /** The frame of whoever called the function that called `trace`. */
