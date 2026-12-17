@@ -4186,6 +4186,420 @@ it.effect("releases a worker credential attempt when its target ends while the p
     )
   }))
 
+describe("CDP credential interception hold", () => {
+  for (const terminal of ["Network.loadingFinished", "Network.loadingFailed"] as const) {
+    it.effect(`releases the hold at Network.responseReceived and drops the attempt on ${terminal}`, () =>
+      Effect.gen(function*() {
+        const calls: Array<{ method: string; params: unknown }> = []
+        const mock = {
+          ...session,
+          send: (command: { method: string; params: unknown }) =>
+            Effect.sync(() => {
+              calls.push({ method: command.method, params: command.params })
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page, target } = yield* withPage(mock)
+        Object.assign(target, { page })
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        handlers.apply("Fetch.requestPaused", {
+          requestId: "F1",
+          networkId: "R1",
+          frameId: "T1",
+          resourceType: "Fetch",
+          request: sent(`${origin}/auth`).request
+        }, { state, target, received: 0 })
+        handlers.apply("Network.requestWillBeSent", sent(`${origin}/auth`), { state, target, received: 0 })
+        handlers.apply("Fetch.authRequired", {
+          requestId: "F1",
+          frameId: "T1",
+          resourceType: "Fetch",
+          request: sent(`${origin}/auth`).request,
+          authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
+        }, { state, target, received: 0 })
+        const obligation = [...state.obligations.values()].find((entry) =>
+          entry._tag === "PausedRequest" && entry.phase === "auth"
+        )!
+        yield* Obligations.resolve(state, obligation.id, {
+          _tag: "ProvideCredentials",
+          username: "user",
+          password: "secret",
+          once: true
+        })
+        const scope = State.credentialsScope(target)
+        assert.isTrue(calls.some((command) => command.method === "Fetch.enable"))
+        assert.strictEqual(state.credentialsAttempted.get(scope)?.get("R1"), target)
+        calls.length = 0
+        handlers.apply("Network.responseReceived", { ...landed, requestId: "R1" }, { state, target, received: 0 })
+        yield* state.buffer.flush
+        assert.isTrue(
+          calls.some((command) => command.method === "Fetch.disable"),
+          "Network.responseReceived must release the temporary Fetch hold before loading finishes"
+        )
+        assert.isTrue(state.credentialsAttempted.get(scope)?.has("R1"))
+        assert.isUndefined(state.credentialsAttempted.get(scope)?.get("R1"))
+        calls.length = 0
+        if (terminal === "Network.loadingFinished") {
+          handlers.apply(
+            "Network.loadingFinished",
+            { requestId: "R1", encodedDataLength: 0 },
+            { state, target, received: 0 }
+          )
+        } else {
+          handlers.apply("Network.loadingFailed", {
+            requestId: "R1",
+            timestamp: 0,
+            type: "Fetch",
+            errorText: "net::ERR_ABORTED",
+            canceled: true
+          }, { state, target, received: 0 })
+        }
+        yield* state.buffer.flush
+        assert.isFalse(state.credentialsAttempted.get(scope)?.has("R1") ?? false)
+        assert.deepStrictEqual(
+          calls.filter((command) => command.method === "Fetch.enable" || command.method === "Fetch.disable"),
+          []
+        )
+      }))
+  }
+
+  it.effect("keeps the hold across a redirect until the final hop's response headers and cancels a second-hop challenge", () =>
+    Effect.gen(function*() {
+      const calls: Array<{ method: string; params: unknown }> = []
+      const mock = {
+        ...session,
+        send: (command: { method: string; params: unknown }) =>
+          Effect.sync(() => {
+            calls.push({ method: command.method, params: command.params })
+            return {}
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page, target } = yield* withPage(mock)
+      Object.assign(target, { page })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "F1",
+        networkId: "R1",
+        frameId: "T1",
+        resourceType: "Fetch",
+        request: sent(`${origin}/first`).request
+      }, { state, target, received: 0 })
+      handlers.apply("Network.requestWillBeSent", sent(`${origin}/first`), { state, target, received: 0 })
+      handlers.apply("Fetch.authRequired", {
+        requestId: "F1",
+        frameId: "T1",
+        resourceType: "Fetch",
+        request: sent(`${origin}/first`).request,
+        authChallenge: { source: "Server", origin, scheme: "basic", realm: "first" }
+      }, { state, target, received: 0 })
+      const first = [...state.obligations.values()].find((entry) =>
+        entry._tag === "PausedRequest" && entry.phase === "auth"
+      )!
+      yield* Obligations.resolve(state, first.id, {
+        _tag: "ProvideCredentials",
+        username: "user",
+        password: "secret",
+        once: true
+      })
+      assert.isTrue(calls.some((command) => command.method === "Fetch.enable"))
+      calls.length = 0
+      handlers.apply(
+        "Network.requestWillBeSent",
+        sent(`${origin}/second`, { from: "/first", location: `${origin}/second`, hasExtraInfo: false }),
+        { state, target, received: 0 }
+      )
+      yield* state.buffer.flush
+      assert.isFalse(calls.some((command) => command.method === "Fetch.disable"))
+      assert.strictEqual(state.credentialsAttempted.get(State.credentialsScope(target))?.get("R1"), target)
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "F2",
+        redirectedRequestId: "F1",
+        networkId: "R1",
+        frameId: "T1",
+        resourceType: "Fetch",
+        request: sent(`${origin}/second`).request
+      }, { state, target, received: 0 })
+      handlers.apply("Fetch.authRequired", {
+        requestId: "F2",
+        frameId: "T1",
+        resourceType: "Fetch",
+        request: sent(`${origin}/second`).request,
+        authChallenge: { source: "Server", origin, scheme: "basic", realm: "second" }
+      }, { state, target, received: 0 })
+      const second = [...state.obligations.values()].find((entry) =>
+        entry._tag === "PausedRequest" && entry.phase === "auth"
+      )!
+      yield* Obligations.resolve(state, second.id, {
+        _tag: "ProvideCredentials",
+        username: "user",
+        password: "secret",
+        once: true
+      })
+      assert.deepStrictEqual(calls.findLast((command) => command.method === "Fetch.continueWithAuth"), {
+        method: "Fetch.continueWithAuth",
+        params: { requestId: "F2", authChallengeResponse: { response: "CancelAuth" } }
+      })
+      calls.length = 0
+      handlers.apply("Network.responseReceived", { ...landed, requestId: "R1" }, { state, target, received: 0 })
+      yield* state.buffer.flush
+      assert.isTrue(calls.some((command) => command.method === "Fetch.disable"))
+    }))
+
+  it.effect("preserves Default for unrelated unrouted challenges during a hold and cancels repeat attempts under proxy credentials", () =>
+    Effect.gen(function*() {
+      const calls: Array<{ method: string; params: unknown }> = []
+      const mock = {
+        ...session,
+        send: (command: { method: string; params: unknown }) =>
+          Effect.sync(() => {
+            calls.push({ method: command.method, params: command.params })
+            return {}
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page, target } = yield* withPage(mock)
+      Object.assign(target, { page })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      // Start an active hold for R1 with no routes declared.
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "F1",
+        networkId: "R1",
+        frameId: "T1",
+        resourceType: "Fetch",
+        request: sent(`${origin}/auth`).request
+      }, { state, target, received: 0 })
+      handlers.apply("Fetch.authRequired", {
+        requestId: "F1",
+        frameId: "T1",
+        resourceType: "Fetch",
+        request: sent(`${origin}/auth`).request,
+        authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
+      }, { state, target, received: 0 })
+      const first = [...state.obligations.values()][0]!
+      yield* Obligations.resolve(state, first.id, {
+        _tag: "ProvideCredentials",
+        username: "user",
+        password: "secret",
+        once: true
+      })
+      calls.length = 0
+      // An unrelated unrouted request's server challenge gets Default without opening an obligation.
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "F2",
+        networkId: "R2",
+        frameId: "T1",
+        resourceType: "Fetch",
+        request: sent(`${origin}/other`).request
+      }, { state, target, received: 0 })
+      handlers.apply("Fetch.authRequired", {
+        requestId: "F2",
+        frameId: "T1",
+        resourceType: "Fetch",
+        request: sent(`${origin}/other`).request,
+        authChallenge: { source: "Server", origin, scheme: "basic", realm: "other" }
+      }, { state, target, received: 0 })
+      assert.strictEqual(state.obligations.size, 0)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(calls.findLast((command) => command.method === "Fetch.continueWithAuth"), {
+        method: "Fetch.continueWithAuth",
+        params: { requestId: "F2", authChallengeResponse: { response: "Default" } }
+      })
+      // With proxy credentials and no remaining auth route, a repeat challenge on R1 still opens an obligation and cancels.
+      page.context.proxy = {
+        scheme: "http",
+        server: "proxy.test:8080",
+        bypass: [],
+        credentials: { username: "proxy-user", password: Redacted.make("fixture-password") }
+      }
+      calls.length = 0
+      handlers.apply("Fetch.authRequired", {
+        requestId: "F1",
+        frameId: "T1",
+        resourceType: "Fetch",
+        request: sent(`${origin}/auth`).request,
+        authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
+      }, { state, target, received: 0 })
+      assert.strictEqual(state.obligations.size, 1)
+      const repeat = [...state.obligations.values()][0]!
+      yield* Obligations.resolve(state, repeat.id, { _tag: "CancelAuth" })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(calls.findLast((command) => command.method === "Fetch.continueWithAuth"), {
+        method: "Fetch.continueWithAuth",
+        params: { requestId: "F1", authChallengeResponse: { response: "CancelAuth" } }
+      })
+    }))
+
+  it.effect("widens a narrow auth route on ProvideCredentials and restores it on response, while skipping redundant Fetch.enable for wildcard auth routes", () =>
+    Effect.gen(function*() {
+      const run = Effect.fnUntraced(function*(pattern: string) {
+        const calls: Array<{ method: string; params: unknown }> = []
+        const mock = {
+          ...session,
+          start: () => Effect.succeed(Effect.succeed({})),
+          send: (command: { method: string; params: unknown }) =>
+            Effect.sync(() => {
+              calls.push({ method: command.method, params: command.params })
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page, target } = yield* withPage(mock)
+        Object.assign(target, { page })
+        state.targets.set(mock, target)
+        yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+          _tag: "Intercept",
+          patterns: [pattern],
+          phases: ["auth"]
+        })
+        const initial = calls.filter((command) => command.method === "Fetch.enable")
+        assert.strictEqual(initial.length, 1)
+        calls.length = 0
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        handlers.apply("Fetch.requestPaused", {
+          requestId: "F1",
+          networkId: "R1",
+          frameId: "T1",
+          resourceType: "Fetch",
+          request: sent(`${origin}/narrow`).request
+        }, { state, target, received: 0 })
+        handlers.apply("Fetch.authRequired", {
+          requestId: "F1",
+          frameId: "T1",
+          resourceType: "Fetch",
+          request: sent(`${origin}/narrow`).request,
+          authChallenge: { source: "Server", origin, scheme: "basic", realm: "narrow" }
+        }, { state, target, received: 0 })
+        const obligation = [...state.obligations.values()][0]!
+        yield* Obligations.resolve(state, obligation.id, {
+          _tag: "ProvideCredentials",
+          username: "user",
+          password: "secret",
+          once: true
+        })
+        const onProvide = calls.filter((command) => command.method === "Fetch.enable")
+        calls.length = 0
+        handlers.apply("Network.responseReceived", { ...landed, requestId: "R1" }, { state, target, received: 0 })
+        yield* state.buffer.flush
+        const onResponse = calls.filter((command) =>
+          command.method === "Fetch.enable" || command.method === "Fetch.disable"
+        )
+        return { onProvide, onResponse }
+      })
+
+      const narrow = yield* run(`${origin}/narrow`)
+      assert.deepStrictEqual(narrow.onProvide, [{
+        method: "Fetch.enable",
+        params: {
+          patterns: [
+            { urlPattern: `${origin}/narrow`, requestStage: "Request" },
+            { urlPattern: "*", requestStage: "Request" }
+          ],
+          handleAuthRequests: true
+        }
+      }])
+      assert.deepStrictEqual(narrow.onResponse, [{
+        method: "Fetch.enable",
+        params: {
+          patterns: [{ urlPattern: `${origin}/narrow`, requestStage: "Request" }],
+          handleAuthRequests: true
+        }
+      }])
+
+      const wildcard = yield* run("*")
+      assert.deepStrictEqual(wildcard.onProvide, [])
+      assert.deepStrictEqual(wildcard.onResponse, [])
+    }).pipe(Effect.scoped))
+
+  it.effect("does not bypass an Other pause in onlyForWorkerScripts for an attempting chain", () =>
+    Effect.gen(function*() {
+      const firstSent = yield* Deferred.make<void>()
+      const firstReply = yield* Deferred.make<void>()
+      const calls: Array<{ method: string; params: unknown }> = []
+      let writes = 0
+      const wire = {
+        ...session,
+        start: () => Effect.succeed(Effect.succeed({})),
+        send: (command: { method: string; params: unknown }) => {
+          calls.push({ method: command.method, params: command.params })
+          if (command.method === "Fetch.enable" && ++writes === 1) {
+            return Deferred.succeed(firstSent, undefined).pipe(Effect.andThen(Deferred.await(firstReply)), Effect.as({}))
+          }
+          return Effect.succeed({})
+        }
+      } as unknown as ProtocolClient.Session
+      const { state, page, target } = yield* withPage(wire)
+      Object.assign(target, { page })
+      state.targets.set(wire, target)
+      const writing = yield* Declare.declare(state, { _tag: "UserContext", context: page.context.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/original`],
+        phases: ["request"]
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(firstSent)
+      assert.isTrue(target.holdsWorkerScripts)
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "original",
+        networkId: "chain",
+        frameId: "T1",
+        resourceType: "Other",
+        request: sent(`${origin}/original`).request
+      }, { state, target, received: 0 })
+      handlers.apply("Fetch.authRequired", {
+        requestId: "original",
+        frameId: "T1",
+        resourceType: "Other",
+        request: sent(`${origin}/original`).request,
+        authChallenge: { source: "Server", origin, scheme: "basic", realm: "first" }
+      }, { state, target, received: 0 })
+      const first = [...state.obligations.values()].find((entry) =>
+        entry._tag === "PausedRequest" && entry.phase === "auth"
+      )!
+      yield* Obligations.resolve(state, first.id, {
+        _tag: "ProvideCredentials",
+        username: "user",
+        password: "secret",
+        once: true
+      })
+      // Still true while the first declaration's write awaits its reply.
+      assert.isTrue(target.holdsWorkerScripts)
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "redirect",
+        redirectedRequestId: "original",
+        networkId: "chain",
+        frameId: "T1",
+        resourceType: "Other",
+        request: sent(`${origin}/redirect`).request
+      }, { state, target, received: 0 })
+      assert.strictEqual(
+        state.pendingAttribution.get(State.requestKey(target, "chain"))?.fetchId,
+        "redirect",
+        "onlyForWorkerScripts must not skip pause attribution for an attempting chain's Other redirect hop"
+      )
+      handlers.apply("Fetch.authRequired", {
+        requestId: "redirect",
+        frameId: "T1",
+        resourceType: "Other",
+        request: sent(`${origin}/redirect`).request,
+        authChallenge: { source: "Server", origin, scheme: "basic", realm: "second" }
+      }, { state, target, received: 0 })
+      const second = [...state.obligations.values()].find((entry) =>
+        entry._tag === "PausedRequest" && entry.phase === "auth"
+      )!
+      yield* Obligations.resolve(state, second.id, {
+        _tag: "ProvideCredentials",
+        username: "user",
+        password: "secret",
+        once: true
+      })
+      assert.deepStrictEqual(calls.findLast((command) => command.method === "Fetch.continueWithAuth"), {
+        method: "Fetch.continueWithAuth",
+        params: { requestId: "redirect", authChallengeResponse: { response: "CancelAuth" } }
+      })
+      yield* state.buffer.flush
+      yield* Deferred.succeed(firstReply, undefined)
+      yield* Fiber.join(writing)
+    }).pipe(Effect.scoped))
+})
+
 describe("CDP proxy and website challenge separation", () => {
   for (const coverage of ["none", "auth route", "request route", "document policy"] as const) {
     it.effect(`preserves website challenge coverage: ${coverage}`, () =>
