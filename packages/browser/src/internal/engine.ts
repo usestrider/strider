@@ -4520,8 +4520,11 @@ export function engine(render: (root: SnapNode) => string) {
    * each scroller the viewport and the parent frames leave in view, or in all of it when none is, decided on each
    * axis alone, since a transform can mirror one axis and not the other. Without an
    * alignment, only a scroller the point lies outside is scrolled, to put it at the centre; with one, every scroller
-   * puts it at that edge or the centre. Without an alignment, a point the browser already paints the element at
-   * is left where it is, and no ancestor is tried. Answers whether a scroller brought the point closer.
+   * puts it at that edge or the centre. Each target inside `[low, high)` is snapped to a whole viewport pixel inside
+   * that interval whenever one fits, so browsers with sub-pixel scroll offsets and whole-pixel pointer delivery don't
+   * round a half-pixel scroll target onto an adjacent CSS pixel. Without an alignment, a point the browser already
+   * paints the element at is left where it is, and no ancestor is tried. Answers whether a scroller brought the point
+   * closer.
    */
   const scrollToPoint = (
     element: Element,
@@ -4545,7 +4548,22 @@ export function engine(render: (root: SnapNode) => string) {
     }
     const offset = (point: number, low: number, high: number): number => {
       if (point >= low && point < high && alignment === undefined) return 0
-      return point - (alignment === "start" ? low : alignment === "end" ? high - 1 : (low + high) / 2)
+      // Clamp `end` to `low` so sub-pixel intervals keep the goal inside `[low, high)`.
+      const goal = alignment === "start" ? low : alignment === "end" ? Math.max(low, high - 1) : (low + high) / 2
+      // Place the scrolled point at a whole viewport pixel inside `[low, high)` whenever the interval contains an
+      // integer, so sub-pixel scroll offsets paired with whole-pixel pointer delivery don't shift the click off the
+      // requested offset.
+      const rounded = Math.round(goal)
+      const floored = Math.floor(goal)
+      const ceiled = Math.ceil(goal)
+      const target = rounded >= low && rounded < high
+        ? rounded
+        : floored >= low && floored < high
+        ? floored
+        : ceiled >= low && ceiled < high
+        ? ceiled
+        : goal
+      return point - target
     }
     // Moves the point into a scroller's interval along one axis, with the scale first estimated from its box. An axis
     // that is mirrored draws the scroller's borders and scrollbar on its other side, so it has an interval of its own;
