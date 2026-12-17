@@ -1680,14 +1680,16 @@ consumer that stops reading holds back new frames until its scope closes. This b
 without blocking the page's renderer. Rejected: acknowledging separately per consumer, which bypasses backpressure,
 and restarting the native stream for an idle join, which disrupts existing consumers.
 
-Viewport overrides do not restart an active Chromium screencast. In Chromium before 160 (fixed in upstream commit
-`af45de43c371`, `crbug.com/216815984`), a failed initial readback before first paint or across a navigation leaks
-Viz's pending-frame count, preventing passive refresh frames and leaving the first post-resize frame dropped until
-another repaint. Rejected: issuing `Page.stopScreencast` and `Page.startScreencast` on viewport changes, which
-couples viewport emulation to screencast ownership, resets Chromium's in-flight frame backpressure across resizes,
-can fail active-frame checks during concurrent navigation, misses non-resize dropped refreshes, and becomes obsolete
-once Chromium 160 rolls out. Callers on Chromium before 160 wait for first paint before starting a screencast or
-repaint after resizing.
+Viewport overrides do not restart an active Chromium screencast. When a viewport changes, Chromium discards the first
+frame at the new size while reconfiguring capture and relies on a passive refresh frame to deliver the resized image.
+In Chromium before 160 (fixed in upstream commit `af45de43c371`, `crbug.com/216815984`), a failed initial readback
+before first paint or across a navigation leaks Viz's pending-frame count, suppressing passive refresh frames for the
+rest of that stream; no resized image then arrives unless a later repaint supplies a new frame, while passive
+refreshes remain blocked. Rejected: issuing `Page.stopScreencast` and `Page.startScreencast` on viewport changes,
+which couples viewport emulation to screencast ownership, resets Chromium's in-flight frame backpressure across
+resizes, can fail active-frame checks during concurrent navigation, misses non-resize dropped refreshes, and becomes
+obsolete once Chromium 160 rolls out. Callers on Chromium before 160 wait for first paint before starting a screencast
+or trigger a repaint after resizing.
 
 ## Capabilities extend through explicit services; emulation stays separate
 

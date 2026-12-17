@@ -257,9 +257,10 @@ one it's `Unsupported`.
 **Screencasts on Chromium earlier than 160 can miss a viewport resize.** Starting
 [`Capability.Screencast`](/docs/api/browser/Capability#Screencast) or
 [`Capability.Video`](/docs/api/browser/Capability#Video) before the page's first paint, or navigating while one is
-running, can stop Chromium from sending refresh frames for the rest of that stream; after a viewport resize,
-Chromium drops the first resized frame and delivers none until the page repaints again. Wait for the page to paint
-before starting, or repaint after resizing, on Chromium earlier than 160.
+running, can suppress Chromium's passive refresh frames for the rest of that stream. Because Chromium discards the
+first frame at a new size while reconfiguring capture, no resized image arrives unless a later repaint supplies a
+new frame, while passive refreshes remain blocked. Wait for the page to paint before starting, or trigger a repaint
+after resizing, on Chromium earlier than 160.
 
 **Cross-site frames render only in view,** so actions scroll each iframe into view first.
 

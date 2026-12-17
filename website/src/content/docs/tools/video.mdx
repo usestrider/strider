@@ -127,9 +127,10 @@ in the directory its `video` option names.
   and so does the recording of a popup that closes before its scope does, whose frames Firefox doesn't write.
 - **A resize is fitted, not followed.** The recording carries on through a resize, but the file keeps its size:
   on Chromium and WebKit, every frame is scaled to fit it, centred, with black bars. On Chromium earlier than 160,
-  starting a recording before the page's first paint, or navigating while recording, can stop Chromium from sending
-  refresh frames for the rest of that stream, so the first frame after a viewport resize is dropped and no resized
-  image is recorded until the page repaints again.
+  starting a recording before the page's first paint, or navigating while recording, can suppress Chromium's passive
+  refresh frames for the rest of that stream; because Chromium discards the first frame at the new size while
+  reconfiguring capture, no resized image is recorded unless a later repaint supplies a new frame, while passive
+  refreshes remain blocked.
 - **A slow writer slows the frames, not the page.** Chromium holds its next frame until the writer takes the last
   one.
 - **The recording ends with its page.** Closing the scope, page, or context ends it; a writer then has the
