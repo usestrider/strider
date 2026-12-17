@@ -606,8 +606,22 @@ export interface State extends Kit.Ending {
   readonly credentialsAttempted: Map<string, Set<string>>
   /** ExtraInfo that came before its request, by request key; a few hundred at most. */
   readonly earlyHeaders: Map<string, Array<ExtraInfo>>
-  /** Requests the browser answers itself (`data:`, `blob:`), by request key, until they end: their ExtraInfo is dropped; a few hundred at most. */
-  readonly answeredLocally: Set<string>
+  /**
+   * Requests the model doesn't report, by request key, until they end: those the browser answers itself (`data:`,
+   * `blob:`) and its own asks for a site's icon (`Urls.siteIcon`). Their ExtraInfo, redirects and pauses are dropped
+   * too. Each has the keys of the Fetch pauses continued for it, by `Fetch` id, which an authentication challenge for
+   * it names; a few hundred at most.
+   */
+  readonly unreported: Map<string, Set<string>>
+  /**
+   * Pauses that came before their request's `Network` event, for a URL the browser may be asking for on its own
+   * (`Urls.iconPath`), by the request key that event will have. A pause doesn't say whose request it is, so each waits
+   * for that event (`resumeUndecided`), and goes on as it says. When events on the session that would carry it are
+   * lost (`settleUndecided`), each pause waiting on that session, or held under the key of the target a dedicated
+   * worker was attached through, leaves the wait once and goes on as a pause whose request event is missing does: as
+   * the page's request, routed if an intercept matches or continued otherwise, since only the event's mark hides one.
+   */
+  readonly undecidedPauses: Map<string, { readonly target: TargetEntry; readonly resume: () => void }>
   /** Requests a route failed, by their `Network` key: an abort a route made has nothing after it to end it. */
   readonly routeFailed: Set<string>
   /**
@@ -722,7 +736,8 @@ export const make = (options: {
     bodyStreams: new Set(),
     credentialsAttempted: new Map(),
     earlyHeaders: new Map(),
-    answeredLocally: new Set(),
+    unreported: new Map(),
+    undecidedPauses: new Map(),
     routeFailed: new Set(),
     carried: new Map(),
     obligations: new Map(),
@@ -910,6 +925,34 @@ export const requestPausedAs = (state: State, target: TargetEntry, fetchId: stri
     if (request.attribution.fetchId === fetchId && request.attribution.pausedOn === target) return request
   }
   return undefined
+}
+
+/**
+ * Resumes a pause that waited for the `Network` event of the request `target` sends with `Network` id `networkId`,
+ * now that the event, or the request's end, has come, which for a dedicated worker's request may have paused on the
+ * session it was attached through, under the same key (`requestKey`).
+ */
+export const resumeUndecided = (state: State, target: TargetEntry, networkId: string) => {
+  const key = requestKey(target, networkId)
+  const undecided = state.undecidedPauses.get(key)
+  if (undecided === undefined) return
+  state.undecidedPauses.delete(key)
+  undecided.resume()
+}
+
+/**
+ * Resumes, as undecided, every pause waiting for a `Network` event that events lost on `session` may have carried:
+ * those paused on it, and, when it is a dedicated worker's, those held under the key of the target it was attached
+ * through (`requestScope`). Each goes on as the page's request, since no event says otherwise.
+ */
+export const settleUndecided = (state: State, session: ProtocolClient.Session) => {
+  const lost = state.targets.get(session)
+  const pausedOn = lost?.kind === "worker" ? requestScope(lost) : undefined
+  for (const [key, undecided] of state.undecidedPauses) {
+    if (undecided.target.session !== session && (pausedOn === undefined || undecided.target !== pausedOn)) continue
+    state.undecidedPauses.delete(key)
+    undecided.resume()
+  }
 }
 
 /**

@@ -37,6 +37,7 @@ import {
   requestInitiator,
   requestKey,
   requestOfPause,
+  resumeUndecided,
   type State,
   streamOwner,
   type TargetEntry,
@@ -128,8 +129,8 @@ const noExtraInfo = (state: State, request: RequestEntry) => {
 
 /** The headers as sent and received: to the hop they belong to, or kept until its request is sent. */
 const rawHeaders = (state: State, key: string, extra: ExtraInfo) => {
-  // An extra-info event carries no URL, so a request the browser answered itself is known by its id
-  if (state.answeredLocally.has(key)) return
+  // An extra-info event carries no URL, so a request the model doesn't report is known by its id
+  if (state.unreported.has(key)) return
   const request = state.requests.get(key)
   if (request !== undefined) return assign(state, request, extra)
   const early = state.earlyHeaders.get(key) ?? []
@@ -225,10 +226,12 @@ export const emptyErrorStatus = (navigation: NavigationEntry) =>
 /** Ends a request as failed, as the browser's `Network.loadingFailed` reports it; a request already ended stays so. */
 const fail = (state: State, target: TargetEntry, requestId: string, errorText: string, canceled: boolean) => {
   const key = requestKey(target, requestId)
+  // A pause still waiting for this request's event won't get it
+  resumeUndecided(state, target, requestId)
   dropCarried(state, requestId)
   dropPending(state, key)
   state.credentialsAttempted.get(credentialsScope(target))?.delete(requestId)
-  state.answeredLocally.delete(key)
+  state.unreported.delete(key)
   const routed = state.routeFailed.delete(key)
   const request = state.requests.get(key)
   dropProxyAuth(target, request, requestId)
@@ -513,12 +516,20 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       let request = state.requests.get(key)
       // A pause of this hop that came first, on this session or, for a dedicated worker, on its page's
       const pending = pendingAttributionOf(state, target, params.requestId)
-      if (request === undefined && Urls.answeredLocally(params.request.url)) {
-        // The browser answers it itself: no request, so the events that follow for its id find none
+      if (
+        request === undefined &&
+        (state.unreported.has(key) || Urls.answeredLocally(params.request.url) ||
+          (params.type === "Other" && params.initiator.type === "other" &&
+            Urls.siteIcon(params.request.url, params.documentURL)))
+      ) {
+        // The browser answers it itself, or asks for the site's icon on its own, or redirects either: no request, so
+        // the events that follow for its id find none
         dropPending(state, pending?.key ?? key)
         state.earlyHeaders.delete(key)
-        state.answeredLocally.add(key)
-        if (state.answeredLocally.size > 500) state.answeredLocally.delete(state.answeredLocally.values().next().value!)
+        if (!state.unreported.has(key)) state.unreported.set(key, new Set())
+        if (state.unreported.size > 500) state.unreported.delete(state.unreported.keys().next().value!)
+        // A pause that waited for this event goes on as it says
+        resumeUndecided(state, target, params.requestId)
         return
       }
       if (request !== undefined && params.redirectResponse !== undefined) {
@@ -607,6 +618,8 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         for (const extra of early) assign(state, request, extra)
       }
       precededBy(state, target, params.requestId)
+      // A pause that waited for this event goes on as it says
+      resumeUndecided(state, target, params.requestId)
     })
     .on(Network.requestWillBeSentExtraInfo, (params, { state, target }) => {
       if (target === undefined) return
@@ -685,10 +698,11 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       if (target === undefined) return
       if (awaited(Network.loadingFinished.method, params.requestId, params, event)) return
       const key = requestKey(target, params.requestId)
+      resumeUndecided(state, target, params.requestId)
       dropCarried(state, params.requestId)
       dropPending(state, key)
       state.credentialsAttempted.get(credentialsScope(target))?.delete(params.requestId)
-      state.answeredLocally.delete(key)
+      state.unreported.delete(key)
       const request = state.requests.get(key)
       dropProxyAuth(target, request, params.requestId)
       // A request the next commit already ended stays failed
