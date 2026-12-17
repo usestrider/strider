@@ -1947,6 +1947,7 @@ describe("CDP adapter redirect headers", () => {
                     ),
                     sentKnown: Deferred.makeUnsafe(),
                     end: Deferred.makeUnsafe(),
+                    fulfilled: Option.none(),
                     page: Option.none(),
                     context: Option.none()
                   }),

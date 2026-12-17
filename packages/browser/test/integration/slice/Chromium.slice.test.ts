@@ -18,6 +18,7 @@ import { contents } from "./contents.ts"
 import { deadlines } from "./deadlines.ts"
 import { declarations } from "./declarations.ts"
 import { events } from "./events.ts"
+import { fulfilledBodies } from "./fulfilledBodies.ts"
 import { interaction } from "./interaction.ts"
 import { modules } from "./modules.ts"
 import { pendingNavigation } from "./pendingNavigation.ts"
@@ -80,6 +81,7 @@ storageReplacement("Chromium", windowed)
 requestSizes("Chromium", backend)
 repeatedHeaders("Chromium", backend)
 responseStreams("Chromium", backend)
+fulfilledBodies("Chromium", backend)
 sharedContextChecks("Chromium", backend)
 
 stalledReadProbes("Chromium", backend)
