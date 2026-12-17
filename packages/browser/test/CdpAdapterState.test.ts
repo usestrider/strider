@@ -1467,7 +1467,7 @@ describe("CDP crash session cleanup", () => {
     "restores frame.owner immediately on Inspector.targetReloadedAfterCrash before snapshot completes",
     () =>
       Effect.gen(function*() {
-        let syncStarted: Effect.Effect<ProtocolClient.Synced, ProtocolClient.SyncFailed> | undefined
+        let syncStarted: Effect.Effect<ProtocolClient.Synced, unknown> | undefined
         const frameTreeStarted = yield* Deferred.make<void>()
         const frameTreeReply = yield* Deferred.make<never, Protocol.ProtocolError>()
         const childSession = {
