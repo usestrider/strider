@@ -154,15 +154,19 @@ export const take = (
         )
       )
       if (Option.isNone(frame)) return []
+      if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, frame.value) !== undefined) return []
       const document = yield* owner.runtime.model.documentOf(frame.value)
       if (Option.isNone(document)) return []
-      const inner = yield* Runtime.sendToDocument(owner.runtime, owner.page, document.value, {
-        op: "snapshot",
-        steps: null,
-        interactivity,
-        provenance,
-        depth: depth === null ? null : depth - level
-      }, id).pipe(Effect.orElseSucceed(() => Option.none<Engine.Response>()))
+      const inner = yield* Effect.raceFirst(
+        Runtime.sendToDocument(owner.runtime, owner.page, document.value, {
+          op: "snapshot",
+          steps: null,
+          interactivity,
+          provenance,
+          depth: depth === null ? null : depth - level
+        }, id).pipe(Effect.orElseSucceed(() => Option.none<Engine.Response>())),
+        Runtime.navigationPending<Engine.Response>(owner.page, frame.value)
+      )
       if (Option.isNone(inner) || inner.value._tag !== "Snapshot") return []
       const root = inner.value.root
       const generation = inner.value.generation

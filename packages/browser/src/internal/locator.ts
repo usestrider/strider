@@ -573,26 +573,50 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             id
           ))
           : this.unmatched(operation, response, id)
-      const answer = yield* Runtime.sendRouted(runtime, page, request(this.steps), id, record.budget.at).pipe(
-        Effect.mapError(failed)
-      )
-      const inner = yield* named(answer.response)
-      const prefixes: Array<ReadonlyArray<Engine.Step>> = []
-      // Each iframe on the way, named in the document it is in, innermost first: each document is asked in its own
-      // realm, so a cross-origin frame's iframe is named by its parent
-      for (const hop of [...answer.routed.hops].reverse()) {
-        const response = yield* Runtime.sendToDocument(runtime, page, hop.document, request(hop.steps), id).pipe(
+      while (true) {
+        const answer = yield* Runtime.sendRouted(runtime, page, request(this.steps), id, record.budget.at).pipe(
           Effect.mapError(failed)
         )
-        const iframe = yield* named(Option.getOrElse(response, (): Engine.Response => ({ _tag: "NoMatch" })))
-        prefixes.push([...iframe, { _tag: "Frame" }])
+        const inner = yield* named(answer.response)
+        const targetFrame = answer.routed.hops.at(-1)?.frame ?? page.id
+        const prefixes: Array<ReadonlyArray<Engine.Step>> = []
+        let navigating = false
+        // Each iframe on the way, named in the document it is in, innermost first: each document is asked in its own
+        // realm, so a cross-origin frame's iframe is named by its parent
+        for (const hop of [...answer.routed.hops].reverse()) {
+          if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
+            navigating = true
+            break
+          }
+          const response = yield* Effect.raceFirst(
+            Effect.map(
+              Runtime.sendToDocument(runtime, page, hop.document, request(hop.steps), id).pipe(
+                Effect.mapError(failed)
+              ),
+              (value) => ({ _tag: "Answer" as const, value })
+            ),
+            Effect.as(Runtime.navigationPending(page, targetFrame), { _tag: "Navigating" as const })
+          )
+          if (response._tag === "Navigating") {
+            navigating = true
+            break
+          }
+          const iframe = yield* named(Option.getOrElse(response.value, (): Engine.Response => ({ _tag: "NoMatch" })))
+          prefixes.push([...iframe, { _tag: "Frame" }])
+        }
+        if (navigating) {
+          yield* Runtime.awaitNavigations(page, targetFrame, id, record.budget.at).pipe(
+            Effect.mapError(failed)
+          )
+          continue
+        }
+        const steps: Array<Engine.Step> = []
+        for (let i = prefixes.length - 1; i >= 0; i--) {
+          steps.push(...prefixes[i]!)
+        }
+        steps.push(...inner)
+        return new LocatorImpl(this.owner, steps)
       }
-      const steps: Array<Engine.Step> = []
-      for (let i = prefixes.length - 1; i >= 0; i--) {
-        steps.push(...prefixes[i]!)
-      }
-      steps.push(...inner)
-      return new LocatorImpl(this.owner, steps)
     }).pipe(Operation.named(operation, {
       attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
     }))
@@ -1789,6 +1813,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         { inViewport: true, receivesPointer: false },
         id
       ).pipe(Effect.mapError((failure) => this.sendFailure("Locator.dragTo", failure, record)))
+      if (translated._tag === "Navigating") {
+        yield* Runtime.awaitNavigations(this.owner.page, translated.frame, id, record.budget.at).pipe(
+          Effect.mapError((failure) => this.sendFailure("Locator.dragTo", failure, record))
+        )
+        return Option.none()
+      }
       // The frame the point is in, which decides where the gesture's input is sent
       const frame = answer.routed.hops.at(-1)!.frame
       return translated._tag === "Point" ? Option.some({ ...translated.point, frame }) : Option.none()
@@ -2224,29 +2254,41 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       readonly point: { x: number; y: number }
       readonly path: Adapter.InputFrame["path"]
     }
-    | { readonly _tag: "NotReady"; readonly reason: Engine.NotReady },
+    | { readonly _tag: "NotReady"; readonly reason: Engine.NotReady }
+    | { readonly _tag: "Navigating"; readonly frame: Target.NavigableId },
     Runtime.SendFailure
   > {
     const runtime = this.owner.runtime
     const page = this.owner.page
+    const targetFrame = routed.hops.at(-1)?.frame ?? page.id
     return Effect.gen(function*() {
       let at = { ...point }
       // Each iframe's origin in its parent's viewport, by hop
       const origins: Array<{ readonly x: number; readonly y: number }> = []
       for (const [index, hop] of [...routed.hops.entries()].reverse()) {
-        const answer = yield* Runtime.sendToDocument(runtime, page, hop.document, {
-          op: "frame",
-          steps: hop.steps,
-          scroll: checks.inViewport,
-          cap: Runtime.roundCap((yield* Operation.record).left()),
-          point: checks.receivesPointer ? at : null,
-          identity: hop.identity
-        }, id)
+        if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
+          return { _tag: "Navigating", frame: targetFrame } as const
+        }
+        const answer = yield* Effect.raceFirst(
+          Effect.map(
+            Runtime.sendToDocument(runtime, page, hop.document, {
+              op: "frame",
+              steps: hop.steps,
+              scroll: checks.inViewport,
+              cap: Runtime.roundCap((yield* Operation.record).left()),
+              point: checks.receivesPointer ? at : null,
+              identity: hop.identity
+            }, id),
+            (value) => ({ _tag: "Answer" as const, value })
+          ),
+          Effect.as(Runtime.navigationPending(page, targetFrame), { _tag: "Navigating" as const })
+        )
+        if (answer._tag === "Navigating") return { _tag: "Navigating", frame: targetFrame } as const
         // The geometry is the hop's iframe's only while the steps find the iframe that holds its frame
-        if (Option.isNone(answer) || answer.value._tag !== "Frame" || answer.value.held !== true) {
+        if (Option.isNone(answer.value) || answer.value.value._tag !== "Frame" || answer.value.value.held !== true) {
           return { _tag: "NotReady", reason: { _tag: "NoMatch" } } as const
         }
-        const frame = answer.value
+        const frame = answer.value.value
         // The iframe moved into view: the point inside it is right, but the next round reads it again
         if (frame.scrolled) return { _tag: "NotReady", reason: { _tag: "OutsideViewport" } } as const
         if (frame.covered !== null) return { _tag: "NotReady", reason: frame.covered } as const
@@ -2264,9 +2306,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
 
   /**
    * Whether each document on the way to a frame's element has the focus on the iframe that leads to the next, outermost
-   * first: `false` when an iframe moved, so the action routes again, and `WrongElement` when another element has the
-   * focus, since input would reach it instead. With `orNothing`, a document where no element in particular has the
-   * focus passes too. One round per frame.
+   * first: `"moved"` when an iframe moved, so the action routes again, `{ _tag: "Navigating", frame }` when a
+   * cross-document navigation is pending in the target frame or an ancestor, and `WrongElement` when another element
+   * has the focus, since input would reach it instead. With `orNothing`, a document where no element in particular has
+   * the focus passes too. One round per frame.
    */
   private framesFocused(
     operation: string,
@@ -2275,20 +2318,34 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     record: Operation.Record,
     id: Diagnostics.OperationId
   ) {
+    const page = this.owner.page
+    const targetFrame = routed.hops.at(-1)?.frame ?? page.id
     return Effect.gen({ self: this }, function*() {
       for (const hop of routed.hops) {
-        const answer = yield* Runtime.sendToDocument(this.owner.runtime, this.owner.page, hop.document, {
-          op: "frameFocus",
-          steps: hop.steps,
-          identity: hop.identity,
-          orNothing
-        }, id).pipe(
-          Effect.mapError((failure) =>
-            failure._tag === "Deadline" ? failure : this.sendFailure(operation, failure, record)
-          )
+        if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
+          return { _tag: "Navigating", frame: targetFrame } as const
+        }
+        const answer = yield* Effect.raceFirst(
+          Effect.map(
+            Runtime.sendToDocument(this.owner.runtime, page, hop.document, {
+              op: "frameFocus",
+              steps: hop.steps,
+              identity: hop.identity,
+              orNothing
+            }, id).pipe(
+              Effect.mapError((failure) =>
+                failure._tag === "Deadline" ? failure : this.sendFailure(operation, failure, record)
+              )
+            ),
+            (value) => ({ _tag: "Answer" as const, value })
+          ),
+          Effect.as(Runtime.navigationPending(page, targetFrame), { _tag: "Navigating" as const })
         )
-        if (Option.isNone(answer) || answer.value._tag !== "FrameFocus" || !answer.value.held) return false
-        const active = answer.value.active
+        if (answer._tag === "Navigating") return { _tag: "Navigating", frame: targetFrame } as const
+        if (Option.isNone(answer.value) || answer.value.value._tag !== "FrameFocus" || !answer.value.value.held) {
+          return "moved" as const
+        }
+        const active = answer.value.value.active
         if (active !== null) {
           return yield* Effect.fail(this.final(operation, {
             _tag: "WrongElement",
@@ -2299,7 +2356,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           }, id))
         }
       }
-      return true
+      return "focused" as const
     })
   }
 
@@ -2476,6 +2533,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         record.observe(reason)
         return Option.none<Ready>()
       }
+      // A frame whose cross-document navigation started during ancestor-hop work (`translate` or `framesFocused`):
+      // waited on at the top of `attempts` once any input permit has been released
+      let navigatingFrame: Target.NavigableId | undefined
       /** A round's answer: ready, with its point in the page's viewport, or not yet. */
       const settle = (answer: Runtime.Answer | { readonly _tag: "Restart" }) =>
         Effect.gen({ self: this }, function*() {
@@ -2508,6 +2568,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                     failure._tag === "Deadline" ? failure : this.sendFailure(operation, failure, record)
                   )
                 )
+                if (translated._tag === "Navigating") {
+                  navigatingFrame = translated.frame
+                  return Option.none<Ready>()
+                }
                 if (translated._tag === "NotReady") {
                   if (translated.reason._tag !== "Covered") return notReady(translated.reason)
                   covered ??= translated.reason
@@ -2643,6 +2707,15 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         let firstObservation = true
         let annotated = false
         while (true) {
+          if (navigatingFrame !== undefined) {
+            const frame = navigatingFrame
+            navigatingFrame = undefined
+            yield* Runtime.awaitNavigations(owner.page, frame, id, record.budget.at).pipe(
+              Effect.mapError((failure) =>
+                failure._tag === "Deadline" ? timedOut(failure) : this.sendFailure(operation, failure, record)
+              )
+            )
+          }
           record.notePendingNavigation(undefined)
           const left = record.left()
           if (left <= 0) return yield* Effect.fail(timedOut())
@@ -2696,7 +2769,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               // A guard the round armed comes off when the point outside its frame wasn't ready
               Effect.tap((ready) =>
                 Option.isNone(ready) && apply && answer.response._tag === "Ready"
-                  ? Effect.ignore(disarm)
+                  ? Option.isSome(verdict) && navigatingFrame !== undefined
+                    ? disarm.pipe(
+                      Operation.detached,
+                      Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true }),
+                      Effect.asVoid
+                    )
+                    : Effect.ignore(disarm)
                   : Effect.void
               )
             )
@@ -2718,7 +2797,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 record,
                 id
               )
-              if (!focused) return "again" as const
+              if (focused !== "focused") {
+                if (focused !== "moved") navigatingFrame = focused.frame
+                return "again" as const
+              }
             }
             unconfirmed = sentInput
             const done = yield* perform(again.value.response, {
