@@ -287,8 +287,9 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
     }
   }
   // Its sockets' handshakes can no longer be sent
-  const keys = `${session.key ?? ""}|`
-  for (const key of state.webSocketUrls.keys()) if (key.startsWith(keys)) state.webSocketUrls.delete(key)
+  for (const [key, pending] of state.webSocketUrls) {
+    if (pending.target === target || requestScope(pending.target) === target) state.webSocketUrls.delete(key)
+  }
   state.targets.delete(session)
   if (state.targetsById.get(target.targetId) === target) state.targetsById.delete(target.targetId)
   state.workerContexts.delete(target)

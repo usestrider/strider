@@ -764,7 +764,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       // Its handshake's request event names no URL
       // and its connection names the hop its handshake will be, so each is matched to its own
       const request = state.ids.request()
-      state.webSocketUrls.set(requestKey(target, params.requestId), { url: params.url, request })
+      state.webSocketUrls.set(requestKey(target, params.requestId), { url: params.url, request, target })
       state.buffer.emit({
         _tag: "ConnectionOpened",
         connection: id,

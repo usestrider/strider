@@ -612,7 +612,10 @@ export interface State extends Kit.Ending {
    * connection names when it opens. Each stays until its handshake is sent, its socket closes or fails, or its
    * target ends.
    */
-  readonly webSocketUrls: Map<string, { readonly url: string; readonly request: NetworkRequest.Id }>
+  readonly webSocketUrls: Map<
+    string,
+    { readonly url: string; readonly request: NetworkRequest.Id; readonly target: TargetEntry }
+  >
   /**
    * Requests the model doesn't report, by request key, until they end: those the browser answers itself (`data:`,
    * `blob:`) and its own asks for a site's icon (`Urls.siteIcon`). Their ExtraInfo, redirects and pauses are dropped
