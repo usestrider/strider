@@ -1835,6 +1835,33 @@ describe("CDP crash session cleanup", () => {
       yield* Scope.close(routeScope, Exit.void)
       assert.deepStrictEqual(childSent, ["Fetch.disable"])
     }).pipe(Effect.scoped))
+
+  it.effect("registers page.target as the same target entry stored in state.targets", () =>
+    Effect.gen(function*() {
+      const fixture = yield* withPage()
+      const pageSession = { ...session, key: "page-2" } as ProtocolClient.Session
+      const state: State.State = {
+        ...fixture.state,
+        control: { ...control, session: () => pageSession, sync: () => {} }
+      }
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      handlers.apply("Target.attachedToTarget", {
+        sessionId: pageSession.key,
+        waitingForDebugger: false,
+        targetInfo: {
+          targetId: "T2",
+          type: "page",
+          title: "",
+          url: "about:blank",
+          attached: true
+        }
+      }, { state, target: undefined, received: 1 })
+      const registered = state.targets.get(pageSession)
+      assert.isDefined(registered)
+      assert.isDefined(registered!.page)
+      assert.strictEqual(registered!.page!.target, registered)
+      assert.strictEqual(state.frames.get("T2")?.owner, registered)
+    }).pipe(Effect.scoped))
 })
 
 it.effect("refuses a status-only response change when the response pause has only a network error", () =>

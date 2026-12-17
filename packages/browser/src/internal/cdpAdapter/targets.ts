@@ -159,13 +159,12 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
         closeRequested: undefined,
         ended: false
       }
-      const entry = { ...target, page }
-      entry.event.target = entry
-      state.targets.set(session, entry)
-      state.targetsById.set(info.targetId, entry)
+      Object.assign(target, { page })
+      state.targets.set(session, target)
+      state.targetsById.set(info.targetId, target)
       state.pages.set(page.id, page)
       // The main frame's id is the target's
-      const main = newFrame({ frameId: info.targetId, id: page.id, page, parent: undefined, owner: entry })
+      const main = newFrame({ frameId: info.targetId, id: page.id, page, parent: undefined, owner: target })
       state.frames.set(info.targetId, main)
       state.navigables.set(page.id, main)
       state.buffer.emit({
@@ -182,7 +181,7 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       })
       state.control.sync(
         session,
-        context.gate(state, entry, page, params.waitingForDebugger, state.attachedAtConnect),
+        context.gate(state, target, page, params.waitingForDebugger, state.attachedAtConnect),
         params.waitingForDebugger ? initialProgressOrCrash : dialogsOrCrash
       )
       return
