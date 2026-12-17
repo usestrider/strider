@@ -5021,6 +5021,15 @@ register(function (self, n) {
                 ""),
               /isn't visible/
             )
+            const uncheckedExit = yield* Effect.exit(
+              page.screenshot({
+                area: { element: page.locator("#contents") },
+                checks: { visible: false, stable: false }
+              })
+            )
+            const unchecked = reasonOf(uncheckedExit)
+            assert.strictEqual(unchecked?._tag, "PageError", String(uncheckedExit))
+            assert.strictEqual(unchecked?.reason?._tag, "InvalidInput", String(uncheckedExit))
           }))
         }), timeout)
 

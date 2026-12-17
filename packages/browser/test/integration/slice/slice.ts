@@ -500,33 +500,70 @@ root.querySelector("#inner").attachShadow({mode:"open"}).innerHTML = "<button>Ne
           }))
         }), timeout)
 
-      it.effect("clicks display: contents text below the fold", () =>
+      it.effect("clicks display: contents text below the fold and an explicit position via scrollToPoint", () =>
         Effect.gen(function*() {
-          const url = yield* fixture(`<div style="height:3000px"></div>
+          const url = yield* fixture(`<style>body{margin:0}</style>
+<div style="margin:200px 0 0 40px">
+  <div id="tall" style="display:contents">
+    <div style="width:100px;height:2300px"></div>
+    <button style="display:block;width:100px;height:60px" onclick="document.getElementById('pos').textContent = 'hit'">bottom</button>
+  </div>
+</div>
+<div style="height:1000px"></div>
 <span id="go" style="display:contents" onclick="document.getElementById('out').textContent = 'clicked'">far text</span>
-<p id="out">not clicked</p>`)
+<p id="out">not clicked</p><p id="pos"></p>`)
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#tall").click({ position: { x: 20, y: 2330 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(yield* page.locator("#pos").readText, "hit")
+            assert.isAbove(
+              yield* page.evaluateInMainWorld(() =>
+                scrollY
+              ),
+              1500
+            )
+            yield* page.evaluateInMainWorld(() =>
+              scrollTo(0, 0)
+            )
             yield* page.locator("#go").click().pipe(Deadline.within("1 second"))
             assert.strictEqual(yield* page.locator("#out").readText, "clicked")
           }))
         }), timeout)
 
-      it.effect("scrolls display: contents text below the fold into view", () =>
+      it.effect("scrolls display: contents text and zero-height children below the fold into view", () =>
         Effect.gen(function*() {
           const url = yield* fixture(
             `<div style="height:3000px"></div><span id="go" style="display:contents">far text</span>
+<div id="zero" style="display:contents"><div style="height:0"></div></div>
 <div style="height:3000px"></div>`
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#go").scrollIntoView().pipe(Deadline.within("1 second"))
-            const scrolled = yield* page.evaluateInMainWorld(() =>
-              scrollY
+            assert.isAbove(
+              yield* page.evaluateInMainWorld(() =>
+                scrollY
+              ),
+              2000
             )
-            assert.isAbove(scrolled, 2000)
+            yield* page.evaluateInMainWorld(() =>
+              scrollTo(0, 0)
+            )
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                scrollY
+              ),
+              0
+            )
+            yield* page.locator("#zero").scrollIntoView().pipe(Deadline.within("1 second"))
+            assert.isAbove(
+              yield* page.evaluateInMainWorld(() =>
+                scrollY
+              ),
+              2000
+            )
           }))
         }), timeout)
 
