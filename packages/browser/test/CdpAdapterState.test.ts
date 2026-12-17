@@ -790,6 +790,144 @@ describe("CDP crash session cleanup", () => {
       yield* synced.apply
       assert.isUndefined(frame.document)
     }).pipe(Effect.scoped))
+
+  it.effect(
+    "applies Fetch.enable and Fetch.disable immediately for Intercept and Challenges on a crashed iframe without Runtime.evaluate",
+    () =>
+      Effect.gen(function*() {
+        const sent: Array<{ readonly method: string; readonly params: unknown }> = []
+        const childSession = {
+          ...session,
+          key: "child",
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            Effect.sync(() => {
+              sent.push({ method: command.method, params: command.params })
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page, target: parent } = yield* withPage()
+        const handlers = Targets.register(Kit.handlers<State.Event>())
+        const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, parent)
+        const child: State.TargetEntry = {
+          ...parent,
+          kind: "iframe",
+          targetId: "child",
+          session: childSession,
+          frame,
+          page,
+          configured: true,
+          rendererChecked: Deferred.makeUnsafe()
+        }
+        Deferred.doneUnsafe(child.rendererChecked!, Effect.void)
+        frame.owner = child
+        state.targets.set(childSession, child)
+        state.targetsById.set("child", child)
+        handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 1 })
+        yield* state.buffer.flush
+        const interceptScope = yield* Scope.make()
+        yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+          _tag: "Intercept",
+          patterns: ["https://child.test/*"],
+          phases: ["request"]
+        }).pipe(Scope.provide(interceptScope))
+        assert.deepStrictEqual(sent.map((command) => command.method), ["Fetch.enable"])
+        assert.isTrue(child.intercepts.length > 0 && child.intercepts !== "pending")
+        assert.isTrue(child.missedOverrides?.has("CacheDisabled"))
+        const afterIntercept = child.intercepts
+        sent.length = 0
+        child.missedOverrides?.clear()
+        const challengeScope = yield* Scope.make()
+        yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+          _tag: "Challenges"
+        }).pipe(Scope.provide(challengeScope))
+        assert.deepStrictEqual(sent.map((command) => command.method), ["Fetch.enable"])
+        assert.notStrictEqual(child.intercepts, afterIntercept)
+        assert.isFalse(child.missedOverrides?.has("CacheDisabled"))
+        sent.length = 0
+        yield* Scope.close(interceptScope, Exit.void)
+        assert.deepStrictEqual(sent.map((command) => command.method), ["Fetch.enable"])
+        assert.isTrue(child.missedOverrides?.has("CacheDisabled"))
+        sent.length = 0
+        yield* Scope.close(challengeScope, Exit.void)
+        assert.deepStrictEqual(sent.map((command) => command.method), ["Fetch.disable"])
+      }).pipe(Effect.scoped)
+  )
+
+  it.effect("does not send Fetch.enable to a crashed page whose session end is still held by afterDelivery", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const pageSession = {
+        ...session,
+        key: "page",
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.sync(() => {
+            sent.push(command.method)
+            return {}
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page, target } = yield* withPage(pageSession)
+      const pageTarget: State.TargetEntry = { ...target, page }
+      pageTarget.event.target = pageTarget
+      state.targets.set(pageSession, pageTarget)
+      state.targetsById.set("T1", pageTarget)
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      // Fold the crash without flushing the buffer, so afterDelivery has not ended the session yet
+      handlers.apply("Inspector.targetCrashed", {}, { state, target: pageTarget, received: 1 })
+      assert.isFalse(pageTarget.ended)
+      assert.isTrue(State.rendererGone(pageTarget))
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: ["https://example.test/*"],
+        phases: ["request"]
+      })
+      assert.deepStrictEqual(sent, [])
+    }).pipe(Effect.scoped))
+
+  it.effect("completes rendererChecked when a second crash arrives after reloaded clears it", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const fixture = yield* withPage()
+        const state: State.State = {
+          ...fixture.state,
+          control: {
+            ...control,
+            // Hold the reload sync before snapshot starts so the second crash folds while rendererChecked is cleared
+            sync: () => {}
+          }
+        }
+        const childSession = { ...session, key: "child" } as ProtocolClient.Session
+        const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, fixture.target)
+        const child: State.TargetEntry = {
+          ...fixture.target,
+          kind: "iframe",
+          targetId: "child",
+          session: childSession,
+          frame,
+          page: fixture.page,
+          configured: true,
+          rendererChecked: Deferred.makeUnsafe()
+        }
+        Deferred.doneUnsafe(child.rendererChecked!, Effect.void)
+        frame.owner = child
+        state.targets.set(childSession, child)
+        state.targetsById.set("child", child)
+        const handlers = Targets.register(Kit.handlers<State.Event>())
+        handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 1 })
+        handlers.apply("Inspector.targetReloadedAfterCrash", {}, { state, target: child, received: 2 })
+        assert.isUndefined(child.rendererChecked)
+        handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 3 })
+        assert.isDefined(child.rendererChecked)
+        assert.isTrue(Deferred.isDoneUnsafe(child.rendererChecked!))
+        const declaring = yield* Declare.declare(state, { _tag: "Page", page: fixture.page.id }, {
+          _tag: "Override",
+          override: { _tag: "ExtraHeaders", headers: { "x-double-crash": "yes" } }
+        }).pipe(Effect.forkChild)
+        yield* drain
+        assert.isDefined(declaring.pollUnsafe(), "declaration must not strand after a double crash")
+        yield* Fiber.join(declaring)
+        assert.isTrue(child.missedOverrides?.has("ExtraHeaders"))
+      }).pipe(Effect.scoped)
+    ))
 })
 
 it.effect("refuses a status-only response change when the response pause has only a network error", () =>

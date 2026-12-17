@@ -2188,11 +2188,13 @@ describe("Chromium adapter, CDP only", () => {
             yield* Target.setDiscoverTargets({ discover: true }).pipe(Protocol.on(other.browser))
             yield* Effect.gen(function*() {
               const page = yield* Browser.newPage()
-              const routed: Array<string> = []
-              yield* page.route(`${served.crossSite}/**`, ({ request }) =>
+              const preCrashRouted: Array<string> = []
+              const preCrashRouteScope = yield* Scope.make()
+              yield* Effect.addFinalizer(() => Scope.close(preCrashRouteScope, Exit.void))
+              yield* page.route(`${served.crossSite}/fixture**`, ({ request }) =>
                 Effect.sync(() => {
-                  routed.push(request.url)
-                }).pipe(Effect.andThen(Route.continue)))
+                  preCrashRouted.push(request.url)
+                }).pipe(Effect.andThen(Route.continue))).pipe(Scope.provide(preCrashRouteScope))
               yield* page.addInitScript({ source: "window.__runs = (window.__runs ?? 0) + 1; window.__s1 = true" })
               const headerScope = yield* Scope.make()
               yield* Effect.addFinalizer(() => Scope.close(headerScope, Exit.void))
@@ -2202,6 +2204,7 @@ describe("Chromium adapter, CDP only", () => {
               const child = `${served.crossSite}/fixture?html=${encodeURIComponent("<p>child</p>")}`
               const url = `${served.origin}/fixture?html=${encodeURIComponent(`<iframe src="${child}"></iframe>`)}`
               yield* page.goto(url, { waitUntil: "load" })
+              assert.isTrue(preCrashRouted.some((candidate) => candidate.includes("child")))
               const before = yield* Target.getTargets({}).pipe(Protocol.on(other.browser))
               const iframe = before.targetInfos.find((info) => info.type === "iframe")
               assert.isDefined(iframe)
@@ -2212,39 +2215,51 @@ describe("Chromium adapter, CDP only", () => {
               yield* Page.crash().pipe(Protocol.on(yield* other.session(sessionId)), Effect.exit, Effect.forkChild)
               yield* crashed.pipe(Stream.filter((event) => event.targetId === iframe!.targetId), Stream.runHead)
               assert.strictEqual(yield* page.title, "")
-              // Release header and add a second init script while the cross-site frame is crashed
+              // Remove the pre-crash route, add a new route for a distinct path, release the header, and add a second
+              // init script while the cross-site frame is crashed. Fetch writes apply in the browser process before
+              // reload; renderer-side declarations reconcile on reload.
+              preCrashRouted.length = 0
+              yield* Scope.close(preCrashRouteScope, Exit.void)
+              const postCrashRouted: Array<string> = []
+              yield* page.route(`${served.crossSite}/no-referrer**`, ({ request }) =>
+                Effect.sync(() => {
+                  postCrashRouted.push(request.url)
+                }).pipe(Effect.andThen(Route.continue))).pipe(Deadline.within("5 seconds"))
               yield* Scope.close(headerScope, Exit.void)
               yield* page.addInitScript({ source: "window.__runs = (window.__runs ?? 0) + 1; window.__s2 = true" })
                 .pipe(
                   Deadline.within("5 seconds")
                 )
-              routed.length = 0
-              const navigateIframe = (html: string) =>
+              const navigateIframe = (path: string, html: string) =>
                 page.evaluateInMainWorld((next: string) =>
                   new Promise<void>((resolve) => {
                     const iframe = document.querySelector("iframe")!
                     iframe.onload = () => resolve()
                     iframe.src = next
-                  }), `${served.crossSite}/fixture?html=${encodeURIComponent(html)}`).pipe(
+                  }), `${served.crossSite}${path}?html=${encodeURIComponent(html)}`).pipe(
                     Deadline.within("5 seconds")
                   )
-              yield* navigateIframe("<p>recovered</p>")
+              yield* navigateIframe("/no-referrer", "<p>recovered</p>")
               assert.strictEqual(
                 yield* page.frame(page.locator("iframe")).locator("p").readText.pipe(Deadline.within("5 seconds")),
                 "recovered"
               )
-              assert.isTrue(routed.some((candidate) => candidate.includes("recovered")))
+              assert.deepStrictEqual(preCrashRouted, [])
+              assert.isTrue(postCrashRouted.some((candidate) => candidate.includes("recovered")))
               const frame = yield* page.frame(page.locator("iframe")).resolve
               const headers = yield* frame.evaluateInMainWorld(() =>
                 fetch("/headers").then((response) => response.json())
               ).pipe(Deadline.within("5 seconds"))
               assert.isUndefined(headers["x-before-crash"])
-              // Navigate once more so the reconciled init-script bundle runs on a fresh document without duplicating s1
-              yield* navigateIframe("<p>next</p>")
+              // Chromium starts the recovery navigation on Inspector.targetReloadedAfterCrash without pausing for
+              // renderer-side declarations, so an init script added while crashed reconciles on reload and takes
+              // effect from the next document after recovery without duplicating s1.
+              yield* navigateIframe("/fixture", "<p>next</p>")
               assert.strictEqual(
                 yield* page.frame(page.locator("iframe")).locator("p").readText.pipe(Deadline.within("5 seconds")),
                 "next"
               )
+              assert.deepStrictEqual(preCrashRouted, [])
               const nextFrame = yield* page.frame(page.locator("iframe")).resolve
               const runs = yield* nextFrame.evaluateInMainWorld(() => ({
                 runs: (window as unknown as { __runs?: number }).__runs,
