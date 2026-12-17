@@ -19,6 +19,7 @@ import {
   FileInput,
   Frame,
   Har,
+  Locator,
   NetworkConnection,
   NetworkRequest,
   NetworkResponse,
@@ -582,6 +583,33 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             assert.strictEqual(yield* handler.handled, 0)
           }))
         }), timeout)
+
+      it.effect(
+        "refuses a missing local file through an input and through a chooser",
+        () =>
+          Effect.gen(function*() {
+            if (yield* refused("fileChooser", (page) => FileChooser.next(page))) return
+            const missing = path.join(os.tmpdir(), "strider-nowhere", "missing.txt")
+            const { url } = yield* fixture(() => chooser)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              // A launched local path is checked on this machine before the browser is asked
+              const refusal = yield* page.locator("#f").setInputFiles(FileInput.local(missing)).pipe(Effect.flip)
+              assert(Locator.isLocatorError(refusal) && refusal.reason._tag === "FileUnreadable", String(refusal))
+              assert.strictEqual(refusal.reason.path, missing)
+              // A chooser's decision fails with `FileUnreadable` the same way, which is logged, and the chooser is
+              // canceled with the input left empty
+              const decisions = yield* AutoResolution.next(page, { subject: "FileChooser" })
+              const handler = yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(missing)))
+              yield* page.getByRole("button", { name: "Upload" }).click()
+              assert.strictEqual((yield* decisions).decision, "cancel")
+              assert.strictEqual(yield* handler.handled, 0)
+              yield* page.getByText("nothing yet").pipe(Expect.toBeVisible)
+            }))
+          }),
+        timeout
+      )
 
       it.effect(
         "reports no file chooser for a picker no input element backs, and the page's picker is rejected",
