@@ -2026,7 +2026,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             : "done" as const
         }).pipe(
           // A guard left armed would stop the page's next gesture: any failure after arming it removes it
-          Effect.onError(() => guard ? io.disarm : Effect.void)
+          Effect.onError(() =>
+            guard ? io.disarm : Effect.void
+          )
         )
     )
   }
