@@ -415,6 +415,14 @@ describe("ConsolePreview.remote", () => {
     assert.strictEqual(arrayWithError(preview), `[${preview}]`)
   })
 
+  it("stops removing abbreviated trailing frames at the first non-frame chunk", () => {
+    const message = "Error: boom\n    at intro\n    at a.js:1:2\n    at detail"
+    assert.strictEqual(arrayWithError(`${message}\n    at b.js:1:2\n  …`), `[${message}]`)
+    assert.strictEqual(arrayWithError(`${message}\n    at b.js:1:2\n    at x…`), `[${message}]`)
+    const continued = "Error: boom\n    at intro\n    at a.js:1:2\n    at b.js:1:2\nnot a prefix…"
+    assert.strictEqual(arrayWithError(continued), `[${continued}]`)
+  })
+
   it("removes frames when Chromium shortens a nested preview inside a multiline caller name", () => {
     // Chromium 155's preview when ["first\n" + "b".repeat(90)] calls log(), which logs [new Error("boom")].
     const description = `Error: boom\n    at log (a.js:1:29)\n    at first\n${"b".repeat(51)}…`
