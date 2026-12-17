@@ -271,15 +271,14 @@ export const AxTree: Capability<AxTreeReader> = make("AxTree")
  *
  * ```ts import.meta.vitest
  * import { Capability, Page } from "@usestrider/browser"
- * import { Effect, Fiber, Stream } from "effect"
+ * import { Effect, Stream } from "effect"
  *
  * const captureFrames = Effect.fn("captureFrames")(function*(page: Page.Page) {
  *   const screencast = yield* page.capability(Capability.Screencast)
- *   const frames = yield* Effect.forkScoped(
- *     screencast.frames.pipe(Stream.take(10), Stream.runCollect)
+ *   return yield* screencast.frames.pipe(
+ *     Stream.interruptWhen(page.getByRole("button", { name: "Start" }).click()),
+ *     Stream.runCollect
  *   )
- *   yield* page.getByRole("button", { name: "Start" }).click()
- *   return yield* Fiber.join(frames)
  * }, Effect.scoped)
  * ```
  *
