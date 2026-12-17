@@ -731,10 +731,54 @@ describe("Chromium adapter, CDP only", () => {
                 true
               ],
               [
+                `class E extends Error {}; E.prototype.message = "boom"; function leaf() { const e = new E(); Error.captureStackTrace(e, leaf); throw e } function a(n) { return (n ? b : leaf)(n) } function b(n) { return a(n - 1) } b(2)`,
+                "E",
+                "boom",
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "boom"; function leaf() { const e = new E(); delete e.stack; e.a = 1; e.b = 2; e.c = 3; e.d = 4; e.e = 5; Error.captureStackTrace(e, leaf); throw e } function rec(n) { (n ? rec : leaf)(n - 1) } rec(1)`,
+                "E",
+                "boom",
+                true
+              ],
+              [
                 `class E extends Error {}; E.prototype.message = "first\\n    at fake\\nlast"; const e = new E(); e.stack = {}; throw e`,
                 "E",
                 "first\n    at fake\nlast",
                 false
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "first\\n    at fake\\nlast"; const e = new E(); e.stack = null; throw e`,
+                "E",
+                "first\n    at fake\nlast",
+                false
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "first\\n    at fake\\nlast"; const e = new E(); e.stack = () => {}; throw e`,
+                "E",
+                "first\n    at fake\nlast",
+                false
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "first\\n    at fake\\nlast"; const e = new E(); Object.defineProperty(e, "stack", { get() { return "Error\\n    at getter (a.js:1:1)" } }); throw e`,
+                "E",
+                "first\n    at fake\nlast",
+                false
+              ],
+              [
+                `const location = ${
+                  JSON.stringify(stackLocation)
+                }; const e = new Error("failed to load " + location); e.stack = "Error: " + "x".repeat(60) + "\\n    at " + location + "\\n    at " + location + "\\n    at outer (a.js:1:1)"; throw e`,
+                "Error",
+                "failed to load " + stackLocation,
+                true
+              ],
+              [
+                `const e = new Error("wrapped:\\n    at foo (a.js:1:1)"); const stack = e.stack; delete e.message; delete e.stack; e.a = 1; e.b = 2; e.c = 3; e.d = 4; e.e = 5; e.message = "wrapped:\\n    at foo (a.js:1:1)"; e.stack = stack; throw e`,
+                "Error",
+                "wrapped:\n    at foo (a.js:1:1)",
+                true
               ],
               [
                 `class E extends Error {}; E.prototype.message = "boom"; const rec = (n) => n > 0 ? rec(n - 1) : (() => { throw new E() })(); rec(5)`,

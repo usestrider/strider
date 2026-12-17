@@ -7384,7 +7384,8 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
       exceptionId: number,
       description: string,
       properties: ReadonlyArray<CdpRuntime.PropertyPreview> = [],
-      overflow = false
+      overflow = false,
+      callFrames?: ReadonlyArray<CdpRuntime.CallFrame>
     ) =>
       handlers.apply("Runtime.exceptionThrown", {
         timestamp: 0 as CdpRuntime.Timestamp,
@@ -7393,6 +7394,7 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
           text: "Uncaught",
           lineNumber: 0,
           columnNumber: 0,
+          ...(callFrames !== undefined ? { stackTrace: { callFrames } } : {}),
           exception: {
             type: "object",
             subtype: "error",
@@ -7402,6 +7404,18 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
           }
         }
       }, { state, target, received: 0 })
+    const callFrame = (
+      functionName: string,
+      url: string,
+      line: number,
+      column: number
+    ): CdpRuntime.CallFrame => ({
+      functionName,
+      scriptId: "1" as CdpRuntime.ScriptId,
+      url,
+      lineNumber: line - 1,
+      columnNumber: column - 1
+    })
 
     const location = `https://example.test/${"scripts/".repeat(10)}app.js:1:2`
     const loadMessage = `failed to load ${location}`
@@ -7411,6 +7425,7 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
     const dupDescription = `Error: ${loadMessage}${dupFrame}${dupFrame}\n    at outer (a.js:1:1)`
     const shortTailStack = `Error: ${"x".repeat(80)}\n    at real (a.js:1:1)`
     const repeatedIdenticalFrames = `\n    at rec (https://example.test/app.js:1:1)`
+    const longWrappedFrame = `${"a".repeat(60)}\n    at foo (https://example.test/scripts/scripts/app.js:1:1)`
 
     // 1. Shortened own message ending in stack location, shortened ownStack with `at >= 0`
     emit(1, loadDescription, [
@@ -7495,6 +7510,165 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
     emit(15, "E: first\n    at fake\nlast\n    at real (a.js:1:1)", [
       { name: "stack", type: "string", value: shorten(shortTailStack) }
     ])
+    // 16. 2 identical recursive top frames (`rec(1)`) with shortened ownStack (`header = "Error"`)
+    emit(
+      16,
+      `E: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at outer (https://example.test/app.js:2:1)`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(
+            `Error${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at outer (https://example.test/app.js:2:1)`
+          )
+        }
+      ]
+    )
+    // 17. 2 identical recursive top frames (`rec(1)`) with callFrames and matching ownStack header
+    emit(
+      17,
+      `E: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at outer (https://example.test/app.js:2:1)`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(
+            `E: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at outer (https://example.test/app.js:2:1)`
+          )
+        }
+      ],
+      false,
+      [
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("outer", "https://example.test/app.js", 2, 1)
+      ]
+    )
+    // 18. 2 identical recursive top frames (`rec(1)`) with overflowed preview and no callFrames
+    emit(
+      18,
+      `E: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at outer (https://example.test/app.js:2:1)`,
+      [],
+      true
+    )
+    // 19. Mutual recursion (`a -> b -> a -> b`) with callFrames
+    emit(
+      19,
+      "E: boom\n    at a (https://example.test/app.js:1:1)\n    at b (https://example.test/app.js:2:1)\n    at a (https://example.test/app.js:1:1)\n    at b (https://example.test/app.js:2:1)\n    at top (https://example.test/app.js:3:1)",
+      [],
+      true,
+      [
+        callFrame("a", "https://example.test/app.js", 1, 1),
+        callFrame("b", "https://example.test/app.js", 2, 1),
+        callFrame("a", "https://example.test/app.js", 1, 1),
+        callFrame("b", "https://example.test/app.js", 2, 1),
+        callFrame("top", "https://example.test/app.js", 3, 1)
+      ]
+    )
+    // 20. Native-interleaved recursion (`Array.forEach (<anonymous>)`) with callFrames
+    emit(
+      20,
+      "E: boom\n    at rec (https://example.test/app.js:1:1)\n    at Array.forEach (<anonymous>)\n    at rec (https://example.test/app.js:1:1)\n    at Array.forEach (<anonymous>)\n    at top (https://example.test/app.js:3:1)",
+      [],
+      true,
+      [
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("top", "https://example.test/app.js", 3, 1)
+      ]
+    )
+    // 21. `Error.stackTraceLimit`-truncated recursion (`callFrames` longer than `description`'s frames)
+    emit(
+      21,
+      `E: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}`,
+      [],
+      true,
+      [
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("top", "https://example.test/app.js", 3, 1)
+      ]
+    )
+    // 22-25. Non-string own `stack` previews: object, null, function, and accessor
+    emit(22, "E: first\n    at fake\nlast", [
+      { name: "stack", type: "object", value: "Object" }
+    ])
+    emit(23, "E: first\n    at fake\nlast", [
+      { name: "stack", type: "object", subtype: "null", value: "null" }
+    ])
+    emit(24, "E: first\n    at fake\nlast", [
+      { name: "stack", type: "function", value: "" }
+    ])
+    emit(25, "E: first\n    at fake\nlast", [
+      { name: "stack", type: "accessor" }
+    ])
+    // 26. Long own message ending in stack location + 2 identical frames, shortened ownStack (`at < 0`, mismatched headerPrefix)
+    emit(26, dupDescription, [
+      { name: "message", type: "string", value: shorten(loadMessage) },
+      {
+        name: "stack",
+        type: "string",
+        value: shorten(`Error: ${"x".repeat(60)}${dupFrame}${dupFrame}\n    at outer (a.js:1:1)`)
+      }
+    ])
+    // 27. Long own message ending in stack location + 2 identical frames, overflowed ownStack (no callFrames)
+    emit(27, dupDescription, [
+      { name: "message", type: "string", value: shorten(loadMessage) }
+    ], true)
+    // 28. Overflowed DOMException/own message ending in `"\n    at fake"` (no `\nlast`), with callFrames
+    emit(
+      28,
+      "AbortError: first\n    at fake\n    at fake\n    at real (a.js:1:1)",
+      [],
+      true,
+      [callFrame("real", "a.js", 1, 1)]
+    )
+    // 29. Overflowed message with wrapped frame `"wrapped:\n    at foo (a.js:1:1)"` with callFrames
+    emit(
+      29,
+      "Error: wrapped:\n    at foo (a.js:1:1)\n    at foo (a.js:1:1)\n    at real (a.js:2:1)",
+      [],
+      true,
+      [callFrame("real", "a.js", 2, 1)]
+    )
+    // 30. Long wrapped frame in own message (shortened message, overflowed stack, no callFrames)
+    emit(
+      30,
+      `Error: ${longWrappedFrame}\n    at foo (https://example.test/scripts/scripts/app.js:1:1)\n    at real (a.js:2:1)`,
+      [{ name: "message", type: "string", value: shorten(longWrappedFrame) }],
+      true
+    )
+    // 31. Inherited message `"first\n    at fake\n    at fake"` with standard V8 ownStack (`"Error\n    at ..."`)
+    emit(
+      31,
+      "E: first\n    at fake\n    at fake\n    at real (https://example.test/app.js:1:1)\n    at outer (https://example.test/app.js:2:1)",
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(
+            "Error\n    at real (https://example.test/app.js:1:1)\n    at outer (https://example.test/app.js:2:1)"
+          )
+        }
+      ]
+    )
+    // 32. Long wrapped frame in own message with callFrames
+    emit(
+      32,
+      `Error: ${longWrappedFrame}\n    at foo (https://example.test/scripts/scripts/app.js:1:1)\n    at real (a.js:2:1)`,
+      [{ name: "message", type: "string", value: shorten(longWrappedFrame) }],
+      true,
+      [callFrame("real", "a.js", 2, 1)]
+    )
+    // 33. Overflowed DOMException/own message ending in `"\n    at fake"` (no `\nlast`), without callFrames
+    emit(
+      33,
+      "AbortError: first\n    at fake\n    at fake\n    at real (a.js:1:1)",
+      [],
+      true
+    )
 
     yield* state.buffer.flush
     const exceptions = facts
@@ -7516,6 +7690,24 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
       ["E", "first\n    at fake\nlast", false],
       ["AbortError", "first\n    at fake\nlast", true],
       ["E", "boom", true],
-      ["E", "first\n    at fake\nlast", true]
+      ["E", "first\n    at fake\nlast", true],
+      ["E", "boom", true],
+      ["E", "boom", true],
+      ["E", "boom", true],
+      ["E", "boom", true],
+      ["E", "boom", true],
+      ["E", "boom", true],
+      ["E", "first\n    at fake\nlast", false],
+      ["E", "first\n    at fake\nlast", false],
+      ["E", "first\n    at fake\nlast", false],
+      ["E", "first\n    at fake\nlast", false],
+      ["Error", loadMessage, true],
+      ["Error", loadMessage, true],
+      ["AbortError", "first\n    at fake", true],
+      ["Error", "wrapped:\n    at foo (a.js:1:1)", true],
+      ["Error", longWrappedFrame, true],
+      ["E", "first\n    at fake\n    at fake", true],
+      ["Error", longWrappedFrame, true],
+      ["AbortError", "first\n    at fake", true]
     ])
   }).pipe(Effect.scoped))
