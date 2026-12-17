@@ -43,6 +43,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   ) => Effect.Effect<Adapter.RemoteResult, Adapter.AdapterError> | undefined
   readonly onInput?: () => Effect.Effect<void, Adapter.AdapterError>
   readonly contentFrame?: Adapter.AdapterConnection["contentFrame"]
+  readonly guardVerdicts?: string
 } = {}) {
   let emitFact!: (fact: Adapter.Fact) => Effect.Effect<void>
   const evaluatedDocuments: Array<Target.DocumentId> = []
@@ -61,6 +62,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
       emitFact = sink
       return {
         ...fake,
+        ...(options.guardVerdicts === undefined ? {} : { guardVerdicts: options.guardVerdicts }),
         realm: (document, world) =>
           Effect.succeed(
             Target.RealmId.make(`${document}:${world._tag === "Main" ? "main" : world.name}`)
@@ -1341,4 +1343,456 @@ describe("PendingNavigation", () => {
         assert.strictEqual(result.success.root.children.length, 1)
       })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
     }))
+
+  it.effect(
+    "releases the input permit and retries when dragTo targets a child iframe that is already navigating",
+    () =>
+      Effect.gen(function*() {
+        const child = Target.NavigableId.make("child")
+        const childDoc1 = Target.DocumentId.make("child-doc-1")
+        const childDoc2 = Target.DocumentId.make("child-doc-2")
+        const checkedTargetFrame = yield* Deferred.make<void>()
+        const h = yield* makeHarness({
+          contentFrame: () => Deferred.succeed(checkedTargetFrame, undefined).pipe(Effect.as(Option.some(child))),
+          onEvaluate: (document, _realm, call) => {
+            if (call.functionDeclaration !== Engine.element) return undefined
+            return Effect.succeed({
+              _tag: "Value",
+              value: {
+                type: "array",
+                value: [
+                  { type: "node", node: { document, binding: "iframe" } },
+                  { type: "string", value: "iframe-identity" }
+                ]
+              }
+            })
+          },
+          onEngine: (_document, request) =>
+            request.op === "frame"
+              ? {
+                _tag: "Frame",
+                held: true,
+                scrolled: false,
+                covered: null,
+                scroll: { x: 0, y: 0 },
+                origin: { x: 0, y: 0 },
+                viewport: { left: 0, top: 0, right: 100, bottom: 100 }
+              }
+              : undefined
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+          yield* h.commitNavigation(child, "loaded", childDoc1, "https://example.com/child")
+          yield* h.startNavigation(child, "nav-already", "https://example.com/child-2")
+          const drag = yield* page.locator("#source").dragTo(page.frame(page.locator("iframe")).locator("#target"))
+            .pipe(
+              Deadline.within("5 seconds"),
+              Effect.forkScoped
+            )
+          yield* Deferred.await(checkedTargetFrame)
+          const click = yield* page.locator("#other").click().pipe(
+            Deadline.within("200 millis"),
+            Effect.result,
+            Effect.forkScoped
+          )
+          yield* TestClock.adjust("250 millis")
+          const clickResult = yield* Fiber.join(click)
+          assert(clickResult._tag === "Success", String(clickResult))
+          assert.isUndefined(drag.pollUnsafe())
+          yield* h.commitNavigation(
+            child,
+            "nav-already",
+            childDoc2,
+            "https://example.com/child-2",
+            Option.some(childDoc1)
+          )
+          yield* Fiber.join(drag)
+          assert.include(h.evaluatedDocuments, childDoc2)
+        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+      })
+  )
+
+  it.effect(
+    "confirms source guard removal under guardVerdicts before releasing permit for child navigation, and does not stall when parent navigates",
+    () =>
+      Effect.gen(function*() {
+        // Part 1: child target navigates while main-frame source is idle; source guard must finish disarming before permit release
+        const child = Target.NavigableId.make("child")
+        const translatingTarget = yield* Deferred.make<void>()
+        const disarmStarted = yield* Deferred.make<void>()
+        const disarmRelease = yield* Deferred.make<void>()
+        let disarmCompleted = false
+        let frameCalls = 0
+        const h1 = yield* makeHarness({
+          guardVerdicts: "__strider_guard__",
+          contentFrame: () => Effect.succeedSome(child),
+          onEvaluate: (document, _realm, call) => {
+            if (call.functionDeclaration === Engine.element) {
+              return Effect.succeed({
+                _tag: "Value",
+                value: {
+                  type: "array",
+                  value: [
+                    { type: "node", node: { document, binding: "iframe" } },
+                    { type: "string", value: "iframe-identity" }
+                  ]
+                }
+              })
+            }
+            if (call.functionDeclaration !== Engine.run) return undefined
+            const arg = call.arguments[0]
+            if (arg?._tag !== "Value" || arg.value.type !== "string") return undefined
+            const request = JSON.parse(arg.value.value) as Engine.Request
+            if (request.op === "frame") {
+              frameCalls++
+              if (frameCalls === 2) {
+                return Deferred.succeed(translatingTarget, undefined).pipe(Effect.andThen(Effect.never))
+              }
+            }
+            if (request.op === "disarm") {
+              return Deferred.succeed(disarmStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(disarmRelease)),
+                Effect.andThen(Effect.sync(() => {
+                  disarmCompleted = true
+                })),
+                Effect.as({
+                  _tag: "Value" as const,
+                  value: { type: "string" as const, value: JSON.stringify({ _tag: "Guarded", blocked: null }) }
+                })
+              )
+            }
+            return undefined
+          },
+          onEngine: (_document, request) =>
+            request.op === "frame"
+              ? {
+                _tag: "Frame",
+                held: true,
+                scrolled: false,
+                covered: null,
+                scroll: { x: 0, y: 0 },
+                origin: { x: 0, y: 0 },
+                viewport: { left: 0, top: 0, right: 100, bottom: 100 }
+              }
+              : undefined
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          yield* h1.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+          yield* h1.commitNavigation(child, "loaded", Target.DocumentId.make("child-doc"), "https://example.com/child")
+          const drag = yield* page.locator("#source").dragTo(page.frame(page.locator("iframe")).locator("#target"))
+            .pipe(
+              Deadline.within("5 seconds"),
+              Effect.forkScoped
+            )
+          yield* Deferred.await(translatingTarget)
+          yield* h1.startNavigation(child, "nav-child", "https://example.com/next")
+          yield* Deferred.await(disarmStarted)
+          const click = yield* page.locator("#other").click().pipe(
+            Deadline.within("500 millis"),
+            Effect.result,
+            Effect.forkScoped
+          )
+          yield* TestClock.adjust("50 millis")
+          // Permit must still be held until the non-navigating main-frame source guard finishes disarming
+          assert.isFalse(disarmCompleted)
+          assert.isUndefined(click.pollUnsafe())
+          yield* Deferred.succeed(disarmRelease, undefined)
+          const clickResult = yield* Fiber.join(click)
+          assert.isTrue(disarmCompleted)
+          assert(clickResult._tag === "Success", String(clickResult))
+          assert.isUndefined(drag.pollUnsafe())
+        })).pipe(Effect.provide(h1.layer), Effect.provideService(BrowserClock.CurrentClock, h1.clock))
+
+        // Part 2: parent frame itself navigates while source disarm hangs (Chromium behavior); must not stall
+        const translatingParent = yield* Deferred.make<void>()
+        const parentDisarmStarted = yield* Deferred.make<void>()
+        let parentFrameCalls = 0
+        const h2 = yield* makeHarness({
+          guardVerdicts: "__strider_guard__",
+          contentFrame: () => Effect.succeedSome(child),
+          onEvaluate: (document, _realm, call) => {
+            if (call.functionDeclaration === Engine.element) {
+              return Effect.succeed({
+                _tag: "Value",
+                value: {
+                  type: "array",
+                  value: [
+                    { type: "node", node: { document, binding: "iframe" } },
+                    { type: "string", value: "iframe-identity" }
+                  ]
+                }
+              })
+            }
+            if (call.functionDeclaration !== Engine.run) return undefined
+            const arg = call.arguments[0]
+            if (arg?._tag !== "Value" || arg.value.type !== "string") return undefined
+            const request = JSON.parse(arg.value.value) as Engine.Request
+            if (request.op === "frame") {
+              parentFrameCalls++
+              if (parentFrameCalls === 2) {
+                return Deferred.succeed(translatingParent, undefined).pipe(Effect.andThen(Effect.never))
+              }
+            }
+            if (request.op === "disarm") {
+              return Deferred.succeed(parentDisarmStarted, undefined).pipe(Effect.andThen(Effect.never))
+            }
+            return undefined
+          },
+          onEngine: (_document, request) =>
+            request.op === "frame"
+              ? {
+                _tag: "Frame",
+                held: true,
+                scrolled: false,
+                covered: null,
+                scroll: { x: 0, y: 0 },
+                origin: { x: 0, y: 0 },
+                viewport: { left: 0, top: 0, right: 100, bottom: 100 }
+              }
+              : undefined
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          yield* h2.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+          yield* h2.commitNavigation(child, "loaded", Target.DocumentId.make("child-doc"), "https://example.com/child")
+          const dragging = yield* page.locator("#source").dragTo(page.frame(page.locator("iframe")).locator("#target"))
+            .pipe(
+              Deadline.within("200 millis"),
+              Effect.flip,
+              Effect.forkScoped
+            )
+          yield* Deferred.await(translatingParent)
+          yield* h2.startNavigation(page.id, "nav-parent-guard", "https://example.com/parent-stall")
+          yield* Deferred.await(parentDisarmStarted)
+          yield* TestClock.adjust("250 millis")
+          const error = yield* Fiber.join(dragging)
+          assert(Deadline.isTimeout(error), String(error))
+          assert.include(error.message, "nav-parent-guard")
+          assert.include(error.message, "https://example.com/parent-stall")
+        })).pipe(Effect.provide(h2.layer), Effect.provideService(BrowserClock.CurrentClock, h2.clock))
+      })
+  )
+
+  it.effect(
+    "releases the input permit when an iframe click's child frame starts navigating during underPermit round",
+    () =>
+      Effect.gen(function*() {
+        const child = Target.NavigableId.make("child")
+        const childDoc1 = Target.DocumentId.make("child-doc-1")
+        const childDoc2 = Target.DocumentId.make("child-doc-2")
+        const inUnderPermitRound = yield* Deferred.make<void>()
+        let frameCalls = 0
+        const h = yield* makeHarness({
+          contentFrame: () => Effect.succeedSome(child),
+          onEvaluate: (document, _realm, call) => {
+            if (call.functionDeclaration === Engine.element) {
+              return Effect.succeed({
+                _tag: "Value",
+                value: {
+                  type: "array",
+                  value: [
+                    { type: "node", node: { document, binding: "iframe" } },
+                    { type: "string", value: "iframe-identity" }
+                  ]
+                }
+              })
+            }
+            if (call.functionDeclaration !== Engine.run) return undefined
+            const arg = call.arguments[0]
+            if (arg?._tag !== "Value" || arg.value.type !== "string") return undefined
+            const request = JSON.parse(arg.value.value) as Engine.Request
+            if (request.op === "frame") {
+              frameCalls++
+              // Calls 1 & 2 are the first round's prepareRound + translate; call 3 is underPermit's round prepareRound
+              if (frameCalls === 3) {
+                return Deferred.succeed(inUnderPermitRound, undefined).pipe(Effect.andThen(Effect.never))
+              }
+            }
+            return undefined
+          },
+          onEngine: (_document, request) =>
+            request.op === "frame"
+              ? {
+                _tag: "Frame",
+                held: true,
+                scrolled: false,
+                covered: null,
+                scroll: { x: 0, y: 0 },
+                origin: { x: 0, y: 0 },
+                viewport: { left: 0, top: 0, right: 100, bottom: 100 }
+              }
+              : undefined
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+          yield* h.commitNavigation(child, "loaded", childDoc1, "https://example.com/child")
+          const iframeClick = yield* page.frame(page.locator("iframe")).locator("#btn").click().pipe(
+            Deadline.within("5 seconds"),
+            Effect.forkScoped
+          )
+          yield* Deferred.await(inUnderPermitRound)
+          yield* h.startNavigation(child, "nav-under-permit", "https://example.com/child-2")
+          const mainClick = yield* page.locator("#other").click().pipe(
+            Deadline.within("200 millis"),
+            Effect.result,
+            Effect.forkScoped
+          )
+          yield* TestClock.adjust("250 millis")
+          const mainResult = yield* Fiber.join(mainClick)
+          assert(mainResult._tag === "Success", String(mainResult))
+          assert.isUndefined(iframeClick.pollUnsafe())
+          yield* h.commitNavigation(
+            child,
+            "nav-under-permit",
+            childDoc2,
+            "https://example.com/child-2",
+            Option.some(childDoc1)
+          )
+          yield* Fiber.join(iframeClick)
+          assert.include(h.evaluatedDocuments, childDoc2)
+        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+      })
+  )
+
+  it.effect(
+    "omits only a navigating grandchild iframe's contents while retaining the child and sibling grandchild trees in page.snapshot({ frames: true })",
+    () =>
+      Effect.gen(function*() {
+        const child = Target.NavigableId.make("child")
+        const grandchildA = Target.NavigableId.make("grandchild-a")
+        const grandchildB = Target.NavigableId.make("grandchild-b")
+        const childDoc = Target.DocumentId.make("child-doc")
+        const gcADoc = Target.DocumentId.make("gc-a-doc")
+        const gcBDoc = Target.DocumentId.make("gc-b-doc")
+        const snapshottingGcA = yield* Deferred.make<void>()
+        let hangGcA = false
+        const childSnap: Engine.SnapNode = {
+          ref: null,
+          role: { _tag: "Aria", role: "document" },
+          name: { _tag: "None" },
+          states: [],
+          validationMessage: null,
+          frame: false,
+          children: [
+            {
+              ref: "e1",
+              role: { _tag: "Aria", role: "document" },
+              name: { _tag: "Accessible", value: "grandchild-a" },
+              states: [],
+              validationMessage: null,
+              frame: true,
+              children: []
+            },
+            {
+              ref: "e2",
+              role: { _tag: "Aria", role: "document" },
+              name: { _tag: "Accessible", value: "grandchild-b" },
+              states: [],
+              validationMessage: null,
+              frame: true,
+              children: []
+            }
+          ]
+        }
+        const buttonSnap = (label: string): Engine.SnapNode => ({
+          ref: null,
+          role: { _tag: "Aria", role: "document" },
+          name: { _tag: "None" },
+          states: [],
+          validationMessage: null,
+          frame: false,
+          children: [{
+            ref: "e1",
+            role: { _tag: "Aria", role: "button" },
+            name: { _tag: "Accessible", value: label },
+            states: [],
+            validationMessage: null,
+            frame: false,
+            children: []
+          }]
+        })
+        const h = yield* makeHarness({
+          contentFrame: (node) =>
+            node.binding === "child"
+              ? Effect.succeedSome(child)
+              : node.binding === "gc-a"
+              ? Effect.succeedSome(grandchildA)
+              : node.binding === "gc-b"
+              ? Effect.succeedSome(grandchildB)
+              : Effect.succeedNone,
+          onEvaluate: (document, _realm, call) => {
+            if (call.functionDeclaration === Engine.element) {
+              const arg = call.arguments[0]
+              const parsed = arg?._tag === "Value" && arg.value.type === "string"
+                ? JSON.parse(arg.value.value) as { readonly steps: ReadonlyArray<Engine.Step> }
+                : undefined
+              const refStep = parsed?.steps[0]
+              const binding = document === childDoc
+                ? refStep?._tag === "Ref" && refStep.ref === "e2" ? "gc-b" : "gc-a"
+                : "child"
+              return Effect.succeed({
+                _tag: "Value",
+                value: { type: "node", node: { document, binding } }
+              })
+            }
+            if (call.functionDeclaration === Engine.run && document === gcADoc && hangGcA) {
+              const arg = call.arguments[0]
+              if (arg?._tag === "Value" && arg.value.type === "string") {
+                const request = JSON.parse(arg.value.value) as Engine.Request
+                if (request.op === "snapshot") {
+                  return Deferred.succeed(snapshottingGcA, undefined).pipe(Effect.andThen(Effect.never))
+                }
+              }
+            }
+            return undefined
+          },
+          onEngine: (document, request) => {
+            if (request.op !== "snapshot") return undefined
+            if (document === childDoc) return { _tag: "Snapshot", generation: 1, root: childSnap }
+            if (document === gcADoc) return { _tag: "Snapshot", generation: 1, root: buttonSnap("from-a") }
+            if (document === gcBDoc) return { _tag: "Snapshot", generation: 1, root: buttonSnap("from-b") }
+            return { _tag: "Snapshot", generation: 1, root: snapshotWithIframe }
+          }
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+          yield* h.commitNavigation(child, "load-child", childDoc, "https://example.com/child")
+          yield* h.emit({ _tag: "FrameAdded", frame: grandchildA, parent: child, page: page.id })
+          yield* h.commitNavigation(grandchildA, "load-gca", gcADoc, "https://example.com/gc-a")
+          yield* h.emit({ _tag: "FrameAdded", frame: grandchildB, parent: child, page: page.id })
+          yield* h.commitNavigation(grandchildB, "load-gcb", gcBDoc, "https://example.com/gc-b")
+
+          // Already navigating grandchildA: omitted while child and grandchildB stay intact
+          yield* h.startNavigation(grandchildA, "nav-gca-1", "https://example.com/gc-a-next")
+          const snap1 = yield* page.snapshot({ frames: true }).pipe(Deadline.within("200 millis"))
+          assert.strictEqual(snap1.root.children.length, 1)
+          const childNode1 = snap1.root.children[0]!
+          assert.strictEqual(childNode1.children.length, 2)
+          assert.strictEqual(childNode1.children[0]!.children.length, 0)
+          assert.strictEqual(childNode1.children[1]!.children.length, 1)
+          assert.deepStrictEqual(childNode1.children[1]!.children[0]!.name, { _tag: "Accessible", value: "from-b" })
+          yield* h.endNavigation("nav-gca-1", { _tag: "NoContent", status: 204, response: Option.none() })
+
+          // Mid-snapshot navigation on grandchildA: only grandchildA's subtree is omitted
+          hangGcA = true
+          const taking = yield* page.snapshot({ frames: true }).pipe(
+            Deadline.within("200 millis"),
+            Effect.forkScoped
+          )
+          yield* Deferred.await(snapshottingGcA)
+          yield* h.startNavigation(grandchildA, "nav-gca-2", "https://example.com/gc-a-next-2")
+          const snap2 = yield* Fiber.join(taking)
+          assert.strictEqual(snap2.root.children.length, 1)
+          const childNode2 = snap2.root.children[0]!
+          assert.strictEqual(childNode2.children.length, 2)
+          assert.strictEqual(childNode2.children[0]!.children.length, 0)
+          assert.strictEqual(childNode2.children[1]!.children.length, 1)
+          assert.deepStrictEqual(childNode2.children[1]!.children[0]!.name, { _tag: "Accessible", value: "from-b" })
+        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+      })
+  )
 })
