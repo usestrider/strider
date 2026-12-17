@@ -34,6 +34,8 @@ export interface Spec<T, F, A, B, DE = never> {
   readonly name: string
   /** What one event is called in a hint: `"a popup"`. */
   readonly noun: string
+  /** What a filter asks of an event, as a timed-out `next`'s hint names it after the noun: `"whose URL matches …"`. */
+  readonly describe?: ((filter: F | undefined) => ReadonlyArray<string>) | undefined
   /**
    * Resolves the target, checks what the backend must support, and compiles the filter, failing with
    * `SubscriptionError` for either. `operation` is the operation being run: `"Popup.next"`.
@@ -101,7 +103,12 @@ export const make = <T, F, A, B, DE = never>(spec: Spec<T, F, A, B, DE>): EventM
     Effect.suspend(() => spec.prepare(target, filter, operation)).pipe(
       Effect.map((prepared) => ({
         prepared,
-        kind: { operation, noun: spec.noun, deliver: prepared.deliver } satisfies Events.Kind<A, B>
+        kind: {
+          operation,
+          noun: spec.noun,
+          waitingFor: Events.describe(spec.noun, spec.describe?.(filter) ?? []),
+          deliver: prepared.deliver
+        } satisfies Events.Kind<A, B>
       }))
     )
   const nextIn: EventModule<T, F, B, DE>["nextIn"] = (operation, target, filter, where, ended) =>

@@ -297,7 +297,14 @@ for (const [name, backend] of backends) {
             )
             yield* page.evaluateInMainWorld(() => localStorage.setItem("closed-origin", "retained"))
             yield* page.close()
-            assert.deepEqual((yield* context.exportStorageState).origins, [])
+            // The closed page's origin is still exported, from a page the export opens
+            assert.deepEqual(
+              (yield* context.exportStorageState).origins.map((origin) => ({
+                origin: origin.origin,
+                localStorage: origin.localStorage.map(([key, value]) => [key, Redacted.value(value)])
+              })),
+              [{ origin: new URL(served.origin).origin, localStorage: [["closed-origin", "retained"]] }]
+            )
             const reopened = yield* context.newPage
             yield* reopened.goto(served.origin, { waitUntil: "load" })
             assert.equal(yield* reopened.evaluateInMainWorld(() => localStorage.getItem("closed-origin")), "retained")

@@ -131,7 +131,10 @@ await Effect.runPromise(
                   let frames = 0
                   const writing = capture && encode ?
                     yield* Effect.gen(function*() {
-                      while (latest === undefined) yield* Effect.sleep(1)
+                      for (;;) {
+                        if (latest !== undefined) break
+                        yield* Effect.sleep(1)
+                      }
                       const initial = Buffer.from(latest)
                       const width = initial.readUInt32BE(16), height = initial.readUInt32BE(20)
                       const started = performance.now()
