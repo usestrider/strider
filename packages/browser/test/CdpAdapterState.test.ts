@@ -200,6 +200,63 @@ describe("CDP iframe crash lifetime", () => {
 })
 
 describe("CDP iframe snapshot lifetime", () => {
+  it.effect("settles page declarations when an iframe reports its crash during the inspector write", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const fixture = yield* withPage()
+        const writing = yield* Deferred.make<void>()
+        const written = yield* Deferred.make<void>()
+        const child = {
+          ...session,
+          key: "child",
+          start: () =>
+            Deferred.succeed(writing, undefined).pipe(
+              Effect.andThen(Deferred.await(written)),
+              Effect.as(Effect.succeed({ result: {}, received: 3 }))
+            )
+        } as unknown as ProtocolClient.Session
+        let gate!: Effect.Effect<ProtocolClient.Synced, unknown>
+        const state = {
+          ...fixture.state,
+          control: {
+            ...control,
+            session: () => child,
+            sync: (_session: ProtocolClient.Session, work: typeof gate) => {
+              gate = work
+            }
+          }
+        }
+        const handlers = Targets.register(Kit.handlers<State.Event>())
+        handlers.apply("Target.attachedToTarget", {
+          sessionId: child.key,
+          waitingForDebugger: false,
+          targetInfo: {
+            targetId: "child",
+            type: "iframe",
+            title: "",
+            url: "https://child.test/",
+            attached: true,
+            parentFrameId: "T1"
+          }
+        }, { state, target: fixture.target, received: 1 })
+        const target = state.targets.get(child)!
+        const syncing = yield* gate.pipe(Effect.forkChild)
+        yield* Deferred.await(writing)
+        handlers.apply("Inspector.targetCrashed", {}, { state, target, received: 2 })
+        yield* state.buffer.flush
+        yield* Deferred.succeed(written, undefined)
+        yield* (yield* Fiber.join(syncing)).apply
+        const declaring = yield* Declare.declare(state, { _tag: "Page", page: fixture.page.id }, {
+          _tag: "Override",
+          override: { _tag: "ExtraHeaders", headers: { "x-adopted": "yes" } }
+        }).pipe(Effect.forkChild)
+        yield* drain
+        assert.isDefined(declaring.pollUnsafe(), "the declaration is still waiting on the crashed renderer")
+        yield* Fiber.join(declaring)
+        assert.isTrue(target.missedOverrides?.has("ExtraHeaders"))
+      }).pipe(Effect.scoped)
+    ))
+
   it.effect("does not reinstall an iframe snapshot after its renderer has crashed", () =>
     Effect.gen(function*() {
       const { state, page, target: parent } = yield* withPage()
