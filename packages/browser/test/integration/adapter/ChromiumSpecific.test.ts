@@ -2138,6 +2138,49 @@ describe("Chromium adapter, CDP only", () => {
       )
 
       it.effect(
+        "handles Escape on the live page after the iframe holding an HTML drag crashes",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const { launched } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: false,
+              executablePath: executable
+            })
+            const { port, browserPath } = yield* DevToolsActivePort.read(launched.userDataDir)
+            const other = yield* CdpConnection.make(yield* Transport.webSocket(`ws://127.0.0.1:${port}${browserPath}`))
+            yield* Target.setDiscoverTargets({ discover: true }).pipe(Protocol.on(other.browser))
+            yield* Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+              const child = fixture(
+                served.crossSite,
+                `<div draggable="true" ondragstart="document.title='dragging'">Source</div><p>Target</p>`
+              )
+              yield* page.goto(fixture(served.origin, `<iframe src="${child}"></iframe>`), { waitUntil: "load" })
+              const frame = page.frame(page.locator("iframe"))
+              yield* frame.locator("div").hover()
+              const held = yield* page.mouse.hold("left")
+              yield* frame.locator("p").hover()
+              assert.strictEqual(yield* frame.locator("p").evaluate(() => document.title), "dragging")
+
+              const { targetInfos } = yield* Target.getTargets({}).pipe(Protocol.on(other.browser))
+              const iframe = targetInfos.find((info) => info.type === "iframe")
+              assert.isDefined(iframe)
+              const crashed = yield* other.browser.subscribe(Target.targetCrashed)
+              const { sessionId } = yield* Target.attachToTarget({ targetId: iframe!.targetId, flatten: true }).pipe(
+                Protocol.on(other.browser)
+              )
+              yield* Page.crash().pipe(Protocol.on(yield* other.session(sessionId)), Effect.exit, Effect.forkChild)
+              yield* crashed.pipe(Stream.filter((event) => event.targetId === iframe!.targetId), Stream.runHead)
+              assert.strictEqual(yield* page.title, "")
+              yield* page.keyboard.press("Escape")
+              yield* held.release
+            }).pipe(Effect.provide(Chromium.layerConnect(`http://127.0.0.1:${port}`)))
+          }),
+        timeout
+      )
+
+      it.effect(
         "applies headers declared while a cross-site frame is crashed after it reloads",
         () =>
           Effect.gen(function*() {
