@@ -148,6 +148,13 @@ export const commandLine: Launch.CommandLine = {
   owned: [{ switches: ["--user-data-dir", "-user-data-dir"], sets: "the profile directory", option: "userDataDir" }]
 }
 
+/** The switches that tell Chromium to open no startup window. */
+const noStartupWindowSwitches = ["--no-startup-window", "-no-startup-window"] as const
+
+/** Whether `args` contains a switch that removes Chromium's startup window, under Chromium's command-line rules. */
+export const removesStartupWindow = (args: ReadonlyArray<string> | undefined): boolean =>
+  Launch.findSwitch([{ input: "args", args }], commandLine, noStartupWindowSwitches) !== undefined
+
 /** Checks the caller's arguments, the launch profile's and then `args`, in the order the launch passes them. */
 const checkArgs = (options: Settings) =>
   Launch.checkArgs([
@@ -157,18 +164,23 @@ const checkArgs = (options: Settings) =>
 
 /**
  * A launch whose arguments conflict with `startupWindow`, refused before the browser starts: `startupWindow: true`
- * with `--no-startup-window` (Chromium would open no window while the launch claims one), or `startupWindow: false`
- * with a page among `profileArgs` or `args` (Chromium's `--no-startup-window` would ignore the page).
+ * with `--no-startup-window` or `-no-startup-window` in `profileArgs` or `args` (Chromium would open no window while
+ * the launch claims one), or `startupWindow: false` with a page among `profileArgs` or `args` (Chromium's
+ * `--no-startup-window` would ignore the page).
  */
 const refuseConflict = (options: Settings) => {
   if (options.startupWindow) {
-    return options.args?.includes("--no-startup-window") === true
-      ? Launch.invalidInput({
-        input: "args",
-        expected: "no --no-startup-window when startupWindow is true",
-        hint: "--no-startup-window removes the startup window that startupWindow: true asks for; set one of them"
+    const found = Launch.findSwitch([
+      { input: "profile", args: options.profileArgs },
+      { input: "args", args: options.args }
+    ], commandLine, noStartupWindowSwitches)
+    return found === undefined
+      ? Effect.void
+      : Launch.invalidInput({
+        input: found.input,
+        expected: "no --no-startup-window or -no-startup-window when startupWindow is true",
+        hint: `${JSON.stringify(found.raw)} removes the startup window that startupWindow: true asks for; set one of them`
       }, "check the options")
-      : Effect.void
   }
   const source = options.profileArgs !== undefined && opensPage(options.profileArgs)
     ? "profile"
