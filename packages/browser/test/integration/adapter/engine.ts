@@ -3471,6 +3471,55 @@ export const engine = (backend: Backend) =>
             assert.deepStrictEqual(snapshot.root.children, [])
           }), timeout)
 
+        it.effect("excludes options while the select or an ancestor skips rendering its content", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<select id="s" style="content-visibility:hidden"><option>Skipped</option></select>
+<select id="g"><optgroup style="content-visibility:hidden"><option>Grouped</option></optgroup></select>`
+            )
+            const snapshot = (selector: string) =>
+              send({ op: "snapshot", steps: [{ _tag: "Css", selector }], interactivity: false, depth: null })
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("option")] })), 0)
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("option", null, true)] })), 2)
+            const hiddenS = yield* snapshot("#s")
+            assert(hiddenS._tag === "Snapshot")
+            assert.deepStrictEqual(hiddenS.root.children, [])
+            const hiddenG = yield* snapshot("#g")
+            assert(hiddenG._tag === "Snapshot")
+            assert.deepStrictEqual(
+              hiddenG.root.children.map((child) => [child.role, child.children]),
+              [[{ _tag: "Aria", role: "group" }, []]]
+            )
+            const revealed = yield* call(
+              `() => {
+  document.getElementById("s").style.contentVisibility = "visible"
+  document.querySelector("#g optgroup").style.contentVisibility = "visible"
+}`,
+              []
+            )
+            assert(revealed._tag === "Value", revealed._tag === "Exception" ? revealed.text : "")
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("option")] })), 2)
+            const shownS = yield* snapshot("#s")
+            assert(shownS._tag === "Snapshot")
+            assert.deepStrictEqual(
+              shownS.root.children.map((child) => [child.role, child.name]),
+              [[{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "Skipped" }]]
+            )
+            const shownG = yield* snapshot("#g")
+            assert(shownG._tag === "Snapshot")
+            assert.deepStrictEqual(
+              shownG.root.children.map((child) => [
+                child.role,
+                child.children.map((grandchild) => [grandchild.role, grandchild.name])
+              ]),
+              [[
+                { _tag: "Aria", role: "group" },
+                [[{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "Grouped" }]]
+              ]]
+            )
+          }), timeout)
+
         it.effect("matches role tokens ASCII case-insensitively", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
