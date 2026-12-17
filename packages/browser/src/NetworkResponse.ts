@@ -256,11 +256,12 @@ export class NetworkResponse extends Schema.Class<NetworkResponse>("@usestrider/
  *
  * **Gotchas**
  *
- * On Firefox and WebKit, a textual response's body, such as JavaScript or HTML, is the text the browser decoded, so
- * bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body that isn't valid UTF-8
- * as Latin-1 text, and can drop a body's final bytes when they look like an unfinished UTF-8 character, and WebKit
- * replaces invalid bytes and drops a byte-order mark (`Browser.capabilities`, `network.responseBody.textBytes`).
- * Chromium returns the bytes as sent.
+ * On Firefox and WebKit, a textual response's body read from the browser, such as JavaScript or HTML, is the text
+ * the browser decoded, so bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body
+ * that isn't valid UTF-8 as Latin-1 text, and can drop a body's final bytes when they look like an unfinished UTF-8
+ * character, and WebKit replaces invalid bytes and drops a byte-order mark (`Browser.capabilities`,
+ * `network.responseBody.textBytes`). Chromium returns the bytes as sent, and a response a route fulfilled gives a
+ * subscription the exact bytes the route sent on every browser.
  *
  * **Example** (Hashing a script's bytes where the browser gives them exactly)
  *
@@ -311,14 +312,16 @@ export interface CapturedResponse<B> extends NetworkResponse, HttpIncomingMessag
  * **Gotchas**
  *
  * The body is readable while the subscription's scope is open; it isn't kept once that scope closes. On Chromium,
- * a dedicated worker's script body goes with the worker: once the worker ends, reading it fails with
- * `BodyUnavailable`, `why: "evicted"`, so read it while the worker runs.
+ * a dedicated worker's script body read from the browser goes with the worker: once the worker ends, reading it
+ * fails with `BodyUnavailable`, `why: "evicted"`, so read it while the worker runs (a script a route fulfilled is
+ * still read from the route's bytes after the worker ends).
  *
- * On Firefox and WebKit, a textual response's body, such as JavaScript or HTML, is the text the browser decoded, so
- * bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body that isn't valid UTF-8
- * as Latin-1 text, and can drop a body's final bytes when they look like an unfinished UTF-8 character, and WebKit
- * replaces invalid bytes and drops a byte-order mark (`Browser.capabilities`, `network.responseBody.textBytes`).
- * Chromium returns the bytes as sent.
+ * On Firefox and WebKit, a textual response's body read from the browser, such as JavaScript or HTML, is the text
+ * the browser decoded, so bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body
+ * that isn't valid UTF-8 as Latin-1 text, and can drop a body's final bytes when they look like an unfinished UTF-8
+ * character, and WebKit replaces invalid bytes and drops a byte-order mark (`Browser.capabilities`,
+ * `network.responseBody.textBytes`). Chromium returns the bytes as sent, and a response a route fulfilled gives a
+ * subscription the exact bytes the route sent on every browser.
  *
  * **Example** (Counting a feed's bytes as they arrive)
  *
@@ -352,8 +355,9 @@ export interface StreamedResponse extends NetworkResponse {
  *
  * **Gotchas**
  *
- * On Firefox and WebKit, a textual body is the text the browser decoded, not always the bytes the server sent (see
- * `CapturedResponse`, `network.responseBody.textBytes`).
+ * On Firefox and WebKit, a textual body read from the browser is the text the browser decoded, not always the bytes
+ * the server sent; a response a route fulfilled gives the exact bytes the route sent (see `CapturedResponse`,
+ * `network.responseBody.textBytes`).
  *
  * @stability unstable
  * @category models
@@ -467,8 +471,9 @@ export const withBodyLimit: {
  * these terminal responses' bodies. A response a route fulfilled is read from the bytes the route sent, on every
  * browser, so it isn't refused.
  *
- * On Firefox and WebKit, a textual body is the text the browser decoded, not always the bytes the server sent (see
- * `CapturedResponse`, `network.responseBody.textBytes`).
+ * On Firefox and WebKit, a textual body read from the browser is the text the browser decoded, not always the bytes
+ * the server sent; a response a route fulfilled gives the exact bytes the route sent (see `CapturedResponse`,
+ * `network.responseBody.textBytes`).
  *
  * On WebKit, response-body collection makes navigation and reload wait for the responded, committed main
  * document to finish loading and for document body reads already started on the page to settle. Unresponded or
@@ -568,8 +573,9 @@ export const next: {
  * answer the native body command for them. Other statuses remain readable, and a response a route fulfilled is read
  * from the bytes the route sent, so it isn't refused.
  *
- * On Firefox and WebKit, a textual body is the text the browser decoded, not always the bytes the server sent (see
- * `CapturedResponse`, `network.responseBody.textBytes`).
+ * On Firefox and WebKit, a textual body read from the browser is the text the browser decoded, not always the bytes
+ * the server sent; a response a route fulfilled gives the exact bytes the route sent (see `CapturedResponse`,
+ * `network.responseBody.textBytes`).
  *
  * **Gotchas**
  *
