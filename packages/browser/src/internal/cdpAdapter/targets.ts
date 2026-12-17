@@ -736,8 +736,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Target.attachedToTarget, (params, { state, target }) => attached(state, target, params))
     // Arrives on the opener before its popup attaches, and for a call the browser blocks, which opens nothing
-    .on(Page.windowOpen, (params, { target }) => {
-      if (target?.kind !== "page") return
+    .on(Page.windowOpen, (params, { state, target }) => {
+      if (state.popupWindowFrame === undefined || target?.kind !== "page") return
       const size = askedSize(params.windowFeatures)
       if (size !== undefined) (target.windowOpens ??= []).push(size)
     })

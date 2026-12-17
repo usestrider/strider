@@ -759,9 +759,11 @@ default size, so it counts for nothing, as Playwright applies features only when
 reports the features on the opener before the popup attaches but names no target, and arrives for a call the
 browser blocks too, so each opener keeps its calls' sizes in order, and at its gate a popup in a window other than
 its opener's takes the oldest that its window's bounds confirm (`Browser.getWindowForTarget`: the asked width, and
-the asked height plus the window's 34 px frame, measured on headless Chromium 155), dropping the older ones. A tab
-in its opener's window, a popup whose window confirms none, as one the browser clamped to the screen or a headed
-window with another frame, or one whose own or live opener's window can't be read, takes the context's viewport. The
+the asked height plus the headless window's measured frame — 34 px on Linux headless Chromium 155 and 62 px on macOS
+headless Chrome for Testing 155, chosen from `Browser.getVersion`'s user agent), dropping the older ones. Headed
+windows and unmeasured platforms skip recording and confirmation altogether and take the context's viewport. A tab
+in its opener's window, a popup whose window confirms none, as one the browser clamped to the screen, or one whose
+own or live opener's window can't be read, also takes the context's viewport. The
 confirmed size is kept on the popup whether or not its context has a viewport at its gate, so a viewport the context
 declares later leaves it too. A viewport declared on the popup itself still sizes it. Firefox keeps the context's
 viewport for such a popup, since WebDriver BiDi reports no features. Rejected: taking the opener's oldest call by order

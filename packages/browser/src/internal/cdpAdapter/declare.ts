@@ -802,20 +802,29 @@ const popupBaseline = Effect.fnUntraced(function*(
 })
 
 /**
- * How much taller than its page Chromium makes a popup's window: measured on headless Chromium 155 by
- * `Browser.getWindowForTarget` at a popup's gate, whose window was 34 px taller than the height `window.open` asked
- * for, and as wide as asked, for sizes within the screen.
+ * How much taller than its page headless Chromium makes a popup's window, chosen from `Browser.getVersion`'s user
+ * agent, or undefined when the browser is headed or its platform is unmeasured. Measured by
+ * `Browser.getWindowForTarget` at a popup's gate on Chromium 155: 34 px on Linux (popup location bar) and 62 px on
+ * macOS (28 px window titlebar plus 34 px popup location bar), and as wide as asked, for sizes within the screen.
  */
-const popupWindowFrame = 34
+export const popupWindowFrameFor = (userAgent: string): number | undefined => {
+  if (!userAgent.includes("HeadlessChrome")) return undefined
+  if (userAgent.includes("Macintosh")) return 62
+  if (userAgent.includes("Linux") && !userAgent.includes("Android")) return 34
+  return undefined
+}
 
 /**
  * The size a popup's opener asked `window.open` for, confirmed by the popup's window: in a window other than its
  * opener's, the oldest of the opener's requests whose width is the window's and whose height is the window's less
- * its frame. Requests before it opened no popup, as a call the browser blocked, or one this popup's window doesn't
- * fit, and are dropped. A tab in its opener's window, a popup whose window fits none, as one the browser clamped
- * to the screen, or one whose own or live opener's window can't be read, has none.
+ * `state.popupWindowFrame`. Requests before it opened no popup, as a call the browser blocked, or one this popup's
+ * window doesn't fit, and are dropped. A browser without a measured popup frame (headed or an unmeasured platform), a
+ * tab in its opener's window, a popup whose window fits none, as one the browser clamped to the screen, or one whose
+ * own or live opener's window can't be read, has none.
  */
 const confirmedSize = Effect.fnUntraced(function*(state: State, target: TargetEntry, page: PageEntry) {
+  const frame = state.popupWindowFrame
+  if (frame === undefined) return undefined
   const opener = page.openerId === undefined ? undefined : state.targetsById.get(page.openerId)
   if (opener?.windowOpens === undefined || opener.windowOpens.length === 0) return undefined
   const window = yield* BrowserCdp.getWindowForTarget({ targetId: target.targetId as Target.TargetID }).pipe(
@@ -830,7 +839,7 @@ const confirmedSize = Effect.fnUntraced(function*(state: State, target: TargetEn
   if (Option.isSome(theirs) ? theirs.value === window.value.windowId : !opener.ended) return undefined
   const { width, height } = window.value.bounds
   const queue = opener.windowOpens
-  const index = queue.findIndex((asked) => asked.width === width && asked.height + popupWindowFrame === height)
+  const index = queue.findIndex((asked) => asked.width === width && asked.height + frame === height)
   if (index === -1) return undefined
   return queue.splice(0, index + 1)[index]
 })

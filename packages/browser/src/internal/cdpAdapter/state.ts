@@ -703,6 +703,11 @@ export interface State extends Kit.Ending {
   readonly connectWorkers: Array<ProtocolClient.Session>
   /** Whether a launch gave the whole browser a proxy, which a context created without one must not take. */
   launchProxy: boolean
+  /**
+   * The measured popup window frame height for the connected headless Chromium build, or undefined when the build is
+   * headed or its platform is unmeasured.
+   */
+  popupWindowFrame: number | undefined
 }
 
 /** A connection's empty state, with the release that retiring a request needs (`responses.ts`). */
@@ -786,7 +791,8 @@ export const make = (options: {
     workerContexts: new Map(),
     attachedAtConnect: true,
     connectWorkers: [],
-    launchProxy: false
+    launchProxy: false,
+    popupWindowFrame: undefined
   }
   return state
 }
