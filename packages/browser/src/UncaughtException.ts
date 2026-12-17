@@ -53,9 +53,10 @@ import type * as UserContext from "./UserContext.ts"
  *   `Error` whose `message` is the text, and a thrown string such as `"code: text"` reads as an error named `code`.
  * - Chromium sends an error's own `name` and `message`, but an inherited `name` only as the first line of its
  *   description of the error, `name: message`. That line names the error's class instead where the inherited
- *   `name` is the `Error` a subclass gets, or isn't a string: an uncaught `class ValidationError extends Error {}`
- *   reads as `ValidationError` there, and as `Error` on Firefox and stock WebKit. An inherited `name` that
- *   contains `": "` followed by the start of the message is cut there.
+ *   `name` is empty, isn't a string, or is the `Error` a subclass gets: an uncaught
+ *   `class ValidationError extends Error {}` reads as `ValidationError` there, and as `Error` on Firefox and stock
+ *   WebKit. An inherited `name` containing `": "` is cut there when the error has no own `message`, or when it also
+ *   contains the start of a long message (over 100 characters).
  * - Chromium sends an error thrown by code that `evaluateInMainWorld` or `evaluate` ran, as from a timer it set,
  *   only as that description's text, so its `name` is what comes before the first `": "`.
  *

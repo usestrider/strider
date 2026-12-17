@@ -18,7 +18,7 @@ from what the browser sends with the error, without running code in the page. Wh
 - Chromium, a thrown `undefined`: `message` was `""`, now `"undefined"`, as on Firefox and stock WebKit.
 - Chromium, a thrown `null`: `message` was `""`, now `"null"`.
 - Chromium, a thrown object that isn't an Error, such as `{ code: 1 }`: `name` was `Object` and `message` was `""`,
-  now `Error` and `"[object Object]"`.
+  now `Error` and `"Object"`.
 
 On Chromium, a subclass of `Error` that sets no `name` of its own, such as `class ValidationError extends Error {}`,
 still reads as its class's name, `ValidationError`, where Firefox and stock WebKit read `Error`: Chromium sends only

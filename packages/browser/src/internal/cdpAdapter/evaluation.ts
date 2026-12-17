@@ -453,16 +453,20 @@ const exceptionParts = (exception: Runtime.RemoteObject | undefined, text: strin
     return { name: "Error", message: exception.description ?? "", stack: Option.none() }
   }
   const description = exception?.description ?? text
-  const own = (key: string): string | undefined => {
+  const own = (key: string) => {
     const property = exception?.preview?.properties.find((each) => each.name === key)
-    return property !== undefined && property.type !== "object" && property.type !== "function"
-      ? property.value
+    return property !== undefined && property.type !== "object" && property.type !== "function" &&
+        property.type !== "accessor" && property.value !== undefined
+      ? property
       : undefined
   }
-  const ownName = own("name")
+  const ownName = own("name")?.value
   const name = ownName !== undefined && !shortened(ownName) ? ownName : undefined
-  const ownMessage = own("message")
-  const message = ownMessage === undefined ? undefined : messageAt(description, ownMessage)
+  const ownMessageProperty = own("message")
+  const ownMessage = ownMessageProperty?.value
+  const message = ownMessageProperty !== undefined && ownMessageProperty.type === "string" && ownMessage !== undefined
+    ? messageAt(description, ownMessage, name)
+    : undefined
   if (message !== undefined) {
     return {
       name: name ?? description.slice(0, message.start - 2),
@@ -473,12 +477,20 @@ const exceptionParts = (exception: Runtime.RemoteObject | undefined, text: strin
   // The frames start at the first `    at ` line
   const frames = description.indexOf(frameLine)
   const head = frames < 0 ? description : description.slice(0, frames)
+  const stack = frames >= 0 ? Option.some(description) : Option.none()
+  // An empty or non-string own message isn't in the description, so `head` is the bare name and must not split on `: `
+  if (ownMessage !== undefined && !shortened(ownMessage)) {
+    return { name: name ?? head, message: ownMessage, stack }
+  }
+  if (ownMessage === undefined && name !== undefined && head === name) {
+    return { name, message: "", stack }
+  }
   const colon = head.indexOf(": ")
   // An Error with no message renders as its bare name; text with no `name: ` is a thrown value's own
   return {
     name: name ?? (colon >= 0 ? head.slice(0, colon) : exception !== undefined ? head : "Error"),
     message: colon >= 0 ? head.slice(colon + 2) : exception !== undefined ? "" : head,
-    stack: frames >= 0 ? Option.some(description) : Option.none()
+    stack
   }
 }
 
@@ -493,18 +505,61 @@ const shortened = (value: string): boolean => value.length === 100 && value[50] 
  */
 const messageAt = (
   description: string,
-  message: string
+  message: string,
+  name: string | undefined
 ): { readonly start: number; readonly end: number } | undefined => {
   // An empty message leaves nothing to find; the description is then the bare name
   if (message === "") return undefined
   const [prefix, suffix] = shortened(message) ? [message.slice(0, 50), message.slice(51)] : [message, undefined]
-  const found = description.indexOf(`: ${prefix}`)
-  if (found < 0) return undefined
-  const start = found + 2
-  if (suffix === undefined) return { start, end: start + prefix.length }
-  for (let at = description.indexOf(suffix, start + prefix.length); at >= 0; at = description.indexOf(suffix, at + 1)) {
-    const end = at + suffix.length
-    if (end === description.length || description.startsWith(frameLine, end)) return { start, end }
+  const match = (found: number): { readonly start: number; readonly end: number } | undefined => {
+    const start = found + 2
+    if (suffix === undefined) {
+      const end = start + prefix.length
+      return end === description.length || description.startsWith(frameLine, end) ? { start, end } : undefined
+    }
+    const firstFrame = description.indexOf(frameLine, start)
+    if (firstFrame >= 0) {
+      // V8 builds an Error's description as `name: message` plus `stack` from its first `\n    at `; when `message`
+      // itself contains `\n    at `, the tail from that line repeats verbatim right after the message.
+      for (
+        let at = description.lastIndexOf(suffix);
+        at >= start + prefix.length;
+        at = description.lastIndexOf(suffix, at - 1)
+      ) {
+        const end = at + suffix.length
+        if (end <= firstFrame) break
+        if (!description.startsWith(frameLine, end)) continue
+        const tail = description.slice(firstFrame, end)
+        const after = end + tail.length
+        if (
+          description.startsWith(tail, end) &&
+          (after === description.length || description.startsWith(frameLine, after))
+        ) {
+          return { start, end }
+        }
+      }
+    }
+    for (
+      let at = description.lastIndexOf(suffix);
+      at >= start + prefix.length;
+      at = description.lastIndexOf(suffix, at - 1)
+    ) {
+      const end = at + suffix.length
+      if (end === description.length || description.startsWith(frameLine, end)) return { start, end }
+    }
+    return undefined
+  }
+  if (name !== undefined && description.startsWith(`${name}: ${prefix}`)) {
+    const atName = match(name.length)
+    if (atName !== undefined) return atName
+  }
+  for (
+    let found = description.indexOf(`: ${prefix}`);
+    found >= 0;
+    found = description.indexOf(`: ${prefix}`, found + 1)
+  ) {
+    const hit = match(found)
+    if (hit !== undefined) return hit
   }
   return undefined
 }
