@@ -63,8 +63,11 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
   `Unknown` for a status with none, such as 430.
 - On Chromium, a request already underway without response interception may miss a later response route, even
   before its headers arrive. Existing response pauses select the current routes by precedence.
-- On Chromium, a route also sees a cross-origin request's CORS preflight, an `OPTIONS` request, which Firefox and
-  WebKit don't show.
+- Cross-origin CORS preflights (`OPTIONS`) differ by browser: on Chromium, a request-phase route pauses `OPTIONS`
+  before the request; on Firefox, it pauses the request first and pauses `OPTIONS` only after the request continues
+  (fulfilling the request skips the preflight); on both, a response-phase route pauses `OPTIONS` before the request. On
+  stock WebKit, routes never pause `OPTIONS` at either phase, so continuing a request sends its preflight straight to
+  the server. A fulfilled cross-origin response needs CORS headers on all three.
 - On Chromium, a prefetch sent through `<script type="speculationrules">` isn't passed to the page's or context's
   routes and reaches the server as the page sent it.
 - On stock WebKit, a route doesn't see a synchronous XHR: the request goes to the network unrouted. A route whose
