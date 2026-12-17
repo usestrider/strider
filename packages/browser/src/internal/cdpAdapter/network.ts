@@ -357,6 +357,7 @@ const redirect = (
     readonly headers: Network.Headers
     readonly body: RequestEntry["sentBodies"][number]
     readonly attribution: RequestEntry["attribution"]
+    readonly wallTime: number
   }
 ) => {
   if (ended.hasExtraInfo) {
@@ -382,6 +383,7 @@ const redirect = (
   request.sentReported = false
   request.redirects++
   request.hop = state.ids.hop(request.id, request.redirects)
+  request.wallTime = next.wallTime
   if (request.navigation !== undefined && request.requestId === request.navigation.loaderId) {
     request.navigation.responded = false
   }
@@ -434,6 +436,7 @@ const sent = (
       resourceType: request.resourceType,
       initiator: requestInitiator(state, target, request, undefined),
       cause: request.cause ?? Option.none(),
+      wallTime: request.wallTime,
       at: Adapter.now()
     })
   })
@@ -479,7 +482,9 @@ const unannouncedRedirects = (state: State, request: RequestEntry, landed: Netwo
       url: new URL(location, request.url).href,
       headers,
       body: { hasBody: false, carried: Option.none() },
-      attribution: { target: request.target, fulfilled: false }
+      attribution: { target: request.target, fulfilled: false },
+      // Chromium emits no request event or browser wall time for dedicated-worker script redirect hops
+      wallTime: Date.now()
     })
     // A worker's script is fetched with GET, which every redirect keeps
     sent(state, request.target, request, { method: "GET", url: request.url, headers, clock: undefined })
@@ -548,7 +553,8 @@ export const register = (handlers: Kit.Handlers<Event>) => {
           url: params.request.url,
           headers: params.request.headers,
           body: sentBody(state, target, params.request),
-          attribution: pending?.attribution ?? { target, fulfilled: false }
+          attribution: pending?.attribution ?? { target, fulfilled: false },
+          wallTime: Kit.wallTime(params.wallTime * 1000)
         })
       } else {
         // A CORS preflight names no frame, only the request it precedes, whose frame or worker it takes: on this
@@ -583,6 +589,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
           requestId: params.requestId,
           redirects: 0,
           hop: state.ids.hop(id, 0),
+          wallTime: Kit.wallTime(params.wallTime * 1000),
           url: params.request.url,
           frame,
           navigation,
@@ -785,12 +792,14 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       // frame of the page's process, so its frame is unknown and the request names only its page
       const frame = target.frame
       const id = created.request
+      const wallTime = Kit.wallTime(params.wallTime * 1000)
       const request: RequestEntry = {
         id,
         target,
         requestId: params.requestId,
         redirects: 0,
         hop: state.ids.hop(id, 0),
+        wallTime,
         url,
         frame,
         navigation: undefined,
@@ -825,6 +834,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
           resourceType: "webSocket",
           initiator,
           cause: Option.none(),
+          wallTime,
           at: Adapter.now()
         }),
         page: initiator._tag === "Unattributed" ? target.page?.id : undefined

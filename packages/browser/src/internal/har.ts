@@ -14,9 +14,12 @@
  *   (`Events.observe`), so entries, loads and frames are in the order they were published, and an event published
  *   before stopping or an export, such as a navigation's before `goto` returns, is in the HAR. Nothing published
  *   after stopping is. Reading a hop's bodies is left to a fiber, which stopping starts for every hop not yet taken.
- * - **Timings** come from the library's clock, so they mean the same on every backend: `send` is 0, `wait`
- *   runs from the request to its response, and `receive` from the response to the hop's end. The phases no
- *   backend reports alike (`blocked`, `dns`, `connect`, `ssl`) are -1.
+ * - **Times.** An entry's `startedDateTime`, and a page's when it starts with a request, is when the browser started
+ *   the hop, by the browser's wall clock (`NetworkRequest`'s `wallTime`), so a busy host doesn't date it late; a
+ *   page that starts with a load uses wall time anchored as the recording starts (`Recordings.wallTime`). Timings
+ *   come from the library's clock, so they mean the same on every backend: `send` is 0, `wait` runs from the request
+ *   to its response, and `receive` from the response to the hop's end. The phases no backend reports alike
+ *   (`blocked`, `dns`, `connect`, `ssl`) are -1.
  * - **Redaction.** Cookie values, a nameless cookie's whole pair among them, `Authorization` and
  *   `Proxy-Authorization`, and a URL's credentials are `REDACTED` unless the export includes their class; a
  *   request's body is left out unless it includes `requestBodies`.
@@ -736,7 +739,7 @@ export const entryOf = (
   }
   const entry: HarLog.Entry = {
     ...Option.match(pageOf(recorded), { onNone: () => ({}), onSome: (page) => ({ pageref: page }) }),
-    startedDateTime: Recordings.wallTime(clock, request.at),
+    startedDateTime: new Date(request.wallTime).toISOString(),
     time,
     request: {
       method,
@@ -823,24 +826,30 @@ export const logOf = (
     return entry
   })
   // Each page starts at its navigable's first load or first request, whichever came first
-  const started = new Map<Target.NavigableId, MonotonicInstant.MonotonicInstant>()
-  const see = (id: Target.NavigableId, at: MonotonicInstant.MonotonicInstant) => {
+  const started = new Map<
+    Target.NavigableId,
+    { readonly at: MonotonicInstant.MonotonicInstant; readonly wallTime: number | undefined }
+  >()
+  const see = (id: Target.NavigableId, at: MonotonicInstant.MonotonicInstant, wallTime?: number) => {
     const first = started.get(id)
-    if (first === undefined || at < first) started.set(id, at)
+    if (
+      first === undefined || at < first.at ||
+      (at === first.at && first.wallTime === undefined && wallTime !== undefined)
+    ) started.set(id, { at, wallTime })
   }
   for (const load of loads) see(load.navigable, load.at)
   for (const recorded of entries) {
     const page = pageOf(recorded)
-    if (Option.isSome(page)) see(page.value, recorded.request.at)
+    if (Option.isSome(page)) see(page.value, recorded.request.at, recorded.request.wallTime)
   }
-  const pages = [...started].sort(([, a], [, b]) => a - b)
+  const pages = [...started].sort(([, a], [, b]) => a.at - b.at)
   const log: HarLog.Log = {
     log: {
       version: "1.2",
       creator: { name: "Strider", version: Version.version },
       browser,
-      pages: writing.detail === "minimal" ? [] : pages.map(([id, at]) => ({
-        startedDateTime: Recordings.wallTime(clock, at),
+      pages: writing.detail === "minimal" ? [] : pages.map(([id, { at, wallTime }]) => ({
+        startedDateTime: wallTime !== undefined ? new Date(wallTime).toISOString() : Recordings.wallTime(clock, at),
         id,
         title: id,
         pageTimings: {}

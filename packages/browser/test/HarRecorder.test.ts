@@ -38,6 +38,7 @@ describe("A HAR recording", () => {
         headerFields: [],
         cause: Option.none(),
         initiator: { _tag: "Document", navigable: page, navigation: Option.none() },
+        wallTime: 0,
         at: 0 as NetworkRequest.NetworkRequest["at"]
       })
     )
