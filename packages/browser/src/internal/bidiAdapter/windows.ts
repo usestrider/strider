@@ -7,6 +7,7 @@
  */
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Semaphore from "effect/Semaphore"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import type { State } from "./state.ts"
 
@@ -75,12 +76,26 @@ export interface Windows {
   readonly blanks: Set<string>
   /** Idle windows, by their blank tab, oldest first. */
   readonly idle: Array<string>
-  /** Each page alone in a window Strider opened, by BiDi context, with the window's blank tab once it has one. */
+  /**
+   * Each page alone in a window Strider opened, by BiDi context, with the window's blank tab once it has one; and each
+   * other page given a blank tab as the browser's last tab, as a launched browser's first tab, with that tab.
+   */
   readonly pages: Map<string, string | undefined>
   /** The pages whose close is adding their window's blank tab, which a refused close takes away again. */
   readonly added: Set<string>
+  /**
+   * Of those, the pages in a window Strider didn't open, given a blank tab as the browser's last tab: a refused close
+   * forgets them, since their window isn't Strider's.
+   */
+  readonly last: Set<string>
   /** Each blank tab creation not yet answered, done once it is. */
   readonly creating: Set<Deferred.Deferred<void>>
+  /**
+   * Held while a close decides whether its page needs a blank tab and adds it, one close at a time: for a page alone
+   * in a window Strider opened, the blank tab's creation and its entry in `pages`; for any other page, the count of
+   * the browser's tabs too. It isn't held for the close itself.
+   */
+  readonly lock: Semaphore.Semaphore
   /** Set as Strider disconnects from a browser it didn't launch: no blank tab is created or reused after. */
   ending: boolean
 }
@@ -97,7 +112,9 @@ export const of = (state: State): Windows => {
       idle: [],
       pages: new Map(),
       added: new Set(),
+      last: new Set(),
       creating: new Set(),
+      lock: Semaphore.makeUnsafe(1),
       ending: false
     }
     all.set(state, windows)
@@ -107,6 +124,12 @@ export const of = (state: State): Windows => {
 
 /** Whether a context is one of the adapter's blank tabs, which the model never holds. */
 export const hidden = (state: State, context: string): boolean => all.get(state)?.blanks.has(context) ?? false
+
+/** Whether a page is alone in a window Strider opened that has no blank tab yet, which the page's close adds. */
+export const owes = (state: State, page: string): boolean => {
+  const { pages } = of(state)
+  return pages.has(page) && pages.get(page) === undefined
+}
 
 /** Whether a new context could be a blank tab still being created: top-level, blank, unopened, in the default context. */
 const mayBeBlank = (state: State, info: BrowsingContext.Info): boolean =>
@@ -147,6 +170,21 @@ export const unpark = (state: State, context: string) => {
   else windows.parked.some((parked) => remove(parked.info.children, context))
 }
 
+/**
+ * Forgets a page that ended, by whichever path ended it first: its own end event, or the removal of its user context,
+ * which Firefox answers before the end event of a page that takes its window with it. A window kept by its blank tab
+ * is idle; the browser keeps at most `maxIdle`, and the blank tabs of the windows beyond them are returned to close.
+ */
+export const pageEnded = (state: State, page: string): ReadonlyArray<string> => {
+  const windows = of(state)
+  if (!windows.pages.has(page)) return []
+  const blank = windows.pages.get(page)
+  windows.pages.delete(page)
+  windows.added.delete(page)
+  windows.last.delete(page)
+  return blank !== undefined && windows.blanks.has(blank) ? idle(state, blank) : []
+}
+
 /** Closes a blank tab, and with it its window, when nothing else is in it. A failure leaves it for the browser's end. */
 export const close = (state: State, blank: string) =>
   Effect.ignore(state.send(BrowsingContext.close({ context: blank as BrowsingContext.BrowsingContext })))
@@ -154,7 +192,8 @@ export const close = (state: State, blank: string) =>
 /**
  * Closes every blank tab the adapter made, as Strider disconnects from a browser it didn't launch: idle windows close,
  * and a window whose page is open or closing keeps only that page. Blank tab creations in flight are waited for first,
- * so the tabs they make close too, and none is created or reused after.
+ * so the tabs they make close too, and none is created or reused after. A blank tab that is the browser's last, as
+ * one added when its last page closed, stays: Firefox keeps its last tab, answering the close with success.
  */
 export const closeAll = (state: State) =>
   Effect.suspend(() => {
@@ -195,12 +234,14 @@ export const take = (state: State): string | undefined => {
 
 /**
  * The blank tab a page's close added, when a beforeunload prompt refused the close: the page stays, alone in its
- * window again once the tab closes. A reused window's blank tab, there before the close, stays.
+ * window again once the tab closes. A reused window's blank tab, there before the close, stays. A page given the tab
+ * as the browser's last is forgotten, its window not being Strider's.
  */
 export const refused = (state: State, page: string): string | undefined => {
   const windows = of(state)
   if (!windows.added.delete(page)) return undefined
   const blank = windows.pages.get(page)
-  windows.pages.set(page, undefined)
+  if (windows.last.delete(page)) windows.pages.delete(page)
+  else windows.pages.set(page, undefined)
   return blank !== undefined && windows.blanks.has(blank) ? blank : undefined
 }

@@ -37,6 +37,8 @@ const program = Effect.scoped(Effect.gen(function*() {
 A launch runs the executable you name; Strider never finds or installs a browser.
 [`strider browsers`](https://usestrider.dev/docs/installation#a-browser) lists the browsers on your machine.
 
+Linux and macOS are [supported](https://usestrider.dev/docs/installation#supported-platforms), and Windows is untested.
+
 ## Why Strider
 
 ### Browser workflows that compose

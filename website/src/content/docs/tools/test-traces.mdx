@@ -54,6 +54,18 @@ const trace: VitestBrowser.TraceOptions = {
 }
 ```
 
+The network leaves out the bodies of the scripts a page loads, as `Trace.record` does. `includeScriptBodies` keeps
+them:
+
+```ts
+import { VitestBrowser } from "@usestrider/vitest"
+
+const trace: VitestBrowser.TraceOptions = {
+  directory: ".data/test-traces",
+  includeScriptBodies: true
+}
+```
+
 A failed effect, thrown assertion, defect, or interruption exports one ZIP per context and attaches it as a
 Vitest artifact before the binding returns. Archives go under `directory/context-N/`, using
 [`traceFileName`](/docs/tools/testing#attaching-files) for the basename. The directory is created when needed;

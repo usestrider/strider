@@ -3,10 +3,14 @@
  * the one `getByRole` matches, with each frame's tree stitched in under its iframe.
  *
  * - **Refs.** The engine gives every element node a ref, which names that node for as long as its document lives.
- *   A frame's refs are prefixed with the frame's place in the snapshot (`f1e3`). `ref(id)` is a locator pinned to
+ *   A frame's refs are prefixed with a number the page gives its document and the engine's table (`f1e3`), the first
+ *   time a snapshot reaches them, and never gives again, so a frame keeps its refs while its document and table live,
+ *   and a navigated frame's old refs, or a rebuilt table's, name nothing. A snapshot of a locator inside a frame
+ *   prefixes its refs the same way. `ref(id)` is a locator pinned to
  *   the node, through the iframes on its way; it never rebinds, and fails with `StaleRef` once the node, its
  *   document or the engine's table is gone.
- * - **The tree** is narrowed by `depth` in the engine, and by `interactiveOnly` here, once the frames are in.
+ * - **The tree** is narrowed by `depth` in the engine, and by `interactiveOnly` here, once the frames are in;
+ *   with `frames: false` no frame is read, and each iframe stays a node with no children.
  * - **`text`** is the tree as indented YAML (`Engine.renderText`).
  */
 import * as Context from "effect/Context"
@@ -78,6 +82,7 @@ export const take = (
   Effect.gen(function*() {
     const interactivity = (options?.sources ?? "aria+interactivity") === "aria+interactivity"
     const depth = options?.depth ?? null
+    const frames = options?.frames ?? true
     const provenance = yield* NameProvenance
     const answer = yield* Runtime.sendRouted(
       owner.runtime,
@@ -94,7 +99,21 @@ export const take = (
       : steps.findLastIndex((step) => step._tag === "Frame" || step._tag === "AnyFrame")
     const prefix = steps === null ? [] : steps.slice(0, boundary + 1)
     const table: Table = new Map()
-    let frames = 0
+    const frameRefs = owner.page.frameRefs
+    // A number outlives no document: the model drops a document once it ends
+    for (const [key, { document }] of frameRefs.numbers) {
+      if (Option.isNone(owner.runtime.model.document(document))) frameRefs.numbers.delete(key)
+    }
+    /** The prefix of a frame document's refs: its page's number for the document and its engine table. */
+    const frameName = (document: Target.DocumentId, generation: number): string => {
+      const key = `${document} ${generation}`
+      let entry = frameRefs.numbers.get(key)
+      if (entry === undefined) {
+        entry = { document, number: ++frameRefs.last }
+        frameRefs.numbers.set(key, entry)
+      }
+      return `f${entry.number}`
+    }
     /** A document's tree with its refs named and their steps kept, and its frames' trees stitched in. */
     const stitch = (
       node: Engine.SnapNode,
@@ -114,7 +133,7 @@ export const take = (
         }]
         if (ref !== null) table.set(ref, own)
         let children: ReadonlyArray<Engine.SnapNode>
-        if (node.frame && node.ref !== null && (depth === null || level < depth)) {
+        if (frames && node.frame && node.ref !== null && (depth === null || level < depth)) {
           children = yield* frameTree(own, level)
         } else {
           children = yield* Effect.forEach(
@@ -145,15 +164,20 @@ export const take = (
         depth: depth === null ? null : depth - level
       }, id).pipe(Effect.orElseSucceed(() => Option.none<Engine.Response>()))
       if (Option.isNone(inner) || inner.value._tag !== "Snapshot") return []
-      const name = `f${++frames}`
       const root = inner.value.root
       const generation = inner.value.generation
+      const name = frameName(document.value, generation)
       return yield* Effect.forEach(
         root.children,
         (child) => stitch(child, document.value, generation, [...iframe, { _tag: "Frame" }], name, level + 1)
       )
     })
-    const stitched = yield* stitch(response.root, answer.routed.document, response.generation, prefix, "", 0)
+    // A locator inside a frame is snapshotted in the frame's document, whose refs carry its prefix as in the page's
+    const top = yield* owner.runtime.model.documentOf(owner.page.id)
+    const rootName = Option.isSome(top) && top.value !== answer.routed.document
+      ? frameName(answer.routed.document, response.generation)
+      : ""
+    const stitched = yield* stitch(response.root, answer.routed.document, response.generation, prefix, rootName, 0)
     const root = options?.interactiveOnly === true ? prune(stitched) ?? { ...stitched, children: [] } : stitched
     return {
       _tag: "Taken",

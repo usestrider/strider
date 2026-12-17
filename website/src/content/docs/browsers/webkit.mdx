@@ -50,6 +50,10 @@ const WebKitLive = WebKit.layerConfig({
 
 `SocketConnector` is provisional; Effect's own will replace it.
 
+Strider manages each process's profile directory, so a `--profile-dir` in `args` fails with
+[`InvalidInput`](/docs/errors#three-kinds-of-failure) before MiniBrowser starts. `userDataDir` names the default
+context's instead.
+
 On a server or in CI, run the program under a virtual display:
 
 ```sh
@@ -65,8 +69,10 @@ A wrapper must exec MiniBrowser rather than only fork it. Other operating system
 refuse launch with `ConnectionFailed`. A procfs read failure stops ownership attempts and closes any rejected
 connection, then waits for a child exit event within the remaining launch deadline. If no exit is observed,
 refusal retains the original access error. A child exit observed during startup reports `ProcessExited`, with
-an exit code when available and stderr collected within that same deadline. If an exited wrapper leaves descendants holding stderr open, reporting `ProcessExited` can consume the remaining launch budget. An ordinary readiness timeout uses
-the `handshake` stage; explicit ownership and access refusals use `refused`. Both errors explain the applicable
+an exit code when available and stderr collected within that same deadline; its message ends with stderr's last 20
+lines. If an exited wrapper leaves descendants holding stderr open, reporting `ProcessExited` can consume the remaining launch budget. A process still starting at the
+[deadline](/docs/deadlines) fails with `Deadline.Timeout`, which lists the startup stages it reached; explicit ownership and access refusals use
+`ConnectionFailed`'s `refused` stage. `ProcessExited` and `ConnectionFailed` explain the applicable
 launch requirements and the attach alternative; use [`WebKit.layerAttach`](#attaching) with an externally managed
 inspector HTTP endpoint instead.
 
@@ -222,8 +228,9 @@ be emulated.
 **Cookies.** [`context.cookies`](/docs/pages/contexts#cookies-and-storage) lists only the cookies its open pages are
 sent, and a host's cookie is set as its domain's.
 
-**Requests.** No `Cookie` header, in request events or
-[`headersSent`](/docs/events/network#sent-headers). Request bodies come as text. A request's
+**Requests.** No `Cookie` header in request events, nor in
+[`headersSent`](/docs/events/network#sent-headers) except for a request a route continued that finishes; a routed
+request that redirects or fails leaves it out too. Request bodies come as text. A request's
 [`cause`](/docs/events/request-origins#the-cause) is never `Preflight`, and a `Parser` cause has no column,
 since WebKit reports neither; a `Script` cause's stack starts with the native function the script called, such as
 `fetch`. The capability `requests.cause` is `partial` here.
@@ -257,7 +264,12 @@ capability `console.method` is `partial` here.
 [`frame`](/docs/events/console#where-a-message-came-from) is always `none`, from the main frame or an iframe alike.
 The capability `console.frame` is `unsupported` here.
 
-**No downloads, file choosers, PDFs, or screencasts.** [`setInputFiles`](/docs/pages/actions#files) works. Screenshots are PNG, JPEG, or WebP: WebKit captures PNG, and re-encodes it in the page for the others.
+**File choosers only when launched.** Launched, the browser cancels each chooser as it opens, so the input gets a
+`cancel` event before any decision, and the files a handler chooses arrive after it. A chooser opened by an input inside
+a closed shadow root, other than by a script's `click` or `showPicker`, is reported without its input, and files for it
+are refused. Attached, no chooser is reported.
+
+**No downloads, PDFs, or screencasts.** [`setInputFiles`](/docs/pages/actions#files) works. Screenshots are PNG, JPEG, or WebP: WebKit captures PNG, and re-encodes it in the page for the others.
 
 ## The raw protocol
 

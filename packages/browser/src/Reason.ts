@@ -145,7 +145,8 @@ export class Unsupported extends Schema.Error<Unsupported>("@usestrider/browser/
  * **Details**
  *
  * `method` is the protocol command, such as `Input.dispatchMouseEvent`. A failure the browser reported carries
- * its `ProtocolError` as `cause`, with the browser's own code and message.
+ * its `ProtocolError` as `cause`, with the browser's own code and message. `file` is the path of a finished file
+ * the failure left somewhere other than where it was asked for, such as a video that couldn't be moved to its `path`.
  *
  * **Example** (Logging the browser's own message)
  *
@@ -179,10 +180,12 @@ export class BackendFailure extends Schema.Error<BackendFailure>("@usestrider/br
   kind: Schema.Literals(["Rejected", "IncompatibleResponse"]),
   method: Schema.String,
   hint: Schema.String,
+  file: Schema.optional(Schema.String),
   cause: Schema.optional(Schema.Defect())
 }) {
   override get message(): string {
-    return `${this.method}: ${this.kind} (${this.hint})`
+    const left = this.file === undefined ? "" : `; the file stays at ${this.file}`
+    return `${this.method}: ${this.kind} (${this.hint}${left})`
   }
 }
 
@@ -193,6 +196,14 @@ export class BackendFailure extends Schema.Error<BackendFailure>("@usestrider/br
  *
  * `exception` is the thrown error's name, message and stack. A thrown value that isn't an object, such as
  * `throw "missing"` or `Promise.reject(7)`, reads as an `Error` whose message is the value, with no stack.
+ *
+ * An Error's `stack` is written as Chromium writes `error.stack` on every browser: `Error: boom`, then one line a
+ * frame, innermost first, such as `    at inner (<anonymous>:4:28)`, where `<anonymous>` is evaluated code that names
+ * no source URL (Firefox gives the page's address there): a function with a `//# sourceURL=` comment of its own has
+ * that URL, and a script of the page's has its own. On Chromium it is the browser's own text, and on Firefox it is
+ * built from the same frames, with the same lines and columns. Stock WebKit gives the evaluated function's frames no
+ * position, so they read as names alone (`    at inner`, or `    at <anonymous>` for an unnamed function); a frame of
+ * the page's own script has WebKit's line and column, and its URL without the query.
  *
  * **Gotchas**
  *

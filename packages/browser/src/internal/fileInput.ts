@@ -80,6 +80,27 @@ const refuseFolders = Effect.fnUntraced(function*(
   }
 })
 
+/**
+ * Refuses a launched browser's local path with no file, through the captured `FileSystem`, before the browser is
+ * asked: browsers differ on one, Chromium and stock WebKit putting it on the input and Firefox refusing it. Without
+ * a `FileSystem` the browser decides.
+ */
+const refuseMissing = Effect.fnUntraced(function*(
+  runtime: Runtime.Runtime,
+  sources: ReadonlyArray<Source>,
+  files: ReadonlyArray<string>
+) {
+  if (Option.isNone(runtime.fileSystem)) return
+  for (let index = 0; index < files.length; index++) {
+    if (sources[index]!._tag !== "Local") continue
+    const path = files[index]!
+    const exists = yield* runtime.fileSystem.value.exists(path).pipe(Effect.orElseSucceed(() => false))
+    if (!exists) {
+      return yield* Effect.fail(new Locator.FileUnreadable({ path, hint: "No file is at that path on this machine" }))
+    }
+  }
+})
+
 /** Select native paths for launched browsers and caller-side transfer for attached browsers. */
 export const prepare = Effect.fnUntraced(
   function*(runtime: Runtime.Runtime, files: ReadonlyArray<FileInput.FileInput>) {
@@ -115,6 +136,7 @@ export const prepare = Effect.fnUntraced(
         (from) => from._tag === "Remote" ? Effect.succeed(from.path) : resolve(from.path)
       )
       yield* refuseFolders(runtime, paths, files)
+      yield* refuseMissing(runtime, paths, files)
       return { _tag: "Paths", files } as const
     }
     const made = yield* Effect.forEach(
