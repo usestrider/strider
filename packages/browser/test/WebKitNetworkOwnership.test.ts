@@ -60,6 +60,7 @@ const fixture = Effect.fnUntraced(function*() {
     frames: new Map([[State.frameKey(target, "frame"), frame]]),
     navigables: new Map([[frame.id, frame]]),
     requests: new Map(),
+    webSocketUrls: new Map(),
     hops: new Map(),
     workers: new Map(),
     targets: new Map([[session, target]]),

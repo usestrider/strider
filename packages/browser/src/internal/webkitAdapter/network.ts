@@ -192,6 +192,23 @@ const serviceWorkerScript = (headers: Network.Headers | undefined) =>
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
+/** Ends a WebSocket's handshake that got no response as failed; one that got its response has ended already. */
+const handshakeFailed = (state: State, session: ProtocolClient.Session, requestId: string, error: string) => {
+  const key = requestKey(session, requestId)
+  const request = state.requests.get(key)
+  if (request?.resourceType !== "webSocket" || Deferred.isDoneUnsafe(request.finished)) return
+  state.buffer.emit({
+    _tag: "RequestFailed",
+    hop: request.hop,
+    error,
+    ...Sizes.noHeaders,
+    canceled: false,
+    at: Adapter.now()
+  })
+  Deferred.doneUnsafe(request.finished, Effect.fail(error))
+  state.retire(key)
+}
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Network.requestWillBeSent, (params, { state, session, target }) => {
@@ -486,13 +503,105 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Network.webSocketCreated, (params, { state, page, session }) => {
       const id = state.ids.connection()
       state.connections.set(requestKey(session, params.requestId), id)
+      // Its handshake's request event names no URL
+      // and its connection names the hop its handshake will be, so each is matched to its own
+      const request = state.ids.request()
+      state.webSocketUrls.set(requestKey(session, params.requestId), { url: params.url, request })
       state.buffer.emit({
         _tag: "ConnectionOpened",
         connection: id,
         kind: "webSocket",
         url: Urls.reported(params.url),
+        handshake: state.ids.hop(request, 0),
         navigable: Option.fromUndefinedOr(page?.id)
       })
+    })
+    .on(Network.webSocketWillSendHandshakeRequest, (params, { state, page, session, worker }) => {
+      const key = requestKey(session, params.requestId)
+      const created = state.webSocketUrls.get(key)
+      if (created === undefined || state.requests.has(key)) return
+      const { url } = created
+      state.webSocketUrls.delete(key)
+      // The handshake's events name no frame, and a page's socket could be any of its frames, so the request names
+      // only its page
+      const id = created.request
+      const request: RequestEntry = {
+        id,
+        session,
+        requestId: params.requestId,
+        loaderId: undefined,
+        redirects: 0,
+        network: false,
+        hop: state.ids.hop(id, 0),
+        responded: undefined,
+        url,
+        frame: undefined,
+        context: page?.context ?? worker?.target.page.context,
+        navigation: undefined,
+        worker,
+        finished: Deferred.makeUnsafe(),
+        fulfilled: false,
+        resourceType: "webSocket",
+        cause: Option.none(),
+        postData: [undefined],
+        method: "GET",
+        requestHeaders: params.request.headers,
+        responseHeaders: undefined,
+        kept: undefined
+      }
+      state.requests.set(key, request)
+      state.hops.set(request.hop, request)
+      const fields = HeaderFields.fieldsOfJoined(params.request.headers)
+      state.buffer.emit({
+        _tag: "RequestSent",
+        request: new NetworkRequest.NetworkRequest({
+          hop: request.hop,
+          method: "GET",
+          url: Urls.reportedSent(url),
+          ...HeaderFields.of(fields),
+          resourceType: "webSocket",
+          initiator: worker?.realm !== undefined
+            ? { _tag: "Worker", realm: worker.realm.id, navigable: Option.none() }
+            : { _tag: "Unattributed" },
+          cause: request.cause,
+          at: Adapter.now()
+        }),
+        page: worker === undefined ? page?.id : undefined
+      })
+      state.buffer.emit({
+        _tag: "HopHeaders",
+        hop: request.hop,
+        phase: "request",
+        fields
+      })
+    })
+    .on(Network.webSocketHandshakeResponseReceived, (params, { state, session }) => {
+      const key = requestKey(session, params.requestId)
+      const request = state.requests.get(key)
+      if (request === undefined || request.resourceType !== "webSocket" || Deferred.isDoneUnsafe(request.finished)) {
+        return
+      }
+      const { response } = params
+      request.responded = request.hop
+      state.buffer.emit({
+        _tag: "ResponseReceived",
+        response: new NetworkResponse.NetworkResponse({
+          hop: request.hop,
+          url: Urls.reportedSent(request.url),
+          status: Math.min(599, Math.max(100, response.status || 101)) as NetworkResponse.StatusCode,
+          statusText: response.statusText,
+          httpVersion: Option.none(),
+          serverAddress: Option.none(),
+          securityDetails: Option.none(),
+          ...HeaderFields.of(HeaderFields.fieldsOfJoined(response.headers)),
+          servedBy: "network",
+          at: Adapter.now()
+        })
+      })
+      // The handshake ends with its response: the socket's messages are the connection's
+      state.buffer.emit({ _tag: "RequestFinished", hop: request.hop, ...Sizes.unknown, at: Adapter.now() })
+      Deferred.doneUnsafe(request.finished, Effect.void)
+      state.retire(key)
     })
     .on(
       Network.webSocketFrameSent,
@@ -503,11 +612,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       (params, { state, session }) => webSocketFrame(state, session, params.requestId, "received", params.response)
     )
     .on(Network.webSocketFrameError, (params, { state, session }) => {
+      handshakeFailed(state, session, params.requestId, params.errorMessage)
+      state.webSocketUrls.delete(requestKey(session, params.requestId))
       const id = state.connections.get(requestKey(session, params.requestId))
       if (id !== undefined) state.buffer.emit({ _tag: "ConnectionFailed", connection: id, error: params.errorMessage })
     })
     .on(Network.webSocketClosed, (params, { state, session }) => {
       const key = requestKey(session, params.requestId)
+      handshakeFailed(state, session, params.requestId, "WebSocket closed before its handshake's response")
+      state.webSocketUrls.delete(key)
       const id = state.connections.get(key)
       if (id === undefined) return
       state.connections.delete(key)

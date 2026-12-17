@@ -286,6 +286,10 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
       if (request.target === target) attempted?.delete(request.requestId)
     }
   }
+  // Its sockets' handshakes can no longer be sent
+  for (const [key, pending] of state.webSocketUrls) {
+    if (pending.target === target || requestScope(pending.target) === target) state.webSocketUrls.delete(key)
+  }
   state.targets.delete(session)
   if (state.targetsById.get(target.targetId) === target) state.targetsById.delete(target.targetId)
   state.workerContexts.delete(target)
