@@ -496,8 +496,9 @@ const exceptionParts = (
   const name = ownName !== undefined && !shortened(ownName) ? ownName : undefined
   const ownMessageProperty = own("message")
   const ownMessage = ownMessageProperty?.value
+  const hint = stackHint(description, own("stack"))
   const message = ownMessageProperty !== undefined && ownMessageProperty.type === "string" && ownMessage !== undefined
-    ? messageAt(description, ownMessage, name)
+    ? messageAt(description, ownMessage, name, hint)
     : undefined
   if (message !== undefined) {
     return {
@@ -506,10 +507,9 @@ const exceptionParts = (
       stack: description.startsWith(frameLine, message.end) ? Option.some(description) : Option.none()
     }
   }
-  // The frames start at the first `    at ` line
-  const frames = description.indexOf(frameLine)
-  const head = frames < 0 ? description : description.slice(0, frames)
-  const stack = frames >= 0 ? Option.some(description) : Option.none()
+  const frames = stackStart(description, hint)
+  const head = description.slice(0, frames)
+  const stack = frames < description.length ? Option.some(description) : Option.none()
   // An empty or non-string own message isn't in the description, so `head` is the bare name and must not split on `: `
   if (ownMessage !== undefined && !shortened(ownMessage)) {
     return { name: name ?? head, message: ownMessage, stack }
@@ -531,6 +531,82 @@ const frameLine = "\n    at "
 /** Whether V8 shortened a preview's string, which it does past 100 characters: its first 50, `…`, and its last 49. */
 const shortened = (value: string): boolean => value.length === 100 && value[50] === "…"
 
+type StackHint =
+  | { readonly _tag: "Exact"; readonly index: number }
+  | { readonly _tag: "Prefix"; readonly prefix: string; readonly maxIndex: number }
+  | { readonly _tag: "Unknown" }
+
+/**
+ * What an Error preview's own `stack` property tells us about where V8 appended stack frames to `description`: V8
+ * appends `e.stack.slice(e.stack.indexOf("\n    at "))` when `e.stack` is a string containing `"\n    at "`, and
+ * appends nothing otherwise.
+ */
+const stackHint = (
+  description: string,
+  ownStackProperty: Runtime.PropertyPreview | undefined
+): StackHint => {
+  if (ownStackProperty === undefined) return { _tag: "Unknown" }
+  if (ownStackProperty.type !== "string") return { _tag: "Exact", index: description.length }
+  const ownStack = ownStackProperty.value!
+  if (!shortened(ownStack)) {
+    const at = ownStack.indexOf(frameLine)
+    if (at < 0) return { _tag: "Exact", index: description.length }
+    const tail = ownStack.slice(at)
+    return description.endsWith(tail)
+      ? { _tag: "Exact", index: description.length - tail.length }
+      : { _tag: "Unknown" }
+  }
+  const stackPrefix = ownStack.slice(0, 50)
+  const stackSuffix = ownStack.slice(51)
+  if (!description.endsWith(stackSuffix)) {
+    const suffixAt = stackSuffix.indexOf(frameLine)
+    if (suffixAt < 0) return { _tag: "Exact", index: description.length }
+    const tail = stackSuffix.slice(suffixAt)
+    return description.endsWith(tail)
+      ? { _tag: "Exact", index: description.length - tail.length }
+      : { _tag: "Unknown" }
+  }
+  const at = stackPrefix.indexOf(frameLine)
+  if (at >= 0) {
+    return { _tag: "Prefix", prefix: stackPrefix.slice(at), maxIndex: description.length - (100 - at) }
+  }
+  return { _tag: "Unknown" }
+}
+
+/**
+ * Where V8's appended stack frames start in `description` when `message` wasn't matched from the preview (`0` to
+ * `description.length`, where `description.length` means no frames were appended).
+ */
+const stackStart = (description: string, hint: StackHint): number => {
+  if (hint._tag === "Exact") return hint.index
+  const firstFrame = description.indexOf(frameLine)
+  if (firstFrame < 0) return description.length
+  const boundary = hint._tag === "Prefix" ? hint.prefix : frameLine
+  const maxStart = hint._tag === "Prefix" ? hint.maxIndex : description.length
+  // V8 builds an Error's description as `name: message` plus `stack` from its first `\n    at `; when `message`
+  // itself contains `\n    at `, the tail from that line repeats verbatim right after the message.
+  for (
+    let end = description.indexOf(boundary, firstFrame + frameLine.length);
+    end >= 0 && end <= maxStart;
+    end = description.indexOf(boundary, end + 1)
+  ) {
+    const tail = description.slice(firstFrame, end)
+    const after = end + tail.length
+    if (
+      description.startsWith(tail, end) &&
+      (after === description.length || description.startsWith(frameLine, after)) &&
+      !description.startsWith(tail, after)
+    ) {
+      return end
+    }
+  }
+  if (hint._tag === "Prefix") {
+    const at = description.indexOf(hint.prefix)
+    if (at >= 0 && at <= maxStart) return at
+  }
+  return firstFrame
+}
+
 /**
  * Where an Error's message is in its description, after `name: `, from the preview's message, whole or shortened: it
  * ends where the frames start, or at the end, so a message line that looks like a frame stays in it.
@@ -538,7 +614,8 @@ const shortened = (value: string): boolean => value.length === 100 && value[50] 
 const messageAt = (
   description: string,
   message: string,
-  name: string | undefined
+  name: string | undefined,
+  hint: StackHint
 ): { readonly start: number; readonly end: number } | undefined => {
   // An empty message leaves nothing to find; the description is then the bare name
   if (message === "") return undefined
@@ -547,34 +624,69 @@ const messageAt = (
     const start = found + 2
     if (suffix === undefined) {
       const end = start + prefix.length
+      if (hint._tag === "Exact") return end === hint.index ? { start, end } : undefined
+      if (hint._tag === "Prefix") {
+        return end <= hint.maxIndex && description.startsWith(hint.prefix, end) ? { start, end } : undefined
+      }
       return end === description.length || description.startsWith(frameLine, end) ? { start, end } : undefined
     }
+    if (hint._tag === "Exact") {
+      const end = hint.index
+      return end >= start + prefix.length + suffix.length && description.startsWith(suffix, end - suffix.length)
+        ? { start, end }
+        : undefined
+    }
+    const boundary = hint._tag === "Prefix" ? hint.prefix : frameLine
+    const maxEnd = hint._tag === "Prefix" ? hint.maxIndex : description.length
     const firstFrame = description.indexOf(frameLine, start)
     if (firstFrame >= 0) {
+      if (
+        hint._tag === "Prefix" &&
+        firstFrame >= start + prefix.length + suffix.length &&
+        firstFrame <= maxEnd &&
+        description.startsWith(suffix, firstFrame - suffix.length) &&
+        description.startsWith(hint.prefix, firstFrame)
+      ) {
+        return { start, end: firstFrame }
+      }
       // V8 builds an Error's description as `name: message` plus `stack` from its first `\n    at `; when `message`
       // itself contains `\n    at `, the tail from that line repeats verbatim right after the message.
-      for (
-        let at = description.lastIndexOf(suffix);
-        at >= start + prefix.length;
-        at = description.lastIndexOf(suffix, at - 1)
-      ) {
-        const end = at + suffix.length
-        if (end <= firstFrame) break
-        if (!description.startsWith(frameLine, end)) continue
-        const tail = description.slice(firstFrame, end)
-        const after = end + tail.length
-        if (
-          description.startsWith(tail, end) &&
-          (after === description.length || description.startsWith(frameLine, after))
+      const searchFrom = Math.min(maxEnd, description.length) - suffix.length
+      if (searchFrom >= start + prefix.length) {
+        for (
+          let at = description.lastIndexOf(suffix, searchFrom);
+          at >= start + prefix.length;
+          at = description.lastIndexOf(suffix, at - 1)
         ) {
-          return { start, end }
+          const end = at + suffix.length
+          if (end <= firstFrame) break
+          if (!description.startsWith(boundary, end)) continue
+          const tail = description.slice(firstFrame, end)
+          const after = end + tail.length
+          if (
+            description.startsWith(tail, end) &&
+            (after === description.length || description.startsWith(frameLine, after))
+          ) {
+            return { start, end }
+          }
         }
       }
     }
+    if (hint._tag === "Prefix") {
+      const maxAt = hint.maxIndex - suffix.length
+      for (
+        let at = description.indexOf(suffix, start + prefix.length);
+        at >= 0 && at <= maxAt;
+        at = description.indexOf(suffix, at + 1)
+      ) {
+        const end = at + suffix.length
+        if (description.startsWith(hint.prefix, end)) return { start, end }
+      }
+    }
     for (
-      let at = description.lastIndexOf(suffix);
-      at >= start + prefix.length;
-      at = description.lastIndexOf(suffix, at - 1)
+      let at = description.indexOf(suffix, start + prefix.length);
+      at >= 0;
+      at = description.indexOf(suffix, at + 1)
     ) {
       const end = at + suffix.length
       if (end === description.length || description.startsWith(frameLine, end)) return { start, end }

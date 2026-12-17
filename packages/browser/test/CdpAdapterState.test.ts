@@ -7373,3 +7373,149 @@ it.effect("keeps Runtime.exceptionThrown stack only for error objects when CDP s
       Option.some("Error: first\n    at fake\nlast\n    at fail (https://example.test/app.js:1:5)")
     )
   }).pipe(Effect.scoped))
+
+it.effect("separates Error message and stack boundaries across ownStack and repeated-tail shapes", () =>
+  Effect.gen(function*() {
+    const { facts, page, state, target } = yield* withPage()
+    Object.assign(target, { page })
+    const handlers = Evaluation.register(Kit.handlers<State.Event>())
+    const shorten = (value: string): string => value.length > 100 ? `${value.slice(0, 50)}…${value.slice(-49)}` : value
+    const emit = (
+      exceptionId: number,
+      description: string,
+      properties: ReadonlyArray<CdpRuntime.PropertyPreview> = [],
+      overflow = false
+    ) =>
+      handlers.apply("Runtime.exceptionThrown", {
+        timestamp: 0 as CdpRuntime.Timestamp,
+        exceptionDetails: {
+          exceptionId,
+          text: "Uncaught",
+          lineNumber: 0,
+          columnNumber: 0,
+          exception: {
+            type: "object",
+            subtype: "error",
+            className: "Error",
+            description,
+            preview: { type: "object", subtype: "error", description, overflow, properties }
+          }
+        }
+      }, { state, target, received: 0 })
+
+    const location = `https://example.test/${"scripts/".repeat(10)}app.js:1:2`
+    const loadMessage = `failed to load ${location}`
+    const loadDescription = `Error: ${loadMessage}\n    at ${location}`
+    const longFrameMessage = `${"a".repeat(60)}\n    at fake\n${"b".repeat(60)}`
+    const dupFrame = `\n    at ${location}`
+    const dupDescription = `Error: ${loadMessage}${dupFrame}${dupFrame}\n    at outer (a.js:1:1)`
+    const shortTailStack = `Error: ${"x".repeat(80)}\n    at real (a.js:1:1)`
+    const repeatedIdenticalFrames = `\n    at rec (https://example.test/app.js:1:1)`
+
+    // 1. Shortened own message ending in stack location, shortened ownStack with `at >= 0`
+    emit(1, loadDescription, [
+      { name: "message", type: "string", value: shorten(loadMessage) },
+      { name: "stack", type: "string", value: shorten(`Error\n    at ${location}`) }
+    ])
+    // 2. Same description, shortened ownStack with `at < 0` in prefix
+    emit(2, loadDescription, [
+      { name: "message", type: "string", value: shorten(loadMessage) },
+      { name: "stack", type: "string", value: shorten(`Error: ${"x".repeat(60)}\n    at ${location}`) }
+    ])
+    // 3. Same description, ownStack omitted (overflowed preview)
+    emit(3, loadDescription, [
+      { name: "message", type: "string", value: shorten(loadMessage) }
+    ], true)
+    // 4. Long message with `\n    at fake\n`, rewritten stack without frames
+    emit(4, `Error: ${longFrameMessage}`, [
+      { name: "message", type: "string", value: shorten(longFrameMessage) },
+      { name: "stack", type: "string", value: "Custom: trace" }
+    ])
+    // 5. Long message with `\n    at fake\n`, exact rewritten stack with frame
+    emit(5, `Error: ${longFrameMessage}\n    at real (a.js:1:1)`, [
+      { name: "message", type: "string", value: shorten(longFrameMessage) },
+      { name: "stack", type: "string", value: "Error\n    at real (a.js:1:1)" }
+    ])
+    // 6. Long message with `\n    at fake\n`, non-string primitive ownStack
+    emit(6, `Error: ${longFrameMessage}`, [
+      { name: "message", type: "string", value: shorten(longFrameMessage) },
+      { name: "stack", type: "number", value: "123" }
+    ])
+    // 7. Long message with `\n    at fake\n`, shortened ownStack with no frames
+    emit(7, `Error: ${longFrameMessage}`, [
+      { name: "message", type: "string", value: shorten(longFrameMessage) },
+      { name: "stack", type: "string", value: shorten(`Custom: ${"z".repeat(120)}`) }
+    ])
+    // 8. Rewritten stack with duplicated identical top frames matching message suffix
+    emit(8, dupDescription, [
+      { name: "message", type: "string", value: shorten(loadMessage) },
+      { name: "stack", type: "string", value: shorten(`Error${dupFrame}${dupFrame}\n    at outer (a.js:1:1)`) }
+    ])
+    // 9. Inherited multiline message, shortened ownStack (`Prefix` + repeated-tail)
+    emit(
+      9,
+      "E: first\n    at fake\nlast\n    at fake\nlast\n    at real (https://example.test/app.js:1:1)\n    at outer (https://example.test/app.js:2:1)",
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(
+            "E: first\n    at fake\nlast\n    at real (https://example.test/app.js:1:1)\n    at outer (https://example.test/app.js:2:1)"
+          )
+        }
+      ]
+    )
+    // 10. Long inherited multiline message, shortened ownStack with `at < 0`
+    const longInherited = `${"a".repeat(60)}\n    at fake\nlast`
+    emit(10, `E: ${longInherited}\n    at fake\nlast\n    at real (https://example.test/app.js:1:1)`, [
+      {
+        name: "stack",
+        type: "string",
+        value: shorten(`E: ${longInherited}\n    at real (https://example.test/app.js:1:1)`)
+      }
+    ])
+    // 11. Inherited multiline message, exact rewritten stack
+    emit(11, "E: first\n    at fake\nlast\n    at real (a.js:1:1)", [
+      { name: "stack", type: "string", value: "E\n    at real (a.js:1:1)" }
+    ])
+    // 12. Inherited multiline message, rewritten stack without frames
+    emit(12, "E: first\n    at fake\nlast", [
+      { name: "stack", type: "string", value: "Custom: trace" }
+    ])
+    // 13. DOMException / overflowed preview (no own message or stack) with repeated tail
+    emit(13, "AbortError: first\n    at fake\nlast\n    at fake\nlast\n    at real (a.js:1:1)", [], true)
+    // 14. Recursive stack with 3 identical top frames and inherited message (frames must not be absorbed)
+    emit(
+      14,
+      `E: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at outer (a.js:2:1)`,
+      [],
+      true
+    )
+    // 15. Shortened ownStack whose short frame tail lies inside stackSuffix (`!description.endsWith(stackSuffix)`)
+    emit(15, "E: first\n    at fake\nlast\n    at real (a.js:1:1)", [
+      { name: "stack", type: "string", value: shorten(shortTailStack) }
+    ])
+
+    yield* state.buffer.flush
+    const exceptions = facts
+      .filter((fact) => fact._tag === "UncaughtException")
+      .map((fact) => [fact.exception.name, fact.exception.message, Option.isSome(fact.exception.stack)] as const)
+
+    assert.deepStrictEqual(exceptions, [
+      ["Error", loadMessage, true],
+      ["Error", loadMessage, true],
+      ["Error", loadMessage, true],
+      ["Error", longFrameMessage, false],
+      ["Error", longFrameMessage, true],
+      ["Error", longFrameMessage, false],
+      ["Error", longFrameMessage, false],
+      ["Error", loadMessage, true],
+      ["E", "first\n    at fake\nlast", true],
+      ["E", longInherited, true],
+      ["E", "first\n    at fake\nlast", true],
+      ["E", "first\n    at fake\nlast", false],
+      ["AbortError", "first\n    at fake\nlast", true],
+      ["E", "boom", true],
+      ["E", "first\n    at fake\nlast", true]
+    ])
+  }).pipe(Effect.scoped))

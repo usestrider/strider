@@ -642,6 +642,8 @@ describe("Chromium adapter, CDP only", () => {
             const served = yield* site
             const longName = `A: B${"N".repeat(200)}`
             const repeatedSuffix = `${"a".repeat(60)}${"b".repeat(49)}\n    at fake\n${"b".repeat(49)}`
+            const longFrameMessage = `${"a".repeat(60)}\n    at fake\n${"b".repeat(60)}`
+            const longInheritedMessage = `${"a".repeat(60)}\n    at fake\nlast`
             const stackLocation = `https://example.test/${"scripts/".repeat(10)}app.js:1:2`
             const cases: ReadonlyArray<readonly [string, string, string, boolean]> = [
               [
@@ -653,9 +655,79 @@ describe("Chromium adapter, CDP only", () => {
                 true
               ],
               [
+                `const location = ${
+                  JSON.stringify(stackLocation)
+                }; const e = new Error("failed to load " + location); e.stack = "Error: " + "x".repeat(60) + "\\n    at " + location; throw e`,
+                "Error",
+                "failed to load " + stackLocation,
+                true
+              ],
+              [
+                `const location = ${
+                  JSON.stringify(stackLocation)
+                }; const e = new Error("failed to load " + location); delete e.stack; e.a = 1; e.b = 2; e.c = 3; e.d = 4; e.e = 5; e.stack = "Error\\n    at " + location; throw e`,
+                "Error",
+                "failed to load " + stackLocation,
+                true
+              ],
+              [
+                `const e = new Error("a".repeat(60) + "\\n    at fake\\n" + "b".repeat(60)); e.stack = "Custom: trace"; throw e`,
+                "Error",
+                longFrameMessage,
+                false
+              ],
+              [
+                `const e = new Error("a".repeat(60) + "\\n    at fake\\n" + "b".repeat(60)); e.stack = "Error\\n    at real (a.js:1:1)"; throw e`,
+                "Error",
+                longFrameMessage,
+                true
+              ],
+              [
                 `class E extends Error {}; E.prototype.message = "first\\n    at fake\\nlast"; throw new E()`,
                 "E",
                 "first\n    at fake\nlast",
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "a".repeat(60) + "\\n    at fake\\nlast"; throw new E()`,
+                "E",
+                longInheritedMessage,
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "first\\n    at fake\\nlast"; const e = new E(); e.stack = "E\\n    at real (a.js:1:1)"; throw e`,
+                "E",
+                "first\n    at fake\nlast",
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "first\\n    at fake\\nlast"; const e = new E(); e.stack = "Custom: trace"; throw e`,
+                "E",
+                "first\n    at fake\nlast",
+                false
+              ],
+              [
+                `throw new DOMException("first\\n    at fake\\nlast", "AbortError")`,
+                "AbortError",
+                "first\n    at fake\nlast",
+                false
+              ],
+              [
+                `const e = new DOMException("first\\n    at fake\\nlast", "AbortError"); Error.captureStackTrace(e); throw e`,
+                "AbortError",
+                "first\n    at fake\nlast",
+                true
+              ],
+              [
+                `const e = new Error("first\\n    at fake\\nlast"); const stack = e.stack; delete e.message; delete e.stack; e.a = 1; e.b = 2; e.c = 3; e.d = 4; e.e = 5; e.message = "first\\n    at fake\\nlast"; e.stack = stack; throw e`,
+                "Error",
+                "first\n    at fake\nlast",
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "boom"; const rec = (n) => n > 0 ? rec(n - 1) : (() => { throw new E() })(); rec(5)`,
+                "E",
+                "boom",
                 true
               ],
               [`const e = new Error(""); e.name = "a: b"; throw e`, "a: b", "", true],
