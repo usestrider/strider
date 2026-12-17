@@ -188,8 +188,9 @@ const LocatorTypeId = "~@usestrider/browser/Locator"
 /**
  * An HTML drag the page dispatches, run in the isolated world with the element and the
  * target: untrusted events sharing one `DataTransfer`, in the order HTML's drag-and-drop model fires them, with a
- * drop only where the `dragover` was canceled. Its points are the positions given, from each padding box, or the
- * centres; the target's events go to the element at its point when that is in the target. Returns what came of it:
+ * drop only where the `dragover` was canceled. Its points are the positions given, from each padding box (or for
+ * `display: contents`, from the top left of the bounds of what it renders), or the centres; the target's events go
+ * to the element at its point when that is in the target in the flat tree. Returns what came of it:
  * `"unsupported"`, before anything is dispatched, when the document has no native `DataTransfer` or `DragEvent`.
  */
 const syntheticDrag = (
@@ -200,16 +201,84 @@ const syntheticDrag = (
   keys: { readonly altKey: boolean; readonly ctrlKey: boolean; readonly metaKey: boolean; readonly shiftKey: boolean }
 ): "dropped" | "refused" | "canceled" | "unsupported" => {
   if (typeof DataTransfer !== "function" || typeof DragEvent !== "function") return "unsupported"
+  const boxOf = (element: Element, contents: boolean) => {
+    if (!contents) return element.getBoundingClientRect()
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
+    const visit = (current: Node) => {
+      const shadow = current instanceof Element ? current.shadowRoot : null
+      const assigned = current instanceof HTMLSlotElement ? current.assignedNodes({ flatten: true }) : []
+      const children = shadow !== null
+        ? Array.from(shadow.childNodes)
+        : assigned.length > 0
+        ? assigned
+        : Array.from(current.childNodes)
+      for (const child of children) {
+        if (child instanceof Element && getComputedStyle(child).display === "contents") visit(child)
+        else if (child instanceof Element) {
+          for (const rect of child.getClientRects()) {
+            if (rect.width > 0 && rect.height > 0) {
+              if (rect.left < left) left = rect.left
+              if (rect.top < top) top = rect.top
+              if (rect.right > right) right = rect.right
+              if (rect.bottom > bottom) bottom = rect.bottom
+            }
+          }
+        } else if (child instanceof Text) {
+          const range = element.ownerDocument.createRange()
+          range.selectNodeContents(child)
+          for (const rect of range.getClientRects()) {
+            if (rect.width > 0 && rect.height > 0) {
+              if (rect.left < left) left = rect.left
+              if (rect.top < top) top = rect.top
+              if (rect.right > right) right = rect.right
+              if (rect.bottom > bottom) bottom = rect.bottom
+            }
+          }
+        }
+      }
+    }
+    visit(element)
+    return left === Infinity
+      ? element.getBoundingClientRect()
+      : { left, top, width: right - left, height: bottom - top }
+  }
   const pointIn = (element: Element, position: { readonly x: number; readonly y: number } | null) => {
-    const box = element.getBoundingClientRect()
+    const contents = getComputedStyle(element).display === "contents"
+    const box = boxOf(element, contents)
     return position === null
       ? { x: box.left + box.width / 2, y: box.top + box.height / 2 }
-      : { x: box.left + element.clientLeft + position.x, y: box.top + element.clientTop + position.y }
+      : {
+        x: box.left + (contents ? 0 : element.clientLeft) + position.x,
+        y: box.top + (contents ? 0 : element.clientTop) + position.y
+      }
   }
   const start = pointIn(source, from)
   const end = pointIn(target, to)
-  const hit = source.ownerDocument.elementFromPoint(end.x, end.y)
-  const over = hit !== null && (hit === target || target.contains(hit)) ? hit : target
+  const root = target.getRootNode()
+  let hit = root instanceof ShadowRoot
+    ? root.elementFromPoint(end.x, end.y)
+    : target.ownerDocument.elementFromPoint(end.x, end.y)
+  while (hit !== null && hit.shadowRoot !== null) {
+    const shadow = hit.shadowRoot
+    const answer = shadow.elementFromPoint(end.x, end.y)
+    const inner = answer !== null && answer.getRootNode() === shadow
+      ? answer
+      : shadow.elementsFromPoint(end.x, end.y)[0]
+    if (inner === undefined || inner.getRootNode() !== shadow) break
+    hit = inner
+  }
+  const contains = (ancestor: Element, node: Element) => {
+    for (let current: Node | null = node; current !== null;) {
+      if (current === ancestor) return true
+      current = current instanceof Element && current.assignedSlot !== null
+        ? current.assignedSlot
+        : current instanceof ShadowRoot
+        ? current.host
+        : current.parentNode
+    }
+    return false
+  }
+  const over = hit !== null && contains(target, hit) ? hit : target
   const dataTransfer = new DataTransfer()
   const fire = (element: Element, type: string, at: { readonly x: number; readonly y: number }) =>
     element.dispatchEvent(
