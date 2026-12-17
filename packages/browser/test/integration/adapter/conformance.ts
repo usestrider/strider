@@ -2028,30 +2028,7 @@ export const conformance = (backend: Backend) =>
             assert.strictEqual(texts, "worker {a: 1}")
           }), timeout)
 
-        it.effect("keeps stack-like lines that belong to a console Error message", () =>
-          Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
-            yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
-            yield* evaluate(world, page, `() => console.log(new Error("boom\\n    at message text"))`)
-            const fact = yield* world.facts.when("ConsoleMessage")
-            assert.strictEqual(fact.message.text, "Error: boom\n    at message text")
-          }), timeout)
-
-        it.effect("keeps an ellipsis line that belongs to a nested console Error message", () =>
-          Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
-            yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
-            yield* evaluate(world, page, `() => console.log([new Error("boom\\n…")])`)
-            const fact = yield* world.facts.when("ConsoleMessage")
-            assert.strictEqual(
-              fact.message.text,
-              world.adapter.info.protocol === "bidi" ? "[Error]" : "[Error: boom\n…]"
-            )
-          }), timeout)
-
-        it.effect("removes console Error frames whose source URL contains parentheses", () =>
+        it.effect("keeps console Error message lines and removes frames with parenthesized source URLs", () =>
           Effect.gen(function*() {
             const world = yield* setup(backend)
             const { page } = yield* newPage(world)
@@ -2059,10 +2036,26 @@ export const conformance = (backend: Backend) =>
             yield* evaluate(
               world,
               page,
-              `() => console.log(new Function('return new Error("boom")\\n//# sourceURL=https://example.test/a(b).js')())`
+              `() => {
+                console.log(new Error("boom\\n    at message text"))
+                console.log(new Error("boom\\n    at see native"))
+                console.log([new Error("boom\\n…")])
+                console.log(new Function('return new Error("boom")\\n//# sourceURL=https://example.test/a(b).js')())
+              }`
             )
-            const fact = yield* world.facts.when("ConsoleMessage")
-            assert.strictEqual(fact.message.text, "Error: boom")
+            yield* world.facts.when("ConsoleMessage", () =>
+              world.facts.all("ConsoleMessage").length >= 4)
+            assert.deepStrictEqual(
+              world.facts.all("ConsoleMessage").map((fact) =>
+                fact.message.text
+              ),
+              [
+                "Error: boom\n    at message text",
+                "Error: boom\n    at see native",
+                world.adapter.info.protocol === "bidi" ? "[Error]" : "[Error: boom\n…]",
+                "Error: boom"
+              ]
+            )
           }), timeout)
 
         it.effect("captures overridden viewports and full pages beyond the native view", () =>
@@ -2153,7 +2146,9 @@ export const conformance = (backend: Backend) =>
                 const frames = yield* world.adapter.screencast(page)
                 yield* frames.pipe(
                   Stream.take(6),
-                  Stream.runForEach((frame) => Effect.sync(() => seen[key]!.push([frame.width, frame.height]))),
+                  Stream.runForEach((frame) =>
+                    Effect.sync(() => seen[key]!.push([frame.width, frame.height]))
+                  ),
                   Effect.timeout("3 seconds"),
                   Effect.ignore
                 )
@@ -2384,9 +2379,7 @@ export const conformance = (backend: Backend) =>
           Effect.gen(function*() {
             const world = yield* setup(backend)
             const { context, page } = yield* newPage(world)
-            const directory = (yield* Effect.promise(() =>
-              import("node:os")
-            )).tmpdir() +
+            const directory = (yield* Effect.promise(() => import("node:os"))).tmpdir() +
               `/strider-downloads-${process.pid}`
             const declared = world.adapter.declare({ _tag: "UserContext", context }, {
               _tag: "Downloads",
@@ -2504,7 +2497,8 @@ export const conformance = (backend: Backend) =>
               fact.subject._tag === "Prompt")
             assert.deepInclude(opened.subject, { kind: "beforeunload" })
             yield* world.adapter.resolve(opened.obligation, { _tag: "Accept", promptText: Option.none() })
-            const removed = yield* world.facts.when("NavigableRemoved", (fact) => fact.navigable === page)
+            const removed = yield* world.facts.when("NavigableRemoved", (fact) =>
+              fact.navigable === page)
             assert.deepStrictEqual(removed.reason, new Target.PageClosed({ by: "command" }))
           }), timeout)
 
