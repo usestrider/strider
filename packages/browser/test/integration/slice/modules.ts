@@ -885,6 +885,27 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         timeout
       )
 
+      it.effect(
+        "reports a multiline thrown function as a non-Error where the browser sends its value",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => "<script>throw function example() {\n  return 1\n}</script>")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const thrown = yield* UncaughtException.next(page)
+              yield* page.goto(url)
+              const error = yield* thrown
+              assert.isNotEmpty(error.stackTrace)
+              if (yield* thrownValueSent(false)) {
+                assert.isTrue(Option.isNone(error.stack), Option.getOrUndefined(error.stack))
+              } else {
+                assert.include(Option.getOrThrow(error.stack), "\n    at ")
+              }
+            }))
+          }),
+        timeout
+      )
+
       for (const world of ["isolated", "main"] as const) {
         it.effect(
           `reports the uncaught stack of a string thrown by a timer set in an evaluation in the ${world} world`,
