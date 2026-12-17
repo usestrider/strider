@@ -7854,6 +7854,56 @@ describe("CDP interception write tracking", () => {
       }).pipe(Effect.scoped)
     ))
 
+  it.effect("does not resend stale patterns after Network.policyUpdated when superseded by another Fetch.enable", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const firstRendererReply = yield* Deferred.make<void>()
+        const secondEnableReply = yield* Deferred.make<void>()
+        const enabledAuthFlags: Array<boolean> = []
+        let received = 0
+        const wire = {
+          ...session,
+          start: () => Effect.succeed(Effect.succeed({})),
+          sendSequenced: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+            if (command.method === "Fetch.enable") {
+              const params = command.params as { readonly handleAuthRequests?: boolean }
+              enabledAuthFlags.push(Boolean(params.handleAuthRequests))
+              if (enabledAuthFlags.length === 2) yield* Deferred.await(secondEnableReply)
+            }
+            if (command.method === "Runtime.evaluate" && enabledAuthFlags.length === 1) {
+              yield* Deferred.await(firstRendererReply)
+            }
+            return { result: {}, received: ++received }
+          })
+        } as unknown as ProtocolClient.Session
+        const { state, page, target } = yield* withPage(wire)
+        Object.assign(target, { page })
+        state.targets.set(wire, target)
+        const scope = { _tag: "Page", page: page.id } as const
+        const route = yield* Declare.declare(state, scope, {
+          _tag: "Intercept",
+          patterns: ["https://first.test/*"],
+          phases: ["request"]
+        }).pipe(Effect.forkChild)
+        yield* drain
+        assert.deepStrictEqual(enabledAuthFlags, [false])
+        const challenges = yield* Declare.declare(state, scope, { _tag: "Challenges" }).pipe(Effect.forkChild)
+        yield* drain
+        assert.deepStrictEqual(enabledAuthFlags, [false, true])
+        // Network.policyUpdated arrives after the first Fetch.enable reply while the second is in flight.
+        target.policyUpdated = ++received
+        yield* Deferred.succeed(firstRendererReply, undefined)
+        yield* drain
+        // The superseded first declaration must not resend stale patterns and must wait for the newer write.
+        assert.deepStrictEqual(enabledAuthFlags, [false, true])
+        assert.isUndefined(route.pollUnsafe())
+        yield* Deferred.succeed(secondEnableReply, undefined)
+        yield* Fiber.join(route)
+        yield* Fiber.join(challenges)
+        assert.deepStrictEqual(enabledAuthFlags, [false, true])
+      }).pipe(Effect.scoped)
+    ))
+
   it.effect("sends Fetch.disable when a route is released while its Fetch.enable is still in flight", () =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
