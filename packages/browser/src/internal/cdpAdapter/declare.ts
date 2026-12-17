@@ -28,13 +28,15 @@ import * as Kit from "../adapterKit.ts"
 import * as Cleanup from "../declarationCleanup.ts"
 import * as Declarations from "../declarations.ts"
 import * as Operation from "../operation.ts"
-import * as ProtocolClient from "../protocolClient.ts"
+import type * as ProtocolClient from "../protocolClient.ts"
 import * as TimeZone from "../timeZone.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
-import { contextLock, downloadDirectory, forgetRetiredFrames } from "./state.ts"
 import {
   type ContextEntry,
+  contextLock,
+  downloadDirectory,
+  forgetRetiredFrames,
   type PageEntry,
   pageless,
   placement,
@@ -184,7 +186,7 @@ const viewport = (
         Stream.mapEffect(() =>
           dimensions(state, target).pipe(Effect.tap((value) =>
             Effect.sync(() => {
-              if (Option.isSome(operation)) operation.value.observe(value)
+              if (Option.isSome(operation)) operation.value.observeValue(value)
             })
           ))
         ),
@@ -202,6 +204,20 @@ const zoneForCdp = (timeZone: string) => {
   const zone = TimeZone.parse(timeZone)
   return zone === undefined ? timeZone : TimeZone.cdp(zone)
 }
+
+/**
+ * A user-agent override's string, platform, and client hints, as both domains take them. Without
+ * `userAgentMetadata`, Chromium sends no client hints for an override; with it and no brands, it keeps its own
+ * brands. With no override in force the string is empty, which Chromium takes as none, so its own user agent and
+ * client hints come back while `acceptLanguage` still applies: sending its default string would be an override
+ * without client hints.
+ */
+const userAgentFields = (userAgent: Adapter.Override | undefined) =>
+  userAgent?._tag !== "UserAgent" ? { userAgent: "" } : {
+    userAgent: userAgent.userAgent,
+    ...(Option.isSome(userAgent.platform) ? { platform: userAgent.platform.value } : {}),
+    ...(Option.isSome(userAgent.clientHints) ? { userAgentMetadata: userAgent.clientHints.value } : {})
+  }
 
 const applyOverride = (
   state: State,
@@ -226,10 +242,7 @@ const applyOverride = (
     const userAgent = effective.get("UserAgent")
     const locale = effective.get("Locale")
     const combined = Emulation.setUserAgentOverride({
-      userAgent: userAgent?._tag === "UserAgent" ? userAgent.userAgent : state.defaultUserAgent,
-      ...(userAgent?._tag === "UserAgent" && Option.isSome(userAgent.platform)
-        ? { platform: userAgent.platform.value }
-        : {}),
+      ...userAgentFields(userAgent),
       ...(locale?._tag === "Locale" ? { acceptLanguage: locale.locale } : {})
     }).pipe(on)
     if (kind === "UserAgent") return combined
@@ -765,22 +778,31 @@ const popupBaseline = Effect.fnUntraced(function*(
   return mate?.viewport ?? null
 })
 
-/** What a new page or frame gets before its scripts run: the declarations in force for its page. */
 /**
- * The cache setting a dedicated worker starts with, written before it resumes, with the replies of its other
- * domains: by the rule a page's follows.
+ * What a dedicated worker starts with, from its page's declarations: its cache setting, by the rule a page's
+ * follows, and its user agent and languages, which set its `navigator.languages` and the headers of its requests.
+ * Chromium takes its locale, time zone and `navigator.userAgent` from its page, but not its languages. Each is one
+ * command, written before it resumes with its other domains' (`workerGate`).
  */
-export const workerCache = (state: State, target: TargetEntry, on: Send) =>
-  Effect.suspend(() => {
-    const where = placementOf(state, target)
-    return where === undefined
-      ? Effect.void
-      : sendCache(target, cacheDisabled(state, target, state.registry.overrides(where)), on)
-  })
+export const configureDedicatedWorker = (
+  state: State,
+  target: TargetEntry,
+  on: Send
+): ReadonlyArray<Effect.Effect<void, Protocol.ProtocolError>> => {
+  const where = placementOf(state, target)
+  if (where === undefined) return []
+  const overrides = state.registry.overrides(where)
+  return [
+    sendCache(target, cacheDisabled(state, target, overrides), on),
+    ...(overrides.has("UserAgent") || overrides.has("Locale")
+      ? [workerOverride(state, target, "UserAgent", overrides, on)]
+      : [])
+  ]
+}
 
 /**
- * The overrides a service or shared worker takes from its context: those of its network, which it makes requests
- * on. Its user agent and languages go through the Network domain, as a worker has no Emulation.
+ * The overrides a worker takes from its context or page: those of its network, which it makes requests on. Its
+ * user agent and languages go through the Network domain, as a worker has no Emulation.
  */
 const workerOverride = (
   state: State,
@@ -800,10 +822,7 @@ const workerOverride = (
       const userAgent = effective.get("UserAgent")
       const locale = effective.get("Locale")
       return Network.setUserAgentOverride({
-        userAgent: userAgent?._tag === "UserAgent" ? userAgent.userAgent : state.defaultUserAgent,
-        ...(userAgent?._tag === "UserAgent" && Option.isSome(userAgent.platform)
-          ? { platform: userAgent.platform.value }
-          : {}),
+        ...userAgentFields(userAgent),
         ...(locale?._tag === "Locale" ? { acceptLanguage: locale.locale } : {})
       }).pipe(on)
     }
@@ -853,6 +872,7 @@ export const configureWorker = (
   ]
 }
 
+/** What a new page or frame gets before its scripts run: the declarations in force for its page. */
 export const configureTarget = Effect.fnUntraced(
   function*(state: State, target: TargetEntry, page: PageEntry, setup?: Setup) {
     if (setup === undefined) {
@@ -958,12 +978,24 @@ const applyToTarget = (state: State, declaration: Adapter.Declaration, target: T
   // A service or shared worker takes what its network needs, from its context
   if (pageless(target)) return applyToWorker(state, declaration, target)
   const page = target.page!
-  // A dedicated worker keeps a cache setting of its own, and takes no other declaration through here
+  // A dedicated worker keeps a cache setting, user agent and languages of its own, and takes no other declaration
+  // through here
   if (target.kind === "worker") {
-    return declaration._tag === "Intercept" ||
-        (declaration._tag === "Override" && declaration.override._tag === "CacheDisabled")
-      ? applyCache(state, target)
-      : Effect.void
+    if (
+      declaration._tag === "Intercept" ||
+      (declaration._tag === "Override" && declaration.override._tag === "CacheDisabled")
+    ) return applyCache(state, target)
+    if (
+      declaration._tag === "Override" &&
+      (declaration.override._tag === "UserAgent" || declaration.override._tag === "Locale")
+    ) {
+      const kind = declaration.override._tag
+      return withOverrides(
+        target,
+        Effect.suspend(() => workerOverride(state, target, kind, state.registry.overrides(placement(page))))
+      )
+    }
+    return Effect.void
   }
   switch (declaration._tag) {
     case "InitScript":

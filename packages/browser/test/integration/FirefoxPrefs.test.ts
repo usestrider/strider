@@ -35,10 +35,13 @@ describe("Firefox launch preferences", () => {
           const homepage = `${served.origin}/`
           // Firefox need not save browser.startup.page when it has its default value, 1.
           yield* fs.writeFileString(`${profile}/prefs.js`, `user_pref("browser.startup.homepage", "${homepage}");`)
-          yield* Browser.Browser.pipe(
+          const userJs = yield* Effect.andThen(Browser.Browser, fs.readFileString(`${profile}/user.js`)).pipe(
             Effect.provide(Firefox.layer({ executablePath: firefox.executable, userDataDir: profile }))
           )
-          // Mode 0 persists past this launch and disables the homepage in later ordinary Firefox launches.
+          // Closing takes launch preferences back from prefs.js, so check user.js while Firefox runs too.
+          assert.notInclude(userJs, `"browser.startup.page"`)
+          assert.notInclude(userJs, `"browser.startup.homepage"`)
+          // Mode 0 would disable the homepage during this launch and in later launches if left behind.
           assert.notInclude(yield* fs.readFileString(`${profile}/prefs.js`), `user_pref("browser.startup.page", 0);`)
         }).pipe(Effect.scoped), timeout)
 
@@ -54,9 +57,11 @@ describe("Firefox launch preferences", () => {
               `user_pref("browser.startup.homepage", "https://example.com/");`
             ].join("\n")
           )
-          yield* devicePixelRatio.pipe(
+          const userJs = yield* Effect.andThen(devicePixelRatio, fs.readFileString(`${profile}/user.js`)).pipe(
             Effect.provide(Firefox.layer({ executablePath: firefox.executable, userDataDir: profile }))
           )
+          assert.notInclude(userJs, `"browser.startup.page"`)
+          assert.notInclude(userJs, `"browser.startup.homepage"`)
           const saved = yield* fs.readFileString(`${profile}/prefs.js`)
           assert.include(saved, `user_pref("browser.startup.page", 3);`)
           assert.include(saved, `user_pref("browser.startup.homepage", "https://example.com/");`)
@@ -66,14 +71,12 @@ describe("Firefox launch preferences", () => {
         Effect.gen(function*() {
           const fs = yield* FileSystem.FileSystem
           const profile = yield* fs.makeTempDirectoryScoped({ prefix: "strider-firefox-prefs-" })
-          const ratio = yield* devicePixelRatio.pipe(
-            Effect.provide(Firefox.layer({ executablePath: firefox.executable, userDataDir: profile, prefs }))
-          )
+          const { ratio, userJs } = yield* Effect.all({
+            ratio: devicePixelRatio,
+            userJs: fs.readFileString(`${profile}/user.js`)
+          }).pipe(Effect.provide(Firefox.layer({ executablePath: firefox.executable, userDataDir: profile, prefs })))
           assert.strictEqual(ratio, 1.5)
-          assert.include(
-            yield* fs.readFileString(`${profile}/user.js`),
-            `user_pref("layout.css.devPixelsPerPx", "1.5");`
-          )
+          assert.include(userJs, `user_pref("layout.css.devPixelsPerPx", "1.5");`)
         }).pipe(Effect.scoped), timeout)
     }
   )

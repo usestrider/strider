@@ -26,9 +26,10 @@
  * @since 0.1.0
  */
 import * as Clock from "effect/Clock"
-import * as Context from "effect/Context"
+import type * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as Predicate from "effect/Predicate"
 import type * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
@@ -441,9 +442,8 @@ export interface LaunchOptions {
    * `Firefox.LaunchOptions`' `prefs` overrides both. On Chromium, a context that emulates a mobile device with touch
    * matches `(hover: none)` and `(pointer: coarse)` instead.
    *
-   * In a `userDataDir` you keep, Firefox saves the preferences a launch writes, these two pointer preferences
-   * included, into the directory's `prefs.js`, so a later launch in that directory keeps them, a launch with a
-   * window too.
+   * In a `userDataDir` you keep, the two pointer preferences last as long as the launch: closing the browser takes them
+   * back, so a later launch with a window reports the machine's own devices.
    *
    * @default true, except on WebKit, which opens a window
    */
@@ -459,13 +459,57 @@ export interface LaunchOptions {
    * `-width 800`, is never a page; with none, it opens its startup page, which a launch makes `about:blank` by writing
    * `browser.startup.page` `0` and `browser.startup.homepage` `"about:blank"`, unless the profile directory's
    * `prefs.js` or `user.js` sets either one already, so a kept profile's session restore or home page stays; the
-   * launch's `prefs` set them over both. WebKit's MiniBrowser reads its own arguments too, and opens `about:blank`
-   * when none is a page.
+   * launch's `prefs` set them over both, and closing the browser takes the preferences a launch wrote back. WebKit's
+   * MiniBrowser reads its own arguments too, and opens `about:blank` when none is a page.
+   *
+   * On Chromium and Firefox, a `--remote-debugging-port=N` here opens a debugging port at a known number, so
+   * another client can connect to the browser there. Firefox listens on it in place of the port it would otherwise
+   * pick for Strider; Chromium, which Strider drives over a pipe, opens it beside the pipe.
    *
    * **Gotchas**
    *
    * On WebKit, each context runs a browser process of its own, launched with these arguments too, so a page among them
    * also starts loading in each context's first window, which the launch closes before the context is returned.
+   *
+   * Firefox serves one WebDriver BiDi session at a time, and Strider holds it, so another client can connect to that
+   * port but can't start a session of its own while the browser is open.
+   *
+   * The launch manages the browser's profile, so an argument that names one fails with `InvalidInput` before the
+   * browser starts: `--user-data-dir` on Chromium, `-profile` or `-P` on Firefox, and `--profile-dir` on WebKit. A
+   * Chromium launch profile's `args` are checked the same way. Name a profile directory of your own with
+   * `userDataDir` instead.
+   *
+   * An argument spelled as one of those switches is refused even where the browser would read it as the value of
+   * the option before it, as in `["--cookies-file", "--profile-dir"]`. Join such a value to its option with `=`
+   * (`--cookies-file=--profile-dir`), which the browser reads as one argument. Only on Chromium does the check
+   * stop at `--`: an argument after it isn't checked there, and on Firefox and WebKit it still is.
+   *
+   * **Example** (Opening a debugging port at a known number)
+   *
+   * ```ts import.meta.vitest
+   * import { NodeServices } from "@effect/platform-node"
+   * import { Chromium } from "@usestrider/browser/chromium"
+   * import { Layer } from "effect"
+   *
+   * const ChromiumLive = Chromium.layer({
+   *   executablePath: "/usr/bin/chromium",
+   *   args: ["--remote-debugging-port=9222"]
+   * }).pipe(Layer.provide(NodeServices.layer))
+   * ```
+   *
+   * **Example** (Keeping a profile directory with `userDataDir`, not `--user-data-dir`)
+   *
+   * ```ts import.meta.vitest
+   * import { NodeServices } from "@effect/platform-node"
+   * import { Chromium } from "@usestrider/browser/chromium"
+   * import { Layer } from "effect"
+   *
+   * // Not args: ["--user-data-dir=/home/ada/profiles/shop"], which fails
+   * const ChromiumLive = Chromium.layer({
+   *   executablePath: "/usr/bin/chromium",
+   *   userDataDir: "/home/ada/profiles/shop"
+   * }).pipe(Layer.provide(NodeServices.layer))
+   * ```
    *
    * @default none
    */
@@ -512,10 +556,15 @@ export interface LaunchOptions {
    *
    * **Gotchas**
    *
-   * Firefox saves the preferences a launch writes, from its launch profile, the startup page's
-   * `browser.startup.page` `0` and `browser.startup.homepage` `"about:blank"` when the directory sets neither, and,
-   * when headless, the pointer preferences `ui.primaryPointerCapabilities` and `ui.allPointerCapabilities`, into this
-   * directory's `prefs.js`. A later launch in the same directory keeps them, even one that doesn't write them, such as a launch with a window.
+   * On Firefox, closing the browser takes back the preferences the launch wrote to this directory, in `user.js` and
+   * `prefs.js`, including the startup page's `browser.startup.page` `0` and `browser.startup.homepage` `"about:blank"`
+   * when written: each gets the value it had before, or is unset. A preference changed to another value while Firefox
+   * ran stays, as do cookies, storage, and history. If the program is killed first, or taking them back fails, which
+   * doesn't fail the close, the next launch in the directory takes them back. A launch reads both files first, so it
+   * fails with `ConnectionFailed`, at the stage `refused`, when one is there and can't be read.
+   *
+   * This is the only way to name the profile directory: the launch manages the profile, so a switch in `args` that
+   * names one, such as Chromium's `--user-data-dir`, fails with `InvalidInput`.
    *
    * **Example** (Keeping a profile in a directory beside the program)
    *
@@ -597,10 +646,12 @@ export interface LaunchOptions {
    */
   readonly env?: Readonly<Record<string, string | undefined>> | undefined
   /**
-   * Let the browser write a core dump when it crashes. A crashed page is reported once its process has exited, and
-   * on a host that writes core dumps, a process doesn't exit until its core is written, which can take half a
-   * minute or more. So the browser starts with the limit on core dumps at 0, through `sh`, which then becomes the
-   * browser. It does nothing on Windows, which has no such limit. Set it to `true` to debug a crash with its core.
+   * Let the browser write a core dump when it crashes. The browser reports a page's crash once the page's process
+   * has exited, and on a host that writes core dumps, a process doesn't exit until its core is written, which can
+   * take half a minute or more. So the browser starts with the limit on core dumps at 0, through `sh`, which then
+   * becomes the browser, and a crashed process exits without that wait. The crash reaches the page after what the
+   * browser sent before it, so it can still wait, as for another page's response that is held for its headers. It
+   * does nothing on Windows, which has no such limit. Set it to `true` to debug a crash with its core.
    *
    * @default false
    */
@@ -851,6 +902,10 @@ export const TraceProtocolCommands: Context.Reference<boolean> = Tracing.TracePr
 /**
  * Reason for a launch whose `executablePath` names no file.
  *
+ * **Details**
+ *
+ * `searched` is the paths Strider looked at, which the message names.
+ *
  * @stability unstable
  * @category reasons
  * @since 0.1.0
@@ -863,12 +918,22 @@ export class ExecutableNotFound
   })
 {
   override get message(): string {
-    return `No browser executable found (${this.hint})`
+    const at = this.searched.length === 0 ? "" : ` at ${this.searched.join(", ")}`
+    return `No browser executable found${at} (${this.hint})`
   }
 }
 
+/** How many of the last lines of a browser's standard error `ProcessExited`'s message shows. */
+const stderrLines = 20
+
 /**
  * Reason for a browser process that exited before it was ready.
+ *
+ * **Details**
+ *
+ * `stderrTail` is the end of what the browser wrote to its standard error, up to 8 KiB, and `code` its exit
+ * code when it has one, such as none for a signal. The message gives the code when there is one and ends with the
+ * tail's last 20 lines, so a printed failure shows why the browser exited.
  *
  * @stability unstable
  * @category reasons
@@ -881,7 +946,10 @@ export class ProcessExited extends Schema.Error<ProcessExited>("@usestrider/brow
   hint: Schema.String
 }) {
   override get message(): string {
-    return `The browser exited before it was ready (${this.hint})`
+    const tail = this.stderrTail.trim().split("\n").slice(-stderrLines).join("\n").trim()
+    const code = Option.match(this.code, { onNone: () => "", onSome: (code) => ` with exit code ${code}` })
+    const base = `The browser exited before it was ready${code} (${this.hint})`
+    return tail === "" ? base : `${base}; its standard error ended:\n${tail}`
   }
 }
 

@@ -47,7 +47,6 @@ import * as Launch from "./launch.ts"
 import * as Link from "./link.ts"
 import * as Operation from "./operation.ts"
 import * as ProtocolClient from "./protocolClient.ts"
-import * as Proxy from "./proxy.ts"
 import * as Envelope from "./webkitEnvelope.ts"
 import * as InspectorSocket from "./webkitInspectorSocket.ts"
 import * as WebKitWire from "./webkitWire.ts"
@@ -59,6 +58,19 @@ import * as WebKitWire from "./webkitWire.ts"
  */
 export const automationArguments = (executablePath: string): Option.Option<ReadonlyArray<string>> =>
   executablePath.split(/[\\/]/).at(-1) === "MiniBrowser" ? Option.some(["--automation"]) : Option.none()
+
+/**
+ * MiniBrowser's command line, which GLib parses. A `--` doesn't always end its switches: an option that needs a value
+ * takes a `--` after it as that value, as in `--user-agent --`, so arguments after one are checked too. A launch
+ * manages the profile directory, through the process's XDG directories. WebKitGTK's and WPE's MiniBrowser read
+ * `--profile-dir` only outside automation mode, which a launch always uses, so they would ignore the caller's.
+ */
+export const commandLine: Launch.CommandLine = {
+  ignoreCase: false,
+  trims: false,
+  terminator: false,
+  owned: [{ switches: ["--profile-dir"], sets: "the profile directory", option: "userDataDir" }]
+}
 
 /** A proxy stock WebKit's process can't take, as a context created with it can't have it either. */
 export const refuseProxy = (proxy: Adapter.ProxyOptions): Reason.Unsupported | undefined =>
@@ -301,7 +313,7 @@ class Startup {
   mark(stage: keyof typeof startupStages): void {
     if (this[stage] !== undefined) return
     const at = this[stage] = BrowserClock.now()
-    this.operation?.observe(
+    this.operation?.observeValue(
       `WebKit startup ${startupStages[stage]}: attempt ${this.attempt}, port ${this.port}, PID ${this.pid}, ${
         ((at - this.began) / 1e6).toFixed(3)
       }ms`
@@ -381,9 +393,11 @@ const spawnProcess = Effect.fnUntraced(function*(
           WEBKIT_INSPECTOR_SERVER: `127.0.0.1:${port}`,
           GDK_SCALE: String(launchScale(options)),
           ...(options.proxy === undefined ? {} : proxyEnvironment(options.proxy)),
+          // The browser reaches its own inspector server through GLib's proxy resolver, so that one address stays
+          // direct; every other loopback destination goes through the proxy
           ...(options.proxy === undefined ? {} : {
-            no_proxy: [...Proxy.loopback, ...options.proxy.bypass].join(","),
-            NO_PROXY: [...Proxy.loopback, ...options.proxy.bypass].join(",")
+            no_proxy: [`127.0.0.1:${port}`, ...options.proxy.bypass].join(","),
+            NO_PROXY: [`127.0.0.1:${port}`, ...options.proxy.bypass].join(",")
           }),
           XDG_DATA_HOME: `${directory}/data`,
           XDG_CACHE_HOME: `${directory}/cache`,
@@ -466,7 +480,7 @@ const spawnProcess = Effect.fnUntraced(function*(
               code: Exit.isSuccess(outcome.exit) ? Option.some(Number(outcome.exit.value)) : Option.none(),
               stderrTail,
               hint:
-                `The spawned process exited before inspector ownership was verified; its stderr is in stderrTail. ${ownershipGuidance}`
+                `The spawned process exited before inspector ownership was verified, and the message ends with its last lines of standard error. ${ownershipGuidance}`
             }),
             "connect"
           )
@@ -529,7 +543,7 @@ const startProcess = Effect.fnUntraced(function*(
       )
     )
   const automationLink = yield* Link.make()
-  let connectionId = 0n
+  let connectionId = BigInt("0")
   let automationTarget: bigint | undefined
   // Page targets announced, by target id, and the ones that are this process's anchors
   const announced = new Map<bigint, string>()
@@ -712,6 +726,7 @@ export const start: (
       hint: "Its window opens where DISPLAY or WAYLAND_DISPLAY says; give it one, such as Xvfb's"
     }, "check the options")
   }
+  yield* Launch.checkArgs([{ input: "args", args: settings.args }], commandLine)
   const scope = yield* Effect.scope
   const context = yield* Effect.context<
     FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner | SocketConnector.SocketConnector

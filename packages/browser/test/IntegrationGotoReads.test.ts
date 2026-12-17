@@ -163,12 +163,11 @@ const readThrough = (node: ts.Node, names: ReadonlySet<string>): string | undefi
 /** The initializer of the last `const` of the name declared before it in the file, if any. */
 const constantOf = (name: ts.Identifier): ts.Expression | undefined =>
   all(name.getSourceFile(), ts.isVariableDeclaration)
-    .filter((declaration) =>
+    .findLast((declaration) =>
       ts.isIdentifier(declaration.name) && declaration.name.text === name.text &&
       declaration.getEnd() <= name.getStart() && ts.isVariableDeclarationList(declaration.parent) &&
       (declaration.parent.flags & ts.NodeFlags.Const) !== 0
-    )
-    .at(-1)?.initializer
+    )?.initializer
 
 const bindingNames = (name: ts.BindingName): Array<string> =>
   ts.isIdentifier(name)
