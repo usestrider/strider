@@ -246,7 +246,7 @@ export const start = (
         waiting.splice(index, 1)
         claimed.add(handshake)
         handshake.observedBy = Option.some(connection.observedBy)
-        handshake.frames.push(...frames)
+        for (const frame of frames) handshake.frames.push(frame)
         // Later frames go to the handshake as they are published
         frames.length = 0
         sockets.set(connection, handshake)
