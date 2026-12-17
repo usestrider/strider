@@ -122,7 +122,8 @@ export interface TargetEntry {
   gone?: Deferred.Deferred<number> | undefined
   /**
    * For a frame target: done once the browser has said whether its renderer is live (and any crash it reported has
-   * run `rendererEnded`), or the target has ended. Made on first use. A declaration writes to the frame only after it.
+   * run `rendererEnded`), or the target has ended. Made on first use. A declaration writes to the frame only after it,
+   * unless the renderer is already known gone.
    */
   rendererChecked?: Deferred.Deferred<void> | undefined
   /** Whether `configureTarget` has completed for this target. */

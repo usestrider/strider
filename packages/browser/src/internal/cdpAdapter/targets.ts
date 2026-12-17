@@ -296,8 +296,9 @@ const dropTargetState = (state: State, target: TargetEntry) => {
  * (`afterDelivery`), failing pending commands and any sent after. An out-of-process frame's target and session stay
  * open until detach, since Chromium reuses the same session when the frame reloads: only renderer state and held
  * responses drop, pending commands fail through `FoldControl.failPending`, its frame returns to its parent until
- * reload (`reloaded`), and declarations skip it while recording missed changes. Any other target's session is left
- * alone (a service worker sends `Inspector.targetCrashed` when it stops and restarts on the same session).
+ * reload (`reloaded`), and renderer-side declarations skip it while recording missed changes (browser-process
+ * `Fetch` writes still apply immediately). Any other target's session is left alone (a service worker sends
+ * `Inspector.targetCrashed` when it stops and restarts on the same session).
  */
 const crashed = (state: State, target: TargetEntry, evidence: string, received: number) => {
   if (target.kind !== "page" && target.kind !== "iframe") return
@@ -316,7 +317,7 @@ const crashed = (state: State, target: TargetEntry, evidence: string, received: 
 }
 
 const rendererEnded = (state: State, target: TargetEntry) => {
-  if (target.rendererChecked !== undefined) Deferred.doneUnsafe(target.rendererChecked, Effect.void)
+  Deferred.doneUnsafe(target.rendererChecked ??= Deferred.makeUnsafe(), Effect.void)
   dropTargetState(state, target)
   const pageEnd = target.page === undefined ? undefined : state.endedPages.get(target.page.id)
   for (const realm of Array.from(state.realms.values())) {
@@ -356,7 +357,7 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   const session = target.session
   if (target.ended) return
   target.ended = true
-  if (target.rendererChecked !== undefined) Deferred.doneUnsafe(target.rendererChecked, Effect.void)
+  Deferred.doneUnsafe(target.rendererChecked ??= Deferred.makeUnsafe(), Effect.void)
   release(target)
   interceptsWritten(target)
   dropTargetState(state, target)
@@ -536,11 +537,12 @@ const snapshot = Effect.fnUntraced(function*(
   const gone = crashable ? (target.gone ??= Deferred.makeUnsafe<number>()) : undefined
   const inspect = Effect.fnUntraced(function*(scope: Scope.Scope) {
     if (!crashable) return undefined
-    const reply = yield* target.session.start(Inspector.enable(), scope)
+    // Allocate before sending `Inspector.enable`, so a crash folding during the write completes the same deferred.
     // Once what came before the reply is folded, any crash it reported has been folded too: for a crashed page or
     // frame, `endPage`'s `afterDelivery` or `rendererEnded` completes `done` instead, so `connect` sees a crashed
     // page removed before listing pages.
     const done = target.kind === "page" ? page?.rendererChecked : (target.rendererChecked ??= Deferred.makeUnsafe())
+    const reply = yield* target.session.start(Inspector.enable(), scope)
     const checked = done === undefined ? Effect.void : reply.pipe(
       Effect.exit,
       Effect.andThen(state.control.run(Effect.sync(() => {
