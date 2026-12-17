@@ -409,6 +409,12 @@ describe("ConsolePreview.remote", () => {
     assert.strictEqual(arrayWithError(`${message}\n    at f (a.js:1:28)\n  …`), `[${message}]`)
   })
 
+  it("keeps a frame-shaped line inside a message shortened on a later line", () => {
+    // Chromium 155's property preview for an Error whose message continues with 110 y's after "detail".
+    const preview = `Error: boom\n    at intro\n    at a.js:1:2\n    at detail\n${"y".repeat(44)}…`
+    assert.strictEqual(arrayWithError(preview), `[${preview}]`)
+  })
+
   it("removes frames when Chromium shortens a nested preview inside a multiline caller name", () => {
     // Chromium 155's preview when ["first\n" + "b".repeat(90)] calls log(), which logs [new Error("boom")].
     const description = `Error: boom\n    at log (a.js:1:29)\n    at first\n${"b".repeat(51)}…`
