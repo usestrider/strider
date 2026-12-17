@@ -2588,6 +2588,48 @@ export const engine = (backend: Backend) =>
             assert.deepStrictEqual(response.point, { x: 58, y: 76 })
           }), timeout)
 
+        it.effect("scrolls explicit positions to whole viewport pixels inside the visible interval", () =>
+          Effect.gen(function*() {
+            // Three cases on one page:
+            // 1. Odd-sized scroller [10, 211): (low + high) / 2 = 110.5 snaps to whole pixel 111.
+            // 2. 1 px visible slit [0, 1): Math.round(0.5) = 1 would overshoot, so it falls back to 0.
+            // 3. Cover alignment (scrollAside) on an odd-sized scroller [230, 431) x [10, 211): initial point (280, 60)
+            //    and "end" alignment (430, 210) are covered, so "center" snaps (330.5, 110.5) to (331, 111).
+            const { send } = yield* open(
+              backend,
+              `<style>
+                body { margin: 0 }
+                .box { position: fixed; overflow: hidden }
+                .big { width: 6000px; height: 6000px }
+                .cover { position: fixed; z-index: 1 }
+              </style>
+              <div class="box" style="left:10px;top:10px;width:201px;height:201px"><div id="odd" class="big"></div></div>
+              <div class="box" style="left:-199px;top:230px;width:200px;height:50px"><div id="slit" class="big"></div></div>
+              <div id="coverBox" class="box" style="left:230px;top:10px;width:201px;height:201px"><div id="covered" class="big"></div></div>
+              <div class="cover" style="left:230px;top:10px;width:80px;height:80px"></div>
+              <div class="cover" style="left:420px;top:200px;width:11px;height:11px"></div>
+              <script>coverBox.scrollTo(1850, 1860)</script>`
+            )
+            const act = (selector: string, position: { readonly x: number; readonly y: number }) =>
+              send({
+                ...point(0),
+                steps: [{ _tag: "Css", selector }],
+                action: { _tag: "Point", position, guard: false }
+              })
+
+            const odd = yield* act("#odd", { x: 1900, y: 1910 })
+            assert(odd._tag === "Ready", JSON.stringify(odd))
+            assert.deepStrictEqual(odd.point, { x: 111, y: 111 })
+
+            const slit = yield* act("#slit", { x: 1900, y: 20 })
+            assert(slit._tag === "Ready", JSON.stringify(slit))
+            assert.deepStrictEqual(slit.point, { x: 0, y: 250 })
+
+            const covered = yield* act("#covered", { x: 1900, y: 1910 })
+            assert(covered._tag === "Ready", JSON.stringify(covered))
+            assert.deepStrictEqual(covered.point, { x: 331, y: 111 })
+          }), timeout)
+
         it.effect("revalidates fresh stability without another rendering wait", () =>
           Effect.gen(function*() {
             const { call } = yield* open(backend, `<button id="go">Go</button>`, countFrames())
