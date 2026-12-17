@@ -157,6 +157,9 @@ const feedText = Effect.fn("feedText")(function*(page: Page.Page) {
 - On Chromium, a dedicated worker's script body read from the browser goes with the worker: read after the worker
   ends, it fails with `why: "evicted"`. Firefox and WebKit still have it, and a script a route fulfilled is still
   read from the route's bytes after the worker ends.
+- On WebKit, a 401 response waits for its body before arriving. On Firefox, a challenged 401 or 407 that Firefox
+  declines without prompting (such as `fetch` with `credentials: "omit"`) is likewise delivered once its body ends,
+  the request fails, or its page closes.
 
 ## Streams and history
 
@@ -297,7 +300,9 @@ network additions such as `Cookie`.
 Inside a request-phase [route handler](/docs/events/routes), awaiting sent headers before continuing the request
 prevents it from being sent. Continue the route first and inspect sent headers outside the handler, as in the
 event subscription example above. On Chromium, the same trap applies while holding the response: attribution
-can need the response or redirect information. Read `request.headers` for an immediate snapshot inside a handler.
+can need the response or redirect information. On Firefox, it applies while a response-phase route holds a challenged
+401 or 407, whose sent headers stay held until the challenge settles or its credentials retry responds. Read
+`request.headers` for an immediate snapshot inside a handler.
 
 Credential headers, such as cookies and authorization, are redacted in logs, errors, and spans.
 
