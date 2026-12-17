@@ -1342,7 +1342,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               ),
               "gesture" as const
             )
-            : Effect.andThen(io.disarmNavigating, this.syntheticDrag(to, options, record, io.unconfirmed)),
+            : Effect.andThen(io.disarm, this.syntheticDrag(to, options, record, io.unconfirmed)),
         position: options?.position
       }
     ).pipe(
@@ -1949,8 +1949,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       readonly draggable?: (
         record: Operation.Record,
         io: {
-          readonly disarm: Effect.Effect<Option.Option<string>>
-          readonly disarmNavigating: Effect.Effect<void>
+          readonly disarm: Effect.Effect<void>
           readonly unconfirmed: (hint: string) => () => Deadline.Timeout
         }
       ) => Effect.Effect<
@@ -1998,7 +1997,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             ))
             if (resolved._tag === "Navigating") {
               if (guard) {
-                yield* io.disarmNavigating
+                yield* io.disarm
               }
               return { navigating: resolved.frame } as const
             }
@@ -2027,9 +2026,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             : "done" as const
         }).pipe(
           // A guard left armed would stop the page's next gesture: any failure after arming it removes it
-          Effect.onError(() =>
-            guard ? Effect.ignore(io.disarm) : Effect.void
-          )
+          Effect.onError(() => guard ? io.disarm : Effect.void)
         )
     )
   }
@@ -2417,10 +2414,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           lands?: ReadonlyArray<Target.NavigableId>,
           more?: boolean
         ) => Effect.Effect<void, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
-        /** Removes the guard the round armed: what stopped the gesture, if anything did. */
-        readonly disarm: Effect.Effect<Option.Option<string>>
-        /** Removes the guard before releasing the input permit to wait for a pending navigation. */
-        readonly disarmNavigating: Effect.Effect<void>
+        /** Removes the guard the round armed before releasing the input permit or switching paths. */
+        readonly disarm: Effect.Effect<void>
         /** The attempt this input belongs to, which any further check of the action's shares. */
         readonly attempt: object
         /**
@@ -2817,7 +2812,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 yield* Effect.raceFirst(
                   Fiber.join(removal).pipe(Effect.asVoid),
                   Runtime.navigationPending(owner.page, sourceFrame).pipe(Effect.asVoid)
-                )
+                ).pipe(BrowserClock.until(record.budget.at), Effect.asVoid)
               })
             }
             const again = yield* settle(answer).pipe(
@@ -2854,8 +2849,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             unconfirmed = sentInput
             const done = yield* perform(again.value.response, {
               send: send(again.value),
-              disarm,
-              disarmNavigating: disarmBeforeRetry(sourceFrameOf(again.value.routed)),
+              disarm: disarmBeforeRetry(sourceFrameOf(again.value.routed)),
               disarmSent: this.disarmSent(
                 answer.routed.document,
                 guardId,
