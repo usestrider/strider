@@ -4993,3 +4993,201 @@ describe("CDP navigation of a tab attached while it loads", () => {
       })
     ))
 })
+
+describe("CDP popup window size confirmation", () => {
+  const popupHarness = Effect.fn("popupHarness")(function*(
+    ownership: "launched" | "attached",
+    windows: Readonly<Record<string, { readonly windowId: number; readonly width: number; readonly height: number }>>
+  ) {
+    const browser = yield* makeBrowser
+    const commands: Array<Sent> = []
+    const ready = yield* Queue.unbounded<string>()
+    const reply = (command: Sent, result: object = {}) =>
+      browser.receive({ id: command.id, sessionId: command.sessionId, result })
+    yield* Effect.gen(function*() {
+      while (true) {
+        const command = yield* browser.next
+        commands.push(command)
+        const targetId = typeof command.params?.targetId === "string" ? command.params.targetId : undefined
+        if (command.method === "Browser.getWindowForTarget" && (targetId === undefined || !(targetId in windows))) {
+          yield* browser.receive({
+            id: command.id,
+            sessionId: command.sessionId,
+            error: { code: -32000, message: "No window for target" }
+          })
+          continue
+        }
+        const result = command.method === "Browser.getVersion"
+          ? {
+            protocolVersion: "1.3",
+            product: "Chrome/155.0.8059.79",
+            revision: "test",
+            userAgent: "HeadlessChrome",
+            jsVersion: "test"
+          }
+          : command.method === "Target.getBrowserContexts"
+          ? { browserContextIds: [], defaultBrowserContextId: "default" }
+          : command.method === "Browser.getWindowForTarget"
+          ? {
+            windowId: windows[targetId!]!.windowId,
+            bounds: { left: 0, top: 0, width: windows[targetId!]!.width, height: windows[targetId!]!.height }
+          }
+          : command.method === "Page.getFrameTree"
+          ? {
+            frameTree: {
+              frame: {
+                id: command.sessionId ?? "T1",
+                loaderId: "initial",
+                url: "https://example.test/",
+                securityOrigin: "https://example.test",
+                mimeType: "text/html"
+              }
+            }
+          }
+          : command.method === "Page.createIsolatedWorld"
+          ? { executionContextId: 1 }
+          : command.method === "Runtime.evaluate"
+          ? { result: { type: "object", value: [800, 600] } }
+          : {}
+        yield* reply(command, result)
+      }
+    }).pipe(Effect.forkScoped)
+    const adapter = yield* CdpAdapter.connect(browser.transport, {
+      ownership,
+      sink: (fact) => fact._tag === "PageReady" ? Queue.offer(ready, fact.page).pipe(Effect.asVoid) : Effect.void
+    })
+    const attach = (sessionId: string, targetId: string, waitingForDebugger: boolean, openerId?: string) =>
+      browser.receive({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId,
+          targetInfo: {
+            targetId,
+            type: "page",
+            title: "",
+            url: "https://example.test/",
+            attached: true,
+            browserContextId: "default",
+            ...(openerId === undefined ? {} : { openerId })
+          },
+          waitingForDebugger
+        }
+      }).pipe(Effect.andThen(Queue.take(ready)))
+    const viewports = (sessionId: string) =>
+      commands.filter((command) =>
+        command.sessionId === sessionId && command.method === "Emulation.setDeviceMetricsOverride"
+      ).map((command) => command.params)
+    return { adapter, browser, commands, attach, viewports }
+  })
+
+  it.effect("keeps the context's viewport for a tab in the opener's own window after a matching blocked open", () =>
+    Effect.gen(function*() {
+      const { adapter, attach, browser, viewports } = yield* popupHarness("launched", {
+        T1: { windowId: 1, width: 800, height: 600 },
+        T2: { windowId: 1, width: 800, height: 600 }
+      })
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+      })
+      yield* attach("S1", "T1", true)
+      yield* browser.receive({
+        sessionId: "S1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://example.test/blocked",
+          windowName: "",
+          windowFeatures: ["width=800", "height=566"],
+          userGesture: false
+        }
+      })
+      yield* attach("S2", "T2", true, "T1")
+      yield* browser.lose("test complete")
+      assert.deepStrictEqual(viewports("S2"), [{ width: 700, height: 700, deviceScaleFactor: 2, mobile: false }])
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps the context's viewport when a live opener's window cannot be read", () =>
+    Effect.gen(function*() {
+      const { adapter, attach, browser, viewports } = yield* popupHarness("launched", {
+        T2: { windowId: 2, width: 600, height: 334 }
+      })
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+      })
+      yield* attach("S1", "T1", true)
+      yield* browser.receive({
+        sessionId: "S1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://example.test/popup",
+          windowName: "",
+          windowFeatures: ["width=600", "height=300"],
+          userGesture: true
+        }
+      })
+      yield* attach("S2", "T2", true, "T1")
+      yield* browser.lose("test complete")
+      assert.deepStrictEqual(viewports("S2"), [{ width: 700, height: 700, deviceScaleFactor: 2, mobile: false }])
+    }).pipe(Effect.scoped))
+
+  it.effect("gives an attached-mode popup its asked size under a context viewport and drains its opener's queue", () =>
+    Effect.gen(function*() {
+      const { adapter, attach, browser, commands, viewports } = yield* popupHarness("attached", {
+        T1: { windowId: 1, width: 800, height: 600 },
+        T2: { windowId: 2, width: 600, height: 334 },
+        T3: { windowId: 3, width: 600, height: 334 }
+      })
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+      })
+      yield* attach("S1", "T1", false)
+      yield* browser.receive({
+        sessionId: "S1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://example.test/popup",
+          windowName: "",
+          windowFeatures: ["width=600", "height=300"],
+          userGesture: true
+        }
+      })
+      yield* attach("S2", "T2", false, "T1")
+      const beforeSecond = commands.filter((command) => command.method === "Browser.getWindowForTarget").length
+      yield* attach("S3", "T3", false, "T1")
+      const afterSecond = commands.filter((command) => command.method === "Browser.getWindowForTarget").length
+      yield* browser.lose("test complete")
+      assert.deepStrictEqual(viewports("S2"), [{ width: 600, height: 300, deviceScaleFactor: 2, mobile: false }])
+      assert.deepStrictEqual(viewports("S3"), [{ width: 700, height: 700, deviceScaleFactor: 2, mobile: false }])
+      assert.strictEqual(afterSecond, beforeSecond, "draining the opener's queue skips window lookups for later popups")
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps an attached-mode popup's asked size under a late context viewport", () =>
+    Effect.gen(function*() {
+      const { adapter, attach, browser, viewports } = yield* popupHarness("attached", {
+        T1: { windowId: 1, width: 800, height: 600 },
+        T2: { windowId: 2, width: 600, height: 334 }
+      })
+      yield* attach("S1", "T1", false)
+      yield* browser.receive({
+        sessionId: "S1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://example.test/popup",
+          windowName: "",
+          windowFeatures: ["width=600", "height=300"],
+          userGesture: true
+        }
+      })
+      yield* attach("S2", "T2", false, "T1")
+      assert.deepStrictEqual(viewports("S2"), [])
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+      })
+      yield* browser.lose("test complete")
+      assert.deepStrictEqual(viewports("S1"), [{ width: 700, height: 700, deviceScaleFactor: 2, mobile: false }])
+      assert.deepStrictEqual(viewports("S2"), [{ width: 600, height: 300, deviceScaleFactor: 2, mobile: false }])
+    }).pipe(Effect.scoped))
+})
