@@ -1063,6 +1063,16 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               code: "const error = new Error(\"renamed\"); error.name = \"my-name\"; throw error",
               header: "my-name: renamed"
             },
+            {
+              title: "an Error with a multiline message",
+              code: "throw new Error(\"first\\nsecond\")",
+              header: "Error: first\nsecond"
+            },
+            {
+              title: "an Error named uncaught exception",
+              code: "const error = new Error(\"named\"); error.name = \"uncaught exception\"; throw error",
+              header: "uncaught exception: named"
+            },
             { title: "a string containing a colon", code: "throw \"a: b\"", header: "a: b", string: true }
           ]
         ) {
@@ -1091,7 +1101,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                       "an Error has a stack even without a usual name or message"
                     )
                     const stack = Option.getOrThrow(error.stack)
-                    assert.strictEqual(stack.split("\n")[0], sample.header)
+                    assert.strictEqual(stack.split("\n    at ")[0], sample.header)
                     assert.include(stack, `    at ${script}:1:`)
                   }
                 }))
