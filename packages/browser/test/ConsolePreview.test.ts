@@ -97,7 +97,8 @@ describe("ConsolePreview.remote", () => {
       error(
         "Error: boom\n    at new F (http://x/a.js:1:2)\n    at async g (file:///a.js:3:4)\n    at Array.map (<anonymous>)" +
           "\n    at h (native)\n    at async Promise.all (index 0)\n    at eval (eval at f (http://x/a.js:1:2), <anonymous>:1:1)" +
-          "\n    at <anonymous>:1:5"
+          "\n    at eval (eval at f (http://x/a.js:1:2), <anonymous>)\n    at eval (https://example.test/a(b).js:3:8)" +
+          "\n    at https://example.test/a(b).js:3:8\n    at <anonymous>:1:5\n    at <anonymous>\n    at native"
       ),
       "Error: boom"
     )
@@ -108,6 +109,20 @@ describe("ConsolePreview.remote", () => {
       error("Error: boom\n    at message text\n    at message text\n    at <anonymous>:1:20"),
       "Error: boom\n    at message text"
     )
+    for (
+      const line of [
+        "    at see native",
+        "    at item index 0",
+        "    at user <anonymous>",
+        "    at note :1:2",
+        "    at https://example.test/a.js:1:2)"
+      ]
+    ) {
+      assert.strictEqual(
+        error(`Error: boom\n${line}\n${line}\n    at <anonymous>:1:20`),
+        `Error: boom\n${line}`
+      )
+    }
     assert.strictEqual(
       error("Error: boom\n    at a\nb\n    at a\nb\n    at f (http://x/a.js:1:2)"),
       "Error: boom\n    at a\nb"

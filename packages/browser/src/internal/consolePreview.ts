@@ -85,14 +85,15 @@ const element = (name: string, id: string | undefined, classes: string | undefin
 export type Engine = "v8" | "webkit"
 
 /**
- * How a V8 stack frame's location ends: `:line:col` after its URL, `<anonymous>` for a script with no URL, `native`,
- * or `index n` for an element of `Promise.all`. A URL may hold any character but a newline, parentheses included, so
- * a frame is known by its end, not its URL's characters.
+ * One line of V8's stack syntax: a parenthesized location `fn (location)` or `(location)`, or a bare location right
+ * after `    at `. URL locations require a non-whitespace character before `:line:col` (allowing spaces and parentheses
+ * inside URLs while rejecting prose like `    at note :1:2` and a stray trailing `)` without `(`); `<anonymous>`,
+ * `native`, and `index n` match only inside parentheses, after `, ` in an `eval` frame, or as a bare `<anonymous>` or
+ * `native`.
  */
-const location = String.raw`(?::\d+:\d+|<anonymous>|native|index \d+)`
-
-/** One line of V8's stack syntax: `    at f (location)`, `    at location`, or an `eval` frame's line. */
-const frame = String.raw`\n {4}at [^\n]*${location}\)?`
+const parenthesized = String.raw`(?:[^\n]* )?\((?:[^\n]*\S:\d+:\d+|[^\n]*, <anonymous>|<anonymous>|native|index \d+)\)`
+const bare = String.raw`(?:[^\n]*\S:\d+:\d+|[^\n]*, <anonymous>|<anonymous>|native)`
+const frame = String.raw`\n {4}at (?:${parenthesized}|${bare})`
 
 /** Frames at the end of a description, and a description's tail that is frames alone. */
 const frames = new RegExp(String.raw`(?:${frame})+$`)
