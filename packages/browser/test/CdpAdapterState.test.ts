@@ -7847,6 +7847,411 @@ describe("CDP shared worker script patterns", () => {
       assert.isFalse(target.unroutedAuthPauses?.has("F1") ?? false)
     }).pipe(Effect.scoped))
 
+  it.effect("releases the page's auth pause record when a shared worker script fails or the worker ends", () =>
+    Effect.gen(function*() {
+      const continued = new Map<string, Deferred.Deferred<void>>([
+        ["F1", yield* Deferred.make<void>()],
+        ["F2", yield* Deferred.make<void>()]
+      ])
+      const wire = {
+        ...session,
+        send: (command: { method: string; params?: { requestId?: string } }) => {
+          const hit = command.method === "Fetch.continueRequest" && command.params?.requestId !== undefined
+            ? continued.get(command.params.requestId)
+            : undefined
+          return hit !== undefined ? Deferred.succeed(hit, undefined).pipe(Effect.as({})) : Effect.succeed({})
+        }
+      } as unknown as ProtocolClient.Session
+      const { state, page, target } = yield* withPage(wire)
+      Object.assign(target, { page })
+      state.targets.set(wire, target)
+      state.registry.add({ _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/routed`],
+        phases: ["request", "auth"]
+      }, state.ids.registration())
+      yield* Declare.carryIntercepts(state, target)
+      const makeWorker = Effect.fnUntraced(function*(id: string) {
+        const worker: State.TargetEntry = {
+          ...target,
+          page: undefined,
+          kind: "shared_worker",
+          targetId: id,
+          session: { ...session, key: `worker-${id}` as Protocol.SessionKey },
+          intercepts: "",
+          interceptWrites: undefined,
+          unroutedAuthPauses: undefined,
+          ended: false,
+          interceptsWritten: yield* Deferred.make<void>()
+        }
+        state.targetsById.set(worker.targetId, worker)
+        state.targets.set(worker.session, worker)
+        state.workerContexts.set(worker, page.context)
+        return worker
+      })
+      const failingWorker = yield* makeWorker("W1")
+      const endingWorker = yield* makeWorker("W2")
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const pageEvent = { state, target, received: 0 }
+      for (
+        const [fetchId, worker, path] of [
+          ["F1", failingWorker, "/worker-fail.js"],
+          ["F2", endingWorker, "/worker-end.js"]
+        ] as const
+      ) {
+        const url = `${origin}${path}`
+        const start = sent(url)
+        handlers.apply("Network.requestWillBeSent", {
+          ...start,
+          requestId: worker.targetId,
+          loaderId: "",
+          documentURL: url,
+          type: "Script"
+        }, pageEvent)
+        handlers.apply("Fetch.requestPaused", {
+          requestId: fetchId,
+          networkId: worker.targetId,
+          frameId: "T1",
+          resourceType: "Other",
+          request: start.request
+        }, pageEvent)
+        yield* Deferred.succeed(worker.interceptsWritten!, undefined)
+      }
+      yield* state.buffer.flush
+      yield* Deferred.await(continued.get("F1")!)
+      yield* Deferred.await(continued.get("F2")!)
+      assert.isTrue(target.unroutedAuthPauses?.has("F1"))
+      assert.isTrue(target.unroutedAuthPauses?.has("F2"))
+
+      handlers.apply("Network.loadingFailed", {
+        requestId: failingWorker.targetId,
+        timestamp: 2,
+        type: "Script",
+        errorText: "net::ERR_FAILED"
+      }, { state, target: failingWorker, received: 0 })
+      assert.isFalse(target.unroutedAuthPauses?.has("F1") ?? false)
+      assert.isTrue(target.unroutedAuthPauses?.has("F2"))
+
+      Targets.ended(state, endingWorker.session, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+      assert.isFalse(target.unroutedAuthPauses?.has("F2") ?? false)
+    }).pipe(Effect.scoped))
+
+  it.effect("does not record a stale auth pause entry when a shared worker ends while waiting for interceptsWritten", () =>
+    Effect.gen(function*() {
+      const continued = new Map<string, Deferred.Deferred<void>>([
+        ["F1", yield* Deferred.make<void>()],
+        ["F2", yield* Deferred.make<void>()]
+      ])
+      const wire = {
+        ...session,
+        send: (command: { method: string; params?: { requestId?: string } }) => {
+          const hit = command.method === "Fetch.continueRequest" && command.params?.requestId !== undefined
+            ? continued.get(command.params.requestId)
+            : undefined
+          return hit !== undefined ? Deferred.succeed(hit, undefined).pipe(Effect.as({})) : Effect.succeed({})
+        }
+      } as unknown as ProtocolClient.Session
+      const { state, page, target } = yield* withPage(wire)
+      Object.assign(target, { page })
+      state.targets.set(wire, target)
+      state.registry.add({ _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/routed`],
+        phases: ["request", "auth"]
+      }, state.ids.registration())
+      yield* Declare.carryIntercepts(state, target)
+      const makeWorker = Effect.fnUntraced(function*(id: string) {
+        const worker: State.TargetEntry = {
+          ...target,
+          page: undefined,
+          kind: "shared_worker",
+          targetId: id,
+          session: { ...session, key: `worker-${id}` as Protocol.SessionKey },
+          intercepts: "",
+          interceptWrites: undefined,
+          unroutedAuthPauses: undefined,
+          ended: false,
+          interceptsWritten: yield* Deferred.make<void>()
+        }
+        state.targetsById.set(worker.targetId, worker)
+        state.targets.set(worker.session, worker)
+        state.workerContexts.set(worker, page.context)
+        return worker
+      })
+      const workerOnly = yield* makeWorker("W1")
+      const workerCatchAll = yield* makeWorker("W2")
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const pageEvent = { state, target, received: 0 }
+
+      // 1. Paused via `onlyForWorkerScripts`, worker ends before `interceptsWritten` resolves.
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "F1",
+        networkId: workerOnly.targetId,
+        frameId: "T1",
+        resourceType: "Other",
+        request: sent(`${origin}/worker-only.js`).request
+      }, pageEvent)
+      Targets.ended(state, workerOnly.session, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+      yield* state.buffer.flush
+      yield* Deferred.await(continued.get("F1")!)
+      assert.isFalse(target.unroutedAuthPauses?.has("F1") ?? false)
+
+      // 2. Paused under a catch-all pattern (`fromCatchAll`), worker ends before `interceptsWritten` resolves.
+      target.holdsWorkerScripts = false
+      target.catchesAllRequests = true
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "F2",
+        networkId: workerCatchAll.targetId,
+        frameId: "T1",
+        resourceType: "Other",
+        request: sent(`${origin}/worker-catchall.js`).request
+      }, pageEvent)
+      Targets.ended(state, workerCatchAll.session, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+      yield* state.buffer.flush
+      yield* Deferred.await(continued.get("F2")!)
+      assert.isFalse(target.unroutedAuthPauses?.has("F2") ?? false)
+    }).pipe(Effect.scoped))
+
+  it.effect("releases an out-of-process iframe's auth pause record when a shared worker receives its script response", () =>
+    Effect.gen(function*() {
+      const continued = yield* Deferred.make<void>()
+      const iframeWire = {
+        ...session,
+        key: "iframe" as Protocol.SessionKey,
+        send: (command: { method: string }) =>
+          command.method === "Fetch.continueRequest"
+            ? Deferred.succeed(continued, undefined).pipe(Effect.as({}))
+            : Effect.succeed({})
+      } as unknown as ProtocolClient.Session
+      const { state, page, target } = yield* withPage()
+      Object.assign(target, { page })
+      state.targets.set(target.session, target)
+      const iframe: State.TargetEntry = {
+        ...target,
+        page,
+        kind: "iframe",
+        targetId: "IF1",
+        session: iframeWire,
+        intercepts: "",
+        interceptWrites: undefined,
+        unroutedAuthPauses: undefined,
+        ended: false
+      }
+      state.targets.set(iframeWire, iframe)
+      state.registry.add({ _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/routed`],
+        phases: ["request", "auth"]
+      }, state.ids.registration())
+      yield* Declare.carryIntercepts(state, iframe)
+      const worker: State.TargetEntry = {
+        ...target,
+        page: undefined,
+        kind: "shared_worker",
+        targetId: "W1",
+        session: { ...session, key: "worker" as Protocol.SessionKey },
+        intercepts: "",
+        interceptWrites: undefined,
+        unroutedAuthPauses: undefined,
+        ended: false,
+        interceptsWritten: yield* Deferred.make<void>()
+      }
+      state.targetsById.set(worker.targetId, worker)
+      state.targets.set(worker.session, worker)
+      state.workerContexts.set(worker, page.context)
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const url = `${origin}/iframe-worker.js`
+      const start = sent(url)
+      const iframeEvent = { state, target: iframe, received: 0 }
+      handlers.apply("Network.requestWillBeSent", {
+        ...start,
+        requestId: worker.targetId,
+        loaderId: "",
+        documentURL: url,
+        type: "Script"
+      }, iframeEvent)
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "F1",
+        networkId: worker.targetId,
+        frameId: "IF1",
+        resourceType: "Other",
+        request: start.request
+      }, iframeEvent)
+      yield* Deferred.succeed(worker.interceptsWritten!, undefined)
+      yield* state.buffer.flush
+      yield* Deferred.await(continued)
+      assert.isTrue(iframe.unroutedAuthPauses?.has("F1"))
+
+      handlers.apply("Network.responseReceived", {
+        ...landed,
+        requestId: worker.targetId,
+        loaderId: "",
+        type: "Script",
+        frameId: undefined,
+        response: { ...landed.response, url }
+      }, { state, target: worker, received: 0 })
+      assert.isFalse(iframe.unroutedAuthPauses?.has("F1") ?? false)
+    }).pipe(Effect.scoped))
+
+  it.effect("releases the page's credential hold on shared-worker response and clears the attempt on finish, failure, or worker end", () =>
+    Effect.gen(function*() {
+      const run = Effect.fnUntraced(function*(endBy: "finish" | "failed" | "ended") {
+        const calls: Array<{ method: string; params: unknown }> = []
+        const mock = {
+          ...session,
+          start: () => Effect.succeed(Effect.succeed({})),
+          send: (command: { method: string; params: unknown }) =>
+            Effect.sync(() => {
+              calls.push({ method: command.method, params: command.params })
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page, target } = yield* withPage(mock)
+        Object.assign(target, { page })
+        state.targets.set(mock, target)
+        const url = `${origin}/worker.js`
+        yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+          _tag: "Intercept",
+          patterns: [url],
+          phases: ["auth"]
+        })
+        const worker: State.TargetEntry = {
+          ...target,
+          page: undefined,
+          kind: "shared_worker",
+          targetId: "W1",
+          session: { ...session, key: "worker" as Protocol.SessionKey },
+          intercepts: "",
+          interceptWrites: undefined,
+          unroutedAuthPauses: undefined,
+          ended: false,
+          interceptsWritten: yield* Deferred.make<void>()
+        }
+        state.targetsById.set(worker.targetId, worker)
+        state.targets.set(worker.session, worker)
+        state.workerContexts.set(worker, page.context)
+        calls.length = 0
+
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const start = sent(url)
+        const pageEvent = { state, target, received: 0 }
+        handlers.apply("Network.requestWillBeSent", {
+          ...start,
+          requestId: worker.targetId,
+          loaderId: "",
+          documentURL: url,
+          type: "Script"
+        }, pageEvent)
+        handlers.apply("Fetch.requestPaused", {
+          requestId: "F1",
+          networkId: worker.targetId,
+          frameId: "T1",
+          resourceType: "Other",
+          request: start.request
+        }, pageEvent)
+        yield* Deferred.succeed(worker.interceptsWritten!, undefined)
+        yield* state.buffer.flush
+        handlers.apply("Fetch.authRequired", {
+          requestId: "F1",
+          frameId: "T1",
+          resourceType: "Other",
+          request: start.request,
+          authChallenge: { source: "Server", origin, scheme: "basic", realm: "worker" }
+        }, pageEvent)
+        const obligation = [...state.obligations.values()][0]!
+        yield* Obligations.resolve(state, obligation.id, {
+          _tag: "ProvideCredentials",
+          username: "user",
+          password: "secret",
+          once: true
+        })
+        const scope = State.credentialsScope(target)
+        assert.strictEqual(state.credentialsAttempted.get(scope)?.get(worker.targetId), target)
+        assert.deepStrictEqual(
+          calls.filter((command) => command.method === "Fetch.enable"),
+          [{
+            method: "Fetch.enable",
+            params: {
+              patterns: [
+                { urlPattern: url, requestStage: "Request" },
+                { urlPattern: "*", requestStage: "Request" }
+              ],
+              handleAuthRequests: true
+            }
+          }]
+        )
+        calls.length = 0
+
+        if (endBy === "finish") {
+          const workerEvent = { state, target: worker, received: 0 }
+          handlers.apply("Network.responseReceived", {
+            ...landed,
+            requestId: worker.targetId,
+            loaderId: "",
+            type: "Script",
+            frameId: undefined,
+            response: { ...landed.response, url }
+          }, workerEvent)
+          yield* state.buffer.flush
+          assert.isTrue(state.credentialsAttempted.get(scope)?.has(worker.targetId))
+          assert.isUndefined(state.credentialsAttempted.get(scope)?.get(worker.targetId))
+          assert.deepStrictEqual(
+            calls.filter((command) => command.method === "Fetch.enable" || command.method === "Fetch.disable"),
+            [{
+              method: "Fetch.enable",
+              params: {
+                patterns: [{ urlPattern: url, requestStage: "Request" }],
+                handleAuthRequests: true
+              }
+            }]
+          )
+          handlers.apply("Network.loadingFinished", {
+            requestId: worker.targetId,
+            timestamp: 2,
+            encodedDataLength: 20
+          }, workerEvent)
+          assert.isFalse(state.credentialsAttempted.get(scope)?.has(worker.targetId) ?? false)
+        } else if (endBy === "failed") {
+          handlers.apply("Network.loadingFailed", {
+            requestId: worker.targetId,
+            timestamp: 2,
+            type: "Script",
+            errorText: "net::ERR_FAILED"
+          }, { state, target: worker, received: 0 })
+          yield* state.buffer.flush
+          assert.isFalse(state.credentialsAttempted.get(scope)?.has(worker.targetId) ?? false)
+          assert.deepStrictEqual(
+            calls.filter((command) => command.method === "Fetch.enable" || command.method === "Fetch.disable"),
+            [{
+              method: "Fetch.enable",
+              params: {
+                patterns: [{ urlPattern: url, requestStage: "Request" }],
+                handleAuthRequests: true
+              }
+            }]
+          )
+        } else {
+          Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+          yield* state.buffer.flush
+          assert.isFalse(state.credentialsAttempted.get(scope)?.has(worker.targetId) ?? false)
+          assert.deepStrictEqual(
+            calls.filter((command) => command.method === "Fetch.enable" || command.method === "Fetch.disable"),
+            [{
+              method: "Fetch.enable",
+              params: {
+                patterns: [{ urlPattern: url, requestStage: "Request" }],
+                handleAuthRequests: true
+              }
+            }]
+          )
+        }
+      })
+
+      yield* run("finish")
+      yield* run("failed")
+      yield* run("ended")
+    }).pipe(Effect.scoped))
+
   for (const phase of ["request", "auth"] as const) {
     it.effect(`does not add an Other pattern when the ${phase} pattern already pauses every request`, () =>
       Effect.gen(function*() {
