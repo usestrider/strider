@@ -1310,7 +1310,18 @@ export const restoreContext = (state: State, context: ContextEntry) => {
           choosesFiles(target)
             ? Page.setInterceptFileChooserDialog({
               enabled: state.registry.fileChooser(placement(target.page!))
-            }).pipe(Protocol.on(target.session), releaseErrors)
+            }).pipe(
+              Protocol.on(target.session),
+              Effect.tapError((error) =>
+                target.kind === "iframe" && !target.ended && rendererGone(target) &&
+                  error.reason._tag === "SessionEnded" && error.reason.why === "crashed"
+                  ? Effect.sync(() => {
+                    target.missedFileChooser = true
+                  })
+                  : Effect.void
+              ),
+              releaseErrors
+            )
             : Effect.void
         ], { discard: true })
       },
