@@ -972,6 +972,88 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         timeout
       )
 
+      it.effect(
+        "keeps a relative sourceURL name in an uncaught exception's stack",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const evalCode = [
+              "a()",
+              "function a() {",
+              `  throw new Error("named eval")`,
+              "}",
+              "//# sourceURL=myscript.js"
+            ].join("\n")
+            const scriptCode = [
+              "a()",
+              "function a() {",
+              `  throw new Error("named script")`,
+              "}",
+              "//# sourceURL=myscript.js"
+            ].join("\n")
+            const crossScript = `${served.crossSite}/script?js=${encodeURIComponent(scriptCode)}`
+            const url = fixtureUrl(served.origin, "<p>sourceURL</p>")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              // Timer started from page.evaluateInMainWorld hits Chromium's no-object fallback path, Firefox's
+              // v8Stack path, and stock WebKit's native `eval` frame handling.
+              const thrownEval = yield* UncaughtException.next(page, { message: "named eval" })
+              yield* page.evaluateInMainWorld((code: string) => {
+                setTimeout(() => {
+                  // oxlint-disable-next-line eslint/no-eval -- evaluates page-side sourceURL trigger
+                  globalThis.eval(code)
+                })
+              }, evalCode)
+              const fromEval = yield* thrownEval
+              assert.strictEqual(fromEval.stackTrace[0]?.functionName, "a")
+              assert.isTrue(Option.isNone(fromEval.stackTrace[0]!.url))
+              assert.isTrue(Option.isNone(fromEval.stackTrace[1]!.url))
+              const evalStack = Option.getOrThrow(fromEval.stack)
+              if (name === "WebKit") {
+                // Stock WebKit ignores `//# sourceURL=` comments and emits `[native code]` at 0:0 for `eval`
+                assert.isTrue(
+                  evalStack.startsWith(
+                    "Error: named eval\n    at a (<anonymous>:3:18)\n    at <anonymous>:1:2\n    at eval\n"
+                  ),
+                  `unexpected WebKit eval stack:\n${evalStack}`
+                )
+              } else {
+                const topEvalFrame = name === "Chromium" ? "    at eval (myscript.js:1:1)" : "    at myscript.js:1:1"
+                assert.isTrue(
+                  evalStack.startsWith(`Error: named eval\n    at a (myscript.js:3:9)\n${topEvalFrame}\n`),
+                  `unexpected ${name} eval stack:\n${evalStack}`
+                )
+              }
+
+              // Cross-origin script with a relative sourceURL also hits Chromium's no-object fallback path and leaves
+              // the script's top-level frame unnamed (`at myscript.js:1:1`) on both Chromium and Firefox.
+              const thrownScript = yield* UncaughtException.next(page, { message: "named script" })
+              yield* page.evaluateInMainWorld((src: string) => {
+                const tag = document.createElement("script")
+                tag.src = src
+                document.body.appendChild(tag)
+              }, crossScript)
+              const fromScript = yield* thrownScript
+              assert.deepStrictEqual(fromScript.stackTrace.map((frame) => frame.functionName), ["a", ""])
+              if (name === "WebKit") {
+                assert.strictEqual(
+                  Option.getOrUndefined(fromScript.stack),
+                  `Error: named script\n    at a (${crossScript}:3:34)\n    at ${crossScript}:1:2`
+                )
+              } else {
+                assert.isTrue(Option.isNone(fromScript.stackTrace[0]!.url))
+                assert.isTrue(Option.isNone(fromScript.stackTrace[1]!.url))
+                assert.strictEqual(
+                  Option.getOrUndefined(fromScript.stack),
+                  "Error: named script\n    at a (myscript.js:3:9)\n    at myscript.js:1:1"
+                )
+              }
+            }))
+          }),
+        timeout
+      )
+
       for (const crossOrigin of [false, true]) {
         for (
           const sample of [
