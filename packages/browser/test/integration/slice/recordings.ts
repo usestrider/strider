@@ -16,6 +16,7 @@ import {
   Dialog,
   Expect,
   Har,
+  NetworkConnection,
   NetworkRequest,
   NetworkRequestEnd,
   NetworkResponse,
@@ -782,8 +783,13 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
                 content: "attach",
                 webSocketFrames: native ? true : { implementation: "script" }
               })
+              const watched = yield* NetworkConnection.next(page, {
+                kind: "webSocket",
+                observedBy: native ? "browser" : "script"
+              })
               yield* page.goto(yield* fixture(socketExchange), { waitUntil: "load" })
               yield* page.evaluateInMainWorld(() => (window as unknown as { exchanged: Promise<void> }).exchanged)
+              yield* (yield* watched).closed
               yield* har.exportHar(out)
             }))
             const files = yield* unzip(out)
