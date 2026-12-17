@@ -88,6 +88,12 @@ const refuseMissing = Effect.fnUntraced(function*(
   }
 })
 
+/** Resolves a `Local` path the same way native and transferred uploads do. */
+const resolveLocal = (runtime: Runtime.Runtime, given: string): Option.Option<string> =>
+  runtime.model.adapter.ownership === "launched" && isAbsolute(given)
+    ? Option.some(given)
+    : Option.map(runtime.path, (path) => path.resolve(given))
+
 /**
  * Select native paths for launched browsers and caller-side transfer for attached browsers, with each file's
  * kind. A folder is refused where the browser takes files only, and from a transferred selection, which holds files.
@@ -95,7 +101,6 @@ const refuseMissing = Effect.fnUntraced(function*(
 export const prepare = Effect.fnUntraced(
   function*(runtime: Runtime.Runtime, files: ReadonlyArray<FileInput.FileInput>) {
     const sources = files.map(source)
-    const selected = yield* kinds(runtime, sources)
     const native = (from: Source): from is Extract<Source, { readonly _tag: "Local" | "Remote" }> =>
       from._tag === "Remote" || (from._tag === "Local" && runtime.model.adapter.ownership === "launched")
     const paths = sources.filter(native)
@@ -110,7 +115,7 @@ export const prepare = Effect.fnUntraced(
       )
     }
     const resolve = (given: string) =>
-      isAbsolute(given) ? Effect.succeed(given) : Option.match(runtime.path, {
+      Option.match(resolveLocal(runtime, given), {
         onNone: () =>
           Effect.fail(
             new Reason.InvalidInput({
@@ -119,17 +124,19 @@ export const prepare = Effect.fnUntraced(
               hint: "The browser layer was built without Path"
             })
           ),
-        onSome: (path) => Effect.succeed(path.resolve(given))
+        onSome: Effect.succeed
       })
     if (paths.length > 0) {
       const files = yield* Effect.forEach(
         paths,
         (from) => from._tag === "Remote" ? Effect.succeed(from.path) : resolve(from.path)
       )
+      const selected = yield* kinds(runtime, paths)
       yield* refuseFolders(runtime, selected)
       yield* refuseMissing(runtime, paths, files)
       return { _tag: "Paths", files, kinds: selected } as const
     }
+    const selected = yield* kinds(runtime, sources)
     if (selected.includes("Folder")) {
       return yield* Effect.fail(
         new Reason.InvalidInput({
@@ -242,8 +249,9 @@ function discardUpload(collector: Collector) {
 export type Kind = "Folder" | "File" | "Unknown"
 
 /**
- * Each source's kind: a `Local` path read through the captured `FileSystem` (unknown without one, or where it
- * can't be read), made bytes a file, and a `Remote` path unknown.
+ * Each source's kind: a `Local` path resolved and read through the captured `FileSystem` (unknown without the
+ * services needed to resolve and read it, or where it can't be read), made bytes a file, and a `Remote` path
+ * unknown.
  */
 export const kinds = (
   runtime: Runtime.Runtime,
@@ -252,7 +260,9 @@ export const kinds = (
   Effect.forEach(sources, (from): Effect.Effect<Kind> => {
     if (from._tag === "Bytes") return Effect.succeed("File")
     if (from._tag === "Remote" || Option.isNone(runtime.fileSystem)) return Effect.succeed("Unknown")
-    return runtime.fileSystem.value.stat(from.path).pipe(
+    const resolved = resolveLocal(runtime, from.path)
+    if (Option.isNone(resolved)) return Effect.succeed("Unknown")
+    return runtime.fileSystem.value.stat(resolved.value).pipe(
       Effect.map((info): Kind => info.type === "Directory" ? "Folder" : "File"),
       Effect.orElseSucceed((): Kind => "Unknown")
     )

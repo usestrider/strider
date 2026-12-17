@@ -43,8 +43,9 @@ const toFileChooser = (chooser: Model.FileChooserEvent): FileChooser.FileChooser
 /**
  * Checks the files before they are chosen, so a selection the chooser can't take fails the handler: a folder by
  * path where the browser takes files only, then, against the chooser's input, a folder for an input without
- * `webkitdirectory`, or files for one with it. Where the browser didn't say which input opened the chooser, or no
- * file's kind is known here, the browser decides. A failed read of the input fails the handler.
+ * `webkitdirectory`, or files, or more than one folder, for one with it. Where the browser didn't say which input
+ * opened the chooser, or at most one file is chosen and no file's kind is known here, the browser decides. A failed
+ * read of the input fails the handler.
  */
 const fits = Effect.fnUntraced(function*(
   runtime: Runtime.Runtime,
@@ -59,7 +60,7 @@ const fits = Effect.fnUntraced(function*(
   if (runtime.model.adapter.ownership === "launched") {
     yield* FileInputImpl.refuseFolders(runtime, selected).pipe(Effect.mapError(refused))
   }
-  if (Option.isNone(chooser.element) || selected.every((kind) => kind === "Unknown")) return
+  if (Option.isNone(chooser.element) || (selected.length <= 1 && selected.every((kind) => kind === "Unknown"))) return
   const record = yield* Operation.start("FileChooser.handle")
   yield* FileInputImpl.checkSelection(runtime, chooser.element.value, selected, {
     page: Option.some(page),
