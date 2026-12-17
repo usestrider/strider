@@ -105,7 +105,7 @@ const handler: http.RequestListener = (request, response) => {
   } else if (request.url === "/hoisted-sw.js") {
     send(
       "text/javascript",
-      "function ServiceWorker() {} function Object() {} function Reflect() {} function Function() {} function EventTarget() {} function self() {} function globalThis() {}"
+      "var serviceWorker; function ServiceWorker() {} function Object() {} function Reflect() {} function Function() {} function EventTarget() {} function self() {} function globalThis() {}"
     )
   } else if (request.url === "/module-sw.js") {
     send("text/javascript", "const { ServiceWorker } = globalThis;")

@@ -7392,4 +7392,98 @@ describe("CDP paused cross-site iframe initialization", () => {
       Effect.provideService(Logger.CurrentLoggers, new Set([logger]))
     )
   })
+
+  it.effect(
+    "uses a per-connection non-identifier service-worker redundancy binding and ignores unrelated binding calls",
+    () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const connectWithServiceWorker = Effect.gen(function*() {
+            const browser = yield* makeBrowser
+            const commands: Array<Sent> = []
+            yield* Effect.gen(function*() {
+              while (true) {
+                const command = yield* browser.next
+                commands.push(command)
+                const result = command.method === "Browser.getVersion"
+                  ? {
+                    protocolVersion: "1.3",
+                    product: "Chrome/155.0.8059.79",
+                    revision: "test",
+                    userAgent: "HeadlessChrome",
+                    jsVersion: "test"
+                  }
+                  : command.method === "Target.getBrowserContexts"
+                  ? { browserContextIds: [] }
+                  : command.method === "Debugger.setInstrumentationBreakpoint"
+                  ? { breakpointId: "bp-1" }
+                  : {}
+                yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+              }
+            }).pipe(Effect.forkScoped)
+            yield* CdpAdapter.connect(browser.transport, {
+              ownership: "launched",
+              sink: () => Effect.void
+            })
+            yield* browser.receive({
+              method: "Target.attachedToTarget",
+              params: {
+                sessionId: "SW",
+                targetInfo: {
+                  targetId: "W1",
+                  type: "service_worker",
+                  title: "",
+                  url: "https://worker.test/sw.js",
+                  attached: true,
+                  browserContextId: "default"
+                },
+                waitingForDebugger: true
+              }
+            })
+            yield* drain
+            const addBinding = commands.find((command) =>
+              command.sessionId === "SW" && command.method === "Runtime.addBinding"
+            )
+            assert.isDefined(addBinding)
+            const name = addBinding.params?.name
+            assert.isString(name)
+            return { browser, commands, name }
+          })
+
+          const first = yield* connectWithServiceWorker
+          const second = yield* connectWithServiceWorker
+
+          assert.include(first.name, ":")
+          assert.include(second.name, ":")
+          assert.notStrictEqual(first.name, second.name)
+
+          const detaches = () => first.commands.filter((command) => command.method === "Target.detachFromTarget")
+
+          yield* first.browser.receive({
+            sessionId: "SW",
+            method: "Runtime.bindingCalled",
+            params: { name: "__striderServiceWorkerRedundant", payload: "", executionContextId: 1 }
+          })
+          yield* first.browser.receive({
+            sessionId: "SW",
+            method: "Runtime.bindingCalled",
+            params: { name: second.name, payload: "", executionContextId: 1 }
+          })
+          yield* drain
+          assert.strictEqual(detaches().length, 0)
+
+          yield* first.browser.receive({
+            sessionId: "SW",
+            method: "Runtime.bindingCalled",
+            params: { name: first.name, payload: "", executionContextId: 1 }
+          })
+          yield* drain
+          assert.strictEqual(detaches().length, 1)
+          assert.strictEqual(detaches()[0]?.params?.sessionId, "SW")
+
+          yield* first.browser.lose("test complete")
+          yield* second.browser.lose("test complete")
+        })
+      ).pipe(Effect.scoped)
+  )
 })
