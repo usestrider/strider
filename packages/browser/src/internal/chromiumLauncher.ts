@@ -170,16 +170,22 @@ const checkArgs = (options: Settings) =>
  */
 const refuseConflict = (options: Settings) => {
   if (options.startupWindow) {
-    const found = Launch.findSwitch([
-      { input: "profile", args: options.profileArgs },
-      { input: "args", args: options.args }
-    ], commandLine, noStartupWindowSwitches)
+    const found = Launch.findSwitch(
+      [
+        { input: "profile", args: options.profileArgs },
+        { input: "args", args: options.args }
+      ],
+      commandLine,
+      noStartupWindowSwitches
+    )
     return found === undefined
       ? Effect.void
       : Launch.invalidInput({
         input: found.input,
         expected: "no --no-startup-window or -no-startup-window when startupWindow is true",
-        hint: `${JSON.stringify(found.raw)} removes the startup window that startupWindow: true asks for; set one of them`
+        hint: `${
+          JSON.stringify(found.raw)
+        } removes the startup window that startupWindow: true asks for; set one of them`
       }, "check the options")
   }
   const source = options.profileArgs !== undefined && opensPage(options.profileArgs)

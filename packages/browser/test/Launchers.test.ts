@@ -630,7 +630,81 @@ describe("Chromium launcher", () => {
           })).pipe(flipLaunch, Effect.provide(NodeSocket.layerWebSocketConstructor))
           assert.strictEqual(switchesOnly.reason._tag, "ExecutableNotFound")
         }))
+
+      it.effect(`over ${transport}, refuses --no-startup-window in args or profileArgs when startupWindow is true`, () =>
+        Effect.gen(function*() {
+          for (
+            const raw of ["--no-startup-window", "-no-startup-window", " --no-startup-window", "--no-startup-window=1"]
+          ) {
+            const fromArgs = yield* Effect.scoped(launch({
+              executablePath: "/nowhere/chrome",
+              startupWindow: true,
+              args: ["--lang=de", raw]
+            })).pipe(flipLaunch, Effect.provide(NodeSocket.layerWebSocketConstructor))
+            assert(fromArgs.reason._tag === "InvalidInput", raw)
+            assert.strictEqual(fromArgs.reason.input, "args", raw)
+            assert.include(fromArgs.reason.hint, JSON.stringify(raw), raw)
+            assert.deepStrictEqual(fromArgs.diagnostics.progress.map((step) => step.step), ["check the options"], raw)
+          }
+
+          for (const raw of ["--no-startup-window", "-no-startup-window"]) {
+            const fromProfile = yield* Effect.scoped(launch({
+              executablePath: "/nowhere/chrome",
+              startupWindow: true,
+              profileArgs: [raw]
+            })).pipe(flipLaunch, Effect.provide(NodeSocket.layerWebSocketConstructor))
+            assert(fromProfile.reason._tag === "InvalidInput", raw)
+            assert.strictEqual(fromProfile.reason.input, "profile", raw)
+            assert.include(fromProfile.reason.hint, JSON.stringify(raw), raw)
+            assert.deepStrictEqual(
+              fromProfile.diagnostics.progress.map((step) => step.step),
+              ["check the options"],
+              raw
+            )
+          }
+
+          // After `--`, the switch is an operand and reaches the executable check
+          for (
+            const options of [
+              { args: ["--", "--no-startup-window"] },
+              { profileArgs: ["--"], args: ["--no-startup-window"] }
+            ] as const
+          ) {
+            const afterTerminator = yield* Effect.scoped(launch({
+              executablePath: "/nowhere/chrome",
+              startupWindow: true,
+              ...options
+            })).pipe(flipLaunch, Effect.provide(NodeSocket.layerWebSocketConstructor))
+            assert.strictEqual(afterTerminator.reason._tag, "ExecutableNotFound")
+          }
+        }))
     }
+
+    it.effect("reads whether args remove Chromium's startup window under Chromium's switch rules", () =>
+      Effect.sync(() => {
+        for (
+          const args of [
+            ["--no-startup-window"],
+            ["-no-startup-window"],
+            [" --no-startup-window "],
+            ["--no-startup-window=1"],
+            ["--lang=de", "-no-startup-window=1"]
+          ]
+        ) {
+          assert.isTrue(ChromiumLauncher.removesStartupWindow(args), JSON.stringify(args))
+        }
+        for (
+          const args of [
+            undefined,
+            [],
+            ["--lang=de"],
+            ["--", "--no-startup-window"],
+            ["--", "-no-startup-window"]
+          ]
+        ) {
+          assert.isFalse(ChromiumLauncher.removesStartupWindow(args), JSON.stringify(args))
+        }
+      }))
 
     it.effect("states a fine pointer with hover when headless, before the caller's arguments, and not when headed", () =>
       Effect.sync(() => {
