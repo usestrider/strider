@@ -295,6 +295,33 @@ export class HeaderField extends Schema.Class<HeaderField>("@usestrider/browser/
  * It stays the request as the page made it when a route changes it; `continued` gives the
  * request the route sent.
  *
+ * `wallTime` is when the browser started this hop, by the browser's wall clock, in milliseconds since the Unix
+ * epoch, so a host busy when the request event arrives doesn't move it. Each redirect hop has its own. `at` is when
+ * Strider handled the request's event, on its monotonic clock.
+ *
+ * **Gotchas**
+ *
+ * `wallTime` is always a time a `Date` can hold: a finite number within ±8.64e15. Constructing or decoding a
+ * request with another value fails. Where the browser gives no wall time, or one outside that range,
+ * `wallTime` is the host's wall clock as Strider handled the event: a hop a route paused before the browser reported
+ * its request, Chromium's unannounced dedicated-worker script redirects, a response stock WebKit served from its
+ * memory cache, and requests in `Browser.layerTest`.
+ *
+ * **Example** (When the browser started a page's document request)
+ *
+ * ```ts import.meta.vitest
+ * import { Browser, NetworkRequest } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const startedAt = Effect.fn("startedAt")(function*() {
+ *   const page = yield* Browser.newPage()
+ *   const sent = yield* NetworkRequest.next(page, { url: "https://example.com/" })
+ *   yield* page.goto("https://example.com")
+ *   const request = yield* sent
+ *   return new Date(request.wallTime).toISOString()
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -308,6 +335,7 @@ export class NetworkRequest extends Schema.Class<NetworkRequest>("@usestrider/br
   resourceType: ResourceType,
   initiator: Initiator,
   cause: Schema.Option(Cause),
+  wallTime: Schema.Finite.check(Schema.isBetween({ minimum: -8.64e15, maximum: 8.64e15 })),
   at: MonotonicInstant.MonotonicInstant
 }) {
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
