@@ -268,6 +268,15 @@ type JSPropertyRead =
   | { readonly _tag: "Value"; readonly value: unknown }
   | { readonly _tag: "Unmatched"; readonly matches: number }
 
+/** Builds a `Timeout` for a `Deadline` send failure, marking it when a pending cross-document navigation caused it. */
+const deadlineTimeout = (
+  record: Operation.Record,
+  failure: Extract<Runtime.SendFailure, { readonly _tag: "Deadline" }>
+): Deadline.Timeout => {
+  const timeout = record.timeout(Option.fromUndefinedOr(failure.hint))
+  return failure.pendingNavigation === true ? Operation.markPendingNavigationTimeout(timeout) : timeout
+}
+
 /** Reads a property path from an element in the page: a step through anything but an object reads `undefined`. */
 const readPath = (element: Element, path: ReadonlyArray<string>): unknown => {
   let value: unknown = element
@@ -421,7 +430,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const runtime = this.owner.runtime
       const sendFailure = (failure: Runtime.SendFailure) =>
         failure._tag === "Deadline"
-          ? record.timeout(Option.fromUndefinedOr(failure.hint))
+          ? deadlineTimeout(record, failure)
           : this.sendFailure(operation, failure, record)
       const noMatch = () =>
         Effect.fail(
@@ -547,7 +556,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const { runtime, page } = this.owner
       const failed = (failure: Runtime.SendFailure) =>
         failure._tag === "Deadline"
-          ? record.timeout(Option.fromUndefinedOr(failure.hint))
+          ? deadlineTimeout(record, failure)
           : this.sendFailure(operation, failure, record)
       const request = (steps: ReadonlyArray<Engine.Step>): Engine.Request => ({
         op: "normalize",
@@ -730,11 +739,16 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       failure._tag === "Gone"
         ? failure.error
         : failure._tag === "Deadline"
-        ? record.timeout(
-          record.dispatch._tag === "MayHaveBeenSent"
-            ? Option.some("The page didn't answer before the deadline; the function may still be running")
-            : Option.fromUndefinedOr(failure.hint)
-        )
+        ? (() => {
+          const timeout = record.timeout(
+            record.dispatch._tag === "MayHaveBeenSent"
+              ? Option.some("The page didn't answer before the deadline; the function may still be running")
+              : Option.fromUndefinedOr(failure.hint)
+          )
+          return record.dispatch._tag !== "MayHaveBeenSent" && failure.pendingNavigation === true
+            ? Operation.markPendingNavigationTimeout(timeout)
+            : timeout
+        })()
         : this.error(operation, failure.reason, id)
     ))
   }
@@ -1101,8 +1115,14 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           : record.pendingNavigation !== undefined
           ? Option.some(record.pendingNavigation)
           : Option.some("Waiting for one element to match the locator")
+      const timedOut = () => {
+        const timeout = record.timeout(hint())
+        return record.dispatch._tag !== "MayHaveBeenSent" && record.pendingNavigation !== undefined
+          ? Operation.markPendingNavigationTimeout(timeout)
+          : timeout
+      }
       const attempt = Effect.gen({ self: this }, function*() {
-        if (record.left() <= 0) return yield* Effect.fail(record.timeout(hint()))
+        if (record.left() <= 0) return yield* Effect.fail(timedOut())
         const id = record.id
         const found = yield* Runtime.element(owner.runtime, owner.page, this.steps, id, record.budget.at).pipe(
           Effect.mapError((failure) => this.sendFailure(operation, failure, record))
@@ -1142,7 +1162,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           failure._tag === "Gone" ?
             failure.error
             : failure._tag === "Deadline" ?
-            record.timeout(hint())
+            timedOut()
             : this.error(operation, failure.reason, id, record.dispatch)
         ))
         if (result === "detached") {
@@ -1177,7 +1197,15 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         return "done" as const
       })
       while (true) {
-        const outcome = yield* record.bound(owner.page.input.withPermit(attempt), hint)
+        record.notePendingNavigation(undefined)
+        const outcome = yield* record.bound(owner.page.input.withPermit(attempt), hint).pipe(
+          Effect.mapError((error) =>
+            Deadline.isTimeout(error) && record.dispatch._tag !== "MayHaveBeenSent" &&
+              record.pendingNavigation !== undefined
+              ? Operation.markPendingNavigationTimeout(error)
+              : error
+          )
+        )
         if (outcome === "done") return
         record.observe(outcome.retry)
         yield* record.bound(BrowserClock.sleep(50), hint)
@@ -1505,7 +1533,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const found = yield* Runtime.frameAt(runtime, page, inside, record.id, record.budget.at).pipe(
         Effect.mapError((failure) =>
           failure._tag === "Deadline"
-            ? record.timeout(Option.fromUndefinedOr(failure.hint))
+            ? deadlineTimeout(record, failure)
             : this.sendFailure(operation, failure, record)
         )
       )
@@ -1643,7 +1671,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       case "Reason":
         return this.error(operation, failure.reason, record.id)
       case "Deadline":
-        return failure.error ?? record.timeout(Option.fromUndefinedOr(failure.hint))
+        return failure.error ?? deadlineTimeout(record, failure)
     }
   }
 
@@ -1691,7 +1719,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const response = yield* Runtime.send(this.owner.runtime, this.owner.page, request, id, record.budget.at).pipe(
         Effect.mapError((failure) =>
           failure._tag === "Deadline"
-            ? record.timeout(Option.fromUndefinedOr(failure.hint))
+            ? deadlineTimeout(record, failure)
             : this.sendFailure(operation, failure, record)
         )
       )
@@ -2448,8 +2476,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           (reason) => explain(reason, checks.stable, emulatesFocus)
         ).pipe(Option.orElse(() => Option.fromUndefinedOr(noDocument)))
       }
-      const timedOut = (failure?: Extract<Runtime.SendFailure, { readonly _tag: "Deadline" }>) =>
-        record.timeout(hint(failure?.hint, failure?.pendingNavigation === true))
+      const timedOut = (failure?: Extract<Runtime.SendFailure, { readonly _tag: "Deadline" }>) => {
+        const timeout = record.timeout(hint(failure?.hint, failure?.pendingNavigation === true))
+        return record.dispatch._tag !== "MayHaveBeenSent" &&
+            (failure?.pendingNavigation === true || record.pendingNavigation !== undefined)
+          ? Operation.markPendingNavigationTimeout(timeout)
+          : timeout
+      }
       const notReady = (reason: Engine.NotReady) => {
         record.observe(reason)
         return Option.none<Ready>()
@@ -2621,6 +2654,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         let firstObservation = true
         let annotated = false
         while (true) {
+          record.notePendingNavigation(undefined)
           const left = record.left()
           if (left <= 0) return yield* Effect.fail(timedOut())
           const sample = firstObservation
@@ -2741,6 +2775,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             return yield* owner.page.input.withPermit(underPermit())
           })
           const outcome = yield* record.bound(permitted, () => hint()).pipe(
+            Effect.mapError((error) =>
+              Deadline.isTimeout(error) && record.dispatch._tag !== "MayHaveBeenSent" &&
+                record.pendingNavigation !== undefined
+                ? Operation.markPendingNavigationTimeout(error)
+                : error
+            ),
             Effect.ensuring(Option.isSome(verdict) ? verdict.value.forget : Effect.void)
           )
           if (outcome !== "again") return extra.result === undefined ? undefined as A : extra.result(outcome.done)

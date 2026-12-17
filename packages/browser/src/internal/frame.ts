@@ -168,17 +168,24 @@ export const make = (owner: Owner): Frame.Frame => {
           )
         )
         if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<Evaluation.Failure>({ _tag: "Deadline" })
-        const current = yield* state.changes.pipe(
-          Stream.filter((each) =>
-            Option.isNone(each.frame) || Option.isSome(pageEnded(each)) ||
-            Option.isSome(Option.flatMap(each.frame, (frame) => frame.document))
+        type DocumentWait = { readonly _tag: "View"; readonly view: View } | { readonly _tag: "Navigating" }
+        const waited = yield* Effect.raceFirst(
+          state.changes.pipe(
+            Stream.filter((each) =>
+              Option.isNone(each.frame) || Option.isSome(pageEnded(each)) ||
+              Option.isSome(Option.flatMap(each.frame, (frame) => frame.document))
+            ),
+            Stream.runHead,
+            Effect.map(Option.map((view): DocumentWait => ({ _tag: "View", view })))
           ),
-          Stream.runHead,
+          Effect.as(Runtime.navigationPending(entry, frame), Option.some<DocumentWait>({ _tag: "Navigating" }))
+        ).pipe(
           BrowserClock.until(at),
           Effect.map(Option.flatten)
         )
-        if (Option.isNone(current)) return yield* Effect.fail<Evaluation.Failure>({ _tag: "Deadline" })
-        const document = Option.flatMap(current.value.frame, (each) => each.document)
+        if (Option.isNone(waited)) return yield* Effect.fail<Evaluation.Failure>({ _tag: "Deadline" })
+        if (waited.value._tag === "Navigating") continue
+        const document = Option.flatMap(waited.value.view.frame, (each) => each.document)
         if (Option.isNone(document)) {
           return yield* Effect.flip(ended).pipe(
             Effect.flatMap((error) => Effect.fail<Evaluation.Failure>({ _tag: "Gone", error }))

@@ -50,7 +50,12 @@ export type EvaluationReason =
 export type Failure =
   | { readonly _tag: "Gone"; readonly error: Target.TargetGone; readonly unsent?: true | undefined }
   | { readonly _tag: "Reason"; readonly reason: EvaluationReason }
-  | { readonly _tag: "Deadline"; readonly error?: Deadline.Timeout | undefined; readonly hint?: string | undefined }
+  | {
+    readonly _tag: "Deadline"
+    readonly error?: Deadline.Timeout | undefined
+    readonly hint?: string | undefined
+    readonly pendingNavigation?: true | undefined
+  }
 
 /** Converts a runtime `SendFailure` (such as from `Runtime.awaitNavigations`) into an `Evaluation.Failure`. */
 export const fromSend = (failure: Runtime.SendFailure): Failure => {
@@ -59,7 +64,12 @@ export const fromSend = (failure: Runtime.SendFailure): Failure => {
     case "Reason":
       return failure
     case "Deadline":
-      return { _tag: "Deadline", error: failure.error, hint: failure.hint }
+      return {
+        _tag: "Deadline",
+        error: failure.error,
+        hint: failure.hint,
+        ...(failure.pendingNavigation === true ? { pendingNavigation: true } : {})
+      }
   }
 }
 
@@ -323,15 +333,21 @@ export const pageRealm = (
     while (true) {
       yield* Runtime.awaitNavigations(page, page.id, id, at).pipe(Effect.mapError(fromSend))
       if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<Failure>({ _tag: "Deadline" })
-      const open = yield* Runtime.openState(page, id).pipe(
+      const open = yield* Effect.raceFirst(
+        Runtime.openState(page, id).pipe(
+          Effect.mapError(fromSend),
+          Effect.map((state) => ({ _tag: "Open" as const, state }))
+        ),
+        Effect.as(Runtime.navigationPending(page, page.id), { _tag: "Navigating" as const })
+      ).pipe(
         BrowserClock.until(at),
-        Effect.mapError(fromSend),
         Effect.flatMap(
           Option.match({ onNone: () => Effect.fail<Failure>({ _tag: "Deadline" }), onSome: Effect.succeed })
         )
       )
+      if (open._tag === "Navigating") continue
       const realm = yield* Effect.raceFirst(
-        runtime.model.adapter.realm(open.document.id, world).pipe(
+        runtime.model.adapter.realm(open.state.document.id, world).pipe(
           Effect.map(Option.some),
           Effect.catch((error) => {
             const reason = Deadline.isTimeout(error) ? undefined : error.reason

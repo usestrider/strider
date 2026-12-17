@@ -27,6 +27,8 @@ import * as Engine from "../src/internal/engine.ts"
 import * as Fake from "../src/internal/fake.ts"
 import * as Fold from "../src/internal/fold.ts"
 import * as Handles from "../src/internal/handles.ts"
+import * as Operation from "../src/internal/operation.ts"
+import * as Runtime from "../src/internal/runtime.ts"
 
 const makeHarness = Effect.fnUntraced(function*(options: {
   readonly onEngine?: (
@@ -912,6 +914,46 @@ describe("PendingNavigation", () => {
         assert(Expect.isExpectationFailed(error), String(error))
         assert.deepStrictEqual(error.history.map((entry) => entry.value), [{ matches: 0 }])
         assert.deepStrictEqual(Option.map(error.last, (entry) => entry.value), Option.some({ matches: 0 }))
+      })).pipe(
+        Effect.provide(h.layer),
+        Effect.provideService(BrowserClock.CurrentClock, h.clock)
+      )
+    }))
+
+  it.effect("leaves pendingNavigation unset on non-deadline interruption and clears it on the idle fast path", () =>
+    Effect.gen(function*() {
+      const h = yield* makeHarness()
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const entry = Handles.page(page).entry
+        yield* h.startNavigation(page.id, "nav-interrupt", "https://example.com/interrupt")
+
+        yield* Effect.gen(function*() {
+          const record = yield* Operation.record
+          const waiting = yield* Runtime.awaitNavigations(entry, page.id, record.id, record.budget.at).pipe(
+            Effect.forkChild({ startImmediately: true })
+          )
+          yield* TestClock.adjust("50 millis")
+          yield* Fiber.interrupt(waiting)
+          assert.isUndefined(record.pendingNavigation)
+
+          // Interruption at/past the deadline records the pending-navigation hint
+          const expired = yield* Runtime.awaitNavigations(entry, page.id, record.id, record.budget.at).pipe(
+            Effect.forkChild({ startImmediately: true })
+          )
+          yield* TestClock.adjust("1 second")
+          yield* Fiber.interrupt(expired)
+          assert.isDefined(record.pendingNavigation)
+          assert.include(record.pendingNavigation!, "nav-interrupt")
+
+          // Once no navigation is pending, awaitNavigations's idle fast path clears it
+          yield* h.endNavigation("nav-interrupt", { _tag: "NoContent", status: 204, response: Option.none() })
+          yield* Runtime.awaitNavigations(entry, page.id, record.id, record.budget.at)
+          assert.isUndefined(record.pendingNavigation)
+        }).pipe(
+          Operation.named("test.awaitNavigations"),
+          Deadline.within("1 second")
+        )
       })).pipe(
         Effect.provide(h.layer),
         Effect.provideService(BrowserClock.CurrentClock, h.clock)

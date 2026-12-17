@@ -231,9 +231,11 @@ export const awaitNavigations = (
 ): Effect.Effect<void, SendFailure> =>
   Effect.suspend(() => {
     const initial = page.state.getUnsafe()
-    if (initial.navigating.length === 0) return Effect.void
-    const first = pendingNavigation(initial, page.id, frame)
-    if (first === undefined) return Effect.void
+    const first = initial.navigating.length === 0 ? undefined : pendingNavigation(initial, page.id, frame)
+    if (first === undefined) {
+      Operation.clearPendingNavigation()
+      return Effect.void
+    }
     let latest: Model.PendingNavigation = first
     return Effect.gen(function*() {
       if (initial.status._tag === "Closed") {
@@ -273,7 +275,9 @@ export const awaitNavigations = (
       ).pipe(
         Effect.onInterrupt(() =>
           Effect.sync(() => {
-            if (Option.isSome(currentRecord)) currentRecord.value.notePendingNavigation(hintNow())
+            if (Option.isSome(currentRecord) && currentRecord.value.left() <= 0) {
+              currentRecord.value.notePendingNavigation(hintNow())
+            }
           })
         )
       )
@@ -669,26 +673,45 @@ const descendants = (
   hops: ReadonlyArray<Hop> = []
 ): Effect.Effect<Array<{ readonly document: Target.DocumentId; readonly hops: ReadonlyArray<Hop> }>, SendFailure> =>
   Effect.gen(function*() {
-    const counted = yield* askIn(runtime, document, { op: "count", steps: frameElements }, id)
+    const currentFrame = hops.at(-1)?.frame
+    const rawCounted = askIn(runtime, document, { op: "count", steps: frameElements }, id)
+    const counted = currentFrame === undefined
+      ? yield* rawCounted
+      : Option.flatten(
+        yield* Effect.raceFirst(Effect.map(rawCounted, Option.some), navigationPending(page, currentFrame))
+      )
     if (Option.isNone(counted) || counted.value._tag !== "Count") return []
     const found: Array<{ readonly document: Target.DocumentId; readonly hops: ReadonlyArray<Hop> }> = []
     for (let index = 0; index < counted.value.count; index++) {
       const steps: ReadonlyArray<Engine.Step> = [...frameElements, { _tag: "Nth", index }]
-      const element = yield* elementIn(runtime, document, steps, { scroll: false, identify: true }, id)
-      if (Option.isNone(element) || element.value._tag !== "Found") continue
-      const identity = element.value.identity
+      const rawElement = elementIn(runtime, document, steps, { scroll: false, identify: true }, id)
+      const element = currentFrame === undefined
+        ? Option.some(yield* rawElement)
+        : yield* Effect.raceFirst(Effect.map(rawElement, Option.some), navigationPending(page, currentFrame))
+      if (Option.isNone(element)) return []
+      if (Option.isNone(element.value) || element.value.value._tag !== "Found") continue
+      const identity = element.value.value.identity
       if (identity === undefined || identity === null) continue
-      const frame = yield* runtime.model.adapter.contentFrame(element.value.node).pipe(
+      const rawFrame = runtime.model.adapter.contentFrame(element.value.value.node).pipe(
         Effect.catch((error) =>
           isMoved(error) ? Effect.succeedNone : Effect.fail(fromAdapter(error, id, runtime.backend))
         )
       )
-      if (Option.isNone(frame)) continue
-      if (pendingNavigation(page.state.getUnsafe(), page.id, frame.value) !== undefined) continue
-      const child = yield* runtime.model.documentOf(frame.value)
+      const frame = currentFrame === undefined
+        ? Option.some(yield* rawFrame)
+        : yield* Effect.raceFirst(Effect.map(rawFrame, Option.some), navigationPending(page, currentFrame))
+      if (Option.isNone(frame)) return []
+      if (Option.isNone(frame.value)) continue
+      if (pendingNavigation(page.state.getUnsafe(), page.id, frame.value.value) !== undefined) continue
+      const child = yield* runtime.model.documentOf(frame.value.value)
       if (Option.isNone(child)) continue
-      const path = [...hops, { document, steps, frame: frame.value, identity }]
-      found.push({ document: child.value, hops: path }, ...yield* descendants(runtime, page, child.value, id, path))
+      const path = [...hops, { document, steps, frame: frame.value.value, identity }]
+      const nested = yield* Effect.raceFirst(
+        Effect.map(descendants(runtime, page, child.value, id, path), Option.some),
+        navigationPending(page, frame.value.value)
+      )
+      if (Option.isNone(nested)) continue
+      found.push({ document: child.value, hops: path }, ...nested.value)
     }
     return found
   })
@@ -724,7 +747,12 @@ const search = (
     }
     const matched: Array<{ readonly each: (typeof documents)[number]; readonly response: Engine.Response }> = []
     for (const each of documents) {
-      const found = yield* askIn(runtime, each.document, { op: "candidates", steps }, id)
+      const frame = each.hops.at(-1)?.frame
+      if (frame !== undefined && pendingNavigation(page.state.getUnsafe(), page.id, frame) !== undefined) continue
+      const rawFound = askIn(runtime, each.document, { op: "candidates", steps }, id)
+      const found = frame === undefined
+        ? yield* rawFound
+        : Option.flatten(yield* Effect.raceFirst(Effect.map(rawFound, Option.some), navigationPending(page, frame)))
       if (Option.isNone(found)) continue
       if (found.value._tag !== "Strict") return { _tag: "Answer", response: found.value }
       if (found.value.count > 0) matched.push({ each, response: found.value })
@@ -812,13 +840,16 @@ const route = (
           response._tag === "NoMatch" ? { _tag: "Missing", routed } : { _tag: "Answer", routed, response }
         )
       }
-      const frame = yield* runtime.model.adapter.contentFrame(found.value.node).pipe(
-        Effect.map(Option.some),
-        Effect.catch((error) =>
-          isMoved(error)
-            ? Effect.succeed(Option.none<Option.Option<Target.NavigableId>>())
-            : Effect.fail(fromAdapter(error, id, runtime.backend))
-        )
+      const frame = yield* Effect.raceFirst(
+        runtime.model.adapter.contentFrame(found.value.node).pipe(
+          Effect.map(Option.some),
+          Effect.catch((error) =>
+            isMoved(error)
+              ? Effect.succeed(Option.none<Option.Option<Target.NavigableId>>())
+              : Effect.fail(fromAdapter(error, id, runtime.backend))
+          )
+        ),
+        navigationPending(page, hops.at(-1)?.frame ?? page.id)
       )
       if (Option.isNone(frame)) return Option.none()
       if (Option.isNone(frame.value)) return Option.some<Route>({ _tag: "Missing", routed })
@@ -857,7 +888,10 @@ const routing = <A, E = never, R = never>(
     while (true) {
       yield* awaitNavigations(page, page.id, id, at)
       if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<SendFailure>({ _tag: "Deadline" })
-      const open = yield* openState(page, id).pipe(
+      const open = yield* Effect.raceFirst(
+        Effect.map(openState(page, id), (state) => ({ _tag: "Open" as const, state })),
+        Effect.as(navigationPending(page, page.id), { _tag: "Navigating" as const })
+      ).pipe(
         BrowserClock.until(at),
         Effect.flatMap(Option.match({
           onNone: () =>
@@ -869,7 +903,8 @@ const routing = <A, E = never, R = never>(
           onSome: Effect.succeed
         }))
       )
-      const routed = yield* route(runtime, page, open.document.id, frames, scroll, id, at, steps)
+      if (open._tag === "Navigating") continue
+      const routed = yield* route(runtime, page, open.state.document.id, frames, scroll, id, at, steps)
       if (Option.isNone(routed)) continue
       const answered = yield* answer(routed.value, last)
       if (Option.isSome(answered)) return answered.value
@@ -922,17 +957,21 @@ const prepareRound = Effect.fnUntraced(function*(
     route._tag === "Entered" && request.op === "act" &&
     ((request.action._tag === "Point" && request.action.position === null) || request.checks.receivesPointer)
   ) {
+    const targetFrame = routed.hops.at(-1)?.frame ?? page.id
     // Read each ancestor in its own document: this also works across origin and process boundaries.
     for (const hop of routed.hops) {
-      const answer = yield* sendToDocument(runtime, page, hop.document, {
-        op: "frame",
-        steps: hop.steps,
-        scroll: request.checks.inViewport,
-        cap: request.cap,
-        point: null,
-        identity: hop.identity,
-        ...(clip === undefined ? {} : { clip })
-      }, id)
+      const answer = yield* Effect.raceFirst(
+        sendToDocument(runtime, page, hop.document, {
+          op: "frame",
+          steps: hop.steps,
+          scroll: request.checks.inViewport,
+          cap: request.cap,
+          point: null,
+          identity: hop.identity,
+          ...(clip === undefined ? {} : { clip })
+        }, id),
+        navigationPending(page, targetFrame)
+      )
       if (Option.isNone(answer)) return { _tag: "Moved" } as const
       if (answer.value._tag === "NoMatch") {
         return {

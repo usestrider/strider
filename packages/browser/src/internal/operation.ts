@@ -388,10 +388,9 @@ export class Record implements Operation.Operation {
     for (const parent of this.parents) parent.noteUnanswered(hint, at)
   }
 
-  /** Records or clears a pending-navigation timeout hint on this operation and its enclosing operations. */
+  /** Records or clears a pending-navigation timeout hint on this operation alone. */
   notePendingNavigation(hint: string | undefined): void {
     this.pendingNavigation = hint
-    for (const parent of this.parents) parent.notePendingNavigation(hint)
   }
 
   /** Summarizes cleanup owned by this operation; known failure takes precedence over unfinished work. */
@@ -479,7 +478,7 @@ export class Record implements Operation.Operation {
    * operation's, or the step's where this operation names none.
    */
   adopt<T extends Deadline.Timeout>(step: T): T {
-    return new Deadline.Timeout({
+    const adopted = new Deadline.Timeout({
       operation: this.name,
       phase: step.phase,
       budget: this.budget.budget,
@@ -489,6 +488,7 @@ export class Record implements Operation.Operation {
       url: Option.orElse(this.url, () => step.url),
       diagnostics: this.diagnostics()
     }) as T
+    return isPendingNavigationTimeout(step) ? markPendingNavigationTimeout(adopted) : adopted
   }
 
   /**
@@ -516,6 +516,23 @@ export class Record implements Operation.Operation {
 
 const isNoMatch = (value: unknown): boolean =>
   typeof value === "object" && value !== null && "_tag" in value && value._tag === "NoMatch"
+
+const pendingNavigationTimeouts = new WeakSet<Deadline.Timeout>()
+
+/** Tags a `Deadline.Timeout` created because a frame's pending cross-document navigation did not end before the deadline. */
+export const markPendingNavigationTimeout = <T extends Deadline.Timeout>(timeout: T): T => {
+  pendingNavigationTimeouts.add(timeout)
+  return timeout
+}
+
+/** Whether `timeout` was created because a pending cross-document navigation did not end before the deadline. */
+export const isPendingNavigationTimeout = (timeout: Deadline.Timeout): boolean => pendingNavigationTimeouts.has(timeout)
+
+/** Clears any pending-navigation hint recorded on the current fiber's operation, if any. */
+export const clearPendingNavigation = (): void => {
+  const record = running()
+  if (record !== undefined) record.notePendingNavigation(undefined)
+}
 
 /** The record of the operation running, if any: `Operation.Current`, which the library reads where it is optional. */
 export const current: Effect.Effect<Option.Option<Record>> = Effect.map(

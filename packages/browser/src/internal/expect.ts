@@ -1036,13 +1036,14 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
       // Where no world of Strider's own can run the function, no check could pass
       yield* impl.requires(operation, "isolatedWorlds", id)
       let checks = 0
+      let pendingNavigationExpired = false
       // The locator handler trigger whose wait to be hidden the deadline ended, if one's did, kept on the operation
       const handlerTrigger = () => record.handlerWait
-      const failed = (handlerFailure?: Reason.LocatorHandlerFailed) =>
+      const failed = (handlerFailure?: Reason.LocatorHandlerFailed, skipExplain = false) =>
         Effect.flatMap(
-          handlerFailure === undefined
-            ? explain(subject, id)
-            : Effect.succeed<Explained>({ nearest: Option.none(), suggestions: [] }),
+          skipExplain || handlerFailure !== undefined
+            ? Effect.succeed<Explained>({ nearest: Option.none(), suggestions: [] })
+            : explain(subject, id),
           (explained) =>
             Effect.fail(
               failure(
@@ -1067,9 +1068,12 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
           Effect.map(Option.some),
           Effect.catchIf(
             (error: E) => Deadline.isTimeout(error) && record.left() <= 0,
-            () => {
-              if (record.pendingNavigation !== undefined) {
-                Operation.appendObservation(history, { error: record.pendingNavigation })
+            (error) => {
+              if (Deadline.isTimeout(error) && Operation.isPendingNavigationTimeout(error)) {
+                pendingNavigationExpired = true
+                if (Option.isSome(error.hint)) {
+                  Operation.appendObservation(history, { error: error.hint.value })
+                }
               }
               return Effect.succeedNone
             }
@@ -1098,8 +1102,11 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
             Effect.catch((failure) =>
               failure._tag === "Deadline"
                 ? Effect.sync(() => {
-                  if (failure.pendingNavigation === true && failure.hint !== undefined) {
-                    Operation.appendObservation(history, { error: failure.hint })
+                  if (failure.pendingNavigation === true) {
+                    pendingNavigationExpired = true
+                    if (failure.hint !== undefined) {
+                      Operation.appendObservation(history, { error: failure.hint })
+                    }
                   }
                   return { _tag: "Waited", changed: false } as Waited
                 })
@@ -1121,8 +1128,11 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
             ? Effect.succeed<Handled>({ _tag: "HandlerFailed", reason: failure.reason as Reason.LocatorHandlerFailed })
             : failure._tag === "Deadline"
             ? Effect.sync(() => {
-              if (failure.pendingNavigation === true && failure.hint !== undefined) {
-                Operation.appendObservation(history, { error: failure.hint })
+              if (failure.pendingNavigation === true) {
+                pendingNavigationExpired = true
+                if (failure.hint !== undefined) {
+                  Operation.appendObservation(history, { error: failure.hint })
+                }
               }
               return { _tag: "Expired" } as Handled
             })
@@ -1159,7 +1169,7 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
         if (history.length === 0) {
           Operation.appendObservation(history, { error: "a check was still running at the deadline" })
         }
-        return failed()
+        return failed(undefined, pendingNavigationExpired)
       }
       /**
        * One check, with the page's handlers run on each change signal while the function is pending, as an
@@ -1222,6 +1232,7 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
         yield* checking(0)
         while (true) {
           checks++
+          if (pendingNavigationExpired && record.left() <= 0) return yield* failed(undefined, true)
           // Registered locator handlers run before each check, as they do in the other locator expectations' rounds
           const before = yield* handle
           if (before._tag === "HandlerFailed") return yield* failed(before.reason)
@@ -1238,13 +1249,13 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
           } else if (!observe(outcome.response)) return yield* failed()
           if (expired) return yield* cutOff()
           const left = record.left()
-          if (left <= 0) return yield* failed()
+          if (left <= 0) return yield* failed(undefined, pendingNavigationExpired)
           // Answers at once when anything changed since the watch was armed, before this check
           const waited = yield* checking(Runtime.roundCap(left))
           if (waited._tag === "Routed") {
             if (!observe(waited.response)) return yield* failed()
           } else if (waited.changed) triggers.add("change")
-          if (record.left() <= 0) return yield* failed()
+          if (record.left() <= 0) return yield* failed(undefined, pendingNavigationExpired)
         }
       }).pipe(Effect.ensuring(releaseAll))
     }).pipe(Operation.named(operation, {
@@ -1345,9 +1356,11 @@ export const toHaveJSProperty = (
             Effect.catchIf(
               (error) =>
                 Deadline.isTimeout(error) && record.left() <= 0,
-              () => {
-                if (record.pendingNavigation !== undefined) {
-                  Operation.appendObservation(history, { error: record.pendingNavigation })
+              (error) => {
+                if (
+                  Deadline.isTimeout(error) && Operation.isPendingNavigationTimeout(error) && Option.isSome(error.hint)
+                ) {
+                  Operation.appendObservation(history, { error: error.hint.value })
                 }
                 return Effect.succeedNone
               }

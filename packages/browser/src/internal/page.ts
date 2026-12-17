@@ -393,11 +393,16 @@ export const evaluateIn = <E, B, R>(
         failure._tag === "Gone"
           ? failure.error
           : failure._tag === "Deadline"
-          ? record.timeout(Option.some(
-            record.dispatch._tag === "MayHaveBeenSent"
-              ? `The ${target.noun} didn't answer before the deadline; the function may still be running`
-              : failure.hint ?? `The ${target.noun} had no document to evaluate in before the deadline`
-          ))
+          ? (() => {
+            const timeout = record.timeout(Option.some(
+              record.dispatch._tag === "MayHaveBeenSent"
+                ? `The ${target.noun} didn't answer before the deadline; the function may still be running`
+                : failure.hint ?? `The ${target.noun} had no document to evaluate in before the deadline`
+            ))
+            return record.dispatch._tag !== "MayHaveBeenSent" && failure.pendingNavigation === true
+              ? Operation.markPendingNavigationTimeout(timeout)
+              : timeout
+          })()
           : target.error(operation, failure.reason, id)
       ),
       (self) => {
@@ -430,12 +435,12 @@ export const make = (owner: PageOwner): Page.Page => {
   const declared: Adapter.DeclarationScope = { _tag: "Page", page: entry.id }
 
   /** A request to the engine that got no answer, as the page's errors say it. */
-  const fromSend = (operation: string, record: Operation.Record) => (failure: Runtime.SendFailure) =>
-    failure._tag === "Gone"
-      ? failure.error
-      : failure._tag === "Reason"
-      ? pageError(operation, failure.reason, record.id)
-      : record.timeout(Option.fromUndefinedOr(failure.hint))
+  const fromSend = (operation: string, record: Operation.Record) => (failure: Runtime.SendFailure) => {
+    if (failure._tag === "Gone") return failure.error
+    if (failure._tag === "Reason") return pageError(operation, failure.reason, record.id)
+    const timeout = record.timeout(Option.fromUndefinedOr(failure.hint))
+    return failure.pendingNavigation === true ? Operation.markPendingNavigationTimeout(timeout) : timeout
+  }
 
   const failure = (operation: string, id: Diagnostics.OperationId, error: Adapter.AdapterError | Deadline.Timeout) => {
     const mapped = Operation.fromAdapter(error, id, runtime.backend)
