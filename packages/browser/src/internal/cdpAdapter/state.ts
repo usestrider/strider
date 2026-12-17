@@ -566,6 +566,20 @@ export interface DragEntry {
   readonly stale: boolean
 }
 
+/**
+ * A held move's drag outcome while a late `Input.dragIntercepted` may still arrive: `dead: false` records a live
+ * closed-shadow source that did not wait for the announcement, and `dead: true` records a crashed or ended source
+ * whose late announcement must be dropped. It stays armed across subsequent held moves that start no drag, holds
+ * announcements arriving while a held move checks `mouseCommand` through `dragStarted`, and clears on a fresh press
+ * or when a subsequent held move starts a new drag.
+ */
+export interface PendingDrag {
+  readonly source: TargetEntry
+  dead: boolean
+  /** Announcements buffered while a later held move checks `mouseCommand` through `dragStarted`. */
+  holding?: Array<DragEntry> | undefined
+}
+
 // ── The state ─────────────────────────────────────────────────────────────────────────────────────────────
 
 export interface CaptureGuard {
@@ -691,11 +705,11 @@ export interface State extends Kit.Ending {
    */
   readonly drags: Map<L1Target.NavigableId, DragEntry>
   /**
-   * A held move's drag outcome while a late `Input.dragIntercepted` may still arrive, by page: `dead: false` records
-   * a live closed-shadow source that did not wait for the announcement, and `dead: true` records a crashed or ended
-   * source whose late announcement must be dropped.
+   * A held move's drag outcome while a late `Input.dragIntercepted` may still arrive, by page. Stays armed across
+   * subsequent held moves that start no drag, holds announcements arriving while a held move checks `mouseCommand`
+   * through `dragStarted`, and clears on a fresh press or when a subsequent held move starts a new drag.
    */
-  readonly pendingDrag: Map<L1Target.NavigableId, { readonly source: TargetEntry; dead: boolean }>
+  readonly pendingDrag: Map<L1Target.NavigableId, PendingDrag>
   readonly interceptingDrags: Set<L1Target.NavigableId>
   /** The buttons each page's last mouse event left held, until the page ends. */
   readonly heldButtons: Map<L1Target.NavigableId, number>

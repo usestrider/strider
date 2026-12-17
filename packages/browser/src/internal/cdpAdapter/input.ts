@@ -45,12 +45,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     // Chromium hands an intercepted drag to the client, which finishes it with drag events
     if (target?.page !== undefined && !target.page.ended) {
       const pageId = target.page.id
+      const stale = (state.heldButtons.get(pageId) ?? 0) === 0
       const pending = state.pendingDrag.get(pageId)
       if (pending !== undefined) {
+        if (pending.holding !== undefined) {
+          pending.holding.push({ data: params.data, entered: false, at: undefined, stale })
+          return
+        }
         state.pendingDrag.delete(pageId)
         if (pending.dead || pending.source.ended || rendererGone(pending.source)) return
       }
-      const stale = (state.heldButtons.get(pageId) ?? 0) === 0
       state.drags.set(pageId, {
         data: params.data,
         ...(pending === undefined ? {} : { source: pending.source }),
@@ -682,6 +686,7 @@ export const dispatchInput = Effect.fnUntraced(
             hit = found.frame
             sent = found
           }
+          const previousButtons = state.heldButtons.get(page.id) ?? 0
           state.heldButtons.set(page.id, event.buttons)
           const announced = state.drags.get(page.id)
           if (announced?.stale === true) {
@@ -698,7 +703,7 @@ export const dispatchInput = Effect.fnUntraced(
               Effect.ignore
             )
           }
-          if (event.type === "down") state.pendingDrag.delete(page.id)
+          if (event.type === "down" && previousButtons === 0) state.pendingDrag.delete(page.id)
           if (event.type === "down" && frameless) {
             // The frame the lookup found takes the press, as a frame the press names does; a press on the page's
             // own session lands in no frame it knows, so any of the page's documents may start its drag
@@ -747,25 +752,76 @@ export const dispatchInput = Effect.fnUntraced(
             concurrency: "unbounded"
           })
           yield* leaveSessions(state, page, captured.target, modifierBits(event.modifiers))
-          state.pendingDrag.delete(page.id)
-          yield* protocol(captured.target.session)(
-            mouseCommand(event, captured).pipe(
-              onCaptured,
-              Effect.tapError((error) =>
-                error.reason._tag === "SessionEnded" || captured.target.ended || rendererGone(captured.target)
-                  ? Effect.sync(() => dropOrphanedDrag(state, page, captured.target))
-                  : Effect.void
+          const arrived = state.drags.get(page.id)
+          if (arrived !== undefined) {
+            if (!sent.target.ended && !rendererGone(sent.target)) {
+              yield* dragEvents(state, page, arrived, event, sent)
+            }
+            break
+          }
+          const priorPending = state.pendingDrag.get(page.id)
+          const heldAnnouncements: Array<DragEntry> | undefined = priorPending === undefined ? undefined : []
+          let settled = false
+          const settleHeld = (consume: boolean) => {
+            if (settled) return
+            settled = true
+            if (priorPending === undefined || heldAnnouncements === undefined) return
+            priorPending.holding = undefined
+            if (consume && heldAnnouncements.length > 0 && state.pendingDrag.get(page.id) === priorPending) {
+              state.pendingDrag.delete(page.id)
+              if (
+                !priorPending.dead && !priorPending.source.ended && !rendererGone(priorPending.source) && !page.ended
+              ) {
+                const latest = heldAnnouncements.at(-1)!
+                latest.source = priorPending.source
+                state.drags.set(page.id, latest)
+              }
+            }
+          }
+          const started = yield* Effect.gen(function*() {
+            if (priorPending !== undefined && heldAnnouncements !== undefined) {
+              priorPending.holding = heldAnnouncements
+            }
+            yield* protocol(captured.target.session)(
+              mouseCommand(event, captured).pipe(
+                onCaptured,
+                Effect.tapError((error) =>
+                  error.reason._tag === "SessionEnded" || captured.target.ended || rendererGone(captured.target)
+                    ? Effect.sync(() => {
+                      settleHeld(false)
+                      dropOrphanedDrag(state, page, captured.target)
+                    })
+                    : Effect.void
+                )
               )
             )
-          )
-          const started = yield* Effect.forEach(
-            candidates,
-            ({ document, target }) => dragStarted(state, document, target),
-            { concurrency: "unbounded" }
+            return yield* Effect.forEach(
+              candidates,
+              ({ document, target }) => dragStarted(state, document, target),
+              { concurrency: "unbounded" }
+            )
+          }).pipe(
+            Effect.onExit((exit) => Exit.isFailure(exit) ? Effect.sync(() => settleHeld(true)) : Effect.void)
           )
           const startedOutcome = started.find((outcome) => outcome._tag === "Started")
           if (startedOutcome !== undefined) {
+            settleHeld(false)
+            if (priorPending !== undefined && state.pendingDrag.get(page.id) === priorPending) {
+              state.pendingDrag.delete(page.id)
+            }
             const source = startedOutcome.target
+            if (source.ended || rendererGone(source)) {
+              dropOrphanedDrag(state, page, source)
+              break
+            }
+            if (
+              state.drags.get(page.id) === undefined &&
+              heldAnnouncements !== undefined &&
+              heldAnnouncements.length > 0 &&
+              !page.ended
+            ) {
+              state.drags.set(page.id, heldAnnouncements.at(-1)!)
+            }
             const owed = yield* state.buffer.waitFor(() =>
               page.ended || source.ended || rendererGone(source) ? ("ended" as const) : state.drags.get(page.id)
             )
@@ -781,9 +837,22 @@ export const dispatchInput = Effect.fnUntraced(
           }
           const closedShadow = started.find((outcome) => outcome._tag === "ClosedShadow")
           if (closedShadow !== undefined) {
+            settleHeld(false)
+            if (priorPending !== undefined && state.pendingDrag.get(page.id) === priorPending) {
+              state.pendingDrag.delete(page.id)
+            }
             const source = closedShadow.target
             if (source.ended || rendererGone(source)) {
               dropOrphanedDrag(state, page, source)
+            } else if (
+              state.drags.get(page.id) === undefined &&
+              heldAnnouncements !== undefined &&
+              heldAnnouncements.length > 0 &&
+              !page.ended
+            ) {
+              const latest = heldAnnouncements.at(-1)!
+              latest.source = source
+              state.drags.set(page.id, latest)
             } else {
               const current = state.drags.get(page.id)
               if (current !== undefined && current.source === undefined) current.source = source
@@ -794,8 +863,11 @@ export const dispatchInput = Effect.fnUntraced(
           const crashedTarget = started.find((outcome) => outcome._tag === "Crashed")?.target ??
             (captured.target.ended || rendererGone(captured.target) ? captured.target : undefined)
           if (crashedTarget !== undefined) {
+            settleHeld(false)
             dropOrphanedDrag(state, page, crashedTarget)
+            break
           }
+          settleHeld(true)
           break
         }
         case "Wheel":
