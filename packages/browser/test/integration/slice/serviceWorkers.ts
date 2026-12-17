@@ -95,7 +95,9 @@ const handler: http.RequestListener = (request, response) => {
   // A service worker that controls no page, so nothing keeps it running once it is unregistered
   else if (request.url === "/idle-sw.js") send("text/javascript", "")
   else if (request.url === "/lexical-sw.js") send("text/javascript", "const { ServiceWorker } = globalThis;")
-  else if (request.url === "/strict-lexical-sw.js") {
+  else if (request.url === "/own-binding-sw.js") {
+    send("text/javascript", "function __striderServiceWorkerRedundant() {}")
+  } else if (request.url === "/strict-lexical-sw.js") {
     send(
       "text/javascript",
       "\"use strict\"; const { ServiceWorker } = globalThis; const self = 1, Object = 2, Reflect = 3, Function = 4, EventTarget = 5, serviceWorker = 6, __striderServiceWorkerRedundant = 7;"
@@ -533,7 +535,8 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
       for (
         const [title, path] of [
           ["ends a service worker its page unregisters", "/idle-sw.js"],
-          ["ends an unregistered service worker with a top-level ServiceWorker binding", "/lexical-sw.js"]
+          ["ends an unregistered service worker with a top-level ServiceWorker binding", "/lexical-sw.js"],
+          ["ends an unregistered service worker that declares a function with the binding name", "/own-binding-sw.js"]
         ] as const
       ) {
         it.effect(title, () =>
