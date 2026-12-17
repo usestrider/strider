@@ -247,6 +247,7 @@ const crashingWebUiHosts = new Set(["apps", "extensions", "help", "history", "pa
 export const crashingWebUiHost = (url: string): string | undefined => {
   // The URL parser removes tabs and newlines anywhere, and trims controls and spaces at either end, of the URL and
   // of the one a `view-source:` URL shows
+  // oxlint-disable-next-line no-control-regex -- URL parsing trims leading and trailing C0 controls and spaces
   const trim = (text: string) => text.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "")
   let rest = trim(url.replace(/[\t\n\r]/g, "")).toLowerCase()
   if (rest.startsWith("view-source:")) rest = trim(rest.slice("view-source:".length))
