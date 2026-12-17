@@ -51,6 +51,7 @@ import * as Serialization from "../src/internal/serialization.ts"
 import * as Request from "../src/NetworkRequest.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import * as Target from "../src/Target.ts"
+import * as Url from "../src/Url.ts"
 import { viewportTap } from "./integration/viewportProbe.ts"
 import { makeBrowser } from "./utils/FakeBrowser.ts"
 import { onTestClock, withProtocolScheduler } from "./utils/ProtocolScheduler.ts"
@@ -7083,4 +7084,121 @@ it.effect("registers proxy authentication for an Other pause while an earlier wo
     assert.deepStrictEqual(target.proxyAuth?.get("beacon"), { networkId: "beacon-network", attempted: false })
     yield* Deferred.succeed(firstReply, undefined)
     yield* Fiber.join(writing)
+  }).pipe(Effect.scoped))
+
+it.effect("keeps Runtime.exceptionThrown stack only for error objects when CDP sends the exception value", () =>
+  Effect.gen(function*() {
+    const { facts, page, state, target } = yield* withPage()
+    Object.assign(target, { page })
+    const handlers = Evaluation.register(Kit.handlers<State.Event>())
+    const frame = {
+      functionName: "fail",
+      scriptId: "1" as CdpRuntime.ScriptId,
+      url: "https://example.test/app.js",
+      lineNumber: 0,
+      columnNumber: 4
+    }
+    const emit = (exceptionDetails: CdpRuntime.ExceptionDetails) =>
+      handlers.apply("Runtime.exceptionThrown", {
+        timestamp: 0 as CdpRuntime.Timestamp,
+        exceptionDetails
+      }, { state, target, received: 0 })
+
+    const errorStack = "TypeError: boom\n    at fail (https://example.test/app.js:1:5)"
+    const domExceptionStack = "AbortError: bad\n    at fail (https://example.test/app.js:1:5)"
+
+    // Error object (multiline description) keeps V8's stack
+    emit({
+      exceptionId: 1,
+      text: "Uncaught",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] },
+      exception: { type: "object", subtype: "error", className: "TypeError", description: errorStack }
+    })
+    // DOMException with subtype: "error" keeps V8's stack
+    emit({
+      exceptionId: 2,
+      text: "Uncaught",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] },
+      exception: { type: "object", subtype: "error", className: "DOMException", description: domExceptionStack }
+    })
+    // Error object with single-line description (e.g., syntax error, no frames) has no stack
+    emit({
+      exceptionId: 3,
+      text: "Uncaught",
+      lineNumber: 0,
+      columnNumber: 0,
+      url: "https://example.test/bad.js",
+      exception: {
+        type: "object",
+        subtype: "error",
+        className: "SyntaxError",
+        description: "SyntaxError: Unexpected token '}'"
+      }
+    })
+    // Thrown multiline function has no stack, but preserves stackTrace
+    emit({
+      exceptionId: 4,
+      text: "Uncaught",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] },
+      exception: {
+        type: "function",
+        className: "Function",
+        description: "function example() {\n  return 1\n}"
+      }
+    })
+    // Thrown plain object (no error subtype) has no stack
+    emit({
+      exceptionId: 5,
+      text: "Uncaught",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] },
+      exception: { type: "object", className: "Object", description: "{\n  a: 1\n}" }
+    })
+    // Thrown primitive has no stack
+    emit({
+      exceptionId: 6,
+      text: "Uncaught",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] },
+      exception: { type: "string", value: "first\nsecond" }
+    })
+    // Missing exception object builds V8 stack from multiline text and callFrames
+    emit({
+      exceptionId: 7,
+      text: "Uncaught Error: first\nsecond",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] }
+    })
+
+    yield* state.buffer.flush
+    const exceptions = facts
+      .filter((fact) => fact._tag === "UncaughtException")
+      .map((fact) => fact.exception)
+    assert.strictEqual(exceptions.length, 7)
+    assert.deepStrictEqual(exceptions[0]!.stack, Option.some(errorStack))
+    assert.deepStrictEqual(exceptions[1]!.stack, Option.some(domExceptionStack))
+    assert.deepStrictEqual(exceptions[2]!.stack, Option.none())
+    assert.deepStrictEqual(exceptions[3]!.stack, Option.none())
+    assert.deepStrictEqual(exceptions[3]!.stackTrace, [{
+      functionName: "fail",
+      url: Option.some(Url.Url.make("https://example.test/app.js")),
+      line: 1,
+      column: 5,
+      scriptId: Option.some("1")
+    }])
+    assert.deepStrictEqual(exceptions[4]!.stack, Option.none())
+    assert.deepStrictEqual(exceptions[5]!.stack, Option.none())
+    assert.deepStrictEqual(
+      exceptions[6]!.stack,
+      Option.some("Error: first\nsecond\n    at fail (https://example.test/app.js:1:5)")
+    )
   }).pipe(Effect.scoped))
