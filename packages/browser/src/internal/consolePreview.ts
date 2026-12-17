@@ -87,39 +87,55 @@ export type Engine = "v8" | "webkit"
 /**
  * One line of V8's stack syntax: a parenthesized location `fn (location)` or `(location)`, or a bare location right
  * after `    at `. URL locations require a non-whitespace character before `:line:col` (allowing spaces and parentheses
- * inside URLs while rejecting prose like `    at note :1:2` and a stray trailing `)` without `(`); `<anonymous>`,
- * `native`, and `index n` match only inside parentheses, after `, ` in an `eval` frame, or as a bare `<anonymous>` or
- * `native`.
+ * inside URLs while rejecting prose like `    at note :1:2` and a stray trailing `)` without `(`); WebAssembly
+ * locations have an optional `url:` prefix before `wasm-function[n]:0xhex`; `<anonymous>`, `native`, and `index n`
+ * match only inside parentheses, after `eval at …, `, or as a bare `<anonymous>` or `native`.
  */
-const parenthesized = String.raw`(?:[^\n]* )?\((?:[^\n]*\S:\d+:\d+|[^\n]*, <anonymous>|<anonymous>|native|index \d+)\)`
-const bare = String.raw`(?:[^\n]*\S:\d+:\d+|[^\n]*, <anonymous>|<anonymous>|native)`
+const wasmLocation = String.raw`(?:[^\n]*\S:)?wasm-function\[\d+\]:0x[0-9a-fA-F]+`
+const urlLocation = String.raw`[^\n]*\S:\d+:\d+`
+const evalAnonymous = String.raw`eval at [^\n]+, <anonymous>`
+const parenthesized = String
+  .raw`(?:[^\n]* )?\((?:${urlLocation}|${wasmLocation}|${evalAnonymous}|<anonymous>|native|index \d+)\)`
+const bare = String.raw`(?:${urlLocation}|${wasmLocation}|${evalAnonymous}|<anonymous>|native)`
 const frame = String.raw`\n {4}at (?:${parenthesized}|${bare})`
 
-/** Frames at the end of a description, and a description's tail that is frames alone. */
-const frames = new RegExp(String.raw`(?:${frame})+$`)
-const onlyFrames = new RegExp(String.raw`^(?:${frame})*$`)
+/** A frame's line V8 cut short when it abbreviated a description with `…`, or the next frame's shortened prefix. */
+const cutFrame = String.raw`\n {4}at [^\n]+…`
+const cutFramePrefix = String.raw`\n(?: {0,4}| {4}a| {4}at| {4}at )…`
 
-/** A frame's line V8 cut short when it abbreviated a description with `…`, once the line has begun a frame. */
-const cutFrame = /\n {4}at [^\n]+…$/
+/** Frames at the end of a description, and a description's tail that is frames alone, whole or abbreviated. */
+const frames = new RegExp(String.raw`(?:${frame})+$`)
+const abbreviatedFrames = new RegExp(String.raw`(?:(?:${frame})+(?:${cutFramePrefix}|${cutFrame})?|${cutFrame})$`)
+const onlyFrames = new RegExp(String.raw`^(?:${frame})*$`)
+const onlyAbbreviatedFrames = new RegExp(String.raw`^(?:(?:${frame})+(?:${cutFramePrefix}|${cutFrame})?|${cutFrame})$`)
+const onlyAfterRepeat = new RegExp(String.raw`^(?:(?:${frame})*(?:${cutFramePrefix}|${cutFrame})?|…)$`)
 
 /**
  * An error's name and message from V8's description of it. V8 writes `Name: message` and then the error's stack from
  * its first line that starts `    at `, which is a frame unless the message has such a line of its own: then the
  * message's lines from there on come twice, once ending the message and once starting the stack, before the frames.
- * So the message ends where what follows its first such line repeats and only frames come after; a message whose own
- * last lines are frames loses them. Inside a preview, V8 abbreviates a description to 100 characters with `…`, which
- * can cut a frame's line short.
+ * So the message ends where what follows its first such line repeats (whole, or cut short with `…` in an abbreviated
+ * preview) and only frames come after; a message whose own last lines are frames can lose them. Inside a preview, V8
+ * abbreviates a description to 100 characters with `…`, which can cut a frame's line, the next frame's prefix, or the
+ * repeated message suffix short.
  */
 const v8Message = (description: string, abbreviated: boolean): string => {
-  const whole = abbreviated ? description.replace(cutFrame, "") : description
-  const start = whole.indexOf("\n    at ")
-  if (start === -1) return whole
-  const tail = whole.slice(start)
-  for (let repeat = 0; repeat !== -1 && 2 * repeat <= tail.length; repeat = tail.indexOf("\n    at ", repeat + 1)) {
+  const start = description.indexOf("\n    at ")
+  if (start === -1) return description
+  const tail = description.slice(start)
+  if ((abbreviated ? onlyAbbreviatedFrames : onlyFrames).test(tail)) return description.slice(0, start)
+  const isAfterRepeat = abbreviated ? onlyAfterRepeat : onlyFrames
+  const truncated = abbreviated && tail.endsWith("…")
+  for (let repeat = tail.indexOf("\n    at ", 1); repeat !== -1; repeat = tail.indexOf("\n    at ", repeat + 1)) {
     const lines = tail.slice(0, repeat)
-    if (tail.startsWith(lines, repeat) && onlyFrames.test(tail.slice(2 * repeat))) return whole.slice(0, start) + lines
+    if (tail.startsWith(lines, repeat) && isAfterRepeat.test(tail.slice(2 * repeat))) {
+      return description.slice(0, start) + lines
+    }
+    if (truncated && lines.startsWith(tail.slice(repeat, -1))) {
+      return description.slice(0, start) + lines
+    }
   }
-  return whole.replace(frames, "")
+  return description.replace(abbreviated ? abbreviatedFrames : frames, "")
 }
 
 /** An error's description as its name and message. WebKit's description is that already, with no stack. */
