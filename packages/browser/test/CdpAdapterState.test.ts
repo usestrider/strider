@@ -7813,6 +7813,47 @@ it.effect("registers proxy authentication for an Other pause while an earlier wo
   }).pipe(Effect.scoped))
 
 describe("CDP interception write tracking", () => {
+  it.effect("waits for renderer installation when another declaration keeps the first route active", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const enableReplies = yield* Deferred.make<void>()
+        const rendererReply = yield* Deferred.make<void>()
+        let enables = 0
+        const wire = {
+          ...session,
+          start: () => Effect.succeed(Effect.succeed({})),
+          send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+            if (command.method === "Fetch.enable") {
+              enables++
+              yield* Deferred.await(enableReplies)
+            }
+            if (command.method === "Runtime.evaluate") yield* Deferred.await(rendererReply)
+            return {}
+          })
+        } as unknown as ProtocolClient.Session
+        const { state, page, target } = yield* withPage(wire)
+        Object.assign(target, { page })
+        state.targets.set(wire, target)
+        const scope = { _tag: "Page", page: page.id } as const
+        const route = yield* Declare.declare(state, scope, {
+          _tag: "Intercept",
+          patterns: ["https://first.test/*"],
+          phases: ["request"]
+        }).pipe(Effect.forkChild)
+        yield* drain
+        const challenges = yield* Declare.declare(state, scope, { _tag: "Challenges" }).pipe(Effect.forkChild)
+        yield* drain
+        assert.strictEqual(enables, 2)
+        yield* Deferred.succeed(enableReplies, undefined)
+        yield* drain
+        const routeBeforeRendererReply = route.pollUnsafe()
+        yield* Deferred.succeed(rendererReply, undefined)
+        yield* Fiber.join(route)
+        yield* Fiber.join(challenges)
+        assert.isUndefined(routeBeforeRendererReply)
+      }).pipe(Effect.scoped)
+    ))
+
   it.effect("sends Fetch.disable when a route is released while its Fetch.enable is still in flight", () =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
