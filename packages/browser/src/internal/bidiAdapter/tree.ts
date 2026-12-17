@@ -323,8 +323,12 @@ export const removeNavigable = (
       // A continue still unanswered when its page ends reports nothing: no page gets its response
       request.answering = undefined
     }
+    for (const [key, context] of state.siteIcons) {
+      if (context === navigable.bidi) state.siteIcons.delete(key)
+    }
     navigable.traversalCommands.clear()
     navigable.navigationCommands.clear()
+    navigable.sentCommands.length = 0
     navigable.commandNavigations.clear()
     navigable.pendingTerminals.length = 0
     navigable.failedNavigation = undefined
@@ -697,6 +701,7 @@ export const addNavigable = (state: State, info: {
     traversalCommands: new Set(),
     expected: Kit.makeExpectations(),
     navigationCommands: new Set(),
+    sentCommands: [],
     commandEnds: new Map(),
     commandNavigations: new Map(),
     pendingTerminals: [],

@@ -93,6 +93,11 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   readonly expected: Kit.Expectations
   /** Commands awaiting replies; unknown error commits wait for their navigation identities. */
   readonly navigationCommands: Set<PageNavigation.Id>
+  /**
+   * Navigate commands in the order they were sent, kept while the command awaits its reply or its navigation waits to
+   * start (`expected` or `commandNavigations`).
+   */
+  readonly sentCommands: Array<PageNavigation.Id>
   /** Completed when a command's navigation ends, so the command stops waiting on a reply that may never come. */
   readonly commandEnds: Map<PageNavigation.Id, Deferred.Deferred<void>>
   readonly commandNavigations: Map<string, Kit.Expected>
@@ -101,6 +106,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     readonly kind: "commit" | "failure" | "abort"
     readonly params: BrowsingContext.NavigationInfo
     readonly document?: L1Target.DocumentId | undefined
+    /** A failure's or abort's: the navigate commands waiting to start as it was received (`waitingCommands`). */
+    readonly waiting?: ReadonlyArray<PageNavigation.Id> | undefined
     readonly rejected?:
       | (Kit.Expected & { readonly bidi?: string | undefined; readonly aliases?: ReadonlySet<string> | undefined })
       | undefined
@@ -446,6 +453,11 @@ export interface State extends Kit.Ending {
   readonly realmEnds: Set<(realm: RealmEntry, reason: L1Target.CloseReason) => void>
   readonly navigations: Map<string, NavigationEntry>
   readonly requests: Map<string, RequestEntry>
+  /**
+   * The browser's own requests for a site's icon (`Urls.siteIcon`), by BiDi id, with the context each was made for,
+   * until they end or their context is removed, so their redirects and pauses go on unreported too.
+   */
+  readonly siteIcons: Map<string, string | null>
   readonly hops: Map<NetworkRequest.HopId, RequestEntry>
   /** Retires a finished request by its BiDi id: finished requests stay answerable while there is room (Q177). */
   readonly retire: (key: string) => void
@@ -560,6 +572,7 @@ export const make = (options: {
     realmEnds: new Set(),
     navigations: new Map(),
     requests,
+    siteIcons: new Map(),
     hops,
     retire: Retired.make((key: string) => {
       const request = requests.get(key)

@@ -135,6 +135,38 @@ export const dom = function(
         : number(style.height) + (style.boxSizing === "border-box" ? 0 : py + by)
     }
   }
+  const rectangle = (
+    r: { readonly left: number; readonly top: number; readonly right: number; readonly bottom: number }
+  ): Q => [{ x: r.left, y: r.top }, { x: r.right, y: r.top }, { x: r.right, y: r.bottom }, { x: r.left, y: r.bottom }]
+  if (kind === "bounds" && getComputedStyle(element).display === "contents") {
+    // An element with `display: contents` has no box: its bounds are those of what it renders in the flat tree, its
+    // children's boxes and its text's line boxes, through the `display: contents` elements and slots among them. A
+    // rect counts only with a positive area, as the engine's `pieceRects` counts what such an element renders
+    const rects: Array<DOMRect> = []
+    const visit = (node: Node) => {
+      const shadow = node instanceof Element ? node.shadowRoot ?? roots.find((root) => root.host === node) : undefined
+      const assigned = node instanceof HTMLSlotElement ? node.assignedNodes({ flatten: true }) : []
+      const children = shadow !== undefined
+        ? Array.from(shadow.childNodes)
+        : assigned.length > 0
+        ? assigned
+        : Array.from(node.childNodes)
+      for (const child of children) {
+        if (child instanceof Element && getComputedStyle(child).display === "contents") visit(child)
+        else if (child instanceof Element || child instanceof Text) {
+          const range = document.createRange()
+          range.selectNodeContents(child)
+          const own = child instanceof Element ? child.getClientRects() : range.getClientRects()
+          rects.push(...Array.from(own).filter((r) => r.width > 0 && r.height > 0))
+        }
+      }
+    }
+    visit(element)
+    if (rects.length === 0) return finish(empty)
+    const left = Math.min(...rects.map((r) => r.left)), top = Math.min(...rects.map((r) => r.top))
+    const right = Math.max(...rects.map((r) => r.right)), bottom = Math.max(...rects.map((r) => r.bottom))
+    return finish({ ...empty, quads: [rectangle({ left, top, right, bottom })] })
+  }
   if (element.getClientRects().length === 0) return finish(empty)
   const style = getComputedStyle(element)
   const size = dimensions(element, style)
@@ -145,9 +177,6 @@ export const dom = function(
     contentY: number(style.borderTopWidth) + number(style.paddingTop)
   }
   const rect = element.getBoundingClientRect()
-  const rectangle = (
-    r: DOMRect
-  ): Q => [{ x: r.left, y: r.top }, { x: r.right, y: r.top }, { x: r.right, y: r.bottom }, { x: r.left, y: r.bottom }]
   data.quads = [rectangle(rect)]
   if (kind === "bounds" || kind === "metadata") return finish(data)
   const chain: Array<Element> = []

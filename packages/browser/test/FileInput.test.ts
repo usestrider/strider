@@ -249,8 +249,7 @@ describe("FileInput across a connection", () => {
               // Without a captured FileSystem, a folder can't be told from a file here: the path goes to the adapter,
               // which refuses it at its own boundary
               const failure = ownership === "launched"
-                ? source === "folder" || source === "selection-read-failure" ||
-                  (source === "unreadable" && operation === "Locator.setInputFiles")
+                ? source === "folder" || source === "selection-read-failure" || source === "unreadable"
                 : source === "missing-services" || unreadable || source === "mixed" ||
                   source === "changed-cardinality" ||
                   (source === "no-element" && operation === "FileChooser.choose")
@@ -325,7 +324,7 @@ describe("FileInput across a connection", () => {
                     ? [file, file]
                     : source === "folder-without-services"
                     ? [directory]
-                    : [source === "unreadable" ? path.join(directory, "missing.txt") : file]
+                    : [file]
                 )
                 assert.strictEqual(evaluations.length, 0)
               } else {

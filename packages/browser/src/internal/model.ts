@@ -280,6 +280,11 @@ export interface HopEntry {
    */
   readonly sentKnown: Deferred.Deferred<void>
   readonly end: Deferred.Deferred<HopEnd>
+  /**
+   * The body a route fulfilled the hop with, set as the decision is sent: its body reads answer from it, since the
+   * browser doesn't always keep a body it was handed, nor read one the page canceled.
+   */
+  fulfilled: Option.Option<Uint8Array>
   /** Fixed: a request is its initiator's from its first fact. */
   readonly page: Option.Option<PageEntry>
   readonly context: Option.Option<ContextEntry>
@@ -348,6 +353,8 @@ export interface ConnectionEntry {
   readonly page: PageEntry
   /** The frame whose document opened it, where its reporter says: a page script's window does. */
   readonly frame?: Target.NavigableId | undefined
+  /** The hop of a WebSocket's handshake, where its reporter knows it: the browser's protocol does. */
+  readonly handshake?: NetworkRequest.HopId | undefined
   /** Who reported it: the browser's protocol, or a page script that watches the page's sockets. */
   readonly observedBy: "browser" | "script"
   readonly frames: Events.Channel<NetworkConnection.Frame>

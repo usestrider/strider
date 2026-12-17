@@ -216,8 +216,9 @@ const releasing = (
         return owner.runtime.model.adapter.dispatchInput(owner.page.id, sent).pipe(
           Effect.catch((error) =>
             Effect.sync(() => {
-              // A page that is gone took its input with it
-              if (Deadline.isTimeout(error) || error.reason._tag !== "Gone") {
+              // A page that is gone took its input with it, and a release the browser already accepted before a
+              // delivery wait failed left no input held
+              if (!Input.isAcknowledged(sent) && (Deadline.isTimeout(error) || error.reason._tag !== "Gone")) {
                 Input.owe(state, `${describe}: ${error.message}`, Input.owing(sent))
               }
             })

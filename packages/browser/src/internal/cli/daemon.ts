@@ -62,6 +62,7 @@ import * as StorageState from "../../StorageState.ts"
 import type * as UserContext from "../../UserContext.ts"
 import * as VideoWriter from "../../VideoWriter.ts"
 import * as WebKit from "../../webkit/WebKit.ts"
+import * as ChromiumLauncher from "../chromiumLauncher.ts"
 import * as EndpointSource from "../endpointSource.ts"
 import * as EndpointUrl from "../endpointUrl.ts"
 import * as Handles from "../handles.ts"
@@ -1856,7 +1857,7 @@ const layerOf = (
     case "chromium":
       // The session keeps Chromium's first tab, which `tabs` lists, unless its arguments remove the window
       return written(
-        Chromium.layer({ ...options, startupWindow: browser.args?.includes("--no-startup-window") !== true })
+        Chromium.layer({ ...options, startupWindow: !ChromiumLauncher.removesStartupWindow(browser.args) })
       )
     case "firefox":
       return Firefox.layer(options)

@@ -34,6 +34,9 @@
  *   `closed` gives `NetworkConnectionUnobserved`, since the socket itself may still be open.
  * - Page scripts can see the replacement and interfere with it.
  * - A socket a `routeWebSocket` mock answers isn't reported; one a route passes through to the server is.
+ * - In a HAR recording, when a page opens more than one same-URL socket whose handshakes can't be told apart by
+ *   frame (such as in different frames on Chromium or WebKit), the handshake entries are kept with no messages;
+ *   `webSocketFrames: true` stays exact.
  * - EventSource connections aren't covered.
  *
  * @stability unstable

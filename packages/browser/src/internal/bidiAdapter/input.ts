@@ -7,6 +7,7 @@ import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Input from "../../bidi-protocol/Input.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
+import type * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
@@ -530,14 +531,55 @@ export const setInputFiles = Effect.fnUntraced(
       context: document.navigable.bidi,
       element: { sharedId: node.binding as Script.SharedId },
       files: [...files]
-    })).pipe(Effect.mapError((error) =>
-      // Firefox builds each file from its path and has no branch for a folder (Firefox 158.0)
-      error.reason._tag === "Unsupported" && error.reason.description?.includes("NS_ERROR_FILE_IS_DIRECTORY")
-        ? Kit.unsupported("upload.folders", "WebDriver BiDi's input.setFiles takes files only")
-        : Kit.protocolError(error)
-    ))
+    })).pipe(Effect.mapError(setFilesError(files)))
   }
 )
+
+/**
+ * Split Firefox's "Failed to add file <path> (<exception>)" message into the refused path and the trailing exception
+ * text, so platform error codes are matched only against the exception and never against the filename.
+ */
+const splitSetFilesError = (
+  description: string,
+  files: ReadonlyArray<string>
+): { readonly path: string | undefined; readonly detail: string } => {
+  const match = /^Failed to add file (.+) (\(\[Exception.*)$/s.exec(description)
+  if (match?.[1] !== undefined && match[2] !== undefined) {
+    return { path: match[1], detail: match[2] }
+  }
+  const path = files.reduce<string | undefined>(
+    (best, file) =>
+      description.startsWith(`Failed to add file ${file} (`) && (best === undefined || file.length > best.length)
+        ? file
+        : best,
+    undefined
+  )
+  return path === undefined
+    ? { path: undefined, detail: description }
+    : { path, detail: description.slice(`Failed to add file ${path} `.length) }
+}
+
+/**
+ * `input.setFiles`'s failure for the files it was given. Firefox builds each file from its path, and refuses one it
+ * can't as an unsupported operation naming the path and the platform's error (Firefox 158.0): a folder, which it has
+ * no branch for, and a path with no file, named as given. A refusal that names no path stays a protocol failure.
+ */
+export const setFilesError =
+  (files: ReadonlyArray<string>) => (error: Protocol.ProtocolError): Adapter.AdapterError => {
+    if (error.reason._tag !== "Unsupported") {
+      return Kit.protocolError(error)
+    }
+    const { detail, path } = splitSetFilesError(error.reason.description ?? "", files)
+    if (detail.includes("NS_ERROR_FILE_IS_DIRECTORY")) {
+      return Kit.unsupported("upload.folders", "WebDriver BiDi's input.setFiles takes files only")
+    }
+    if (detail.includes("NS_ERROR_FILE_NOT_FOUND") && path !== undefined) {
+      return new Adapter.AdapterError({
+        reason: { _tag: "FileUnreadable", path, hint: "The browser found no file at that path" }
+      })
+    }
+    return Kit.protocolError(error)
+  }
 
 /** An iframe's window proxy names its browsing context, which is the frame. */
 export const contentFrame = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {
