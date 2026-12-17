@@ -1575,87 +1575,118 @@ describe("PendingNavigation", () => {
       })
   )
 
-  it.effect(
-    "releases the input permit when an iframe click's child frame starts navigating during underPermit round",
-    () =>
-      Effect.gen(function*() {
-        const child = Target.NavigableId.make("child")
-        const childDoc1 = Target.DocumentId.make("child-doc-1")
-        const childDoc2 = Target.DocumentId.make("child-doc-2")
-        const inUnderPermitRound = yield* Deferred.make<void>()
-        let frameCalls = 0
-        const h = yield* makeHarness({
-          contentFrame: () => Effect.succeedSome(child),
-          onEvaluate: (document, _realm, call) => {
-            if (call.functionDeclaration === Engine.element) {
-              return Effect.succeed({
-                _tag: "Value",
-                value: {
-                  type: "array",
-                  value: [
-                    { type: "node", node: { document, binding: "iframe" } },
-                    { type: "string", value: "iframe-identity" }
-                  ]
+  for (const phase of ["ancestor geometry", "final child action check", "fill guard installation"] as const) {
+    it.effect(
+      `releases the input permit when a child frame starts navigating during ${phase}`,
+      () =>
+        Effect.gen(function*() {
+          const child = Target.NavigableId.make("child")
+          const childDoc1 = Target.DocumentId.make("child-doc-1")
+          const childDoc2 = Target.DocumentId.make("child-doc-2")
+          const inUnderPermitRound = yield* Deferred.make<void>()
+          let frameCalls = 0
+          const h = yield* makeHarness({
+            ...(phase === "ancestor geometry" ? {} : { guardVerdicts: "__strider_guard__" }),
+            contentFrame: () => Effect.succeedSome(child),
+            onEvaluate: (document, _realm, call) => {
+              if (call.functionDeclaration === Engine.element) {
+                return Effect.succeed({
+                  _tag: "Value",
+                  value: {
+                    type: "array",
+                    value: [
+                      { type: "node", node: { document, binding: "iframe" } },
+                      { type: "string", value: "iframe-identity" }
+                    ]
+                  }
+                })
+              }
+              if (call.functionDeclaration !== Engine.run) return undefined
+              const arg = call.arguments[0]
+              if (arg?._tag !== "Value" || arg.value.type !== "string") return undefined
+              const request = JSON.parse(arg.value.value) as Engine.Request
+              if (request.op === "frame") {
+                frameCalls++
+                // Calls 1 & 2 are the first round's prepareRound + translate; call 3 is underPermit's round prepareRound
+                if (phase === "ancestor geometry" && frameCalls === 3) {
+                  return Deferred.succeed(inUnderPermitRound, undefined).pipe(Effect.andThen(Effect.never))
                 }
-              })
-            }
-            if (call.functionDeclaration !== Engine.run) return undefined
-            const arg = call.arguments[0]
-            if (arg?._tag !== "Value" || arg.value.type !== "string") return undefined
-            const request = JSON.parse(arg.value.value) as Engine.Request
-            if (request.op === "frame") {
-              frameCalls++
-              // Calls 1 & 2 are the first round's prepareRound + translate; call 3 is underPermit's round prepareRound
-              if (frameCalls === 3) {
+              }
+              if (request.op === "fillWatch") return Effect.never
+              if (phase === "fill guard installation" && document === childDoc1 && request.op === "fillGuard") {
                 return Deferred.succeed(inUnderPermitRound, undefined).pipe(Effect.andThen(Effect.never))
               }
-            }
-            return undefined
-          },
-          onEngine: (_document, request) =>
-            request.op === "frame"
-              ? {
-                _tag: "Frame",
-                held: true,
-                scrolled: false,
-                covered: null,
-                scroll: { x: 0, y: 0 },
-                origin: { x: 0, y: 0 },
-                viewport: { left: 0, top: 0, right: 100, bottom: 100 }
+              if (
+                phase === "final child action check" && document === childDoc1 && request.op === "act" && request.apply
+              ) {
+                return Deferred.succeed(inUnderPermitRound, undefined).pipe(Effect.andThen(Effect.never))
               }
-              : undefined
+              return undefined
+            },
+            onEngine: (document, request) => {
+              if (request.op === "act" && request.action._tag === "Fill") {
+                return {
+                  _tag: "Ready",
+                  element: "<input>",
+                  scrolled: false,
+                  point: null,
+                  draggable: false,
+                  checked: null,
+                  selected: null,
+                  fill: request.apply ? (document === childDoc1 ? "guarded" : "set") : null
+                }
+              }
+              if (request.op === "frameFocus") return { _tag: "FrameFocus", held: true, active: null }
+              if (request.op === "fillGuard" || request.op === "fillDisarm") {
+                return { _tag: "FillGuard", blocked: null, unsafe: false, accepted: false }
+              }
+              return request.op === "frame"
+                ? {
+                  _tag: "Frame",
+                  held: true,
+                  scrolled: false,
+                  covered: null,
+                  scroll: { x: 0, y: 0 },
+                  origin: { x: 0, y: 0 },
+                  viewport: { left: 0, top: 0, right: 100, bottom: 100 }
+                }
+                : undefined
+            }
+          })
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+            yield* h.commitNavigation(child, "loaded", childDoc1, "https://example.com/child")
+            const target = page.frame(page.locator("iframe")).locator("#target")
+            const childAction = yield* (phase === "fill guard installation" ? target.fill("text") : target.click())
+              .pipe(
+                Deadline.within("5 seconds"),
+                Effect.forkScoped
+              )
+            yield* Deferred.await(inUnderPermitRound)
+            yield* h.startNavigation(child, "nav-under-permit", "https://example.com/child-2")
+            const mainClick = yield* page.locator("#other").click().pipe(
+              Deadline.within("200 millis"),
+              Effect.result,
+              Effect.forkScoped
+            )
+            yield* TestClock.adjust("250 millis")
+            const mainResult = yield* Fiber.join(mainClick)
+            assert(mainResult._tag === "Success", String(mainResult))
+            assert.isUndefined(childAction.pollUnsafe())
+            yield* h.commitNavigation(
+              child,
+              "nav-under-permit",
+              childDoc2,
+              "https://example.com/child-2",
+              Option.some(childDoc1)
+            )
+            yield* Fiber.join(childAction)
+            assert.include(h.evaluatedDocuments, childDoc2)
+          })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
         })
-        yield* Effect.scoped(Effect.gen(function*() {
-          const page = yield* Browser.newPage()
-          yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
-          yield* h.commitNavigation(child, "loaded", childDoc1, "https://example.com/child")
-          const iframeClick = yield* page.frame(page.locator("iframe")).locator("#btn").click().pipe(
-            Deadline.within("5 seconds"),
-            Effect.forkScoped
-          )
-          yield* Deferred.await(inUnderPermitRound)
-          yield* h.startNavigation(child, "nav-under-permit", "https://example.com/child-2")
-          const mainClick = yield* page.locator("#other").click().pipe(
-            Deadline.within("200 millis"),
-            Effect.result,
-            Effect.forkScoped
-          )
-          yield* TestClock.adjust("250 millis")
-          const mainResult = yield* Fiber.join(mainClick)
-          assert(mainResult._tag === "Success", String(mainResult))
-          assert.isUndefined(iframeClick.pollUnsafe())
-          yield* h.commitNavigation(
-            child,
-            "nav-under-permit",
-            childDoc2,
-            "https://example.com/child-2",
-            Option.some(childDoc1)
-          )
-          yield* Fiber.join(iframeClick)
-          assert.include(h.evaluatedDocuments, childDoc2)
-        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
-      })
-  )
+    )
+  }
 
   it.effect(
     "omits only a navigating grandchild iframe's contents while retaining the child and sibling grandchild trees in page.snapshot({ frames: true })",
