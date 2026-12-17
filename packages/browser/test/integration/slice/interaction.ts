@@ -5945,6 +5945,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       // Path.resolve removes the file/.. segment before native dispatch. A stat of the original spelling
       // fails because the intermediate component is a file.
       const relativeFile = `${path.relative(".", import.meta.filename)}/../${path.basename(import.meta.filename)}`
+      // Launched uploads keep an absolute path verbatim rather than resolving it through Path, unlike
+      // relative paths (resolved before native dispatch) and attached paths (always resolved through Path).
+      const absoluteFile = `${import.meta.filename}/../${path.basename(import.meta.filename)}`
 
       it.effect(
         "refuses a file on a webkitdirectory input, before the input changes",
@@ -5964,6 +5967,18 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 assert(yield* refusesKind(refused, false), String(refused))
                 assert.deepStrictEqual(chosen, [])
               }
+              const absoluteResult = yield* page.locator("#d").setInputFiles(FileInput.local(absoluteFile)).pipe(
+                Effect.exit
+              )
+              const chosen = yield* page.evaluateInMainWorld(chosenFiles)
+              if (Exit.isSuccess(absoluteResult)) return assert.fail(`File was set with ${JSON.stringify(chosen)}`)
+              const refused = Option.getOrThrow(Cause.findErrorOption(absoluteResult.cause))
+              assert(
+                Locator.isLocatorError(refused) && refused.reason._tag === "FileUnreadable" &&
+                  refused.reason.path === absoluteFile,
+                String(refused)
+              )
+              assert.deepStrictEqual(chosen, [])
             }))
           }),
         timeout

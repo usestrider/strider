@@ -470,6 +470,7 @@ describe("file preparation", () => {
       Effect.gen(function*() {
         const relative = path.relative(process.cwd(), import.meta.filename)
         const relativeFile = `${relative}/../${path.basename(import.meta.filename)}`
+        const absoluteFile = `${import.meta.filename}/../${path.basename(import.meta.filename)}`
         const relativeFolder = `${relative}/..`
         const absoluteFolder = `${import.meta.filename}/..`
         const plainRelativeFolder = path.relative(process.cwd(), path.dirname(import.meta.filename))
@@ -484,6 +485,14 @@ describe("file preparation", () => {
           files: [import.meta.filename],
           kinds: ["File"]
         })
+
+        const unreadableAbsolute = yield* Preparation.prepare(launched, [FileInput.local(absoluteFile)]).pipe(
+          Effect.flip
+        )
+        assert.strictEqual(unreadableAbsolute._tag, "FileUnreadable")
+        if (unreadableAbsolute._tag === "FileUnreadable") {
+          assert.strictEqual(unreadableAbsolute.path, absoluteFile)
+        }
 
         const preparedFolder = yield* Preparation.prepare(launched, [FileInput.local(relativeFolder)])
         assert.deepStrictEqual(preparedFolder, {
