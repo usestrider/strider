@@ -160,6 +160,97 @@ describe("ConsolePreview.remote", () => {
     assert.strictEqual(ConsolePreview.remote({ type: "object", subtype: "error", description }, "v8"), "Error: boom")
   })
 
+  it("handles multiline method names, eval origins, and names containing at lines", () => {
+    const error = (description: string) =>
+      ConsolePreview.remote({ type: "object", subtype: "error", className: "Error", description }, "v8")
+    // Trailing, leading, and only-newline method names, multiline class names, [as ...] aliases, and recursion
+    assert.strictEqual(error("Error: boom\n    at first\n (a.js:1:54)\n    at a.js:1:103"), "Error: boom")
+    assert.strictEqual(error("Error: boom\n    at \nsecond (a.js:1:54)\n    at a.js:1:103"), "Error: boom")
+    assert.strictEqual(error("Error: boom\n    at \n (a.js:1:54)\n    at a.js:1:103"), "Error: boom")
+    assert.strictEqual(error("Error: boom\n    at A\nB.m (a.js:1:54)\n    at a.js:1:103"), "Error: boom")
+    assert.strictEqual(error("Error: boom\n    at f [as alias\nname] (a.js:1:54)\n    at a.js:1:103"), "Error: boom")
+    assert.strictEqual(
+      error("Error: boom\n    at first\nsecond (a.js:1:54)\n    at first\nsecond (a.js:1:54)\n    at a.js:1:103"),
+      "Error: boom"
+    )
+    // eval inside a multiline method (with line/column, anonymous, and bare)
+    assert.strictEqual(
+      error("Error: boom\n    at eval (eval at first\nsecond (a.js:1:54), <anonymous>:1:1)\n    at a.js:1:103"),
+      "Error: boom"
+    )
+    assert.strictEqual(
+      error("Error: boom\n    at eval (eval at first\nsecond (a.js:1:54), <anonymous>)\n    at a.js:1:103"),
+      "Error: boom"
+    )
+    assert.strictEqual(
+      error("Error: boom\n    at eval at first\nsecond (a.js:1:54), <anonymous>\n    at a.js:1:103"),
+      "Error: boom"
+    )
+    // Method names containing `\n    at ` and eval inside them, standalone and with `\n    at ` in the message
+    assert.strictEqual(
+      error("Error: boom\n    at first\n    at second (a.js:1:54)\n    at a.js:1:103"),
+      "Error: boom"
+    )
+    assert.strictEqual(
+      error("Error: boom\n    at eval (eval at first\n    at second (a.js:1:54), <anonymous>:1:1)\n    at a.js:1:103"),
+      "Error: boom"
+    )
+    assert.strictEqual(
+      error("Error: boom\n    at eval (eval at first\n    at second (a.js:1:54), <anonymous>)\n    at a.js:1:103"),
+      "Error: boom"
+    )
+    assert.strictEqual(
+      error(
+        "Error: boom\n    at message text\n    at message text\n    at first\n    at second (a.js:1:54)\n    at a.js:1:103"
+      ),
+      "Error: boom\n    at message text"
+    )
+    assert.strictEqual(
+      error(
+        "Error: boom\n    at a\n    at a\n    at b\n    at a\n    at a\n    at b\n    at first\n    at second (a.js:1:54)\n    at a.js:1:103"
+      ),
+      "Error: boom\n    at a\n    at a\n    at b"
+    )
+    // Abbreviated nested previews with multiline frames (both Pass 1 and Pass 2)
+    assert.strictEqual(arrayWithError("Error: boom\n    at first\nsecond (a.js:1:54)…"), "[Error: boom]")
+    assert.strictEqual(arrayWithError("Error: boom\n    at first\nsecond (a.js:1:54)\n  …"), "[Error: boom]")
+    assert.strictEqual(arrayWithError("Error: boom\n    at first\n    at second (a.js:1:54)…"), "[Error: boom]")
+    assert.strictEqual(arrayWithError("Error: boom\n    at first\n    at second (a.js:1:54)\n  …"), "[Error: boom]")
+    assert.strictEqual(
+      arrayWithError("Error: boom\n    at first\n    at second (a.js:1:54)\n    at …"),
+      "[Error: boom]"
+    )
+    assert.strictEqual(
+      arrayWithError("Error: boom\n    at first\n    at second (a.js:1:54)\n    at b…"),
+      "[Error: boom]"
+    )
+    assert.strictEqual(
+      arrayWithError(
+        "Error: boom\n    at message text\n    at message text\n    at first\n    at second (a.js:1:54)\n  …"
+      ),
+      "[Error: boom\n    at message text]"
+    )
+    assert.strictEqual(
+      arrayWithError(
+        "Error: boom\n    at message text\n    at message text\n    at first\n    at second (a.js:1:54)\n    at …"
+      ),
+      "[Error: boom\n    at message text]"
+    )
+    assert.strictEqual(
+      arrayWithError(
+        "Error: boom\n    at message text\n    at message text\n    at first\n    at second (a.js:1:54)\n    at b…"
+      ),
+      "[Error: boom\n    at message text]"
+    )
+    // Preserved abbreviated messages that must not be mistaken for multiline frames
+    const multilineMessage = `Error: boom\n    at x\n${"y".repeat(68)}`
+    assert.strictEqual(arrayWithError(`${multilineMessage}\n    at …`), `[${multilineMessage}]`)
+    assert.strictEqual(
+      arrayWithError(`Error: boom\n    at message text\n    at ${"x".repeat(80)}…`),
+      "[Error: boom\n    at message text]"
+    )
+  })
+
   it("keeps a message line ending in a comma and an anonymous marker", () => {
     // Chromium 155's console argument for new Error("boom\n    at detail, <anonymous>").
     const message = "Error: boom\n    at detail, <anonymous>"
