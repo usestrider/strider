@@ -1,27 +1,34 @@
 /**
- * Input and navigation while a navigation is stalled: a server that never answers, or that drops the connection a
- * second after the request. A click returns once its input is sent, whatever its navigation does, and a `goto` whose
- * connection is reset fails as a navigation failure once it is, not at its deadline.
+ * Input, evaluation, and navigation while a navigation is stalled: a server that never answers, answers late, returns
+ * 204, or resets the connection. A click that starts a stalled navigation returns once its input is sent; an action,
+ * read, or evaluation issued while a cross-document navigation is already pending in its frame waits for that
+ * navigation to end and names it (redacted) if the deadline passes first.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Deadline } from "@usestrider/browser"
+import { Browser, Deadline, PageNavigation } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as http from "node:http"
 import type * as net from "node:net"
 
 const timeout = 60_000
 
+interface HeldRequest {
+  readonly request: http.IncomingMessage
+  readonly response: http.ServerResponse
+}
+
 /**
- * A server whose `/fixture?html=…` answers, and whose every other path is held until the test resets it: its socket is
- * destroyed then, and so is that of every later request for it, such as a browser's retry on a new connection.
+ * A server whose `/fixture?html=…` answers immediately, and whose every other path is held until the test responds
+ * to it or destroys its socket (after which retries on that path are also destroyed).
  */
 const stallingServer = Effect.acquireRelease(
   Effect.promise(() =>
-    new Promise<{ server: http.Server; held: Map<string, http.IncomingMessage>; reset: Map<string, number> }>(
+    new Promise<{ server: http.Server; held: Map<string, HeldRequest>; reset: Map<string, number> }>(
       (resolve, reject) => {
-        const held = new Map<string, http.IncomingMessage>()
+        const held = new Map<string, HeldRequest>()
         // The paths reset, with how many requests for each arrived after
         const reset = new Map<string, number>()
         const server = http.createServer((request, response) => {
@@ -37,7 +44,7 @@ const stallingServer = Effect.acquireRelease(
             request.socket.destroy()
             return
           }
-          held.set(url.pathname, request)
+          held.set(url.pathname, { request, response })
         })
         server.once("error", reject)
         server.listen(0, "127.0.0.1", () => {
@@ -64,10 +71,26 @@ const stallingServer = Effect.acquireRelease(
       Effect.promise(async () => {
         while (!held.has(path)) await new Promise((resolve) => setTimeout(resolve, 10))
       }),
+    /** Answers a held request with `status` and optional HTML body. */
+    respond: (path: string, status: number, html?: string) =>
+      Effect.sync(() => {
+        const entry = held.get(path)
+        if (entry === undefined) return
+        held.delete(path)
+        if (status === 204) {
+          entry.response.writeHead(204)
+          entry.response.end()
+        } else {
+          entry.response.writeHead(status, { "Content-Type": "text/html" })
+          entry.response.end(html ?? "")
+        }
+      }),
     destroy: (path: string) =>
       Effect.sync(() => {
         reset.set(path, 0)
-        held.get(path)?.socket.destroy()
+        const entry = held.get(path)
+        held.delete(path)
+        entry?.request.socket.destroy()
       }),
     /** How many requests for the path arrived after it was reset. */
     retries: (path: string) => reset.get(path) ?? 0
@@ -185,26 +208,166 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
       )
 
       it.effect(
-        "returns from a click issued while a goto is stalled once its input is sent",
+        "waits for a pending navigation to finish before clicking or evaluating and acts on the resulting page",
         () =>
           Effect.scoped(Effect.gen(function*() {
             const served = yield* stallingServer
             const page = yield* Browser.newPage()
-            yield* page.goto(served.fixture("<p>start</p>"), { waitUntil: "load" })
-            yield* Effect.forkChild(
-              page.goto(`${served.origin}/stall`, { waitUntil: "load" }).pipe(Effect.ignore),
+            yield* page.goto(
+              served.fixture(
+                `<button id="btn" onclick="window.clicked = 'old'">Old</button><script>window.which = 'old'</script>`
+              ),
+              { waitUntil: "load" }
+            )
+            const going = yield* Effect.forkChild(
+              page.goto(`${served.origin}/slow`, { waitUntil: "load" }).pipe(Effect.ignore),
+              { startImmediately: true }
+            )
+            yield* served.requested("/slow")
+
+            const evaluating = yield* Effect.forkChild(
+              page.evaluateInMainWorld(() => (window as any).which as string),
+              { startImmediately: true }
+            )
+            const clicking = yield* Effect.forkChild(
+              page.locator("#btn").click(),
+              { startImmediately: true }
+            )
+
+            // Neither evaluate nor click may return while /slow is still pending (even on Firefox)
+            yield* Effect.sleep("250 millis")
+            assert.isUndefined(evaluating.pollUnsafe(), "evaluateInMainWorld returned before pending navigation ended")
+            assert.isUndefined(clicking.pollUnsafe(), "click returned before pending navigation ended")
+
+            yield* served.respond(
+              "/slow",
+              200,
+              `<button id="btn" onclick="window.clicked = 'new'">New</button><script>window.which = 'new'</script>`
+            )
+            assert.strictEqual(yield* Fiber.join(evaluating), "new")
+            yield* Fiber.join(clicking)
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => (window as any).clicked), "new")
+            yield* Fiber.join(going)
+
+            // A 204 navigation leaves the document in place and lets waiting actions proceed once it ends
+            const noContent = yield* Effect.forkChild(
+              page.goto(`${served.origin}/no-content`).pipe(Effect.ignore),
+              { startImmediately: true }
+            )
+            yield* served.requested("/no-content")
+            const after204 = yield* Effect.forkChild(
+              page.evaluateInMainWorld(() => (window as any).clicked as string),
+              { startImmediately: true }
+            )
+            yield* Effect.sleep("200 millis")
+            assert.isUndefined(after204.pollUnsafe(), "evaluateInMainWorld returned before 204 navigation ended")
+            yield* served.respond("/no-content", 204)
+            assert.strictEqual(yield* Fiber.join(after204), "new")
+            yield* Fiber.join(noContent)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "times out naming the pending navigation with redacted URL when the deadline passes first",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            yield* page.goto(served.fixture(`<button id="btn">Start</button>`), { waitUntil: "load" })
+            const nextNav = yield* PageNavigation.next(page)
+            const going = yield* Effect.forkChild(
+              page.goto(`${served.origin}/stall?token=secret#frag`, { waitUntil: "load" }).pipe(Effect.ignore),
               { startImmediately: true }
             )
             yield* served.requested("/stall")
-            const clicking = yield* Effect.forkChild(
-              timed(page.locator("body").click().pipe(Deadline.within("1 second"))),
+
+            const clickError = yield* page.locator("#btn").click().pipe(
+              Deadline.within("300 millis"),
+              Effect.flip
+            )
+            const evalError = yield* page.evaluateInMainWorld(() => 1).pipe(
+              Deadline.within("300 millis"),
+              Effect.flip
+            )
+
+            yield* served.respond("/stall", 200, "<p>done</p>")
+            const nav = yield* nextNav
+            yield* Fiber.join(going)
+
+            for (const error of [clickError, evalError]) {
+              assert(Deadline.isTimeout(error), String(error))
+              assert(Option.isSome(error.hint), String(error))
+              assert.include(error.hint.value, "/stall?token=REDACTED")
+              assert.notInclude(error.hint.value, "secret")
+              assert.notInclude(error.hint.value, "#frag")
+              assert.include(error.hint.value, nav.id)
+              assert.include(error.message, "/stall?token=REDACTED")
+              assert.notInclude(error.message, "secret")
+              assert.notInclude(error.message, "#frag")
+              assert.include(error.message, nav.id)
+            }
+          })),
+        timeout
+      )
+
+      it.effect(
+        "isolates a child iframe's pending navigation from the main frame while waiting on the child frame",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            const inner = served.fixture(`<button id="inner" onclick="window.innerClicked = 'old'">Old</button>`)
+            yield* page.goto(
+              served.fixture(
+                `<button id="outer" onclick="window.outerClicked = true">Outer</button><iframe src="${inner}"></iframe>`
+              ),
+              { waitUntil: "load" }
+            )
+            const frame = page.frame(page.locator("iframe"))
+            const childId = (yield* page.frames).children[0]!.id
+            const childHandle = yield* page.frameById(childId)
+            const nextChildNav = yield* PageNavigation.next(page, { frames: "all", url: "**/child-stall" })
+            const childGoing = yield* Effect.forkChild(
+              childHandle.goto(`${served.origin}/child-stall`).pipe(Effect.ignore),
               { startImmediately: true }
             )
-            // The connection resets after a second, as the click may still be in flight
-            yield* Effect.sleep("1 second")
-            yield* served.destroy("/stall")
-            const { elapsed, exit } = yield* Fiber.join(clicking)
-            assert.isTrue(exit._tag === "Success", `click: ${String(exit)} after ${elapsed} ms`)
+            yield* served.requested("/child-stall")
+
+            // Main-frame evaluation and click proceed immediately while child iframe is navigating
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => "main-ok"), "main-ok")
+            yield* page.locator("#outer").click().pipe(Deadline.within("2 seconds"))
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => (window as any).outerClicked), true)
+
+            // Targeting the navigating child iframe times out naming the child's pending navigation
+            const childTimeout = yield* frame.locator("#inner").click().pipe(
+              Deadline.within("300 millis"),
+              Effect.flip
+            )
+
+            // Starting a click on the child iframe waits until the child navigation commits and clicks the new document
+            const childClick = yield* Effect.forkChild(
+              frame.locator("#inner").click().pipe(Deadline.within("5 seconds")),
+              { startImmediately: true }
+            )
+            yield* Effect.sleep("200 millis")
+            assert.isUndefined(childClick.pollUnsafe(), "child iframe click returned before child navigation ended")
+            yield* served.respond(
+              "/child-stall",
+              200,
+              `<button id="inner" onclick="window.innerClicked = 'new'">New</button>`
+            )
+            yield* Fiber.join(childClick)
+            const childNav = yield* nextChildNav
+            yield* Fiber.join(childGoing)
+
+            assert(Deadline.isTimeout(childTimeout), String(childTimeout))
+            assert(Option.isSome(childTimeout.hint), String(childTimeout))
+            assert.include(childTimeout.hint.value, "frame's pending navigation")
+            assert.include(childTimeout.hint.value, "/child-stall")
+            assert.include(childTimeout.hint.value, childNav.id)
+            assert.include(childTimeout.message, childNav.id)
+            assert.strictEqual(yield* childHandle.evaluateInMainWorld(() => (window as any).innerClicked), "new")
           })),
         timeout
       )

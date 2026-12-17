@@ -1,0 +1,726 @@
+/**
+ * Waiting for a frame's pending cross-document navigation before acting, reading, expecting, or evaluating, and
+ * naming the pending navigation (redacted by `Diagnostics.CurrentPreset`) when the deadline passes first.
+ */
+import { assert, describe, it } from "@effect/vitest"
+import {
+  Browser,
+  Deadline,
+  Diagnostics,
+  type Dialog,
+  Expect,
+  type PageNavigation,
+  Target,
+  type Url,
+  type UserContext
+} from "@usestrider/browser"
+import * as Clock from "effect/Clock"
+import * as Deferred from "effect/Deferred"
+import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
+import * as Option from "effect/Option"
+import * as TestClock from "effect/testing/TestClock"
+import type * as Adapter from "../src/internal/adapter.ts"
+import * as BrowserImpl from "../src/internal/browser.ts"
+import * as BrowserClock from "../src/internal/browserClock.ts"
+import * as Engine from "../src/internal/engine.ts"
+import * as Fake from "../src/internal/fake.ts"
+import * as Fold from "../src/internal/fold.ts"
+import * as Handles from "../src/internal/handles.ts"
+
+const makeHarness = Effect.fnUntraced(function*(options: {
+  readonly onEngine?: (
+    document: Target.DocumentId,
+    request: Engine.Request,
+    round: number
+  ) => Engine.Response | undefined
+  readonly onEvaluate?: (
+    document: Target.DocumentId,
+    realm: Target.RealmId,
+    call: Parameters<Adapter.AdapterConnection["evaluate"]>[1]
+  ) => Effect.Effect<Adapter.RemoteResult, Adapter.AdapterError> | undefined
+  readonly onInput?: () => Effect.Effect<void, Adapter.AdapterError>
+  readonly frameForNode?: (node: Adapter.NodeBinding) => Option.Option<Target.NavigableId>
+} = {}) {
+    let emitFact!: (fact: Adapter.Fact) => Effect.Effect<void>
+    const evaluatedDocuments: Array<Target.DocumentId> = []
+    let engineCalls = 0
+    const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({
+          entries: Fake.capabilities.map((entry) =>
+            entry.name === "isolatedWorlds" ? { ...entry, status: "supported" as const, limitations: [] } : entry
+          )
+        })
+      })(sink).pipe(Effect.map((fake): Adapter.AdapterConnection => {
+        emitFact = sink
+        return {
+          ...fake,
+          realm: (document, world) =>
+            Effect.succeed(
+              Target.RealmId.make(`${document}:${world._tag === "Main" ? "main" : world.name}`)
+            ),
+          contentFrame: (node) =>
+            Effect.succeed(options.frameForNode ? options.frameForNode(node) : Option.none()),
+          dispatchInput: () => options.onInput ? options.onInput() : Effect.void,
+          evaluate: Effect.fnUntraced(function*(realm, call) {
+            const document = realm.slice(0, realm.lastIndexOf(":")) as Target.DocumentId
+            if (call.functionDeclaration === Engine.install) {
+              return { _tag: "Value", value: { type: "string", value: "installed" } } as const
+            }
+            if (options.onEvaluate !== undefined) {
+              const custom = options.onEvaluate(document, realm, call)
+              if (custom !== undefined) return yield* custom
+            }
+            if (call.functionDeclaration === Engine.run) {
+              const raw = call.arguments[0]
+              const request = JSON.parse(
+                raw?._tag === "Value" && raw.value.type === "string" ? raw.value.value : "{}"
+              ) as Engine.Request
+              engineCalls++
+              evaluatedDocuments.push(document)
+              const override = options.onEngine?.(document, request, engineCalls)
+              if (override !== undefined) {
+                return { _tag: "Value", value: { type: "string", value: JSON.stringify(override) } } as const
+              }
+              switch (request.op) {
+                case "title":
+                  return {
+                    _tag: "Value",
+                    value: { type: "string", value: JSON.stringify({ _tag: "Title", title: `title:${document}` }) }
+                  } as const
+                case "count":
+                  return {
+                    _tag: "Value",
+                    value: { type: "string", value: JSON.stringify({ _tag: "Count", count: 1 }) }
+                  } as const
+                case "act":
+                  return {
+                    _tag: "Value",
+                    value: {
+                      type: "string",
+                      value: JSON.stringify({
+                        _tag: "Ready",
+                        element: "<button>",
+                        scrolled: false,
+                        point: { x: 10, y: 10 },
+                        draggable: false,
+                        checked: null,
+                        fill: null,
+                        selected: null
+                      })
+                    }
+                  } as const
+                case "disarm":
+                  return {
+                    _tag: "Value",
+                    value: { type: "string", value: JSON.stringify({ _tag: "Guarded", blocked: null }) }
+                  } as const
+                case "expect":
+                  return {
+                    _tag: "Value",
+                    value: {
+                      type: "string",
+                      value: JSON.stringify({ _tag: "Expected", passed: true, observed: true, changed: false })
+                    }
+                  } as const
+                case "change":
+                  return {
+                    _tag: "Value",
+                    value: {
+                      type: "string",
+                      value: JSON.stringify({ _tag: "Watching", token: "w1", changed: false })
+                    }
+                  } as const
+                default:
+                  return {
+                    _tag: "Value",
+                    value: { type: "string", value: JSON.stringify({ _tag: "Count", count: 0 }) }
+                  } as const
+              }
+            }
+            if (call.functionDeclaration.includes("document.title")) {
+              evaluatedDocuments.push(document)
+              return {
+                _tag: "Value",
+                value: { type: "string", value: JSON.stringify({ _tag: "Title", title: `title:${document}` }) }
+              } as const
+            }
+            if (call.functionDeclaration === Engine.element) {
+              evaluatedDocuments.push(document)
+              return {
+                _tag: "Value",
+                value: {
+                  type: "node",
+                  node: { document, binding: `node:${document}` }
+                }
+              } as const
+            }
+            evaluatedDocuments.push(document)
+            if (call.functionDeclaration.includes("localStorage")) {
+              return {
+                _tag: "Value",
+                value: {
+                  type: "array",
+                  value: [{
+                    type: "array",
+                    value: [
+                      { type: "string", value: "doc" },
+                      { type: "string", value: document }
+                    ]
+                  }]
+                }
+              } as const
+            }
+            return { _tag: "Value", value: { type: "string", value: `eval:${document}` } } as const
+          })
+        }
+      }))
+    )
+
+    const startNavigation = (
+      navigable: Target.NavigableId,
+      navigation: string,
+      url: string,
+      sameDocument = false
+    ) =>
+      emitFact({
+        _tag: "NavigationStarted",
+        navigation: navigation as PageNavigation.Id,
+        navigable,
+        url: url as Url.Url,
+        initiatedAs: sameDocument ? "fragment" : "crossDocument",
+        sameDocument
+      })
+
+    const commitNavigation = Effect.fnUntraced(function*(
+      navigable: Target.NavigableId,
+      navigation: string,
+      document: string,
+      url: string,
+      replaced: Option.Option<Target.DocumentId> = Option.none()
+    ) {
+      const docId = document as Target.DocumentId
+      yield* emitFact({
+        _tag: "DocumentCommitted",
+        navigable,
+        document: docId,
+        url: url as Url.Url,
+        origin: "https://example.com",
+        name: Option.none(),
+        createdBy: { _tag: "Navigation", navigation: navigation as PageNavigation.Id },
+        replaced,
+        evidence: "test"
+      })
+      yield* emitFact({
+        _tag: "NavigationEnded",
+        navigation: navigation as PageNavigation.Id,
+        outcome: { _tag: "Committed", document: docId, response: Option.none() },
+        evidence: "test"
+      })
+    })
+
+    const endNavigation = (navigation: string, outcome: Adapter.NavigationOutcome) =>
+      emitFact({
+        _tag: "NavigationEnded",
+        navigation: navigation as PageNavigation.Id,
+        outcome,
+        evidence: "test"
+      })
+
+    return {
+      layer,
+      clock,
+      emit: (fact: Adapter.Fact) => emitFact(fact),
+      evaluatedDocuments,
+      startNavigation,
+      commitNavigation,
+      endNavigation
+    }
+})
+
+describe("PendingNavigation", () => {
+  it.effect("tracks pending cross-document navigation URLs, ignores same-document, and clears on end/detach/close", () =>
+    Effect.gen(function*() {
+      const fold = yield* Fold.make({ release: () => Effect.void })
+      const page = "page-1" as Target.NavigableId
+      const child = "frame-1" as Target.NavigableId
+      yield* fold.sink({
+        _tag: "PageAdded",
+        page,
+        context: "ctx-1" as UserContext.Id,
+        kind: "tab",
+        origin: { _tag: "Created" },
+        url: "about:blank" as Url.Url
+      })
+      yield* fold.sink({ _tag: "FrameAdded", frame: child, parent: page, page })
+      const entry = Option.getOrThrow(fold.page(page))
+
+      yield* fold.sink({
+        _tag: "NavigationStarted",
+        navigation: "same-1" as PageNavigation.Id,
+        navigable: page,
+        url: "https://example.com/#hash" as Url.Url,
+        initiatedAs: "fragment",
+        sameDocument: true
+      })
+      assert.deepStrictEqual((yield* entry.state.get).navigating, [])
+
+      yield* fold.sink({
+        _tag: "NavigationStarted",
+        navigation: "nav-1" as PageNavigation.Id,
+        navigable: page,
+        url: "https://example.com/next" as Url.Url,
+        initiatedAs: "crossDocument",
+        sameDocument: false
+      })
+      assert.deepStrictEqual((yield* entry.state.get).navigating, [{
+        navigation: "nav-1" as PageNavigation.Id,
+        frame: page,
+        url: "https://example.com/next" as Url.Url
+      }])
+
+      yield* fold.sink({
+        _tag: "NavigationEnded",
+        navigation: "nav-1" as PageNavigation.Id,
+        outcome: { _tag: "Committed", document: "doc-2" as Target.DocumentId, response: Option.none() },
+        evidence: "test"
+      })
+      assert.deepStrictEqual((yield* entry.state.get).navigating, [])
+
+      yield* fold.sink({
+        _tag: "NavigationStarted",
+        navigation: "nav-child" as PageNavigation.Id,
+        navigable: child,
+        url: "https://example.com/child" as Url.Url,
+        initiatedAs: "crossDocument",
+        sameDocument: false
+      })
+      yield* fold.sink({
+        _tag: "NavigableRemoved",
+        navigable: child,
+        reason: new Target.FrameDetached({}),
+        evidence: "test"
+      })
+      assert.deepStrictEqual((yield* entry.state.get).navigating, [])
+
+      yield* fold.sink({
+        _tag: "NavigationStarted",
+        navigation: "nav-close" as PageNavigation.Id,
+        navigable: page,
+        url: "https://example.com/closing" as Url.Url,
+        initiatedAs: "crossDocument",
+        sameDocument: false
+      })
+      yield* fold.sink({
+        _tag: "NavigableRemoved",
+        navigable: page,
+        reason: new Target.PageClosed({ by: "script" }),
+        evidence: "test"
+      })
+      assert.deepStrictEqual((yield* entry.state.get).navigating, [])
+    }))
+
+  it.effect("waits while a cross-document navigation is pending and proceeds on the resulting document", () =>
+    Effect.gen(function*() {
+      const h = yield* makeHarness()
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const frame = yield* page.frameById(page.id)
+        const initialDoc = (yield* Handles.page(page).entry.state.get).status
+        assert(initialDoc._tag === "Open")
+        const oldDoc = initialDoc.document.id
+
+        yield* h.startNavigation(page.id, "nav-wait", "https://example.com/new")
+
+        const clickFiber = yield* page.locator("button").click().pipe(Effect.forkScoped)
+        const countFiber = yield* page.locator("button").count.pipe(Effect.forkScoped)
+        const titleFiber = yield* page.title.pipe(Effect.forkScoped)
+        const evalFiber = yield* page.evaluate(() => "ok").pipe(Effect.forkScoped)
+        const frameEvalFiber = yield* frame.evaluate(() => "ok").pipe(Effect.forkScoped)
+        const storageFiber = yield* page.localStorage.entries.pipe(Effect.forkScoped)
+
+        yield* TestClock.adjust("200 millis")
+        assert.isUndefined(clickFiber.pollUnsafe(), "click must wait while navigation is pending")
+        assert.isUndefined(countFiber.pollUnsafe(), "count must wait while navigation is pending")
+        assert.isUndefined(titleFiber.pollUnsafe(), "title must wait while navigation is pending")
+        assert.isUndefined(evalFiber.pollUnsafe(), "page.evaluate must wait while navigation is pending")
+        assert.isUndefined(frameEvalFiber.pollUnsafe(), "frame.evaluate must wait while navigation is pending")
+        assert.isUndefined(storageFiber.pollUnsafe(), "localStorage.entries must wait while navigation is pending")
+        assert.deepStrictEqual(h.evaluatedDocuments, [])
+
+        yield* h.commitNavigation(page.id, "nav-wait", "doc-new", "https://example.com/new", Option.some(oldDoc))
+
+        yield* Fiber.join(clickFiber)
+        assert.strictEqual(yield* Fiber.join(countFiber), 1)
+        assert.strictEqual(yield* Fiber.join(titleFiber), "title:doc-new")
+        assert.strictEqual(yield* Fiber.join(evalFiber), "eval:doc-new")
+        assert.strictEqual(yield* Fiber.join(frameEvalFiber), "eval:doc-new")
+        assert.deepStrictEqual(yield* Fiber.join(storageFiber), [["doc", "doc-new"]])
+        assert.isTrue(h.evaluatedDocuments.every((doc) => doc === "doc-new"))
+      })).pipe(
+        Effect.provide(h.layer),
+        Effect.provideService(BrowserClock.CurrentClock, h.clock)
+      )
+    }))
+
+  it.effect("redacts credentials, fragment, and query values in Timeout under strict preset and shows whole URL under local", () =>
+    Effect.gen(function*() {
+      const h = yield* makeHarness()
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* h.startNavigation(
+          page.id,
+          "nav-1",
+          "https://alice:hunter2@example.com/stall?token=secretValue&k=v#frag"
+        )
+
+        const strictFiber = yield* page.evaluate(() => 1).pipe(
+          Deadline.within("200 millis"),
+          Effect.flip,
+          Effect.forkScoped({ startImmediately: true })
+        )
+        yield* TestClock.adjust("250 millis")
+        const strictError = yield* Fiber.join(strictFiber)
+        assert(Deadline.isTimeout(strictError), String(strictError))
+        assert(Option.isSome(strictError.hint))
+        assert.include(strictError.hint.value, "https://example.com/stall?token=REDACTED&k=REDACTED")
+        assert.include(strictError.hint.value, "nav-1")
+        assert.notInclude(strictError.hint.value, "alice")
+        assert.notInclude(strictError.hint.value, "hunter2")
+        assert.notInclude(strictError.hint.value, "secretValue")
+        assert.notInclude(strictError.hint.value, "#frag")
+        assert.include(strictError.message, strictError.hint.value)
+
+        const localFiber = yield* page.locator("button").click().pipe(
+          Deadline.within("200 millis"),
+          Effect.provideService(Diagnostics.CurrentPreset, "local"),
+          Effect.flip,
+          Effect.forkScoped({ startImmediately: true })
+        )
+        yield* TestClock.adjust("250 millis")
+        const localError = yield* Fiber.join(localFiber)
+        assert(Deadline.isTimeout(localError), String(localError))
+        assert(Option.isSome(localError.hint))
+        assert.include(
+          localError.hint.value,
+          "https://alice:hunter2@example.com/stall?token=secretValue&k=v#frag"
+        )
+        assert.include(localError.hint.value, "nav-1")
+        assert.include(localError.message, localError.hint.value)
+      })).pipe(
+        Effect.provide(h.layer),
+        Effect.provideService(BrowserClock.CurrentClock, h.clock)
+      )
+    }))
+
+  it.effect("prefers pending-navigation hint over stale earlier-round observations, while MayHaveBeenSent still wins", () =>
+    Effect.gen(function*() {
+      let actionRound = 0
+      const inputStalled = yield* Deferred.make<void>()
+      let stallInput = false
+      let startDuringRound!: () => void
+      const h = yield* makeHarness({
+        onEngine: (_doc, request) => {
+          if (request.op !== "act") return undefined
+          actionRound++
+          if (actionRound === 1) {
+            // Earlier round observes Covered, then a navigation starts and stalls
+            startDuringRound()
+            return {
+              _tag: "NotReady",
+              reason: { _tag: "Covered", by: "div.overlay" },
+              history: [{ _tag: "Covered", by: "div.overlay" }],
+              scrolled: false,
+              checked: true
+            }
+          }
+          return undefined
+        },
+        onInput: () => stallInput ? Deferred.await(inputStalled) : Effect.void
+      })
+
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        let startedNav = false
+        startDuringRound = () => {
+          if (!startedNav) {
+            startedNav = true
+            Effect.runFork(h.startNavigation(page.id, "nav-after-covered", "https://example.com/after-covered"))
+          }
+        }
+
+        const coveredFiber = yield* page.locator("button").click().pipe(
+          Deadline.within("300 millis"),
+          Effect.flip,
+          Effect.forkScoped
+        )
+        yield* TestClock.adjust("350 millis")
+        const coveredError = yield* Fiber.join(coveredFiber)
+        assert(Deadline.isTimeout(coveredError), String(coveredError))
+        assert(Option.isSome(coveredError.hint))
+        assert.include(coveredError.hint.value, "https://example.com/after-covered")
+        assert.include(coveredError.hint.value, "nav-after-covered")
+        assert.include(coveredError.message, "nav-after-covered")
+
+        // Now end that navigation, start an action that dispatches input (MayHaveBeenSent) and stalls during input
+        yield* h.endNavigation("nav-after-covered", { _tag: "NoContent", status: 204, response: Option.none() })
+        stallInput = true
+        const sentFiber = yield* page.locator("button").click().pipe(
+          Deadline.within("300 millis"),
+          Effect.flip,
+          Effect.forkScoped
+        )
+        yield* TestClock.adjust("100 millis")
+        // A navigation starts while input is already MayHaveBeenSent
+        yield* h.startNavigation(page.id, "nav-during-input", "https://example.com/during-input")
+        yield* TestClock.adjust("250 millis")
+        const sentError = yield* Fiber.join(sentFiber)
+        assert(Deadline.isTimeout(sentError), String(sentError))
+        assert.strictEqual(sentError.phase, "dispatchedUnconfirmed")
+        assert(Option.isSome(sentError.hint))
+        assert.notInclude(sentError.hint.value, "nav-during-input")
+      })).pipe(
+        Effect.provide(h.layer),
+        Effect.provideService(BrowserClock.CurrentClock, h.clock)
+      )
+    }))
+
+  it.effect("fails immediately on undecided dialog (PromptBlocking), page close, and child frame detach", () =>
+    Effect.gen(function*() {
+      const h = yield* makeHarness()
+      yield* Effect.scoped(Effect.gen(function*() {
+        const context = yield* Browser.newContext({ dialogs: "leaveOpen" })
+        const page = yield* context.newPage
+        yield* h.startNavigation(page.id, "nav-dialog", "https://example.com/dialog")
+
+        const evalFiber = yield* page.evaluate(() => 1).pipe(
+          Deadline.within("5 seconds"),
+          Effect.flip,
+          Effect.forkScoped({ startImmediately: true })
+        )
+        yield* TestClock.adjust("50 millis")
+        yield* h.emit({
+          _tag: "ObligationOpened",
+          obligation: "ob-1" as Adapter.ObligationId,
+          subject: {
+            _tag: "Prompt",
+            page: page.id,
+            prompt: "prompt-1" as Dialog.PromptId,
+            kind: "beforeunload",
+            message: "Leave?",
+            defaultValue: ""
+          }
+        })
+        const promptError = yield* Fiber.join(evalFiber)
+        assert.strictEqual(promptError._tag, "PageError")
+        if (promptError._tag === "PageError") {
+          assert.strictEqual(promptError.reason._tag, "PromptBlocking")
+        }
+
+        // Page close fails immediately with TargetGone
+        const page2 = yield* Browser.newPage()
+        yield* h.startNavigation(page2.id, "nav-close", "https://example.com/close")
+        const closeFiber = yield* page2.locator("button").click().pipe(
+          Deadline.within("5 seconds"),
+          Effect.flip,
+          Effect.forkScoped
+        )
+        yield* TestClock.adjust("50 millis")
+        yield* h.emit({
+          _tag: "NavigableRemoved",
+          navigable: page2.id,
+          reason: new Target.PageClosed({ by: "script" }),
+          evidence: "test"
+        })
+        const closeError = yield* Fiber.join(closeFiber)
+        assert.strictEqual(closeError._tag, "TargetGone")
+
+        // Child frame detach fails Frame.evaluate immediately with TargetGone(FrameDetached)
+        const page3 = yield* Browser.newPage()
+        const child = "child-detach" as Target.NavigableId
+        yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page3.id, page: page3.id })
+        yield* h.emit({
+          _tag: "DocumentCommitted",
+          navigable: child,
+          document: "doc-child-detach" as Target.DocumentId,
+          url: "https://example.com/child" as Url.Url,
+          origin: "https://example.com",
+          name: Option.none(),
+          createdBy: { _tag: "InitialBlank" },
+          replaced: Option.none(),
+          evidence: "test"
+        })
+        const childFrame = yield* page3.frameById(child)
+        yield* h.startNavigation(child, "nav-child-detach", "https://example.com/child-next")
+        const childFiber = yield* childFrame.evaluate(() => 1).pipe(
+          Deadline.within("5 seconds"),
+          Effect.flip,
+          Effect.forkScoped
+        )
+        yield* TestClock.adjust("50 millis")
+        yield* h.emit({
+          _tag: "NavigableRemoved",
+          navigable: child,
+          reason: new Target.FrameDetached({}),
+          evidence: "test"
+        })
+        const childError = yield* Fiber.join(childFiber)
+        assert.strictEqual(childError._tag, "TargetGone")
+        if (childError._tag === "TargetGone") {
+          assert.strictEqual(childError.reason._tag, "FrameDetached")
+        }
+      })).pipe(
+        Effect.provide(h.layer),
+        Effect.provideService(BrowserClock.CurrentClock, h.clock)
+      )
+    }))
+
+  it.effect("scopes waiting to the target frame and its ancestors, and does not wait for same-document navigations", () =>
+    Effect.gen(function*() {
+      const childA = "child-a" as Target.NavigableId
+      const childB = "child-b" as Target.NavigableId
+      const h = yield* makeHarness()
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* h.emit({ _tag: "FrameAdded", frame: childA, parent: page.id, page: page.id })
+        yield* h.emit({ _tag: "FrameAdded", frame: childB, parent: page.id, page: page.id })
+        yield* h.emit({
+          _tag: "DocumentCommitted",
+          navigable: childA,
+          document: "doc-a" as Target.DocumentId,
+          url: "https://example.com/a" as Url.Url,
+          origin: "https://example.com",
+          name: Option.none(),
+          createdBy: { _tag: "InitialBlank" },
+          replaced: Option.none(),
+          evidence: "test"
+        })
+        yield* h.emit({
+          _tag: "DocumentCommitted",
+          navigable: childB,
+          document: "doc-b" as Target.DocumentId,
+          url: "https://example.com/b" as Url.Url,
+          origin: "https://example.com",
+          name: Option.none(),
+          createdBy: { _tag: "InitialBlank" },
+          replaced: Option.none(),
+          evidence: "test"
+        })
+        const frameA = yield* page.frameById(childA)
+        const frameB = yield* page.frameById(childB)
+
+        // Same-document navigation does not block
+        yield* h.startNavigation(page.id, "nav-same", "https://example.com/#same", true)
+        assert.include(yield* page.evaluate(() => ""), "eval:")
+
+        // Child A navigating does NOT block main frame or sibling child B
+        yield* h.startNavigation(childA, "nav-a", "https://example.com/a-next")
+        assert.include(yield* page.evaluate(() => ""), "eval:")
+        assert.strictEqual(yield* frameB.evaluate(() => ""), "eval:doc-b")
+
+        // Child A itself waits and names the frame's navigation on timeout
+        const aTimeoutFiber = yield* frameA.evaluate(() => 1).pipe(
+          Deadline.within("200 millis"),
+          Effect.flip,
+          Effect.forkScoped
+        )
+        yield* TestClock.adjust("250 millis")
+        const aError = yield* Fiber.join(aTimeoutFiber)
+        assert(Deadline.isTimeout(aError), String(aError))
+        assert(Option.isSome(aError.hint))
+        assert.include(aError.hint.value, "frame's pending navigation")
+        assert.include(aError.hint.value, "https://example.com/a-next")
+        assert.include(aError.hint.value, "nav-a")
+
+        yield* h.endNavigation("nav-a", { _tag: "NoContent", status: 204, response: Option.none() })
+
+        // Main frame navigating DOES block descendant child B too
+        yield* h.startNavigation(page.id, "nav-main", "https://example.com/main-next")
+        const bBlockedFiber = yield* frameB.evaluate(() => 1).pipe(
+          Deadline.within("200 millis"),
+          Effect.flip,
+          Effect.forkScoped
+        )
+        yield* TestClock.adjust("250 millis")
+        const bError = yield* Fiber.join(bBlockedFiber)
+        assert(Deadline.isTimeout(bError), String(bError))
+        assert(Option.isSome(bError.hint))
+        assert.include(bError.hint.value, "page's pending navigation")
+        assert.include(bError.hint.value, "https://example.com/main-next")
+        assert.include(bError.hint.value, "nav-main")
+      })).pipe(
+        Effect.provide(h.layer),
+        Effect.provideService(BrowserClock.CurrentClock, h.clock)
+      )
+    }))
+
+  it.effect("records the pending-navigation hint in ExpectationFailed for expectUsing, toSatisfy, and toHaveJSProperty", () =>
+    Effect.gen(function*() {
+      const h = yield* makeHarness()
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* h.startNavigation(page.id, "nav-expect", "https://example.com/pending?secret=123#hash")
+
+        const visibleFiber = yield* Expect.toBeVisible(page.locator("#target")).pipe(
+          Deadline.within("200 millis"),
+          Effect.flip,
+          Effect.forkScoped({ startImmediately: true })
+        )
+        yield* TestClock.adjust("250 millis")
+        const visibleError = yield* Fiber.join(visibleFiber)
+        assert(Expect.isExpectationFailed(visibleError), String(visibleError))
+        assert.isTrue(
+          visibleError.history.some((entry) =>
+            typeof entry.value === "object" && entry.value !== null && "error" in entry.value &&
+            typeof entry.value.error === "string" &&
+            entry.value.error.includes("https://example.com/pending?secret=REDACTED") &&
+            entry.value.error.includes("nav-expect")
+          ),
+          JSON.stringify(visibleError.history)
+        )
+
+        const satisfyFiber = yield* Expect.toSatisfy(page.locator("#target"), () => true).pipe(
+          Deadline.within("200 millis"),
+          Effect.flip,
+          Effect.forkScoped({ startImmediately: true })
+        )
+        yield* TestClock.adjust("250 millis")
+        const satisfyError = yield* Fiber.join(satisfyFiber)
+        assert(Expect.isExpectationFailed(satisfyError), String(satisfyError))
+        assert.isTrue(
+          satisfyError.history.some((entry) =>
+            typeof entry.value === "object" && entry.value !== null && "error" in entry.value &&
+            typeof entry.value.error === "string" &&
+            entry.value.error.includes("https://example.com/pending?secret=REDACTED") &&
+            entry.value.error.includes("nav-expect")
+          ),
+          JSON.stringify(satisfyError.history)
+        )
+
+        const propFiber = yield* Expect.toHaveJSProperty(page.locator("#target"), "value", "x").pipe(
+          Deadline.within("200 millis"),
+          Effect.flip,
+          Effect.forkScoped({ startImmediately: true })
+        )
+        yield* TestClock.adjust("250 millis")
+        const propError = yield* Fiber.join(propFiber)
+        assert(Expect.isExpectationFailed(propError), String(propError))
+        assert.isTrue(
+          propError.history.some((entry) =>
+            typeof entry.value === "object" && entry.value !== null && "error" in entry.value &&
+            typeof entry.value.error === "string" &&
+            entry.value.error.includes("https://example.com/pending?secret=REDACTED") &&
+            entry.value.error.includes("nav-expect")
+          ),
+          JSON.stringify(propError.history)
+        )
+      })).pipe(
+        Effect.provide(h.layer),
+        Effect.provideService(BrowserClock.CurrentClock, h.clock)
+      )
+    }))
+})
