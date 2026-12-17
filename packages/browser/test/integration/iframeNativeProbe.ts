@@ -1,4 +1,7 @@
-/** Temporary investigation, selected by test identity, never a page/fixture readiness barrier. */
+/**
+ * Temporary investigation, off unless `STRIDER_IFRAME_NATIVE_CAPTURE=1`, then selected by test identity; never a
+ * page/fixture readiness barrier.
+ */
 import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -15,7 +18,9 @@ const testNames = new Set([
   "names an iframe's frame, passes a node across worlds, and sends input into a frame",
   "sends input into a cross-site frame that has not drawn its first frame yet"
 ])
-export const selected = () => testNames.has(TestRunner.getCurrentTest<RunnerTestCase | undefined>()?.name ?? "")
+export const selected = () =>
+  process.env.STRIDER_IFRAME_NATIVE_CAPTURE === "1" &&
+  testNames.has(TestRunner.getCurrentTest<RunnerTestCase | undefined>()?.name ?? "")
 
 export const prepare = Effect.fnUntraced(function*() {
   const capture = yield* Effect.sync(() => {
