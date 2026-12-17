@@ -171,8 +171,8 @@ const watchDragStart = Effect.fnUntraced(
 )
 
 /**
- * Whether a watched document fired a `dragstart` since it was last asked whose drag is owed an interception: its
- * listeners didn't cancel it, no `dragend` reached its source, the source is still connected, and Chromium reports
+ * The target whose watched document fired a `dragstart` since it was last asked whose drag is owed an interception:
+ * its listeners didn't cancel it, no `dragend` reached its source, the source is still connected, and Chromium reports
  * that the source hosts no closed shadow root. A source inside a closed shadow root shows the page only its host,
  * so whether Chromium kept its drag can't be checked, and the move doesn't wait for it.
  */
@@ -193,7 +193,7 @@ const dragStarted = Effect.fnUntraced(
       }).pipe(on)
     )
     const objectId = result.objectId
-    if (objectId === undefined) return false
+    if (objectId === undefined) return undefined
     // The release is the connection's cleanup, forked into its scope, so the move never waits for its reply
     const release = Effect.suspend(() =>
       state.cleanupScope.state._tag === "Closed" ? Effect.void : Runtime.releaseObject({ objectId }).pipe(
@@ -208,9 +208,11 @@ const dragStarted = Effect.fnUntraced(
     const described = yield* failed(DOM.describeNode({ objectId, pierce: true, depth: 1 }).pipe(on)).pipe(
       Effect.ensuring(release)
     )
-    return !(described.node.shadowRoots ?? []).some((root) => root.shadowRootType === "closed")
+    return (described.node.shadowRoots ?? []).some((root) => root.shadowRootType === "closed")
+      ? undefined
+      : realm.target
   },
-  Effect.catchIf((error) => error.reason._tag === "Gone", () => Effect.succeed(false))
+  Effect.catchIf((error) => error.reason._tag === "Gone", () => Effect.succeed(undefined))
 )
 
 /**
@@ -674,9 +676,20 @@ export const dispatchInput = Effect.fnUntraced(
           const started = yield* Effect.forEach(documents, (document) => dragStarted(state, document), {
             concurrency: "unbounded"
           })
-          if (!started.includes(true)) break
-          const owed = yield* state.buffer.waitFor(() => page.ended ? ("ended" as const) : state.drags.get(page.id))
-          if (owed === "ended") break
+          const source = started.find((target) => target !== undefined)
+          if (source === undefined) break
+          const owed = yield* state.buffer.waitFor(() =>
+            page.ended || source.ended || rendererGone(source) ? ("ended" as const) : state.drags.get(page.id)
+          )
+          if (owed === "ended" || source.ended || rendererGone(source)) {
+            const current = state.drags.get(page.id)
+            if (current !== undefined && (current === owed || current.source === undefined)) {
+              state.drags.delete(page.id)
+            }
+            break
+          }
+          owed.source = source
+          if (sent.target.ended || rendererGone(sent.target)) break
           // The move that started the drag is its first drag event, at the move's own point
           yield* dragEvents(state, page, owed, event, sent)
           break
@@ -699,25 +712,34 @@ export const dispatchInput = Effect.fnUntraced(
           break
         case "Key": {
           const drag = state.drags.get(page.id)
-          if (event.key === "Escape" && event.type === "down" && drag !== undefined && drag.at !== undefined) {
-            // Escape cancels an intercepted drag, which the page sees end without a drop, and like a drag of
-            // Chromium's own, the page gets no key event while it lasts; the release after it is a mouse release.
-            // Chromium's `dragCancel` leaves the target's document with the drag over it, so the next drag's enter
-            // fired only `dragover`: a `dragOver` outside the viewport first takes it off the target, which sees
-            // `dragleave`, and the source then sees `dragend`
-            state.drags.delete(page.id)
-            state.escapeCanceled.add(page.id)
-            yield* protocol(drag.at.target.session)(
-              Input.dispatchDragEvent({ type: "dragOver", x: -1, y: -1, data: drag.data }).pipe(
-                Protocol.on(drag.at.target.session)
+          if (event.key === "Escape" && event.type === "down" && drag !== undefined) {
+            const live = (target: TargetEntry) => state.targets.get(target.session) === target && !rendererGone(target)
+            const at = drag.at !== undefined && live(drag.at.target) ? drag.at : undefined
+            const cancel = at ??
+              (drag.source !== undefined && live(drag.source) ? { target: drag.source, x: -1, y: -1 } : undefined)
+            if (cancel !== undefined) {
+              // Escape cancels an intercepted drag, which the page sees end without a drop, and like a drag of
+              // Chromium's own, the page gets no key event while it lasts; the release after it is a mouse release.
+              // Chromium's `dragCancel` leaves the target's document with the drag over it, so the next drag's enter
+              // fired only `dragover`: a `dragOver` outside the viewport first takes it off the target, which sees
+              // `dragleave`, and the source then sees `dragend`. When the hovered target crashed while the source
+              // stays live, `at` is gone and `dragCancel` goes directly to the live source.
+              state.drags.delete(page.id)
+              state.escapeCanceled.add(page.id)
+              if (at !== undefined) {
+                yield* protocol(at.target.session)(
+                  Input.dispatchDragEvent({ type: "dragOver", x: -1, y: -1, data: drag.data }).pipe(
+                    Protocol.on(at.target.session)
+                  )
+                )
+              }
+              yield* protocol(cancel.target.session)(
+                Input.dispatchDragEvent({ type: "dragCancel", x: cancel.x, y: cancel.y, data: drag.data }).pipe(
+                  Protocol.on(cancel.target.session)
+                )
               )
-            )
-            yield* protocol(drag.at.target.session)(
-              Input.dispatchDragEvent({ type: "dragCancel", x: drag.at.x, y: drag.at.y, data: drag.data }).pipe(
-                Protocol.on(drag.at.target.session)
-              )
-            )
-            break
+              break
+            }
           }
           if (event.key === "Escape" && event.type === "up" && state.escapeCanceled.delete(page.id)) break
           const text = Option.getOrUndefined(event.text)

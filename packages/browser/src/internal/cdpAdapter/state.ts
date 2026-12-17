@@ -551,9 +551,14 @@ export interface HandleEntry {
   readonly group: string | undefined
 }
 
-/** An HTML drag Chromium started and the adapter intercepted, until it is dropped. */
+/**
+ * An HTML drag Chromium started and the adapter intercepted, until it is dropped, canceled, or its source renderer
+ * ends.
+ */
 export interface DragEntry {
   readonly data: Input.DragData
+  /** The target whose document started the drag, once known. */
+  source?: TargetEntry | undefined
   entered: boolean
   /** Where its last drag event went, on the session it went on, in that session's coordinates. */
   at: { readonly target: TargetEntry; readonly x: number; readonly y: number } | undefined
@@ -655,7 +660,7 @@ export interface State extends Kit.Ending {
   readonly routeFailed: Set<string>
   /**
    * The header change a route's continue made to a request, by its Network id, with the target its hops pause on:
-   * each later hop of its redirect chain carries it, until the request finishes or fails.
+   * each later hop of its redirect chain carries it, until the request finishes, fails, or its target's renderer ends.
    */
   readonly carried: Map<string, { readonly target: TargetEntry; readonly change: Kit.HeaderChange }>
   readonly obligations: Map<Adapter.ObligationId, ObligationEntry>
@@ -670,7 +675,10 @@ export interface State extends Kit.Ending {
   readonly handles: Map<Adapter.HandleId, HandleEntry>
   readonly groups: Groups.Groups
   readonly connections: Map<string, NetworkConnection.Id>
-  /** HTML drags Chromium started and the adapter intercepted, by page, until they are dropped or the page ends. */
+  /**
+   * HTML drags Chromium started and the adapter intercepted, by page, until they are dropped, canceled, their source
+   * renderer ends, or the page ends.
+   */
   readonly drags: Map<L1Target.NavigableId, DragEntry>
   readonly interceptingDrags: Set<L1Target.NavigableId>
   /** The buttons each page's last mouse event left held, until the page ends. */

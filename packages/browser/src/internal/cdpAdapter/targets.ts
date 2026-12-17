@@ -33,7 +33,14 @@ import * as Kit from "../adapterKit.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
-import { configureDedicatedWorker, configureTarget, configureWorker, reconcileTarget, type Setup } from "./declare.ts"
+import {
+  carryIntercepts,
+  configureDedicatedWorker,
+  configureTarget,
+  configureWorker,
+  reconcileTarget,
+  type Setup
+} from "./declare.ts"
 import * as HostBridge from "./hostBridge.ts"
 import * as Input from "./input.ts"
 import { frameUrl, targetKind } from "./mapping.ts"
@@ -254,7 +261,10 @@ const interceptsWritten = (target: TargetEntry): void => {
   if (target.interceptsWritten !== undefined) Deferred.doneUnsafe(target.interceptsWritten, Effect.void)
 }
 
-/** Drops per-target network, pause, auth, and input capture/pointer state and returns an out-of-process frame to its parent. */
+/**
+ * Drops per-target network, pause, auth, carried-header, drag, and input capture/pointer state and returns an
+ * out-of-process frame to its parent.
+ */
 const dropTargetState = (state: State, target: TargetEntry) => {
   // Its requests' `ExtraInfo` and ends can't come now: their held responses go with the headers they have
   releaseHeld(
@@ -262,7 +272,7 @@ const dropTargetState = (state: State, target: TargetEntry) => {
     (request) => request.target === target || request.responder === target || requestScope(request.target) === target
   )
   target.proxyAuth?.clear()
-  // Drop input capture and hover state before returning frame ownership to the parent so `each.owner === target` matches
+  // Drop input capture, drag, and hover state before returning frame ownership to the parent so `each.owner === target` matches
   if (target.page !== undefined) {
     const pageId = target.page.id
     if (state.pressedOn.get(pageId)?.target === target) state.pressedOn.delete(pageId)
@@ -272,6 +282,25 @@ const dropTargetState = (state: State, target: TargetEntry) => {
     if (pressed?.some((each) => each.owner === target)) {
       state.pressedIn.set(pageId, pressed.filter((each) => each.owner !== target))
     }
+    const drag = state.drags.get(pageId)
+    if (drag !== undefined) {
+      if (drag.source === target) {
+        state.drags.delete(pageId)
+      } else if (drag.at?.target === target) {
+        drag.at = undefined
+        drag.entered = false
+      }
+    }
+  }
+  let droppedCarried = false
+  for (const [key, carried] of state.carried) {
+    if (carried.target === target) {
+      state.carried.delete(key)
+      droppedCarried = true
+    }
+  }
+  if (droppedCarried && !target.ended && target.kind === "iframe") {
+    state.buffer.later(carryIntercepts(state, target).pipe(Effect.ignore))
   }
   // An out-of-process frame whose renderer crashed or detached moves back under its parent until it reloads
   const frame = target.kind === "iframe" ? target.frame : undefined
