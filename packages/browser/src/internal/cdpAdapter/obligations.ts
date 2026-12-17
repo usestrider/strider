@@ -673,10 +673,11 @@ export const resolve = Effect.fnUntraced(
         return
       }
       case "FileChooser": {
-        state.obligations.delete(id)
+        // A refused decision leaves the obligation for the cancel fallback that follows
         if (decision._tag === "SetFiles" && obligation.document !== undefined) {
           yield* Input.setFileInputFiles(state, obligation.document, obligation.backendNodeId, decision.files)
         }
+        state.obligations.delete(id)
         yield* state.buffer.run(() =>
           state.buffer.emit({
             _tag: "ObligationEnded",
