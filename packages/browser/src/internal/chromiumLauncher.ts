@@ -155,17 +155,33 @@ const checkArgs = (options: Settings) =>
   ], commandLine)
 
 /**
- * A launch that asks for the startup window and passes the switch that removes it, refused before the browser
- * starts: Chromium would open no window, and the launch would claim one.
+ * A launch whose arguments conflict with `startupWindow`, refused before the browser starts: `startupWindow: true`
+ * with `--no-startup-window` (Chromium would open no window while the launch claims one), or `startupWindow: false`
+ * with a page among `profileArgs` or `args` (Chromium's `--no-startup-window` would ignore the page).
  */
-const refuseConflict = (options: Settings) =>
-  options.startupWindow && options.args?.includes("--no-startup-window") === true
-    ? Launch.invalidInput({
-      input: "args",
-      expected: "no --no-startup-window when startupWindow is true",
-      hint: "--no-startup-window removes the startup window that startupWindow: true asks for; set one of them"
+const refuseConflict = (options: Settings) => {
+  if (options.startupWindow) {
+    return options.args?.includes("--no-startup-window") === true
+      ? Launch.invalidInput({
+        input: "args",
+        expected: "no --no-startup-window when startupWindow is true",
+        hint: "--no-startup-window removes the startup window that startupWindow: true asks for; set one of them"
+      }, "check the options")
+      : Effect.void
+  }
+  const source = options.profileArgs !== undefined && opensPage(options.profileArgs)
+    ? "profile"
+    : options.args !== undefined && opensPage(options.args)
+    ? "args"
+    : undefined
+  return source === undefined
+    ? Effect.void
+    : Launch.invalidInput({
+      input: source,
+      expected: "no page among arguments when startupWindow is false",
+      hint: "a page among arguments needs a startup window to open in; set startupWindow: true or remove the page"
     }, "check the options")
-    : Effect.void
+}
 
 /** Launches over the pipe. */
 export const launch: (
