@@ -707,7 +707,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           case "NoMatch":
             return yield* Effect.fail(this.error(
               operation,
-              new Locator.NoMatch({ hint: "evaluate resolves the match now and never waits for it; Expect waits for it" }),
+              new Locator.NoMatch({
+                hint: "evaluate resolves the match now and never waits for it; Expect waits for it"
+              }),
               id
             ))
           case "InvalidSelector":
