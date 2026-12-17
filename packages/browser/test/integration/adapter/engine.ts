@@ -4251,6 +4251,21 @@ export const engine = (backend: Backend) =>
             assert(response._tag === "Ready", JSON.stringify(response))
           }), timeout)
 
+        it.effect("scrolls display: contents text into view in a right-to-left scroller", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div dir="rtl" style="width:200px;overflow:auto;white-space:nowrap">
+<span style="display:inline-block;width:1000px"></span><span id="go" style="display:contents">hello</span></div>`
+            )
+            const request = { ...point(0), checks: { ...all, stable: 0, receivesPointer: false } }
+            const response = yield* send(request)
+            yield* call("() => { document.getElementById('go').parentElement.scrollLeft = -1000 }", [])
+            const reachable = yield* send(request)
+            assert(reachable._tag === "Ready", JSON.stringify(reachable))
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
         it.effect("scrolls display: contents text clipped by a container inside the viewport", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
