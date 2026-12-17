@@ -9,9 +9,12 @@ import { documentOf, type State } from "./state.ts"
 
 export const read = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding, kind: Geometry.Kind) {
   const document = yield* documentOf(state, node.document)
-  const realm = yield* Evaluation.realm(state, node.document, { _tag: "Isolated", name: "__strider_utility__" })
-  const data = yield* Evaluation.evaluate(state, realm, Geometry.call(node, kind === "bounds" ? "bounds" : "metadata"))
-    .pipe(Effect.flatMap(Geometry.decode))
+  const realm = yield* Evaluation.ensureRealm(state, node.document, { _tag: "Isolated", name: "__strider_utility__" })
+  const data = yield* Evaluation.evaluateNow(
+    state,
+    realm,
+    Geometry.call(node, kind === "bounds" ? "bounds" : "metadata")
+  ).pipe(Effect.flatMap(Geometry.decode))
   if (kind === "bounds" || data.quads.length === 0) return { document: node.document, data }
   const reply = yield* Kit.protocol(
     DOM.getBoxModel({ backendNodeId: Number(node.binding) as DOM.BackendNodeId }).pipe(
@@ -39,11 +42,11 @@ export const read = Effect.fnUntraced(function*(state: State, node: Adapter.Node
   // CDP normalizes the root-frame quad by the queried frame's layout zoom, which can differ
   // from the coordinate document's zoom across a same-process frame boundary.
   if (root.document.id !== node.document) {
-    const rootRealm = yield* Evaluation.realm(state, root.document.id, {
+    const rootRealm = yield* Evaluation.ensureRealm(state, root.document.id, {
       _tag: "Isolated",
       name: "__strider_utility__"
     })
-    const scale = yield* Evaluation.evaluate(state, rootRealm, {
+    const scale = yield* Evaluation.evaluateNow(state, rootRealm, {
       functionDeclaration: "function(){return devicePixelRatio}",
       arguments: [],
       awaitPromise: false,

@@ -324,7 +324,11 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
       }
       return state.buffer.flush
     }),
-  lost: (session) => Effect.sync(() => Targets.lost(state, session)),
+  lost: (session) =>
+    Effect.suspend(() => {
+      Targets.lost(state, session)
+      return state.buffer.flush
+    }),
   ended: (session, reason) =>
     Effect.suspend(() => {
       if (session.key === undefined) {

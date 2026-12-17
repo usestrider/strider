@@ -5,6 +5,7 @@
  * Escape canceling one; and the elements input acts on by binding: an iframe's frame, a file input's files.
  */
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as DOM from "../../cdp/DOM.ts"
@@ -19,6 +20,7 @@ import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Evaluation from "./evaluation.ts"
 import { heldButton, keyCode, keyLocation, modifierBits } from "./mapping.ts"
+import * as Responses from "./responses.ts"
 import {
   closingOf,
   closingReason,
@@ -146,11 +148,11 @@ const dragCall = (functionDeclaration: string): Adapter.EvaluationCall => ({
  */
 const watchDragStart = Effect.fnUntraced(
   function*(state: State, document: DocumentEntry) {
-    const id = yield* Evaluation.realm(state, document.id, utilityWorld)
+    const id = yield* Evaluation.ensureRealm(state, document.id, utilityWorld)
     const realm = yield* realmOf(state, id)
     const generation = document.generation
     if (watching.get(realm) === generation) return
-    yield* Evaluation.evaluate(
+    yield* Evaluation.evaluateNow(
       state,
       id,
       dragCall(
@@ -175,7 +177,7 @@ const watchDragStart = Effect.fnUntraced(
  */
 const dragStarted = Effect.fnUntraced(
   function*(state: State, document: DocumentEntry) {
-    const id = yield* Evaluation.realm(state, document.id, utilityWorld)
+    const id = yield* Evaluation.ensureRealm(state, document.id, utilityWorld)
     const realm = yield* realmOf(state, id)
     const on = Protocol.on(realm.target.session)
     // A context destroyed meanwhile is a realm that is gone, as an evaluation in it would report
@@ -343,7 +345,7 @@ const frameBoxes = Effect.fnUntraced(function*(state: State, page: PageEntry, ta
     const root = roots.length === 1 ? roots[0]! : undefined
     if (root?.document === undefined) return undefined
     const children = [...state.frames.values()].filter((each) => each.parent === root).length
-    const realm = yield* realmOf(state, yield* Evaluation.realm(state, root.document.id, utilityWorld))
+    const realm = yield* realmOf(state, yield* Evaluation.ensureRealm(state, root.document.id, utilityWorld))
     const { result } = yield* Kit.protocol(
       Runtime.evaluate({
         expression: frameBoxesExpression,
@@ -445,6 +447,13 @@ const pageEnd = (state: State, page: PageEntry, ended: Protocol.SessionEnded): L
     ? new L1Target.ModelUnavailable({})
     : closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" }))
 
+// Marks `events` acknowledged only when the post-dispatch delivery wait fails or is interrupted, never when
+// `dispatchInput` succeeds, so a successful dispatch leaves no stale acknowledgment on `events`.
+const waitInputDelivered = (state: State, method: string, events: ReadonlyArray<Adapter.InputEvent>) =>
+  Responses.waitDelivered(state, method).pipe(
+    Effect.onExit((exit) => Exit.isFailure(exit) ? Effect.sync(() => Gestures.acknowledged(events)) : Effect.void)
+  )
+
 /**
  * Input in the page's coordinates goes on the page's session; pages with child frames keep sequential
  * acknowledgments. Pointer input aimed into frames of one out-of-process session goes on that session, in its own
@@ -497,6 +506,7 @@ export const dispatchInput = Effect.fnUntraced(
     // session, as a release whose handler closes the page does. Chromium never replies to such a command, so the
     // write is the evidence it was delivered
     let lastWritten = false
+    let terminal = false
     const write = <M extends string, P>(
       command: Protocol.Command<M, P, void>,
       session: ProtocolClient.Session,
@@ -506,7 +516,13 @@ export const dispatchInput = Effect.fnUntraced(
         ? session.sendOrdered([command], () => {
           lastWritten = true
         }).pipe(
-          Effect.catchIf((error) => lastWritten && error.reason._tag === "SessionEnded", () => Effect.void),
+          Effect.catchIf(
+            (error) => lastWritten && error.reason._tag === "SessionEnded",
+            () =>
+              Effect.sync(() => {
+                terminal = true
+              })
+          ),
           protocol(session)
         )
         : protocol(session)(Protocol.on(command, session))
@@ -530,7 +546,13 @@ export const dispatchInput = Effect.fnUntraced(
       const release = sent.target.session.sendOrdered([mouseCommand(click[2], sent)], () => {
         releaseWritten = true
       }).pipe(
-        Effect.catchIf((error) => releaseWritten && error.reason._tag === "SessionEnded", () => Effect.void),
+        Effect.catchIf(
+          (error) => releaseWritten && error.reason._tag === "SessionEnded",
+          () =>
+            Effect.sync(() => {
+              terminal = true
+            })
+        ),
         protocol(sent.target.session)
       )
       yield* Effect.gen(function*() {
@@ -564,6 +586,9 @@ export const dispatchInput = Effect.fnUntraced(
           })
         )
       )
+      if (!terminal && !page.ended) {
+        yield* waitInputDelivered(state, "Input.dispatchMouseEvent", events)
+      }
       return
     }
     let written = false
@@ -742,6 +767,9 @@ export const dispatchInput = Effect.fnUntraced(
           break
       }
     }
+    if (events.length > 0 && !terminal && !page.ended) {
+      yield* waitInputDelivered(state, "Input.dispatchInput", events)
+    }
   }
 )
 
@@ -752,13 +780,17 @@ export const contentFrame = Effect.fnUntraced(function*(state: State, node: Adap
       Protocol.on(document.frame.owner.session)
     )
   )
-  return Option.fromUndefinedOr(frameOf(state, described.node.frameId)?.id)
+  const frame = frameOf(state, described.node.frameId)
+  if (frame === undefined) return Option.none()
+  yield* Responses.waitDelivered(state, "DOM.describeNode")
+  return frame.removed ? Option.none() : Option.some(frame.id)
 })
 
 export const setInputFiles = Effect.fnUntraced(
   function*(state: State, node: Adapter.NodeBinding, files: ReadonlyArray<string>) {
     const document = yield* documentOf(state, node.document)
     yield* setFileInputFiles(state, document, Number(node.binding), files)
+    yield* Responses.waitDelivered(state, "DOM.setFileInputFiles")
   }
 )
 
@@ -823,7 +855,7 @@ export const setFileInputFiles = Effect.fnUntraced(
     const set = DOM.setFileInputFiles({ files: [...files], backendNodeId: backendNodeId as DOM.BackendNodeId })
       .pipe(on)
     if (files.length === 0) return yield* Kit.protocol(set)
-    const realm = yield* realmOf(state, yield* Evaluation.realm(state, document.id, utilityWorld))
+    const realm = yield* realmOf(state, yield* Evaluation.ensureRealm(state, document.id, utilityWorld))
     const objectGroup = `__strider_files_${++fileInputGroups}`
     yield* Kit.protocol(
       Effect.gen(function*() {
