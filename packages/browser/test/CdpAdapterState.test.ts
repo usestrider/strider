@@ -7167,6 +7167,29 @@ it.effect("registers proxy authentication for an Other pause while an earlier wo
   }).pipe(Effect.scoped))
 
 describe("WebSocket handshake lifetime", () => {
+  it.effect("releases only the terminated worker's pending WebSocket handshakes", () =>
+    Effect.gen(function*() {
+      const { state, page, target } = yield* withPage()
+      const worker: State.TargetEntry = {
+        ...target,
+        page,
+        kind: "worker",
+        targetId: "worker",
+        attachedBy: target,
+        session: { ...session, key: "worker" as Protocol.SessionKey }
+      }
+      state.targets.set(worker.session, worker)
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      for (const owner of [target, worker]) {
+        handlers.apply("Network.webSocketCreated", {
+          requestId: owner.targetId,
+          url: `ws://localhost/${owner.targetId}`
+        }, { state, target: owner, received: 0 })
+      }
+      Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+      assert.deepStrictEqual([...state.webSocketUrls.keys()], [State.requestKey(target, target.targetId)])
+    }).pipe(Effect.scoped))
+
   it.effect("retains every pending socket URL until its handshake is sent", () =>
     Effect.gen(function*() {
       const { state, target, facts } = yield* withPage()

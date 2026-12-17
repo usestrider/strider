@@ -13,7 +13,7 @@ import * as Har from "../src/internal/har.ts"
 import type * as Model from "../src/internal/model.ts"
 import { harness } from "./utils/WebSocketHostHarness.ts"
 
-it.effect("matches same-URL script connections to handshakes from their own pages", () =>
+it.effect("matches script connections to HTTP-filtered handshakes from their own pages", () =>
   harness(() =>
     Effect.gen(function*() {
       const context = yield* Browser.newContext()
@@ -22,7 +22,7 @@ it.effect("matches same-URL script connections to handshakes from their own page
       const { recorder } = yield* Har.start(found.behind.runtime, target, {
         content: "omit",
         requestBodies: false,
-        matches: () => true,
+        matches: (url) => url === "http://example.com/socket",
         webSocketFrames: "script",
         inFlightAtStop: "markIncomplete"
       }, yield* Effect.scope)
@@ -280,6 +280,17 @@ it.effect("detaches script messages when a second same-URL handshake or connecti
           { hop: "seen", observedBy: undefined, frames: [] }
         ]
       )
+      // Once attribution is impossible, later frames have no destination in the recording.
+      for (const connection of [firstA, firstB, interA, interB, seen]) {
+        send(connection, "after ambiguity")
+        send(connection, "still ambiguous")
+      }
+      yield* Effect.yieldNow
+      for (const connection of [firstA, firstB, interA, interB, seen]) {
+        for (const subscriber of connection.frames.subscribers) {
+          assert.strictEqual(Queue.sizeUnsafe(subscriber.queue), 0, String(connection.id))
+        }
+      }
     })
   ))
 
