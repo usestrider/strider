@@ -42,204 +42,203 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   readonly onInput?: () => Effect.Effect<void, Adapter.AdapterError>
   readonly frameForNode?: (node: Adapter.NodeBinding) => Option.Option<Target.NavigableId>
 } = {}) {
-    let emitFact!: (fact: Adapter.Fact) => Effect.Effect<void>
-    const evaluatedDocuments: Array<Target.DocumentId> = []
-    let engineCalls = 0
-    const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+  let emitFact!: (fact: Adapter.Fact) => Effect.Effect<void>
+  const evaluatedDocuments: Array<Target.DocumentId> = []
+  let engineCalls = 0
+  const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
 
-    const layer = BrowserImpl.layer((sink) =>
-      Fake.connect([], {
-        info: new Browser.Info(Fake.info),
-        capabilities: new Browser.CapabilitySet({
-          entries: Fake.capabilities.map((entry) =>
-            entry.name === "isolatedWorlds" ? { ...entry, status: "supported" as const, limitations: [] } : entry
-          )
-        })
-      })(sink).pipe(Effect.map((fake): Adapter.AdapterConnection => {
-        emitFact = sink
-        return {
-          ...fake,
-          realm: (document, world) =>
-            Effect.succeed(
-              Target.RealmId.make(`${document}:${world._tag === "Main" ? "main" : world.name}`)
-            ),
-          contentFrame: (node) =>
-            Effect.succeed(options.frameForNode ? options.frameForNode(node) : Option.none()),
-          dispatchInput: () => options.onInput ? options.onInput() : Effect.void,
-          evaluate: Effect.fnUntraced(function*(realm, call) {
-            const document = realm.slice(0, realm.lastIndexOf(":")) as Target.DocumentId
-            if (call.functionDeclaration === Engine.install) {
-              return { _tag: "Value", value: { type: "string", value: "installed" } } as const
-            }
-            if (options.onEvaluate !== undefined) {
-              const custom = options.onEvaluate(document, realm, call)
-              if (custom !== undefined) return yield* custom
-            }
-            if (call.functionDeclaration === Engine.run) {
-              const raw = call.arguments[0]
-              const request = JSON.parse(
-                raw?._tag === "Value" && raw.value.type === "string" ? raw.value.value : "{}"
-              ) as Engine.Request
-              engineCalls++
-              evaluatedDocuments.push(document)
-              const override = options.onEngine?.(document, request, engineCalls)
-              if (override !== undefined) {
-                return { _tag: "Value", value: { type: "string", value: JSON.stringify(override) } } as const
-              }
-              switch (request.op) {
-                case "title":
-                  return {
-                    _tag: "Value",
-                    value: { type: "string", value: JSON.stringify({ _tag: "Title", title: `title:${document}` }) }
-                  } as const
-                case "count":
-                  return {
-                    _tag: "Value",
-                    value: { type: "string", value: JSON.stringify({ _tag: "Count", count: 1 }) }
-                  } as const
-                case "act":
-                  return {
-                    _tag: "Value",
-                    value: {
-                      type: "string",
-                      value: JSON.stringify({
-                        _tag: "Ready",
-                        element: "<button>",
-                        scrolled: false,
-                        point: { x: 10, y: 10 },
-                        draggable: false,
-                        checked: null,
-                        fill: null,
-                        selected: null
-                      })
-                    }
-                  } as const
-                case "disarm":
-                  return {
-                    _tag: "Value",
-                    value: { type: "string", value: JSON.stringify({ _tag: "Guarded", blocked: null }) }
-                  } as const
-                case "expect":
-                  return {
-                    _tag: "Value",
-                    value: {
-                      type: "string",
-                      value: JSON.stringify({ _tag: "Expected", passed: true, observed: true, changed: false })
-                    }
-                  } as const
-                case "change":
-                  return {
-                    _tag: "Value",
-                    value: {
-                      type: "string",
-                      value: JSON.stringify({ _tag: "Watching", token: "w1", changed: false })
-                    }
-                  } as const
-                default:
-                  return {
-                    _tag: "Value",
-                    value: { type: "string", value: JSON.stringify({ _tag: "Count", count: 0 }) }
-                  } as const
-              }
-            }
-            if (call.functionDeclaration.includes("document.title")) {
-              evaluatedDocuments.push(document)
-              return {
-                _tag: "Value",
-                value: { type: "string", value: JSON.stringify({ _tag: "Title", title: `title:${document}` }) }
-              } as const
-            }
-            if (call.functionDeclaration === Engine.element) {
-              evaluatedDocuments.push(document)
-              return {
-                _tag: "Value",
-                value: {
-                  type: "node",
-                  node: { document, binding: `node:${document}` }
-                }
-              } as const
-            }
+  const layer = BrowserImpl.layer((sink) =>
+    Fake.connect([], {
+      info: new Browser.Info(Fake.info),
+      capabilities: new Browser.CapabilitySet({
+        entries: Fake.capabilities.map((entry) =>
+          entry.name === "isolatedWorlds" ? { ...entry, status: "supported" as const, limitations: [] } : entry
+        )
+      })
+    })(sink).pipe(Effect.map((fake): Adapter.AdapterConnection => {
+      emitFact = sink
+      return {
+        ...fake,
+        realm: (document, world) =>
+          Effect.succeed(
+            Target.RealmId.make(`${document}:${world._tag === "Main" ? "main" : world.name}`)
+          ),
+        contentFrame: (node) => Effect.succeed(options.frameForNode ? options.frameForNode(node) : Option.none()),
+        dispatchInput: () => options.onInput ? options.onInput() : Effect.void,
+        evaluate: Effect.fnUntraced(function*(realm, call) {
+          const document = realm.slice(0, realm.lastIndexOf(":")) as Target.DocumentId
+          if (call.functionDeclaration === Engine.install) {
+            return { _tag: "Value", value: { type: "string", value: "installed" } } as const
+          }
+          if (options.onEvaluate !== undefined) {
+            const custom = options.onEvaluate(document, realm, call)
+            if (custom !== undefined) return yield* custom
+          }
+          if (call.functionDeclaration === Engine.run) {
+            const raw = call.arguments[0]
+            const request = JSON.parse(
+              raw?._tag === "Value" && raw.value.type === "string" ? raw.value.value : "{}"
+            ) as Engine.Request
+            engineCalls++
             evaluatedDocuments.push(document)
-            if (call.functionDeclaration.includes("localStorage")) {
-              return {
-                _tag: "Value",
-                value: {
-                  type: "array",
-                  value: [{
-                    type: "array",
-                    value: [
-                      { type: "string", value: "doc" },
-                      { type: "string", value: document }
-                    ]
-                  }]
-                }
-              } as const
+            const override = options.onEngine?.(document, request, engineCalls)
+            if (override !== undefined) {
+              return { _tag: "Value", value: { type: "string", value: JSON.stringify(override) } } as const
             }
-            return { _tag: "Value", value: { type: "string", value: `eval:${document}` } } as const
-          })
-        }
-      }))
-    )
+            switch (request.op) {
+              case "title":
+                return {
+                  _tag: "Value",
+                  value: { type: "string", value: JSON.stringify({ _tag: "Title", title: `title:${document}` }) }
+                } as const
+              case "count":
+                return {
+                  _tag: "Value",
+                  value: { type: "string", value: JSON.stringify({ _tag: "Count", count: 1 }) }
+                } as const
+              case "act":
+                return {
+                  _tag: "Value",
+                  value: {
+                    type: "string",
+                    value: JSON.stringify({
+                      _tag: "Ready",
+                      element: "<button>",
+                      scrolled: false,
+                      point: { x: 10, y: 10 },
+                      draggable: false,
+                      checked: null,
+                      fill: null,
+                      selected: null
+                    })
+                  }
+                } as const
+              case "disarm":
+                return {
+                  _tag: "Value",
+                  value: { type: "string", value: JSON.stringify({ _tag: "Guarded", blocked: null }) }
+                } as const
+              case "expect":
+                return {
+                  _tag: "Value",
+                  value: {
+                    type: "string",
+                    value: JSON.stringify({ _tag: "Expected", passed: true, observed: true, changed: false })
+                  }
+                } as const
+              case "change":
+                return {
+                  _tag: "Value",
+                  value: {
+                    type: "string",
+                    value: JSON.stringify({ _tag: "Watching", token: "w1", changed: false })
+                  }
+                } as const
+              default:
+                return {
+                  _tag: "Value",
+                  value: { type: "string", value: JSON.stringify({ _tag: "Count", count: 0 }) }
+                } as const
+            }
+          }
+          if (call.functionDeclaration.includes("document.title")) {
+            evaluatedDocuments.push(document)
+            return {
+              _tag: "Value",
+              value: { type: "string", value: JSON.stringify({ _tag: "Title", title: `title:${document}` }) }
+            } as const
+          }
+          if (call.functionDeclaration === Engine.element) {
+            evaluatedDocuments.push(document)
+            return {
+              _tag: "Value",
+              value: {
+                type: "node",
+                node: { document, binding: `node:${document}` }
+              }
+            } as const
+          }
+          evaluatedDocuments.push(document)
+          if (call.functionDeclaration.includes("localStorage")) {
+            return {
+              _tag: "Value",
+              value: {
+                type: "array",
+                value: [{
+                  type: "array",
+                  value: [
+                    { type: "string", value: "doc" },
+                    { type: "string", value: document }
+                  ]
+                }]
+              }
+            } as const
+          }
+          return { _tag: "Value", value: { type: "string", value: `eval:${document}` } } as const
+        })
+      }
+    }))
+  )
 
-    const startNavigation = (
-      navigable: Target.NavigableId,
-      navigation: string,
-      url: string,
-      sameDocument = false
-    ) =>
-      emitFact({
-        _tag: "NavigationStarted",
-        navigation: navigation as PageNavigation.Id,
-        navigable,
-        url: url as Url.Url,
-        initiatedAs: sameDocument ? "fragment" : "crossDocument",
-        sameDocument
-      })
-
-    const commitNavigation = Effect.fnUntraced(function*(
-      navigable: Target.NavigableId,
-      navigation: string,
-      document: string,
-      url: string,
-      replaced: Option.Option<Target.DocumentId> = Option.none()
-    ) {
-      const docId = document as Target.DocumentId
-      yield* emitFact({
-        _tag: "DocumentCommitted",
-        navigable,
-        document: docId,
-        url: url as Url.Url,
-        origin: "https://example.com",
-        name: Option.none(),
-        createdBy: { _tag: "Navigation", navigation: navigation as PageNavigation.Id },
-        replaced,
-        evidence: "test"
-      })
-      yield* emitFact({
-        _tag: "NavigationEnded",
-        navigation: navigation as PageNavigation.Id,
-        outcome: { _tag: "Committed", document: docId, response: Option.none() },
-        evidence: "test"
-      })
+  const startNavigation = (
+    navigable: Target.NavigableId,
+    navigation: string,
+    url: string,
+    sameDocument = false
+  ) =>
+    emitFact({
+      _tag: "NavigationStarted",
+      navigation: navigation as PageNavigation.Id,
+      navigable,
+      url: url as Url.Url,
+      initiatedAs: sameDocument ? "fragment" : "crossDocument",
+      sameDocument
     })
 
-    const endNavigation = (navigation: string, outcome: Adapter.NavigationOutcome) =>
-      emitFact({
-        _tag: "NavigationEnded",
-        navigation: navigation as PageNavigation.Id,
-        outcome,
-        evidence: "test"
-      })
+  const commitNavigation = Effect.fnUntraced(function*(
+    navigable: Target.NavigableId,
+    navigation: string,
+    document: string,
+    url: string,
+    replaced: Option.Option<Target.DocumentId> = Option.none()
+  ) {
+    const docId = document as Target.DocumentId
+    yield* emitFact({
+      _tag: "DocumentCommitted",
+      navigable,
+      document: docId,
+      url: url as Url.Url,
+      origin: "https://example.com",
+      name: Option.none(),
+      createdBy: { _tag: "Navigation", navigation: navigation as PageNavigation.Id },
+      replaced,
+      evidence: "test"
+    })
+    yield* emitFact({
+      _tag: "NavigationEnded",
+      navigation: navigation as PageNavigation.Id,
+      outcome: { _tag: "Committed", document: docId, response: Option.none() },
+      evidence: "test"
+    })
+  })
 
-    return {
-      layer,
-      clock,
-      emit: (fact: Adapter.Fact) => emitFact(fact),
-      evaluatedDocuments,
-      startNavigation,
-      commitNavigation,
-      endNavigation
-    }
+  const endNavigation = (navigation: string, outcome: Adapter.NavigationOutcome) =>
+    emitFact({
+      _tag: "NavigationEnded",
+      navigation: navigation as PageNavigation.Id,
+      outcome,
+      evidence: "test"
+    })
+
+  return {
+    layer,
+    clock,
+    emit: (fact: Adapter.Fact) => emitFact(fact),
+    evaluatedDocuments,
+    startNavigation,
+    commitNavigation,
+    endNavigation
+  }
 })
 
 describe("PendingNavigation", () => {

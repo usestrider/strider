@@ -293,33 +293,33 @@ const expectUsing = (
         | Engine.Response
         | { readonly error: string; readonly final: boolean }
         | { readonly deadline: boolean; readonly pendingNavigation: boolean } = yield* execute(
-        checks === 1 ? 0 : Runtime.roundCap(left),
-        record,
-        provisional
-      ).pipe(
-        Effect.map((response): Engine.Response | { readonly error: string; readonly final: boolean } => response),
-        Effect.catch((
-          failure
-        ): Effect.Effect<
-          | { readonly error: string; readonly final: boolean }
-          | { readonly deadline: boolean; readonly pendingNavigation: boolean },
-          Target.TargetGone | Deadline.Timeout | Expect.ExpectationFailed
-        > =>
-          failure._tag === "Timeout" || failure._tag === "TargetGone" ?
-            Effect.fail(failure)
-            : failure._tag === "Reason" && failure.reason._tag === "LocatorHandlerFailed" ?
-            failed(failure.reason)
-            : failure._tag === "Gone"
-            ? Effect.fail(failure.error)
-            : failure._tag === "Deadline"
-            ? Effect.sync(() => {
-              if (failure.hint !== undefined) Operation.appendObservation(history, { error: failure.hint })
-              return { deadline: true, pendingNavigation: failure.pendingNavigation === true }
-            })
-            // A dialog nothing will decide holds the page until someone else decides it
-            : Effect.succeed({ error: failure.reason.message, final: failure.reason._tag === "PromptBlocking" })
+          checks === 1 ? 0 : Runtime.roundCap(left),
+          record,
+          provisional
+        ).pipe(
+          Effect.map((response): Engine.Response | { readonly error: string; readonly final: boolean } => response),
+          Effect.catch((
+            failure
+          ): Effect.Effect<
+            | { readonly error: string; readonly final: boolean }
+            | { readonly deadline: boolean; readonly pendingNavigation: boolean },
+            Target.TargetGone | Deadline.Timeout | Expect.ExpectationFailed
+          > =>
+            failure._tag === "Timeout" || failure._tag === "TargetGone" ?
+              Effect.fail(failure)
+              : failure._tag === "Reason" && failure.reason._tag === "LocatorHandlerFailed" ?
+              failed(failure.reason)
+              : failure._tag === "Gone"
+              ? Effect.fail(failure.error)
+              : failure._tag === "Deadline"
+              ? Effect.sync(() => {
+                if (failure.hint !== undefined) Operation.appendObservation(history, { error: failure.hint })
+                return { deadline: true, pendingNavigation: failure.pendingNavigation === true }
+              })
+              // A dialog nothing will decide holds the page until someone else decides it
+              : Effect.succeed({ error: failure.reason.message, final: failure.reason._tag === "PromptBlocking" })
+          )
         )
-      )
       if ("deadline" in response) return yield* failed(undefined, response.pendingNavigation)
       provisional = !("error" in response) && response._tag === "Expected" && response.provisional === true
       if ("error" in response) {
@@ -1066,7 +1066,9 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
           Effect.catchIf(
             (error: E) => Deadline.isTimeout(error) && record.left() <= 0,
             (error) => {
-              if (Deadline.isTimeout(error) && error.diagnostics.dispatch._tag === "NotSent" && Option.isSome(error.hint)) {
+              if (
+                Deadline.isTimeout(error) && error.diagnostics.dispatch._tag === "NotSent" && Option.isSome(error.hint)
+              ) {
                 Operation.appendObservation(history, { error: error.hint.value })
               }
               return Effect.succeedNone

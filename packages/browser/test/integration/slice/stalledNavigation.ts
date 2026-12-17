@@ -251,7 +251,7 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
 
             // A 204 navigation leaves the document in place and lets waiting actions proceed once it ends
             const noContent = yield* Effect.forkChild(
-              page.goto(`${served.origin}/no-content`).pipe(Effect.ignore),
+              page.goto(`${served.origin}/no-content`, { waitUntil: "load" }).pipe(Effect.ignore),
               { startImmediately: true }
             )
             yield* served.requested("/no-content")
