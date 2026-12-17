@@ -677,25 +677,31 @@ export interface State extends Kit.Ending {
   readonly heldButtons: Map<L1Target.NavigableId, number>
   /**
    * The session, and its origin in the page's coordinates, that a page's touch input naming no frame went on when
-   * the touch started, until it ends or is canceled; the touch input between goes there too, while it lasts.
+   * the touch started, until it ends, is canceled, or that session ends or its renderer crashes; the touch input
+   * between goes there too, while it lasts.
    */
   readonly touchCapture: Map<L1Target.NavigableId, PointerTarget>
   /**
    * The session each page's held press went to, with the origin of its viewport in the page's, until every button
-   * is released or that frame detaches: the frame the press reached keeps the mouse, as a real mouse's frame does.
+   * is released, that session ends or its renderer crashes, or that frame detaches: the frame the press reached keeps
+   * the mouse, as a real mouse's frame does.
    */
   readonly pressedOn: Map<
     L1Target.NavigableId,
     PointerTarget
   >
   /**
-   * The session each page's last mouse event went on, until the page ends. The next one that goes on another first
-   * tells each out-of-process session the pointer leaves that it has left (`leaveSessions`).
+   * The session each page's last mouse event went on, until that session ends, its renderer crashes, or the page
+   * ends. The next one that goes on another first tells each out-of-process session the pointer leaves that it has
+   * left (`leaveSessions`).
    */
   readonly pointerOn: Map<L1Target.NavigableId, TargetEntry>
   /** Pages whose held Escape canceled an intercepted drag: its release is the drag's too, and isn't sent. */
   readonly escapeCanceled: Set<L1Target.NavigableId>
-  /** The frames each page's held press landed in, where its gesture named them, until every button is released or the frame detaches. */
+  /**
+   * The frames each page's held press landed in, where its gesture named them, until every button is released,
+   * its owner ends or crashes, or the frame detaches.
+   */
   readonly pressedIn: Map<L1Target.NavigableId, ReadonlyArray<FrameEntry>>
   /** A worker no page owns belongs to the context its target names. */
   readonly workerContexts: Map<TargetEntry, ContextEntry>

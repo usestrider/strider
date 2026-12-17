@@ -254,7 +254,7 @@ const interceptsWritten = (target: TargetEntry): void => {
   if (target.interceptsWritten !== undefined) Deferred.doneUnsafe(target.interceptsWritten, Effect.void)
 }
 
-/** Drops per-target network, pause, and auth state and returns an out-of-process frame to its parent. */
+/** Drops per-target network, pause, auth, and input capture/pointer state and returns an out-of-process frame to its parent. */
 const dropTargetState = (state: State, target: TargetEntry) => {
   // Its requests' `ExtraInfo` and ends can't come now: their held responses go with the headers they have
   releaseHeld(
@@ -262,6 +262,17 @@ const dropTargetState = (state: State, target: TargetEntry) => {
     (request) => request.target === target || request.responder === target || requestScope(request.target) === target
   )
   target.proxyAuth?.clear()
+  // Drop input capture and hover state before returning frame ownership to the parent so `each.owner === target` matches
+  if (target.page !== undefined) {
+    const pageId = target.page.id
+    if (state.pressedOn.get(pageId)?.target === target) state.pressedOn.delete(pageId)
+    if (state.touchCapture.get(pageId)?.target === target) state.touchCapture.delete(pageId)
+    if (state.pointerOn.get(pageId) === target) state.pointerOn.delete(pageId)
+    const pressed = state.pressedIn.get(pageId)
+    if (pressed?.some((each) => each.owner === target)) {
+      state.pressedIn.set(pageId, pressed.filter((each) => each.owner !== target))
+    }
+  }
   // An out-of-process frame whose renderer crashed or detached moves back under its parent until it reloads
   const frame = target.kind === "iframe" ? target.frame : undefined
   if (frame !== undefined && !frame.removed && frame.parent !== undefined && frame.owner === target) {
@@ -330,16 +341,21 @@ const rendererEnded = (state: State, target: TargetEntry) => {
 }
 
 /**
- * A crashed frame target has a renderer again, after its frame was navigated: its model is rebuilt from a fresh
- * frame tree and its declarations are reconciled (`reconcileTarget`). Chromium keeps the session attached across
- * crash and reload: `Runtime` is disabled and enabled again after `Page.getFrameTree` so contexts are replayed behind
- * the snapshot, while `Page.setLifecycleEventsEnabled({ enabled: true })` replays readiness on Chromium 155 without
- * needing to be disabled first.
+ * A crashed frame target has a renderer again, after its frame was navigated: its frame returns to it immediately,
+ * then its model is rebuilt from a fresh frame tree and its declarations are reconciled (`reconcileTarget`).
+ * Chromium keeps the session attached across crash and reload: `Runtime` is disabled and enabled again after
+ * `Page.getFrameTree` so contexts are replayed behind the snapshot, while `Page.setLifecycleEventsEnabled({ enabled: true })`
+ * replays readiness on Chromium 155 without needing to be disabled first.
  */
 const reloaded = (state: State, target: TargetEntry) => {
   if (target.kind !== "iframe" || target.ended || target.page === undefined || !rendererGone(target)) return
   target.gone = undefined
   target.rendererChecked = undefined
+  const frame = target.frame
+  if (frame !== undefined && !frame.removed && frame.owner !== target) {
+    frame.owner = target
+    handOver(state, frame)
+  }
   state.control.sync(
     target.session,
     snapshot(state, target, target.page, false, false, false, Effect.void, false, true).pipe(Effect.scoped),

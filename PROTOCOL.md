@@ -111,9 +111,10 @@ interface ErrorMatcher {
   the frame its press reached until every button is released, but Chromium routes input on the page's session by its
   point alone, so the adapter keeps one press state for every press: held moves and the release after a press that
   went to an out-of-process frame, whether the press named its frame or the hit test found it, go on that frame's
-  session, in its coordinates, a release outside the frame included, until that session ends or the frame detaches; an
-  intercepted drag's events still go where the gesture's points land. From a touch's start until its end, touch input
-  that names no frame goes on the session the start went on, until that session or context ends; a wheel goes by its
+  session, in its coordinates, a release outside the frame included, until that session ends, its renderer crashes, or
+  the frame detaches; an intercepted drag's events still go where the gesture's points land. From a touch's start
+  until its end, touch input that names no frame goes on the session the start went on, until that session or context
+  ends, or its renderer crashes; a wheel goes by its
   point. Firefox doesn't deliver page coordinates into a cross-site frame, so the BiDi adapter does the same on a
   context holding a frame of another origin than its parent's (it delivers page coordinates into one of the page's
   origin): it reads that context's frame boxes once in an operation, in a sandbox, sends a point outside them on the
