@@ -4281,6 +4281,8 @@ export const engine = (backend: Backend) =>
             assert(response._tag === "Ready", JSON.stringify(response))
           }), timeout)
 
+        // Real-clock Viewport checks below use a 1000 ms round cap (matching point() and Runtime.roundCap)
+        // so IntersectionObserver can deliver its initial observation even on slower headless frames.
         for (
           const [name, html, inViewport] of [
             [
@@ -4312,7 +4314,7 @@ export const engine = (backend: Backend) =>
                 op: "expect",
                 steps: [{ _tag: "Css", selector: "#go" }],
                 expectation: { _tag: "Viewport", ratio: 0, inViewport },
-                cap: 50
+                cap: 1000
               })
               assert(response._tag === "Expected" && response.passed, JSON.stringify(response))
             }), timeout)
@@ -4351,7 +4353,7 @@ export const engine = (backend: Backend) =>
               op: "expect",
               steps: [{ _tag: "Css", selector: "#go" }],
               expectation: { _tag: "Viewport", ratio: 1, inViewport: true },
-              cap: 50
+              cap: 1000
             })
             assert(viewport._tag === "Expected" && viewport.passed, JSON.stringify(viewport))
           }), timeout)
@@ -4381,7 +4383,7 @@ export const engine = (backend: Backend) =>
               op: "expect",
               steps: [{ _tag: "Css", selector: "#go" }],
               expectation: { _tag: "Viewport", ratio: 1, inViewport: true },
-              cap: 50
+              cap: 1000
             })
             assert(viewport._tag === "Expected" && viewport.passed, JSON.stringify(viewport))
           }), timeout)
