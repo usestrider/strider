@@ -763,7 +763,12 @@ export const dispatchInput = Effect.fnUntraced(
           const arrived = state.drags.get(page.id)
           if (arrived !== undefined) {
             const target = holder !== undefined ? yield* aim(event.x, event.y) : sent
-            if (state.drags.get(page.id) === arrived && !target.target.ended && !rendererGone(target.target)) {
+            if (
+              state.drags.get(page.id) === arrived &&
+              (arrived.source === undefined || (!arrived.source.ended && !rendererGone(arrived.source))) &&
+              !target.target.ended &&
+              !rendererGone(target.target)
+            ) {
               yield* dragEvents(state, page, arrived, event, target)
             }
             break
@@ -803,6 +808,7 @@ export const dispatchInput = Effect.fnUntraced(
                 )
               )
             )
+            written = true
             return yield* Effect.forEach(
               candidates,
               ({ document, target }) => dragStarted(state, document, target),
@@ -838,9 +844,14 @@ export const dispatchInput = Effect.fnUntraced(
               break
             }
             owed.source = source
-            if (sent.target.ended || rendererGone(sent.target)) break
+            const target = holder !== undefined ? yield* aim(event.x, event.y) : sent
+            if (state.drags.get(page.id) !== owed || source.ended || rendererGone(source)) {
+              if (state.drags.get(page.id) === owed) state.drags.delete(page.id)
+              break
+            }
+            if (target.target.ended || rendererGone(target.target)) break
             // The move that started the drag is its first drag event, at the move's own point
-            yield* dragEvents(state, page, owed, event, sent)
+            yield* dragEvents(state, page, owed, event, target)
             break
           }
           const closedShadow = started.find((outcome) => outcome._tag === "ClosedShadow")
