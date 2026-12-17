@@ -2093,6 +2093,15 @@ describe("Chromium adapter, CDP only", () => {
               const child = `${served.crossSite}/fixture?html=${encodeURIComponent("<p>child</p>")}`
               const url = `${served.origin}/fixture?html=${encodeURIComponent(`<iframe src="${child}"></iframe>`)}`
               yield* page.goto(url, { waitUntil: "load" })
+              const childFrame = yield* page.frame(page.locator("iframe")).resolve
+              yield* childFrame.evaluateInMainWorld(() => {
+                document.addEventListener("mousedown", () => {
+                  document.title = "pressed"
+                })
+              })
+              yield* page.mouse.move({ x: 40, y: 40 })
+              const held = yield* page.mouse.hold("left")
+              assert.strictEqual(yield* childFrame.evaluateInMainWorld(() => document.title), "pressed")
               const before = yield* Target.getTargets({}).pipe(Protocol.on(other.browser))
               const iframe = before.targetInfos.find((info) => info.type === "iframe")
               assert.isDefined(iframe)
@@ -2107,11 +2116,18 @@ describe("Chromium adapter, CDP only", () => {
               yield* page.evaluateInMainWorld((url: string) =>
                 new Promise<void>((resolve) => {
                   const iframe = document.querySelector("iframe")!
+                  iframe.style.marginLeft = "200px"
+                  document.addEventListener("mouseup", () => {
+                    document.title = "released"
+                  })
                   iframe.onload = () => resolve()
                   iframe.src = url
                 }), `${served.crossSite}/fixture?html=${encodeURIComponent("<p>recovered</p>")}`).pipe(
                   Deadline.within("5 seconds")
                 )
+              // The press belonged to the renderer that crashed. Its point now lies on the parent page.
+              yield* held.release
+              assert.strictEqual(yield* page.title, "released")
               assert.strictEqual(
                 yield* page.frame(page.locator("iframe")).locator("p").readText.pipe(Deadline.within("5 seconds")),
                 "recovered"
