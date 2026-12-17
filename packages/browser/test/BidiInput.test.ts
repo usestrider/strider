@@ -119,6 +119,14 @@ describe("BiDi setFilesError", () => {
     assert.deepInclude(error.reason, { _tag: "FileUnreadable", path })
   })
 
+  it("reads the Firefox error code from the fallback detail when the filename contains a directory error code", () => {
+    const path = "/tmp/doc.NS_ERROR_FILE_IS_DIRECTORY.missing.txt"
+    const error = setFilesError(["/tmp/doc", path])(
+      unsupportedSetFiles(`Failed to add file ${path} (NS_ERROR_FILE_NOT_FOUND)`)
+    )
+    assert.deepInclude(error.reason, { _tag: "FileUnreadable", path })
+  })
+
   it("reports a folder refusal as Unsupported naming upload.folders", () => {
     const error = setFilesError(["/tmp/folder"])(
       unsupportedSetFiles(
@@ -129,6 +137,28 @@ describe("BiDi setFilesError", () => {
     if (error.reason._tag === "Unsupported") {
       assert.strictEqual(error.reason.capability, "upload.folders")
     }
+  })
+
+  it("reports a folder refusal as Unsupported when the folder path contains a not-found error code", () => {
+    const path = "/tmp/NS_ERROR_FILE_NOT_FOUND"
+    const error = setFilesError([path])(
+      unsupportedSetFiles(
+        `Failed to add file ${path} ([Exception... "Component returned failure code: 0x8052000b (NS_ERROR_FILE_IS_DIRECTORY)" nsresult: "0x8052000b (NS_ERROR_FILE_IS_DIRECTORY)"])`
+      )
+    )
+    assert.strictEqual(error.reason._tag, "Unsupported")
+    if (error.reason._tag === "Unsupported") {
+      assert.strictEqual(error.reason.capability, "upload.folders")
+    }
+  })
+
+  it("keeps an unrelated Firefox exception as a Protocol error even when the filename names known error codes", () => {
+    const path = "/tmp/NS_ERROR_FILE_IS_DIRECTORY.NS_ERROR_FILE_NOT_FOUND.txt"
+    const protocol = unsupportedSetFiles(
+      `Failed to add file ${path} ([Exception... "Component returned failure code: 0x80004005 (NS_ERROR_FAILURE)" nsresult: "0x80004005 (NS_ERROR_FAILURE)"])`
+    )
+    const error = setFilesError([path])(protocol)
+    assert.deepStrictEqual(error, Adapter.protocolError(protocol))
   })
 
   it("delegates an Unsupported refusal naming no path to Adapter.protocolError", () => {
