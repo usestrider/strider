@@ -5,6 +5,15 @@
  * - **What is recorded.** Each request the target's channel delivers while the recording lives, with the
  *   response its hop got and how the hop ended; as the hop finishes, the body its request sent is read, and its
  *   response's unless `content` is `omit`. A recording keeps every entry: its subscription has no bound.
+ * - **Pages.** One for each navigable a top-level document committed in while the recording lived, whether or
+ *   not the browser reported a request for it (a `data:` document has none), whatever the URL filter, which
+ *   chooses entries; and one for each frame or page an entry names (falling back to the hop's page where the
+ *   browser names no frame, as on a Chromium or WebKit WebSocket handshake). A page starts at its first load or
+ *   request.
+ * - **Order.** A request, a load, a connection or a frame is recorded as the event is published, inside the fold
+ *   (`Events.observe`), so entries, loads and frames are in the order they were published, and an event published
+ *   before stopping or an export, such as a navigation's before `goto` returns, is in the HAR. Nothing published
+ *   after stopping is. Reading a hop's bodies is left to a fiber, which stopping starts for every hop not yet taken.
  * - **Timings** come from the library's clock, so they mean the same on every backend: `send` is 0, `wait`
  *   runs from the request to its response, and `receive` from the response to the hop's end. The phases no
  *   backend reports alike (`blocked`, `dns`, `connect`, `ssl`) are -1.
@@ -41,6 +50,7 @@ import type * as Types from "effect/Types"
 import type * as Deadline from "../Deadline.ts"
 import type * as Diagnostics from "../Diagnostics.ts"
 import type * as Har from "../Har.ts"
+import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import type * as NetworkConnection from "../NetworkConnection.ts"
 import * as NetworkRequest from "../NetworkRequest.ts"
 import * as NetworkResponse from "../NetworkResponse.ts"
@@ -76,6 +86,14 @@ export interface Recorded {
   readonly done: Deferred.Deferred<void>
 }
 
+/** A document a page's top-level navigable committed while the recording lived, which its HAR writes a page for. */
+export interface Load {
+  readonly navigable: Target.NavigableId
+  readonly document: Target.DocumentId
+  /** When the recording saw it commit. */
+  readonly at: MonotonicInstant.MonotonicInstant
+}
+
 /** What a recording asks for. */
 export interface Settings {
   readonly content: "embed" | "attach" | "omit"
@@ -93,6 +111,8 @@ export interface Settings {
 export interface Recorder {
   readonly clock: Recordings.Clock
   readonly entries: ReadonlyArray<Recorded>
+  /** The top-level document loads it saw, whether or not the browser reported a request for them. */
+  readonly loads: ReadonlyArray<Load>
   readonly count: SubscriptionRef.SubscriptionRef<number>
   /** Waits, within the deadline in force, for the hops still in flight and their bodies. */
   readonly settle: Effect.Effect<void>
@@ -162,6 +182,7 @@ export const start = (
   Effect.gen(function*() {
     const own = yield* Scope.fork(scope)
     const entries: Array<Recorded> = []
+    const loads: Array<Load> = []
     const count = yield* SubscriptionRef.make(0)
     const hops = yield* FiberSet.make<void>().pipe(Scope.provide(own))
     let stopped = false
@@ -190,10 +211,15 @@ export const start = (
         )
       }
     })
-    const queue = yield* Events.recorded(
-      target.events.request,
-      (entry) => settings.matches(entry.value.url)
-    ).pipe(Scope.provide(own))
+    // The entries recorded but not yet followed, and how many have been
+    const unfollowed = yield* Queue.unbounded<Recorded>()
+    let followed = 0
+    // Followed before it is counted, so a wait woken by the count finds it in flight
+    const begin = Effect.fnUntraced(function*(recorded: Recorded) {
+      yield* FiberSet.run(hops, follow(recorded))
+      followed++
+      yield* SubscriptionRef.set(count, followed)
+    })
     interface Observed {
       readonly connection: Model.ConnectionEntry
       readonly url: string
@@ -258,86 +284,65 @@ export const start = (
         }
       }
     }
-    yield* Effect.gen(function*() {
-      while (true) {
-        const entry = yield* Queue.take(queue)
-        if (stopped) continue
-        const recorded: Recorded = {
-          request: entry.value,
-          hop: runtime.model.hop(entry.value.hop),
-          end: Option.none(),
-          body: Option.none(),
-          requestBody: Option.none(),
-          frames: [],
-          observedBy: Option.none(),
-          done: Deferred.makeUnsafe<void>()
-        }
-        entries.push(recorded)
-        if (settings.webSocketFrames !== undefined && recorded.request.resourceType === "webSocket") {
-          handshakes.push(recorded)
-          reconcile()
-        }
-        // Followed before it is counted, so a wait woken by the count finds it in flight
-        yield* FiberSet.run(hops, follow(recorded))
-        yield* SubscriptionRef.set(count, entries.length)
+    // Each subscription below records an event as the fold publishes it, so the entries, the loads and a
+    // handshake's frames are in the order the events were published, and nothing published before stopping or an
+    // export is still on its way to them. Only following a hop takes an effect, which a fiber starts after.
+    yield* Events.observe(target.events.request, (entry) => settings.matches(entry.value.url), (entry) => {
+      if (stopped) return
+      const recorded: Recorded = {
+        request: entry.value,
+        hop: runtime.model.hop(entry.value.hop),
+        end: Option.none(),
+        body: Option.none(),
+        requestBody: Option.none(),
+        frames: [],
+        observedBy: Option.none(),
+        done: Deferred.makeUnsafe<void>()
       }
-    }).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
+      entries.push(recorded)
+      if (settings.webSocketFrames !== undefined && recorded.request.resourceType === "webSocket") {
+        handshakes.push(recorded)
+        reconcile()
+      }
+      Queue.offerUnsafe(unfollowed, recorded)
+    }).pipe(Scope.provide(own))
+    // A load has a page whatever its URL, as the filter chooses entries, not pages; a frame's load has none
+    yield* Events.observe(
+      target.events.navigation,
+      (entry) => entry.value.frame === entry.value.page && entry.value.outcome._tag === "Committed",
+      (entry) => {
+        if (stopped || entry.value.outcome._tag !== "Committed") return
+        loads.push({ navigable: entry.value.page, document: entry.value.outcome.document, at: entry.at })
+      }
+    ).pipe(Scope.provide(own))
+    // A hop taken off the queue is followed and counted whole, so stopping finds it either queued or followed
+    yield* Effect.forever(
+      Effect.uninterruptibleMask((restore) => Effect.flatMap(restore(Queue.take(unfollowed)), begin))
+    ).pipe(Operation.detached, Effect.forkIn(own))
     if (settings.webSocketFrames !== undefined) {
+      // The frames subscriptions are made as connections are published, so they end with the recording
+      const removals = new Set<() => void>()
+      yield* Scope.addFinalizer(own, Effect.sync(() => removals.forEach((remove) => remove())))
       // One source only, so where both report a socket its frames are recorded once
-      // A connection's frames are recorded from the step that delivers it, before any of them can be published
-      const services = yield* Effect.context<never>()
-      const captured = new Map<
-        Model.ConnectionEntry,
-        {
-          readonly frames: Queue.Dequeue<Events.Entry<NetworkConnection.Frame>, Events.Failure>
-          readonly release: () => void
-        }
-      >()
-      const connections = yield* Events.recorded(
+      yield* Events.observe(
         target.events.connection,
         (entry) =>
           entry.value.kind === "webSocket" && entry.value.observedBy === settings.webSocketFrames &&
           (WebSocketObservations.isLost(entry.value) || settings.matches(entry.value.url) ||
             settings.matches(socketUrl(entry.value.url))),
-        {
-          queued: (entry) => {
-            const frameScope = Effect.runSyncWith(services)(Scope.fork(own))
-            const frames = Effect.runSyncWith(services)(
-              Events.recorded(entry.value.frames, () => true).pipe(Scope.provide(frameScope))
-            )
-            let released = false
-            const release = () => {
-              if (released) return
-              released = true
-              Effect.runSyncWith(services)(
-                Scope.close(frameScope, Exit.void).pipe(
-                  Effect.andThen(Queue.clear(frames).pipe(Effect.ignore))
-                )
-              )
-            }
-            captured.set(entry.value, { frames, release })
-          }
-        }
-      ).pipe(Scope.provide(own))
-      const readFrames = Effect.fnUntraced(function*(
-        item: Observed,
-        frames: Queue.Dequeue<Events.Entry<NetworkConnection.Frame>, Events.Failure>
-      ) {
-        while (!item.ambiguous) {
-          const frame = (yield* Queue.take(frames)).value
-          if (item.ambiguous) return
-          if (item.handshake !== undefined) item.handshake.frames.push(frame)
-          else item.frames.push(frame)
-        }
-      })
-      yield* Effect.gen(function*() {
-        while (true) {
-          const connection = (yield* Queue.take(connections)).value
-          const { frames, release } = captured.get(connection)!
-          captured.delete(connection)
-          if (stopped) {
-            release()
-            continue
+        (entry) => {
+          const connection = entry.value
+          if (stopped || WebSocketObservations.isLost(connection)) return
+          // A page script reports its socket as it is created, before the browser reports the handshake's request
+          let remove: (() => void) | undefined
+          let released = false
+          const release = () => {
+            if (released) return
+            released = true
+            const stop = remove
+            remove = undefined
+            removals.delete(release)
+            stop?.()
           }
           const item: Observed = {
             connection,
@@ -350,19 +355,26 @@ export const start = (
           observed.push(item)
           reconcile()
           if (!item.ambiguous) {
-            yield* readFrames(item, frames).pipe(
-              Effect.ensuring(Effect.sync(release)),
-              Effect.ignore,
-              Operation.detached,
-              Effect.forkIn(own)
-            )
+            remove = Events.observeUnsafe(connection.frames, () => true, (frame) => {
+              if (stopped || item.ambiguous) return
+              if (item.handshake !== undefined) item.handshake.frames.push(frame.value)
+              else item.frames.push(frame.value)
+            })
+            removals.add(release)
           }
         }
-      }).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
+      ).pipe(Scope.provide(own))
     }
+    // Every hop recorded has been taken off the queue to be followed, or is taken here
+    const followAll = Effect.flatMap(Queue.clear(unfollowed), (rest) => Effect.forEach(rest, begin, { discard: true }))
+      .pipe(Effect.uninterruptible)
     const settle = Effect.gen(function*() {
       const { at } = yield* Operation.budget
-      yield* FiberSet.awaitEmpty(hops).pipe(BrowserClock.until(at), Effect.asVoid)
+      const all = [...entries]
+      yield* Effect.forEach(all, (recorded) => Deferred.await(recorded.done), { discard: true }).pipe(
+        BrowserClock.until(at),
+        Effect.asVoid
+      )
     })
     // A hop that ended has its body read at once; an export waits for that, never for a hop in flight
     const flush = Effect.gen(function*() {
@@ -373,16 +385,17 @@ export const start = (
         Effect.asVoid
       )
     })
-    // Stopping waits for the hops in flight only when asked, and records nothing new meanwhile
+    // Stopping records nothing published after it, follows every hop recorded before it, and waits for those in
+    // flight only when asked
     yield* Scope.addFinalizer(
       own,
       Effect.suspend(() => {
         stopped = true
-        return settings.inFlightAtStop === "wait" ? settle : Effect.void
+        return Effect.andThen(followAll, settings.inFlightAtStop === "wait" ? settle : Effect.void)
       })
     )
     return {
-      recorder: { clock: Recordings.anchor(), entries, count, settle, flush },
+      recorder: { clock: Recordings.anchor(), entries, loads, count, settle, flush },
       stop: Scope.close(own, Exit.void)
     }
   })
@@ -792,9 +805,13 @@ export const entryOf = (
   }
 }
 
-/** A HAR 1.2 log of entries, and the body files they name, its creator Strider at the package's version. */
+/**
+ * A HAR 1.2 log of entries, and the body files they name, its creator Strider at the package's version. It has a
+ * page for each navigable a load or an entry names, starting at the first of either.
+ */
 export const logOf = (
   entries: ReadonlyArray<Recorded>,
+  loads: ReadonlyArray<Load>,
   clock: Recordings.Clock,
   writing: Writing,
   browser: { readonly name: string; readonly version: string }
@@ -805,21 +822,29 @@ export const logOf = (
     files.push(...named)
     return entry
   })
-  const pages = [...new Set(entries.flatMap((recorded) => Option.toArray(pageOf(recorded))))]
+  // Each page starts at its navigable's first load or first request, whichever came first
+  const started = new Map<Target.NavigableId, MonotonicInstant.MonotonicInstant>()
+  const see = (id: Target.NavigableId, at: MonotonicInstant.MonotonicInstant) => {
+    const first = started.get(id)
+    if (first === undefined || at < first) started.set(id, at)
+  }
+  for (const load of loads) see(load.navigable, load.at)
+  for (const recorded of entries) {
+    const page = pageOf(recorded)
+    if (Option.isSome(page)) see(page.value, recorded.request.at)
+  }
+  const pages = [...started].sort(([, a], [, b]) => a - b)
   const log: HarLog.Log = {
     log: {
       version: "1.2",
       creator: { name: "Strider", version: Version.version },
       browser,
-      pages: writing.detail === "minimal" ? [] : pages.map((id) => {
-        const first = entries.find((recorded) => Option.contains(pageOf(recorded), id))!
-        return {
-          startedDateTime: Recordings.wallTime(clock, first.request.at),
-          id,
-          title: id,
-          pageTimings: {}
-        }
-      }),
+      pages: writing.detail === "minimal" ? [] : pages.map(([id, at]) => ({
+        startedDateTime: Recordings.wallTime(clock, at),
+        id,
+        title: id,
+        pageTimings: {}
+      })),
       entries: written
     }
   }

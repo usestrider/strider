@@ -5,7 +5,6 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
-import * as Queue from "effect/Queue"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Events from "../src/internal/events.ts"
 import * as Handles from "../src/internal/handles.ts"
@@ -284,40 +283,38 @@ it.effect("detaches script messages when a second same-URL handshake or connecti
           })
         )
 
-      // Handshakes first, then script connections (with a frame already queued before connection delivery)
+      // Handshakes first, then script connections: already ambiguous at delivery, so no frame observer is registered
       Events.publish(target.events.request, request("first-a", "handshakes-first"))
       Events.publish(target.events.request, request("first-b", "handshakes-first"))
-      yield* Effect.yieldNow
       const firstA = yield* open("first-a", "handshakes-first")
-      const firstASubscriber = [...firstA.frames.subscribers][0]!
-      send(firstA, "before-delivery")
-      assert.strictEqual(Queue.sizeUnsafe(firstASubscriber.queue), 1)
+      assert.strictEqual(firstA.frames.observers.size, 0)
+      assert.strictEqual(firstA.frames.subscribers.size, 0)
+      send(firstA, "before-second-connection")
       const firstB = yield* open("first-b", "handshakes-first")
-      yield* Effect.yieldNow
+      assert.strictEqual(firstB.frames.observers.size, 0)
+      assert.strictEqual(firstB.frames.subscribers.size, 0)
       send(firstA, "a")
       send(firstB, "b")
 
       // Interleaved: one connection matches one handshake and sends a frame, then the second frame's socket arrives
       const interA = yield* open("inter-a", "interleaved")
+      assert.strictEqual(interA.frames.observers.size, 1)
       Events.publish(target.events.request, request("inter-b", "interleaved"))
-      yield* Effect.yieldNow
       send(interA, "early")
-      yield* Effect.yieldNow
       const interB = yield* open("inter-b", "interleaved")
+      assert.strictEqual(interA.frames.observers.size, 0)
+      assert.strictEqual(interB.frames.observers.size, 0)
       Events.publish(target.events.request, request("inter-a", "interleaved"))
-      yield* Effect.yieldNow
       send(interA, "late-a")
       send(interB, "late-b")
 
       // Missed earlier socket: a handshake arrives before the script's socket and its own handshake
       Events.publish(target.events.request, request("missed", "with-missed"))
-      yield* Effect.yieldNow
       const seen = yield* open("seen", "with-missed")
-      yield* Effect.yieldNow
+      assert.strictEqual(seen.frames.observers.size, 1)
       send(seen, "from-seen")
-      yield* Effect.yieldNow
       Events.publish(target.events.request, request("seen", "with-missed"))
-      yield* Effect.yieldNow
+      assert.strictEqual(seen.frames.observers.size, 0)
 
       assert.deepStrictEqual(
         recorder.entries.map((entry) => ({
@@ -336,17 +333,13 @@ it.effect("detaches script messages when a second same-URL handshake or connecti
       )
       // Once attribution is impossible, later frames have no destination in the recording.
       for (const connection of [firstA, firstB, interA, interB, seen]) {
+        assert.strictEqual(connection.frames.observers.size, 0, String(connection.id))
+        assert.strictEqual(connection.frames.subscribers.size, 0, String(connection.id))
         send(connection, "after ambiguity")
         send(connection, "still ambiguous")
-      }
-      yield* Effect.yieldNow
-      for (const connection of [firstA, firstB, interA, interB, seen]) {
+        assert.strictEqual(connection.frames.observers.size, 0, String(connection.id))
         assert.strictEqual(connection.frames.subscribers.size, 0, String(connection.id))
-        for (const subscriber of connection.frames.subscribers) {
-          assert.strictEqual(Queue.sizeUnsafe(subscriber.queue), 0, String(connection.id))
-        }
       }
-      assert.strictEqual(Queue.sizeUnsafe(firstASubscriber.queue), 0)
     })
   ))
 
@@ -547,8 +540,6 @@ it.effect("attaches a large pending WebSocket frame backlog without overflowing 
       Events.publish(connection.frames, first)
       for (let i = 1; i < count - 1; i++) Events.publish(connection.frames, middle)
       Events.publish(connection.frames, last)
-      const subscriber = [...connection.frames.subscribers][0]!
-      while ((yield* Queue.size(subscriber.queue)) > 0) yield* Effect.yieldNow
       Events.publish(
         target.events.request,
         new NetworkRequest.NetworkRequest({
@@ -563,6 +554,7 @@ it.effect("attaches a large pending WebSocket frame backlog without overflowing 
           at: 0 as NetworkRequest.NetworkRequest["at"]
         })
       )
+      yield* recorder.flush
       yield* Effect.yieldNow
       assert.strictEqual(yield* SubscriptionRef.get(recorder.count), 1)
       assert.strictEqual(recorder.entries.length, 1)
@@ -571,3 +563,132 @@ it.effect("attaches a large pending WebSocket frame backlog without overflowing 
       assert.deepStrictEqual(recorder.entries[0]!.frames[count - 1]!.payload, { _tag: "Text", text: "last" })
     })
   ))
+
+it.effect("keeps a large frame backlog when its handshake is reported later", () =>
+  harness(() =>
+    Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      const found = Handles.target(context)
+      const target = found.behind.entry as Model.ContextEntry
+      const { recorder } = yield* Har.start(found.behind.runtime, target, {
+        content: "omit",
+        requestBodies: false,
+        matches: () => true,
+        webSocketFrames: "script",
+        inFlightAtStop: "markIncomplete"
+      }, yield* Effect.scope)
+      const page = Target.NavigableId.make("page")
+      const connection: Model.ConnectionEntry = {
+        id: NetworkConnection.Id.make("socket"),
+        kind: "webSocket",
+        url: Url.Url.make("ws://example.com/socket"),
+        observedBy: "script",
+        openedAt: DateTime.nowUnsafe(),
+        page: { id: page } as Model.PageEntry,
+        frames: Events.make({ _tag: "Page", id: page }, () => 0),
+        closed: yield* Deferred.make<Target.CloseReason>()
+      }
+      Events.publish(target.events.connection, connection)
+      yield* Effect.yieldNow
+      // Script frames and the browser's handshake arrive through separate sources.
+      const length = 150_000
+      for (let index = 0; index < length; index++) {
+        Events.publish(
+          connection.frames,
+          new NetworkConnection.Frame({
+            direction: "sent",
+            payload: { _tag: "Text", text: String(index) },
+            at: 0 as NetworkConnection.Frame["at"]
+          })
+        )
+      }
+      Events.publish(
+        target.events.request,
+        new NetworkRequest.NetworkRequest({
+          hop: NetworkRequest.HopId.make("socket"),
+          method: "GET",
+          url: Url.Url.make("http://example.com/socket"),
+          resourceType: "webSocket",
+          headers: Headers.empty,
+          headerFields: [],
+          cause: Option.none(),
+          initiator: { _tag: "Document", navigable: page, navigation: Option.none() },
+          at: 0 as NetworkRequest.NetworkRequest["at"]
+        })
+      )
+      yield* recorder.flush
+      assert.deepStrictEqual(
+        recorder.entries[0]!.frames.map((frame) => frame.payload),
+        Array.from({ length }, (_, index) => ({ _tag: "Text" as const, text: String(index) }))
+      )
+    })
+  ))
+
+for (const boundary of ["stops", "exports"] as const) {
+  for (const pending of ["connection", "frames"] as const) {
+    it.effect(`keeps a queued WebSocket ${pending} event when a recording ${boundary}`, () =>
+      harness(() =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          const found = Handles.target(context)
+          const target = found.behind.entry as Model.ContextEntry
+          const { recorder, stop } = yield* Har.start(found.behind.runtime, target, {
+            content: "omit",
+            requestBodies: false,
+            matches: () => true,
+            webSocketFrames: "script",
+            inFlightAtStop: "markIncomplete"
+          }, yield* Effect.scope)
+          const page = Target.NavigableId.make("page")
+          const connection: Model.ConnectionEntry = {
+            id: NetworkConnection.Id.make("socket"),
+            kind: "webSocket",
+            url: Url.Url.make("ws://example.com/socket"),
+            observedBy: "script",
+            openedAt: DateTime.nowUnsafe(),
+            page: { id: page } as Model.PageEntry,
+            frames: Events.make({ _tag: "Page", id: page }, () => 100),
+            closed: yield* Deferred.make<Target.CloseReason>()
+          }
+          Events.publish(
+            target.events.request,
+            new NetworkRequest.NetworkRequest({
+              hop: NetworkRequest.HopId.make("socket"),
+              method: "GET",
+              url: Url.Url.make("http://example.com/socket"),
+              resourceType: "webSocket",
+              headers: Headers.empty,
+              headerFields: [],
+              cause: Option.none(),
+              initiator: { _tag: "Document", navigable: page, navigation: Option.none() },
+              at: 0 as NetworkRequest.NetworkRequest["at"]
+            })
+          )
+          yield* recorder.flush
+          Events.publish(target.events.connection, connection)
+          if (pending === "frames") {
+            // Establish the subscription before publishing the frame whose delivery is under test.
+            yield* Effect.yieldNow
+            yield* Effect.yieldNow
+            assert.isTrue(Option.isSome(recorder.entries[0]!.observedBy))
+            Events.publish(
+              connection.frames,
+              new NetworkConnection.Frame({
+                direction: "sent",
+                payload: { _tag: "Text", text: "last message" },
+                at: 0 as NetworkConnection.Frame["at"]
+              })
+            )
+          }
+          // No scheduling gap between publication and the recording boundary.
+          yield* boundary === "stops" ? stop : recorder.flush
+          assert.deepStrictEqual(recorder.entries[0]!.observedBy, Option.some("script"))
+          if (pending === "frames") {
+            assert.deepStrictEqual(recorder.entries[0]!.frames.map((frame) => frame.payload), [
+              { _tag: "Text", text: "last message" }
+            ])
+          }
+        })
+      ))
+  }
+}

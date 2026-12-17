@@ -126,6 +126,7 @@ const load = Effect.fnUntraced(function*(page: Page.Page, url: string) {
 export interface ProcessOptions {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined
   readonly temporaryDirectory?: string | undefined
+  readonly args?: ReadonlyArray<string> | undefined
 }
 
 /**
@@ -347,6 +348,24 @@ export const launchedDefaultContext = (
         }).pipe(Effect.scoped), timeout)
     })
 
+    it.effect("opens a URL among the launch's arguments as the browser's first tab, and no other", () =>
+      Effect.gen(function*() {
+        const origin = `http://127.0.0.1:${yield* plain}`
+        const context = yield* Layer.build(launch({}, { args: [`${origin}/`] }))
+        const browser = yield* Effect.provide(Browser.Browser, context)
+        const url = `${origin}/`
+        // Every tab the launch opens is listed by the time it's connected, and one of them loads the page
+        const listed = yield* browser.pages.waitFor((pages) =>
+          pages.length > 0
+        )
+        yield* Effect.raceAll(listed.map((page) =>
+          page.url.waitFor((loaded) =>
+            loaded === url
+          )
+        ))
+        assert.deepStrictEqual(yield* Effect.forEach(yield* browser.pages, (page) => page.url), [url])
+      }).pipe(Effect.scoped), timeout)
+
     it.effect("closes every page of the launch, its startup page included, and opens and drives a new one", () =>
       Effect.gen(function*() {
         const origin = `http://127.0.0.1:${yield* plain}`
@@ -361,9 +380,7 @@ export const launchedDefaultContext = (
           for (const page of yield* defaultContext.pages) {
             yield* page.close()
             assert.strictEqual(
-              yield* page.closed.pipe(Effect.map((reason) =>
-                reason._tag
-              )),
+              yield* page.closed.pipe(Effect.map((reason) => reason._tag)),
               "PageClosed"
             )
           }
