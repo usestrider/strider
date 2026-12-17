@@ -430,7 +430,11 @@ const importReport = Effect.fn("importReport")(function*(page: Page.Page, csv: s
 
 A launched browser receives local paths directly. Absolute paths need no caller services; relative paths need the
 path [platform service](/docs/installation#platform-services). A launch through a container or wrapper with a
-different file system needs `FileInput.bytes` instead.
+different file system needs `FileInput.bytes` instead. When the file-system platform service is captured, a launched
+browser's [`FileInput.local`](/docs/api/browser/FileInput#local) path with no file is refused as `FileUnreadable`
+naming the path, through `setInputFiles` and a file chooser alike, before the input changes; without it the browser
+decides (Firefox refuses as `FileUnreadable`, while Chromium and stock WebKit put the missing file on the input so the
+page's read fails).
 
 Attached connections copy local contents using captured file-system and path
 [platform services](/docs/installation#platform-services), including for absolute paths. Local files can combine

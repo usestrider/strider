@@ -51,6 +51,7 @@ import * as Serialization from "../src/internal/serialization.ts"
 import * as Request from "../src/NetworkRequest.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import * as Target from "../src/Target.ts"
+import * as Url from "../src/Url.ts"
 import { viewportTap } from "./integration/viewportProbe.ts"
 import { makeBrowser } from "./utils/FakeBrowser.ts"
 import { onTestClock, withProtocolScheduler } from "./utils/ProtocolScheduler.ts"
@@ -2006,6 +2007,86 @@ describe("CDP events after a locally answered request", () => {
       assert.deepStrictEqual(facts.filter((fact) => fact._tag === "ObligationOpened"), [])
       assert.strictEqual(state.obligations.size, 0)
     }).pipe(Effect.scoped))
+
+  it.effect("releases an undecided favicon pause when its Network event is lost", () =>
+    Effect.gen(function*() {
+      const { state, target: pageTarget } = yield* withPage()
+      // Pageless targets resynchronize without a frame snapshot. A dropped Network event cannot be replayed.
+      const target = { ...pageTarget, kind: "service_worker" as const }
+      state.targets.set(session, target)
+      const syncs: Array<Effect.Effect<ProtocolClient.Synced, unknown>> = []
+      Object.assign(state, {
+        control: {
+          ...control,
+          sync: (_session: ProtocolClient.Session, sync: Effect.Effect<ProtocolClient.Synced, unknown>) =>
+            syncs.push(sync)
+        }
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "F1",
+        networkId: "R1",
+        resourceType: "Fetch",
+        request: sent(`${origin}/favicon.ico`).request
+      }, { state, target, received: 0 })
+      assert.strictEqual(state.undecidedPauses.size, 1)
+      // Ingestion drops queued events on overflow and calls this hook before resynchronizing the session.
+      Targets.lost(state, session)
+      for (const sync of syncs) yield* (yield* sync).apply
+      yield* state.buffer.flush
+      assert.strictEqual(state.undecidedPauses.size, 0)
+    }).pipe(Effect.scoped))
+
+  for (
+    const [whose, type, initiator] of [
+      ["the browser's own site icon", "Other", "other"],
+      ["a page's embed", "Image", "parser"]
+    ] as const
+  ) {
+    it.effect(`decides a pause that came before its Network event by that event, for ${whose}`, () =>
+      Effect.gen(function*() {
+        const { facts, state, target, page } = yield* withPage()
+        state.registry.add({ _tag: "Page", page: page.id }, {
+          _tag: "Intercept",
+          patterns: ["*"],
+          phases: ["request", "auth"]
+        }, state.ids.registration())
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const event = { state, target, received: 0 }
+        const request = { ...sent(`${origin}/favicon.ico`), type, initiator: { type: initiator } }
+        // Fetch gives both the type Other, so the pause alone can't say whose request it is
+        handlers.apply("Fetch.requestPaused", {
+          requestId: "F1",
+          networkId: "R1",
+          frameId: "T1",
+          resourceType: "Other",
+          request: request.request
+        }, event)
+        yield* state.buffer.flush
+        assert.deepStrictEqual(facts.filter((fact) => fact._tag === "ObligationOpened"), [])
+        handlers.apply("Network.requestWillBeSent", request, event)
+        handlers.apply("Fetch.authRequired", {
+          requestId: "F1",
+          frameId: "T1",
+          resourceType: "Other",
+          request: request.request,
+          authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
+        }, event)
+        yield* state.buffer.flush
+        const phases = facts.flatMap((fact) =>
+          fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" ? [fact.subject.phase] : []
+        )
+        const reported = facts.filter((fact) => fact._tag === "RequestSent").length
+        assert.strictEqual(state.undecidedPauses.size, 0)
+        if (type === "Other") {
+          assert.deepStrictEqual(phases, [])
+          assert.strictEqual(reported, 0)
+        } else {
+          assert.deepStrictEqual(phases, ["request", "auth"])
+          assert.strictEqual(reported, 1)
+        }
+      }).pipe(Effect.scoped))
+  }
 })
 
 /** Plays a redirect's events in the order given, and gives back the responses and hop headers it reported. */
@@ -7083,4 +7164,121 @@ it.effect("registers proxy authentication for an Other pause while an earlier wo
     assert.deepStrictEqual(target.proxyAuth?.get("beacon"), { networkId: "beacon-network", attempted: false })
     yield* Deferred.succeed(firstReply, undefined)
     yield* Fiber.join(writing)
+  }).pipe(Effect.scoped))
+
+it.effect("keeps Runtime.exceptionThrown stack only for error objects when CDP sends the exception value", () =>
+  Effect.gen(function*() {
+    const { facts, page, state, target } = yield* withPage()
+    Object.assign(target, { page })
+    const handlers = Evaluation.register(Kit.handlers<State.Event>())
+    const frame = {
+      functionName: "fail",
+      scriptId: "1" as CdpRuntime.ScriptId,
+      url: "https://example.test/app.js",
+      lineNumber: 0,
+      columnNumber: 4
+    }
+    const emit = (exceptionDetails: CdpRuntime.ExceptionDetails) =>
+      handlers.apply("Runtime.exceptionThrown", {
+        timestamp: 0 as CdpRuntime.Timestamp,
+        exceptionDetails
+      }, { state, target, received: 0 })
+
+    const errorStack = "TypeError: boom\n    at fail (https://example.test/app.js:1:5)"
+    const domExceptionStack = "AbortError: bad\n    at fail (https://example.test/app.js:1:5)"
+
+    // Error object (multiline description) keeps V8's stack
+    emit({
+      exceptionId: 1,
+      text: "Uncaught",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] },
+      exception: { type: "object", subtype: "error", className: "TypeError", description: errorStack }
+    })
+    // DOMException with subtype: "error" keeps V8's stack
+    emit({
+      exceptionId: 2,
+      text: "Uncaught",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] },
+      exception: { type: "object", subtype: "error", className: "DOMException", description: domExceptionStack }
+    })
+    // Error object with single-line description (e.g., syntax error, no frames) has no stack
+    emit({
+      exceptionId: 3,
+      text: "Uncaught",
+      lineNumber: 0,
+      columnNumber: 0,
+      url: "https://example.test/bad.js",
+      exception: {
+        type: "object",
+        subtype: "error",
+        className: "SyntaxError",
+        description: "SyntaxError: Unexpected token '}'"
+      }
+    })
+    // Thrown multiline function has no stack, but preserves stackTrace
+    emit({
+      exceptionId: 4,
+      text: "Uncaught",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] },
+      exception: {
+        type: "function",
+        className: "Function",
+        description: "function example() {\n  return 1\n}"
+      }
+    })
+    // Thrown plain object (no error subtype) has no stack
+    emit({
+      exceptionId: 5,
+      text: "Uncaught",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] },
+      exception: { type: "object", className: "Object", description: "{\n  a: 1\n}" }
+    })
+    // Thrown primitive has no stack
+    emit({
+      exceptionId: 6,
+      text: "Uncaught",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] },
+      exception: { type: "string", value: "first\nsecond" }
+    })
+    // Missing exception object builds V8 stack from multiline text and callFrames
+    emit({
+      exceptionId: 7,
+      text: "Uncaught Error: first\nsecond",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] }
+    })
+
+    yield* state.buffer.flush
+    const exceptions = facts
+      .filter((fact) => fact._tag === "UncaughtException")
+      .map((fact) => fact.exception)
+    assert.strictEqual(exceptions.length, 7)
+    assert.deepStrictEqual(exceptions[0]!.stack, Option.some(errorStack))
+    assert.deepStrictEqual(exceptions[1]!.stack, Option.some(domExceptionStack))
+    assert.deepStrictEqual(exceptions[2]!.stack, Option.none())
+    assert.deepStrictEqual(exceptions[3]!.stack, Option.none())
+    assert.deepStrictEqual(exceptions[3]!.stackTrace, [{
+      functionName: "fail",
+      url: Option.some(Url.Url.make("https://example.test/app.js")),
+      line: 1,
+      column: 5,
+      scriptId: Option.some("1")
+    }])
+    assert.deepStrictEqual(exceptions[4]!.stack, Option.none())
+    assert.deepStrictEqual(exceptions[5]!.stack, Option.none())
+    assert.deepStrictEqual(
+      exceptions[6]!.stack,
+      Option.some("Error: first\nsecond\n    at fail (https://example.test/app.js:1:5)")
+    )
   }).pipe(Effect.scoped))
