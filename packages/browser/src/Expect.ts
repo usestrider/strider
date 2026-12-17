@@ -148,9 +148,11 @@ export const toBeVisible: Matcher<Locator.ReadonlyLocator> = (locator) => Expect
  *
  * Text directly in a `display: contents` element is measured through the nearest element with a box that holds it,
  * so its ratio can be wrong in three cases. Text that overflows that element's box isn't clipped by its ancestors.
- * That element's own overflow clip is approximate when it is rotated or skewed. With a `clip-path` on it, whether
- * the text is shown is decided by a hit test at the centre of each line, so `pointer-events: none` on it hides the
- * text, and a line the `clip-path` cuts through counts as wholly shown or wholly hidden.
+ * That element's own overflow clip is approximate when it is rotated or skewed. With a `clip-path` on it, a hit
+ * test probes the centre of each line's remaining part after that element's native intersection and overflow clip,
+ * so `pointer-events: none` on it hides the text, and where the browser's observer doesn't clip a target by its own
+ * `clip-path` (Firefox and WebKit) or a non-rectangular clip leaves that part's centre inside or outside the shape,
+ * that remaining part counts as wholly shown or wholly hidden.
  *
  * **Example** (Waiting for half a card)
  *
