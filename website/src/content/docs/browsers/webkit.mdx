@@ -61,7 +61,9 @@ WEBKIT_PATH=/usr/libexec/webkitgtk-6.0/MiniBrowser xvfb-run -a node checkout.ts
 ```
 
 Each context is a browser process with its own ephemeral profile, about 0.6 seconds to start. The default context
-is the first tab's. [Launch profiles](/docs/browsers/chromium#launching) don't apply to WebKit.
+is the first tab's: it keeps a page among `args` as its first tab in place of `about:blank`, while each context
+created later runs its own process with those arguments too, so the page starts loading in that process's first window
+before `newContext` closes it. [Launch profiles](/docs/browsers/chromium#launching) don't apply to WebKit.
 
 Launching requires Linux with readable `/proc/<pid>/net/tcp` and `/proc/<pid>/fd` for the spawned process. Strider
 checks that this PID holds the same inspector listener before and after connecting, before sending any command.

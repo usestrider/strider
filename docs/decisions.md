@@ -1536,7 +1536,8 @@ written, in exactly those launches.
 profile `args`) is refused with `InvalidInput` before the browser starts. With `true`, the launch keeps Chromium's
 first tab in the default context—at `about:blank`, or at a page among `args` in place of `about:blank`—listed in
 `defaultContext.pages` at launch, and the default context's session cookies last while that window is open. `true`
-with `--no-startup-window` in `args` is refused with `InvalidInput` before the browser starts. The `strider` command
+with `--no-startup-window` (or `-no-startup-window`) in `args` or a custom launch profile's `args` is refused with
+`InvalidInput` before the browser starts. The `strider` command
 launches with the window, so `strider tabs` and the `tabs` tool still list the first tab. Firefox and stock WebKit
 keep their first tab.
 

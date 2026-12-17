@@ -470,8 +470,9 @@ export interface LaunchOptions {
    *
    * **Gotchas**
    *
-   * On WebKit, each context runs a browser process of its own, launched with these arguments too, so a page among them
-   * also starts loading in each context's first window, which the launch closes before the context is returned.
+   * On WebKit, the default context keeps a page among `args` as its first tab, while each context created later runs a
+   * browser process of its own with those arguments too, so the page starts loading in that process's first window
+   * before `newContext` closes it.
    *
    * Firefox serves one WebDriver BiDi session at a time, and Strider holds it, so another client can connect to that
    * port but can't start a session of its own while the browser is open.

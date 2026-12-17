@@ -72,11 +72,12 @@ export interface LaunchOptions extends Browser.LaunchOptions {
    *
    * Without the startup window, the default context's session cookies, those with no expiry, are cleared when its
    * last page closes while the browser runs. Keeping a page open, using a context of your own from
-   * `Browser.newContext`, or setting `startupWindow: true` keeps them. With `true`, an `args` entry of
-   * `--no-startup-window` fails the launch with `InvalidInput` before the browser starts; with `false`, the same
-   * entry changes nothing, while a page among `args` (or a custom launch profile's `args`), an argument that doesn't
-   * start with `-`, fails the launch with `InvalidInput` before the browser starts, saying to set
-   * `startupWindow: true`. The startup window costs about a tenth of a second of launch and first page.
+   * `Browser.newContext`, or setting `startupWindow: true` keeps them. With `true`, `--no-startup-window` (or
+   * `-no-startup-window`) in `args` or a custom launch profile's `args` fails the launch with `InvalidInput` before
+   * the browser starts; with `false`, the same switch changes nothing, while a page among `args` (or a custom launch
+   * profile's `args`), an argument that doesn't start with `-`, fails the launch with `InvalidInput` before the
+   * browser starts, saying to set `startupWindow: true`. The startup window costs about a tenth of a second of launch
+   * and first page.
    *
    * **Example** (Launching with no page, and opening one)
    *
