@@ -959,59 +959,66 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
-      for (
-        const [label, source, expectedName, expectedMessage] of [
-          [
-            "long inherited name",
-            `class LongError extends Error {}; LongError.prototype.name = "N".repeat(500); throw new LongError("x")`,
-            "N".repeat(500),
-            "x"
-          ],
-          ["reassigned stack", `const e = new Error("x"); e.stack = "Custom: trace"; throw e`, "Error", "x"],
-          [
-            "custom stack formatter",
-            `Error.prepareStackTrace = () => "Custom: trace"; throw new Error("x")`,
-            "Error",
-            "x"
-          ],
-          [
-            "cached stack and own rename",
-            `const e = new Error("x"); void e.stack; e.name = "Renamed"; throw e`,
-            "Renamed",
-            "x"
-          ],
-          [
-            "cached stack and inherited rename",
-            `class CachedError extends Error {}; const e = new CachedError("x"); void e.stack; CachedError.prototype.name = "Renamed"; throw e`,
-            "Renamed",
-            "x"
-          ],
-          ["plain object", `throw {code: 1}`, "Error", undefined],
-          ["colon in message", `throw new Error("first: second")`, "Error", "first: second"],
-          [
-            "frame-like message line",
-            `throw new Error("first\\n    at message\\nlast")`,
-            "Error",
-            "first\n    at message\nlast"
-          ]
-        ] as const
-      ) {
-        it.effect(`reads an uncaught exception with ${label}`, () =>
+      it.effect(
+        "reads an uncaught exception across custom stacks, plain objects and message shapes",
+        () =>
           Effect.gen(function*() {
-            const { url } = yield* fixture(() => `<script>globalThis.throwError = () => { ${source} }</script>`)
+            // Each throw runs on one page; "custom stack formatter" stays last so Error.prepareStackTrace remains
+            // active while V8 formats its uncaught stack and affects no other case.
+            const cases: ReadonlyArray<readonly [string, string, string, string | undefined]> = [
+              [
+                "long inherited name",
+                `class LongError extends Error {}; LongError.prototype.name = "N".repeat(500); throw new LongError("x")`,
+                "N".repeat(500),
+                "x"
+              ],
+              ["reassigned stack", `const e = new Error("x"); e.stack = "Custom: trace"; throw e`, "Error", "x"],
+              [
+                "cached stack and own rename",
+                `const e = new Error("x"); void e.stack; e.name = "Renamed"; throw e`,
+                "Renamed",
+                "x"
+              ],
+              [
+                "cached stack and inherited rename",
+                `class CachedError extends Error {}; const e = new CachedError("x"); void e.stack; CachedError.prototype.name = "Renamed"; throw e`,
+                "Renamed",
+                "x"
+              ],
+              ["plain object", `throw {code: 1}`, "Error", undefined],
+              ["colon in message", `throw new Error("first: second")`, "Error", "first: second"],
+              [
+                "frame-like message line",
+                `throw new Error("first\\n    at message\\nlast")`,
+                "Error",
+                "first\n    at message\nlast"
+              ],
+              [
+                "custom stack formatter",
+                `Error.prepareStackTrace = () => "Custom: trace"; throw new Error("x")`,
+                "Error",
+                "x"
+              ]
+            ]
+            const { url } = yield* fixture(() =>
+              `<script>globalThis.throws = [${cases.map(([, source]) => `() => { ${source} }`).join(", ")}]</script>`
+            )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
               yield* page.goto(url, { waitUntil: "load" })
-              const thrown = yield* UncaughtException.next(page)
-              yield* page.evaluateInMainWorld(() => {
-                setTimeout((globalThis as unknown as { throwError: () => void }).throwError)
-              })
-              const error = yield* thrown
-              assert.strictEqual(error.name, expectedName)
-              if (expectedMessage !== undefined) assert.strictEqual(error.message, expectedMessage)
+              for (const [index, [label, , expectedName, expectedMessage]] of cases.entries()) {
+                const thrown = yield* UncaughtException.next(page)
+                yield* page.evaluateInMainWorld((index: number) => {
+                  setTimeout((globalThis as unknown as { throws: Array<() => void> }).throws[index]!)
+                }, index)
+                const error = yield* thrown
+                assert.strictEqual(error.name, expectedName, label)
+                if (expectedMessage !== undefined) assert.strictEqual(error.message, expectedMessage, label)
+              }
             }))
-          }), timeout)
-      }
+          }),
+        timeout
+      )
 
       it.effect("delivers an uncaught exception before a later alert is dismissed", () =>
         Effect.gen(function*() {
@@ -1020,23 +1027,35 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             `<script>console.log("after-error"); alert("hold-error-read")</script>`
           )
           yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* Browser.newPage({ dialogs: "leaveOpen" })
+            const page = yield* SharedContext.newPage
             const thrown = yield* UncaughtException.next(page).pipe(Deadline.within("2 seconds"))
             const logged = yield* ConsoleMessage.next(page, { text: "after-error" }).pipe(Deadline.within("2 seconds"))
             const release = yield* Deferred.make<void>()
             yield* Dialog.handle(page, (dialog) =>
               Deferred.await(release).pipe(Effect.andThen(Dialog.dismissAll(dialog))))
             const opened = yield* Dialog.next(page)
-            yield* page.goto(url).pipe(Effect.forkScoped)
-            yield* opened
-            const results = yield* Effect.all([
-              thrown.pipe(Effect.exit),
-              logged.pipe(Effect.exit)
-            ], { concurrency: "unbounded" }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+            const navigation = yield* page.goto(url).pipe(Effect.forkScoped)
+            const results = yield* opened.pipe(
+              Effect.andThen(Effect.all([
+                thrown.pipe(Effect.exit),
+                logged.pipe(Effect.exit)
+              ], { concurrency: "unbounded" })),
+              Effect.ensuring(
+                Deferred.succeed(release, undefined).pipe(
+                  Effect.andThen(
+                    page.status.waitFor((status) =>
+                      status._tag === "Open" && Option.isNone(status.prompt)
+                    ).pipe(
+                      Deadline.within("2 seconds"),
+                      Effect.ignore
+                    )
+                  ),
+                  Effect.andThen(Fiber.await(navigation).pipe(Effect.timeout("2 seconds"), Effect.ignore))
+                )
+              )
+            )
             assert.deepStrictEqual(
-              results.map((result) =>
-                result._tag === "Success"
-              ),
+              results.map((result) => result._tag === "Success"),
               [true, true],
               "exception and console must arrive while the alert is open"
             )
