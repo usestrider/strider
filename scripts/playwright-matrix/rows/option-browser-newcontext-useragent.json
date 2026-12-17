@@ -12,7 +12,7 @@
       "url": "/docs/api/browser/UserContext#Options"
     }
   ],
-  "notes": "Set under emulation, permissions or proxy; see adapter limits.",
+  "notes": "Set under emulation, permissions or proxy; see adapter limits. Client hints are set explicitly with emulation.clientHints (Chromium only), which device descriptors fill; unlike Playwright, none are derived from the user-agent string.",
   "capabilities": [
     "emulation.userAgent"
   ],

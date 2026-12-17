@@ -40,6 +40,13 @@ export const examples = {
     ["strider", "-s", "shop", "-p", "main", "snapshot", "--json"],
     ["strider", "-s", "shop", "-p", "main", "screenshot"]
   ],
+  "video": [
+    ["strider", "start", "--name", "demo", "--chromium", "/usr/bin/chromium", "--ffmpeg", "/usr/bin/ffmpeg"],
+    ["strider", "-s", "demo", "page", "new", "--name", "main", "https://shop.example.com"],
+    ["strider", "-s", "demo", "-p", "main", "video", "start", "--path", "checkout.webm"],
+    ["strider", "-s", "demo", "-p", "main", "click", "role=button[name=\"Add to cart\"]"],
+    ["strider", "-s", "demo", "-p", "main", "video", "stop"]
+  ],
   "login": [
     "# APP_PASSWORD is already set in the environment.",
     ["strider", "start", "--name", "login", "--chromium", "/usr/bin/chromium", "--secret", "password=APP_PASSWORD"],
@@ -72,6 +79,10 @@ export const examples = {
     ["strider", "-s", "existing", "-p", "account", "snapshot"],
     ["strider", "-s", "existing", "-p", "account", "release"],
     ["strider", "-s", "existing", "stop"]
+  ],
+  "attachEnv": [
+    "# REMOTE_BROWSER is already set to the endpoint in the environment.",
+    ["strider", "start", "--name", "hosted", "--attach-env", "REMOTE_BROWSER"]
   ],
   "launch": [
     [
@@ -126,9 +137,9 @@ A session keeps its browser, pages, and event waits alive between shell commands
 
 ${example(examples.start)}
 
-\`browsers\` lists installed browser paths; it does not install one. \`start\` takes an absolute executable path through \`--chromium\`, \`--firefox\`, or \`--webkit\`, or an endpoint through \`--attach\`. WebKit here is WebKitGTK's or WPE's MiniBrowser on Linux, not Safari.
+\`browsers\` lists installed browser paths; it does not install one. \`start\` takes an absolute executable path through \`--chromium\`, \`--firefox\`, or \`--webkit\`, an endpoint through \`--attach\`, or the name of an environment variable that holds one through \`--attach-env\`. WebKit here is WebKitGTK's or WPE's MiniBrowser on Linux, not Safari.
 
-A launched Chromium or Firefox runs headless; \`--headed\` shows its window, and WebKit always shows one. Each \`--browser-arg\` adds one argument to the browser's command line, in order. Join an argument that starts with \`-\` to the flag with \`=\`: given as the next word, it is read as a flag and refused. \`start\` refuses both flags with \`--attach\`, since that browser is already running.
+A launched Chromium or Firefox runs headless; \`--headed\` shows its window, and WebKit always shows one. Each \`--browser-arg\` adds one argument to the browser's command line, in order. Join an argument that starts with \`-\` to the flag with \`=\`: given as the next word, it is read as a flag and refused. \`start\` refuses both flags with \`--attach\` and \`--attach-env\`, since that browser is already running.
 
 ${example(examples.launch)}
 
@@ -177,6 +188,14 @@ ${Object.entries(Session.exitCodes).map(([error, code]) => `| ${code} | ${error}
 
 Codes identify the outer error, not its nested reason: a LocatorError with an InvalidInput reason exits with ${Session.exitCodes.LocatorError}.
 
+## Recording a page
+
+\`video start\` records the selected page to a WebM file, and \`video stop\` finishes the file and prints its path:
+
+${example(examples.video)}
+
+Chromium and WebKit need \`--ffmpeg\` at \`start\`, with an absolute path; a Firefox that the session launched needs no flag, and an attached one cannot record. Without \`--path\`, the file goes in the session's artifacts directory, which \`stop\` deletes unless given \`--keep\`. With it, the recording replaces a file already there. A page has one recording at a time. \`release\`, closing the page, or stopping the session also finishes the file, except in Firefox, where a popup that closes first leaves no video: run \`video stop\` before it closes.
+
 ## Login state and separate jobs
 
 Named secrets are read from environment variables at startup. Tools substitute \`%name%\` in supported inputs without printing the secret value.
@@ -192,6 +211,10 @@ A state file contains cookies, localStorage, and IndexedDB, not sessionStorage o
 ## Existing tabs and cleanup
 
 ${example(examples.attach)}
+
+Use \`--attach-env\` for an endpoint with a username, password, or token. Other users of the machine can read a command's arguments, and \`mcp --start\` keeps its own for as long as it serves:
+
+${example(examples.attachEnv)}
 
 \`tabs\` lists browser tabs outside the session's control. \`control ID --name NAME\` (or \`control --url PATTERN --name NAME\`) takes one; \`release\` ends that access and its routes and handlers while leaving the tab open.
 
@@ -213,7 +236,7 @@ An MCP client can run \`${
     shellCommand(examples.mcpShare[0])
   }\` serves an existing session and uses its existing capture policy. Shell commands and MCP tools can act on the same named pages.
 
-The default capture policy is \`local\`: screenshots, field text, and console text can reach the client. \`--capture strict\` on \`start\` or \`mcp --start\` denies screenshots, masks editable fields in snapshots, and omits console text from the digest; other page text is still returned. The tools report structured failures and events with each result. This guide explains CLI syntax; MCP clients use their supplied tool schemas for arguments.
+The default capture policy is \`local\`: screenshots, field text, and console text can reach the client. \`--capture strict\` on \`start\` or \`mcp --start\` denies screenshots and, unless \`--allow-video\` is given too, \`video start\`, masks editable fields in snapshots, and omits console text from the digest; other page text is still returned. The tools report structured failures and events with each result. This guide explains CLI syntax; MCP clients use their supplied tool schemas for arguments.
 
 Full CLI guide: https://usestrider.dev/docs/agents/cli
 `

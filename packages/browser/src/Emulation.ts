@@ -127,6 +127,12 @@ export type TimeZoneId = typeof TimeZoneId.Type
  *
  * **Details**
  *
+ * On Chromium, the page's screen takes the viewport's size too: `screen.width`, `screen.height`, `availWidth`, and
+ * `availHeight` read the viewport's width and height. A mobile viewport also turns the screen by its shape, landscape
+ * at 90 degrees when it is wider than tall and portrait at 0 otherwise, which `screen.orientation` and
+ * `window.orientation` report, and a change of viewport that turns it fires `orientationchange`. Firefox and stock
+ * WebKit leave the screen at the real one's size.
+ *
  * Launched stock WebKit sizes a native window and confirms the page dimensions immediately and on resize
  * events for up to five seconds, capped by the operation deadline. A final measurement at that limit can still
  * succeed; otherwise `Reason.ViewportMismatch` records requested and measured sizes. A confirmation is an
@@ -172,7 +178,8 @@ export interface Viewport {
    */
   readonly deviceScaleFactor?: number | undefined
   /**
-   * Whether the page is told it is on a mobile device, which changes viewport meta handling.
+   * Whether the page is told it is on a mobile device, which changes viewport meta handling and, on Chromium, gives
+   * the screen an orientation that follows the viewport's shape.
    *
    * @default false
    */
@@ -254,6 +261,63 @@ export interface Geolocation {
 }
 
 /**
+ * The user-agent client hints that describe an emulated `userAgent`: what Chromium sends in the `Sec-CH-UA-*` request
+ * headers and reports in `navigator.userAgentData`.
+ *
+ * **Details**
+ *
+ * The brands, the `Sec-CH-UA` header's list, stay the browser's own. Each device in `Device.descriptors` that Chrome
+ * DevTools gives hints for carries them.
+ *
+ * **Example** (Emulating an Android phone's hints)
+ *
+ * ```ts import.meta.vitest
+ * import { Browser } from "@usestrider/browser"
+ *
+ * const android = Browser.newPage({
+ *   emulation: {
+ *     userAgent:
+ *       "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36",
+ *     clientHints: {
+ *       platform: "Android",
+ *       platformVersion: "14",
+ *       model: "Pixel 8",
+ *       mobile: true
+ *     }
+ *   }
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export interface ClientHints {
+  /** The operating system, such as `"Android"`, `"iOS"`, `"Windows"`, or `"macOS"` (`Sec-CH-UA-Platform`). */
+  readonly platform: string
+  /**
+   * The operating system's version (`Sec-CH-UA-Platform-Version`).
+   *
+   * @default ""
+   */
+  readonly platformVersion?: string | undefined
+  /**
+   * The CPU architecture, such as `"arm"` or `"x86"` (`Sec-CH-UA-Arch`).
+   *
+   * @default ""
+   */
+  readonly architecture?: string | undefined
+  /**
+   * The device's model (`Sec-CH-UA-Model`).
+   *
+   * @default ""
+   */
+  readonly model?: string | undefined
+  /** Whether the device is a phone or other mobile device (`Sec-CH-UA-Mobile`). */
+  readonly mobile: boolean
+}
+
+/**
  * Settings to emulate; unset fields are untouched.
  *
  * **Details**
@@ -263,7 +327,7 @@ export interface Geolocation {
  * naming the first the backend can't apply, before anything is applied. Most fields apply to a loaded page at
  * once; JavaScript and touch handlers apply at its next document.
  *
- * - Firefox can't emulate `media`, `touch`, a mobile `viewport`, network throttling, a CPU slowdown, or an
+ * - Firefox can't emulate `media`, `touch`, `clientHints`, a mobile `viewport`, network throttling, a CPU slowdown, or an
  *   unavailable position. It turns scripts off (`javaScript`) only when launched with
  *   `Firefox.LaunchOptions.allowSystemAccess`, through its own per-tab switch.
  * - WebKit can emulate only `extraHTTPHeaders`, `media`, `javaScript: "enabled"`, and a `viewport`, which sizes the
@@ -311,6 +375,16 @@ export interface Emulation {
   readonly extraHTTPHeaders?: Readonly<Record<string, string>> | undefined
   readonly viewport?: Viewport | undefined
   readonly userAgent?: string | undefined
+  /**
+   * The client hints that describe `userAgent`, which must be set with them; Chromium only
+   * (`emulation.clientHints`). Unset, Chromium sends no `Sec-CH-UA` headers for an emulated `userAgent`, and
+   * `navigator.userAgentData` reports no brands, an empty platform, and `mobile: false`. Nothing is derived from the
+   * user-agent string. A service or shared worker reports the hints in its own `navigator.userAgentData`, but its
+   * requests carry no `Sec-CH-UA` headers, as on Chromium without emulation.
+   *
+   * @default undefined
+   */
+  readonly clientHints?: ClientHints | undefined
   readonly locale?: Locale | string | undefined
   readonly timezone?: TimeZoneId | string | undefined
   /**

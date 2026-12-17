@@ -35,8 +35,10 @@ and stock WebKit, and every member the API declares is built. One declared befor
     On Apple Silicon macOS, `pnpm test:integration:macos --no-file-parallelism` downloads the separately pinned
     Chrome for Testing and Firefox builds in `test/integration/browsers.macos.json`, verifies their SHA-256 hashes,
     and runs their adapter and slice suites with exact version checks. Install Homebrew `openssl@3` first.
+    `STRIDER_INTEGRATION_JOB=firefox` runs Firefox's files alone, and `chromium` all the others
+    (`vitest.integration.macos.config.ts`); unset or empty, both browsers' run.
     WebKitGTK, Xvfb, Linux host settings and the other integration suites remain Linux-only. macOS traffic
-    recording is refused; its fonts and display come from the host, not Nix. Its first CI run is pending.
+    recording is refused; its fonts and display come from the host, not Nix.
     `scripts/integration-macos.md` describes the entry point and its CI job.
     `test/integration/adapter/` is the adapter conformance suite, written once and run against each backend, with
     the engine's tests; `test/integration/slice/` runs the public API through each backend's layer. WebKit's are
@@ -65,6 +67,8 @@ and stock WebKit, and every member the API declares is built. One declared befor
 - `packages/tools/docs`: the JSDoc checker (vendored from Effect; don't edit it), the example check, which checks
   the guides' TypeScript too, `INDEX.md` and the API reference dataset, with what TypeScript reads in every example
   and guide block (`code.json`).
+- `packages/tools/oxc`: Effect's Oxlint configuration and custom `effect/*` rules (vendored from Effect; don't edit
+  them in place; project-specific adjustments go in `.oxlintrc.json`).
 - `packages/tools/utils`: barrel codegen; `readme`, which writes `packages/browser/README.md` from the root's, so never
   edit that one; `clean`, which `pnpm build` runs first, so no earlier build's output is
   published; and `pack-check`, which checks what the published packages would be: each one packed, installed in a
@@ -85,8 +89,11 @@ and stock WebKit, and every member the API declares is built. One declared befor
   with the pinned Chromium's version in its user agents, so a Chromium roll reruns it. Each `source/` keeps its license beside it; a new source
   whose output is published adds its notice to `packages/browser/THIRD_PARTY_NOTICES.md`, and a roll updates it.
 - `.github/workflows/`: CI. `checks.yml` runs `pnpm all`, `pnpm build` and `pnpm pack-check` on every pull
-  request and every push to `main`, in the Nix environment's default shell; `integration.yml` runs the integration tests every night, and on demand for any branch, one run per branch at a time: a Linux job per browser and one for the other files, and one on macOS (optional on demand), keeping the log of a failed run, and on demand also measures what the branch's new and changed cases cost (`scripts/integration-cost.ts`); `docs.yml` deploys the site once a release publishes, from the commit it released, and on demand the latest release, a release tag or a `docs/*` branch (a docs hotfix: branch from the release tag, fix the guide there and on `main`, and the maintainer dispatches `docs.yml` with that branch as `ref`); `release.yml`, run by hand, publishes to npm
+  request and every push to `main`, in the Nix environment's default shell; `integration.yml` runs the integration tests every night, and on demand for any branch, one run per branch at a time: a Linux job per browser and one for the other files, and macOS (optional on demand), which `STRIDER_INTEGRATION_JOB` splits into a Chromium and a Firefox job, keeping the log of a failed run, and on demand also measures what the branch's new and changed cases cost (`scripts/integration-cost.ts`); `docs.yml` deploys the site once a release publishes, from the commit it released, and on demand the latest release, a release tag or a `docs/*` branch (a docs hotfix: branch from the release tag, fix the guide there and on `main`, and the maintainer dispatches `docs.yml` with that branch as `ref`); `release.yml`, run by hand, publishes to npm
   the versions on `main` that npm doesn't have yet; `delete-merged-branches.yml` deletes a branch three days after its pull request merges.
+  `compat.yml` is only a stub that lets GitHub dispatch the compat harness, an experimental, non-gating port of
+  upstream suites that lives on the `compat-upstream-ports` branch and never runs on a schedule: dispatch it with
+  `gh workflow run compat.yml --ref compat-upstream-ports`; dispatched on any other ref, it fails at once.
 - `website/`: the documentation site, built as effect.website is: Astro, MDX, Expressive Code, remark and Tailwind, in
   the design `website/README.md` describes. Guides are MDX in `website/src/content/docs/`, and their TypeScript is
   type-checked as the JSDoc examples are. The API reference is rendered from the dataset `pnpm api-reference` writes,
@@ -127,8 +134,8 @@ Linux commands are serial: `pnpm test:integration` excludes the twelve large loc
 `pnpm test:integration:heavy` opts into all twelve (32/256/600 MiB on four backends), and
 `pnpm test:integration:full` runs the complete suite in one invocation. Nightly and dispatched Linux CI use the
 full command for each of the four `STRIDER_INTEGRATION_JOB` selections; unset the variable for a local full-suite
-run. Files run serially within each job and in local runs. macOS keeps its full selection. Timing directories identify
-both command group and job (`all` locally), and snapshots record both, so combined artifacts do not overwrite.
+run. Files run serially within each job and in local runs. macOS keeps its full selection,
+whole or split by browser. Timing directories identify both command group and job (`all` locally), and snapshots record both, so combined artifacts do not overwrite.
 The full report also splits measured case time/counts by group, while shared hooks/startup remain in the complete
 run totals. Moving cases out of the default command does not reduce the full nightly cost.
 
@@ -154,7 +161,7 @@ snapshots separately. It labels missing, partial, failed or mismatched evidence 
 
 A dispatched run (not the nightly) also measures what the branch adds, with `scripts/integration-cost.ts` (input
 `cost`, on by default): it lists the cases with `vitest list` at the head and at the merge base with the open pull
-request's base (or the `cost_base` input), and runs, `cost_runs` times (5 by default) in each Linux job that has any,
+request's base (or the `cost_base` input), and runs, `cost_runs` times (a positive integer, 5 by default) in each Linux job that has any,
 the new files whole and the new and changed cases by their exact full names, a file at a time, reading the timing
 reporter's snapshots. A case is changed when the diff touches its `it`/`test` call (curried ones such as `it.skipIf(…)(…)`
 and `it.each(…)(…)` included), found in the file's TypeScript syntax tree, in its file or in a module the file imports
@@ -171,10 +178,10 @@ scheduled nightly. The totals give what each job adds as minimum / median / maxi
 measured time less its nightly time; removed cases count their nightly time against it), the last scheduled nightly's
 elapsed time for the job and its aggregate file execution, and those plus the addition against 1200 s and 3300 s.
 "Partial" marks a sum that leaves out a case that wasn't measured or whose nightly time is unknown; such a sum, a
-total where fewer than the expected runs passed or were recorded, and a job whose nightly evidence is incomplete,
-get "no conclusion" instead of a comparison with the goal, and so does every total when a job's cases couldn't be
-listed or a touched case couldn't be selected. The list at the end says what couldn't be measured, recorded fewer
-runs than expected, or couldn't be read. A case run alone can carry setup a full run spreads over others, so read a
+total where the requested run count is invalid or fewer than the expected runs passed or were recorded, and a job whose
+nightly evidence is incomplete, get "no conclusion" instead of a comparison with the goal, and so does every total when
+a job's cases couldn't be listed or a touched case couldn't be selected. The list at the end says what couldn't be
+measured, recorded fewer runs than expected, had an invalid requested run count, or couldn't be read. A case run alone can carry setup a full run spreads over others, so read a
 small case's time as an upper bound. It never fails the run. It costs a planning job of about two minutes, and per
 measured job an install, then `cost_runs` times one Vitest start and browser startup for the new files together and
 one for each file with new or changed cases, plus the cases' time.
