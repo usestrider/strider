@@ -83,7 +83,9 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             const { origin } = yield* site
             const page = yield* Browser.newPage()
             yield* page.observeWebSockets({ implementation: "script" })
-            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`, {
+              waitUntil: "load"
+            })
             const count = yield* reports
             const connections = yield* NetworkConnection.stream(page, { kind: "webSocket" })
             yield* page.evaluateInMainWorld(() => (window as any).connect())
@@ -217,7 +219,9 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             const { origin } = yield* site
             const page = yield* Browser.newPage()
             const registration = yield* page.observeWebSockets({ implementation: "script" })
-            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`, {
+              waitUntil: "load"
+            })
             const opened = yield* NetworkConnection.next(page, { observedBy: "script" })
             yield* page.evaluateInMainWorld(() => (window as any).connect())
             const connection = yield* opened
@@ -238,7 +242,9 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             const { origin } = yield* site
             const page = yield* Browser.newPage()
             yield* page.observeWebSockets({ implementation: "script" })
-            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`, {
+              waitUntil: "load"
+            })
             const native = yield* supports("networkConnections")
             const fromScript = yield* NetworkConnection.stream(page, { kind: "webSocket", observedBy: "script" })
             const fromBrowser = native
@@ -274,7 +280,9 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             }
             const script = yield* Har.record(page, { content: "embed", webSocketFrames: { implementation: "script" } })
             const browser = native ? yield* Har.record(page, { content: "embed", webSocketFrames: true }) : undefined
-            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`, {
+              waitUntil: "load"
+            })
             yield* exchange(page)
             const out = directory()
             const read = Effect.fnUntraced(function*(recording: Har.Recording, fileName: string) {
@@ -300,7 +308,9 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
               content: "embed",
               webSocketFrames: { implementation: "script", timing: "bestEffort" }
             })
-            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`, {
+              waitUntil: "load"
+            })
             yield* exchange(page)
             const file = path.join(directory(), "context.har")
             yield* recording.exportHar(file)
@@ -321,7 +331,9 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             const native = yield* supports("webSocketFrames")
             yield* page.observeWebSockets({ implementation: "script" })
             const trace = yield* Trace.record(page, { network: true })
-            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`, {
+              waitUntil: "load"
+            })
             yield* exchange(page)
             const file = path.join(directory(), "trace.zip")
             yield* trace.exportTrace(file)
@@ -347,7 +359,9 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
           const { origin } = yield* site
           const page = yield* Browser.newPage()
           yield* page.observeWebSockets({ implementation: "script" })
-          yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws-refused", "ping"))}`)
+          yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws-refused", "ping"))}`, {
+            waitUntil: "load"
+          })
           const count = yield* reports
           const connections = yield* NetworkConnection.stream(page, { kind: "webSocket" })
           yield* page.evaluateInMainWorld(() => (window as any).connect())
@@ -367,7 +381,9 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
           const { origin } = yield* site
           const page = yield* Browser.newPage()
           yield* page.observeWebSockets({ implementation: "script" })
-          yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws-sink", "ping"))}`)
+          yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws-sink", "ping"))}`, {
+            waitUntil: "load"
+          })
           // Only the script's report omits it; the browser's carries it whole
           const opened = yield* NetworkConnection.next(page, { kind: "webSocket" }, (connection) =>
             Effect.succeed(connection.observedBy === "script"))
@@ -390,7 +406,9 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             const { origin } = yield* site
             const page = yield* Browser.newPage()
             yield* page.context.observeWebSockets({ implementation: "script", timing: "bestEffort" })
-            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`, {
+              waitUntil: "load"
+            })
             const count = yield* reports
             const connections = yield* NetworkConnection.stream(page, { kind: "webSocket" })
             yield* page.evaluateInMainWorld(() => (window as any).connect())
@@ -410,7 +428,9 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
           Effect.gen(function*() {
             const { origin } = yield* site
             const page = yield* Browser.newPage()
-            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`, {
+              waitUntil: "load"
+            })
             if (!(yield* supports("networkConnections"))) {
               const error = yield* Effect.flip(NetworkConnection.stream(page, { kind: "webSocket" }))
               assert.strictEqual(error.reason._tag, "Unsupported")

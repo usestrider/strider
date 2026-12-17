@@ -12,18 +12,20 @@ import {
   BrowserWorker,
   ConsoleMessage,
   Deadline,
-  Declaration,
+  type Declaration,
   Download,
   Expect,
   FileChooser,
   FileInput,
   Frame,
+  Har,
   NetworkConnection,
   NetworkRequest,
   NetworkResponse,
   Page,
   PageLifecycle,
   PageNavigation,
+  Popup,
   Reason,
   Route,
   Subscription,
@@ -37,7 +39,9 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage"
+import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
@@ -50,7 +54,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import * as Handles from "../../../src/internal/handles.ts"
 import { site } from "../adapter/harness.ts"
-import { fullySupports, requestCausesInPart, status, supports } from "./capabilities.ts"
+import { fullySupports, preflightReported, requestCausesInPart, status, supports } from "./capabilities.ts"
 import { navigationFailure } from "./navigationFailure.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -102,6 +106,40 @@ const refusal = (exit: Exit.Exit<unknown, unknown>) => {
   assert(Page.isPageError(error), String(error))
   return error.reason
 }
+
+/**
+ * A site of its own that answers a CORS preflight for any origin, header and method, and `/data` with `{}` for any
+ * origin: its origin, a port apart from the fixture's, so a fetch with a custom header is preflighted, and the
+ * methods it was sent, in order.
+ */
+const corsSite = Effect.acquireRelease(
+  Effect.callback<{ server: http.Server; origin: string; methods: Array<string> }>((resume) => {
+    const methods: Array<string> = []
+    const server = http.createServer((request, response) => {
+      methods.push(request.method ?? "GET")
+      const allow = { "access-control-allow-origin": "*" }
+      if (request.method === "OPTIONS") {
+        response.writeHead(204, {
+          ...allow,
+          "access-control-allow-headers": "*",
+          "access-control-allow-methods": "*"
+        })
+        return response.end()
+      }
+      response.writeHead(200, { ...allow, "content-type": "application/json" })
+      response.end("{}")
+    })
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as net.AddressInfo
+      resume(Effect.succeed({ server, origin: `http://127.0.0.1:${port}`, methods }))
+    })
+  }),
+  ({ server }) =>
+    Effect.callback<void>((resume) => {
+      server.closeAllConnections()
+      server.close(() => resume(Effect.void))
+    })
+)
 
 /**
  * A site of its own whose `/file` is a download: the whole body at once (`hold: false`), or its headers and a first
@@ -180,6 +218,21 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      it.effect("saves a download into directories that don't exist yet", () =>
+        Effect.gen(function*() {
+          if (yield* refused("downloads", (page) => Download.next(page))) return
+          const { url } = yield* fixture(() => `<a href="/download" download>Export</a>`)
+          const saved = path.join(temporary(), "these", "are", "new", "export.csv")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const download = yield* Download.next(page)
+            yield* page.getByText("Export").click()
+            yield* (yield* download).saveAs(saved)
+            assert.strictEqual(fs.readFileSync(saved, "utf8"), "hello, download")
+          }))
+        }), timeout)
+
       it.effect("reads a download's bytes, and its file goes with its context", () =>
         Effect.gen(function*() {
           if (yield* refused("downloads", (page) => Download.next(page))) return
@@ -222,6 +275,117 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      // A link without the `download` attribute navigates, and the response's attachment header turns that
+      // navigation into a download: the page, written in place on about:blank, stays as it was, and the same link
+      // downloads again
+      it.effect("downloads twice from a page whose link navigation became a download", () =>
+        Effect.gen(function*() {
+          if (yield* refused("downloads", (page) => Download.next(page))) return
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.setContent(`<a href="${origin}/download">Export</a>`)
+            const first = yield* Download.next(page)
+            yield* page.getByText("Export").click()
+            const download1 = yield* first
+            const second = yield* Download.next(page)
+            yield* page.getByText("Export").click()
+            const download2 = yield* second
+            assert.strictEqual(fs.readFileSync(yield* download1.path, "utf8"), "hello, download")
+            assert.strictEqual(fs.readFileSync(yield* download2.path, "utf8"), "hello, download")
+          }))
+        }), timeout)
+
+      it.effect(
+        "evaluates immediately after a link-click download from a setContent page",
+        () =>
+          Effect.gen(function*() {
+            if (yield* refused("downloads", (page) => Download.next(page))) return
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.setContent(
+                `<a href="${origin}/download">Export</a><script>window.__marker = "alive"</script>`
+              )
+              const pending = yield* Download.next(page)
+              yield* page.getByText("Export").click()
+              const download = yield* pending
+              assert.strictEqual(
+                yield* page.evaluate(() => document.querySelector("a")?.textContent),
+                "Export"
+              )
+              assert.strictEqual(
+                yield* page.evaluateInMainWorld(() => (globalThis as { __marker?: string }).__marker),
+                "alive"
+              )
+              const handle = yield* page.evaluateHandleInMainWorld(() => ({
+                marker: (globalThis as { __marker?: string }).__marker
+              }))
+              assert.strictEqual(yield* handle.evaluate((value) => value.marker), "alive")
+              yield* download.finished
+            }))
+          }),
+        timeout
+      )
+
+      // A page opened to load an attachment downloads it instead: the download is the opener's, where the link was
+      // clicked or the script ran. A popup that loaded a page of its own keeps the downloads it starts.
+      it.effect(
+        "reports a download a target=_blank link starts on the page that opened it",
+        () =>
+          Effect.gen(function*() {
+            if (yield* refused("downloads", (page) => Download.next(page))) return
+            const { url } = yield* fixture((origin) =>
+              `<a href="/download" target="_blank">Export</a><a href="/download" target="_blank" rel="noopener">Export without opener</a>${
+                button("Export by script", "window.open('/download')")
+              }` +
+              `<a href="${fixtureUrl(origin, `<a href="/download">Export here</a>`)}" target="_blank">Open</a>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              yield* page.goto(url)
+              for (const name of ["Export", "Export by script", "Export without opener"]) {
+                const download = yield* Download.next(page)
+                yield* page.getByText(name, { exact: true }).click()
+                const file = yield* download
+                assert.isTrue(file.page === page, name)
+                // Firefox suggests `hello(1).txt` for the second, after the first in the same directory
+                assert.isTrue(file.url.endsWith("/download"), file.url)
+                yield* file.finished
+              }
+              const opened = yield* Popup.next(page)
+              yield* page.getByText("Open", { exact: true }).click()
+              const popup = yield* (yield* opened).control
+              const download = yield* Download.next(popup)
+              yield* popup.getByText("Export here").click()
+              const file = yield* download
+              assert.isTrue(file.page === popup)
+              yield* file.finished
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("keeps a later download on an already open blank popup", () =>
+        Effect.gen(function*() {
+          if (yield* refused("downloads", (page) => Download.next(page))) return
+          const { url } = yield* fixture(() => button("Open blank", "window.open()"))
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            yield* page.goto(url)
+            const opened = yield* Popup.next(page)
+            yield* page.getByText("Open blank").click()
+            const popup = yield* (yield* opened).control
+            assert.strictEqual(yield* popup.url, "about:blank")
+            const download = yield* Download.next(page.context)
+            const navigation = yield* popup.goto(new URL("/download", url).href, { accept: ["download"] })
+            assert.strictEqual(navigation._tag, "BecameDownload")
+            const file = yield* download
+            yield* file.finished
+            assert.isTrue(file.page === popup, "an already open blank popup keeps its download")
+          }))
+        }), timeout)
+
       it.effect("deletes a download's file, and refuses to read it after", () =>
         Effect.gen(function*() {
           if (yield* refused("downloads", (page) => Download.next(page))) return
@@ -247,7 +411,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         }), timeout)
 
       it.effect(
-        "keeps a download in a caller-owned directory after its context closes, until it is deleted",
+        "keeps a download in a caller-owned directory, named from the working directory, after its context closes, until it is deleted",
         () =>
           Effect.gen(function*() {
             if (yield* refused("downloads", (page) => Download.next(page))) return
@@ -257,13 +421,15 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               (directory) => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true }))
             )
             const { file, written } = yield* Effect.scoped(Effect.gen(function*() {
-              const page = yield* Browser.newPage({ downloads: { directory } })
+              // Relative to the program's working directory, not the browser's
+              const page = yield* Browser.newPage({ downloads: { directory: path.relative(process.cwd(), directory) } })
               yield* page.goto(url)
               const download = yield* Download.next(page)
               yield* page.getByText("Export").click()
               const file = yield* download
               return { file, written: yield* file.path }
             }))
+            assert.strictEqual(path.dirname(written), directory)
             assert.isTrue(fs.existsSync(written))
             assert.strictEqual(yield* file.path, written)
             yield* file.delete
@@ -417,6 +583,35 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      it.effect(
+        "reports no file chooser for a picker no input element backs, and the page's picker is rejected",
+        () =>
+          Effect.gen(function*() {
+            // showOpenFilePicker is Chromium's alone of the three
+            if (name !== "Chromium") return
+            const { url } = yield* fixture(() =>
+              `${
+                button(
+                  "Pick",
+                  "const out = document.getElementById('out'); out.textContent = 'pending'; showOpenFilePicker().then(() => { out.textContent = 'settled: resolved' }, (error) => { out.textContent = 'settled: rejected ' + error.name + ': ' + error.message })"
+                )
+              }<p id="out">nothing yet</p>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+              const choosers = yield* FileChooser.next(page).pipe(Deadline.within("1 second"))
+              yield* page.getByRole("button", { name: "Pick" }).click()
+              const error = yield* Effect.flip(choosers)
+              assert(Deadline.isTimeout(error), String(error))
+              // Chromium rejects the picker itself while it intercepts choosers
+              yield* page.getByText("settled: rejected AbortError").pipe(Expect.toBeVisible)
+            }))
+          }),
+        timeout
+      )
+
       // ── PageNavigation and PageLifecycle on a context ──
 
       it.effect(
@@ -523,6 +718,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               const page = yield* SharedContext.newPage
               yield* page.goto(url)
               const logged = yield* ConsoleMessage.next(page, { text: "evaluated" })
+              // oxlint-disable-next-line eslint/no-eval -- tests console stack trace from in-page eval
               yield* page.evaluateInMainWorld(() => globalThis.eval("console.log('evaluated')"))
               const message = yield* logged
               const top = message.stackTrace[0]
@@ -541,7 +737,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           const child = fixtureUrl(origin, `<script>console.log("from the frame")</script>`)
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             const logged = yield* ConsoleMessage.next(page, { text: "from the frame" })
             yield* page.evaluateInMainWorld((src: string) =>
               new Promise<void>((resolve) => {
@@ -852,6 +1048,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               const collected = yield* messages.pipe(Stream.take(2), Stream.runCollect, Effect.forkScoped)
               const thrown = yield* UncaughtException.next(page, { message: "clearing before" })
               yield* page.evaluateInMainWorld(() =>
+                // oxlint-disable-next-line eslint/no-eval -- evaluates page-side console and exception trigger
                 globalThis.eval(
                   `console.log("clearing before"); setTimeout(() => { throw new Error("clearing before") })`
                 )
@@ -868,6 +1065,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               assert.strictEqual(kept.entries.length, 1)
               const keptErrors = yield* UncaughtException.history(page.context, { message: "clearing before" })
               assert.strictEqual(keptErrors.entries.length, 1)
+              // oxlint-disable-next-line eslint/no-eval -- evaluates page-side console log after clearing
               yield* page.evaluateInMainWorld(() => globalThis.eval(`console.log("clearing after")`))
               const after = yield* ConsoleMessage.history(page)
               assert.deepStrictEqual(after.entries.map((message) => message.text), ["clearing after"])
@@ -923,6 +1121,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             yield* page.goto(url)
             yield* logged
             yield* page.evaluateInMainWorld(() =>
+              // oxlint-disable-next-line eslint/no-eval -- evaluates page-side navigation and console log
               globalThis.eval(
                 `history.pushState(null, "", "#moved"); location.hash = "again"; console.log("same after")`
               )
@@ -1007,6 +1206,50 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             assert.strictEqual(yield* page.url, href)
           }))
         }), timeout)
+
+      it.effect(
+        "reports a route-fulfilled redirect's target as the URL after goto, back and forward",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // WebKit doesn't follow a redirect a route fulfills (QUIRKS.md, Q90)
+            if (!(yield* fullySupports("interception.redirects"))) return
+            const { url: other } = yield* fixture(() => "<title>other</title>")
+            const requested = "https://theverge.com/"
+            const target = "https://www.theverge.com/"
+            const page = yield* Browser.newPage()
+            yield* page.route(requested, () =>
+              Route.fulfill(HttpServerResponse.empty({ status: 301, headers: { location: target } })))
+            yield* page.route(target, () =>
+              Route.fulfill(
+                HttpServerResponse.text(`<title>target</title><link rel="icon" href="data:,">`, {
+                  contentType: "text/html"
+                })
+              ))
+            const check = Effect.fnUntraced(function*(step: string) {
+              assert.deepStrictEqual(
+                {
+                  step,
+                  url: yield* page.url,
+                  href: yield* page.evaluateInMainWorld(() =>
+                    location.href
+                  )
+                },
+                { step, url: target, href: target }
+              )
+            })
+            yield* page.goto(other, { waitUntil: "load" })
+            yield* page.goto(requested, { waitUntil: "load" })
+            yield* check("goto")
+            if (!(yield* supports("navigation.traverse"))) return
+            yield* page.back({ waitUntil: "load" })
+            yield* page.forward({ waitUntil: "load" })
+            yield* check("forward")
+            yield* page.goto(other, { waitUntil: "load" })
+            yield* page.back({ waitUntil: "load" })
+            yield* check("back")
+          })),
+        timeout
+      )
 
       for (const direction of ["back", "forward"] as const) {
         it.effect(`traverses ${direction} through a pushState entry`, () =>
@@ -1325,6 +1568,67 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      it.effect(
+        "fails a wait for a frame's navigation when the frame is removed before it commits",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(served.origin, `<iframe id="inner" src="/child"></iframe>`), {
+              waitUntil: "load"
+            })
+            const child = (yield* page.frames).children[0]!
+            assert.isDefined(child)
+            yield* Effect.asVoid(served.hold("/stalled-frame"))
+            // The wait takes the deadline in force when it subscribes
+            const wait = yield* PageNavigation.next(
+              page,
+              { frames: "all" },
+              (navigation) => Effect.succeed(navigation.frame === child.id)
+            ).pipe(Deadline.within("5 seconds"))
+            yield* page.evaluateInMainWorld(() => {
+              ;(document.getElementById("inner") as HTMLIFrameElement).src = "/stalled-frame"
+            })
+            yield* served.requested("/stalled-frame")
+            yield* page.evaluateInMainWorld(() => document.getElementById("inner")!.remove())
+            const error = yield* Effect.flip(wait)
+            assert(Target.isTargetGone(error), String(error))
+            assert.strictEqual(error.reason._tag, "FrameDetached")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fails a wait for a frame's load when the frame is removed after its navigation commits",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(served.origin, `<iframe id="inner" src="/child"></iframe>`), {
+              waitUntil: "load"
+            })
+            const child = (yield* page.frames).children[0]!
+            assert.isDefined(child)
+            const target = fixtureUrl(served.origin, `<img src="/pending-image"><p>Loading</p>`)
+            // The wait takes the deadline in force when it subscribes
+            const wait = yield* PageNavigation.next(
+              page,
+              { frames: "all", waitUntil: "load" },
+              (navigation) => Effect.succeed(navigation.frame === child.id)
+            ).pipe(Deadline.within("5 seconds"))
+            yield* page.evaluateInMainWorld((target) => {
+              ;(document.getElementById("inner") as HTMLIFrameElement).src = target
+            }, target)
+            // The document asks for its image once it has committed, and never gets it, so the frame never loads
+            yield* served.requested("/pending-image")
+            yield* page.evaluateInMainWorld(() => document.getElementById("inner")!.remove())
+            const error = yield* Effect.flip(wait)
+            assert(Target.isTargetGone(error), String(error))
+            assert.strictEqual(error.reason._tag, "FrameDetached")
+          })),
+        timeout
+      )
+
       // ── NetworkRequest, NetworkResponse ──
 
       it.effect("runs call site 8: streams a page's fetches, its frames' included", () =>
@@ -1351,6 +1655,85 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             assert.strictEqual((yield* one).hop, first!.hop)
             const replay = NetworkRequest.toHttpClientRequest(first!)
             assert.deepStrictEqual([replay.method, replay.url], ["GET", `${origin}/json`])
+          }))
+        }), timeout)
+
+      it.effect(
+        "reports a navigation's request and response without the fragment, which is never sent",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const sent = `${origin}/empty.html`
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const routed = yield* Deferred.make<string>()
+              yield* page.route(
+                `${sent}*`,
+                ({ request }) => Deferred.succeed(routed, request.url).pipe(Effect.andThen(Route.continue))
+              )
+              const exact = yield* Deferred.make<void>()
+              yield* page.route(sent, () => Deferred.succeed(exact, undefined).pipe(Effect.andThen(Route.fallthrough)))
+              const request = yield* NetworkRequest.next(page, { url: `${sent}*` })
+              const response = yield* NetworkResponse.next(page, { url: `${sent}*` })
+              yield* page.goto(`${sent}#hash`)
+              assert.deepStrictEqual({
+                page: yield* page.url,
+                request: (yield* request).url,
+                response: (yield* response).url,
+                routed: yield* Deferred.await(routed),
+                exactRouteMatched: yield* Deferred.isDone(exact)
+              }, { page: `${sent}#hash`, request: sent, response: sent, routed: sent, exactRouteMatched: true })
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("matches fragment-free request filters and HAR entries", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const sent = `${origin}/empty.html`
+            const directory = yield* Effect.acquireRelease(
+              Effect.sync(temporary),
+              (directory) => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true }))
+            )
+            const har = yield* Har.record(page, { url: sent, content: "omit", inFlightAtStop: "wait" })
+            const request = yield* NetworkRequest.next(page, { url: sent })
+            const response = yield* NetworkResponse.next(page, { url: sent })
+            yield* page.goto(`${sent}#hash`, { waitUntil: "load" })
+            assert.strictEqual((yield* request).url, sent)
+            assert.strictEqual((yield* response).url, sent)
+            const output = path.join(directory, "network.har")
+            yield* har.exportHar(output)
+            const recorded = JSON.parse(fs.readFileSync(output, "utf8"))
+            assert.deepStrictEqual(
+              recorded.log.entries.map((entry: { request: { url: string } }) => entry.request.url),
+              [sent]
+            )
+          }))
+        }), timeout)
+
+      it.effect("omits a rewritten fragment from the request seen by later routes", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const sent = `${origin}/empty.html?changed`
+            const seen: Array<string> = []
+            let exact = false
+            yield* page.route(`${origin}/empty.html*`, ({ request }) => {
+              seen.push(request.url)
+              return Route.continue
+            })
+            yield* page.route(sent, () => {
+              exact = true
+              return Route.fallthrough
+            })
+            yield* page.route(`${origin}/empty.html?original`, () =>
+              Route.fallthroughWith(HttpClientRequest.setUrl(`${sent}#new`)))
+            yield* page.goto(`${origin}/empty.html?original`)
+            assert.deepStrictEqual({ seen, exact }, { seen: [sent], exact: true })
           }))
         }), timeout)
 
@@ -1417,6 +1800,58 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                 line: 5
               })
               assert.strictEqual(caller.stackTrace.at(-1)?.line, 7, "called from the script's top level")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "reports a cross-origin fetch's CORS preflight to the page whose fetch it precedes",
+        () =>
+          Effect.gen(function*() {
+            const { methods: sent, origin: api } = yield* corsSite
+            const { url } = yield* fixture(() => "<p>preflight</p>")
+            const reported = yield* status("requests.cause")
+            const partial = reported === "partial" ? requestCausesInPart[name] : undefined
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const answered = yield* NetworkResponse.next(page, { method: "GET", url: `${api}/data` })
+              // Chromium reports CORS preflights on an independent pipe, so their request and response events can
+              // arrive after the fetch they precede is answered; await the preflight response before reading history.
+              const preflightAnswered = preflightReported[name]
+                ? yield* NetworkResponse.next(page, { method: "OPTIONS", url: `${api}/data` })
+                : undefined
+              const fetched = yield* page.evaluateInMainWorld(
+                (target: string) => fetch(target, { headers: { "x-probe": "1" } }).then((response) => response.text()),
+                `${api}/data`
+              )
+              assert.strictEqual(fetched, "{}", "the preflight passed and the fetch was answered")
+              assert.deepStrictEqual(sent, ["OPTIONS", "GET"], "the browser sent a preflight")
+              const response = yield* answered
+              const awaitedPreflight = preflightAnswered === undefined ? undefined : yield* preflightAnswered
+              const requests = (yield* NetworkRequest.history(page, { url: `${api}/data` })).entries
+              const responses = (yield* NetworkResponse.history(page, { url: `${api}/data` })).entries
+              const methods = requests.map((request) => request.method)
+              assert.include(methods, "GET", "the fetch is in the page's requests")
+              assert.include(responses.map((entry) => entry.hop), response.hop)
+              if (!preflightReported[name]) {
+                assert.deepStrictEqual(methods, ["GET"], `${name} reports no preflight, only the fetch`)
+                assert.lengthOf(responses, 1, "and only the fetch's response")
+                return
+              }
+              const preflight = requests.find((request) => request.method === "OPTIONS")
+              assert.isDefined(preflight, `the preflight is in the page's requests: ${JSON.stringify(methods)}`)
+              assert(preflight.initiator._tag === "Document", `the page made it, not ${preflight.initiator._tag}`)
+              assert.strictEqual(preflight.initiator.navigable, page.id, "the page's frame")
+              assert.deepStrictEqual(
+                preflight.cause,
+                Option.some<NetworkRequest.Cause>(partial === "other" ? { _tag: "Other" } : { _tag: "Preflight" })
+              )
+              const preflightResponse = responses.find((entry) => entry.hop === preflight.hop)
+              assert.isDefined(preflightResponse, "its response is in the page's responses")
+              assert.strictEqual(preflightResponse.status, 204)
+              assert.deepStrictEqual(awaitedPreflight, preflightResponse)
             }))
           }),
         timeout
@@ -1762,6 +2197,232 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }),
         timeout
       )
+
+      it.effect(
+        "hands out a worker that a page's worker starts, and evaluates and hears it",
+        () =>
+          Effect.gen(function*() {
+            const { origin, url } = yield* fixture(() =>
+              button("Start", "window.worker = new Worker('/nesting-worker.js')")
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              const outerStarted = yield* BrowserWorker.next(page, { url: `${origin}/nesting-worker.js` })
+              const nestedStarted = yield* BrowserWorker.next(page, { url: `${origin}/worker.js` })
+              const logged = yield* ConsoleMessage.next(page.context, { text: "from the worker" })
+              yield* page.getByText("Start").click()
+              const outer = yield* outerStarted
+              const nested = yield* nestedStarted
+              assert.deepStrictEqual([nested.kind, nested.url], ["dedicated", `${origin}/worker.js`])
+              const listed = yield* page.workers
+              assert.isTrue(listed.includes(outer), "the page's own worker")
+              assert.isTrue(listed.includes(nested), "the worker its worker started")
+              const message = yield* logged
+              // Firefox attributes a dedicated worker's console to its page (its `console` capability)
+              assert.strictEqual(message.origin._tag, name === "Firefox" ? "Page" : "Worker")
+              if (yield* supports("workers.evaluate")) {
+                assert.strictEqual(yield* nested.evaluate(() => self.location.pathname), "/worker.js")
+              }
+            }))
+          }),
+        timeout
+      )
+
+      for (const [where, target] of [["another site", "crossSite"], ["the same origin", "origin"]] as const) {
+        it.effect(
+          `sees a page's dedicated worker end by the time goto to ${where} returns`,
+          () =>
+            Effect.gen(function*() {
+              const served = yield* site
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                const started = yield* BrowserWorker.next(page)
+                yield* page.goto(fixtureUrl(served.origin, "<script>window.worker = new Worker('/worker.js')</script>"))
+                const worker = yield* started
+                const ended = yield* Deferred.make<Target.CloseReason>()
+                yield* Effect.forkScoped(Effect.flatMap(worker.closed, (reason) => Deferred.succeed(ended, reason)))
+                yield* page.goto(fixtureUrl(served[target], "<p>next</p>"))
+                yield* Effect.yieldNow
+                const now = { listed: (yield* page.workers).length, closed: yield* Deferred.isDone(ended) }
+                yield* Effect.sleep("1 second")
+                const later = { listed: (yield* page.workers).length, closed: yield* Deferred.isDone(ended) }
+                assert.deepStrictEqual(now, { listed: 0, closed: true }, `a second later: ${JSON.stringify(later)}`)
+                if (yield* supports("workers.evaluate")) {
+                  const gone = yield* Effect.flip(worker.evaluate(() => 42))
+                  assert.strictEqual(gone._tag, "TargetGone", String(gone))
+                }
+              }))
+            }),
+          timeout
+        )
+      }
+
+      it.effect(
+        "ends a cross-site frame's dedicated worker when the frame is removed",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const started = yield* BrowserWorker.next(page)
+              const ran = yield* ConsoleMessage.next(page.context, { text: "from the worker" })
+              const inner = fixtureUrl(served.crossSite, "<script>window.worker = new Worker('/worker.js')</script>")
+              yield* page.goto(fixtureUrl(served.origin, `<iframe id="inner" src="${inner}"></iframe>`))
+              const worker = yield* started
+              yield* ran
+              yield* page.evaluateInMainWorld(() => document.getElementById("inner")!.remove())
+              const reason = yield* worker.closed.pipe(Effect.timeoutOption("3 seconds"))
+              assert.deepStrictEqual(
+                { listed: (yield* page.workers).length, closed: Option.isSome(reason) },
+                { listed: 0, closed: true }
+              )
+            }))
+          }),
+        timeout
+      )
+
+      if (name === "Firefox") {
+        it.effect("does not return a handle bound to a retired realm after a download", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.setContent("<p>written in place</p>")
+            const ready = yield* ConsoleMessage.next(page, { text: "waiting for download" })
+            const pending = yield* Effect.forkScoped(
+              page.evaluateHandleInMainWorld(() =>
+                new Promise<number>((resolve) => {
+                  window.addEventListener("finish", () => resolve(42), { once: true })
+                  console.log("waiting for download")
+                })
+              ).pipe(Effect.result)
+            )
+            yield* ready
+            yield* page.goto(`${origin}/download`, { accept: ["download"], waitUntil: "commit" })
+            yield* page.evaluateInMainWorld(() => window.dispatchEvent(new Event("finish")))
+            const result = yield* Fiber.join(pending)
+            if (result._tag === "Failure") {
+              assert.strictEqual(result.failure._tag, "TargetGone")
+            } else {
+              const read = yield* result.success.evaluate((value) => value).pipe(Effect.result)
+              assert.strictEqual(read._tag, "Success", "the returned handle must still be usable")
+              if (read._tag === "Success") assert.strictEqual(read.success, 42)
+            }
+          }), timeout)
+
+        it.effect(
+          "reports a pre-download exception once when later console traffic fills the replay history",
+          () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const page = yield* SharedContext.newPage
+              yield* page.setContent("<p>written in place</p>")
+              const thrown = yield* UncaughtException.next(page, { message: "before console burst" })
+              yield* page.evaluateInMainWorld(() => {
+                setTimeout(() => {
+                  throw new Error("before console burst")
+                })
+              })
+              yield* thrown
+              // Firefox still replays the exception after this many distinct console entries.
+              yield* page.evaluateInMainWorld(() => {
+                for (let i = 0; i < 2048; i++) console.log(i)
+              })
+              const history = UncaughtException.history(page, { message: "before console burst" })
+              assert.strictEqual((yield* history).entries.length, 1)
+              const download = yield* page.goto(`${origin}/download`, { accept: ["download"], waitUntil: "commit" })
+              assert.strictEqual(download._tag, "BecameDownload")
+              yield* page.evaluateInMainWorld(() => document.title)
+              assert.strictEqual((yield* history).entries.length, 1)
+            }),
+          timeout
+        )
+      }
+
+      // On Firefox, the download gives a page still in its initial about:blank a new realm for the same window
+      it.effect("keeps a page's dedicated worker when goto becomes a download", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.setContent("<p>written in place</p>")
+            const started = yield* BrowserWorker.next(page)
+            yield* page.evaluateInMainWorld(() => {
+              const source = new Blob(["onmessage = (event) => postMessage(event.data + 1)"])
+              Object.assign(window, { worker: new Worker(URL.createObjectURL(source)) })
+            })
+            const worker = yield* started
+            const ask = (slot: "worker" | "second", value: number) =>
+              page.evaluateInMainWorld(({ slot, value }) =>
+                new Promise<number>((resolve) => {
+                  const target = (window as unknown as Record<string, Worker>)[slot]!
+                  target.onmessage = (event) => resolve(event.data)
+                  target.postMessage(value)
+                }), { slot, value })
+            assert.strictEqual(yield* ask("worker", 1), 2)
+            const logged = yield* ConsoleMessage.next(page, { text: "before download" })
+            const thrown = yield* UncaughtException.next(page, { message: "before download" })
+            yield* page.evaluateInMainWorld(() => {
+              console.log("before download")
+              setTimeout(() => {
+                throw new Error("before download")
+              })
+            })
+            yield* logged
+            yield* thrown
+            const navigation = yield* page.goto(`${origin}/download`, { accept: ["download"] })
+            assert.strictEqual(navigation._tag, "BecameDownload")
+            assert.strictEqual(yield* ask("worker", 2), 3)
+            const history = yield* ConsoleMessage.history(page, { text: "before download" })
+            const errors = yield* UncaughtException.history(page, { message: "before download" })
+            assert.deepStrictEqual({ messages: history.entries.length, exceptions: errors.entries.length }, {
+              messages: 1,
+              exceptions: 1
+            })
+            assert.deepStrictEqual(yield* page.workers, [worker])
+            const startedSecond = yield* BrowserWorker.next(page)
+            yield* page.evaluateInMainWorld(() => {
+              const source = new Blob(["onmessage = (event) => postMessage(event.data + 10)"])
+              Object.assign(window, { second: new Worker(URL.createObjectURL(source)) })
+            })
+            const second = yield* startedSecond
+            assert.strictEqual(yield* ask("worker", 3), 4)
+            assert.strictEqual(yield* ask("second", 3), 13)
+            const listed = yield* page.workers
+            assert.strictEqual(listed.length, 2)
+            assert.isTrue(listed.includes(worker), "the worker started before the download")
+            assert.isTrue(listed.includes(second), "the worker started after the download")
+            yield* page.goto(fixtureUrl(origin, "<p>next</p>"))
+            assert.isEmpty(yield* page.workers)
+            yield* worker.closed
+            yield* second.closed
+          }))
+        }), timeout)
+
+      it.effect("keeps the new document's worker through same-document navigation", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const url = fixtureUrl(served.origin, "<script>window.worker = new Worker('/worker.js')</script>")
+            const started = yield* BrowserWorker.next(page)
+            yield* page.goto(url)
+            const old = yield* started
+            const replaced = yield* BrowserWorker.next(page)
+            yield* page.goto(url)
+            const current = yield* replaced
+            assert.deepStrictEqual(yield* page.workers, [current])
+            yield* page.evaluateInMainWorld(() => {
+              history.pushState(null, "", "#pushed")
+              location.hash = "same-document"
+            })
+            assert.deepStrictEqual(yield* page.workers, [current])
+            if (yield* supports("workers.evaluate")) {
+              assert.strictEqual(yield* current.evaluate(() => 42), 42)
+              assert.strictEqual((yield* Effect.flip(old.evaluate(() => 42)))._tag, "TargetGone")
+            }
+          }))
+        }), timeout)
 
       it.effect("finds a context's service worker where the backend says whose it is", () =>
         Effect.gen(function*() {

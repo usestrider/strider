@@ -148,6 +148,9 @@ export type Pattern = typeof Pattern.Type
  * `{ ignoreCase: true }` ignores case. Neither is joined to a `baseURL`. Both are recognized by their type rather
  * than `instanceof`, so one made in another realm, such as a `node:vm` context, works too.
  *
+ * Every filter is matched against the request's URL without its fragment, which is never sent: a navigation to
+ * `https://example.com/docs#intro` is matched as `https://example.com/docs`.
+ *
  * **Gotchas**
  *
  * - The browser can't match a `RegExp` or a `URLPattern` object itself, so a route given one pauses every request

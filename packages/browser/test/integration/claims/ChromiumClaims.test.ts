@@ -90,6 +90,7 @@ const serve = serveWithDiscoveredGate()
 
 const launch = Effect.gen(function*() {
   const { launched, transport } = yield* ChromiumLauncher.launchWithPort({
+    startupWindow: true,
     executablePath: chromium.executable,
     args: ["--site-per-process"]
   })

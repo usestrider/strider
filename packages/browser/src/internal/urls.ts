@@ -42,6 +42,20 @@ export const reported = (url: string): Url.Url => {
 const blank = Url.Url.make("about:blank")
 
 /**
+ * The URL a request was sent to: a request URL a browser reported, without its fragment, which is never sent.
+ * Chromium reports a request's URL so and its fragment apart; Firefox and stock WebKit report a navigation's request
+ * with the fragment of the URL navigated to. Routes match this URL, and requests and responses report it, so both
+ * see the same one on every backend. Frames and navigations keep their fragments.
+ */
+export const sent = (url: string): string => {
+  const fragment = url.indexOf("#")
+  return fragment === -1 ? url : url.slice(0, fragment)
+}
+
+/** A request or response URL a browser reported, without its fragment (`sent`), as a `Url.Url`. */
+export const reportedSent = (url: string): Url.Url => reported(sent(url))
+
+/**
  * A URL a browser reported where a URL is optional, such as a stack frame's script: `None` for one that isn't a URL,
  * as the name of a script run from a string is not.
  */

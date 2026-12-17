@@ -8,6 +8,7 @@ import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
 import { Browser, ConsoleMessage, Dialog, Expect, type Page, Route, Target } from "@usestrider/browser"
 import { WebKit } from "@usestrider/browser/webkit"
+import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -332,6 +333,39 @@ describe("Stock WebKit, attached through its remote inspector", () => {
             assert.strictEqual(handler?.reason?.capability, "prompts")
           }))
         }).pipe(Effect.provide(attach(endpoint)))
+      }))
+
+    it.effect("counts a heading on a page that removed WeakMap before attachment", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const { endpoint } = yield* startMiniBrowser(fixtureUrl(
+          origin,
+          "<title>Heading</title><script>delete window.WeakMap</script><h1>Heading</h1>"
+        ))
+        yield* Effect.gen(function*() {
+          const browser = yield* Browser.Browser
+          const reader = yield* (yield* byTitle(browser, "Heading")).inspect
+          assert.strictEqual(yield* reader.locator("h1").count, 1)
+        }).pipe(Effect.scoped, Effect.provide(attach(endpoint)))
+      }))
+
+    it.effect("names the constructor a query needs on a page that removed the collections before attachment", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const { endpoint } = yield* startMiniBrowser(fixtureUrl(
+          origin,
+          `<title>Heading</title><script>for (const name of ["Map", "Promise", "Set", "WeakMap"]) ` +
+            `delete window[name]</script><h1>Heading</h1>`
+        ))
+        yield* Effect.gen(function*() {
+          const browser = yield* Browser.Browser
+          const reader = yield* (yield* byTitle(browser, "Heading")).inspect
+          const exit = yield* Effect.exit(reader.locator("h1").count)
+          assert(Exit.isFailure(exit))
+          assert.include(Cause.pretty(exit.cause), "The engine threw: TypeError: The page has no Set")
+          const title = yield* Effect.exit(reader.pipe(Expect.toHaveTitle("Heading")))
+          if (Exit.isFailure(title)) assert.include(Cause.pretty(title.cause), "The page has no Promise")
+        }).pipe(Effect.scoped, Effect.provide(attach(endpoint)))
       }))
 
     it.effect("queries a page whose policy forbids eval, and evaluates a function over the message limit", () =>
