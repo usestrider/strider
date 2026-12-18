@@ -37,6 +37,7 @@ import {
   commit,
   endCacheHold,
   endNavigation,
+  reclaimPendingSandboxes,
   regainWindow,
   releaseCacheHold,
   restoreCache,
@@ -499,9 +500,23 @@ const sendNavigation = (
     navigable.navigationCommands.add(id)
     const ended = Deferred.makeUnsafe<void>()
     navigable.commandEnds.set(id, ended)
-    // Reconsider `regainWindow` on cleanup only with positive evidence the command stayed on the current document
-    // without starting a cross-document navigation; never on interruption or a generic error reply.
+    // Reconsider `regainWindow` / `reclaimPendingSandboxes` on cleanup only with positive evidence the command stayed
+    // on the current document without starting a cross-document navigation; never on interruption or a generic error
+    // reply. When the command ends that way before any navigation for `id` is observed in `navigations` or reply-bound
+    // in `commandNavigations`, mark `navigationAmbiguous` so later realm destruction does not reclaim a pending
+    // destination sandbox onto the departing document before an observed `commit` (or `removeNavigable`) clears the
+    // uncertainty. A reply-bound command already blocks reclamation via `commandNavigations` until its bound
+    // navigation resolves, so it does not set (and never clears) `navigationAmbiguous`.
     let reconsiderRegain = false
+    const markNavigationAmbiguous = () => {
+      if (
+        !navigable.removed && !reconsiderRegain &&
+        ![...navigable.navigations.values()].some((entry) => entry.id === id) &&
+        ![...navigable.commandNavigations.values()].some((expected) => expected.id === id)
+      ) {
+        navigable.navigationAmbiguous = true
+      }
+    }
     return Effect.raceFirst(command, Effect.as(Deferred.await(ended), undefined)).pipe(
       Effect.tap((reply) =>
         state.buffer.run(() => {
@@ -558,7 +573,10 @@ const sendNavigation = (
                   error: error.message,
                   evidence: "bidi:browsingContext.navigate"
                 }),
-                state.buffer.run(() => commandSettled(state, navigable, id, error.message))
+                state.buffer.run(() => {
+                  markNavigationAmbiguous()
+                  commandSettled(state, navigable, id, error.message)
+                })
               )
             ),
             id
@@ -567,6 +585,7 @@ const sendNavigation = (
       Effect.onInterrupt(() =>
         state.buffer.run(() => {
           Kit.unexpect(navigable.expected, id)
+          markNavigationAmbiguous()
         })
       ),
       Effect.ensuring(state.buffer.run(() => {
@@ -574,7 +593,10 @@ const sendNavigation = (
         navigable.commandEnds.delete(id)
         commandSettled(state, navigable, id)
         resolveTerminals(state, navigable)
-        if (reconsiderRegain && !navigable.removed && !pending(navigable, id)) regainWindow(state, navigable)
+        if (reconsiderRegain && !navigable.removed && !pending(navigable, id)) {
+          regainWindow(state, navigable)
+          reclaimPendingSandboxes(state, navigable)
+        }
       }))
     )
   })
@@ -766,7 +788,10 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
         if (stayed) navigable.restoring = undefined
         else cancelRestoration(navigable)
       }
-      if (stayed && !navigable.removed) regainWindow(state, navigable)
+      if (stayed && !navigable.removed) {
+        regainWindow(state, navigable)
+        reclaimPendingSandboxes(state, navigable)
+      }
     })
   return yield* Effect.gen(function*() {
     const exit = yield* Effect.exit(
@@ -795,7 +820,10 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     let realm: RealmEntry | undefined
     yield* state.buffer.run(() => {
       if (navigable.restoring !== restoration) {
-        if (restoration.keptDocument && !navigable.removed) regainWindow(state, navigable)
+        if (restoration.keptDocument && !navigable.removed) {
+          regainWindow(state, navigable)
+          reclaimPendingSandboxes(state, navigable)
+        }
         return
       }
       const entry = [...navigable.navigations.values()].find((pending) => pending.id === navigation)

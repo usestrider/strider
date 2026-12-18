@@ -4,18 +4,20 @@
  * the same written into a new context before its first page.
  *
  * - **Export** reads each origin's storage from the isolated world, in a document of the context open at it, or,
- *   with none, in a page whose documents a route of ours fulfills, closed before the export returns. An origin
- *   that holds nothing is left out. A cross-site frame's storage is its page's top-level site's partition, and
- *   says so.
+ *   with none, in a seed page whose single page-scoped route fulfills its documents from a per-origin URL map,
+ *   resolving partitioned leaf documents directly from `entry.state.frames` and closing the page before the export
+ *   returns. An origin that holds nothing is left out. A cross-site frame's storage is its page's top-level site's
+ *   partition, and says so.
  * - **IndexedDB records** cross in an encoding of ours (`readOrigin`), so what JSON can't write survives. Firefox
  *   gives the isolated world the page's objects, so types are told by their tag, not `instanceof`. A value
  *   that can't be encoded fails the export with `Unsupported`, naming its database and store.
  * - **Private files** cross as a flat list sorted by path, directories as entries of their own and files' bytes in
  *   base64. A file a worker holds a sync access handle to still reads; one the page can't read fails the export,
  *   naming its path. A backend without them (`storageState.opfs`) refuses a state that has some.
- * - **Import** sets the cookies, then writes each origin's storage from a page of the new context whose document a
- *   route of ours fulfills, from a frame of a page at the partition's top-level site where it is partitioned.
- *   The page and the routes are gone when the context is returned.
+ * - **Import & replacement** set cookies and read/clear/write origins on a single seed page backed by one
+ *   page-scoped `RegExp` route (reused across clear, stock WebKit cookie clearing, and write in `setStorageState`,
+ *   and skipped altogether when none of those phases needs a page), reaching partitioned origins down nested frames
+ *   resolved from `entry.state.frames`. The page and its route are gone when the operation returns.
  */
 import * as Effect from "effect/Effect"
 import * as Encoding from "effect/encoding/Base64"
@@ -27,6 +29,7 @@ import * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
+import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as CookieJar from "../CookieJar.ts"
 import * as Deadline from "../Deadline.ts"
@@ -39,10 +42,10 @@ import * as Target from "../Target.ts"
 import * as Url from "../Url.ts"
 import * as UserContext from "../UserContext.ts"
 import type * as Adapter from "./adapter.ts"
-import type * as Engine from "./engine.ts"
+import * as BrowserClock from "./browserClock.ts"
 import * as Evaluation from "./evaluation.ts"
 import * as Handles from "./handles.ts"
-import type * as Model from "./model.ts"
+import * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Runtime from "./runtime.ts"
 import * as Storage from "./storage.ts"
@@ -634,18 +637,17 @@ export const exportState = (
       ? []
       : historyOf(entry, hosts, keyed).filter((source) => !listed.has(keyOf(source)))
     if (past.length > 0) {
-      yield* withSeedPage(context, operation, id, (page, pageEntry) =>
+      yield* withSeedPage(context, operation, id, (seed) =>
         Effect.forEach(past, (source, index) =>
           Effect.gen(function*() {
             const read = (failure: unknown) =>
               seedFailure(failure, record, id, operation, "read", source.origin)
-            const document = yield* seedDocument(runtime, page, pageEntry, source, {
+            const document = yield* seedDocument(seed, source, {
               path: `export/${index}`,
               chain: source.chain,
-              operation,
               fail: read
             })
-            const text = yield* readDocument(runtime, document, Option.some(pageEntry), id).pipe(
+            const text = yield* readDocument(runtime, document, Option.some(seed.entry), id).pipe(
               Effect.mapError((failure) =>
                 read(failure._tag === "Reason" ? failure.reason : failure)
               )
@@ -784,6 +786,9 @@ const opfsEntry = (source: Source, id: Diagnostics.OperationId) =>
 
 /** Where a context's storage state is written from: a document the route fulfills. */
 const seedPath = "/__strider_storage_state__"
+/** Matches every origin's seed URL on a seed page without resolving against the context's `baseURL`. */
+const seedRoutePattern = new RegExp(`^https?://[^/]+${seedPath}/`)
+const normalizeUrl = (url: string): string => URL.parse(url)?.href ?? url
 
 /**
  * The partitions a backend can't set: those of partitioned cookies where `cookies.partitioned` is unsupported, those
@@ -980,22 +985,36 @@ const seedFailure = (
       operation
     )
 
+/** A hidden seed page and its single route's normalized-URL HTML response table. */
+interface SeedPage {
+  readonly page: Page.Page
+  readonly entry: Model.PageEntry
+  readonly responses: Map<string, string>
+}
+
 /**
- * Runs `use` with a new page of the context, whose documents its routes fulfill, and closes the page before it
- * returns.
+ * Runs `use` with a new page of the context, backed by one page-scoped `seedRoutePattern` route that fulfills URLs
+ * registered in `responses` and falls through otherwise, and closes the page before it returns.
  */
 const withSeedPage = <A, E>(
   context: UserContext.UserContext,
   operation: string,
   id: Diagnostics.OperationId,
-  use: (page: Page.Page, entry: Model.PageEntry) => Effect.Effect<A, E, Scope.Scope>
+  use: (seed: SeedPage) => Effect.Effect<A, E, Scope.Scope>
 ) =>
   Effect.acquireUseRelease(Scope.make(), (scope) =>
     Effect.gen(function*() {
       const page = yield* context.newPage.pipe(Effect.mapError(setupFailure(operation, id)))
       const { entry } = Handles.page(page)
       seedPages.add(entry)
-      const result = yield* use(page, entry)
+      const responses = new Map<string, string>()
+      yield* page.route(seedRoutePattern, ({ request }) => {
+        const body = responses.get(normalizeUrl(request.url))
+        return body === undefined
+          ? Route.fallthrough
+          : Route.fulfill(HttpServerResponse.text(body, { contentType: "text/html" }))
+      }).pipe(Effect.mapError(setupFailure(operation, id)))
+      const result = yield* use({ page, entry, responses })
       // Closed and confirmed before it returns: Firefox fails a tab created while one closes (QUIRKS.md)
       yield* page.close().pipe(
         Effect.mapError((error) =>
@@ -1005,15 +1024,50 @@ const withSeedPage = <A, E>(
       return result
     }).pipe(Scope.provide(scope)), (scope) => Scope.close(scope, Exit.void).pipe(Operation.detached))
 
+type SeedLeaf =
+  | { readonly _tag: "Found"; readonly document: Target.DocumentId }
+  | { readonly _tag: "Closed" }
+
 /**
- * Navigates a seed page to a document of `origin`, which a route fulfills, and returns it: the origin itself, or for
- * a partition the last of frames nested down a chain of ancestor origins, the one given or the one `chainOf` reaches
- * it by.
+ * Resolves the committed leaf document of a partitioned seed chain from `entry.state.frames`, walking by `parent`
+ * and normalized `url` and requiring `Option.isSome(frame.document)` and no pending navigation on the leaf or its
+ * ancestors.
+ */
+const seedLeafIn = (
+  entry: Model.PageEntry,
+  state: Model.PageState,
+  normalizedUrls: ReadonlyArray<string>
+): SeedLeaf | undefined => {
+  if (state.status._tag !== "Open") return { _tag: "Closed" }
+  if (normalizeUrl(state.status.url) !== normalizedUrls[0]) return undefined
+  let parents: Array<Target.NavigableId> = [entry.id]
+  for (let depth = 1; depth < normalizedUrls.length; depth++) {
+    const targetUrl = normalizedUrls[depth]!
+    const isLeaf = depth === normalizedUrls.length - 1
+    const next: Array<Target.NavigableId> = []
+    for (const frame of state.frames) {
+      if (!parents.includes(frame.parent) || normalizeUrl(frame.url) !== targetUrl) continue
+      if (isLeaf) {
+        if (Option.isSome(frame.document) && Model.pendingNavigation(state, entry.id, frame.id) === undefined) {
+          return { _tag: "Found", document: frame.document.value }
+        }
+      } else if (Option.isSome(frame.document)) {
+        next.push(frame.id)
+      }
+    }
+    if (next.length === 0) return undefined
+    parents = next
+  }
+  return undefined
+}
+
+/**
+ * Navigates a seed page to a document of `origin`, which the seed page's single route fulfills, and returns it: the
+ * origin itself, or for a partition the last of frames nested down a chain of ancestor origins (resolved directly
+ * from `entry.state.frames` without running the page query engine).
  */
 const seedDocument = Effect.fnUntraced(function*<E>(
-  runtime: Runtime.Runtime,
-  page: Page.Page,
-  entry: Model.PageEntry,
+  seed: SeedPage,
   origin: {
     readonly origin: string
     readonly partition: CookieJar.PartitionKey
@@ -1022,55 +1076,65 @@ const seedDocument = Effect.fnUntraced(function*<E>(
   options: {
     readonly path: string
     readonly chain?: ReadonlyArray<string> | undefined
-    readonly operation: string
     readonly fail: (failure: unknown) => E
   }
 ) {
-  const { budget, id } = yield* Operation.record
+  const { budget } = yield* Operation.record
+  const { entry, page, responses } = seed
   const { fail, path } = options
   const chain = options.chain ?? chainOf(origin)
-  const routeFailure = setupFailure(options.operation, id)
-  const html = (body: string) => Route.fulfill(HttpServerResponse.text(body, { contentType: "text/html" }))
-  const route = (url: string, body: string) => page.route(url, () => html(body)).pipe(Effect.mapError(routeFailure))
-  const seed = `${origin.origin}${seedPath}/${path}`
-  yield* route(seed, "<!DOCTYPE html><title>storage state</title>")
-  if (chain !== undefined && chain.length > 1) {
-    const urls = chain.map((origin, depth) => `${origin}${seedPath}/${path}/ancestor/${depth}`)
-    for (let depth = 0; depth < urls.length; depth++) {
-      const child = urls[depth + 1]
-      yield* route(
-        urls[depth]!,
-        child === undefined
-          ? "<!DOCTYPE html><title>storage state</title>"
-          : `<!DOCTYPE html><iframe src="${child}"></iframe>`
-      )
+  responses.clear()
+  return yield* Effect.gen(function*() {
+    if (chain !== undefined && chain.length > 1) {
+      const urls = chain.map((ancestor, depth) => `${ancestor}${seedPath}/${path}/ancestor/${depth}`)
+      const normalizedUrls = urls.map(normalizeUrl)
+      for (let depth = 0; depth < urls.length; depth++) {
+        const child = urls[depth + 1]
+        responses.set(
+          normalizedUrls[depth]!,
+          child === undefined
+            ? "<!DOCTYPE html><title>storage state</title>"
+            : `<!DOCTYPE html><iframe src="${child}"></iframe>`
+        )
+      }
+      yield* page.goto(urls[0]!, { waitUntil: "load" }).pipe(Effect.mapError(fail))
+      const immediate = seedLeafIn(entry, entry.state.getUnsafe(), normalizedUrls)
+      const resolved = immediate !== undefined
+        ? Option.some(immediate)
+        : yield* entry.state.changes.pipe(
+          Stream.map((state) => seedLeafIn(entry, state, normalizedUrls)),
+          Stream.filter(Predicate.isNotUndefined),
+          Stream.runHead,
+          Effect.map(Option.getOrElse((): SeedLeaf => ({ _tag: "Closed" }))),
+          BrowserClock.until(budget.at)
+        )
+      if (Option.isNone(resolved)) return yield* Effect.fail(fail({ _tag: "Deadline" }))
+      if (resolved.value._tag === "Closed") return yield* Effect.fail(fail(new Error("the page closed")))
+      return resolved.value.document
     }
-    yield* page.goto(urls[0]!, { waitUntil: "load" }).pipe(Effect.mapError(fail))
-    const steps: Array<Engine.Step> = []
-    for (let depth = 1; depth < urls.length; depth++) {
-      steps.push({ _tag: "Css", selector: "iframe" }, { _tag: "Frame" })
-    }
-    steps.push({ _tag: "Css", selector: "html" })
-    const found = yield* Runtime.element(runtime, entry, steps, id, budget.at).pipe(Effect.mapError(fail))
-    if (found._tag !== "Found") return yield* Effect.fail(fail(new Error("the frame has no document")))
-    return found.routed.document
-  }
-  yield* page.goto(seed, { waitUntil: "load" }).pipe(Effect.mapError(fail))
-  const state = (yield* entry.state.get).status
-  if (state._tag !== "Open") return yield* Effect.fail(fail(new Error("the page closed")))
-  return state.document.id
+    const seedUrl = `${origin.origin}${seedPath}/${path}`
+    responses.set(normalizeUrl(seedUrl), "<!DOCTYPE html><title>storage state</title>")
+    yield* page.goto(seedUrl, { waitUntil: "load" }).pipe(Effect.mapError(fail))
+    const state = (yield* entry.state.get).status
+    if (state._tag !== "Open") return yield* Effect.fail(fail(new Error("the page closed")))
+    return state.document.id
+  }).pipe(Effect.ensuring(Effect.sync(() => responses.clear())))
 })
 
 /**
  * Writes a storage state into a new context, before its first page: the cookies, then each origin's storage from
- * a page of the context whose documents a route fulfills.
+ * a page of the context whose documents its single route fulfills.
  */
 export const applyState = (
   runtime: Runtime.Runtime,
   context: UserContext.UserContext,
   state: StorageState.StorageState,
   id: Diagnostics.OperationId,
-  replacement?: { readonly chains: ReadonlyArray<ReadonlyArray<string>>; readonly phase: "clear" | "write" } | undefined
+  replacement?: {
+    readonly chains: ReadonlyArray<ReadonlyArray<string>>
+    readonly phase: "clear" | "write"
+    readonly seed?: SeedPage | undefined
+  } | undefined
 ) =>
   Effect.gen(function*() {
     const operation = replacement === undefined ? "Browser.newContext" : "UserContext.setStorageState"
@@ -1102,55 +1166,58 @@ export const applyState = (
       )
       : state.origins
     if (origins.length === 0) return
-    yield* withSeedPage(context, operation, id, (page, entry) =>
-      Effect.gen(function*() {
-        for (const [index, origin] of origins.entries()) {
-          const write = (failure: unknown) => seedFailure(failure, record, id, operation, "write", origin.origin)
-          const data = JSON.stringify(toRead(origin))
-          const document = yield* seedDocument(
+    const run = Effect.fnUntraced(function*(seed: SeedPage) {
+      for (const [index, origin] of origins.entries()) {
+        const write = (failure: unknown) => seedFailure(failure, record, id, operation, "write", origin.origin)
+        const data = JSON.stringify(toRead(origin))
+        const document = yield* seedDocument(
+          seed,
+          origin,
+          {
+            path: replacement === undefined ? `${index}` : `${replacement.phase}/${index}`,
+            chain: replacement?.chains[index],
+            fail: write
+          }
+        )
+        yield* Effect.gen(function*() {
+          const realm = yield* Evaluation.documentRealm(
             runtime,
-            page,
-            entry,
-            origin,
-            { path: `${index}`, chain: replacement?.chains[index], operation, fail: write }
+            document,
+            yield* Runtime.ownWorld(runtime, Evaluation.isolatedWorld),
+            id
           )
-          yield* Effect.gen(function*() {
-            const realm = yield* Evaluation.documentRealm(
-              runtime,
-              document,
-              yield* Runtime.ownWorld(runtime, Evaluation.isolatedWorld),
+          if (replacement?.phase === "clear") {
+            yield* Evaluation.call(runtime, {
+              dispatch: record,
+              realm,
+              functionDeclaration: clearOrigin.toString(),
+              arguments: [],
+              result: "value",
+              userActivation: false,
+              page: Option.some(seed.entry),
+              at: budget.at,
               id
-            )
-            if (replacement?.phase === "clear") {
-              yield* Evaluation.call(runtime, {
-                dispatch: record,
-                realm,
-                functionDeclaration: clearOrigin.toString(),
-                arguments: [],
-                result: "value",
-                userActivation: false,
-                page: Option.some(entry),
-                at: budget.at,
-                id
-              })
-            }
-            if (replacement?.phase !== "clear") {
-              yield* Evaluation.call(runtime, {
-                dispatch: record,
-                realm,
-                functionDeclaration: writeOrigin.toString(),
-                arguments: [{ _tag: "Value", value: { type: "string", value: data } }],
-                result: "value",
-                userActivation: false,
-                page: Option.some(entry),
-                at: budget.at,
-                id
-              })
-            }
-          }).pipe(Effect.mapError((failure) => write(failure._tag === "Reason" ? failure.reason : failure)))
-          yield* Effect.annotateCurrentSpan(`browser.storage_state.origin.${index}`, origin.origin)
-        }
-      }))
+            })
+          }
+          if (replacement?.phase !== "clear") {
+            yield* Evaluation.call(runtime, {
+              dispatch: record,
+              realm,
+              functionDeclaration: writeOrigin.toString(),
+              arguments: [{ _tag: "Value", value: { type: "string", value: data } }],
+              result: "value",
+              userActivation: false,
+              page: Option.some(seed.entry),
+              at: budget.at,
+              id
+            })
+          }
+        }).pipe(Effect.mapError((failure) => write(failure._tag === "Reason" ? failure.reason : failure)))
+        yield* Effect.annotateCurrentSpan(`browser.storage_state.origin.${index}`, origin.origin)
+      }
+    })
+    if (replacement?.seed !== undefined) yield* run(replacement.seed)
+    else yield* withSeedPage(context, operation, id, run)
   }).pipe(Operation.named("StorageState.apply", { attributes: { "browser.context.id": context.id } }))
 
 /** A page's or route's failure reason, as a context's. */
@@ -1470,62 +1537,39 @@ export const replaceState = (
             }
           )
           yield* Effect.gen(function*() {
-            yield* applyState(runtime, context, new StorageState.StorageState({ cookies: [], origins }), id, {
-              chains,
-              phase: "clear"
-            })
             const capabilities = yield* SubscriptionRef.get(runtime.model.adapter.capabilities)
             const partialCookies = capabilities.entries.some((entry) =>
               entry.name === "cookies" && entry.status === "partial"
             )
-            yield* Effect.acquireUseRelease(Scope.make(), (scope) =>
-              Effect.gen(function*() {
-                const page = partialCookies
-                  ? yield* context.newPage.pipe(Effect.mapError((error) =>
-                    Deadline.isTimeout(error)
-                      ? error
-                      : contextError(
-                        asReason(Target.isTargetGone(error) ? error : error.reason, operation),
-                        id,
-                        operation
-                      )
-                  ))
-                  : undefined
-                if (page !== undefined) seedPages.add(Handles.page(page).entry)
-                const clear = () =>
-                  runtime.model.adapter.clearCookies(entry.id, page === undefined ? undefined : { page: page.id })
-                    .pipe(Effect.mapError((error) => {
-                      const mapped = Operation.fromAdapter(error, id, runtime.backend)
-                      return mapped._tag === "Timeout" ? mapped.error : contextError(
-                        new Reason.BackendFailure({
-                          kind: "Rejected",
-                          method: operation,
-                          hint: `Storage replacement may be partial: clearing cookies failed (${error.message})`
-                        }),
-                        id,
-                        operation
-                      )
-                    }))
-                if (page === undefined) yield* clear()
-                else {
-                  // Stock WebKit deletes all paths for a hostname through Automation; visit every possible cookie host.
-                  for (const [index, origin] of [...history.cookieOrigins].entries()) {
-                    const url = `${origin}${seedPath}/cookies/${index}`
-                    yield* page.route(
-                      url,
-                      () => Route.fulfill(HttpServerResponse.text("<!DOCTYPE html>", { contentType: "text/html" }))
-                    ).pipe(
-                      Effect.mapError((error) =>
-                        Deadline.isTimeout(error)
-                          ? error
-                          : contextError(
-                            asReason(Target.isTargetGone(error) ? error : error.reason, operation),
-                            id,
-                            operation
-                          )
-                      )
-                    )
-                    yield* page.goto(url, { waitUntil: "load" }).pipe(Effect.mapError((error) =>
+            const clear = (target?: { readonly page: Target.NavigableId }) =>
+              runtime.model.adapter.clearCookies(entry.id, target).pipe(Effect.mapError((error) => {
+                const mapped = Operation.fromAdapter(error, id, runtime.backend)
+                return mapped._tag === "Timeout" ? mapped.error : contextError(
+                  new Reason.BackendFailure({
+                    kind: "Rejected",
+                    method: operation,
+                    hint: `Storage replacement may be partial: clearing cookies failed (${error.message})`
+                  }),
+                  id,
+                  operation
+                )
+              }))
+            const run = Effect.fnUntraced(function*(seed?: SeedPage) {
+              yield* applyState(runtime, context, new StorageState.StorageState({ cookies: [], origins }), id, {
+                chains,
+                phase: "clear",
+                seed
+              })
+              if (!partialCookies) yield* clear()
+              else if (seed !== undefined) {
+                // Stock WebKit deletes all paths for a hostname through Automation; visit every possible cookie host.
+                for (const [index, origin] of [...history.cookieOrigins].entries()) {
+                  const url = `${origin}${seedPath}/cookies/${index}`
+                  seed.responses.clear()
+                  seed.responses.set(normalizeUrl(url), "<!DOCTYPE html>")
+                  yield* seed.page.goto(url, { waitUntil: "load" }).pipe(
+                    Effect.ensuring(Effect.sync(() => seed.responses.clear())),
+                    Effect.mapError((error) =>
                       Deadline.isTimeout(error)
                         ? error
                         : contextError(
@@ -1533,12 +1577,21 @@ export const replaceState = (
                           id,
                           operation
                         )
-                    ))
-                    yield* clear()
-                  }
+                    )
+                  )
+                  yield* clear({ page: seed.page.id })
                 }
-              }).pipe(Scope.provide(scope)), (scope) => Scope.close(scope, Exit.void).pipe(Operation.detached))
-            yield* applyState(runtime, context, state, id, { chains: state.origins.map(chainOf), phase: "write" })
+              }
+              yield* applyState(runtime, context, state, id, {
+                chains: state.origins.map(chainOf),
+                phase: "write",
+                seed
+              })
+            })
+            const needsSeedPage = origins.length > 0 || (partialCookies && history.cookieOrigins.size > 0) ||
+              state.origins.length > 0
+            if (needsSeedPage) yield* withSeedPage(context, operation, id, run)
+            else yield* run()
           }).pipe(Effect.mapError((error) =>
             Deadline.isTimeout(error)
               ? error
