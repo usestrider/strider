@@ -133,7 +133,9 @@ export const limits = {
   /** Maximum characters kept for `expression` or `functionDeclaration` in call metadata. */
   callPreviewChars: 120,
   /** Maximum UTF-8 bytes kept for each string identifier (`document`, `context`, `sandbox`, `realm`) in call metadata. */
-  callMetadataBytes: 256
+  callMetadataBytes: 256,
+  /** Maximum UTF-8 bytes kept for a failed command's error summary. */
+  commandErrorBytes: 512
 }
 
 /**
@@ -165,6 +167,31 @@ const sliceChars = (text: string, maxChars: number): string => {
   return text.slice(0, end)
 }
 
+/**
+ * Summarizes a failed child command without duplicating stderr (which Node's `execFile` embeds after the first line of
+ * `error.message`); stderr stays solely in the bounded `output` field.
+ */
+const formatCommandError = (error: unknown): string => {
+  if (error instanceof Error) {
+    const firstLine = (error.message.split(/\r?\n/, 1)[0] ?? "").trim()
+    const details: Array<string> = []
+    const execError = error as NodeJS.ErrnoException & {
+      readonly killed?: boolean | undefined
+      readonly signal?: string | null | undefined
+    }
+    if (execError.code !== undefined && execError.code !== null) details.push(`code=${String(execError.code)}`)
+    if (execError.signal !== undefined && execError.signal !== null) details.push(`signal=${String(execError.signal)}`)
+    if (execError.killed === true) details.push("killed=true")
+    const summary = firstLine === "" ? error.name : `${error.name}: ${firstLine}`
+    return sliceUtf8Bytes(
+      details.length === 0 ? summary : `${summary} (${details.join(", ")})`,
+      limits.commandErrorBytes
+    )
+  }
+  const firstLine = (String(error).split(/\r?\n/, 1)[0] ?? "").trim()
+  return sliceUtf8Bytes(firstLine, limits.commandErrorBytes)
+}
+
 export const defaultDirectory = path.resolve(import.meta.dirname, "../../../../.data/macos-crash-reports")
 
 export const defaultRun: RunCommand = (command, args, timeout, options) =>
@@ -184,7 +211,7 @@ export const defaultRun: RunCommand = (command, args, timeout, options) =>
         milliseconds: Math.round(performance.now() - start),
         output,
         ...(fullBytes > keptBytes ? { truncatedBytes: fullBytes - keptBytes } : {}),
-        ...(error === null ? {} : { error: String(error) })
+        ...(error === null ? {} : { error: formatCommandError(error) })
       })
     }
     const previous = stallProbe.spawning
@@ -386,7 +413,7 @@ const invoke = (
       ok: false,
       milliseconds: 0,
       output: "",
-      error: String(error)
+      error: formatCommandError(error)
     })
   } finally {
     stallProbe.spawning = previous
@@ -396,7 +423,7 @@ const invoke = (
     ok: false,
     milliseconds: 0,
     output: "",
-    error: String(error)
+    error: formatCommandError(error)
   }))
 }
 
@@ -520,6 +547,7 @@ const head = <A extends Command>(entry: A, maxBytes: number) => {
   return {
     ...entry,
     output,
+    ...(entry.error === undefined ? {} : { error: sliceUtf8Bytes(entry.error, limits.commandErrorBytes) }),
     retainedInTrace: Buffer.byteLength(output, "utf8")
   }
 }
