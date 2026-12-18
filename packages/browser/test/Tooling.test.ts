@@ -75,22 +75,20 @@ describe("LaunchProfile", () => {
     assert.notInclude(LaunchProfile.automation.args, "--disable-renderer-backgrounding")
   })
 
-  it("shares the screenshot surface feature with concurrent", () => {
-    const feature = "--enable-features=CDPScreenshotNewSurface"
-    for (const profile of [LaunchProfile.automation, LaunchProfile.concurrent]) {
-      assert.strictEqual(profile.args.filter((arg) => arg === feature).length, 1)
-    }
+  it("builds concurrent on automation without enabling CDPScreenshotNewSurface", () => {
     assert.deepStrictEqual(
       LaunchProfile.concurrent.args.slice(0, LaunchProfile.automation.args.length),
       LaunchProfile.automation.args
     )
-    assert.notInclude(LaunchProfile.stock.args, feature)
+    for (const profile of [LaunchProfile.stock, LaunchProfile.automation, LaunchProfile.concurrent]) {
+      assert.isFalse(profile.args.some((arg) => arg.includes("CDPScreenshotNewSurface")))
+    }
   })
 
   it("keeps caller feature switches verbatim after the preset", () => {
     const caller = [
-      "--enable-features=Other",
-      "--disable-features=CDPScreenshotNewSurface",
+      "--enable-features=CDPScreenshotNewSurface",
+      "--disable-features=Other",
       "--enable-features=Final"
     ] as const
     const args = Chromium.argsFor(
@@ -98,9 +96,15 @@ describe("LaunchProfile", () => {
       "/tmp/profile",
       "pipe"
     )
+    const presetDisable = LaunchProfile.automation.args.find((arg) => arg.startsWith("--disable-features="))
+    assert.isDefined(presetDisable)
     const index = args.indexOf(caller[0])
+    assert.isAtLeast(index, 0)
     assert.deepStrictEqual(args.slice(index, index + caller.length), [...caller])
-    assert.isBelow(args.indexOf("--enable-features=CDPScreenshotNewSurface"), index)
+    assert.strictEqual(args.filter((arg) => arg === "--enable-features=CDPScreenshotNewSurface").length, 1)
+    const presetIndex = args.indexOf(presetDisable!)
+    assert.isAtLeast(presetIndex, 0)
+    assert.isBelow(presetIndex, index)
   })
 
   it("launches with a profile value's own arguments, in place of its name's", () => {
@@ -110,8 +114,9 @@ describe("LaunchProfile", () => {
       "pipe"
     )
     assert.strictEqual(args[0], "--custom")
-    assert.notInclude(args, LaunchProfile.automation.args[0])
-    assert.notInclude(args, "--enable-features=CDPScreenshotNewSurface")
+    for (const arg of LaunchProfile.automation.args) {
+      assert.notInclude(args, arg)
+    }
   })
 })
 
