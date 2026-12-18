@@ -3,8 +3,11 @@
  *
  * Messages from a realm whose `RealmAdded` fact has not yet reached the sink (`realm.pending || !realm.delivered`,
  * including pending window realms before commit and `Preloads.defer` replays before `FactBuffer.flush`) are parked
- * per realm (bounded at 4096) and flushed in FIFO order from `FactBuffer.onDelivered`. If a pending realm ends before
- * commit, its parked messages are dropped and any parked object handles are disowned.
+ * per realm (bounded at 4096) and drained in strict FIFO order across captures, string messages, and realm-end
+ * notifications through a single per-realm queue started from `FactBuffer.onDelivered` (with any live message
+ * arriving while that queue is still draining queued behind it). If a pending realm ends before commit, its parked
+ * messages are dropped and any parked object handles are disowned; if the bridge scope closes while object captures
+ * are still parked, queued, or deferred in `Preloads.defer`, those root-owned handles are disowned too.
  */
 import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
@@ -20,8 +23,13 @@ import { placement, type RealmEntry, sendInRealm, type State } from "./state.ts"
 
 const maxParked = 4096
 
-interface PendingCaptures {
-  readonly queue: Array<Effect.Effect<void>>
+interface QueuedDelivery {
+  readonly run: Effect.Effect<void>
+  readonly handle?: Script.Handle | undefined
+}
+
+interface PendingDelivery {
+  readonly queue: Array<QueuedDelivery>
   running: boolean
   ended?: { readonly id: L1Target.RealmId; readonly reason: L1Target.CloseReason } | undefined
 }
@@ -74,38 +82,67 @@ export const prepare = Effect.fnUntraced(
     const known = new Map<string, RealmEntry>()
     // Messages parked while a realm is still pending or its `RealmAdded` fact has not yet reached the sink
     const parked = new Map<string, ParkedRealm>()
+    // Object capture handles deferred in `Preloads.defer` while their context is held, so scope close disowns them
+    const deferredHandles = new Map<Script.Realm, Set<Script.Handle>>()
     // Realms already reported failed due to parked overflow
     const failed = new Set<L1Target.RealmId>()
-    // Per-realm deferred object captures queued during replay or delivery flush, so `realmDestroyed` waits for them
-    // before delivering `bridge.ended`
-    const pendingCaptures = new Map<string, PendingCaptures>()
-    const enqueueCapture = (bidi: string, capture: Effect.Effect<void>) => {
-      let entry = pendingCaptures.get(bidi)
+    // Per-realm FIFO delivery queue ordering captures, string messages, and `bridge.ended` across flush/replay/live
+    const pendingDeliveries = new Map<string, PendingDelivery>()
+    const enqueueDelivery = (bidi: Script.Realm, item: QueuedDelivery, schedule: "later" | "start" = "later") => {
+      let entry = pendingDeliveries.get(bidi)
       if (entry === undefined) {
         entry = { queue: [], running: false }
-        pendingCaptures.set(bidi, entry)
+        pendingDeliveries.set(bidi, entry)
       }
-      entry.queue.push(capture)
+      entry.queue.push(item)
       if (entry.running) return
       entry.running = true
       const drain: Effect.Effect<void> = Effect.suspend(() => {
         if (closed) {
-          pendingCaptures.delete(bidi)
+          pendingDeliveries.delete(bidi)
           return Effect.void
         }
         const next = entry.queue.shift()
-        if (next !== undefined) return Effect.andThen(next, drain)
-        pendingCaptures.delete(bidi)
+        if (next !== undefined) return Effect.andThen(next.run, drain)
+        pendingDeliveries.delete(bidi)
         if (entry.ended !== undefined) bridge.ended(entry.ended.id, entry.ended.reason)
         return Effect.void
       })
-      state.buffer.later(drain.pipe(Effect.onInterrupt(() => Effect.sync(() => void pendingCaptures.delete(bidi)))))
+      const run = drain.pipe(Effect.onInterrupt(() => Effect.sync(() => void pendingDeliveries.delete(bidi))))
+      if (schedule === "later") state.buffer.later(run)
+      else state.buffer.start(run)
     }
     const originOf = (realm: RealmEntry) =>
       realm.navigable === undefined
         ? { _tag: "Worker" as const, realm: realm.id }
         : { _tag: "Frame" as const, page: realm.navigable.page.id, frame: realm.navigable.id }
-    const flushRealm = (realm: RealmEntry): void => {
+    const queuedItem = (
+      realm: RealmEntry,
+      event: Script.MessageParameters,
+      deferred: boolean
+    ): QueuedDelivery | undefined => {
+      if (event.data.type === "object" && event.data.handle !== undefined) {
+        const rawHandle = event.data.handle
+        return {
+          handle: rawHandle,
+          run: Effect.suspend(() => {
+            if (closed) return Effect.void
+            const handle = state.ids.handle()
+            state.handles.set(handle, { handle: rawHandle, realm: realm.bidi })
+            return bridge.captured(realm.id, handle, deferred ? () => !closed : () => !realm.ended)
+          })
+        }
+      }
+      if (event.data.type !== "string") return undefined
+      const value = event.data.value
+      return {
+        run: Effect.sync(() => {
+          if (closed) return
+          bridge.receive(realm.id, Effect.succeed(value), originOf(realm), { isAlive: () => !realm.ended })
+        })
+      }
+    }
+    const flushRealm = (realm: RealmEntry, schedule: "later" | "start" = "later"): void => {
       if (closed) return
       const bucket = parked.get(realm.bidi)
       if (bucket === undefined) return
@@ -134,19 +171,11 @@ export const prepare = Effect.fnUntraced(
         }
         const { deferred, event } = bucket.messages[i]!
         known.set(realm.bidi, realm)
-        if (event.data.type === "object" && event.data.handle !== undefined) {
-          const handle = state.ids.handle()
-          state.handles.set(handle, { handle: event.data.handle, realm: realm.bidi })
-          enqueueCapture(
-            realm.bidi,
-            bridge.captured(realm.id, handle, deferred ? () => !closed : () => !realm.ended)
-          )
-        } else if (event.data.type === "string") {
-          bridge.receive(realm.id, Effect.succeed(event.data.value), originOf(realm), { isAlive: () => !realm.ended })
-        }
+        const item = queuedItem(realm, event, deferred)
+        if (item !== undefined) enqueueDelivery(realm.bidi, item, schedule)
       }
       if (bucket.ended !== undefined && known.delete(realm.bidi)) {
-        const pending = pendingCaptures.get(realm.bidi)
+        const pending = pendingDeliveries.get(realm.bidi)
         if (pending !== undefined) {
           pending.ended = bucket.ended
         } else {
@@ -154,6 +183,7 @@ export const prepare = Effect.fnUntraced(
         }
       }
     }
+    const flushOnDelivered = (realm: RealmEntry): void => flushRealm(realm, "later")
     const messages = yield* state.root().subscribe(Script.message).pipe(Scope.provide(bridge.scope))
     const deliver = (event: Script.MessageParameters, deferred = false): Effect.Effect<void> | undefined => {
       if (closed) return
@@ -161,10 +191,27 @@ export const prepare = Effect.fnUntraced(
       if (realm === undefined || realm.ended) {
         // A realm of a context held as a possible preload: delivered where it came, if a tab holds the context
         if (realm === undefined && !deferred) {
-          Preloads.defer(state, event.source.realm, () => {
+          const sourceRealm = event.source.realm
+          const rawHandle = event.data.type === "object" ? event.data.handle : undefined
+          const held = Preloads.defer(state, sourceRealm, () => {
+            if (rawHandle !== undefined) {
+              const handles = deferredHandles.get(sourceRealm)
+              if (handles !== undefined) {
+                handles.delete(rawHandle)
+                if (handles.size === 0) deferredHandles.delete(sourceRealm)
+              }
+            }
             if (closed) return
             deliver(event, true)
           })
+          if (held && rawHandle !== undefined) {
+            let handles = deferredHandles.get(sourceRealm)
+            if (handles === undefined) {
+              handles = new Set()
+              deferredHandles.set(sourceRealm, handles)
+            }
+            handles.add(rawHandle)
+          }
         }
         return
       }
@@ -185,7 +232,7 @@ export const prepare = Effect.fnUntraced(
         bucket.messages.push({ event, deferred })
         return
       }
-      if (parked.has(realm.bidi)) flushRealm(realm)
+      if (parked.has(realm.bidi)) flushRealm(realm, "start")
       if (failed.has(realm.id)) {
         if (event.data.type === "object" && event.data.handle !== undefined) {
           disownHandles(state, realm.bidi, [event.data.handle])
@@ -193,13 +240,19 @@ export const prepare = Effect.fnUntraced(
         return
       }
       known.set(event.source.realm, realm)
+      if (pendingDeliveries.has(realm.bidi)) {
+        const item = queuedItem(realm, event, deferred)
+        if (item !== undefined) enqueueDelivery(realm.bidi, item, "start")
+        return
+      }
       if (event.data.type === "object" && event.data.handle !== undefined) {
-        const handle = state.ids.handle()
-        state.handles.set(handle, { handle: event.data.handle, realm: realm.bidi })
         if (deferred) {
-          enqueueCapture(realm.bidi, bridge.captured(realm.id, handle, () => !closed))
+          const item = queuedItem(realm, event, true)
+          if (item !== undefined) enqueueDelivery(realm.bidi, item, "later")
           return
         }
+        const handle = state.ids.handle()
+        state.handles.set(handle, { handle: event.data.handle, realm: realm.bidi })
         return bridge.captured(realm.id, handle, () => !realm.ended)
       }
       if (event.data.type !== "string") return
@@ -234,7 +287,7 @@ export const prepare = Effect.fnUntraced(
         return
       }
       if (!known.delete(realm.bidi)) return
-      const pending = pendingCaptures.get(realm.bidi)
+      const pending = pendingDeliveries.get(realm.bidi)
       if (pending !== undefined) {
         pending.ended = { id: realm.id, reason }
         return
@@ -250,21 +303,43 @@ export const prepare = Effect.fnUntraced(
           list = new Set()
           table.set(state, list)
         }
-        list.add(flushRealm)
+        list.add(flushOnDelivered)
       }),
       () =>
         Effect.sync(() => {
           closed = true
+          const toDisown = new Map<Script.Realm, Array<Script.Handle>>()
+          const collect = (realm: Script.Realm, handles: ReadonlyArray<Script.Handle>) => {
+            if (handles.length === 0) return
+            let list = toDisown.get(realm)
+            if (list === undefined) {
+              list = []
+              toDisown.set(realm, list)
+            }
+            list.push(...handles)
+          }
           for (const [bidi, bucket] of parked) {
-            disownHandles(state, bidi as Script.Realm, parkedHandles(bucket.messages))
+            collect(bidi as Script.Realm, parkedHandles(bucket.messages))
+          }
+          for (const [bidi, entry] of pendingDeliveries) {
+            const handles: Array<Script.Handle> = []
+            for (const item of entry.queue) {
+              if (item.handle !== undefined) handles.push(item.handle)
+            }
+            collect(bidi as Script.Realm, handles)
+          }
+          for (const [bidi, handles] of deferredHandles) {
+            collect(bidi, Array.from(handles))
           }
           parked.clear()
+          deferredHandles.clear()
           failed.clear()
-          pendingCaptures.clear()
+          pendingDeliveries.clear()
+          for (const [bidi, handles] of toDisown) disownHandles(state, bidi, handles)
           state.realmEnds.delete(ended)
           const list = flushers?.get(state)
           if (list !== undefined) {
-            list.delete(flushRealm)
+            list.delete(flushOnDelivered)
             if (list.size === 0) flushers?.delete(state)
           }
         })

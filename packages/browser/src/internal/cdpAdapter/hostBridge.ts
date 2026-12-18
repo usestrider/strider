@@ -189,6 +189,7 @@ export const prepare = Effect.fnUntraced(
         deferred = new Map()
         awaiting.set(target, deferred)
       }
+      let closed = false
       const known = new Map<string, L1Target.RealmId>()
       const holder = {
         bridge,
@@ -208,6 +209,10 @@ export const prepare = Effect.fnUntraced(
               message.args[0]?.value !== "__striderWebSocketCapture:" + bridge.token ||
               message.args[1]?.objectId === undefined
             ) return
+            if (closed) {
+              releaseCapture(state, target, message)
+              return
+            }
             if (!holder.overflow && holder.captures.length < maxPendingCaptures) holder.captures.push(message)
             else {
               releaseCapture(state, target, message)
@@ -222,7 +227,7 @@ export const prepare = Effect.fnUntraced(
       yield* events.pipe(
         Stream.runForEach((event) =>
           Effect.sync(() => {
-            if (event.name !== bridge.name) return
+            if (closed || event.name !== bridge.name) return
             const realm = state.realmsByContext.get(contextKey(target, event.executionContextId))
             if (!isReady(realm)) {
               if (holder.overflow) {
@@ -244,7 +249,7 @@ export const prepare = Effect.fnUntraced(
           })
         ),
         Effect.onExit((exit) =>
-          Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ?
+          closed || (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)) ?
             Effect.void :
             Target.getTargets().pipe(
               Protocol.on(state.root()),
@@ -267,12 +272,20 @@ export const prepare = Effect.fnUntraced(
       )
       const created = yield* target.session.subscribe(Runtime.executionContextCreated).pipe(Scope.provide(lifetime))
       yield* created.pipe(
-        Stream.runForEach(() => Effect.sync(() => flush(state, target))),
+        Stream.runForEach(() =>
+          Effect.sync(() => {
+            if (!closed) flush(state, target)
+          })
+        ),
         Effect.forkIn(lifetime)
       )
       const committed = yield* target.session.subscribe(Page.frameNavigated).pipe(Scope.provide(lifetime))
       yield* committed.pipe(
-        Stream.runForEach(() => Effect.sync(() => flush(state, target))),
+        Stream.runForEach(() =>
+          Effect.sync(() => {
+            if (!closed) flush(state, target)
+          })
+        ),
         Effect.forkIn(lifetime)
       )
       const destroyed = yield* target.session.subscribe(Runtime.executionContextDestroyed).pipe(
@@ -281,6 +294,7 @@ export const prepare = Effect.fnUntraced(
       yield* destroyed.pipe(
         Stream.runForEach((event) =>
           Effect.sync(() => {
+            if (closed) return
             const id = known.get(event.executionContextUniqueId ?? "")
             if (id !== undefined) {
               known.delete(event.executionContextUniqueId ?? "")
@@ -296,6 +310,7 @@ export const prepare = Effect.fnUntraced(
       yield* cleared.pipe(
         Stream.runForEach(() =>
           Effect.sync(() => {
+            if (closed) return
             const reason = target.page === undefined ? state.browserEnd : closingReason(state, target.page)
             for (const realm of known.values()) bridge.ended(realm, reason)
             known.clear()
@@ -306,34 +321,38 @@ export const prepare = Effect.fnUntraced(
       commands.push(Runtime.addBinding({ name: bridge.name }))
       yield* Scope.addFinalizer(
         lifetime,
-        Runtime.removeBinding({ name: bridge.name }).pipe(
-          Protocol.on(target.session),
-          Effect.ignore,
-          Effect.andThen(Effect.suspend(() =>
-            Effect.forEach(
-              holder.captures.splice(0),
-              (event) =>
-                event.args[1]?.objectId === undefined
-                  ? Effect.void
-                  : Runtime.releaseObject({ objectId: event.args[1].objectId }).pipe(
-                    Protocol.on(target.session),
-                    Effect.ignore
-                  ),
-              { concurrency: "unbounded", discard: true }
+        Effect.suspend(() => {
+          // Retire synchronously before sending `Runtime.removeBinding` so `flush` and incoming events cannot
+          // deliver parked captures or binding calls while teardown is in flight.
+          closed = true
+          const parkedCaptures = holder.captures.splice(0)
+          holder.events.length = 0
+          holder.failed.clear()
+          names.delete(bridge.name)
+          deferred.delete(bridge.name)
+          if (deferred.size === 0) awaiting.delete(target)
+          if (names.size === 0) {
+            if (target.event.handlers === installation.table) target.event.handlers = installation.base
+            installs.delete(target)
+          }
+          return Runtime.removeBinding({ name: bridge.name }).pipe(
+            Protocol.on(target.session),
+            Effect.ignore,
+            Effect.andThen(
+              Effect.forEach(
+                parkedCaptures,
+                (event) =>
+                  event.args[1]?.objectId === undefined
+                    ? Effect.void
+                    : Runtime.releaseObject({ objectId: event.args[1].objectId }).pipe(
+                      Protocol.on(target.session),
+                      Effect.ignore
+                    ),
+                { concurrency: "unbounded", discard: true }
+              )
             )
-          )),
-          Effect.andThen(Effect.sync(() => {
-            holder.events.length = 0
-            holder.failed.clear()
-            names.delete(bridge.name)
-            deferred.delete(bridge.name)
-            if (deferred.size === 0) awaiting.delete(target)
-            if (names.size === 0) {
-              if (target.event.handlers === installation.table) target.event.handlers = installation.base
-              installs.delete(target)
-            }
-          }))
-        )
+          )
+        })
       )
     }
     if (send) yield* Effect.forEach(commands, (command) => command.pipe(Protocol.on(target.session)), { discard: true })
