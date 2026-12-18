@@ -1752,9 +1752,12 @@ export interface Locator extends ReadonlyLocator {
    * - The gesture is guarded: the first of its pointer, mouse, touch, and click events must land in the element that
    *   receives the pointer for it: its nearest enclosing `button`, `[role=button]`, `a`, or `[role=link]`, found
    *   through shadow roots and slots, or else the element itself, which an `input`, `textarea`, `select`, or
-   *   editable element always is. If the page covered it between the checks and the input, the gesture is stopped before the page's handlers see
-   *   it, and the action checks again. With `receivesPointer` disabled the gesture isn't guarded, and lands on
-   *   whatever covers the element.
+   *   editable element always is. On pages with frames, other live, non-navigating documents on the page also carry
+   *   a lightweight stray-document guard so a gesture diverted into a sibling, parent, or child document when the page
+   *   shifts or covers an iframe after the last check is stopped before that document's handlers see it, and the
+   *   action checks again. If the page covered the element in its own document between the checks and the input, the
+   *   gesture is stopped there too, and the action checks again. With `receivesPointer` disabled the gesture isn't
+   *   guarded, and lands on whatever covers the element.
    * - After the input, the click waits for the guard to report whether it stopped the gesture (on Chromium, through
    *   its utility-world verdict event or the detached removal's reply, whichever arrives first). It doesn't wait for a
    *   navigation it starts to finish, so a click on a link whose server is slow to answer returns once the gesture is
