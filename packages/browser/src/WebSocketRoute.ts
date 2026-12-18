@@ -548,7 +548,8 @@ export interface Connection {
   >
   /**
    * Answers the page with a mock instead of connecting to the server, and produces the connection's `Decision` for
-   * the handler to return. It fails with `InvalidState` if the connection was already decided.
+   * the handler to return. It fails with `TargetGone` once the connection's realm has retired, and with `InvalidState`
+   * if the connection was already decided or closed on a live realm.
    *
    * **Example** (Echoing every message)
    *
@@ -566,8 +567,8 @@ export interface Connection {
   /**
    * Connects the page's socket to the real server from inside the page, so cookies, origin, and TLS stay the
    * browser's own. Messages are forwarded unchanged unless a handler takes a direction over. The `Server` it produces
-   * is the connection's `Decision`, for the handler to return. It fails with `InvalidState` if the connection was
-   * already decided.
+   * is the connection's `Decision`, for the handler to return. It fails with `TargetGone` once the connection's realm
+   * has retired, and with `InvalidState` if the connection was already decided or closed on a live realm.
    *
    * **Example** (Dropping messages the server must not see)
    *
@@ -589,8 +590,9 @@ export interface Connection {
   ): Effect.Effect<Server, WebSocketRouteError | Target.TargetGone | Deadline.Timeout, R>
   /**
    * Fails the page's socket instead of answering it: the page sees an `error` event and then a close with code 1006,
-   * as for a server it cannot reach. It produces the connection's `Decision` for the handler to return, and fails
-   * with `InvalidState` if the connection was already decided.
+   * as for a server it cannot reach. It produces the connection's `Decision` for the handler to return. It fails with
+   * `TargetGone` once the connection's realm has retired, and with `InvalidState` if the connection was already decided
+   * or closed on a live realm.
    *
    * **Example** (Refusing sockets to one host)
    *
