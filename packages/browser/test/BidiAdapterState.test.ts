@@ -11937,7 +11937,7 @@ describe("BiDi null realm lookup retry", () => {
       let initialAttempts = 0
       let settleAttempts = 0
       const world = yield* withPage({
-        "script.callFunction": Effect.suspend(() => {
+        "script.callFunction": Effect.suspend<unknown, Protocol.ProtocolError, never>(() => {
           if (initialAttempts < 3) {
             initialAttempts++
             if (initialAttempts < 3) return Effect.fail(nullRealmError("script.callFunction"))
@@ -12051,7 +12051,7 @@ describe("BiDi null realm lookup retry", () => {
       let disownAttempts = 0
       const disownDone = yield* Deferred.make<void>()
       const evalWorld = yield* withPage({
-        "script.callFunction": Effect.suspend(() => {
+        "script.callFunction": Effect.suspend<unknown, Protocol.ProtocolError, never>(() => {
           // First call is evaluate returning an Error exception with a handle; subsequent calls are stackOf
           if (stackAttempts === 0) {
             stackAttempts = 1
