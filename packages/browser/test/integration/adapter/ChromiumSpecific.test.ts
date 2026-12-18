@@ -31,6 +31,7 @@ import * as Fiber from "effect/Fiber"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Queue from "effect/Queue"
 import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
@@ -1918,6 +1919,115 @@ describe("Chromium adapter, CDP only", () => {
               }))
               assert.strictEqual(yield* page.evaluateInMainWorld(() => (window as any).log), "1", order.join(", "))
             }).pipe(Effect.provide(recordingDrags(order)))
+          }),
+        timeout
+      )
+
+      for (
+        const [kind, fixture] of [
+          [
+            "a draggable inside a closed shadow root",
+            `<script>window.log=''</script><div id="host" style="position:absolute;left:10px;top:10px;width:60px;height:60px"></div><script>host.attachShadow({mode:'closed'}).innerHTML=\`<div id="source" draggable="true" ondragstart="window.log+='1'" style="width:60px;height:60px;background:red">Source</div>\`;window.dragPoint={x:40,y:40}</script><div id="target" ondragenter="log+='2'" ondragover="event.preventDefault();log+='3'" ondrop="event.preventDefault();log+='4'" style="position:absolute;left:300px;top:10px;width:60px;height:60px;background:gray">Target</div>`
+          ],
+          [
+            "a draggable host with a closed shadow root",
+            `<script>window.log=''</script><div id="host" draggable="true" ondragstart="window.log+='1'" style="position:absolute;left:10px;top:10px;width:60px;height:60px"></div><script>host.attachShadow({mode:'closed'}).innerHTML=\`<div id="inner" style="width:60px;height:60px;background:red">Host</div>\`;window.dragPoint={x:40,y:40}</script><div id="target" ondragenter="log+='2'" ondragover="event.preventDefault();log+='3'" ondrop="event.preventDefault();log+='4'" style="position:absolute;left:300px;top:10px;width:60px;height:60px;background:gray">Target</div>`
+          ],
+          [
+            "a text selection inside a closed shadow root",
+            `<script>window.log=''</script><div id="host" style="position:absolute;left:10px;top:10px;width:160px;height:40px"></div><script>const root=host.attachShadow({mode:'closed'});root.innerHTML=\`<span id="source" style="font:20px sans-serif">Drag text</span>\`;const source=root.getElementById('source');source.addEventListener('dragstart',()=>{window.log+='1'});const range=document.createRange();range.selectNodeContents(source);const sel=getSelection();sel.removeAllRanges();sel.addRange(range);const rect=range.getBoundingClientRect();window.dragPoint={x:rect.left+rect.width/2,y:rect.top+rect.height/2}</script><div id="target" ondragenter="log+='2'" ondragover="event.preventDefault();log+='3'" ondrop="event.preventDefault();log+='4'" style="position:absolute;left:300px;top:10px;width:60px;height:60px;background:gray">Target</div>`
+          ]
+        ] as const
+      ) {
+        it.effect(
+          `enters the target while held and drops a drag from ${kind}`,
+          () =>
+            Effect.gen(function*() {
+              const served = yield* site
+              const order: Array<string> = []
+              yield* Effect.gen(function*() {
+                const page = yield* Browser.newPage()
+                yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(fixture)}`, { waitUntil: "load" })
+                const point = yield* page.evaluateInMainWorld(() =>
+                  (window as unknown as { dragPoint: { x: number; y: number } }).dragPoint
+                )
+                yield* page.mouse.move(point)
+                yield* Effect.scoped(Effect.gen(function*() {
+                  const held = yield* page.mouse.hold("left")
+                  yield* page.locator("#target").hover()
+                  const whileHeld = yield* page.evaluateInMainWorld(() => (window as any).log)
+                  assert.strictEqual(whileHeld, "12", order.join(", "))
+                  yield* held.release
+                }))
+                const after = yield* page.evaluateInMainWorld(() => (window as any).log)
+                assert.strictEqual(after, "1234", order.join(", "))
+              }).pipe(Effect.provide(recordingDrags(order)))
+            }),
+          timeout
+        )
+      }
+
+      it.effect(
+        "drops a dragTo from inside a closed shadow root when dragIntercepted arrives after the held move",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const order: Array<string> = []
+            const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
+              const releaseDrag = yield* Deferred.make<void>()
+              const inbox = yield* Queue.unbounded<string, Transport.TransportError | Cause.Done>()
+              yield* transport.messages.pipe(
+                Stream.runForEach((message) => {
+                  if (!message.includes("\"Input.dragIntercepted\"")) {
+                    return Queue.offer(inbox, message).pipe(Effect.asVoid)
+                  }
+                  return Deferred.await(releaseDrag).pipe(
+                    Effect.timeoutOption("150 millis"),
+                    Effect.andThen(Effect.sync(() => {
+                      order.push("dragIntercepted")
+                    })),
+                    Effect.andThen(Queue.offer(inbox, message)),
+                    Effect.asVoid,
+                    Effect.forkScoped
+                  )
+                }),
+                Effect.matchCauseEffect({
+                  onFailure: (cause) => Queue.failCause(inbox, cause),
+                  onSuccess: () => Queue.end(inbox)
+                }),
+                Effect.forkScoped
+              )
+              return yield* CdpAdapter.connect({
+                ...transport,
+                send: (message) =>
+                  Effect.suspend(() => {
+                    const wire = JSON.parse(message)
+                    if (wire.method === "Input.dispatchMouseEvent") {
+                      order.push(`mouse ${wire.params.type}`)
+                      if (wire.params.type === "mouseReleased") {
+                        return transport.send(message).pipe(
+                          Effect.tap(() => Deferred.succeed(releaseDrag, undefined))
+                        )
+                      }
+                    } else if (wire.method === "Input.dispatchDragEvent") order.push(`drag ${wire.params.type}`)
+                    else if (wire.method === "Input.setInterceptDrags") {
+                      order.push(`setInterceptDrags ${wire.params.enabled}`)
+                    }
+                    return transport.send(message)
+                  }),
+                messages: Stream.fromQueue(inbox)
+              }, { sink, ownership: "launched" })
+            }))
+            const fixture =
+              `<script>window.log=''</script><div id="host" style="position:absolute;left:10px;top:10px;width:60px;height:60px"></div><script>host.attachShadow({mode:'closed'}).innerHTML=\`<div id="source" draggable="true" ondragstart="window.log+='1'" style="width:60px;height:60px;background:red">Source</div>\`</script><div id="target" ondragenter="log+='2'" ondragover="event.preventDefault();log+='3'" ondrop="event.preventDefault();log+='4'" style="position:absolute;left:300px;top:10px;width:60px;height:60px;background:gray">Target</div>`
+            yield* Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(fixture)}`, { waitUntil: "load" })
+              yield* page.locator("#host").dragTo(page.locator("#target"))
+              const log = yield* page.evaluateInMainWorld(() => (window as any).log)
+              assert.strictEqual(log, "1234", order.join(", "))
+            }).pipe(Effect.provide(backend))
           }),
         timeout
       )
