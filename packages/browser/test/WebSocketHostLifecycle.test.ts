@@ -1228,3 +1228,69 @@ it.effect("keeps the announced close reason when an in-flight send gets a later 
         : Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
   )
 })
+
+const openSocketForShutdown = Effect.fnUntraced(function*(getBridge: () => Adapter.HostBridge) {
+  const opened = yield* Deferred.make<WebSocketRoute.Connection>()
+  const context = yield* Browser.newContext()
+  const registration = yield* context.routeWebSocket(
+    "**",
+    (socket) => socket.open({}).pipe(Effect.tap(() => Deferred.succeed(opened, socket))),
+    { implementation: "script" }
+  )
+  const bridge = getBridge()
+  const realm = Target.RealmId.make("R-browser-shutdown")
+  assert.isTrue(bridge.receive(
+    realm,
+    Effect.succeed(JSON.stringify({ token: bridge.token, type: "create", id: "1", url: "ws://example.com/" })),
+    { _tag: "Worker", realm },
+    { isAlive: () => true }
+  ))
+  return { socket: yield* Deferred.await(opened), registration }
+})
+
+it.effect("closes open sockets when the browser scope ends during registration removal", () =>
+  Effect.gen(function*() {
+    const outer = yield* Effect.scope
+    const opened = yield* Deferred.make<WebSocketRoute.Connection>()
+    const removing = yield* Deferred.make<void>()
+    const removed = yield* Deferred.make<void>()
+    yield* harness(
+      (getBridge) =>
+        Effect.gen(function*() {
+          const { registration, socket } = yield* openSocketForShutdown(getBridge)
+          yield* Deferred.succeed(opened, socket)
+          yield* registration.remove.pipe(Deferred.into(removed), Effect.forkIn(outer))
+          // Leaving the browser layer interrupts the pending remove command.
+          yield* Deferred.await(removing)
+        }),
+      (_realm, request) =>
+        request.functionDeclaration.includes("\"type\":\"remove\"")
+          ? Deferred.succeed(removing, undefined).pipe(Effect.andThen(Effect.never))
+          : Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
+    )
+    yield* Deferred.await(removed)
+    const socket = yield* Deferred.await(opened)
+    assert.strictEqual(yield* socket.status, "closed")
+  }))
+
+it.effect("reports realm loss to a retained endpoint when removal starts after browser shutdown", () =>
+  Effect.gen(function*() {
+    const retained = yield* Deferred.make<{
+      socket: WebSocketRoute.Connection
+      registration: WebSocketRoute.Registration
+    }>()
+    yield* harness(
+      (getBridge) =>
+        openSocketForShutdown(getBridge).pipe(
+          Effect.flatMap((pair) => Deferred.succeed(retained, pair)),
+          Effect.asVoid
+        ),
+      () => Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
+    )
+    const { registration, socket } = yield* Deferred.await(retained)
+    yield* registration.remove
+    assert.strictEqual(yield* socket.status, "closed")
+    const close = yield* socket.page.close().pipe(Effect.result)
+    assert.strictEqual(close._tag, "Failure")
+    if (close._tag === "Failure") assert.isTrue(Target.isTargetGone(close.failure))
+  }))
