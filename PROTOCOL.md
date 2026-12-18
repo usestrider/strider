@@ -465,9 +465,10 @@ Adapter responsibilities:
   bridge reports connections or events for it. On CDP, at most 4096 early binding envelopes (matching the host bridge
   admission bound) and 64 captures per target wait for their realm to be delivered; overflow releases parked captures
   and fails each delivered main realm on the target once; destroying a realm while held discards its parked captures
-  and events and releases parked capture object IDs (`HostBridge.discard`), bridge teardown retires the holder
-  synchronously before sending `Runtime.removeBinding` (discarding parked calls and releasing parked captures), and
-  `webSocketGate` flushes parked bridge items only after `state.buffer.flush`. BiDi uses channel-valued arguments of
+  and events and releases parked capture object IDs (`HostBridge.discard`), bridge teardown marks the holder closed
+  synchronously before sending `Runtime.removeBinding` (discarding parked calls and releasing parked or in-flight
+  captures while keeping capture-marker suppression active until removal settles), and `webSocketGate` flushes parked
+  bridge items only after `state.buffer.flush`. BiDi uses channel-valued arguments of
   scoped preloads and immediate realm calls, parking `script.message` events whenever the realm is pending or not yet
   delivered (including during `Preloads.defer` replay, bounded at 4096 per realm with overflow disowning parked
   handles and failing the realm once delivered), draining parked captures, string messages, and realm-end
