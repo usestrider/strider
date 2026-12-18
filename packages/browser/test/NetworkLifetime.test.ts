@@ -555,6 +555,75 @@ describe("Provisional hop adoption", () => {
       assert.deepStrictEqual(kept.fulfilled, body)
     }))
 
+  it.effect("evicts unretained non-response aliases first to keep adopted aliases bounded", () =>
+    Effect.gen(function*() {
+      const fold = yield* Fold.make({ release: () => Effect.void })
+      const finish = (hop: NetworkRequest.HopId, at: NetworkRequest.NetworkRequest["at"]) =>
+        fold.sink({
+          _tag: "RequestFinished",
+          hop,
+          transferBytes: Option.none(),
+          bodyBytes: Option.none(),
+          requestHeadersBytes: Option.none(),
+          responseHeadersBytes: Option.none(),
+          at
+        })
+
+      // Hop 0: finished navigation request whose response stays in `responses` after `hops` evicts it.
+      const navReq = request(0, {
+        _tag: "Document",
+        navigable: page,
+        navigation: Option.some("nav-0" as PageNavigation.Id)
+      })
+      const navAlias = "pause-nav.0" as NetworkRequest.HopId
+      const navResponse = new NetworkResponse.NetworkResponse({
+        hop: navReq.hop,
+        url: navReq.url,
+        status: 200 as NetworkResponse.StatusCode,
+        statusText: "OK",
+        httpVersion: Option.none(),
+        serverAddress: Option.none(),
+        securityDetails: Option.none(),
+        headerFields: [],
+        headers: Headers.empty,
+        servedBy: "network",
+        at: navReq.at
+      })
+      yield* fold.sink({ _tag: "HopIssued", hop: navAlias })
+      yield* fold.sink({ _tag: "RequestSent", request: navReq, adopted: navAlias })
+      yield* fold.sink({ _tag: "ResponseReceived", response: navResponse })
+      yield* finish(navReq.hop, navReq.at)
+
+      // Hop 1: finished non-navigation request absent from `responses` once `hops` evicts it.
+      const plainReq = request(1, { _tag: "Unattributed" })
+      const plainAlias = "pause-plain.0" as NetworkRequest.HopId
+      yield* fold.sink({ _tag: "HopIssued", hop: plainAlias })
+      yield* fold.sink({ _tag: "RequestSent", request: plainReq, adopted: plainAlias })
+      yield* finish(plainReq.hop, plainReq.at)
+
+      // Hop 2: ordinary unadopted request so both hop 0 and hop 1 leave `hops` by the time `adoptedHops` overflows.
+      const unadopted = request(2, { _tag: "Unattributed" })
+      yield* fold.sink({ _tag: "RequestSent", request: unadopted })
+      yield* finish(unadopted.hop, unadopted.at)
+
+      // Push both hop 0 and hop 1 out of `hops` and overflow `adoptedHops` by 1.
+      for (let i = 3; i <= Fold.maxHops + 1; i++) {
+        const next = request(i, { _tag: "Unattributed" })
+        const adopted = `pause-${i}.0` as NetworkRequest.HopId
+        yield* fold.sink({ _tag: "HopIssued", hop: adopted })
+        yield* fold.sink({ _tag: "RequestSent", request: next, adopted })
+        yield* finish(next.hop, next.at)
+      }
+
+      assert.isTrue(Option.isNone(fold.hop(navReq.hop)))
+      assert.isTrue(Option.isNone(fold.hop(plainReq.hop)))
+      // The alias whose response is still retained in `responses` stays reachable.
+      assert.deepStrictEqual(fold.response(navAlias), Option.some(navResponse))
+      // The unretained non-response alias was evicted to enforce the `maxHops` bound, so `HopIssued` accepts it again.
+      yield* fold.sink({ _tag: "HopIssued", hop: plainAlias })
+      assert.isTrue(Option.isSome(fold.issuedHop(plainAlias)))
+    }))
+
   it.effect("routes post-RequestSent fulfilled, rollback, and continued calls through the adopted alias", () =>
     Effect.gen(function*() {
       const fold = yield* Fold.make({ release: () => Effect.void })

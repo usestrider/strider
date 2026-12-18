@@ -404,7 +404,7 @@ export interface Attribution {
  * The hop a pause named for a request whose Network event hadn't come, which the model is told of. An unredirected
  * initial hop reserves its request id (`request.0`); a provisional hop (for an early-paused redirect) takes its own
  * hop id without reserving `attribution.request`, to be adopted onto the real hop when `Network.requestWillBeSent`
- * arrives.
+ * arrives or when an unannounced dedicated-worker script redirect is reconstructed.
  */
 export const pendingHop = (
   state: State,

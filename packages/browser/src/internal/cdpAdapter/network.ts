@@ -297,11 +297,14 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
   // A pause still waiting for this request's event won't get it
   resumeUndecided(state, target, requestId)
   dropCarried(state, requestId)
+  const request = state.requests.get(key)
+  if (request !== undefined && !Deferred.isDoneUnsafe(request.finished) && request.workerScript) {
+    unannouncedRedirects(state, request, undefined)
+  }
   dropPending(state, key)
   dropAttempted(state, target, requestId)
   state.unreported.delete(key)
   const routed = state.routeFailed.delete(key)
-  const request = state.requests.get(key)
   dropProxyAuth(target, request, requestId)
   dropUnroutedAuthPauses(state, target, request, requestId)
   if (!routed) endAuthObligations(state, target, request, requestId, "cdp:Network.loadingFailed")
@@ -316,7 +319,6 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
     return
   }
   if (Deferred.isDoneUnsafe(request.finished)) return
-  if (request.workerScript) unannouncedRedirects(state, request, undefined)
   request.frame?.page.context.requestTiming?.delete(request.hop)
   request.frame?.page.context.requestSizes?.delete(request.hop)
   // Keep the failed hop eligible for late sent headers. Earlier redirect obligations

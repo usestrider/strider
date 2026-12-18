@@ -15359,6 +15359,61 @@ describe("Pending attribution queue and hop adoption", () => {
       }).pipe(Effect.scoped))
   }
 
+  it.effect("adopts a reconstructed worker redirect and withdraws leftover pending pauses on Network.loadingFailed", () =>
+    Effect.gen(function*() {
+      const { state, page, target, facts } = yield* withPage()
+      Object.assign(target, { page })
+      allowIntercept(state, page)
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const ev = { state, target, received: 0 }
+      const scriptUrl = `${origin}/worker.js`
+      const nextUrl = `${origin}/worker-v2.js`
+      const leftoverUrl = `${origin}/worker-v3.js`
+
+      handlers.apply("Network.requestWillBeSent", {
+        ...sent(scriptUrl),
+        loaderId: "",
+        documentURL: scriptUrl,
+        type: "Script",
+        frameId: undefined
+      }, ev)
+      handlers.apply("Fetch.requestPaused", pause("w0", scriptUrl), ev)
+      yield* Obligations.resolve(state, [...state.obligations.keys()][0]!, {
+        _tag: "Continue",
+        overrides: Option.none()
+      })
+      handlers.apply("Fetch.requestPaused", pause("w1", nextUrl, { redirectedRequestId: "w0" }), ev)
+      yield* Obligations.resolve(state, [...state.obligations.keys()][0]!, {
+        _tag: "Continue",
+        overrides: Option.none()
+      })
+      handlers.apply("Fetch.requestPaused", pause("w2", leftoverUrl, { redirectedRequestId: "w1" }), ev)
+      const queue = state.pendingAttribution.get(State.requestKey(target, "R1"))!
+      const w1Issued = queue[0]!.hop!
+      const w2Issued = queue[1]!.hop!
+
+      handlers.apply("Network.responseReceivedExtraInfo", {
+        requestId: "R1",
+        blockedCookies: [],
+        headers: { Location: nextUrl },
+        statusCode: 302
+      }, ev)
+      handlers.apply("Network.loadingFailed", {
+        requestId: "R1",
+        timestamp: 1,
+        type: "Script",
+        errorText: "net::ERR_FAILED"
+      }, ev)
+      assert.strictEqual(state.pendingAttribution.size, 0)
+
+      yield* state.buffer.flush
+      const sentFacts = facts.filter((fact) => fact._tag === "RequestSent")
+      assert.strictEqual(sentFacts.length, 2)
+      assert.strictEqual(sentFacts[1]!.adopted, w1Issued)
+      const withdrawn = facts.filter((fact) => fact._tag === "HopWithdrawn")
+      assert.deepStrictEqual(withdrawn, [{ _tag: "HopWithdrawn", hop: w2Issued, targetClosed: false }])
+    }).pipe(Effect.scoped))
+
   it.effect("withdraws every queued pending hop when its target or page closes", () =>
     Effect.gen(function*() {
       const { state, page, target, facts } = yield* withPage()

@@ -225,14 +225,21 @@ const paused = (
       target.proxyAuth.set(params.requestId, { networkId: params.networkId, attempted: false })
     }
   }
+  const key = params.networkId === undefined ? undefined : requestKey(target, params.networkId)
+  let queue = key === undefined ? undefined : state.pendingAttribution.get(key)
+  const queuedPredecessor = params.redirectedRequestId !== undefined &&
+    queue?.some((entry) => entry.fetchId === params.redirectedRequestId) === true
+  const queuedSelf = queue?.some((entry) => entry.fetchId === params.requestId) === true
   // Fetch ids identify requests, while a Network id spans a redirect chain. A matching Fetch id
-  // survives a URL override and both pause phases. Otherwise a different observed id or URL belongs
-  // to a later hop, whose Network event can still be waiting. An initial Network hop
-  // cannot own a pause naming a predecessor. Beyond that hop, an unobserved Fetch identity on a
-  // repeated URL still cannot distinguish an early pause from a late one.
+  // survives a URL override and both pause phases. Otherwise a different observed id, a URL
+  // mismatch, an already-queued pause id, or a predecessor still queued in `pendingAttribution`
+  // belongs to a later hop whose Network event can still be waiting. An initial Network hop cannot
+  // own a pause naming a predecessor. Beyond that hop, an unobserved Fetch identity on a repeated
+  // URL with no queued predecessor still cannot distinguish an early pause from a late one.
   const request = known !== undefined &&
       (known.attribution.fetchId === params.requestId ||
         (known.attribution.fetchId === undefined && known.url === params.request.url &&
+          !queuedPredecessor && !queuedSelf &&
           (known.redirects > 0 || params.redirectedRequestId === undefined)))
     ? known
     : undefined
@@ -246,10 +253,8 @@ const paused = (
   ) {
     ;(target.unroutedAuthPauses ??= new Map()).set(params.requestId, params.networkId)
   }
-  const key = params.networkId === undefined ? undefined : requestKey(target, params.networkId)
   let attribution: Attribution | undefined = request?.attribution
   if (attribution === undefined && key !== undefined) {
-    let queue = state.pendingAttribution.get(key)
     attribution = queue?.find((entry) => entry.fetchId === params.requestId)
     if (attribution === undefined) {
       attribution = {

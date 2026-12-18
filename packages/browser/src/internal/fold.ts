@@ -277,9 +277,22 @@ export const make = Effect.fnUntraced(function*(options: {
     if (Option.isSome(hop.context)) hop.context.value.sizes?.delete(hop.request.hop)
     Deferred.doneUnsafe(hop.sentKnown, Effect.void)
   })
-  // Provisional hops adopted onto a real hop by `RequestSent.adopted`, bounded as the hops are
+  // Provisional hops adopted onto a real hop by `RequestSent.adopted`, bounded as the hops are, keeping aliases whose
+  // target hop is still retained
   const adoptedHops = new Map<NetworkRequest.HopId, NetworkRequest.HopId>()
   const canonicalHop = (hop: NetworkRequest.HopId): NetworkRequest.HopId => adoptedHops.get(hop) ?? hop
+  const evictAdopted = () => {
+    let fallback: NetworkRequest.HopId | undefined = undefined
+    for (const [alias, target] of adoptedHops) {
+      if (Option.isSome(hops.get(target))) continue
+      if (!responses.has(target)) {
+        adoptedHops.delete(alias)
+        return
+      }
+      fallback ??= alias
+    }
+    adoptedHops.delete(fallback ?? adoptedHops.keys().next().value!)
+  }
   // The requests routes changed before their request event came, which the event's hop takes, bounded as the hops are
   const continuedEarly = new Map<NetworkRequest.HopId, Model.ContinuedRequest>()
   // Bodies routes fulfilled hops with before the hops' request events, bounded as the hops are
@@ -1241,7 +1254,7 @@ export const make = Effect.fnUntraced(function*(options: {
           if (adopted !== undefined) {
             adoptedHops.delete(adopted)
             adoptedHops.set(adopted, fact.request.hop)
-            if (adoptedHops.size > maxHops) adoptedHops.delete(adoptedHops.keys().next().value!)
+            if (adoptedHops.size > maxHops) evictAdopted()
           }
           publish(owner, fact.request, (events) => events.request, (events) => events.request)
           const kept = hops.get(fact.request.hop)
