@@ -5,20 +5,20 @@
 import {
   Capability,
   ConsoleMessage,
-  Deadline,
+  type Deadline,
   Download,
   Expect,
-  JSHandle,
+  type JSHandle,
   Locator,
   NetworkRequest,
   NetworkResponse,
   Page,
-  Snapshot,
-  Subscription,
-  Target,
-  UserContext
+  type Snapshot,
+  type Subscription,
+  type Target,
+  type UserContext
 } from "@usestrider/browser"
-import { Context, Effect, Schema, Scope } from "effect"
+import { Context, type Effect, Schema, type Scope } from "effect"
 import { HttpIncomingMessage } from "effect/http"
 import { describe, expect, it } from "tstyche"
 
@@ -248,9 +248,179 @@ describe("evaluation results are what arrives", () => {
     expect<JSHandle.Serialized<Point>>().type.toBe<{ readonly x: number }>()
   })
 
+  it("a user class matching EventTarget still arrives as its data", () => {
+    class UserEvents {
+      readonly count = 1
+      addEventListener() {}
+      removeEventListener() {}
+      dispatchEvent() {
+        return true
+      }
+    }
+    expect<UserEvents>().type.toBeAssignableTo<EventTarget>()
+    expect<JSHandle.Serialized<UserEvents>>().type.toBe<{ readonly count: 1 }>()
+  })
+
   it("DOM nodes don't cross by value", () => {
     expect<JSHandle.Serialized<HTMLElement>>().type.toBe<
       JSHandle.NotSerializable<"DOM nodes don't cross by value; use evaluateHandle">
     >()
+  })
+
+  it("built-in browser objects don't cross by value", () => {
+    type Refused = JSHandle.NotSerializable<
+      "Built-in browser objects such as URL don't cross by value; return the fields you need, or use evaluateHandle"
+    >
+    expect<JSHandle.Serialized<{ readonly url: URL }>>().type.toBe<{ readonly url: Refused }>()
+    // A performance entry's shape is a plain object's, so it types as its fields; the browser refuses it
+    expect<JSHandle.Serialized<Array<PerformanceMeasure>>>().type.toBe<
+      Array<{
+        readonly detail: any
+        readonly duration: number
+        readonly entryType: string
+        readonly name: string
+        readonly startTime: number
+      }>
+    >()
+    expect<JSHandle.Serialized<Performance>>().type.toBe<Refused>()
+    expect<JSHandle.Serialized<URLSearchParams>>().type.toBe<Refused>()
+  })
+
+  it("collections, and data shaped like a built-in's fields, still arrive", () => {
+    expect<JSHandle.Serialized<ReadonlyMap<string, number>>>().type.toBe<Map<string, number>>()
+    expect<JSHandle.Serialized<ReadonlySet<string>>>().type.toBe<Set<string>>()
+    expect<JSHandle.Serialized<ReadonlyArray<number>>>().type.toBe<Array<number>>()
+    type Rect = {
+      x: number
+      y: number
+      width: number
+      height: number
+      top: number
+      right: number
+      bottom: number
+      left: number
+    }
+    expect<JSHandle.Serialized<Rect>>().type.toBe<Rect>()
+    type Entry = { name: string; entryType: string; startTime: number; duration: number }
+    expect<JSHandle.Serialized<Entry>>().type.toBe<Entry>()
+  })
+
+  it("Errors don't cross by value, alone, nested, or as a subclass", () => {
+    type Refused = JSHandle.NotSerializable<
+      "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"
+    >
+    expect<JSHandle.Serialized<Error>>().type.toBe<Refused>()
+    expect<JSHandle.Serialized<TypeError>>().type.toBe<Refused>()
+    expect<JSHandle.Serialized<{ readonly e: Error }>>().type.toBe<{ readonly e: Refused }>()
+    expect<JSHandle.Serialized<Array<Error>>>().type.toBe<Array<Refused>>()
+    class AppError extends Error {
+      readonly code = 42
+    }
+    expect<JSHandle.Serialized<AppError>>().type.toBe<Refused>()
+    expect<JSHandle.Serialized<EvalError | RangeError | ReferenceError | SyntaxError | URIError | AggregateError>>()
+      .type.toBe<Refused>()
+    expect<JSHandle.Serialized<Error | string>>().type.toBe<Refused | string>()
+    expect<JSHandle.Serialized<Error | { value: number }>>().type.toBe<Refused | { value: number }>()
+    expect<JSHandle.Serialized<ReadonlyMap<Error, Error>>>().type.toBe<Map<Refused, Refused>>()
+    expect<JSHandle.Serialized<ReadonlySet<Error>>>().type.toBe<Set<Refused>>()
+  })
+
+  it("data with an Error's fields still arrives as data", () => {
+    expect<JSHandle.Serialized<{ name: string; message: string }>>().type.toBe<{ name: string; message: string }>()
+    expect<JSHandle.Serialized<{ name: string; message: string; stack: string }>>().type.toBe<
+      { name: string; message: string; stack: string }
+    >()
+    const fields = () => {
+      const e = new Error("x")
+      return { name: e.name, message: e.message, stack: e.stack }
+    }
+    expect<JSHandle.Serialized<ReturnType<typeof fields>>>().type.toBe<
+      { name: string; message: string; stack: string | undefined }
+    >()
+  })
+
+  it("plain data with a cause still arrives as data", () => {
+    const record = { name: "status", message: "offline", cause: "maintenance" }
+    expect<JSHandle.Serialized<typeof record>>().type.toBe<typeof record>()
+  })
+
+  it("an Error subclass with a required cause does not cross by value", () => {
+    class AppError extends Error {
+      override readonly cause = "maintenance"
+    }
+    expect<JSHandle.Serialized<AppError>>().type.toBe<
+      JSHandle.NotSerializable<
+        "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"
+      >
+    >()
+  })
+
+  it("data with an optional stack beside name and message is taken for an Error; an optional cause is not", () => {
+    expect<JSHandle.Serialized<{ name: string; message: string; cause?: unknown }>>().type.toBe<
+      { name: string; message: string; cause?: JSHandle.Serialized<unknown> }
+    >()
+    expect<JSHandle.Serialized<{ name: string; message: string; stack?: string }>>().type.toBe<
+      JSHandle.NotSerializable<
+        "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"
+      >
+    >()
+  })
+
+  it("an Error returned from evaluate is typed NotSerializable, so reading its fields is a compile error", () => {
+    type Refused = JSHandle.NotSerializable<
+      "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"
+    >
+    const isolated = page.evaluate(() => new Error("x"))
+    const main = page.evaluateInMainWorld(() => new Error("x"))
+    expect<Effect.Success<typeof isolated>>().type.toBe<Refused>()
+    expect<Effect.Success<typeof main>>().type.toBe<Refused>()
+    expect(isolated.pipe(Effect.map((error) => error.message))).type.toRaiseError()
+  })
+})
+
+describe("serialization structural boundaries", () => {
+  it("preserves collections, nodes and unconstrained values", () => {
+    expect<JSHandle.Serialized<Map<string, number>>>().type.toBe<Map<string, number>>()
+    expect<JSHandle.Serialized<Set<number>>>().type.toBe<Set<number>>()
+    expect<JSHandle.Serialized<Array<number>>>().type.toBe<Array<number>>()
+    expect<JSHandle.Serialized<Node>>().type.toBe<
+      JSHandle.NotSerializable<"DOM nodes don't cross by value; use evaluateHandle">
+    >()
+    expect<JSHandle.Serialized<any>>().type.toBe<any>()
+    expect<JSHandle.Serialized<unknown>>().type.toBe<{}>()
+    expect<JSHandle.Serialized<never>>().type.toBe<never>()
+  })
+
+  it("serializes user dimensions with a close method as data", () => {
+    class Surface {
+      width = 640
+      height = 480
+      close() {}
+    }
+    expect<Surface>().type.toBeAssignableTo<ImageBitmap>()
+    expect<JSHandle.Serialized<Surface>>().type.toBe<{ width: number; height: number }>()
+  })
+
+  it("serializes user timing records with a toJSON method as data", () => {
+    type Timing = { name: string; entryType: string; startTime: number; duration: number }
+    type JsonTiming = Timing & { toJSON(): Timing }
+    expect<JsonTiming>().type.toBeAssignableTo<PerformanceEntry>()
+    expect<JSHandle.Serialized<JsonTiming>>().type.toBe<Timing>()
+  })
+
+  it("serializes user rectangles with a toJSON method as data", () => {
+    type Rect = {
+      x: number
+      y: number
+      width: number
+      height: number
+      top: number
+      right: number
+      bottom: number
+      left: number
+    }
+    type JsonRect = Rect & { toJSON(): Rect }
+    expect<JsonRect>().type.toBeAssignableTo<DOMRectReadOnly>()
+    expect<JSHandle.Serialized<JsonRect>>().type.toBe<Rect>()
   })
 })

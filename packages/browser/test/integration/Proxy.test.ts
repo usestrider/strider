@@ -45,6 +45,7 @@ for (const browser of ["chromium", "firefox"] as const) {
                 )
                 const { transport } = yield* (browser === "chromium"
                   ? ChromiumLauncher.launch({
+                    startupWindow: true,
                     executablePath: chromium.executable,
                     args: ["--ignore-certificate-errors"]
                   })
@@ -293,7 +294,7 @@ describe("stock WebKit proxy feasibility", () => {
                 }),
                 acceptInsecureCerts: false
               }).pipe(Effect.flip)
-              assert(refused.reason._tag === "Unsupported")
+              assert("reason" in refused && refused.reason._tag === "Unsupported", String(refused))
               assert.strictEqual(refused.reason.capability, "userContexts.proxy.credentials")
               const context = mode === "environment"
                 ? yield* adapter.createUserContext({ proxy: Option.none(), acceptInsecureCerts: true })

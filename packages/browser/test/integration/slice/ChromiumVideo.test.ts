@@ -19,6 +19,7 @@ import * as BrowserImpl from "../../../src/internal/browser.ts"
 import * as CdpAdapter from "../../../src/internal/cdpAdapter.ts"
 import * as ChromiumLauncher from "../../../src/internal/chromiumLauncher.ts"
 import { chromium } from "../browsers.ts"
+import { lastVideoFrame } from "../videoFrames.ts"
 import { writerConformance } from "../videoWriterConformance.ts"
 import { supports } from "./capabilities.ts"
 
@@ -58,11 +59,19 @@ describe("Chromium video writer", () => {
         Effect.gen(function*() {
           assert.isTrue(yield* supports("capability.video"))
           const page = yield* Browser.newPage({ emulation: { viewport: { width: 640, height: 480 } } })
-          yield* page.goto("data:text/html,<style>html{background:red}</style>")
+          yield* page.goto("data:text/html,<style>html{background:red}</style>", { waitUntil: "load" })
+          // Two animation frames: ensure the page has painted before starting the screencast so
+          // Chromium < 160's initial readback does not fail and block later post-resize refresh frames.
+          yield* page.evaluateInMainWorld(() =>
+            new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+          )
           const seen = yield* Queue.unbounded<void>()
           const cast = yield* page.capability(Capability.Screencast)
           yield* cast.frames.pipe(Stream.runForEach(() => Queue.offer(seen, undefined)), Effect.forkScoped)
-          yield* Queue.take(seen)
+          yield* Queue.take(seen).pipe(Effect.timeoutOrElse({
+            duration: "10 seconds",
+            orElse: () => Effect.die(new Error("The Chromium screencast delivered no initial frame within 10 seconds"))
+          }))
           // Video joins an already confirmed idle stream and must get an initial image without a repaint.
           const started = performance.now()
           let stopped = started
@@ -73,7 +82,11 @@ describe("Chromium video writer", () => {
             yield* page.evaluateInMainWorld(() => {
               document.documentElement.style.background = "blue"
             })
-            yield* Queue.take(seen)
+            yield* Queue.take(seen).pipe(Effect.timeoutOrElse({
+              duration: "10 seconds",
+              orElse: () =>
+                Effect.die(new Error("The Chromium screencast delivered no post-resize frame within 10 seconds"))
+            }))
             yield* Effect.sleep("800 millis")
             stopped = performance.now()
             return video
@@ -145,6 +158,28 @@ describe("Chromium video writer", () => {
         const video = probe(yield* recording.file).streams[0]
         assert.deepStrictEqual([video.width, video.height], [800, 450])
       }), 60_000)
+
+    it.effect(
+      "writes the painted picture of a static page whose recording closes at once",
+      () =>
+        Effect.gen(function*() {
+          const page = yield* Browser.newPage({ emulation: { viewport: { width: 320, height: 240 } } })
+          yield* page.setContent("<style>html{background:rgb(0,200,0)}</style>")
+          // Two animation frames: the page is painted and has nothing left to repaint.
+          yield* page.evaluateInMainWorld(() =>
+            new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+          )
+          const recording = yield* Effect.scoped(page.capability(Capability.Video))
+          const file = yield* recording.file
+          const info = probe(file)
+          assert.deepStrictEqual([info.streams[0].width, info.streams[0].height], [320, 240])
+          const pixels = lastVideoFrame(file, frameTimes(file).length)
+          const center = (120 * 320 + 160) * 3
+          assert.isAbove(pixels[center + 1]!, 150, "the picture is the page's green")
+          assert.isBelow(pixels[center]!, 60)
+        }),
+      60_000
+    )
 
     it.effect("sizes a recording by default when the page navigates as it is acquired", () =>
       Effect.gen(function*() {
@@ -285,7 +320,10 @@ describe("Chromium video writer", () => {
           )
         }
         const observed = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-          const { transport } = yield* ChromiumLauncher.launch({ executablePath: chromium.executable })
+          const { transport } = yield* ChromiumLauncher.launch({
+            startupWindow: true,
+            executablePath: chromium.executable
+          })
           return yield* CdpAdapter.connect({
             ...transport,
             send: Effect.fnUntraced(function*(message: string) {
@@ -423,7 +461,7 @@ describe("Chromium video writer", () => {
           yield* Deferred.await(firstFrame).pipe(Effect.timeoutOrElse({
             duration: "10 seconds",
             orElse: () =>
-              Effect.fail(new Error("The native trace recorder delivered no frame to its writer within 10 seconds"))
+              Effect.die(new Error("The native trace recorder delivered no frame to its writer within 10 seconds"))
           }))
           const file = path.join(directory, "trace.zip")
           yield* trace.exportTrace(file)

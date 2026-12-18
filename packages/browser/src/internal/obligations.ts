@@ -9,8 +9,11 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
+import * as Redacted from "effect/Redacted"
 import * as References from "effect/References"
+import * as Result from "effect/Result"
 import * as Diagnostics from "../Diagnostics.ts"
+import type * as Url from "../Url.ts"
 import * as Adapter from "./adapter.ts"
 import type * as Fold from "./fold.ts"
 import * as Handoff from "./handoff.ts"
@@ -122,7 +125,8 @@ const decidePrompt = Effect.fnUntraced(function*(
       const sent = yield* Effect.exit(adapter.resolve(obligation, decision.value))
       if (Exit.isSuccess(sent)) {
         if (Option.isSome(page)) {
-          // A stay, which a `close` waiting on the prompt fails with
+          // A stay, which a `close` waiting on the prompt fails with. The adapter's `resolve` of a stay returns once the
+          // browser has ended the close or navigation the prompt held, so the next one the caller makes isn't folded into it
           if (prompt.kind === "beforeunload" && decision.value._tag === "Dismiss") yield* fold.stayed(page.value)
           yield* fold.handledPrompt(page.value, {
             prompt,
@@ -215,6 +219,59 @@ const decideRequest = (
   )
 }
 
+/**
+ * Records on the request's hop what a decision the browser took sent, when it continued the request with changes,
+ * so what reads the request as sent, such as a HAR, sees them.
+ */
+const continued = (
+  fold: Fold.Fold,
+  adapter: Adapter.AdapterConnection,
+  paused: Model.PausedRequestEvent,
+  decision: Adapter.Decision
+) => {
+  if (paused.phase !== "request" || decision._tag !== "Continue" || Option.isNone(decision.overrides)) {
+    return Effect.void
+  }
+  const { body, headers, method, url } = decision.overrides.value
+  if (url === undefined && method === undefined && headers === undefined && body === undefined) return Effect.void
+  return fold.continued(paused.request.hop, {
+    url: (url ?? paused.request.url) as Url.Url,
+    method: (method ?? paused.request.method) as Model.ContinuedRequest["method"],
+    headers: Option.fromUndefinedOr(sentHeaders(adapter, paused.request.headers, headers, body)),
+    body: Option.fromUndefinedOr(body)
+  })
+}
+
+/**
+ * The headers a continue with changes sent: the route's set, or the request's own where only its body changed. A
+ * route's set has no `Content-Length`, which the adapter or the browser states: the new body's length where there is
+ * one, and the request's own otherwise. `Cookie` is the paused request's where the adapter sends that one again
+ * (`continueKeepsCookie`), and left out elsewhere, where only the browser's report says which one went.
+ */
+const sentHeaders = (
+  adapter: Adapter.AdapterConnection,
+  paused: Readonly<Record<string, unknown>>,
+  given: Readonly<Record<string, string>> | undefined,
+  body: Uint8Array | undefined
+): Readonly<Record<string, string>> | undefined => {
+  if (given === undefined && body === undefined) return undefined
+  const isLength = (name: string) => name.toLowerCase() === "content-length"
+  const own = Object.entries(paused).map(([name, value]): [string, string] => [
+    name,
+    Redacted.isRedacted(value) ? String(Redacted.value(value)) : String(value)
+  ])
+  const isCookie = (name: string) => name.toLowerCase() === "cookie"
+  const cookie = adapter.continueKeepsCookie ? own.filter(([name]) => isCookie(name)) : []
+  const length = body === undefined
+    ? own.filter(([name]) => isLength(name))
+    : [["content-length", String(body.length)] as const]
+  return Object.fromEntries([
+    ...(given === undefined ? own : Object.entries(given)).filter(([name]) => !isLength(name) && !isCookie(name)),
+    ...cookie,
+    ...length
+  ])
+}
+
 const decideByRoutes = Effect.fnUntraced(function*(
   fold: Fold.Fold,
   adapter: Adapter.AdapterConnection,
@@ -239,8 +296,13 @@ const decideByRoutes = Effect.fnUntraced(function*(
       continue
     }
     if (answer._tag === "Decided") {
+      // Kept before it is sent, so a body read the hop's end wakes finds it: the browser doesn't always keep a
+      // fulfilled body, nor read one the page cancels, as it does a stylesheet answered with an error status
+      const fulfilled = answer.decision._tag === "Fulfill"
+      if (fulfilled) fold.fulfilled(paused.request.hop, Option.some(answer.decision.body))
       const sent = yield* Effect.exit(adapter.resolve(obligation, answer.decision))
-      if (Exit.isSuccess(sent)) return
+      if (Exit.isSuccess(sent)) return yield* continued(fold, adapter, paused, answer.decision)
+      if (fulfilled) fold.fulfilled(paused.request.hop, Option.none())
       // A request that ended has nothing left to decide; one the backend refused a decision for still waits for
       // one, so it gets the default
       const why = refused(sent)
@@ -257,8 +319,13 @@ const decideByRoutes = Effect.fnUntraced(function*(
     at: Adapter.now()
   })
   if (changed !== undefined) {
-    const sent = yield* Effect.exit(adapter.resolve(obligation, changed.decision))
-    const why = refused(sent)
+    let why: Option.Option<string>
+    if (Result.isFailure(changed.decision)) why = Option.some(changed.decision.failure)
+    else {
+      const sent = yield* Effect.exit(adapter.resolve(obligation, changed.decision.success))
+      if (Exit.isSuccess(sent)) return yield* continued(fold, adapter, paused, changed.decision.success)
+      why = refused(sent)
+    }
     if (Option.isNone(why)) return
     yield* logUnhandled(
       `The changes routes made to ${shown} couldn't be applied, so it continues unchanged: ${why.value}`

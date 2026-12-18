@@ -1,4 +1,4 @@
-import { Dialog, FileChooser, Page, Route } from "@usestrider/browser"
+import { type Deadline, Dialog, FileChooser, type Page, Route, type Target } from "@usestrider/browser"
 import { Effect } from "effect"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
@@ -13,6 +13,22 @@ declare const plainDialog: Dialog.Decision
 declare const plainChooser: FileChooser.Decision
 
 describe("decision Effects", () => {
+  it("accepts caller-built pending choosers with select and cancel", () => {
+    const single = {
+      _tag: "Single" as const,
+      select: (_file: Parameters<Extract<FileChooser.Pending, { _tag: "Single" }>["select"]>[0]) =>
+        Effect.succeed(plainChooser),
+      cancel: Effect.succeed(plainChooser)
+    }
+    const multiple = {
+      _tag: "Multiple" as const,
+      select: (_files: Parameters<Extract<FileChooser.Pending, { _tag: "Multiple" }>["select"]>[0]) =>
+        Effect.succeed(plainChooser),
+      cancel: Effect.succeed(plainChooser)
+    }
+    expect(single).type.toBeAssignableTo<FileChooser.Pending>()
+    expect(multiple).type.toBeAssignableTo<FileChooser.Pending>()
+  })
   it("preserves Route phases", () => {
     expect(Route.continue).type.toBe<Effect.Effect<Route.Decision<Route.Phase>>>()
     expect(Route.fallthrough).type.toBe<Effect.Effect<Route.Decision<Route.Phase>>>()
@@ -44,7 +60,14 @@ describe("decision Effects", () => {
       }
     }
     expect(chooser.cancel).type.toBe<Effect.Effect<FileChooser.Decision>>()
-    expect<ReturnType<typeof chooser.select>>().type.toBe<Effect.Effect<FileChooser.Decision>>()
+    expect<ReturnType<typeof chooser.select>>().type.toBe<
+      Effect.Effect<FileChooser.Decision, FileChooser.FileChooserError | Target.TargetGone | Deadline.Timeout>
+    >()
+  })
+  it("limits chooser reasons to failures of selection validation and its input read", () => {
+    expect<FileChooser.FileChooserErrorReason["_tag"]>().type.toBe<
+      "InvalidInput" | "Unsupported" | "EvaluationThrown" | "BackendFailure" | "PromptBlocking"
+    >()
   })
   it("requires Effect-only handler returns", () => {
     expect(page.route("**", () => plainRoute)).type.toRaiseError()

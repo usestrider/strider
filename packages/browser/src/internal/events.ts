@@ -12,6 +12,10 @@
  * are delivered, and filter on what an entry knows, which can grow: a popup's URL arrives with its first
  * navigation, so `revise` offers the entry again to the subscriptions it now matches.
  *
+ * A recording that must keep every event in the order it was published observes the channel instead (`observe`):
+ * the fold calls its function with each event as it publishes it, so nothing sits in a buffer between publication
+ * and the recording.
+ *
  * Delivering can take an effect: a response's body loads after the response, and a
  * navigation waited for until `load` ends after it commits. It runs in the subscriber, as `where` does, and its
  * failure fails the wait or the stream. `history` only projects, and never waits.
@@ -97,6 +101,16 @@ interface Subscriber<A> {
   readonly from: number
 }
 
+/** A synchronous subscription: told of each entry its filter accepts as it is published (`observe`). */
+interface Observer<A> {
+  readonly accepts: (entry: Entry<A>) => boolean
+  readonly record: (entry: Entry<A>) => void
+  /** The entries offered already, so a revised entry reaches it at most once. */
+  readonly offered: WeakSet<Entry<A>>
+  /** The first entry it may see: none published before it subscribed, even when revised after. */
+  readonly from: number
+}
+
 export interface Channel<A> {
   readonly target: Target.Description
   /** The log's cap, read at each append: the context's `eventLog`. */
@@ -115,6 +129,7 @@ export interface Channel<A> {
   /** The sequence number of the next entry. */
   published: number
   readonly subscribers: Set<Subscriber<A>>
+  readonly observers: Set<Observer<A>>
   end: Option.Option<End>
   /**
    * What a source lost for good and will never report, by the source that lost it: a subscription made while one
@@ -132,6 +147,7 @@ export const make = <A>(target: Target.Description, cap: () => number): Channel<
   droppedWithoutPage: 0,
   published: 0,
   subscribers: new Set(),
+  observers: new Set(),
   end: Option.none(),
   losses: new Map()
 })
@@ -140,6 +156,11 @@ const gone = (target: Target.Description, reason: Target.CloseReason) =>
   new Target.TargetGone({ target, reason, diagnostics: Operation.diagnosticsNow() })
 
 const offer = <A>(channel: Channel<A>, entry: Entry<A>): void => {
+  for (const observer of channel.observers) {
+    if (entry.sequence < observer.from || observer.offered.has(entry) || !observer.accepts(entry)) continue
+    observer.offered.add(entry)
+    observer.record(entry)
+  }
   for (const subscriber of channel.subscribers) {
     if (entry.sequence < subscriber.from || subscriber.offered.has(entry) || !subscriber.accepts(entry)) continue
     subscriber.offered.add(entry)
@@ -201,8 +222,8 @@ export const publish = <A>(channel: Channel<A>, value: A, navigated?: Navigated 
 }
 
 /**
- * Empties a channel's log and forgets what it dropped. Its subscriptions and recordings keep their own queues, so
- * they are untouched.
+ * Empties a channel's log and forgets what it dropped. Its subscriptions keep their own queues and recordings keep
+ * their own retained records, so they are untouched.
  */
 export const clear = <A>(channel: Channel<A>): void => {
   channel.entries.length = 0
@@ -226,9 +247,18 @@ const overflowed = <A>(subscriber: Subscriber<A>): void => {
   )
 }
 
+/** An event its source lost, as though it had been published now. */
+const stand = <A>(channel: Channel<A>, lost: A): Entry<A> => ({
+  value: lost,
+  at: now(),
+  sequence: channel.published,
+  order,
+  navigated: undefined
+})
+
 /** Whether a subscription's filter accepts an event its source lost, as though it had been published now. */
 const accepting = <A>(channel: Channel<A>, subscriber: Subscriber<A>, lost: A): boolean =>
-  subscriber.accepts({ value: lost, at: now(), sequence: channel.published, order, navigated: undefined })
+  subscriber.accepts(stand(channel, lost))
 
 /**
  * Fails the subscriptions of a channel with `EventOverflow`, as a full buffer fails its own, for an event its source
@@ -236,6 +266,9 @@ const accepting = <A>(channel: Channel<A>, subscriber: Subscriber<A>, lost: A): 
  * a later subscription sees what comes after.
  */
 export const overflow = <A>(channel: Channel<A>, lost?: A | undefined): void => {
+  for (const observer of channel.observers) {
+    if (lost === undefined || observer.accepts(stand(channel, lost))) channel.observers.delete(observer)
+  }
   for (const subscriber of channel.subscribers) {
     if (lost !== undefined && !accepting(channel, subscriber, lost)) continue
     channel.subscribers.delete(subscriber)
@@ -264,6 +297,7 @@ export const end = <A>(channel: Channel<A>, how: End): void => {
   channel.end = Option.some(how)
   for (const subscriber of channel.subscribers) close(channel, subscriber, how)
   channel.subscribers.clear()
+  channel.observers.clear()
 }
 
 const close = <A>(channel: Channel<A>, subscriber: Subscriber<A>, how: End): void => {
@@ -330,12 +364,49 @@ export const recorded = <A>(
 ): Effect.Effect<Queue.Dequeue<Entry<A>, Failure>, never, Scope.Scope> =>
   Effect.map(subscribe(channel, accepts, Number.POSITIVE_INFINITY), (subscriber) => subscriber.queue)
 
+/**
+ * Calls `record` with every entry the filter accepts from now on, as `publish` offers it, so it sees them in the
+ * order they were published and none waits in a buffer. `record` runs inside the fold: it must not throw, block or
+ * publish. Returns what removes the subscription. It ends with its channel's target, and as a recording's queue
+ * overflows, when its source loses an event the filter accepts; one made while such a loss stands records nothing.
+ */
+export const observeUnsafe = <A>(
+  channel: Channel<A>,
+  accepts: (entry: Entry<A>) => boolean,
+  record: (entry: Entry<A>) => void
+): () => void => {
+  const observer: Observer<A> = { accepts, record, offered: new WeakSet(), from: channel.published }
+  const remove = () => {
+    channel.observers.delete(observer)
+  }
+  if (Option.isSome(channel.end)) return remove
+  for (const lost of channel.losses.values()) {
+    if (accepts(stand(channel, lost))) return remove
+  }
+  channel.observers.add(observer)
+  return remove
+}
+
+/** `observeUnsafe` for the scope: the subscription ends as it closes. */
+export const observe = <A>(
+  channel: Channel<A>,
+  accepts: (entry: Entry<A>) => boolean,
+  record: (entry: Entry<A>) => void
+): Effect.Effect<void, never, Scope.Scope> =>
+  Effect.acquireRelease(Effect.sync(() => observeUnsafe(channel, accepts, record)), (remove) => Effect.sync(remove))
+    .pipe(Effect.asVoid)
+
 /** What a module tells the mechanism about its events. */
 export interface Kind<A, B> {
   /** The operation, as errors and spans name it: `"Popup.next"`. */
   readonly operation: string
   /** What one event is called in a hint: `"a popup"`. */
   readonly noun: string
+  /**
+   * What a `next` waits for, as its hint names it: the noun and what its filter asks of the event,
+   * `'a request whose URL matches "**\/foo.css"'`. The noun when not given.
+   */
+  readonly waitingFor?: string | undefined
   /** The event a caller sees, made as it is delivered, and as `history` reads it. */
   readonly deliver: (value: A) => B
 }
@@ -348,6 +419,10 @@ export interface Delivery<A, B, DE> {
   readonly deliver: (value: A) => Effect.Effect<B, DE>
   readonly unfinished: (value: A) => string
 }
+
+/** An event as a hint names it: its noun, then what a filter asks of it, `"whose URL matches …"`. */
+export const describe = (noun: string, clauses: ReadonlyArray<string>): string =>
+  clauses.length === 0 ? noun : `${noun} ${clauses.join(", ")}`
 
 const immediate = <A, B>(kind: Kind<A, B>): Delivery<A, B, never> => ({
   deliver: (value) => Effect.succeed(kind.deliver(value)),
@@ -438,15 +513,27 @@ export const next = <A, B, PE, PR, DE = never>(
         }
       }
     )
+    const waited = `waited for ${kind.waitingFor ?? kind.noun}${
+      where === undefined ? "" : ", which a predicate also had to accept"
+    }`
+    // What it waited for, then why it may not have seen it: an event it missed, or one still being delivered
     const missed = (): Option.Option<string> => {
       if (Option.isSome(delivering)) {
-        return Option.some(delivery.unfinished(delivering.value))
+        const unfinished = delivery.unfinished(delivering.value)
+        return Option.some(
+          unfinished === "" ? waited : `${waited}; ${unfinished.charAt(0).toLowerCase()}${unfinished.slice(1)}`
+        )
       }
-      const late = channel.entries.filter((entry) => entry.sequence < since && accepts(entry)).at(-1)
-      return late === undefined ? Option.none() : Option.some(
-        `${kind.noun} came ${
-          Math.round((subscribed - late.at) / 1e6)
-        } ms before ${kind.operation} subscribed; call ${kind.operation} before the action that causes it`
+      const late = channel.entries.findLast((entry) => entry.sequence < since && accepts(entry))
+      if (late === undefined) return Option.some(waited)
+      const before = `${Math.round((subscribed - late.at) / 1e6)} ms before ${kind.operation} subscribed`
+      // The predicate never saw an event from before the wait, and running it at the deadline could take effects or
+      // time of its own, so the hint claims only what the filter accepted
+      return Option.some(
+        where === undefined
+          ? `${waited}; ${kind.noun} came ${before}; call ${kind.operation} before the action that causes it`
+          : `${waited}; ${kind.noun} the filter accepted, which the predicate wasn't checked against, came ${before}; ` +
+            `if it was the one waited for, call ${kind.operation} before the action that causes it`
       )
     }
     const work = take.pipe(

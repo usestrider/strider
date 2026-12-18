@@ -230,7 +230,11 @@ export interface VideoOptions {
  */
 export interface VideoRecording {
   /**
-   * The finished file when recording ends. A writer failure fails this effect with `BackendFailure`.
+   * The finished file when recording ends: when the recording's scope closes, or before then when its page closes
+   * or the browser is closed. A writer failure, a recording that ended before its first frame, a browser that
+   * ended before the recording stopped, or one that reported an error finishing the file, fails this effect with
+   * `BackendFailure`. So does a finished file that can't be moved to `path`, with where it stays as the reason's
+   * `file`.
    */
   readonly file: Effect.Effect<FilePath.Local, CapabilityError | Target.TargetGone | Deadline.Timeout>
 }
@@ -256,7 +260,27 @@ export const AxTree: Capability<AxTreeReader> = make("AxTree")
  * navigation or a detach can still intervene before start; the read does not guarantee that the page stays active.
  * Chromium shares the stream with other screencasts and video recordings. Each frame is acknowledged after
  * all consumers take it or release their scopes. Close the scope when you stop reading, so other consumers
- * can continue. Joining an idle active stream first receives its latest image.
+ * can continue. Joining an idle active stream first receives its latest image. On Chromium earlier than 160,
+ * starting a screencast before the page's first paint, or navigating while one is running, can suppress
+ * Chromium's passive refresh frames for the rest of that stream. Because Chromium discards the first frame
+ * at a new size while reconfiguring capture, no resized image arrives unless a later repaint supplies a new
+ * frame, while passive refreshes remain blocked. Wait for the page to paint before starting the screencast,
+ * or trigger a repaint after resizing, on Chromium earlier than 160.
+ *
+ * **Example** (Capturing frames during an action)
+ *
+ * ```ts import.meta.vitest
+ * import { Capability, Page } from "@usestrider/browser"
+ * import { Effect, Stream } from "effect"
+ *
+ * const captureFrames = Effect.fn("captureFrames")(function*(page: Page.Page) {
+ *   const screencast = yield* page.capability(Capability.Screencast)
+ *   return yield* screencast.frames.pipe(
+ *     Stream.interruptWhen(page.getByRole("button", { name: "Start" }).click()),
+ *     Stream.runCollect
+ *   )
+ * }, Effect.scoped)
+ * ```
  *
  * @stability unstable
  * @category constants
@@ -283,7 +307,15 @@ export const Screencast: Capability<ScreencastControl> = make("Screencast")
  * until the next frame or recording end. Closing its scope or ending its page/session closes input and waits
  * for a started writer to finish, for up to `Deadline.DefaultBudget` (30 seconds unless set) on the browser
  * clock, as read when the capability is acquired: wrap the acquisition in `Deadline.withDefaultBudget` to give a
- * slow encoder longer. A recording that receives no image fails promptly with `BackendFailure`.
+ * slow encoder longer. On Chromium and WebKit, a recording closed before its first image, as of a static page,
+ * still writes a file: it takes the page's picture within the same budget, shown from start to stop. It fails with
+ * `BackendFailure` when none arrives in time or the page closed first, and a capture that fails keeps its error.
+ * Firefox finishes its file itself when the recording stops: when its scope closes, its page closes, or Strider
+ * closes the browser, whichever comes first. Firefox leaves the file's duration at zero, so Strider writes it in
+ * then; the file has no seek index. A Firefox recording that stopped before its first frame fails with
+ * `BackendFailure` and its file is removed; one whose browser ended before it stopped, as in a crash, or that
+ * Firefox reports an error finishing, fails the same way. So does one of a popup that closes before its recording
+ * stops, whose frames Firefox doesn't write.
  *
  * **Gotchas**
  *
@@ -293,7 +325,11 @@ export const Screencast: Capability<ScreencastControl> = make("Screencast")
  * same way when the context has no downloads directory. A `size` that isn't positive integers, an `fps` that isn't
  * finite and positive, a relative `path`, a `path` in a directory that doesn't exist or that names a directory,
  * and with `overwrite: false` an existing file, fail with `InvalidInput` before recording starts. Firefox fails
- * a fractional `fps` with `Unsupported`.
+ * a fractional `fps` with `Unsupported`. On Chromium earlier than 160, starting a recording or an underlying
+ * screencast before the page's first paint, or navigating while one is running, can suppress Chromium's passive
+ * refresh frames for the rest of that stream. Because Chromium discards the first frame at a new size while
+ * reconfiguring capture, no resized image is recorded unless a later repaint supplies a new frame, while
+ * passive refreshes remain blocked.
  *
  * **Example** (Recording a checkout)
  *

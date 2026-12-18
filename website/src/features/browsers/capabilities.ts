@@ -76,6 +76,7 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
       "console.source": "Whether a console message came from the page or the browser, `source`",
       "console.method": "Which `console` method the page called, `source.method`",
       "exceptions.kind": "Telling a throw from an unhandled rejection",
+      "exceptions.thrownValue": "Telling a thrown Error from another thrown value, such as a string",
       prompts: "Dialogs",
       "prompts.kind": "Which kind a dialog is",
       fileChooser: "File choosers",
@@ -97,6 +98,7 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
     names: {
       bodies: "Response bodies",
       "network.responseBody.terminalRedirect": "Bodies of terminal 301/302/303/307/308 responses without Location",
+      "network.responseBody.textBytes": "Exact bytes of textual response bodies",
       "network.requestBody.bytes": "Collected request bytes",
       "network.requestBody.text": "Collected request text",
       "network.requestBody.absence": "Reporting absent request bodies",
@@ -113,6 +115,7 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
       "network.serviceWorkers": "Context routes, emulation, and network events in service and shared workers",
       "interception.responseBody": "Reading a paused response's body",
       "interception.responseFulfill": "Fulfilling at the response phase",
+      "interception.fulfillCharset": "The charset a fulfilled response's `Content-Type` names",
       "interception.responseHeaders": "Changing a response's status and headers",
       "interception.continueUrl": "Sending a request on to a new URL",
       "interception.abortReason": "Abort reasons other than `\"failed\"`",
@@ -122,7 +125,8 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
       "cookies.nameless": "Cookies with an empty name",
       "storageState.partitioned": "Partitioned storage in a saved storage state",
       permissions: "Permission grants",
-      "permissions.anyOrigin": "Granting to every origin at once"
+      "permissions.anyOrigin": "Granting to every origin at once",
+      "permissions.localNetwork": "Local network access"
     }
   },
   {
@@ -131,6 +135,8 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
       "emulation.viewport": "Viewport",
       "emulation.viewport.mobile": "Mobile viewport",
       "emulation.userAgent": "User agent",
+      "emulation.userAgent.sharedWorkers": "User agent in shared and service workers",
+      "emulation.userAgent.dedicatedWorkerRequests": "User agent on a dedicated worker's requests",
       "emulation.locale": "Locale",
       "emulation.timezone": "Time zone",
       "emulation.geolocation": "Geolocation",
@@ -151,6 +157,7 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
     label: "Scripts and captures",
     names: {
       "initScripts.workers": "Init scripts in workers",
+      "initScripts.reusedWindow": "Init scripts in a frame's or popup's first document",
       screenshot: "Screenshots",
       "screenshot.format": "Screenshot formats: PNG and JPEG",
       "screenshot.cssScale": "Screenshots in CSS pixels",

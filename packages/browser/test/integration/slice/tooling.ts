@@ -182,6 +182,52 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
         )
       }
 
+      it.effect(
+        "clears a single file input through a chooser given no files, and cancels keeping it",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("fileChooser"))) return
+            const url = yield* fixture(`<input type="file" id="file" aria-label="File"><button>Choose</button>
+<button>Inspect</button><p id="out">none</p><p id="selected">none</p><script>
+  const input = document.getElementById("file")
+  const events = []
+  const [choose, inspect] = document.querySelectorAll("button")
+  choose.onclick = () => input.click()
+  inspect.onclick = () => {
+    document.getElementById("selected").textContent = [...input.files].map((file) => file.name).join("|")
+  }
+  for (const type of ["input", "change"]) {
+    input.addEventListener(type, () => {
+      events.push(type)
+      document.getElementById("out").textContent = input.files.length + ":" + events.join(",")
+    })
+  }
+</script>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const out = page.locator("#out")
+              const decide = Effect.fnUntraced(function*<E>(
+                handler: (chooser: FileChooser.Pending) => Effect.Effect<FileChooser.Decision, E>
+              ) {
+                const registration = yield* FileChooser.handle(page, handler)
+                yield* page.getByRole("button", { name: "Choose" }).click()
+                yield* registration.handled.waitFor((count) => count === 1)
+                yield* registration.remove
+              })
+              yield* page.getByLabel("File").setInputFiles(made[0]!)
+              yield* out.pipe(Expect.toHaveText("1:input,change"))
+              // Canceling leaves the input's file, with no input or change
+              yield* decide((chooser) => chooser.cancel)
+              yield* page.getByRole("button", { name: "Inspect" }).click()
+              yield* page.locator("#selected").pipe(Expect.toHaveText("a.txt"))
+              yield* decide(FileChooser.choose([]))
+              yield* out.pipe(Expect.toHaveText("0:input,change,input,change"))
+            }))
+          }),
+        timeout
+      )
+
       it.effect("replaces and clears browser-host paths and made files in either order", () =>
         Effect.gen(function*() {
           const url = yield* fixture(files)
@@ -678,6 +724,96 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
       )
 
       it.effect(
+        "refuses two beforeunload closes in a row when a handler stays at each prompt",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("close.runBeforeUnload"))) return
+            const url = yield* fixture(
+              `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "" })</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              // A page prompts before unloading only after the user has interacted with it
+              yield* page.getByRole("button", { name: "Edit" }).click()
+              const staying = yield* Dialog.handle(page, Dialog.dismissAll)
+              for (const attempt of ["First", "Second"]) {
+                const canceled = yield* page.close({ runBeforeUnload: true, reason: `${attempt} close refused` }).pipe(
+                  Effect.flip
+                )
+                assert(canceled._tag === "PageError", `${attempt} close: ${String(canceled)}`)
+                assert.strictEqual(canceled.reason._tag, "CloseCanceled", `${attempt} close`)
+                assert.strictEqual((yield* page.status)._tag, "Open")
+              }
+              assert.strictEqual(yield* staying.handled, 2)
+              yield* page.getByRole("button", { name: "Edit" }).pipe(Expect.toBeVisible)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "refuses two beforeunload closes from a cross-site frame in a row",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("close.runBeforeUnload"))) return
+            const { crossSite } = yield* site
+            const inner =
+              `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "" })</script>`
+            const url = yield* fixture(`<iframe src="${crossSite}/fixture?html=${encodeURIComponent(inner)}"></iframe>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              // A page prompts before unloading only after the user has interacted with it
+              yield* page.anyFrame.getByRole("button", { name: "Edit" }).click()
+              const staying = yield* Dialog.handle(page, Dialog.dismissAll)
+              for (const attempt of ["First", "Second"]) {
+                const canceled = yield* page.close({ runBeforeUnload: true, reason: `${attempt} close refused` }).pipe(
+                  Effect.flip
+                )
+                assert(canceled._tag === "PageError", `${attempt} close: ${String(canceled)}`)
+                assert.strictEqual(canceled.reason._tag, "CloseCanceled", `${attempt} close`)
+                assert.strictEqual((yield* page.status)._tag, "Open")
+              }
+              assert.strictEqual(yield* staying.handled, 2)
+              yield* page.anyFrame.getByRole("button", { name: "Edit" }).pipe(Expect.toBeVisible)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "navigates right after a refused beforeunload close when the handler accepts the next prompt",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("close.runBeforeUnload"))) return
+            const url = yield* fixture(
+              `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "" })</script>`
+            )
+            const next = yield* fixture("<p>Left</p>")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              // A page prompts before unloading only after the user has interacted with it
+              yield* page.getByRole("button", { name: "Edit" }).click()
+              let prompts = 0
+              const handler = yield* Dialog.handle(page, (dialog) =>
+                Effect.suspend(() => {
+                  prompts += 1
+                  return prompts === 1 ? Dialog.dismissAll(dialog) : Dialog.acceptAll(dialog)
+                }))
+              const canceled = yield* page.close({ runBeforeUnload: true, reason: "Close refused" }).pipe(Effect.flip)
+              assert(canceled._tag === "PageError", String(canceled))
+              assert.strictEqual(canceled.reason._tag, "CloseCanceled")
+              yield* page.goto(next)
+              yield* page.getByText("Left").pipe(Expect.toBeVisible)
+              yield* handler.handled.waitFor((count) => count === 2)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
         "reports a beforeunload dialog with the browser's message when goto leaves the page",
         () =>
           Effect.gen(function*() {
@@ -718,7 +854,7 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               // A page prompts before unloading only after the user has interacted with it
               yield* page.getByRole("button", { name: "Edit" }).click()
               if (!(yield* supports("close.runBeforeUnload"))) {

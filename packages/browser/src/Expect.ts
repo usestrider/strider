@@ -15,7 +15,7 @@
  * @stability unstable
  * @since 0.1.0
  */
-import * as Duration from "effect/Duration"
+import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import { dual } from "effect/Function"
 import * as Predicate from "effect/Predicate"
@@ -137,10 +137,22 @@ export const toBeVisible: Matcher<Locator.ReadonlyLocator> = (locator) => Expect
  *
  * **Details**
  *
- * Uses the browser's intersection ratio, including clipping by ancestors. A positive ratio is required even
- * when `ratio` is zero. Opacity and overlapping elements do not affect the ratio. With `inViewport: false`,
+ * Uses the browser's intersection ratio, including clipping by ancestors. An element with `display: contents` has
+ * no box, so its ratio is that of what the browser shows of what it renders: each child with a box by its own
+ * intersection, and its text by the intersection of the element that holds it, within that element's own overflow
+ * and `clip-path`. A positive ratio is required even when `ratio` is zero. Opacity and overlapping elements do not affect the ratio. With `inViewport: false`,
  * waits for the condition's inverse, and also passes when nothing matches. Multiple matches never pass.
  * Observation belongs to this expectation and is released when it ends; it does not scroll the element.
+ *
+ * **Gotchas**
+ *
+ * Text directly in a `display: contents` element is measured through the nearest element with a box that holds it,
+ * so its ratio can be wrong in three cases. Text that overflows that element's box isn't clipped by its ancestors.
+ * That element's own overflow clip is approximate when it is rotated or skewed. With a `clip-path` on it, a hit
+ * test probes the centre of each line's remaining part after that element's native intersection and overflow clip,
+ * so `pointer-events: none` on it hides the text, and where the browser's observer doesn't clip a target by its own
+ * `clip-path` (Firefox and WebKit) or a non-rectangular clip leaves that part's centre inside or outside the shape,
+ * that remaining part counts as wholly shown or wholly hidden.
  *
  * **Example** (Waiting for half a card)
  *
@@ -197,10 +209,14 @@ export const toBeHidden: Matcher<Locator.ReadonlyLocator> = (locator) => ExpectI
  *
  * **Details**
  *
+ * A match that is a label, or text inside one, stands for the label's control, whose state this reads.
+ *
  * An element inside a button, or inside an element with the role `button`, `checkbox`, or `radio`, is enabled only
  * when it and the nearest such control both are. The control is found through shadow roots and the slots the
  * element is assigned to: a span inside a disabled button is disabled. Inputs, textareas, selects, and editable
  * content are read on themselves alone. Native `disabled`, a disabled `fieldset`, and `aria-disabled` all count.
+ * `aria-disabled` counts only on an element whose role supports it, such as a button, checkbox, or textbox, set on
+ * it or an ancestor: a heading inside a wrapper with `aria-disabled` stays enabled.
  *
  * **Example** (Checking that a complete form can be submitted)
  *
@@ -225,10 +241,14 @@ export const toBeEnabled: Matcher<Locator.ReadonlyLocator> = (locator) => Expect
  *
  * **Details**
  *
+ * A match that is a label, or text inside one, stands for the label's control, whose state this reads.
+ *
  * An element inside a button, or inside an element with the role `button`, `checkbox`, or `radio`, is enabled only
  * when it and the nearest such control both are. The control is found through shadow roots and the slots the
  * element is assigned to: a span inside a disabled button is disabled. Inputs, textareas, selects, and editable
  * content are read on themselves alone. Native `disabled`, a disabled `fieldset`, and `aria-disabled` all count.
+ * `aria-disabled` counts only on an element whose role supports it, such as a button, checkbox, or textbox, set on
+ * it or an ancestor: a heading inside a wrapper with `aria-disabled` stays enabled.
  *
  * **Example** (Checking that a sold-out item can't be added)
  *
@@ -251,6 +271,9 @@ export const toBeDisabled: Matcher<Locator.ReadonlyLocator> = (locator) => Expec
  * Expects the one match to be checked, unchecked, or indeterminate.
  *
  * **Details**
+ *
+ * A match that is a label, or text inside one, stands for the label's control, whose state this reads;
+ * a label that is itself an ARIA checkable keeps its own state.
  *
  * With no options it waits for a checked element, and with `checked: false` for an unchecked one; both read what
  * `isChecked` reads. With `indeterminate: true` it waits for the mixed state instead: a checkbox input whose
@@ -345,6 +368,12 @@ export type CheckedOptions =
 /**
  * Expects the one match to have focus.
  *
+ * **Details**
+ *
+ * An element has focus when it is the active element of its own document or shadow root: the focused element
+ * itself, and each shadow host above it, whether its shadow root is open or closed. The window doesn't need system
+ * focus. A failure reports the deepest active element reachable through open shadow roots.
+ *
  * **Example** (Checking that a dialog focuses its first field)
  *
  * ```ts import.meta.vitest
@@ -392,6 +421,10 @@ export const toBeEmpty: Matcher<Locator.ReadonlyLocator> = (locator) => ExpectIm
 /**
  * Expects the one match to accept input.
  *
+ * **Details**
+ *
+ * A match that is a label, or text inside one, stands for the label's control, whose state this reads.
+ *
  * **Example** (Waiting for an address field to unlock)
  *
  * ```ts import.meta.vitest
@@ -416,12 +449,17 @@ export const toBeEditable: Matcher<Locator.ReadonlyLocator> = (locator) => Expec
  *
  * **Details**
  *
- * A string must equal the whole text, case-sensitively, after whitespace is collapsed; a `RegExp` is tested as
- * given. `ignoreCase: true` compares strings without case and sets a regular expression's `i` flag;
- * `ignoreCase: false` clears it; left out, regular expressions keep their flags. Case is folded without regard to
- * the browser's locale. The text is the element's text content, which includes hidden descendants;
- * `useInnerText: true` reads its rendered `innerText` instead, and the text content still for an element that
- * isn't an HTML element, such as an SVG one.
+ * A string must equal the whole text, case-sensitively, after whitespace is collapsed on both sides; a `RegExp` is
+ * tested against the text as written, so it can match line breaks, indentation, and repeated spaces.
+ * `ignoreCase: true` compares strings without case and sets a regular expression's `i` flag; `ignoreCase: false`
+ * clears it; left out, regular expressions keep their flags. Case is folded without regard to the browser's
+ * locale. The text is the element's text content, which includes hidden descendants; `useInnerText: true` reads
+ * its rendered `innerText` instead, and the text content still for an element that isn't an HTML element, such as
+ * an SVG one.
+ *
+ * A failure reports the text it saw, in its message and in the error's `last` and `history`: as written when any
+ * expected entry is a `RegExp`, for every match of a list that mixes strings and patterns, and with whitespace
+ * collapsed when every entry is a string.
  *
  * **Gotchas**
  *
@@ -485,7 +523,7 @@ export interface TextOptions {
    */
   readonly ignoreCase?: boolean | undefined
   /**
-   * Reads each element's rendered `innerText` instead of its text content, with whitespace collapsed alike. An
+   * Reads each element's rendered `innerText` instead of its text content, matched as the text content is. An
    * element that isn't an HTML element, such as an SVG one, has no `innerText`, so its text content is read.
    *
    * @default false
@@ -503,8 +541,10 @@ export interface TextOptions {
  * `ignoreCase` overrides a regular expression's `i` flag when supplied, and folds a string's case without regard
  * to the browser's locale; otherwise strings are case-sensitive
  * and regular expressions keep their flags. Hidden elements have an empty name; hidden labels can name a
- * visible element. Roles that prohibit naming, such as generic, paragraph, and code, have an empty name;
- * their content can still contribute to another element's name. An explicit nameable role can override the
+ * visible element. Roles that prohibit naming, such as paragraph, code, and an explicit `role="generic"`, have an
+ * empty name; their content can still contribute to another element's name. A plain element whose `generic` role
+ * is implicit, such as a `div`, a `span`, or an `a` without `href`, takes its `aria-label`, `aria-labelledby`, or
+ * `title`. An explicit nameable role can override the
  * implicit role. Missing or multiple matches keep retrying and fail with their match count.
  *
  * **Example** (Checking a save button's accessible name)
@@ -543,7 +583,8 @@ export const toHaveAccessibleName: DualMatcher<
  * **Details**
  *
  * The description comes from the first of these that applies, even when its text is empty: the elements
- * `aria-describedby` names, joined by a space, when at least one of its IDs names an element; `aria-description`,
+ * `aria-describedby` names, joined by a space, when at least one of its IDs names an element or, when it has no IDs,
+ * `ariaDescribedByElements` holds one; `aria-description`,
  * when present; a table's caption or a button, submit, or reset input's `value`, when that didn't give the element
  * its name; a `summary` element's content, when `aria-label` or `aria-labelledby` gave it its name; and the `title`
  * attribute, when it isn't the element's name. An element named there counts even when it's hidden, with its
@@ -730,10 +771,11 @@ export const toContainClass: DualMatcher<
  *
  * **Details**
  *
- * A string is matched case-sensitively, after whitespace is collapsed; a `RegExp` is tested as given.
- * `ignoreCase` and `useInnerText` work as in `toHaveText`. A list needs no entry for every match: `["a", "c"]`
- * passes for matches whose texts are `a`, `b`, and `c`, but not for `c`, `b`, and `a`. An empty list passes only
- * when nothing matches.
+ * A string is matched case-sensitively, after whitespace is collapsed on both sides; a `RegExp` is tested against
+ * the text as written, line breaks and repeated spaces included. `ignoreCase`, `useInnerText`, and the text a
+ * failure reports work as in `toHaveText`: as written when any entry is a `RegExp`, collapsed when every entry is a
+ * string. A list needs no entry for every match: `["a", "c"]` passes for matches whose texts are `a`, `b`, and `c`,
+ * but not for `c`, `b`, and `a`. An empty list passes only when nothing matches.
  *
  * **Gotchas**
  *
@@ -768,6 +810,10 @@ export const toContainText: DualMatcher<
 
 /**
  * Expects the value of the one matching form control to match.
+ *
+ * **Details**
+ *
+ * A match that is a label, or text inside one, stands for the label's control, whose value this reads.
  *
  * **Example** (Checking a quantity after a click)
  *
@@ -1603,6 +1649,9 @@ const ExpectationFailedTypeId = "~@usestrider/browser/Expect/ExpectationFailed"
  *   deadline of its own fails the expectation with that `Deadline.Timeout`, and a callback that loses its page
  *   fails with `TargetGone`; neither is wrapped here. When the expectation's own deadline passes while a callback
  *   runs, the expectation fails with this error, its observations, and no `handlerFailure`.
+ * - `handlerTrigger` is set when the deadline passed while a locator handler's callback had returned and the
+ *   expectation was waiting for that handler's trigger to be hidden: it names the trigger's locator, and `message`
+ *   says the expectation was waiting for it. A check that ran before then left what it saw in `last`.
  * - `history` contains observed values and diagnostic error entries, with repeats in a row dropped;
  *   `last` is its final entry. For locator expectations, page values must reach Strider before the deadline.
  *   If neither a page value nor a diagnostic error is recorded, `history` is empty and `last` is `Option.none()`.
@@ -1642,6 +1691,7 @@ export class ExpectationFailed extends Schema.TaggedError<ExpectationFailed>(Exp
   "ExpectationFailed",
   {
     handlerFailure: Schema.optional(Reason.LocatorHandlerFailed),
+    handlerTrigger: Schema.optional(Schema.String),
     subject: Schema.String,
     condition: Schema.String,
     last: Schema.Option(Diagnostics.ObservedValue),
@@ -1658,9 +1708,11 @@ export class ExpectationFailed extends Schema.TaggedError<ExpectationFailed>(Exp
 ) {
   readonly [ExpectationFailedTypeId] = ExpectationFailedTypeId
   override get message(): string {
-    return this.handlerFailure === undefined
-      ? `Expected ${this.subject} ${this.condition}`
-      : this.handlerFailure.message
+    if (this.handlerFailure !== undefined) return this.handlerFailure.message
+    const expected = `Expected ${this.subject} ${this.condition}`
+    return this.handlerTrigger === undefined
+      ? expected
+      : `${expected}: a locator handler had run, and the deadline passed waiting for its trigger ${this.handlerTrigger} to be hidden`
   }
 }
 

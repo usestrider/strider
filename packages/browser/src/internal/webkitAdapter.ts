@@ -166,9 +166,7 @@ export const connect: (
     // Pages that existed before are announced before the reply, and adopted
     yield* Envelope.enable().pipe(
       Protocol.on(root),
-      Effect.catch((error) =>
-        Launch.fail(new Browser.ConnectionFailed({ stage: "handshake", hint: error.message }), "connect")
-      )
+      Effect.catch((error) => Launch.handshakeFailed(error))
     )
     yield* root.drainObserved
     state.attachedAtConnect = false
@@ -178,6 +176,8 @@ export const connect: (
       info,
       capabilities,
       pauseScope: "browser",
+      continueKeepsCookie: false,
+      defaultFocus: "system",
       closing: Kit.closing(state),
       // Only the load events again (QUIRKS.md, Q11)
       reportsDocumentOpen: false,
@@ -230,8 +230,9 @@ export const connect: (
       setCookies: (context, list) => Storage.setCookiesAttached(state, context, list),
       deleteCookies: (context, list) => Storage.setCookiesAttached(state, context, Adapter.expired(list)),
       clearCookies: (context) => Storage.clearCookiesAttached(state, context),
-      grantPermissions: refuse("permissions", "stock WebKit's inspector has no Emulation domain"),
-      resetPermissions: refuse("permissions", "stock WebKit's inspector has no Emulation domain"),
+      permissionNames: (name) => [name],
+      grantPermissions: refuse("permissions", Capabilities.noPermissions),
+      resetPermissions: refuse("permissions", Capabilities.noPermissions),
       responseBody: (hop) => Network.responseBody(state, hop),
       releaseNodes: (nodes) => Evaluation.releaseNodes(state, nodes),
       geometry: Effect.fnUntraced(function*(node, kind) {

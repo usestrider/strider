@@ -18,7 +18,7 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import { frameUrl, initiatedAs, isSameDocument } from "./mapping.ts"
-import { endLeftDocument } from "./network.ts"
+import { emptyErrorStatus, endLeftDocument } from "./network.ts"
 import { type Event, frameById, frameOf, pageOf, placement, type State } from "./state.ts"
 import { addFrame, commit, endNavigation, removeFrame, startNavigation } from "./tree.ts"
 
@@ -62,9 +62,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (frame === undefined) return
       // A frame stops loading once no navigation request is left on it, so one a newer navigation replaced has
       // already ended. A document request aborted before any response, as for a URL whose scheme the browser
-      // won't load, then ended its navigation. A download is decided from a response, so it isn't one of these
-      for (const navigation of [...frame.navigations.values()]) {
-        if (navigation.sameDocument || navigation.failed !== "net::ERR_ABORTED" || navigation.responded) continue
+      // won't load, then ended its navigation. A download is decided from a response, so it isn't one of these.
+      // An error status with no body whose error page never committed ended its navigation too
+      for (const navigation of Array.from(frame.navigations.values())) {
+        if (navigation.sameDocument || navigation.failed === undefined) continue
+        if (navigation.failed === "net::ERR_ABORTED" && navigation.responded) continue
         endNavigation(
           state,
           navigation,
@@ -95,7 +97,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         commit(
           state,
           frame,
-          { loaderId: f.loaderId, url, origin: f.securityOrigin },
+          { loaderId: f.loaderId, url, origin: f.securityOrigin, name: f.name },
           () => ({ _tag: "ErrorPage", navigation: failed.id }),
           failed,
           "cdp:Page.frameNavigated"
@@ -110,14 +112,18 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         (restored ? [...frame.navigations.values()].find((pending) => pending.traversal) : undefined) ??
         startNavigation(state, frame, f.loaderId, url, "crossDocument", false, false)
       const previous = state.documentsByLoader.get(f.loaderId)
+      // Chromium shows an error status with no body as an error page, where Firefox and WebKit commit the empty
+      // body: it is the response's document. It keeps the error page's URL, whose opaque origin is the one the
+      // document has, so nothing reads the response's origin's storage in it
+      const emptyStatus = errorPage && emptyErrorStatus(navigation)
       const document = commit(
         state,
         frame,
-        { loaderId: f.loaderId, url, origin: f.securityOrigin },
+        { loaderId: f.loaderId, url, origin: f.securityOrigin, name: f.name },
         (navigation) =>
           restored && previous !== undefined
             ? { _tag: "Restored", navigation: navigation!.id, from: previous.id }
-            : errorPage
+            : errorPage && !emptyStatus
             ? { _tag: "ErrorPage", navigation: navigation!.id }
             : { _tag: "Navigation", navigation: navigation!.id },
         navigation,
@@ -126,7 +132,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       endNavigation(
         state,
         navigation,
-        errorPage
+        errorPage && !emptyStatus
           ? { _tag: "Failed", error: navigation.failed ?? "error page", errorDocument: Option.some(document.id) }
           : restored
           ? { _tag: "Restored", document: document.id }
@@ -171,6 +177,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const document = state.frames.get(params.frame.id)?.document
       if (document === undefined) return
       document.generation++
+      // `document.open()` starts the document loading again, and it reports its lifecycle anew
+      document.readiness = undefined
       state.buffer.emit({ _tag: "DocumentOpened", document: document.id, generation: document.generation })
     })
     .on(Page.lifecycleEvent, (params, { state }) => {
@@ -183,11 +191,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.documentsByLoader.set(params.loaderId, document)
       }
       if (document.loaderId !== params.loaderId) return
-      if (params.name === "DOMContentLoaded") {
-        state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness: "interactive" })
-      } else if (params.name === "load") {
-        state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness: "complete" })
-      }
+      const readiness = params.name === "DOMContentLoaded"
+        ? "interactive"
+        : params.name === "load"
+        ? "complete"
+        : undefined
+      // `Page.setLifecycleEventsEnabled` replays the events a document already had, so a resync reports a loaded
+      // document's `DOMContentLoaded` again: a fact that doesn't move the document forward is dropped
+      if (readiness === undefined || document.readiness === "complete" || document.readiness === readiness) return
+      document.readiness = readiness
+      state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness })
     })
 
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────
@@ -216,6 +229,46 @@ const referrerPolicies: Record<L2Page.ReferrerPolicy, Page.ReferrerPolicy> = {
   "unsafe-url": "unsafeUrl"
 }
 
+/**
+ * The WebUI pages that take Chromium down when a context the browser created over CDP navigates to them, the list
+ * Playwright keeps for the same crash (microsoft/playwright#41935). An off-the-record profile disallows them, so
+ * Chromium sends the navigation to the original profile, and when the profile was created by
+ * `Target.createBrowserContext` the browser segfaults before it replies.
+ */
+const crashingWebUiHosts = new Set(["apps", "extensions", "help", "history", "password-manager", "settings"])
+
+/**
+ * The crashing WebUI host `url` names, in any spelling Chromium reads as one: any case, `chrome:` with any number
+ * of slashes or backslashes, one `view-source:` prefix, tabs and newlines anywhere, surrounding spaces or controls,
+ * userinfo, a single trailing port, valid or not, and a host that maps to one of them, as fullwidth or escaped
+ * letters and soft hyphens do. A nested `view-source:` isn't one (Chromium opens `about:blank`), nor is an
+ * authority whose host still holds a colon or brackets after stripping that port (Chromium rejects it as invalid).
+ */
+export const crashingWebUiHost = (url: string): string | undefined => {
+  // The URL parser removes tabs and newlines anywhere, and trims controls and spaces at either end, of the URL and
+  // of the one a `view-source:` URL shows
+  // oxlint-disable-next-line no-control-regex -- URL parsing trims leading and trailing C0 controls and spaces
+  const trim = (text: string) => text.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "")
+  let rest = trim(url.replace(/[\t\n\r]/g, "")).toLowerCase()
+  if (rest.startsWith("view-source:")) rest = trim(rest.slice("view-source:".length))
+  const authority = /^chrome:[/\\]*([^/\\?#]*)/.exec(rest)?.[1]
+  if (authority === undefined) return undefined
+  // Chromium splits a port at the last `:` after any `]` and drops it on `chrome:`, even when it isn't a number,
+  // then maps the remaining host as an HTTP URL's host: colons or brackets reject it, escapes decode, and IDNA
+  // folds fullwidth letters and removes soft hyphens
+  const hostport = authority.slice(authority.lastIndexOf("@") + 1)
+  const colon = hostport.lastIndexOf(":")
+  const named = colon > hostport.lastIndexOf("]") ? hostport.slice(0, colon) : hostport
+  if (/[:[\]]/.test(named)) return undefined
+  let host: string
+  try {
+    host = new URL(`http://${named}/`).hostname
+  } catch {
+    return undefined
+  }
+  return crashingWebUiHosts.has(host) ? host : undefined
+}
+
 export const navigate = Effect.fnUntraced(function*(
   state: State,
   navigable: L1Target.NavigableId,
@@ -238,6 +291,18 @@ export const navigate = Effect.fnUntraced(function*(
           input: given,
           expected: `no ${given} while the page's extra headers set Referer`,
           hint: `the page's extra headers set Referer; remove it from them, or leave out ${given}`
+        })
+      })
+    )
+  }
+  if (!frame.page.context.isDefault && crashingWebUiHost(url) !== undefined) {
+    return yield* Effect.fail(
+      new Adapter.AdapterError({
+        reason: new Reason.Unsupported({
+          capability: `navigation to ${url}`,
+          backend: "Chromium",
+          hint: "Chromium exits when a context it created over the protocol opens this page; " +
+            "open it in the browser's default context"
         })
       })
     )

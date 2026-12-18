@@ -19,7 +19,9 @@
  * - **Overlapping syncs.** Syncs of one session may overlap, and each snapshot replaces the last one applied, in
  *   the order they complete. Every held event stays held until the last pending sync is done: a snapshot applied
  *   while another sync is pending has the held events after it folded on top, and keeps them for the next, so
- *   whichever snapshot comes last still has every event after it folded on top.
+ *   whichever snapshot comes last still has every event after it folded on top. Any `Synced.after` effects run in
+ *   fibers of their own once all pending syncs and resyncs have settled and the session is unheld, unless the
+ *   session ended.
  * - **Integrity.** Each session's queued events are limited in count and bytes. Going past a limit, or a folded
  *   event that won't decode, makes the session's model unavailable: the fold is told, and syncs the session
  *   again. A sync that fails, or that falls behind the same limits, ends the session with `modelUnavailable`.
@@ -31,6 +33,7 @@ import * as Queue from "effect/Queue"
 import type * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import * as Protocol from "../protocol/Protocol.ts"
+import type * as Transport from "../protocol/Transport.ts"
 import type { Fold, FoldControl, IntegrityFailure, Limits, Session, Synced } from "./protocolClient.ts"
 import { matches, type Subscriber } from "./subscriberBuffer.ts"
 
@@ -67,6 +70,10 @@ export interface Ingest {
   held: Array<QueuedEvent>
   heldBytes: number
   drains: Array<{ readonly target: number; readonly done: Deferred.Deferred<void> }>
+  /** Waiters for the syncs started so far to be done in the worker (`FoldControl.settled`). */
+  settles: Array<Deferred.Deferred<void>>
+  /** Effects from `Synced.after`, forked once pending syncs and resyncs settle and the session is unheld. */
+  afterSync: Array<Effect.Effect<void>>
 }
 
 interface QueuedEvent {
@@ -114,8 +121,10 @@ export interface Options {
   readonly released: (session: Session) => void
   /** Ends a session, which then queues its end here. */
   readonly end: (session: Session, why: Protocol.SessionEnded["why"]) => void
-  /** Whether the connection is lost, after which `FoldControl.run` runs nothing. */
-  readonly lost: () => boolean
+  /** Fails every command currently pending on a session without ending it. */
+  readonly failPending: (session: Session, why: Protocol.SessionEnded["why"]) => void
+  /** Why the connection was lost, once it is, after which `FoldControl.run` runs nothing. */
+  readonly lost: () => Transport.ConnectionLost | undefined
 }
 
 /** The ingestion of one connection. */
@@ -198,11 +207,21 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
           )
         )
       },
+      settled: (session) =>
+        Effect.suspend(() => {
+          const ingest = ingests.get(session)
+          if (ingest === undefined || ingest.finished || ingest.syncs === 0) return Effect.void
+          const done = Deferred.makeUnsafe<void>()
+          ingest.settles.push(done)
+          return Deferred.await(done)
+        }),
       session: (key) => options.session(key, handling ?? handled),
       received: options.received,
+      end: options.end,
+      failPending: options.failPending,
       run: (effect) =>
         Effect.suspend(() => {
-          if (options.lost()) return Effect.void
+          if (options.lost() !== undefined) return Effect.void
           const done = Deferred.makeUnsafe<void>()
           runs.add(done)
           Queue.offerUnsafe(inbox, { _tag: "Run", effect, done })
@@ -242,7 +261,9 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         lastLiveDuringSync: 0,
         held: [],
         heldBytes: 0,
-        drains: []
+        drains: [],
+        settles: [],
+        afterSync: []
       }
       ingests.set(session, ingest)
       live.add(ingest)
@@ -302,6 +323,12 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       })
     }
 
+    const settle = (ingest: Ingest) => {
+      const settles = ingest.settles
+      ingest.settles = []
+      for (const done of settles) Deferred.doneUnsafe(done, Effect.void)
+    }
+
     // The fold hears of the end first, as of any event; then subscribers and waiters do.
     const finish = Effect.fnUntraced(function*(ingest: Ingest, reason: Protocol.SessionEnded) {
       if (ingest.finished) return
@@ -316,13 +343,26 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       ingest.subscribers.clear()
       for (const drain of ingest.drains) Deferred.doneUnsafe(drain.done, Effect.void)
       ingest.drains = []
+      ingest.afterSync = []
+      settle(ingest)
       Deferred.doneUnsafe(ingest.ended, Effect.succeed(reason))
     })
 
     const finishAll = Effect.suspend(() =>
       Effect.forEach(
         [...live],
-        (ingest) => finish(ingest, ingest.ending ?? new Protocol.SessionEnded({ why: "connectionLost" })),
+        (ingest) => {
+          const lost = options.lost()
+          return finish(
+            ingest,
+            ingest.ending ??
+              new Protocol.SessionEnded(
+                lost === undefined
+                  ? { why: "connectionLost" }
+                  : { why: "connectionLost", description: lost.description }
+              )
+          )
+        },
         { discard: true }
       ).pipe(
         Effect.andThen(Effect.sync(() => {
@@ -410,10 +450,28 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       return { value: decoded.success, codec: fold.events.get(event.method)!.Params }
     })
 
-    // A sync is done in the worker: an end that waited on the last one is delivered.
+    // A sync is done in the worker: once none is left, an end that waited is delivered, waiters registered before
+    // post-sync work are snapshotted, and queued `Synced.after` effects are shifted and forked one at a time while
+    // the session remains live, unheld, and without a new sync. Queued effects are cleared only if the session ended
+    // (staying queued while held for a later recovery sync), and only the snapshotted waiters are completed so a
+    // waiter registered inside `after` for a newly started sync waits for that sync.
     const syncDone = Effect.fnUntraced(function*(ingest: Ingest) {
       ingest.syncs--
-      if (ingest.syncs === 0 && ingest.endAfterSync !== undefined) yield* finish(ingest, ingest.endAfterSync)
+      if (ingest.syncs > 0) return
+      if (ingest.endAfterSync !== undefined) yield* finish(ingest, ingest.endAfterSync)
+      const settles = ingest.settles
+      ingest.settles = []
+      while (
+        !ingest.finished &&
+        ingest.ending === undefined &&
+        !ingest.holding &&
+        ingest.syncs === 0 &&
+        ingest.afterSync.length > 0
+      ) {
+        run(ingest.afterSync.shift()!)
+      }
+      if (ingest.finished || ingest.ending !== undefined) ingest.afterSync = []
+      for (const done of settles) Deferred.doneUnsafe(done, Effect.void)
     })
 
     const process = Effect.fnUntraced(function*(work: Work) {
@@ -458,6 +516,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         case "Synced": {
           // The snapshot is the state as of its `through`, so it resolves sessions as of then
           yield* asOf(work.synced.through, work.synced.apply)
+          if (work.synced.after !== undefined) ingest.afterSync.push(work.synced.after)
           // With another sync pending, its snapshot will replace this one: the held events are folded on this
           // one, and kept to fold again on the next
           const last = ingest.syncs === 1

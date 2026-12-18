@@ -1,6 +1,14 @@
 /** Redirect identity and bounded evidence access without browser traffic. */
 import { assert, describe, it } from "@effect/vitest"
-import { NetworkRequest, NetworkResponse, Page, PageNavigation, Target, Url, UserContext } from "@usestrider/browser"
+import {
+  NetworkRequest,
+  NetworkResponse,
+  type Page,
+  type PageNavigation,
+  Target,
+  type Url,
+  type UserContext
+} from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -34,10 +42,12 @@ const setup = Effect.fnUntraced(function*() {
       hop: hop as NetworkRequest.HopId,
       method: "GET",
       url: "https://example.com/repeated" as Url.Url,
+      headerFields: [],
       headers: Headers.empty,
       resourceType: "document",
       cause: Option.none(),
       initiator: { _tag: "Document", navigable: id, navigation },
+      wallTime: 0,
       at: 0 as NetworkRequest.NetworkRequest["at"]
     })
     return fold.sink({ _tag: "RequestSent", request }).pipe(Effect.as(request))
@@ -61,7 +71,15 @@ describe("Scoped redirect evidence", () => {
       assert.strictEqual(Option.getOrThrow(yield* links.from(last)), second)
       assert.strictEqual(Option.getOrThrow(yield* links.from(second)), first)
       assert.strictEqual(Option.getOrThrow(yield* links.to(second)), last)
-      yield* fold.sink({ _tag: "RequestFailed", hop: last.hop, error: "canceled", canceled: true, at: last.at })
+      yield* fold.sink({
+        _tag: "RequestFailed",
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
+        hop: last.hop,
+        error: "canceled",
+        canceled: true,
+        at: last.at
+      })
       assert.isTrue(Option.isNone(yield* links.to(last)))
       const clone = new NetworkRequest.NetworkRequest({ ...first })
       const redirectError2 = yield* Effect.flip(links.from(clone))
@@ -83,6 +101,7 @@ describe("Scoped redirect evidence", () => {
           httpVersion: Option.none(),
           serverAddress: Option.none(),
           securityDetails: Option.none(),
+          headerFields: [],
           headers: Headers.empty,
           servedBy: "network",
           at: request.at
@@ -96,6 +115,8 @@ describe("Scoped redirect evidence", () => {
           hop: request.hop,
           transferBytes: Option.none(),
           bodyBytes: Option.none(),
+          requestHeadersBytes: Option.none(),
+          responseHeadersBytes: Option.none(),
           at: request.at
         })
         if (status === 302) {
@@ -110,6 +131,8 @@ describe("Scoped redirect evidence", () => {
         hop: missing.hop,
         transferBytes: Option.none(),
         bodyBytes: Option.none(),
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
         at: missing.at
       })
       const redirectError4 = yield* Effect.flip(links.to(missing))
@@ -172,6 +195,7 @@ describe("Scoped redirect evidence", () => {
           httpVersion: Option.none(),
           serverAddress: Option.none(),
           securityDetails: Option.none(),
+          headerFields: [],
           headers: Headers.fromInput({ location: "/next" }),
           servedBy: "network",
           at: first.at
@@ -183,6 +207,8 @@ describe("Scoped redirect evidence", () => {
         hop: first.hop,
         transferBytes: Option.none(),
         bodyBytes: Option.none(),
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
         at: first.at
       })
       const unknown = yield* Effect.flip(links.to(first))
@@ -208,7 +234,8 @@ describe("Scoped redirect evidence", () => {
           navigation: endedNavigation,
           navigable: "page" as Target.NavigableId,
           url: "https://example.com/repeated" as Url.Url,
-          initiatedAs: "crossDocument"
+          initiatedAs: "crossDocument",
+          sameDocument: false
         })
         const first = yield* send("navigation.0", Option.some(navigation))
         yield* fold.sink({
@@ -221,6 +248,7 @@ describe("Scoped redirect evidence", () => {
             httpVersion: Option.none(),
             serverAddress: Option.none(),
             securityDetails: Option.none(),
+            headerFields: [],
             headers: Headers.empty,
             servedBy: "network",
             at: first.at
@@ -231,6 +259,8 @@ describe("Scoped redirect evidence", () => {
           hop: first.hop,
           transferBytes: Option.none(),
           bodyBytes: Option.none(),
+          requestHeadersBytes: Option.none(),
+          responseHeadersBytes: Option.none(),
           at: first.at
         })
         assert.strictEqual(
@@ -268,7 +298,8 @@ describe("Scoped redirect evidence", () => {
         navigation,
         navigable: "page" as Target.NavigableId,
         url: "https://example.com/repeated" as Url.Url,
-        initiatedAs: "crossDocument"
+        initiatedAs: "crossDocument",
+        sameDocument: false
       })
       const request = yield* send("retained.0", Option.some(navigation))
       yield* fold.sink({
@@ -281,6 +312,7 @@ describe("Scoped redirect evidence", () => {
           httpVersion: Option.none(),
           serverAddress: Option.none(),
           securityDetails: Option.none(),
+          headerFields: [],
           headers: Headers.empty,
           servedBy: "network",
           at: request.at
@@ -291,6 +323,8 @@ describe("Scoped redirect evidence", () => {
         hop: request.hop,
         transferBytes: Option.none(),
         bodyBytes: Option.none(),
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
         at: request.at
       })
       yield* fold.sink({
@@ -307,7 +341,8 @@ describe("Scoped redirect evidence", () => {
           navigation: next,
           navigable: "page" as Target.NavigableId,
           url: "https://example.com/later" as Url.Url,
-          initiatedAs: "crossDocument"
+          initiatedAs: "crossDocument",
+          sameDocument: false
         })
         yield* fold.sink({
           _tag: "NavigationEnded",

@@ -7,13 +7,15 @@ import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Input from "../../bidi-protocol/Input.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
-import type * as L1Target from "../../Target.ts"
+import type * as Protocol from "../../protocol/Protocol.ts"
+import * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Keys from "../keys.ts"
 import * as Operation from "../operation.ts"
+import * as WorldNames from "../worldNames.ts"
 import { buttons, keyValue } from "./mapping.ts"
-import { documentOf, navigableById, type NavigableEntry, navigableOf, type State } from "./state.ts"
+import { closingReason, documentOf, navigableById, type NavigableEntry, navigableOf, type State } from "./state.ts"
 
 /** A context pointer input goes on, the origin of its viewport in the page's coordinates, and its size. */
 export interface PointerTarget {
@@ -47,7 +49,7 @@ const framelessContext = Effect.fnUntraced(function*(state: State, page: Navigab
     if (boxes !== undefined && !boxes.some(within)) return sent
     const reply = yield* Kit.protocol(state.send(Script.callFunction({
       functionDeclaration: hitFrame,
-      target: { context: sent.navigable.bidi, sandbox: "__strider_utility__" },
+      target: { context: sent.navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
       arguments: [{ type: "number", value: x - sent.x }, { type: "number", value: y - sent.y }],
       awaitPromise: false,
       resultOwnership: "none"
@@ -121,7 +123,7 @@ const frameBoxes = Effect.fnUntraced(function*(state: State, page: NavigableEntr
   if (contexts?.has(navigable) === true) return contexts.get(navigable)
   const boxes = yield* Kit.protocol(state.send(Script.callFunction({
     functionDeclaration: readFrameBoxes,
-    target: { context: navigable.bidi, sandbox: "__strider_utility__" },
+    target: { context: navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
     arguments: [],
     awaitPromise: false,
     resultOwnership: "none"
@@ -214,7 +216,7 @@ const ownOrigin = (navigable: NavigableEntry): boolean =>
 const viewportWidth = (state: State, navigable: NavigableEntry) =>
   Kit.protocol(state.send(Script.callFunction({
     functionDeclaration: "() => innerWidth",
-    target: { context: navigable.bidi, sandbox: "__strider_utility__" },
+    target: { context: navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
     arguments: [],
     awaitPromise: false,
     resultOwnership: "none"
@@ -230,26 +232,24 @@ const viewportWidth = (state: State, navigable: NavigableEntry) =>
 /** A source of actions as it is built, its actions added in order. */
 type Building =
   | {
-    readonly context: BrowsingContext
+    readonly navigable: NavigableEntry
     readonly type: "pointer"
     readonly id: "strider-mouse" | "strider-touch"
     readonly parameters: Input.PointerParameters
     readonly actions: Array<Input.PointerSourceAction>
   }
   | {
-    readonly context: BrowsingContext
+    readonly navigable: NavigableEntry
     readonly type: "wheel"
     readonly id: "strider-wheel"
     readonly actions: Array<Input.WheelSourceAction>
   }
   | {
-    readonly context: BrowsingContext
+    readonly navigable: NavigableEntry
     readonly type: "key"
     readonly id: "strider-keyboard"
     readonly actions: Array<Input.KeySourceAction>
   }
-
-type BrowsingContext = NavigableEntry["bidi"]
 
 export const dispatchInput = Effect.fnUntraced(
   function*(
@@ -312,12 +312,12 @@ export const dispatchInput = Effect.fnUntraced(
     const dy = () => sent.y
     // Consecutive events of one kind to one context go in one source of actions, in order
     const sources: Array<Building> = []
-    const pointer = (id: "strider-mouse" | "strider-touch", context: BrowsingContext = sent.navigable.bidi) => {
+    const pointer = (id: "strider-mouse" | "strider-touch", to: NavigableEntry = sent.navigable) => {
       const last = sources.at(-1)
-      if (last?.type === "pointer" && last.id === id && last.context === context) return last.actions
+      if (last?.type === "pointer" && last.id === id && last.navigable === to) return last.actions
       const actions: Array<Input.PointerSourceAction> = []
       sources.push({
-        context,
+        navigable: to,
         type: "pointer",
         id,
         parameters: { pointerType: id === "strider-mouse" ? "mouse" : "touch" },
@@ -327,16 +327,16 @@ export const dispatchInput = Effect.fnUntraced(
     }
     const wheel = () => {
       const last = sources.at(-1)
-      if (last?.type === "wheel" && last.context === sent.navigable.bidi) return last.actions
+      if (last?.type === "wheel" && last.navigable === sent.navigable) return last.actions
       const actions: Array<Input.WheelSourceAction> = []
-      sources.push({ context: sent.navigable.bidi, type: "wheel", id: "strider-wheel", actions })
+      sources.push({ navigable: sent.navigable, type: "wheel", id: "strider-wheel", actions })
       return actions
     }
     const key = () => {
       const last = sources.at(-1)
       if (last?.type === "key") return last.actions
       const actions: Array<Input.KeySourceAction> = []
-      sources.push({ context: named.navigable.bidi, type: "key", id: "strider-keyboard", actions })
+      sources.push({ navigable: named.navigable, type: "key", id: "strider-keyboard", actions })
       return actions
     }
     // Firefox delivers a move sent to a frame of another origin to that frame's document alone, and one sent to the
@@ -373,7 +373,7 @@ export const dispatchInput = Effect.fnUntraced(
         if (!ownOrigin(left)) continue
         // Every action is written after the loop, so a failed read sends nothing
         const width = yield* viewportWidth(state, left)
-        if (width !== undefined) pointer("strider-mouse", left.bidi).push({ type: "pointerMove", x: width, y: 0 })
+        if (width !== undefined) pointer("strider-mouse", left).push({ type: "pointerMove", x: width, y: 0 })
       }
       const entered: Array<PointerTarget> = []
       for (let at = frameless ? sent : namedChain(); at.above !== undefined; at = at.above) {
@@ -381,7 +381,7 @@ export const dispatchInput = Effect.fnUntraced(
         if (ownOrigin(at.navigable)) entered.push(at.above)
       }
       for (const above of entered.reverse()) {
-        pointer("strider-mouse", above.navigable.bidi).push({ type: "pointerMove", x: x - above.x, y: y - above.y })
+        pointer("strider-mouse", above.navigable).push({ type: "pointerMove", x: x - above.x, y: y - above.y })
       }
     })
     for (const event of events) {
@@ -443,13 +443,86 @@ export const dispatchInput = Effect.fnUntraced(
         }
       }
     }
+    // Firefox runs a source's actions until the frame it names is discarded, then rejects the whole command with
+    // `no such frame`, even when every action had run, as when a click's handler removes its frame. A frame removed
+    // once the input started is input that ran until the frame went: what came after has nowhere to land, so a
+    // later source for it is skipped, and the buttons and keys the source releases are released on the page. A
+    // frame removed before the input started, or one whose context wasn't seen to end, keeps the rejection; a page
+    // closing meanwhile ends it
+    const removedBefore = new Set(sources.map((source) => source.navigable).filter((each) => each.removed))
     for (const source of sources) {
-      const { context, ...action } = source
+      const { navigable: to, ...action } = source
       if (action.actions.length === 0) continue
-      yield* Kit.protocol(state.send(Input.performActions({ context, actions: [action] })))
+      if (to.removed && !removedBefore.has(to)) {
+        yield* ranUntilRemoved(state, source)
+        continue
+      }
+      yield* state.send(Input.performActions({ context: to.bidi, actions: [action] })).pipe(
+        Effect.catch((error) =>
+          error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame" && to.removed &&
+            to.parent !== undefined && !removedBefore.has(to)
+            ? ranUntilRemoved(state, source)
+            // Firefox refuses actions for a page that closed before it took them, as a press whose handler closes
+            // the page leaves its release: that is the page gone, for its reason
+            : error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame" &&
+                to.bidi === navigable.page.bidi
+            ? Effect.fail(pageGone(state, navigable.page))
+            : Effect.fail(Kit.protocolError(error))
+        )
+      )
     }
   }
 )
+
+/** A page that closed under its input, as gone: for the reason it ended or is closing, and by script where none is known. */
+const pageGone = (state: State, page: NavigableEntry) =>
+  Kit.gone(
+    { _tag: "Page", id: page.id },
+    state.endedPages.get(page.id) ?? closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
+  )
+
+/**
+ * Settles a source whose frame was removed while its input ran, as input delivered until then. A page that is
+ * closing, or gone, ends it with the page's reason. Otherwise the buttons and keys the source releases are released
+ * on the page, where the pointer is. WebDriver BiDi keeps one input state for a page and all its frames, so a button
+ * the frame's press left down would stay down for the page's next click. A release of what isn't pressed dispatches
+ * nothing: Firefox 158.0 leaves no button down after it discards the frame, so there the release sends no event.
+ */
+const ranUntilRemoved = Effect.fnUntraced(function*(
+  state: State,
+  source: Building
+) {
+  const page = source.navigable.page
+  const closing = closingReason(state, page)
+  if (page.removed || closing !== undefined) {
+    return yield* Effect.fail(pageGone(state, page))
+  }
+  if (source.type === "wheel") return
+  const releases = source.type === "pointer"
+    ? new Set(source.actions.flatMap((action) => action.type === "pointerUp" ? [action.button] : []))
+    : new Map(
+      source.actions.flatMap((action) =>
+        action.type === "keyUp" ? [[Redacted.value(action.value), action.value] as const] : []
+      )
+    )
+  if (releases.size === 0) return
+  const actions = source.type === "pointer"
+    ? {
+      type: "pointer" as const,
+      id: source.id,
+      parameters: source.parameters,
+      actions: Array.from((releases as Set<number>).values(), (button) => ({ type: "pointerUp" as const, button }))
+    }
+    : {
+      type: "key" as const,
+      id: source.id,
+      actions: Array.from(
+        (releases as Map<string, Redacted.Redacted<string>>).values(),
+        (value) => ({ type: "keyUp" as const, value })
+      )
+    }
+  yield* Kit.protocol(state.send(Input.performActions({ context: page.bidi, actions: [actions] })))
+})
 
 export const setInputFiles = Effect.fnUntraced(
   function*(state: State, node: Adapter.NodeBinding, files: ReadonlyArray<string>) {
@@ -458,21 +531,62 @@ export const setInputFiles = Effect.fnUntraced(
       context: document.navigable.bidi,
       element: { sharedId: node.binding as Script.SharedId },
       files: [...files]
-    })).pipe(Effect.mapError((error) =>
-      // Firefox builds each file from its path and has no branch for a folder (Firefox 158.0)
-      error.reason._tag === "Unsupported" && error.reason.description?.includes("NS_ERROR_FILE_IS_DIRECTORY")
-        ? Kit.unsupported("upload.folders", "WebDriver BiDi's input.setFiles takes files only")
-        : Kit.protocolError(error)
-    ))
+    })).pipe(Effect.mapError(setFilesError(files)))
   }
 )
+
+/**
+ * Split Firefox's "Failed to add file <path> (<exception>)" message into the refused path and the trailing exception
+ * text, so platform error codes are matched only against the exception and never against the filename.
+ */
+const splitSetFilesError = (
+  description: string,
+  files: ReadonlyArray<string>
+): { readonly path: string | undefined; readonly detail: string } => {
+  const match = /^Failed to add file (.+) (\(\[Exception.*)$/s.exec(description)
+  if (match?.[1] !== undefined && match[2] !== undefined) {
+    return { path: match[1], detail: match[2] }
+  }
+  const path = files.reduce<string | undefined>(
+    (best, file) =>
+      description.startsWith(`Failed to add file ${file} (`) && (best === undefined || file.length > best.length)
+        ? file
+        : best,
+    undefined
+  )
+  return path === undefined
+    ? { path: undefined, detail: description }
+    : { path, detail: description.slice(`Failed to add file ${path} `.length) }
+}
+
+/**
+ * `input.setFiles`'s failure for the files it was given. Firefox builds each file from its path, and refuses one it
+ * can't as an unsupported operation naming the path and the platform's error (Firefox 158.0): a folder, which it has
+ * no branch for, and a path with no file, named as given. A refusal that names no path stays a protocol failure.
+ */
+export const setFilesError =
+  (files: ReadonlyArray<string>) => (error: Protocol.ProtocolError): Adapter.AdapterError => {
+    if (error.reason._tag !== "Unsupported") {
+      return Kit.protocolError(error)
+    }
+    const { detail, path } = splitSetFilesError(error.reason.description ?? "", files)
+    if (detail.includes("NS_ERROR_FILE_IS_DIRECTORY")) {
+      return Kit.unsupported("upload.folders", "WebDriver BiDi's input.setFiles takes files only")
+    }
+    if (detail.includes("NS_ERROR_FILE_NOT_FOUND") && path !== undefined) {
+      return new Adapter.AdapterError({
+        reason: { _tag: "FileUnreadable", path, hint: "The browser found no file at that path" }
+      })
+    }
+    return Kit.protocolError(error)
+  }
 
 /** An iframe's window proxy names its browsing context, which is the frame. */
 export const contentFrame = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {
   const document = yield* documentOf(state, node.document)
   const reply = yield* Kit.protocol(state.send(Script.callFunction({
     functionDeclaration: "(element) => element.contentWindow",
-    target: { context: document.navigable.bidi, sandbox: "__strider_utility__" },
+    target: { context: document.navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
     arguments: [{ sharedId: node.binding as Script.SharedId }],
     awaitPromise: false,
     resultOwnership: "none"
