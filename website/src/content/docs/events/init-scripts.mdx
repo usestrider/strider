@@ -52,6 +52,9 @@ const purchaseTracked = Effect.fn("purchaseTracked")(function*(page: Page.Page) 
 - With `after`, a script runs only if each script it names ran in that document without throwing.
 - A script that throws is reported as an [`UncaughtException`](/docs/events/events#history).
 - Added to a loaded page, it runs from the next document.
+- On Chromium, an init script added or removed while a cross-site (out-of-process) iframe's renderer is crashed takes
+  effect from the next document after that frame recovers; pre-crash scripts remain in force on the first recovery
+  document.
 
 ## Contexts, workers, and isolated worlds
 

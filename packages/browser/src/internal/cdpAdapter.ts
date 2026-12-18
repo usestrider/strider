@@ -13,6 +13,7 @@
  *   the first same-origin document, children of a replaced document end without a CDP event, and navigation
  *   outcomes are reported only on affirmative evidence.
  */
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
@@ -400,6 +401,7 @@ export const connect: (
       Protocol.on(root),
       Effect.catch((error) => Launch.handshakeFailed(error))
     )
+    state.popupWindowFrame = Declare.popupWindowFrameFor(version.userAgent)
     const info = new Browser.Info({
       product: version.product,
       version: version.product.split("/")[1] ?? version.product,
@@ -431,6 +433,11 @@ export const connect: (
       }
     })
     yield* Declare.applyDownloads(state, defaultEntry).pipe(Effect.ignore)
+    // Reports when Chromium ends a service worker Strider has let go of (`Targets.ended`); no other target
+    yield* Target.setDiscoverTargets({ discover: true, filter: [{ type: "service_worker" }, { exclude: true }] }).pipe(
+      Protocol.on(root),
+      Effect.catch((error) => Launch.handshakeFailed(error))
+    )
     yield* Target.setAutoAttach({
       autoAttach: true,
       waitForDebuggerOnStart: options.ownership === "launched",
@@ -444,6 +451,9 @@ export const connect: (
     }).pipe(Protocol.on(root), Effect.catch((error) => Launch.handshakeFailed(error)))
     // Targets that existed before are attached by now; from here on, new pages were created
     yield* root.drainObserved
+    // A page whose renderer is gone, as one that crashed before, ends as soon as the browser says so, and isn't
+    // listed (`snapshot` in cdpAdapter/targets.ts)
+    yield* Effect.forEach(state.pages.values(), (page) => Deferred.await(page.rendererChecked), { discard: true })
     state.attachedAtConnect = false
     // A worker is listed once its first sync is done; a connection lists the workers the browser already has.
     // Each sync ends with its replies, or with the worker's end; a failed one ends the worker.

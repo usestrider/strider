@@ -1787,6 +1787,7 @@ describe("ProtocolClient", () => {
         realms: new Map([["realm-1", realm]]),
         heldButtons: new Map(),
         drags: new Map(),
+        pendingDrag: new Map(),
         pressedOn: new Map(),
         pressedIn: new Map(),
         interceptingDrags: new Set(["page-1"]),
@@ -2210,3 +2211,119 @@ it.effect("publishes scoped-out events to explicit protocol subscribers without 
     assert.deepStrictEqual(model.recorder.folded, [])
     assert.deepStrictEqual(model.recorder.lost, [])
   }).pipe(Effect.scoped))
+
+describe("FoldControl.failPending", () => {
+  it.effect("fails pending commands with SessionEnded without ending the session, and ignores late replies", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      let control!: ProtocolClient.FoldControl
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+        fold: (value) => {
+          control = value
+          return {
+            events: new Map(),
+            apply: () => Effect.void,
+            lost: () => Effect.void,
+            ended: () => Effect.void
+          }
+        }
+      })
+      const parent = yield* attach(browser, client, "S1")
+      // Child session under S1 must remain unaffected by failPending on S1
+      yield* browser.receive({
+        sessionId: "S1",
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "S2",
+          targetInfo: { targetId: "T-S2", type: "worker", title: "", url: "", attached: true },
+          waitingForDebugger: false
+        }
+      })
+      yield* browser.delivered
+      const child = client.session("S2" as Protocol.SessionKey)!
+      assert.isDefined(child)
+      const pendingParent = yield* Page.enable().pipe(Protocol.on(parent), Effect.exit, Effect.forkChild)
+      const first = yield* browser.next
+      const pendingChild = yield* Page.enable().pipe(Protocol.on(child), Effect.exit, Effect.forkChild)
+      const childCommand = yield* browser.next
+      control.failPending(parent, "crashed")
+      const failed = yield* Fiber.join(pendingParent)
+      assert(Exit.isFailure(failed))
+      const err = Cause.squash(failed.cause) as Protocol.ProtocolError
+      assert.strictEqual(err.reason._tag, "SessionEnded")
+      if (err.reason._tag === "SessionEnded") assert.strictEqual(err.reason.why, "crashed")
+      // Late reply to the non-resource command is ignored
+      yield* browser.receive({ id: first.id, sessionId: "S1", result: {} })
+      yield* browser.delivered
+      // Session remains open and answers subsequent commands
+      assert.strictEqual(client.session("S1" as Protocol.SessionKey), parent)
+      const next = yield* Page.enable().pipe(Protocol.on(parent), Effect.forkChild)
+      const second = yield* browser.next
+      yield* browser.receive({ id: second.id, sessionId: "S1", result: {} })
+      yield* Fiber.join(next)
+      // Child command was not failed by parent's failPending
+      yield* browser.receive({ id: childCommand.id, sessionId: "S2", result: {} })
+      const childExit = yield* Fiber.join(pendingChild)
+      assert(Exit.isSuccess(childExit))
+    }).pipe(Effect.scoped))
+
+  it.effect("preserves createsResource late-reply handler once across failPending and cleans up on detach", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      let control!: ProtocolClient.FoldControl
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+        fold: (value) => {
+          control = value
+          return {
+            events: new Map(),
+            apply: () => Effect.void,
+            lost: () => Effect.void,
+            ended: () => Effect.void
+          }
+        }
+      })
+      const session = yield* attach(browser, client, "S1")
+      const lateReplies: Array<Protocol.LateReply> = []
+      const handler = (reply: Protocol.LateReply) =>
+        Effect.sync(() => {
+          lateReplies.push(reply)
+        }).pipe(Effect.andThen(reply.release))
+      // Started command whose scope closes after the late reply arrives must invoke the late handler only once
+      const startScope = yield* Scope.make()
+      const replyEffect = yield* session.start(
+        Page.addScriptToEvaluateOnNewDocument({ source: "window.__a = 1" }),
+        startScope
+      ).pipe(Effect.provideService(Protocol.CurrentLateReplyHandler, handler))
+      const first = yield* browser.next
+      const waiting = yield* replyEffect.pipe(Effect.exit, Effect.forkChild)
+      yield* Effect.yieldNow
+      control.failPending(session, "crashed")
+      const exit = yield* Fiber.join(waiting)
+      assert(Exit.isFailure(exit))
+      // Late browser reply arrives on the still-open session -> late handler runs and releases the script
+      yield* browser.receive({ id: first.id, sessionId: "S1", result: { identifier: "script-1" } })
+      const releaseCommand = yield* browser.next
+      assert.strictEqual(releaseCommand.method, "Page.removeScriptToEvaluateOnNewDocument")
+      assert.deepStrictEqual(releaseCommand.params, { identifier: "script-1" })
+      yield* browser.receive({ id: releaseCommand.id, sessionId: "S1", result: {} })
+      // Closing startScope afterward must not invoke the late handler a second time
+      yield* Scope.close(startScope, Exit.void)
+      yield* Effect.yieldNow
+      assert.lengthOf(lateReplies, 1)
+      // A second createsResource command failed by failPending whose session ends before a late reply arrives is dropped
+      const pending2 = yield* Page.addScriptToEvaluateOnNewDocument({ source: "window.__b = 2" }).pipe(
+        Protocol.on(session),
+        Effect.provideService(Protocol.CurrentLateReplyHandler, handler),
+        Effect.exit,
+        Effect.forkChild
+      )
+      const second = yield* browser.next
+      control.failPending(session, "crashed")
+      assert(Exit.isFailure(yield* Fiber.join(pending2)))
+      control.end(session, "detached")
+      yield* browser.receive({ id: second.id, sessionId: "S1", result: { identifier: "script-2" } })
+      yield* browser.delivered
+      yield* Effect.yieldNow
+      assert.lengthOf(lateReplies, 1)
+    }).pipe(Effect.scoped))
+})

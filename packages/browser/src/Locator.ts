@@ -1350,7 +1350,9 @@ export interface PointerOptions extends ActionOptions {
    * so a point far inside an element larger than the viewport is reached. A point already in view, with the element
    * painted there, scrolls nothing. Otherwise each ancestor with more content than fits is tried by scrolling it,
    * and put back when that brings the point no closer, so its `scroll` listeners can run even when it ends where it
-   * started.
+   * started. When scrolling places the point, it aims at a whole pixel on the top-level page grid whose local
+   * coordinate lies inside the visible interval whenever one fits, so browsers with sub-pixel scroll offsets and
+   * whole-pixel pointer delivery avoid half-pixel landing drift when that pixel is reachable.
    * With no position, client rectangles are clipped by the viewport and all parent frames.
    * With `receivesPointer` enabled, the first centre hitting the target or a descendant and its iframe in every parent is selected
    * (for a target inside a `button`, `a`, or `role=button` or `role=link` element other than a form field or editable element,
@@ -2312,7 +2314,10 @@ export interface Locator extends ReadonlyLocator {
    * is `FileUnreadable`; an element other than a file input is `WrongElement`. Launched local paths can combine
    * with remote paths; attached local files can combine with bytes. Mixing native paths and transferred files
    * fails with `InvalidInput` before changing selection. Multiple files for an input without `multiple` also
-   * fail with `InvalidInput` before selection or events change. An empty list clears the input. Stock WebKit currently appends native paths on
+   * fail with `InvalidInput`, and so does a selection of the wrong kind: a local folder for an input without
+   * `webkitdirectory`, or a local file, bytes, or more than one local folder, for one with it; a `remote` path's
+   * kind is left to the browser. On any of these refusals the selection isn't changed and no `input` or `change`
+   * event fires. An empty list clears the input. Stock WebKit currently appends native paths on
    * multiple inputs rather than replacing an existing selection. A launched browser's local folder selects the
    * files under it, with their paths from the folder, where the capability `upload.folders` says so (Chromium);
    * Firefox and stock WebKit fail it, or a `remote` folder, with `Unsupported` before the input changes. It returns

@@ -1846,6 +1846,67 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       }
 
       it.effect(
+        "scrolls an explicit position on a large element into view in an odd-sized scrollport",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // An odd scrollport puts the centered scroll target at a half-pixel (N + 0.5). overflow:hidden has no
+            // scrollbars, so its client box is 201x201 on every platform regardless of scrollbar metrics.
+            const button = `<button id="go" style="width:6000px;height:6000px;border-width:8px">Go</button>`
+            const record =
+              `<output id="out"></output><script>go.onclick=e=>out.textContent=JSON.stringify({trusted:e.isTrusted,x:e.offsetX,y:e.offsetY})</script>`
+            const container = yield* fixture(() =>
+              `<!doctype html><div style="width:201px;height:201px;overflow:hidden">${button}</div>${record}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(container.url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 1900, y: 1910 } }).pipe(Deadline.within("1 second"))
+            const containerClick = JSON.parse(yield* page.locator("#out").readText)
+            let viewportClick = { trusted: true, x: 1900, y: 1910 }
+            if (yield* supports("emulation.viewport")) {
+              const doc = yield* fixture(() => `<!doctype html>${button}${record}`)
+              yield* page.emulate({ viewport: { width: 641, height: 481 } })
+              yield* page.goto(doc.url, { waitUntil: "load" })
+              yield* page.locator("#go").click({ position: { x: 1900, y: 1910 } }).pipe(Deadline.within("1 second"))
+              viewportClick = JSON.parse(yield* page.locator("#out").readText)
+            }
+            assert.deepStrictEqual(
+              { container: containerClick, viewport: viewportClick },
+              {
+                container: { trusted: true, x: 1900, y: 1910 },
+                viewport: { trusted: true, x: 1900, y: 1910 }
+              }
+            )
+          })),
+        timeout
+      )
+
+      it.effect(
+        "preserves an explicit click offset in a frame at a half-pixel origin",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // The frame's centre at 100.5 CSS pixels is pixel 111 in the page. Keeping the button at a
+            // half-pixel origin makes that centre reachable even with whole-pixel scroll offsets.
+            const { origin } = yield* site
+            const child = fixtureUrl(
+              origin,
+              `<!doctype html><style>html { scrollbar-width:none } body { margin:0 }</style>
+             <button id="go" style="position:relative;left:.5px;top:.5px;width:6000px;height:6000px;border:0;padding:0">Go</button>
+             <output id="out"></output><script>go.onclick=e=>out.textContent=JSON.stringify([e.offsetX,e.offsetY])</script>`
+            )
+            const url = fixtureUrl(
+              origin,
+              `<!doctype html><iframe style="position:fixed;left:10.5px;top:10.5px;width:201px;height:201px;border:0" src="${child}"></iframe>`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const frame = page.frame(page.locator("iframe"))
+            yield* frame.locator("#go").click({ position: { x: 1900, y: 1910 } }).pipe(Deadline.within("1 second"))
+            assert.deepStrictEqual(JSON.parse(yield* frame.locator("#out").readText), [1900, 1910])
+          })),
+        timeout
+      )
+
+      it.effect(
         "clicks an explicit position in the visible corner of a horizontally mirrored scroller",
         () =>
           Effect.scoped(Effect.gen(function*() {
@@ -5910,6 +5971,118 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }),
         timeout
       )
+
+      /** Whether a refusal is `InvalidInput`, or `Unsupported` folders where the backend takes no folder at all. */
+      const refusesKind = Effect.fnUntraced(function*(error: unknown, folder: boolean) {
+        const reason = Locator.isLocatorError(error) || FileChooser.isFileChooserError(error)
+          ? error.reason
+          : undefined
+        if (folder && !(yield* supports("upload.folders"))) {
+          return reason?._tag === "Unsupported" && reason.capability === "upload.folders"
+        }
+        return reason?._tag === "InvalidInput"
+      })
+
+      it.effect(
+        "refuses a folder on an input without webkitdirectory, before the input changes",
+        () =>
+          Effect.gen(function*() {
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() => `<input id="d" type="file" multiple>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const result = yield* page.locator("#d").setInputFiles(FileInput.local(folder)).pipe(Effect.exit)
+              const chosen = yield* page.evaluateInMainWorld(chosenFiles)
+              if (Exit.isSuccess(result)) return assert.fail(`Folder was set with ${JSON.stringify(chosen)}`)
+              const refused = Option.getOrThrow(Cause.findErrorOption(result.cause))
+              assert(yield* refusesKind(refused, true), String(refused))
+              assert.deepStrictEqual(chosen, [])
+            }))
+          }),
+        timeout
+      )
+
+      // Path.resolve removes the file/.. segment before native dispatch. A stat of the original spelling
+      // fails because the intermediate component is a file.
+      const relativeFile = `${path.relative(".", import.meta.filename)}/../${path.basename(import.meta.filename)}`
+      // Launched uploads keep an absolute path verbatim rather than resolving it through Path, unlike
+      // relative paths (resolved before native dispatch) and attached paths (always resolved through Path).
+      const absoluteFile = `${import.meta.filename}/../${path.basename(import.meta.filename)}`
+
+      it.effect(
+        "refuses a file on a webkitdirectory input, before the input changes",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<input id="d" type="file" webkitdirectory>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              for (const given of [import.meta.filename, relativeFile]) {
+                const result = yield* page.locator("#d").setInputFiles(FileInput.local(given)).pipe(
+                  Effect.exit
+                )
+                const chosen = yield* page.evaluateInMainWorld(chosenFiles)
+                if (Exit.isSuccess(result)) return assert.fail(`File was set with ${JSON.stringify(chosen)}`)
+                const refused = Option.getOrThrow(Cause.findErrorOption(result.cause))
+                assert(yield* refusesKind(refused, false), String(refused))
+                assert.deepStrictEqual(chosen, [])
+              }
+              const absoluteResult = yield* page.locator("#d").setInputFiles(FileInput.local(absoluteFile)).pipe(
+                Effect.exit
+              )
+              const chosen = yield* page.evaluateInMainWorld(chosenFiles)
+              if (Exit.isSuccess(absoluteResult)) return assert.fail(`File was set with ${JSON.stringify(chosen)}`)
+              const refused = Option.getOrThrow(Cause.findErrorOption(absoluteResult.cause))
+              assert(
+                Locator.isLocatorError(refused) && refused.reason._tag === "FileUnreadable" &&
+                  refused.reason.path === absoluteFile,
+                String(refused)
+              )
+              assert.deepStrictEqual(chosen, [])
+            }))
+          }),
+        timeout
+      )
+
+      for (
+        const [kind, markup] of [
+          ["a folder for a chooser without webkitdirectory", `<input id="d" type="file" multiple>`],
+          ["a file for a webkitdirectory chooser", `<input id="d" type="file" webkitdirectory>`]
+        ] as const
+      ) {
+        it.effect(
+          `fails a chooser's handler given ${kind}, leaving the input unchanged`,
+          () =>
+            Effect.gen(function*() {
+              if (!(yield* supports("fileChooser"))) return
+              const folder = yield* folderOnDisk
+              const given = markup.includes("webkitdirectory") ? relativeFile : folder
+              const { url } = yield* fixture(() => markup)
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* newPage
+                yield* page.goto(url)
+                const decided = yield* Deferred.make<
+                  Exit.Exit<FileChooser.Decision, Effect.Error<ReturnType<ReturnType<typeof FileChooser.choose>>>>
+                >()
+                yield* FileChooser.handle(page, (chooser) =>
+                  FileChooser.choose(FileInput.local(given))(chooser).pipe(
+                    Effect.exit,
+                    Effect.tap((exit) => Deferred.succeed(decided, exit)),
+                    Effect.flatten
+                  ))
+                yield* page.locator("#d").click()
+                const result = yield* Deferred.await(decided)
+                const chosen = yield* page.evaluateInMainWorld(chosenFiles)
+                if (Exit.isSuccess(result)) return assert.fail(`The chooser was given ${JSON.stringify(chosen)}`)
+                const refused = Option.getOrThrow(Cause.findErrorOption(result.cause))
+                assert(yield* refusesKind(refused, given === folder), String(refused))
+                assert.deepStrictEqual(chosen, [])
+              }))
+            }),
+          timeout
+        )
+      }
 
       for (const selector of ["#radio", "#label", "#descendant"]) {
         for (const [checked, trial] of [[true, false], [false, false], [true, true], [false, true]] as const) {

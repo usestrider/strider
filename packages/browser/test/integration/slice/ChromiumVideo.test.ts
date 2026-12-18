@@ -59,11 +59,19 @@ describe("Chromium video writer", () => {
         Effect.gen(function*() {
           assert.isTrue(yield* supports("capability.video"))
           const page = yield* Browser.newPage({ emulation: { viewport: { width: 640, height: 480 } } })
-          yield* page.goto("data:text/html,<style>html{background:red}</style>")
+          yield* page.goto("data:text/html,<style>html{background:red}</style>", { waitUntil: "load" })
+          // Two animation frames: ensure the page has painted before starting the screencast so
+          // Chromium < 160's initial readback does not fail and block later post-resize refresh frames.
+          yield* page.evaluateInMainWorld(() =>
+            new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+          )
           const seen = yield* Queue.unbounded<void>()
           const cast = yield* page.capability(Capability.Screencast)
           yield* cast.frames.pipe(Stream.runForEach(() => Queue.offer(seen, undefined)), Effect.forkScoped)
-          yield* Queue.take(seen)
+          yield* Queue.take(seen).pipe(Effect.timeoutOrElse({
+            duration: "10 seconds",
+            orElse: () => Effect.die(new Error("The Chromium screencast delivered no initial frame within 10 seconds"))
+          }))
           // Video joins an already confirmed idle stream and must get an initial image without a repaint.
           const started = performance.now()
           let stopped = started
@@ -74,7 +82,11 @@ describe("Chromium video writer", () => {
             yield* page.evaluateInMainWorld(() => {
               document.documentElement.style.background = "blue"
             })
-            yield* Queue.take(seen)
+            yield* Queue.take(seen).pipe(Effect.timeoutOrElse({
+              duration: "10 seconds",
+              orElse: () =>
+                Effect.die(new Error("The Chromium screencast delivered no post-resize frame within 10 seconds"))
+            }))
             yield* Effect.sleep("800 millis")
             stopped = performance.now()
             return video

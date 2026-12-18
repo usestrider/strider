@@ -42,6 +42,76 @@ import captured from "./fixtures/redirect-extra-info.ts"
 import { makeBrowser, type Sent } from "./utils/FakeBrowser.ts"
 import { onTestClock, withProtocolScheduler } from "./utils/ProtocolScheduler.ts"
 
+describe("CDP page resynchronization", () => {
+  it.effect("installs a fresh frame tree when an already-ready page loses event integrity", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const facts: Array<Adapter.Fact> = []
+        let loader = "initial"
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Page.getFrameTree"
+              ? {
+                frameTree: {
+                  frame: {
+                    id: "T1",
+                    loaderId: loader,
+                    url: `https://example.test/${loader}`,
+                    securityOrigin: "https://example.test",
+                    mimeType: "text/html"
+                  }
+                }
+              }
+              : {}
+            yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+          }
+        }).pipe(Effect.forkScoped)
+        yield* CdpAdapter.connect(browser.transport, {
+          ownership: "attached",
+          sink: (fact) =>
+            Effect.sync(() => {
+              facts.push(fact)
+            })
+        })
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: {
+              targetId: "T1",
+              type: "page",
+              title: "",
+              url: "https://example.test/initial",
+              attached: true
+            },
+            waitingForDebugger: false
+          }
+        })
+        yield* drain
+        assert.isTrue(facts.some((fact) => fact._tag === "PageReady"))
+        loader = "replacement"
+        // An undecodable frame event invalidates the fold; the fresh tree is the only evidence of the new document.
+        yield* browser.receive({ sessionId: "S1", method: "Page.frameNavigated", params: { frame: {} } })
+        yield* drain
+        const commits = facts.filter((fact) => fact._tag === "DocumentCommitted")
+        assert.lengthOf(commits, 2)
+        assert.strictEqual(commits[1]!.url, "https://example.test/replacement")
+      }).pipe(Effect.scoped)
+    ))
+})
+
 describe("CDP undecided pause recovery", () => {
   it.effect("publishes the worker route after integrity loss without another browser event", () =>
     withProtocolScheduler((drain) =>
@@ -5453,6 +5523,641 @@ describe("CDP navigation of a tab attached while it loads", () => {
     ))
 })
 
+describe("CDP popup window size confirmation", () => {
+  const popupHarness = Effect.fn("popupHarness")(function*(
+    ownership: "launched" | "attached",
+    windows: Readonly<Record<string, { readonly windowId: number; readonly width: number; readonly height: number }>>,
+    userAgent =
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36"
+  ) {
+    const browser = yield* makeBrowser
+    const commands: Array<Sent> = []
+    const ready = yield* Queue.unbounded<string>()
+    const frames = new Map<string, { readonly id: string; readonly parentId?: string | undefined }>()
+    const resumed = new Map<string, Deferred.Deferred<void>>()
+    const reply = (command: Sent, result: object = {}) =>
+      browser.receive({ id: command.id, sessionId: command.sessionId, result })
+    yield* Effect.gen(function*() {
+      while (true) {
+        const command = yield* browser.next
+        commands.push(command)
+        const targetId = typeof command.params?.targetId === "string" ? command.params.targetId : undefined
+        if (command.method === "Browser.getWindowForTarget" && (targetId === undefined || !(targetId in windows))) {
+          yield* browser.receive({
+            id: command.id,
+            sessionId: command.sessionId,
+            error: { code: -32000, message: "No window for target" }
+          })
+          continue
+        }
+        const frame = command.sessionId === undefined ? undefined : frames.get(command.sessionId)
+        const result = command.method === "Browser.getVersion"
+          ? {
+            protocolVersion: "1.3",
+            product: "Chrome/155.0.8059.79",
+            revision: "test",
+            userAgent,
+            jsVersion: "test"
+          }
+          : command.method === "Target.getBrowserContexts"
+          ? { browserContextIds: [], defaultBrowserContextId: "default" }
+          : command.method === "Browser.getWindowForTarget"
+          ? {
+            windowId: windows[targetId!]!.windowId,
+            bounds: { left: 0, top: 0, width: windows[targetId!]!.width, height: windows[targetId!]!.height }
+          }
+          : command.method === "Page.getFrameTree"
+          ? {
+            frameTree: {
+              frame: {
+                id: frame?.id ?? command.sessionId ?? "T1",
+                ...(frame?.parentId === undefined ? {} : { parentId: frame.parentId }),
+                loaderId: "initial",
+                url: "https://example.test/",
+                securityOrigin: "https://example.test",
+                mimeType: "text/html"
+              }
+            }
+          }
+          : command.method === "Page.createIsolatedWorld"
+          ? { executionContextId: 1 }
+          : command.method === "Runtime.evaluate"
+          ? { result: { type: "object", value: [800, 600] } }
+          : {}
+        yield* reply(command, result)
+        if (command.method === "Runtime.runIfWaitingForDebugger" && command.sessionId !== undefined) {
+          const waiter = resumed.get(command.sessionId)
+          if (waiter !== undefined) {
+            resumed.delete(command.sessionId)
+            yield* Deferred.succeed(waiter, undefined)
+          }
+        }
+      }
+    }).pipe(Effect.forkScoped)
+    const adapter = yield* CdpAdapter.connect(browser.transport, {
+      ownership,
+      sink: (fact) => fact._tag === "PageReady" ? Queue.offer(ready, fact.page).pipe(Effect.asVoid) : Effect.void
+    })
+    const attach = (sessionId: string, targetId: string, waitingForDebugger: boolean, openerId?: string) => {
+      frames.set(sessionId, { id: targetId })
+      return browser.receive({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId,
+          targetInfo: {
+            targetId,
+            type: "page",
+            title: "",
+            url: "https://example.test/",
+            attached: true,
+            browserContextId: "default",
+            ...(openerId === undefined ? {} : { openerId })
+          },
+          waitingForDebugger
+        }
+      }).pipe(Effect.andThen(Queue.take(ready)))
+    }
+    const attachIframe = Effect.fnUntraced(function*(
+      parentSessionId: string,
+      sessionId: string,
+      targetId: string,
+      parentFrameId: string,
+      waitingForDebugger = true
+    ) {
+      frames.set(sessionId, { id: targetId, parentId: parentFrameId })
+      const done = waitingForDebugger ? yield* Deferred.make<void>() : undefined
+      if (done !== undefined) resumed.set(sessionId, done)
+      yield* browser.receive({
+        sessionId: parentSessionId,
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId,
+          targetInfo: {
+            targetId,
+            type: "iframe",
+            title: "",
+            url: "https://cross-site.test/",
+            attached: true,
+            browserContextId: "default",
+            parentFrameId
+          },
+          waitingForDebugger
+        }
+      })
+      if (done !== undefined) yield* Deferred.await(done)
+    })
+    const viewports = (sessionId: string) =>
+      commands.filter((command) =>
+        command.sessionId === sessionId && command.method === "Emulation.setDeviceMetricsOverride"
+      ).map((command) => command.params)
+    return { adapter, browser, commands, attach, attachIframe, viewports }
+  })
+
+  it.effect("keeps the context's viewport for a tab in the opener's own window after a matching blocked open", () =>
+    Effect.gen(function*() {
+      const { adapter, attach, browser, viewports } = yield* popupHarness("launched", {
+        T1: { windowId: 1, width: 800, height: 600 },
+        T2: { windowId: 1, width: 800, height: 600 }
+      })
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+      })
+      yield* attach("S1", "T1", true)
+      yield* browser.receive({
+        sessionId: "S1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://example.test/blocked",
+          windowName: "",
+          windowFeatures: ["width=800", "height=566"],
+          userGesture: false
+        }
+      })
+      yield* attach("S2", "T2", true, "T1")
+      yield* browser.lose("test complete")
+      assert.deepStrictEqual(viewports("S2"), [{
+        width: 700,
+        height: 700,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 700,
+        screenHeight: 700
+      }])
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps the context's viewport when a live opener's window cannot be read", () =>
+    Effect.gen(function*() {
+      const { adapter, attach, browser, viewports } = yield* popupHarness("launched", {
+        T2: { windowId: 2, width: 600, height: 334 }
+      })
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+      })
+      yield* attach("S1", "T1", true)
+      yield* browser.receive({
+        sessionId: "S1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://example.test/popup",
+          windowName: "",
+          windowFeatures: ["width=600", "height=300"],
+          userGesture: true
+        }
+      })
+      yield* attach("S2", "T2", true, "T1")
+      yield* browser.lose("test complete")
+      assert.deepStrictEqual(viewports("S2"), [{
+        width: 700,
+        height: 700,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 700,
+        screenHeight: 700
+      }])
+    }).pipe(Effect.scoped))
+
+  it.effect("gives an attached-mode popup its asked size under a context viewport and drains its opener's queue", () =>
+    Effect.gen(function*() {
+      const { adapter, attach, browser, commands, viewports } = yield* popupHarness("attached", {
+        T1: { windowId: 1, width: 800, height: 600 },
+        T2: { windowId: 2, width: 600, height: 334 },
+        T3: { windowId: 3, width: 600, height: 334 }
+      })
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+      })
+      yield* attach("S1", "T1", false)
+      yield* browser.receive({
+        sessionId: "S1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://example.test/popup",
+          windowName: "",
+          windowFeatures: ["width=600", "height=300"],
+          userGesture: true
+        }
+      })
+      yield* attach("S2", "T2", false, "T1")
+      const beforeSecond = commands.filter((command) => command.method === "Browser.getWindowForTarget").length
+      yield* attach("S3", "T3", false, "T1")
+      const afterSecond = commands.filter((command) => command.method === "Browser.getWindowForTarget").length
+      yield* browser.lose("test complete")
+      assert.deepStrictEqual(viewports("S2"), [{
+        width: 600,
+        height: 300,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 600,
+        screenHeight: 300
+      }])
+      assert.deepStrictEqual(viewports("S3"), [{
+        width: 700,
+        height: 700,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 700,
+        screenHeight: 700
+      }])
+      assert.strictEqual(afterSecond, beforeSecond, "draining the opener's queue skips window lookups for later popups")
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps an attached-mode popup's asked size under a late context viewport", () =>
+    Effect.gen(function*() {
+      const { adapter, attach, browser, viewports } = yield* popupHarness("attached", {
+        T1: { windowId: 1, width: 800, height: 600 },
+        T2: { windowId: 2, width: 600, height: 334 }
+      })
+      yield* attach("S1", "T1", false)
+      yield* browser.receive({
+        sessionId: "S1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://example.test/popup",
+          windowName: "",
+          windowFeatures: ["width=600", "height=300"],
+          userGesture: true
+        }
+      })
+      yield* attach("S2", "T2", false, "T1")
+      assert.deepStrictEqual(viewports("S2"), [])
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+      })
+      yield* browser.lose("test complete")
+      assert.deepStrictEqual(viewports("S1"), [{
+        width: 700,
+        height: 700,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 700,
+        screenHeight: 700
+      }])
+      assert.deepStrictEqual(viewports("S2"), [{
+        width: 600,
+        height: 300,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 600,
+        screenHeight: 300
+      }])
+    }).pipe(Effect.scoped))
+
+  it.effect("uses a sized popup's own shape for screen size and mobile orientation", () =>
+    Effect.gen(function*() {
+      const { adapter, attach, browser, viewports } = yield* popupHarness("launched", {
+        T1: { windowId: 1, width: 800, height: 600 },
+        T2: { windowId: 2, width: 600, height: 334 }
+      })
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 390, height: 844, deviceScaleFactor: 3, mobile: true }
+      })
+      yield* attach("S1", "T1", true)
+      yield* browser.receive({
+        sessionId: "S1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://example.test/popup",
+          windowName: "",
+          windowFeatures: ["width=600", "height=300"],
+          userGesture: true
+        }
+      })
+      yield* attach("S2", "T2", true, "T1")
+      yield* browser.lose("test complete")
+      assert.deepStrictEqual(viewports("S2"), [{
+        width: 600,
+        height: 300,
+        deviceScaleFactor: 3,
+        mobile: true,
+        screenWidth: 600,
+        screenHeight: 300,
+        screenOrientation: { type: "landscapePrimary", angle: 90 }
+      }])
+    }).pipe(Effect.scoped))
+
+  it.effect("confirms macOS headless popups with a 62 px frame and rejects 34 px bounds", () =>
+    Effect.gen(function*() {
+      const { adapter, attach, browser, viewports } = yield* popupHarness(
+        "launched",
+        {
+          T1: { windowId: 1, width: 800, height: 600 },
+          T2: { windowId: 2, width: 600, height: 362 },
+          T3: { windowId: 3, width: 600, height: 334 }
+        },
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36"
+      )
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+      })
+      yield* attach("S1", "T1", true)
+      yield* browser.receive({
+        sessionId: "S1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://example.test/blocked",
+          windowName: "",
+          windowFeatures: ["width=450", "height=350"],
+          userGesture: false
+        }
+      })
+      yield* browser.receive({
+        sessionId: "S1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://example.test/popup",
+          windowName: "",
+          windowFeatures: ["width=600", "height=300"],
+          userGesture: true
+        }
+      })
+      yield* attach("S2", "T2", true, "T1")
+      yield* browser.receive({
+        sessionId: "S1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://example.test/linux-frame",
+          windowName: "",
+          windowFeatures: ["width=600", "height=300"],
+          userGesture: true
+        }
+      })
+      yield* attach("S3", "T3", true, "T1")
+      yield* browser.lose("test complete")
+      assert.deepStrictEqual(viewports("S2"), [{
+        width: 600,
+        height: 300,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 600,
+        screenHeight: 300
+      }])
+      assert.deepStrictEqual(viewports("S3"), [{
+        width: 700,
+        height: 700,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 700,
+        screenHeight: 700
+      }])
+    }).pipe(Effect.scoped))
+
+  it.effect("falls back to the context viewport without confirmation lookups on headed and unmeasured platforms", () =>
+    Effect.forEach(
+      [
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Mobile Safari/537.36"
+      ],
+      (userAgent) =>
+        Effect.gen(function*() {
+          yield* Effect.gen(function*() {
+            const { adapter, attach, browser, viewports } = yield* popupHarness(
+              "launched",
+              {
+                T1: { windowId: 1, width: 800, height: 600 },
+                T2: { windowId: 2, width: 600, height: 334 }
+              },
+              userAgent
+            )
+            yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+              _tag: "Override",
+              override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+            })
+            yield* attach("S1", "T1", true)
+            yield* browser.receive({
+              sessionId: "S1",
+              method: "Page.windowOpen",
+              params: {
+                url: "https://example.test/popup",
+                windowName: "",
+                windowFeatures: ["width=600", "height=300"],
+                userGesture: true
+              }
+            })
+            yield* attach("S2", "T2", true, "T1")
+            yield* browser.lose("test complete")
+            assert.deepStrictEqual(viewports("S2"), [{
+              width: 700,
+              height: 700,
+              deviceScaleFactor: 2,
+              mobile: false,
+              screenWidth: 700,
+              screenHeight: 700
+            }])
+          }).pipe(Effect.scoped)
+
+          yield* Effect.gen(function*() {
+            const { adapter, attach, browser, commands, viewports } = yield* popupHarness(
+              "launched",
+              {
+                T1: { windowId: 1, width: 800, height: 600 },
+                T2: { windowId: 2, width: 600, height: 334 }
+              },
+              userAgent
+            )
+            yield* attach("S1", "T1", true)
+            yield* browser.receive({
+              sessionId: "S1",
+              method: "Page.windowOpen",
+              params: {
+                url: "https://example.test/popup",
+                windowName: "",
+                windowFeatures: ["width=600", "height=300"],
+                userGesture: true
+              }
+            })
+            yield* attach("S2", "T2", true, "T1")
+            assert.deepStrictEqual(
+              commands.filter((command) => command.method === "Browser.getWindowForTarget"),
+              [],
+              `expected no confirmation window lookup for ${userAgent}`
+            )
+            yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+              _tag: "Override",
+              override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+            })
+            yield* browser.lose("test complete")
+            assert.deepStrictEqual(viewports("S2"), [{
+              width: 700,
+              height: 700,
+              deviceScaleFactor: 2,
+              mobile: false,
+              screenWidth: 700,
+              screenHeight: 700
+            }])
+          }).pipe(Effect.scoped)
+        }),
+      { discard: true }
+    ))
+
+  it.effect("confirms requested popup sizes from out-of-process and nested iframes on the owning page", () =>
+    Effect.gen(function*() {
+      const { adapter, attach, attachIframe, browser, viewports } = yield* popupHarness("launched", {
+        T1: { windowId: 1, width: 800, height: 600 },
+        T2: { windowId: 2, width: 600, height: 334 },
+        T3: { windowId: 3, width: 520, height: 314 },
+        T4: { windowId: 4, width: 450, height: 384 },
+        T5: { windowId: 1, width: 800, height: 600 }
+      })
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+      })
+      yield* attach("S1", "T1", true)
+      yield* attachIframe("S1", "IF1", "F1", "T1")
+      yield* attachIframe("IF1", "IF2", "F2", "F1")
+      // Preceding blocked call from the owning page is dropped when the OOPIF's popup confirms
+      yield* browser.receive({
+        sessionId: "S1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://example.test/blocked-page",
+          windowName: "",
+          windowFeatures: ["width=450", "height=350"],
+          userGesture: false
+        }
+      })
+      yield* browser.receive({
+        sessionId: "IF1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://cross-site.test/popup",
+          windowName: "",
+          windowFeatures: ["width=600", "height=300"],
+          userGesture: true
+        }
+      })
+      yield* attach("S2", "T2", true, "T1")
+      // Preceding blocked call from the outer OOPIF is dropped when the nested OOPIF's popup confirms
+      yield* browser.receive({
+        sessionId: "IF1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://cross-site.test/blocked-iframe",
+          windowName: "",
+          windowFeatures: ["width=500", "height=250"],
+          userGesture: false
+        }
+      })
+      yield* browser.receive({
+        sessionId: "IF2",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://nested.test/popup",
+          windowName: "",
+          windowFeatures: ["width=520", "height=280"],
+          userGesture: true
+        }
+      })
+      yield* attach("S3", "T3", true, "T1")
+      // A later popup matching the earlier dropped blocked call does not confirm
+      yield* attach("S4", "T4", true, "T1")
+      // A same-window tab opened after an iframe windowOpen keeps the context's viewport
+      yield* browser.receive({
+        sessionId: "IF1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://cross-site.test/tab",
+          windowName: "",
+          windowFeatures: ["width=800", "height=566"],
+          userGesture: false
+        }
+      })
+      yield* attach("S5", "T5", true, "T1")
+      yield* browser.lose("test complete")
+      assert.deepStrictEqual(viewports("S2"), [{
+        width: 600,
+        height: 300,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 600,
+        screenHeight: 300
+      }])
+      assert.deepStrictEqual(viewports("S3"), [{
+        width: 520,
+        height: 280,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 520,
+        screenHeight: 280
+      }])
+      assert.deepStrictEqual(viewports("S4"), [{
+        width: 700,
+        height: 700,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 700,
+        screenHeight: 700
+      }])
+      assert.deepStrictEqual(viewports("S5"), [{
+        width: 700,
+        height: 700,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 700,
+        screenHeight: 700
+      }])
+    }).pipe(Effect.scoped))
+
+  it.effect("ignores iframe windowOpen events without confirmation lookups on headed and unmeasured platforms", () =>
+    Effect.forEach(
+      [
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Mobile Safari/537.36"
+      ],
+      (userAgent) =>
+        Effect.gen(function*() {
+          const { adapter, attach, attachIframe, browser, commands, viewports } = yield* popupHarness(
+            "launched",
+            {
+              T1: { windowId: 1, width: 800, height: 600 },
+              T2: { windowId: 2, width: 600, height: 334 }
+            },
+            userAgent
+          )
+          yield* attach("S1", "T1", true)
+          yield* attachIframe("S1", "IF1", "F1", "T1")
+          yield* browser.receive({
+            sessionId: "IF1",
+            method: "Page.windowOpen",
+            params: {
+              url: "https://cross-site.test/popup",
+              windowName: "",
+              windowFeatures: ["width=600", "height=300"],
+              userGesture: true
+            }
+          })
+          yield* attach("S2", "T2", true, "T1")
+          assert.deepStrictEqual(
+            commands.filter((command) => command.method === "Browser.getWindowForTarget"),
+            [],
+            `expected no confirmation window lookup for ${userAgent}`
+          )
+          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+            _tag: "Override",
+            override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+          })
+          yield* browser.lose("test complete")
+          assert.deepStrictEqual(viewports("S2"), [{
+            width: 700,
+            height: 700,
+            deviceScaleFactor: 2,
+            mobile: false,
+            screenWidth: 700,
+            screenHeight: 700
+          }])
+        }).pipe(Effect.scoped),
+      { discard: true }
+    ))
+})
+
 describe("CDP evaluation returning while a document response waits for ExtraInfo", () => {
   // Chromium sends Network.responseReceivedExtraInfo from the network service over an independent pipe, so a
   // same-site child frame's ExtraInfo can arrive after Page.frameNavigated, Network.loadingFinished, and the
@@ -7240,4 +7945,317 @@ describe("CDP paused cross-site iframe initialization", () => {
       yield* reply(resumeCommand)
       yield* browser.lose("test complete")
     }).pipe(Effect.scoped))
+
+  it.effect("logs live-session service-worker watch arming errors without interrupting resume or warning on session end", () => {
+    const warnings: Array<string> = []
+    const logger = Logger.make((entry) => {
+      if (entry.logLevel === "Warn") {
+        warnings.push(String(Array.isArray(entry.message) ? entry.message[0] : entry.message))
+      }
+    })
+    return withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const commands: Array<Sent> = []
+        const attachResume = yield* Deferred.make<Sent>()
+        const realms: Array<Extract<Adapter.Fact, { _tag: "RealmAdded" }>> = []
+        let phase: "attach" | "restart" = "attach"
+        const reply = (command: Sent, result: object = {}) =>
+          browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            commands.push(command)
+            if (command.sessionId === "SW2") continue
+            if (command.sessionId === "SW" && phase === "attach") {
+              if (command.method === "Runtime.addBinding") {
+                yield* browser.receive({
+                  id: command.id,
+                  sessionId: command.sessionId,
+                  error: { code: -32000, message: "binding rejected" }
+                })
+                continue
+              }
+              if (command.method === "Runtime.runIfWaitingForDebugger") {
+                yield* Deferred.succeed(attachResume, command)
+                continue
+              }
+            }
+            if (command.sessionId === "SW" && phase === "restart") {
+              if (
+                command.method === "Debugger.enable" ||
+                command.method === "Debugger.setInstrumentationBreakpoint"
+              ) {
+                yield* browser.receive({
+                  id: command.id,
+                  sessionId: command.sessionId,
+                  error: { code: -32000, message: `${command.method} rejected` }
+                })
+                continue
+              }
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Debugger.setInstrumentationBreakpoint"
+              ? { breakpointId: "bp-1" }
+              : {}
+            yield* reply(command, result)
+          }
+        }).pipe(Effect.forkScoped)
+        yield* CdpAdapter.connect(browser.transport, {
+          ownership: "launched",
+          sink: (fact) =>
+            Effect.sync(() => {
+              if (fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Service") {
+                realms.push(fact)
+              }
+            })
+        })
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "SW",
+            targetInfo: {
+              targetId: "W1",
+              type: "service_worker",
+              title: "",
+              url: "https://worker.test/sw.js",
+              attached: true,
+              browserContextId: "default"
+            },
+            waitingForDebugger: true
+          }
+        })
+        // Sent while the initial resume reply is still held: a failing arm command must not abort the gate early.
+        yield* browser.receive({
+          sessionId: "SW",
+          method: "Runtime.executionContextCreated",
+          params: {
+            context: {
+              id: 1,
+              origin: "https://worker.test",
+              name: "",
+              uniqueId: "sw-1"
+            }
+          }
+        })
+        yield* drain
+        const firstResume = yield* Deferred.await(attachResume)
+        assert.strictEqual(realms.length, 0)
+        assert.strictEqual(warnings.length, 1)
+        assert.include(warnings[0], "W1")
+        yield* reply(firstResume)
+        yield* drain
+        assert.strictEqual(realms.length, 1)
+
+        // Restarting on the same session: arming failures log warnings while `Runtime.runIfWaitingForDebugger` runs.
+        phase = "restart"
+        yield* browser.receive({ sessionId: "SW", method: "Inspector.targetCrashed", params: {} })
+        yield* browser.receive({ sessionId: "SW", method: "Inspector.targetReloadedAfterCrash", params: {} })
+        yield* drain
+        const swResumes = commands.filter((command) =>
+          command.sessionId === "SW" && command.method === "Runtime.runIfWaitingForDebugger"
+        )
+        assert.strictEqual(swResumes.length, 2)
+        assert.strictEqual(warnings.length, 3)
+
+        // Ending a session while its arming commands are in flight logs no warning.
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "SW2",
+            targetInfo: {
+              targetId: "W2",
+              type: "service_worker",
+              title: "",
+              url: "https://worker.test/sw2.js",
+              attached: true,
+              browserContextId: "default"
+            },
+            waitingForDebugger: true
+          }
+        })
+        yield* drain
+        yield* browser.receive({
+          method: "Target.detachedFromTarget",
+          params: { sessionId: "SW2", targetId: "W2" }
+        })
+        yield* drain
+        assert.strictEqual(warnings.length, 3)
+        yield* browser.lose("test complete")
+      })
+    ).pipe(
+      Effect.scoped,
+      Effect.provideService(Logger.CurrentLoggers, new Set([logger]))
+    )
+  })
+
+  it.effect(
+    "uses a per-connection non-identifier service-worker redundancy binding and ignores unrelated binding calls",
+    () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const connectWithServiceWorker = Effect.gen(function*() {
+            const browser = yield* makeBrowser
+            const commands: Array<Sent> = []
+            yield* Effect.gen(function*() {
+              while (true) {
+                const command = yield* browser.next
+                commands.push(command)
+                const result = command.method === "Browser.getVersion"
+                  ? {
+                    protocolVersion: "1.3",
+                    product: "Chrome/155.0.8059.79",
+                    revision: "test",
+                    userAgent: "HeadlessChrome",
+                    jsVersion: "test"
+                  }
+                  : command.method === "Target.getBrowserContexts"
+                  ? { browserContextIds: [] }
+                  : command.method === "Debugger.setInstrumentationBreakpoint"
+                  ? { breakpointId: "bp-1" }
+                  : command.method === "Runtime.evaluate"
+                  ? { result: { type: "string", value: "installed" } }
+                  : {}
+                yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+              }
+            }).pipe(Effect.forkScoped)
+            yield* CdpAdapter.connect(browser.transport, {
+              ownership: "launched",
+              sink: () => Effect.void
+            })
+            yield* browser.receive({
+              method: "Target.attachedToTarget",
+              params: {
+                sessionId: "SW",
+                targetInfo: {
+                  targetId: "W1",
+                  type: "service_worker",
+                  title: "",
+                  url: "https://worker.test/sw.js",
+                  attached: true,
+                  browserContextId: "default"
+                },
+                waitingForDebugger: true
+              }
+            })
+            yield* drain
+            const addBinding = commands.find((command) =>
+              command.sessionId === "SW" && command.method === "Runtime.addBinding"
+            )
+            assert.isDefined(addBinding)
+            const name = addBinding.params?.name
+            assert.isString(name)
+            if (typeof name !== "string") throw new Error("expected string binding name")
+            return { browser, commands, name }
+          })
+
+          const first = yield* connectWithServiceWorker
+          const second = yield* connectWithServiceWorker
+
+          assert.include(first.name, ":")
+          assert.include(second.name, ":")
+          assert.notStrictEqual(first.name, second.name)
+
+          const detaches = () => first.commands.filter((command) => command.method === "Target.detachFromTarget")
+
+          // Verify the watcher expression keeps the binding on `pending` and deletes it in `finally` on both install
+          // and a throwing install (e.g. classic top-level hoisted `function serviceWorker() {}`).
+          yield* first.browser.receive({
+            sessionId: "SW",
+            method: "Debugger.paused",
+            params: { callFrames: [], reason: "instrumentation" }
+          })
+          yield* drain
+          const evaluate = first.commands.find((command) =>
+            command.sessionId === "SW" && command.method === "Runtime.evaluate"
+          )
+          assert.isDefined(evaluate)
+          const expression = evaluate.params?.expression
+          assert.isString(expression)
+          if (typeof expression !== "string") throw new Error("expected string expression")
+          const runWatch = new Function(`return ${expression}`) as (this: Record<string, unknown>) => unknown
+
+          const pendingGlobal: Record<string, unknown> = { [first.name]: () => {}, serviceWorker: null }
+          assert.strictEqual(runWatch.call(pendingGlobal), "pending")
+          assert.isTrue(Object.hasOwn(pendingGlobal, first.name))
+
+          const hoistedGlobal: Record<string, unknown> = { [first.name]: () => {}, serviceWorker: function() {} }
+          assert.throws(() => runWatch.call(hoistedGlobal))
+          assert.isFalse(Object.hasOwn(hoistedGlobal, first.name))
+
+          // At connect the worker has already run and may have replaced the version accessor.
+          const runningGlobal = {
+            [first.name]: () => {},
+            get serviceWorker(): never {
+              throw new Error("version unavailable")
+            }
+          }
+          assert.throws(() => runWatch.call(runningGlobal), "version unavailable")
+          assert.isFalse(Object.hasOwn(runningGlobal, first.name), "a failed version read left the binding installed")
+
+          let state = "activated"
+          const listeners: Array<() => void> = []
+          const reported: Array<string> = []
+          const etProto = {
+            addEventListener(_type: string, listener: () => void) {
+              listeners.push(listener)
+            },
+            removeEventListener(_type: string, listener: () => void) {
+              const index = listeners.indexOf(listener)
+              if (index >= 0) listeners.splice(index, 1)
+            }
+          }
+          const swProto = Object.create(etProto)
+          Object.defineProperty(swProto, "state", { get: () => state })
+          const version = Object.create(swProto)
+          const liveGlobal: Record<string, unknown> = {
+            [first.name]: (payload: string) => {
+              reported.push(payload)
+            },
+            serviceWorker: version
+          }
+          assert.strictEqual(runWatch.call(liveGlobal), "installed")
+          assert.isFalse(Object.hasOwn(liveGlobal, first.name))
+          assert.strictEqual(reported.length, 0)
+          state = "redundant"
+          for (const listener of listeners.slice()) listener()
+          assert.deepStrictEqual(reported, [""])
+          assert.strictEqual(listeners.length, 0)
+
+          yield* first.browser.receive({
+            sessionId: "SW",
+            method: "Runtime.bindingCalled",
+            params: { name: "__striderServiceWorkerRedundant", payload: "", executionContextId: 1 }
+          })
+          yield* first.browser.receive({
+            sessionId: "SW",
+            method: "Runtime.bindingCalled",
+            params: { name: second.name, payload: "", executionContextId: 1 }
+          })
+          yield* drain
+          assert.strictEqual(detaches().length, 0)
+
+          yield* first.browser.receive({
+            sessionId: "SW",
+            method: "Runtime.bindingCalled",
+            params: { name: first.name, payload: "", executionContextId: 1 }
+          })
+          yield* drain
+          assert.strictEqual(detaches().length, 1)
+          assert.strictEqual(detaches()[0]?.params?.sessionId, "SW")
+
+          yield* first.browser.lose("test complete")
+          yield* second.browser.lose("test complete")
+        })
+      ).pipe(Effect.scoped)
+  )
 })

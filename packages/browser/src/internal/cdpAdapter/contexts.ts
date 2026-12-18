@@ -41,6 +41,7 @@ import {
   type PageEntry,
   pageNow,
   pageOf,
+  rendererGone,
   type State,
   type TargetEntry
 } from "./state.ts"
@@ -418,12 +419,13 @@ export const activatePage = Effect.fnUntraced(function*(state: State, id: L1Targ
 
 /**
  * Collects garbage on the page's session and on each of its out-of-process frames' sessions, since a frame out of
- * process has a heap of its own. A frame that ends while it collects has no heap left to collect.
+ * process has a heap of its own. A frame whose target ends or whose renderer crashes before or while it collects has
+ * no heap left to collect.
  */
 export const collectGarbage = (state: State, id: L1Target.NavigableId) =>
   Effect.flatMap(pageOf(state, id), (page) => {
     const frames = Array.from(state.targets.values()).filter((target) =>
-      target.page === page && target.kind === "iframe" && !target.ended
+      target.page === page && target.kind === "iframe" && !target.ended && !rendererGone(target)
     )
     const collect = (target: TargetEntry) =>
       Kit.protocol(HeapProfiler.collectGarbage().pipe(Protocol.on(target.session)))
@@ -431,7 +433,9 @@ export const collectGarbage = (state: State, id: L1Target.NavigableId) =>
       [
         collect(page.target),
         ...frames.map((frame) =>
-          collect(frame).pipe(Effect.catch((error) => frame.ended ? Effect.void : Effect.fail(error)))
+          collect(frame).pipe(
+            Effect.catch((error) => frame.ended || rendererGone(frame) ? Effect.void : Effect.fail(error))
+          )
         )
       ],
       { concurrency: "unbounded", discard: true }

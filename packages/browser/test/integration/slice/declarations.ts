@@ -181,6 +181,17 @@ const openPopup = Effect.fnUntraced(function*(page: Page.Page, origin: string) {
 
 const size = (page: Page.Page) => page.evaluateInMainWorld(() => [innerWidth, innerHeight] as const)
 
+/**
+ * The size a popup measures that its opener gave `window.open` a size for, in a context with a viewport: that size
+ * on Chromium, which reports the call's window features; Firefox's WebDriver BiDi reports none, so the popup keeps
+ * its context's viewport there. No capability names this.
+ */
+const popupSize = (
+  name: "Chromium" | "Firefox" | "WebKit",
+  asked: [number, number],
+  context: [number, number]
+): [number, number] => name === "Chromium" ? asked : context
+
 export const declarations = (
   name: "Chromium" | "Firefox" | "WebKit",
   backend: Layer.Layer<Browser.Browser, unknown>
@@ -322,6 +333,172 @@ export const declarations = (
           yield* page.locator("#out").pipe(Expect.toHaveText("90"))
         })), timeout)
 
+      // ── A context's viewport and a popup's window features ──
+
+      it.effect(
+        "gives a popup opened with a width and height the size its opener asked for, where the backend can",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("emulation.viewport")) || !(yield* supports("popups.opener"))) {
+              return
+            }
+            const { origin } = yield* site
+            const context = yield* Browser.newContext({ emulation: { viewport: { width: 700, height: 700 } } })
+            const page = yield* context.newPage
+            const target = fixtureUrl(origin, "<h1>Popup</h1>")
+            yield* page.goto(fixtureUrl(
+              origin,
+              `<button onclick="window.open('${target}', '_blank', 'width=600,height=300')">Open popup</button>`
+            ))
+            const expected = popupSize(name, [600, 300], [700, 700])
+            const opened = yield* Popup.next(page)
+            yield* page.getByRole("button", { name: "Open popup" }).click()
+            const popup = yield* opened
+            yield* popup.getByRole("heading").pipe(Expect.toHaveText("Popup"))
+            // The popup's window may lay it out after its document loads: wait up to a second for its size
+            const measured = yield* popup.evaluateInMainWorld(
+              (width, height) =>
+                new Promise<[number, number]>((resolve) => {
+                  const done = () =>
+                    resolve([innerWidth, innerHeight])
+                  if (innerWidth === width && innerHeight === height) {
+                    return done()
+                  }
+                  addEventListener("resize", () => {
+                    if (innerWidth === width && innerHeight === height) {
+                      done()
+                    }
+                  })
+                  setTimeout(done, 1_000)
+                }),
+              expected[0],
+              expected[1]
+            )
+            assert.deepStrictEqual(measured, expected)
+            // A viewport declared on the popup itself sizes it, and gives the popup its size back when released
+            const declared = yield* popup.emulate({ viewport: { width: 500, height: 400 } })
+            assert.deepStrictEqual(yield* size(popup), [500, 400])
+            yield* declared.remove
+            assert.deepStrictEqual(yield* size(popup), expected)
+          }),
+        timeout
+      )
+
+      it.effect("gives a popup opened by a cross-site iframe its requested size", () =>
+        Effect.gen(function*() {
+          if (name !== "Chromium") {
+            return
+          }
+          const { crossSite, origin } = yield* site
+          const context = yield* Browser.newContext({ emulation: { viewport: { width: 700, height: 700 } } })
+          const page = yield* context.newPage
+          const target = fixtureUrl(crossSite, "<h1>Popup</h1>")
+          const child = fixtureUrl(
+            crossSite,
+            `<button onclick="window.open('${target}', '_blank', 'width=600,height=300')">Open popup</button>`
+          )
+          yield* page.goto(fixtureUrl(origin, `<iframe src="${child}"></iframe>`), { waitUntil: "load" })
+          const opened = yield* Popup.next(page)
+          yield* page.anyFrame.getByRole("button", { name: "Open popup" }).click()
+          const popup = yield* opened
+          yield* popup.getByRole("heading").pipe(Expect.toHaveText("Popup"))
+          assert.deepStrictEqual(yield* size(popup), [600, 300])
+        }), timeout)
+
+      it.effect("gives a popup opened without window features its context's viewport", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("emulation.viewport")) || !(yield* supports("popups.opener"))) {
+            return
+          }
+          const { origin } = yield* site
+          const context = yield* Browser.newContext({ emulation: { viewport: { width: 700, height: 700 } } })
+          const page = yield* context.newPage
+          const target = fixtureUrl(origin, "<h1>Popup</h1>")
+          yield* page.goto(fixtureUrl(
+            origin,
+            `<button onclick="window.open('${target}')">Open popup</button>`
+          ))
+          const opened = yield* Popup.next(page)
+          yield* page.getByRole("button", { name: "Open popup" }).click()
+          const popup = yield* opened
+          yield* popup.getByRole("heading").pipe(Expect.toHaveText("Popup"))
+          assert.deepStrictEqual(yield* size(popup), [700, 700])
+        }), timeout)
+
+      for (const kind of ["blocked call", "named reuse", "noopener", "late viewport"] as const) {
+        it.effect(`matches popup size after ${kind}`, () =>
+          Effect.gen(function*() {
+            if (name !== "Chromium") {
+              return
+            }
+            const { origin } = yield* site
+            const context = yield* Browser.newContext(
+              kind === "late viewport" ? {} : { emulation: { viewport: { width: 700, height: 700 } } }
+            )
+            const page = yield* context.newPage
+            const url = fixtureUrl(origin, "<h1>Popup</h1>")
+            const features = kind === "noopener" ? "noopener,width=600,height=300" : "width=600,height=300"
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<button onclick="window.open('${url}', 'existing', 'width=450,height=350')">First</button>
+              <button onclick="window.open('${url}', 'existing', 'width=550,height=450')">Reuse</button>
+              <button onclick="window.open('${url}', '_blank', '${features}')">Next</button>`
+              ),
+              { waitUntil: "load" }
+            )
+            if (kind === "blocked call") {
+              const blocked = yield* page.evaluateInMainWorld((url) =>
+                window.open(url, "_blank", "width=450,height=350") === null, url)
+              assert.isTrue(blocked)
+            }
+            if (kind === "named reuse") {
+              const first = yield* Popup.next(page)
+              yield* page.getByRole("button", { name: "First", exact: true }).click()
+              yield* first
+              yield* page.activate
+              yield* page.getByRole("button", { name: "Reuse", exact: true }).click()
+              yield* page.activate
+            }
+            const opened = yield* Popup.next(page)
+            yield* page.getByRole("button", { name: "Next", exact: true }).click()
+            const popup = yield* opened
+            yield* popup.getByRole("heading").pipe(Expect.toHaveText("Popup"))
+            if (kind === "late viewport") {
+              yield* context.emulate({ viewport: { width: 700, height: 700 } })
+            }
+            const actual = yield* size(popup)
+            assert.deepStrictEqual(actual, [600, 300])
+          }), timeout)
+      }
+
+      it.effect("gives a popup opened with a width alone its context's viewport and scale", () =>
+        Effect.gen(function*() {
+          if (name !== "Chromium") {
+            return
+          }
+          const { origin } = yield* site
+          const context = yield* Browser.newContext({
+            emulation: { viewport: { width: 700, height: 700, deviceScaleFactor: 2 } }
+          })
+          const page = yield* context.newPage
+          const url = fixtureUrl(origin, "<h1>Popup</h1>")
+          yield* page.goto(fixtureUrl(
+            origin,
+            `<button onclick="window.open('${url}', '_blank', 'width=600')">Open popup</button>`
+          ))
+          const opened = yield* Popup.next(page)
+          yield* page.getByRole("button", { name: "Open popup" }).click()
+          const popup = yield* opened
+          yield* popup.getByRole("heading").pipe(Expect.toHaveText("Popup"))
+          assert.deepStrictEqual(
+            yield* popup.evaluateInMainWorld(() =>
+              [innerWidth, innerHeight, devicePixelRatio] as const
+            ),
+            [700, 700, 2]
+          )
+        }), timeout)
+
       // ── Viewport releases with a popup open ──
 
       it.effect("releases a page's own context's viewport promptly after it opened a popup", () =>
@@ -396,7 +573,7 @@ export const declarations = (
             yield* page.getByRole("button", { name: "Open popup" }).click()
             const popup = yield* opened
             yield* popup.getByRole("heading").pipe(Expect.toHaveText("Popup"))
-            assert.deepStrictEqual(yield* size(popup), [640, 480])
+            assert.deepStrictEqual(yield* size(popup), popupSize(name, [400, 300], [640, 480]))
             const started = Date.now()
             yield* declared.remove
             const elapsed = Date.now() - started
@@ -436,7 +613,7 @@ export const declarations = (
             yield* page.getByRole("button", { name: "Open popup" }).click()
             const popup = yield* opened
             yield* popup.getByRole("heading").pipe(Expect.toHaveText("Popup"))
-            assert.deepStrictEqual(yield* size(popup), [640, 480])
+            assert.deepStrictEqual(yield* size(popup), popupSize(name, [400, 300], [640, 480]))
             const nested = yield* openPopup(popup, origin)
             assert.deepStrictEqual(yield* size(nested), [640, 480])
             const started = Date.now()
@@ -2497,6 +2674,281 @@ export const declarations = (
           }),
         timeout
       )
+
+      it.effect("reports the authenticated response when the challenge clears site storage", () =>
+        Effect.gen(function*() {
+          if (name === "WebKit") {
+            return
+          }
+          const { origin } = yield* site
+          const page = yield* Browser.newPage({
+            httpCredentials: { origin, username: "strider", password: Redacted.make("secret") }
+          })
+          yield* page.goto(origin, { waitUntil: "load" })
+          yield* page.evaluate(async () => {
+            for (let i = 0; i < 10; i++) {
+              const cache = await caches.open("content-" + i)
+              await cache.put("/data", new Response("sample".repeat(1024)))
+            }
+          })
+          const url = `${origin}/auth-clear-storage`
+          const next = yield* NetworkResponse.next(page, { url })
+          yield* page.goto(url)
+          yield* page.getByText("signed in").pipe(Expect.toBeVisible)
+          assert.strictEqual((yield* next).status, 200)
+        }), timeout)
+
+      it.effect("delivers the authenticated response's decoded body to a subscription across a credentials retry", () =>
+        Effect.gen(function*() {
+          if (name === "WebKit") {
+            return
+          }
+          const { origin } = yield* site
+          const page = yield* Browser.newPage({
+            httpCredentials: { origin, username: "strider", password: Redacted.make("secret") }
+          })
+          const next = yield* NetworkResponse.next(page, {
+            url: `${origin}/auth`,
+            body: (message) =>
+              message.text
+          })
+          yield* page.goto(`${origin}/auth`)
+          const response = yield* next.pipe(Deadline.within("5 seconds"))
+          assert.deepStrictEqual({ status: response.status, signedIn: response.body.includes("signed in") }, {
+            status: 200,
+            signedIn: true
+          })
+        }), timeout)
+
+      for (
+        const mode of [
+          "plain 401",
+          "canceled challenge",
+          "unanswered challenge",
+          "routed 401",
+          "credentials-omitted fetch challenge",
+          "closed fetch challenge"
+        ] as const
+      ) {
+        const label = mode === "closed fetch challenge"
+          ? "settles a retained challenge response when its page closes"
+          : `reports the ${mode} before its body finishes`
+        it.effect(label, () =>
+          Effect.gen(function*() {
+            // Stock WebKit waits for a 401's body before reporting its response headers.
+            // On Firefox, a challenged 401 declined without prompting (such as fetch with credentials: "omit")
+            // stays held until its body ends; see "reports a credentials-omitted fetch challenge once its body ends" below.
+            if (
+              name === "WebKit" ||
+              (mode === "unanswered challenge" && name !== "Firefox") ||
+              (mode === "credentials-omitted fetch challenge" && name === "Firefox")
+            ) {
+              return
+            }
+            const fetchWithoutCredentials = mode === "credentials-omitted fetch challenge" ||
+              mode === "closed fetch challenge"
+            const challenge = mode === "canceled challenge" || mode === "unanswered challenge" ||
+              fetchWithoutCredentials
+            let pending: http.ServerResponse | undefined
+            const server = yield* Effect.acquireRelease(
+              Effect.promise(() =>
+                new Promise<http.Server>((resolve, reject) => {
+                  const server = http.createServer((request, response) => {
+                    if (fetchWithoutCredentials && request.url === "/") {
+                      response.writeHead(200, { "content-type": "text/html" })
+                      response.end(`<link rel="icon" href="data:,"><script>
+                      fetch('/unauthorized', { credentials: 'omit' }).then(r => { document.title = 'headers'; return r.text() })
+                    </script>`)
+                      return
+                    }
+                    pending = response
+                    response.writeHead(401, {
+                      "content-type": "text/html",
+                      ...(challenge ? { "www-authenticate": "Basic realm=\"streaming\"" } : {})
+                    })
+                    response.write("<title>unauthorized</title>" + " ".repeat(4096))
+                  })
+                  server.once("error", reject)
+                  server.listen(0, "127.0.0.1", () =>
+                    resolve(server))
+                })
+              ),
+              (server) =>
+                Effect.promise(() =>
+                  new Promise<void>((resolve) => {
+                    server.close(() =>
+                      resolve()
+                    )
+                    server.closeAllConnections()
+                  })
+                )
+            )
+            const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/unauthorized`
+            const page = yield* Browser.newPage({ cancelChallenges: mode !== "unanswered challenge" })
+            const routed = yield* Deferred.make<number>()
+            if (mode === "routed 401") {
+              yield* page.route(url, ({ response }) => {
+                return Deferred.succeed(routed, response.status).pipe(Effect.andThen(Route.continue))
+              }, { phase: "response" })
+            }
+            const next = yield* (mode === "routed 401"
+              ? NetworkResponse.next(page, { url, body: "stream" })
+              : NetworkResponse.next(page, { url })).pipe(Deadline.within("5 seconds"))
+            const sent = mode === "closed fetch challenge" ? yield* NetworkRequest.next(page, { url }) : undefined
+            const navigation = yield* page.goto(fetchWithoutCredentials ? new URL("/", url).href : url)
+              .pipe(Effect.forkScoped)
+            if (sent !== undefined) {
+              let delivered = false
+              const watched = yield* next.pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    delivered = true
+                  })
+                ),
+                Effect.forkScoped
+              )
+              const retained = yield* NetworkRequest.response(page.context, yield* sent)
+              yield* Expect.that(
+                page.title,
+                Condition.make("received the fetch headers", (title: string) =>
+                  title === "headers")
+              )
+              if (name === "Firefox") {
+                yield* Effect.yieldNow
+                assert.isFalse(delivered)
+              }
+              yield* page.close()
+              yield* Fiber.await(watched)
+              if (name === "Firefox") {
+                const settled = yield* retained.pipe(Deadline.within("5 seconds"))
+                assert.isTrue(Option.isSome(settled))
+                if (Option.isSome(settled)) {
+                  assert.strictEqual(settled.value.status, 401)
+                }
+                return
+              }
+              const settled = yield* retained.pipe(
+                Effect.catch((error) =>
+                  error instanceof NetworkRequest.RequestError &&
+                    error.reason._tag === "ResponseUnavailable" && error.reason.why === "targetClosed"
+                    ? Effect.succeed(Option.none())
+                    : Effect.fail(error)
+                ),
+                Deadline.within("5 seconds")
+              )
+              if (Option.isSome(settled)) {
+                assert.strictEqual(settled.value.status, 401)
+              }
+              return
+            }
+            const response = yield* next
+            assert.strictEqual(response.status, 401)
+            if (mode === "routed 401") {
+              assert.strictEqual(yield* Deferred.await(routed).pipe(Deadline.within("5 seconds")), 401)
+            }
+            yield* Effect.sync(() =>
+              pending!.end()
+            )
+            if (mode !== "unanswered challenge") {
+              const committed = yield* Fiber.join(navigation)
+              assert.strictEqual(committed._tag, "Committed")
+              if (committed._tag === "Committed") {
+                assert.strictEqual(
+                  Option.map(committed.response, (response) =>
+                    response.status).pipe(Option.getOrNull),
+                  fetchWithoutCredentials ? 200 : 401
+                )
+              }
+            }
+          }), timeout)
+      }
+
+      it.effect("reports a credentials-omitted fetch challenge once its body ends", () =>
+        Effect.gen(function*() {
+          if (name !== "Firefox") {
+            return
+          }
+          let pending: http.ServerResponse | undefined
+          const headersSent = yield* Deferred.make<void>()
+          const server = yield* Effect.acquireRelease(
+            Effect.promise(() =>
+              new Promise<http.Server>((resolve, reject) => {
+                const server = http.createServer((request, response) => {
+                  if (request.url === "/") {
+                    response.writeHead(200, { "content-type": "text/html" })
+                    response.end(`<link rel="icon" href="data:,"><title>ready</title>`)
+                    return
+                  }
+                  if (request.url === "/omit") {
+                    pending = response
+                    response.writeHead(401, {
+                      "content-type": "text/html",
+                      "www-authenticate": `Basic realm="streaming"`
+                    })
+                    response.write("<title>unauthorized</title>" + " ".repeat(4096))
+                    Deferred.doneUnsafe(headersSent, Effect.void)
+                    return
+                  }
+                  response.writeHead(404)
+                  response.end()
+                })
+                server.once("error", reject)
+                server.listen(0, "127.0.0.1", () =>
+                  resolve(server))
+              })
+            ),
+            (server) =>
+              Effect.promise(() =>
+                new Promise<void>((resolve) => {
+                  server.close(() =>
+                    resolve()
+                  )
+                  server.closeAllConnections()
+                })
+              )
+          )
+          const origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`
+          const page = yield* Browser.newPage()
+          yield* page.goto(`${origin}/`, { waitUntil: "load" })
+          let delivered = false
+          const next = yield* NetworkResponse.next(page, { url: `${origin}/omit` }).pipe(Deadline.within("5 seconds"))
+          const watched = yield* next.pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                delivered = true
+              })
+            ),
+            Effect.forkScoped
+          )
+          yield* page.evaluate(() => {
+            void fetch("/omit", { credentials: "omit" })
+              .then((response) => {
+                document.title = "headers"
+                return response.text()
+              })
+              .then(() => {
+                document.title = "done"
+              })
+          })
+          yield* Deferred.await(headersSent).pipe(Deadline.within("5 seconds"))
+          yield* Expect.that(
+            page.title,
+            Condition.make("received the fetch headers", (title: string) =>
+              title === "headers")
+          )
+          yield* Effect.yieldNow
+          assert.isFalse(delivered)
+          yield* Effect.sync(() =>
+            pending!.end()
+          )
+          const response = yield* Fiber.join(watched)
+          assert.strictEqual(response.status, 401)
+          yield* Expect.that(
+            page.title,
+            Condition.make("finished the fetch body", (title: string) =>
+              title === "done")
+          )
+        }), timeout)
 
       it.effect("authenticates a dedicated worker request with context HTTP credentials", () =>
         Effect.gen(function*() {

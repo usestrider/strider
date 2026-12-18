@@ -43,6 +43,7 @@ import {
   realmEnd,
   type RealmEntry,
   realmOf,
+  rendererGone,
   type State
 } from "./state.ts"
 import { addRealm, removeRealm } from "./tree.ts"
@@ -1225,7 +1226,7 @@ const withHandle = (value: Adapter.RemoteValue, handle: Adapter.HandleId): Adapt
 export const releaseHandles = (state: State, list: ReadonlyArray<Adapter.HandleId>) =>
   Effect.forEach(Groups.release(state.groups, state.handles, list), (released) => {
     const target = released._tag === "Group" ? released.first.target : released.handle.target
-    if (target.ended) return Effect.void
+    if (target.ended || rendererGone(target)) return Effect.void
     const on = Protocol.on(target.session)
     return (released._tag === "Group"
       ? Runtime.releaseObjectGroup({ objectGroup: released.group }).pipe(on)
