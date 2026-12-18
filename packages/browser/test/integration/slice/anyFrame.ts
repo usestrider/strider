@@ -217,6 +217,48 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
       )
 
       it.effect(
+        "keeps frame input safe when a preceding iframe disappears after the last check",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<style>iframe { display: block; width: 300px; height: 100px; }</style>${
+                  frame(origin, "<p>Before</p>")
+                }<iframe id="pay" src="${fixtureUrl(origin, button("Pay"))}"></iframe>${frame(origin, button("Decoy"))}`
+              ),
+              { waitUntil: "load" }
+            )
+            const behind = Handles.page(page)
+            const adapter = behind.runtime.model.adapter
+            const original = adapter.dispatchInput
+            let removed = false
+            const hook = vi.spyOn(adapter, "dispatchInput").mockImplementation((...args) => {
+              if (!removed && args[0] === behind.entry.id && args[1].some((event) => event._tag === "Mouse")) {
+                removed = true
+                // Remove the preceding iframe after translate has read coordinates and before input is sent.
+                return page.evaluateInMainWorld(() => document.querySelector("iframe")!.remove()).pipe(
+                  Effect.orDie,
+                  Effect.flatMap(() => original(...args))
+                )
+              }
+              return original(...args)
+            })
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            yield* page.frame(page.locator("#pay")).getByRole("button", { name: "Pay" }).click()
+            hook.mockRestore()
+            assert.isTrue(removed)
+            assert.deepEqual({
+              pay: yield* page.frame(page.locator("iframe").nth(0)).locator("#out").readText,
+              decoy: yield* page.frame(page.locator("iframe").nth(1)).locator("#out").readText
+            }, { pay: "clicked", decoy: "" })
+          })),
+        timeout
+      )
+
+      it.effect(
         "looks up a page.frame iframe's frame once in each round of a click",
         () =>
           Effect.scoped(Effect.gen(function*() {
