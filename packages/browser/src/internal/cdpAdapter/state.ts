@@ -235,6 +235,17 @@ export interface PointerTarget {
   readonly y: number
 }
 
+/**
+ * Where a page's primary mouse button was pressed, in the page's viewport coordinates, with a monotonic press id and
+ * whether closed shadow roots enclosing that point have already been watched for this press.
+ */
+export interface PressedAt {
+  readonly x: number
+  readonly y: number
+  readonly id: number
+  watched: boolean
+}
+
 export interface PageEntry {
   readonly id: L1Target.NavigableId
   readonly targetId: string
@@ -842,6 +853,14 @@ export interface State extends Kit.Ending {
     PointerTarget
   >
   /**
+   * Where each page's primary mouse button was pressed, in the page's viewport coordinates, until the primary button
+   * is released or the page ends: used once per press to watch closed shadow roots enclosing the press point before
+   * a held move starts an HTML drag.
+   */
+  readonly pressedAt: Map<L1Target.NavigableId, PressedAt>
+  /** Monotonic id assigned to each primary-button press so utility-world hit records cannot go stale across presses. */
+  pressSequence: number
+  /**
    * The session each page's last mouse event went on, until that session ends, its renderer crashes, or the page
    * ends. The next one that goes on another first tells each out-of-process session the pointer leaves that it has
    * left (`leaveSessions`).
@@ -950,6 +969,8 @@ export const make = (options: {
     touchCapture: new Map(),
     pressedIn: new Map(),
     pressedOn: new Map(),
+    pressedAt: new Map(),
+    pressSequence: 0,
     pointerOn: new Map(),
     escapeCanceled: new Set(),
     workerContexts: new Map(),
