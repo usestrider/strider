@@ -332,6 +332,7 @@ describe("slice browser recycling", () => {
       assert.isTrue(yield* recycler.due)
 
       // While current === undefined, the proxy refuses both method calls and property reads without touching the closed browser.
+      assert.isFalse(Browser.isBrowser(browser))
       const contextExit = yield* Effect.exit(Effect.scoped(browser.newContext()))
       const pageExit = yield* Effect.exit(Effect.scoped(browser.newPage()))
       assert.isTrue(Exit.isFailure(contextExit))
@@ -344,6 +345,7 @@ describe("slice browser recycling", () => {
       assert.strictEqual(attempts, 3)
       assert.deepStrictEqual(yield* recycler.stats, { launches: 2, pages: 0, limit: 1 })
       assert.isFalse(yield* recycler.due)
+      assert.isTrue(Browser.isBrowser(browser))
 
       yield* Effect.scoped(Effect.flatMap(browser.newContext(), (context) => context.newPage))
       assert.isDefined(browser.defaultContext)

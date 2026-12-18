@@ -33,7 +33,7 @@ import { sharedAcquisition } from "../failureTrace.ts"
 export const defaultLimit = 100
 
 export class Recycler extends Context.Service<Recycler, {
-  /** Whether the browser has opened its page limit and no owned page, context or lease is live. */
+  /** Whether the browser is unavailable after a failed relaunch, or has opened its page limit with no owned page, context or lease live. */
   readonly due: Effect.Effect<boolean>
   /** Launches a new browser if `due`; true if it did. */
   readonly run: Effect.Effect<boolean, unknown>
@@ -195,7 +195,15 @@ export const recycling = <E, R>(
           )
         }
         return Reflect.get(current as object, key)
-      }
+      },
+      has: (_target, key) => current !== undefined && Reflect.has(current as object, key),
+      ownKeys: () => current === undefined ? [] : Reflect.ownKeys(current as object),
+      getOwnPropertyDescriptor: (_target, key) => {
+        if (current === undefined) return undefined
+        const descriptor = Reflect.getOwnPropertyDescriptor(current as object, key)
+        return descriptor === undefined ? undefined : { ...descriptor, configurable: true }
+      },
+      getPrototypeOf: () => current === undefined ? Object.prototype : Reflect.getPrototypeOf(current as object)
     })
     return Context.make(Browser.Browser, proxy).pipe(
       Context.add(Recycler, Recycler.of({ due, run, stats: Effect.sync(() => ({ launches, pages, limit })) }))

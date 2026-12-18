@@ -16,11 +16,12 @@
  *
  * A case that fails or is interrupted resets the shared context uninterruptibly (`reset`), draining notes and replacing
  * the context (recycling the browser if at the page limit) without probing old origins or reading cookies, and without
- * masking the case's own failure. When a case is interrupted before `newPage`'s finalizer starts, the finalizer skips
- * `readStorage` and `shared.read` (and runs no stalled-read probes) so a stalled page closes promptly; when an
- * interrupt arrives during an ongoing closing read, the bounded teardown finishes and `guard` serializes cases through
- * `exclusive` so the next guarded case waits until the predecessor's finalizers and `reset` complete. Concurrent
- * recovery after a failed `reset` is serialized through one acquisition so callers share the replacement context.
+ * masking the case's own failure. `newPage`'s finalizer skips `readStorage` (and stalled-read probes) and `shared.read`
+ * only when the scope exits with an interrupt; if the scope began closing with a non-interrupted exit and an interrupt
+ * arrives during an earlier finalizer or during the storage read, `newPage`'s finalizer still receives that
+ * non-interrupted exit and runs its bounded read and probes while `guard`'s `exclusive` turn lock holds the next
+ * guarded case until `reset` completes. Concurrent recovery after a failed `reset` is serialized through one
+ * acquisition so callers share the replacement context.
  */
 import { assert, type Vitest } from "@effect/vitest"
 import { Browser, Deadline, type Page, type StorageState, UserContext } from "@usestrider/browser"
@@ -471,10 +472,11 @@ export const current = Effect.gen(function*() {
 
 /**
  * A page in the shared context, closed with the scope. Before it closes, the context's cookies and storage are read
- * from it while its document is still there, under a detached 5-second deadline. If the scope is already interrupted
- * when the finalizer starts, the read (and any stalled-read probes) is skipped so a stalled page closes promptly; if
- * an interrupt arrives once the read is already running, the bounded teardown finishes while `guard`'s `exclusive`
- * turn holds the next case until `reset` completes.
+ * from it while its document is still there, under a detached 5-second deadline. The finalizer skips `readStorage`
+ * (and stalled-read probes) and `shared.read` only when the scope exits with an interrupt; if the scope began closing
+ * with a non-interrupted exit and an interrupt arrives during an earlier finalizer or during the storage read, the
+ * finalizer still receives that non-interrupted exit and runs its bounded read and probes while `guard`'s `exclusive`
+ * turn lock holds the next guarded case until `reset` completes.
  */
 export const newPage = Effect.gen(function*() {
   const shared = yield* Shared
