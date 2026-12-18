@@ -30,6 +30,7 @@ import {
   type RealmEntry,
   recordEmittedLog,
   sameWorld,
+  settleChallenge,
   type State
 } from "./state.ts"
 import * as SystemAccess from "./systemAccess.ts"
@@ -322,6 +323,9 @@ export const removeNavigable = (
       navigable.context.proxyAttempts?.delete(key)
       // A continue still unanswered when its page ends reports nothing: no page gets its response
       request.answering = undefined
+      if (request.challenge?.pendingContinue === true) request.challenge = undefined
+      // A held challenge that was already continued or never paused did arrive before the page ended
+      else settleChallenge(state, request)
     }
     for (const [key, context] of state.siteIcons) {
       if (context === navigable.bidi) state.siteIcons.delete(key)

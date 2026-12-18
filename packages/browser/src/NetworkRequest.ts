@@ -617,7 +617,9 @@ export const toHttpClientRequest = (request: NetworkRequest): HttpClientRequest.
  *   adds, such as `Cookie`. On Chromium this can wait for response or redirect information even after the extra
  *   headers arrive, so they cannot be confused with another redirect hop's headers. On WebKit it waits for the
  *   response, or, for a request a route paused, until its body has loaded. On Firefox, whose request event leaves
- *   out `Priority`, it waits for the response or the failure. The operation's deadline bounds the wait.
+ *   out `Priority`, it waits for the response or the failure; for a challenged 401 or 407 (carrying a matching
+ *   `WWW-Authenticate` or `Proxy-Authenticate` header), sent headers stay held until the challenge settles or its
+ *   credentials retry responds. The operation's deadline bounds the wait.
  * - If the request finishes, fails, is canceled, is evicted from retention, or loses its frame, worker, context, page,
  *   or browser connection before its sent headers are known, this
  *   returns the available sent headers. If none were reported, it returns the headers a route sent where one changed
@@ -634,8 +636,10 @@ export const toHttpClientRequest = (request: NetworkRequest): HttpClientRequest.
  * **Gotchas**
  *
  * In a request-phase route handler, awaiting this before continuing the request prevents it from being sent.
- * On Chromium, awaiting this before letting the same response proceed also waits until the deadline. Continue
- * the route first, then inspect sent headers outside its handler, or read `request.headers` immediately if its possible omissions are acceptable.
+ * On Chromium, awaiting this before letting the same response proceed also waits until the deadline, and on Firefox
+ * the same applies inside a response-phase route handler pausing a challenged 401 or 407. Continue the route first,
+ * then inspect sent headers outside its handler, or read `request.headers` immediately if its possible omissions are
+ * acceptable.
  *
  * On WebKit, the headers sent include `Cookie` only for a request a route continued that finishes. Other requests,
  * and a routed request that redirects or fails, leave it out (`network.headersSent` is partial there).

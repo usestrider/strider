@@ -7,6 +7,7 @@ import { Chromium } from "@usestrider/browser/chromium"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as http from "node:http"
 import type * as net from "node:net"
 import { chromium } from "../browsers.ts"
@@ -134,4 +135,50 @@ describe("connecting to a Chromium that has a service worker", () => {
       60_000
     )
   }
+
+  it.live(
+    "ends an already-running service worker attached at connect once unregistered",
+    () =>
+      Effect.gen(function*() {
+        const origin = yield* serve
+        const { endpoint } = yield* startable.start
+        const created = yield* raw(endpoint, [{ method: "Target.createTarget", params: { url: "about:blank" } }])
+        const registered = yield* raw(endpoint, [
+          { method: "Target.attachToTarget", params: { targetId: created[0].targetId, flatten: true } },
+          { method: "Page.enable", session: true },
+          { method: "Page.navigate", params: { url: origin }, session: true, until: "Page.loadEventFired" },
+          {
+            method: "Runtime.evaluate",
+            params: {
+              expression:
+                "navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then(() => 'ready')",
+              awaitPromise: true
+            },
+            session: true
+          }
+        ])
+        assert.strictEqual(registered[3].result.value, "ready", "the service worker is active")
+        const attached = Chromium.layerConnect(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
+        const browser = Context.get(yield* Layer.build(attached).pipe(Effect.timeout("3 seconds")), Browser.Browser)
+        const workers = yield* browser.defaultContext.workers
+        assert.lengthOf(workers, 1, "the connection lists it")
+        const unregistered = yield* raw(endpoint, [
+          { method: "Target.attachToTarget", params: { targetId: created[0].targetId, flatten: true } },
+          {
+            method: "Runtime.evaluate",
+            params: {
+              expression: "navigator.serviceWorker.getRegistration().then(r => r.unregister())",
+              awaitPromise: true
+            },
+            session: true
+          }
+        ])
+        assert.strictEqual(unregistered[1].result.value, true, "the service worker was unregistered")
+        assert(
+          Option.isSome(yield* workers[0]!.closed.pipe(Effect.timeoutOption("5 seconds"))),
+          "the unregistered service worker attached at connect is still running"
+        )
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    60_000
+  )
 })
