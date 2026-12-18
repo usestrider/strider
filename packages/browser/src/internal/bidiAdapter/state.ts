@@ -91,10 +91,11 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   restorationAmbiguous: boolean
   /**
    * Set when a `navigate` or `reload` command ends via caller interruption or a non-`Unsupported` error reply without
-   * positive stayed-document evidence and before any navigation for that command was observed in `navigations`, since
-   * the browser may still commit that navigation and produce a destination sandbox after the command's tracking is
-   * gone. Blocks `reclaimPendingSandboxes` (not `regainWindow`) until an observed `commit` or `removeNavigable` resets
-   * it.
+   * positive stayed-document evidence and when neither `navigations` nor `commandNavigations` holds that command's
+   * navigation (a reply-bound command already blocks reclamation via `commandNavigations` until its bound navigation
+   * resolves), since the browser may still commit that navigation and produce a destination sandbox after the
+   * command's tracking is gone. Blocks `reclaimPendingSandboxes` (not `regainWindow`) until an observed `commit` or
+   * `removeNavigable` resets it.
    */
   navigationAmbiguous: boolean
   /** Traversal commands awaiting replies or their observation drain, including invalidated owners. */

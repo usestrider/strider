@@ -13826,6 +13826,96 @@ describe("BiDi sandbox realms across cross-process and aborted navigations", () 
       assert.isTrue(document.realms.has(replacement), "the bound navigation ended on the current document")
     }))
 
+  it.effect(
+    "preserves prior navigation ambiguity when a later reply-bound fragment navigation is interrupted and resolves",
+    () =>
+      Effect.gen(function*() {
+        const unansweredSent = yield* Deferred.make<void>()
+        const draining = yield* Deferred.make<void>()
+        const fragmentUrl = "https://origin-b.test/#fragment"
+        const fragmentNav = "fragment"
+        let navigateCalls = 0
+        const { root } = session({
+          "browsingContext.navigate": Effect.suspend(() => {
+            navigateCalls += 1
+            return navigateCalls === 1
+              ? Deferred.succeed(unansweredSent, undefined).pipe(Effect.andThen(Effect.never))
+              : Effect.succeed({ url: fragmentUrl, navigation: fragmentNav })
+          })
+        })
+        const { facts, page, realm, state } = yield* withPage({}, {}, {
+          ...root,
+          drainObserved: Deferred.succeed(draining, undefined).pipe(Effect.andThen(Effect.never))
+        })
+        const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const sandbox = WorldNames.wire(state.worlds, "__strider_utility__")
+        const create = (id: string, origin: string, world?: string) =>
+          event("script.realmCreated", { context: page.bidi, realm: id, type: "window", origin, sandbox: world })
+        const destroy = (id: string) => event("script.realmDestroyed", { realm: id })
+
+        const navB = { context: page.bidi, navigation: "nav-b", url: "https://origin-b.test/", timestamp: 1 }
+        event("browsingContext.navigationStarted", navB)
+        create("main-b", "https://origin-b.test")
+        event("browsingContext.navigationCommitted", navB)
+        destroy(realm.bidi)
+        yield* state.buffer.flush
+        const docB = page.document!
+
+        create("old-sandbox", "https://origin-b.test", sandbox)
+        const first = yield* Navigation.navigate(state, page.id, "https://origin-b.test/next", {
+          referrer: Option.none(),
+          referrerPolicy: Option.none()
+        }).pipe(Effect.forkChild)
+        yield* Deferred.await(unansweredSent)
+        create("destination-sandbox", "https://origin-b.test", sandbox)
+        const destination = state.realms.get("destination-sandbox")!
+        assert.isTrue(destination.pending)
+        yield* Fiber.interrupt(first)
+        assert.isTrue(page.navigationAmbiguous)
+
+        const second = yield* Navigation.navigate(state, page.id, fragmentUrl, {
+          referrer: Option.none(),
+          referrerPolicy: Option.none()
+        }).pipe(Effect.forkChild)
+        yield* Deferred.await(draining)
+        const binding = page.commandNavigations.get(fragmentNav)!
+        yield* Fiber.interrupt(second)
+        assert.isTrue(page.navigationAmbiguous)
+
+        destroy("old-sandbox")
+        assert.isTrue(destination.pending)
+        assert.isFalse(docB.realms.has(destination))
+
+        event("browsingContext.fragmentNavigated", {
+          context: page.bidi,
+          navigation: fragmentNav,
+          url: fragmentUrl,
+          timestamp: 2
+        })
+        yield* state.buffer.flush
+        assert.isTrue(
+          facts.some((fact) =>
+            fact._tag === "NavigationEnded" && fact.navigation === binding.id && fact.outcome._tag === "SameDocument"
+          )
+        )
+        assert.isTrue(page.navigationAmbiguous)
+        assert.isEmpty(page.commandNavigations)
+        assert.isTrue(destination.pending)
+        assert.isFalse(docB.realms.has(destination), "prior ambiguity must stay active until an observed commit")
+
+        const navNext = { context: page.bidi, navigation: "nav-next", url: "https://origin-b.test/next", timestamp: 3 }
+        event("browsingContext.navigationStarted", navNext)
+        create("main-next", "https://origin-b.test")
+        event("browsingContext.navigationCommitted", navNext)
+        yield* state.buffer.flush
+        const docNext = page.document!
+        assert.isFalse(page.navigationAmbiguous)
+        assert.isTrue(docNext.realms.has(destination))
+        assert.isEmpty(page.pendingRealms)
+      })
+  )
+
   it.effect("clears navigation ambiguity on a subsequent commit and resumes normal sandbox reclamation", () =>
     Effect.gen(function*() {
       const sent = yield* Deferred.make<void>()

@@ -641,10 +641,11 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
  * Firefox keeps reusing the live sandbox without sending another `script.realmCreated`, so reclaiming it here
  * prevents `Evaluation.realm` from looping on `DocumentReplaced`. Held console and javascript logs are reconciled
  * against `document.emittedLogs` before announcement (`reconcileRegainedLogs`). `navigationAmbiguous` persists
- * after an interrupted or generic-error `navigate`/`reload` command whose navigation was never observed and clears
- * only on an observed `commit` or `removeNavigable`. A failed or aborted navigation's `failedNavigation` does not
- * block reclaiming a same-origin sandbox against a non-opaque `liveMain` (error pages have `"null"` origin), only
- * against `"null"` `liveMain`.
+ * after an interrupted or generic-error `navigate`/`reload` command whose navigation is held by neither `navigations`
+ * nor `commandNavigations` (a reply-bound command already blocks reclamation via `commandNavigations` until its bound
+ * navigation resolves) and clears only on an observed `commit` or `removeNavigable`. A failed or aborted navigation's
+ * `failedNavigation` does not block reclaiming a same-origin sandbox against a non-opaque `liveMain` (error pages have
+ * `"null"` origin), only against `"null"` `liveMain`.
  */
 export const reclaimPendingSandboxes = (state: State, navigable: NavigableEntry): boolean => {
   if (navigable.removed) return false
