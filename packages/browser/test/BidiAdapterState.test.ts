@@ -962,6 +962,96 @@ describe("BidiAdapter state", () => {
         )
       }))
 
+    it.effect("replays a console message and keeps a pre-commit replacement realm on the committed document", () =>
+      Effect.gen(function*() {
+        const { event, facts, realms, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* event("script.realmCreated", windowRealm("initial"), 2)
+        yield* tree(["C1"], 3)
+        yield* event("browsingContext.contextCreated", info("P2"), 4)
+        yield* tree(["C1", "P1"], 5)
+        yield* tree(["P1"], 6)
+        yield* event("log.entryAdded", {
+          type: "console",
+          method: "log",
+          level: "info",
+          text: "before navigation",
+          args: [],
+          timestamp: 0,
+          source: { context: "P1", realm: "initial" }
+        }, 7)
+        const navigation = { context: "P1", navigation: "N1", timestamp: 0, url: "https://example.com/" }
+        yield* event("browsingContext.navigationStarted", navigation, 8)
+        yield* event("script.realmDestroyed", { realm: "initial" }, 9)
+        const current = { ...windowRealm("current"), origin: "https://example.com" }
+        yield* event("script.realmCreated", current, 10)
+        yield* event("browsingContext.navigationCommitted", navigation, 11)
+        yield* realms({ P1: [current] }, 12)
+        assert.isFalse(state.realms.has("initial"))
+        const realm = state.realms.get("current")!
+        assert.isDefined(realm)
+        assert.deepStrictEqual(
+          facts.flatMap((fact) => fact._tag === "ConsoleMessage" ? [fact.message.text] : []),
+          ["before navigation"]
+        )
+        assert.deepStrictEqual(
+          facts.flatMap((fact) =>
+            fact._tag === "RealmAdded" && fact.realm === realm.id && fact.kind._tag === "Window"
+              ? [fact.kind.document]
+              : []
+          ),
+          [state.navigables.get("P1")!.document!.id]
+        )
+      }))
+
+    it.effect("replays a console message from a child frame destroyed before its snapshot realm lookup fails", () =>
+      Effect.gen(function*() {
+        const { event, facts, realms, requests, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        const frame = { ...info("F1", "https://example.com/frame"), parent: "P1" as BrowsingContext.BrowsingContext }
+        const { parent: _parent, ...nestedFrame } = frame
+        yield* event("browsingContext.contextCreated", frame, 2)
+        const frameRealm = { ...windowRealm("frame-main", "F1"), origin: "https://example.com" }
+        yield* event("script.realmCreated", frameRealm, 3)
+        yield* tree(["C1"], 4)
+        yield* event("browsingContext.contextCreated", info("P2"), 5)
+        yield* tree(["C1", "P1"], 6)
+        yield* tree([{ ...info("P1"), children: [nestedFrame] }], 7)
+        yield* event("log.entryAdded", {
+          type: "console",
+          method: "log",
+          level: "info",
+          text: "from-child",
+          args: [],
+          timestamp: 0,
+          source: { context: "F1", realm: "frame-main" }
+        }, 8)
+        yield* event("browsingContext.contextDestroyed", frame, 9)
+        yield* Effect.yieldNow
+        const failed = requests.findIndex((request) =>
+          request.method === "script.getRealms" && request.params.context === "F1"
+        )
+        assert(failed >= 0, "no script.getRealms request for F1")
+        yield* Deferred.fail(
+          requests.splice(failed, 1)[0]!.reply,
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({
+              method: "script.getRealms",
+              reason: "NoSuchFrame",
+              code: "no such frame",
+              description: "context unavailable"
+            })
+          })
+        )
+        yield* realms({ P1: [] }, 10)
+        assert.deepStrictEqual(
+          facts.flatMap((fact) => fact._tag === "ConsoleMessage" ? [fact.message.text] : []),
+          ["from-child"]
+        )
+        assert.isFalse(state.navigables.has("F1"))
+        assert.isFalse(state.realms.has("frame-main"))
+      }))
+
     it.effect("does not hold or settle a late contextCreated for an adapter blank tab", () =>
       Effect.gen(function*() {
         const { event, requests, state } = yield* preloads()
