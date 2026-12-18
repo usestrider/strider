@@ -848,6 +848,9 @@ it.effect("returns TargetGone with CloseReason on retired realms while keeping I
         yield* Deferred.await(grantPaused)
         yield* registration.remove
 
+        // Ordinary removal on a live realm keeps an already-drained socket's close idempotent.
+        yield* liveOpenSocket.page.close()
+
         for (
           const error of [
             yield* liveConnectingSocket.open({}).pipe(Effect.flip),

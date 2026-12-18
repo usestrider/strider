@@ -496,8 +496,10 @@ Adapter responsibilities:
   `TargetGone` carrying the recorded close reason—preserving an announced reason over a late generic `RealmDestroyed`
   reply—even after its holder is released and its active map entry is removed, so ordinary realm destruction reclaims
   leases without reporting a user-handler or bridge failure. During registration removal, a `TargetGone` reply for that
-  exact realm retires its connections with that close reason instead of treating removal as a normal drain, and closing
-  the routing scope clears the registration's active realm maps.
+  exact realm retires its connections with that close reason instead of treating removal as a normal drain;
+  browser-shutdown teardown during or before removal retires tracked realm states and settles remaining connections
+  before clearing the registration's active realm maps, while ordinary removal on a live browser clears those maps
+  without retiring live realms.
 - **The adapter kit** (`src/internal/adapterKit.ts`, 2026-10-30) holds what every adapter does alike, so an adapter keeps its state in one object its per-domain modules take, rather than one closure over every table:
   - ids that remember what the connection minted, as ranges of each kind's counter, and lookups that fail an ended one as `Gone` and another connection's as `Foreign`;
   - a fact buffer: facts delivered at the fold's flush, in order, a realm reported ahead of its document held with what it logs until it is announced; waits on the model (a document's main realm) checked after every flush; and commands the fold can't wait for, run after the flush, or once every fact before them is delivered where a held place keeps some back, in a `FiberSet` in the connection's scope, so they end with it;

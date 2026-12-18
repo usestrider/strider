@@ -985,47 +985,58 @@ export const register = <E, R>(
       Effect.forkIn(scope)
     )
     let tornDown: Deferred.Deferred<void> | undefined
+    let retireOnTeardown = false
+    const retireTrackedRealms = () => {
+      for (const state of realmStates.values()) state.retired = true
+    }
     // Single-flight local teardown: settles any remaining open connections before closing scopes, clearing realm
     // maps, and releasing shared installation handles and accepted payloads.
-    const runTeardown = Effect.suspend(() => {
-      if (tornDown !== undefined) return Deferred.await(tornDown)
-      const done = Deferred.makeUnsafe<void>()
-      tornDown = done
-      live = false
-      return Scope.close(bridgeScope, Exit.void).pipe(
-        Effect.catchCause((cause) => Handlers.report("WebSocket bridge teardown failed", cause)),
-        Effect.ensuring(
-          Effect.gen(function*() {
-            for (const connection of connections.values()) {
-              yield* forget(connection, true, false, connection.realmState.reason)
-            }
-            yield* Queue.clear(incoming)
-          })
-        ),
-        // Stop handler, incoming, and fault fibers before releasing shared installation handles.
-        Effect.ensuring(
-          Scope.close(scope, Exit.void).pipe(
-            Effect.catchCause((cause) => Handlers.report("WebSocket consumer teardown failed", cause)),
-            Effect.ensuring(Effect.sync(() => {
-              realmStates.clear()
-              realms.clear()
-            }))
-          )
-        ),
-        Effect.ensuring(Effect.suspend(() => Effect.forEach([...captured.keys()], release, { discard: true }))),
-        // Intake bounds this set; start every discard even if another release stalls.
-        Effect.ensuring(Effect.suspend(() =>
-          Effect.forEach(
-            [...owned],
-            (item) => item.release,
-            { concurrency: "unbounded", discard: true }
-          )
-        )),
-        Effect.ensuring(Effect.sync(() => Deferred.doneUnsafe(done, Effect.void))),
-        Operation.detached,
-        Effect.uninterruptible
-      )
-    })
+    const runTeardown = (retireRealms: boolean) =>
+      Effect.suspend(() => {
+        if (retireRealms) retireOnTeardown = true
+        if (tornDown !== undefined) {
+          if (retireOnTeardown) retireTrackedRealms()
+          return Deferred.await(tornDown)
+        }
+        const done = Deferred.makeUnsafe<void>()
+        tornDown = done
+        live = false
+        return Scope.close(bridgeScope, Exit.void).pipe(
+          Effect.catchCause((cause) => Handlers.report("WebSocket bridge teardown failed", cause)),
+          Effect.ensuring(
+            Effect.gen(function*() {
+              if (retireOnTeardown) retireTrackedRealms()
+              for (const connection of connections.values()) {
+                yield* forget(connection, true, false, connection.realmState.reason)
+              }
+              yield* Queue.clear(incoming)
+            })
+          ),
+          // Stop handler, incoming, and fault fibers before releasing shared installation handles.
+          Effect.ensuring(
+            Scope.close(scope, Exit.void).pipe(
+              Effect.catchCause((cause) => Handlers.report("WebSocket consumer teardown failed", cause)),
+              Effect.ensuring(Effect.sync(() => {
+                if (retireOnTeardown) retireTrackedRealms()
+                realmStates.clear()
+                realms.clear()
+              }))
+            )
+          ),
+          Effect.ensuring(Effect.suspend(() => Effect.forEach([...captured.keys()], release, { discard: true }))),
+          // Intake bounds this set; start every discard even if another release stalls.
+          Effect.ensuring(Effect.suspend(() =>
+            Effect.forEach(
+              [...owned],
+              (item) => item.release,
+              { concurrency: "unbounded", discard: true }
+            )
+          )),
+          Effect.ensuring(Effect.sync(() => Deferred.doneUnsafe(done, Effect.void))),
+          Operation.detached,
+          Effect.uninterruptible
+        )
+      })
     const cleanup = Effect.gen(function*() {
       if (!live) return
       live = false
@@ -1058,7 +1069,7 @@ export const register = <E, R>(
       }
       yield* Queue.clear(incoming)
     }).pipe(
-      Effect.ensuring(runTeardown),
+      Effect.onExit((exit) => runTeardown(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))),
       Operation.detached
     )
     let removing: Fiber.Fiber<void, never> | undefined
@@ -1068,7 +1079,7 @@ export const register = <E, R>(
           Exit.isSuccess(exit)
             ? Effect.void
             : Cause.hasInterruptsOnly(exit.cause)
-            ? runTeardown
+            ? runTeardown(true)
             : Effect.failCause(exit.cause)
         )
       )
