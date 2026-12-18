@@ -91,11 +91,12 @@
  *
  * In hosted macOS jobs, `firefoxScriptStallProbe.ts` watches WebDriver BiDi `script.evaluate` and
  * `script.callFunction` calls (`bidiAdapter/evaluation.ts` via `tracePlugin.ts`) and adds `firefox-script-stall-start`
- * and `firefox-script-stall` entries when a call goes 10 s without exiting: `ps` (target selection runs on the full
- * listing before its retained output is capped to 128 KiB UTF-8 bytes), `uptime`, `vm_stat`, and parallel
- * `/usr/bin/sample <pid> 1` across up to 8 live Firefox processes descended from the test worker (parents first, then
- * `plugin-container` `tab` children sorted by RSS descending). Fast calls allocate no trace connection, captures run
- * at most once every 60 s per test process without blocking the call, trace heads are capped in UTF-8 bytes (2 KiB per
+ * and `firefox-script-stall` entries when a call goes 10 s without exiting: `ps` (target selection inspects the listing
+ * up to its 4 MiB child `maxBuffer` before its retained output is capped to 128 KiB UTF-8 bytes), `uptime`, `vm_stat`,
+ * and parallel `/usr/bin/sample <pid> 1` across up to 8 live Firefox processes descended from the test worker (parents
+ * first, then `plugin-container` `tab` children sorted by RSS descending). Fast calls allocate no trace connection,
+ * captures run at most once every 60 s per test process without blocking the call, failed commands record a bounded
+ * 512 UTF-8 byte failure summary without duplicating stderr, trace heads are capped in UTF-8 bytes (2 KiB per
  * non-sample command, 4 KiB per sample) with bounded call metadata (256 UTF-8 bytes per identifier, 120 characters for
  * `expression`/`functionDeclaration`), and full artifacts go to
  * `.data/macos-crash-reports/firefox-script-stall-<pid>-<n>.json` (strictly within 1 MiB UTF-8 bytes each, verified
