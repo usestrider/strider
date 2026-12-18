@@ -20,7 +20,17 @@ export interface Command {
   readonly error?: string
 }
 
-export type RunCommand = (command: string, args: ReadonlyArray<string>, timeout: number) => Promise<Command>
+export interface RunOptions {
+  /** Invoked with the full untruncated UTF-8 output before `limits.outputBytes` is applied. */
+  readonly onOutput?: ((full: string) => void) | undefined
+}
+
+export type RunCommand = (
+  command: string,
+  args: ReadonlyArray<string>,
+  timeout: number,
+  options?: RunOptions
+) => Promise<Command>
 
 export interface CallInfo {
   readonly method: "script.evaluate" | "script.callFunction"
@@ -112,40 +122,75 @@ export const limits = {
   artifacts: 8,
   /** Strict UTF-8 byte cap for each written artifact file. */
   artifactBytes: 1024 * 1024,
-  /** Commands' output kept in the artifact, each. */
+  /** Commands' output kept in the artifact, each, in UTF-8 bytes. */
   outputBytes: 128 * 1024,
-  /** Non-sample commands' head kept in the trace event, each. */
+  /** Non-sample commands' head kept in the trace event, each, in UTF-8 bytes. */
   traceOutputBytes: 2 * 1024,
-  /** A sample's head kept in the trace event, each. */
+  /** A sample's head kept in the trace event, each, in UTF-8 bytes. */
   traceSampleBytes: 4 * 1024,
   /** Maximum Firefox processes sampled per capture (parents first, then top-RSS `tab` children). */
   sampledProcesses: 8,
   /** Maximum characters kept for `expression` or `functionDeclaration` in call metadata. */
-  callPreviewChars: 120
+  callPreviewChars: 120,
+  /** Maximum UTF-8 bytes kept for each string identifier (`document`, `context`, `sandbox`, `realm`) in call metadata. */
+  callMetadataBytes: 256
+}
+
+/**
+ * Slices `text` to the longest prefix whose UTF-8 encoding is at most `maxBytes` bytes without splitting a
+ * multi-byte codepoint or UTF-16 surrogate pair.
+ */
+const sliceUtf8Bytes = (text: string, maxBytes: number): string => {
+  if (maxBytes <= 0 || text.length === 0) return ""
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text
+  let bytes = 0
+  let index = 0
+  while (index < text.length) {
+    const code = text.codePointAt(index)!
+    const width = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4
+    if (bytes + width > maxBytes) break
+    bytes += width
+    index += code > 0xffff ? 2 : 1
+  }
+  return text.slice(0, index)
+}
+
+/** Slices `text` to at most `maxChars` UTF-16 code units without leaving a trailing unpaired high surrogate. */
+const sliceChars = (text: string, maxChars: number): string => {
+  if (maxChars <= 0 || text.length === 0) return ""
+  if (text.length <= maxChars) return text
+  const end = text.charCodeAt(maxChars - 1) >= 0xd800 && text.charCodeAt(maxChars - 1) <= 0xdbff
+    ? maxChars - 1
+    : maxChars
+  return text.slice(0, end)
 }
 
 export const defaultDirectory = path.resolve(import.meta.dirname, "../../../../.data/macos-crash-reports")
 
-export const defaultRun: RunCommand = (command, args, timeout) =>
+export const defaultRun: RunCommand = (command, args, timeout, options) =>
   new Promise<Command>((resolve) => {
     const start = performance.now()
     const text = [command, ...args].join(" ")
     const done = (error: Error | null, stdout: string | Buffer, stderr: string | Buffer) => {
-      const output = Buffer.concat([Buffer.from(stdout), Buffer.from(stderr)])
-      const kept = output.subarray(0, limits.outputBytes)
+      const full = Buffer.concat([Buffer.from(stdout), Buffer.from(stderr)])
+      const fullText = full.toString("utf8")
+      options?.onOutput?.(fullText)
+      const output = sliceUtf8Bytes(fullText, limits.outputBytes)
+      const fullBytes = Buffer.byteLength(fullText, "utf8")
+      const keptBytes = Buffer.byteLength(output, "utf8")
       resolve({
         command: text,
         ok: error === null,
         milliseconds: Math.round(performance.now() - start),
-        output: kept.toString("utf8"),
-        ...(output.length > kept.length ? { truncatedBytes: output.length - kept.length } : {}),
+        output,
+        ...(fullBytes > keptBytes ? { truncatedBytes: fullBytes - keptBytes } : {}),
         ...(error === null ? {} : { error: String(error) })
       })
     }
     const previous = stallProbe.spawning
     stallProbe.spawning = true
     try {
-      execFile(command, args, { timeout, killSignal: "SIGKILL", maxBuffer: 4 * limits.outputBytes }, done)
+      execFile(command, args, { timeout, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024 }, done)
     } catch (error) {
       done(error as Error, "", "")
     } finally {
@@ -307,29 +352,34 @@ export const selectFirefoxTargets = (
 
 const previewCall = (call: CallInfo): CallPreview => ({
   method: call.method,
-  ...(call.document === undefined ? {} : { document: call.document }),
-  ...(call.context === undefined ? {} : { context: call.context }),
-  ...(call.sandbox === undefined ? {} : { sandbox: call.sandbox }),
-  ...(call.realm === undefined ? {} : { realm: call.realm }),
+  ...(call.document === undefined ? {} : { document: sliceUtf8Bytes(call.document, limits.callMetadataBytes) }),
+  ...(call.context === undefined ? {} : { context: sliceUtf8Bytes(call.context, limits.callMetadataBytes) }),
+  ...(call.sandbox === undefined ? {} : { sandbox: sliceUtf8Bytes(call.sandbox, limits.callMetadataBytes) }),
+  ...(call.realm === undefined ? {} : { realm: sliceUtf8Bytes(call.realm, limits.callMetadataBytes) }),
   ...(call.awaitPromise === undefined ? {} : { awaitPromise: call.awaitPromise }),
   ...(call.expression === undefined ? {} : {
-    expression: call.expression.slice(0, limits.callPreviewChars),
+    expression: sliceChars(call.expression, limits.callPreviewChars),
     ...(call.expression.length > limits.callPreviewChars ? { expressionLength: call.expression.length } : {})
   }),
   ...(call.functionDeclaration === undefined ? {} : {
-    functionDeclaration: call.functionDeclaration.slice(0, limits.callPreviewChars),
+    functionDeclaration: sliceChars(call.functionDeclaration, limits.callPreviewChars),
     ...(call.functionDeclaration.length > limits.callPreviewChars
       ? { functionDeclarationLength: call.functionDeclaration.length }
       : {})
   })
 })
 
-const invoke = (command: string, args: ReadonlyArray<string>, timeout: number): Promise<Command> => {
+const invoke = (
+  command: string,
+  args: ReadonlyArray<string>,
+  timeout: number,
+  options?: RunOptions
+): Promise<Command> => {
   const previous = stallProbe.spawning
   stallProbe.spawning = true
   let result: Promise<Command>
   try {
-    result = Promise.resolve(settings.run(command, args, timeout))
+    result = Promise.resolve(settings.run(command, args, timeout, options))
   } catch (error) {
     return Promise.resolve({
       command: [command, ...args].join(" "),
@@ -356,8 +406,15 @@ const capture = async (call: CallPreview, unansweredMs: number): Promise<Capture
   const uptime = invoke("/usr/bin/uptime", [], 5_000)
   const vmStat = invoke("/usr/bin/vm_stat", [], 5_000)
   // The state and CPU columns come before the command, which is last so its spaces don't split the others.
-  const processes = await invoke("/bin/ps", ["-axo", "pid,ppid,stat,%cpu,time,rss,etime,wchan,command"], 5_000)
-  const selection = selectFirefoxTargets(processes.output, rootPid, limits.sampledProcesses)
+  // Observe the full listing before `limits.outputBytes` truncation so targets late in a busy runner's `ps` table are
+  // still selected.
+  let fullProcesses: string | undefined
+  const processes = await invoke("/bin/ps", ["-axo", "pid,ppid,stat,%cpu,time,rss,etime,wchan,command"], 5_000, {
+    onOutput: (full) => {
+      fullProcesses = full
+    }
+  })
+  const selection = selectFirefoxTargets(fullProcesses ?? processes.output, rootPid, limits.sampledProcesses)
   const samples = await Promise.all(
     selection.selected.map((target) =>
       invoke("/usr/bin/sample", [String(target.pid), "1"], 10_000).then((result): Sample => ({
@@ -385,9 +442,9 @@ const capture = async (call: CallPreview, unansweredMs: number): Promise<Capture
   }
 }
 
-const shortenCommand = <A extends Command>(entry: A, maxChars: number): A => {
-  if (entry.output.length <= maxChars) return entry
-  const kept = entry.output.slice(0, maxChars)
+const shortenCommand = <A extends Command>(entry: A, maxBytes: number): A => {
+  const kept = sliceUtf8Bytes(entry.output, maxBytes)
+  if (kept.length === entry.output.length) return entry
   const droppedBytes = Buffer.byteLength(entry.output, "utf8") - Buffer.byteLength(kept, "utf8")
   return {
     ...entry,
@@ -425,9 +482,9 @@ const save = (result: Capture): Capture => {
       // If command outputs alone still exceed 1 MiB (e.g. heavily escaped control characters), shorten them evenly too.
       if (Buffer.byteLength(text, "utf8") > limits.artifactBytes) {
         let each = Math.max(
-          result.processes.output.length,
-          result.uptime.output.length,
-          result.vmStat.output.length
+          Buffer.byteLength(result.processes.output, "utf8"),
+          Buffer.byteLength(result.uptime.output, "utf8"),
+          Buffer.byteLength(result.vmStat.output, "utf8")
         )
         while (Buffer.byteLength(text, "utf8") > limits.artifactBytes) {
           const bytes = Buffer.byteLength(text, "utf8")
@@ -447,6 +504,10 @@ const save = (result: Capture): Capture => {
         }
       }
     }
+    const finalBytes = Buffer.byteLength(text, "utf8")
+    if (finalBytes > limits.artifactBytes) {
+      throw new Error(`Firefox script stall probe artifact exceeds ${limits.artifactBytes} bytes (${finalBytes})`)
+    }
     writeFileSync(path.join(settings.directory, name), text)
     return { ...result, artifact: name }
   } catch (error) {
@@ -454,11 +515,14 @@ const save = (result: Capture): Capture => {
   }
 }
 
-const head = <A extends Command>(entry: A, maxChars: number) => ({
-  ...entry,
-  output: entry.output.slice(0, maxChars),
-  retainedInTrace: Math.min(entry.output.length, maxChars)
-})
+const head = <A extends Command>(entry: A, maxBytes: number) => {
+  const output = sliceUtf8Bytes(entry.output, maxBytes)
+  return {
+    ...entry,
+    output,
+    retainedInTrace: Buffer.byteLength(output, "utf8")
+  }
+}
 
 /** The trace's copy: bounded command heads and each sample's head; the artifact has the rest. */
 export const summary = (result: Capture) => ({

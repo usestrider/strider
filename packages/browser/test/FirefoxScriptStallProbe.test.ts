@@ -722,6 +722,33 @@ describe("firefoxScriptStallProbe watchdog", () => {
     }
   })
 
+  it("refuses to write an artifact that still exceeds 1 MiB after shrinking outputs", async () => {
+    const dir = tempDirectory()
+    const captured = new Promise<FirefoxScriptStallProbe.Capture>((resolve) => {
+      Object.assign(FirefoxScriptStallProbe.settings, {
+        enabled: true,
+        thresholdMs: 1,
+        intervalMs: 0,
+        last: undefined,
+        directory: dir,
+        run: async (command: string, args: ReadonlyArray<string>) => ({
+          command: [command, ...args].join(" "),
+          ok: false,
+          milliseconds: 1,
+          output: "",
+          error: command === "/usr/bin/uptime" ? "e".repeat(FirefoxScriptStallProbe.limits.artifactBytes) : "failed"
+        }),
+        onCapture: resolve
+      })
+    })
+    const stop = FirefoxScriptStallProbe.watch({ method: "script.evaluate" }, () => () => {})
+    const result = await captured
+    stop()
+    expect(result.artifact).toBeUndefined()
+    expect(result.artifactError).toContain(`exceeds ${FirefoxScriptStallProbe.limits.artifactBytes} bytes`)
+    expect(fs.readdirSync(dir)).toEqual([])
+  })
+
   it("isolates failing or throwing commands without aborting the capture", async () => {
     const dir = tempDirectory()
     const traceEvents: Array<{ kind: string; payload: any }> = []
@@ -789,10 +816,10 @@ describe("failureTraceRunner passing retention for firefox-script-stall", () => 
       }
     })
     expect(run.status, run.stdout + run.stderr).toBe(0)
-    const paths = [...run.stderr.matchAll(/Integration failure trace: (.+\.ndjson)/g)].map((match) => match[1]!)
-    const testTrace = paths.find((file) => file.endsWith("-test.ndjson"))
-    expect(testTrace).toBeDefined()
-    const text = fs.readFileSync(testTrace!, "utf8")
+    const testFiles = fs.readdirSync(failures).filter((name) => name.endsWith("-test.ndjson"))
+    expect(testFiles).toHaveLength(1)
+    const testTrace = path.join(failures, testFiles[0]!)
+    const text = fs.readFileSync(testTrace, "utf8")
     expect(text).not.toContain("RAW_TRAFFIC_DROPPED")
     const entries = text.trimEnd().split("\n").map((line) => JSON.parse(line))
     expect(entries.some((entry) => entry.kind === "firefox-script-stall-start")).toBe(true)

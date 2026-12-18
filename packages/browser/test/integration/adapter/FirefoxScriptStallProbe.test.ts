@@ -131,6 +131,8 @@ describe.runIf(process.platform === "darwin")("Firefox script stall probe", () =
           const capture = yield* Effect.promise(() => first)
           assert.isUndefined(capture)
           assert.lengthOf(captures, 0)
+          assert.isUndefined(settings.last)
+          assert.isFalse(settings.busy)
         }),
       timeout
     )
