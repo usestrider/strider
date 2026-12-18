@@ -471,6 +471,8 @@ export type ObligationEntry =
     readonly target: TargetEntry
     readonly requestId: string
     readonly phase: "request" | "response" | "auth"
+    /** Whether a `resolve` decision is currently in flight for this obligation. */
+    resolving?: boolean | undefined
     /** The hop's attribution, shared with Network even if its request has not arrived yet. */
     readonly attribution: Attribution | undefined
     /** The request's body, as `Fetch.requestPaused` carried it. */
@@ -956,10 +958,43 @@ export const requestPausedAs = (state: State, target: TargetEntry, fetchId: stri
 }
 
 /**
- * Drops unrouted catch-all pause records for a request once it can no longer emit a server challenge: on the target
- * reporting the event, its request scope (for dedicated workers paused on their parent), any target the hop's
- * attribution names, and live page/iframe targets when a shared worker's main script completes, fails, or ends on
- * the worker after pausing on its creating page or frame.
+ * The targets that can hold pause or auth-obligation state for a request: the target reporting the event, its
+ * request scope (for dedicated workers paused on their parent), any target the hop's attribution names, and live
+ * page/iframe targets when a shared worker's main script completes, fails, or ends on the worker after pausing on
+ * its creating page or frame.
+ */
+export const requestHolders = (
+  state: State,
+  target: TargetEntry,
+  request: RequestEntry | undefined,
+  networkId: string
+): ReadonlySet<TargetEntry> => {
+  const holders = new Set<TargetEntry>([target, requestScope(target)])
+  if (request?.attribution.target !== undefined) holders.add(request.attribution.target)
+  if (request?.attribution.pausedOn !== undefined) holders.add(request.attribution.pausedOn)
+  if (target.kind === "shared_worker" && networkId === target.targetId) {
+    for (const candidate of state.targets.values()) {
+      if (!candidate.ended && (candidate.kind === "page" || candidate.kind === "iframe")) holders.add(candidate)
+    }
+  }
+  return holders
+}
+
+/** Ends every open obligation matching `predicate`, reporting each as gone with `evidence`. */
+export const endObligations = (
+  state: State,
+  predicate: (obligation: ObligationEntry) => boolean,
+  evidence: string
+) => {
+  for (const [id, obligation] of state.obligations) {
+    if (!predicate(obligation)) continue
+    state.obligations.delete(id)
+    state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
+  }
+}
+
+/**
+ * Drops unrouted catch-all pause records for a request once it can no longer emit a server challenge.
  */
 export const dropUnroutedAuthPauses = (
   state: State,
@@ -967,20 +1002,9 @@ export const dropUnroutedAuthPauses = (
   request: RequestEntry | undefined,
   networkId: string
 ) => {
-  const holders = new Set<TargetEntry | undefined>([
-    target,
-    requestScope(target),
-    request?.attribution.target,
-    request?.attribution.pausedOn
-  ])
-  if (target.kind === "shared_worker" && networkId === target.targetId) {
-    for (const candidate of state.targets.values()) {
-      if (!candidate.ended && (candidate.kind === "page" || candidate.kind === "iframe")) holders.add(candidate)
-    }
-  }
-  for (const holder of holders) {
-    for (const [id, pausedNetworkId] of holder?.unroutedAuthPauses ?? []) {
-      if (pausedNetworkId === networkId) holder!.unroutedAuthPauses!.delete(id)
+  for (const holder of requestHolders(state, target, request, networkId)) {
+    for (const [id, pausedNetworkId] of holder.unroutedAuthPauses ?? []) {
+      if (pausedNetworkId === networkId) holder.unroutedAuthPauses!.delete(id)
     }
   }
 }

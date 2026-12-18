@@ -28,6 +28,7 @@ import {
   credentialsScope,
   dropPending,
   dropUnroutedAuthPauses,
+  endObligations,
   type Event,
   type ExtraInfo,
   type FrameEntry,
@@ -36,6 +37,7 @@ import {
   pendingAttributionOf,
   placementOf,
   type RequestEntry,
+  requestHolders,
   requestInitiator,
   requestKey,
   requestOfPause,
@@ -250,6 +252,27 @@ const dropProxyAuth = (target: TargetEntry, request: RequestEntry | undefined, r
   }
 }
 
+/** Ends open, non-resolving auth obligations for a request that has failed or finished. */
+const endAuthObligations = (
+  state: State,
+  target: TargetEntry,
+  request: RequestEntry | undefined,
+  networkId: string,
+  evidence: string
+) => {
+  const holders = requestHolders(state, target, request, networkId)
+  endObligations(
+    state,
+    (obligation) =>
+      obligation._tag === "PausedRequest" &&
+      obligation.phase === "auth" &&
+      obligation.resolving !== true &&
+      obligation.networkId === networkId &&
+      holders.has(obligation.target),
+    evidence
+  )
+}
+
 /** A finished request's document no longer waits to commit: its body streams read it whole (`settled`). */
 const endCommitWait = (state: State, request: RequestEntry) => {
   if (request.resourceType === "document") state.commits.delete(request.requestId)
@@ -276,6 +299,7 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
   const request = state.requests.get(key)
   dropProxyAuth(target, request, requestId)
   dropUnroutedAuthPauses(state, target, request, requestId)
+  if (!routed) endAuthObligations(state, target, request, requestId, "cdp:Network.loadingFailed")
   if (request === undefined) {
     // Chromium sends no `Network.requestWillBeSent` for a navigation it blocks before sending its request, as one the
     // page's content security policy refuses; its `Network.loadingFailed` carries the navigation's loader id, on the
@@ -755,6 +779,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       const request = state.requests.get(key)
       dropProxyAuth(target, request, params.requestId)
       dropUnroutedAuthPauses(state, target, request, params.requestId)
+      endAuthObligations(state, target, request, params.requestId, "cdp:Network.loadingFinished")
       // A request the next commit already ended stays failed
       if (request === undefined || Deferred.isDoneUnsafe(request.finished)) return
       const sizes = request.frame?.page.context.requestSizes?.get(request.hop)

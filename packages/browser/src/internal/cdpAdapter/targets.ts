@@ -48,6 +48,7 @@ import {
   dispatchContext,
   dropPending,
   dropUnroutedAuthPauses,
+  endObligations,
   type Event,
   type FrameEntry,
   type PageEntry,
@@ -300,14 +301,34 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
     // those chains is reconciled.
     const attempted = state.credentialsAttempted.get(credentialsScope(target))
     const surviving = new Set<TargetEntry>()
+    const endedRequests = target.kind === "page" ? undefined : new Map<string, Set<TargetEntry>>()
     for (const request of state.requests.values()) {
       if (request.target !== target && request.responder !== target) continue
       dropUnroutedAuthPauses(state, target, request, request.requestId)
+      if (endedRequests !== undefined) {
+        let holders = endedRequests.get(request.requestId)
+        if (holders === undefined) {
+          holders = new Set([target, requestScope(target)])
+          endedRequests.set(request.requestId, holders)
+        }
+        holders.add(request.attribution.target)
+        if (request.attribution.pausedOn !== undefined) holders.add(request.attribution.pausedOn)
+      }
       if (attempted !== undefined) {
         const held = attempted.get(request.requestId)
         attempted.delete(request.requestId)
         if (held !== undefined && held !== target && !held.ended) surviving.add(held)
       }
+    }
+    if (endedRequests !== undefined && endedRequests.size > 0) {
+      endObligations(
+        state,
+        (obligation) =>
+          obligation._tag === "PausedRequest" &&
+          obligation.networkId !== undefined &&
+          (endedRequests.get(obligation.networkId)?.has(obligation.target) ?? false),
+        `cdp: the ${target.kind}'s session ended (${reason.why})`
+      )
     }
     if (attempted !== undefined) {
       for (const [networkId, held] of attempted) {
@@ -353,8 +374,18 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
       }
       return
     }
-    default:
+    default: {
+      endObligations(
+        state,
+        (obligation) =>
+          obligation.target === target ||
+          (target.kind === "shared_worker" &&
+            obligation._tag === "PausedRequest" &&
+            obligation.networkId === target.targetId),
+        `cdp: the ${target.kind}'s session ended (${reason.why})`
+      )
       return
+    }
   }
 }
 
