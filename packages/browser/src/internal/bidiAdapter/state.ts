@@ -65,8 +65,10 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   closeRequested: L1Target.PageClosed | undefined
   document: DocumentEntry | undefined
   /**
-   * Realms created for the next document, before it commits: replacement main realms, and the sandboxes held with
-   * them, including a same-name sandbox that arrives before the main realm.
+   * Realms held off `document.realms`: replacement main realms and their sandboxes awaiting the next commit,
+   * same-name sandboxes waiting on an existing live sandbox, and mismatched-origin realms (such as a late
+   * cross-process sandbox) kept out of unrelated documents until their own commit, `script.realmDestroyed`, or
+   * promotion by `reclaimPendingSandboxes`.
    */
   readonly pendingRealms: Array<RealmEntry>
   /**

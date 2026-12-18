@@ -2,8 +2,10 @@
  * Realms and evaluation on BiDi: the `script` domain's realms, what they log and throw (`log.entryAdded`), and
  * calls in them. Firefox creates a new document's main-world realm before the document commits: one created for
  * a context whose document already has one is held with its sandboxes for the next commit, unless nothing could
- * commit another document, when it is the same document's window under a new id. Values cross in BiDi's own
- * serialization, which L1's `RemoteValue` follows.
+ * commit another document, when it is the same document's window under a new id (`regainWindow`). Sandboxes are
+ * placed origin-aware against a live non-opaque main realm so late cross-process sandboxes do not pollute the
+ * current document and matching-origin sandboxes held behind transient conflicts are reclaimed once they clear
+ * (`reclaimPendingSandboxes`). Values cross in BiDi's own serialization, which L1's `RemoteValue` follows.
  */
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
@@ -319,15 +321,44 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.realms.set(realm.bidi, realm)
         state.realmsById.set(realm.id, realm)
         const document = navigable.document
-        // A replacement main realm and its sandboxes belong to the next document. A duplicate sandbox
-        // also proves replacement of that world, even if it arrives before the main realm.
-        if (
-          document === undefined || (realm.world._tag === "Main" && document.hadMainRealm) ||
-          navigable.pendingRealms.length > 0 ||
-          (realm.world._tag === "Isolated" && Array.from(document.realms).some((current) =>
+        const liveMain = document === undefined
+          ? undefined
+          : Array.from(document.realms).find((current) => !current.ended && current.world._tag === "Main")
+        const duplicateSandbox = document !== undefined && realm.world._tag === "Isolated" &&
+          Array.from(document.realms).some((current) =>
             !current.ended && current.world._tag === "Isolated" && realm.world._tag === "Isolated" &&
             current.world.name === realm.world.name
-          ))
+          )
+        const originMismatch = liveMain !== undefined && realm.world._tag === "Isolated" &&
+          liveMain.origin !== "null" && realm.origin !== liveMain.origin
+        const conflictingPending = realm.world._tag === "Isolated"
+          ? (liveMain === undefined || liveMain.origin === "null")
+            ? navigable.pendingRealms.length > 0
+            : navigable.pendingRealms.some((pending) =>
+              !pending.ended && (
+                pending.origin === realm.origin ||
+                (pending.world._tag === "Isolated" && realm.world._tag === "Isolated" &&
+                  pending.world.name === realm.world.name)
+              )
+            )
+          : navigable.pendingRealms.some((pending) =>
+            !pending.ended && (
+              pending.world._tag === "Main" ||
+              pending.origin === "null" ||
+              realm.origin === "null" ||
+              pending.origin === realm.origin
+            )
+          )
+        // A replacement main realm and its sandboxes belong to the next document. A duplicate sandbox or a
+        // mismatched-origin sandbox against a live non-opaque main realm is also held pending rather than
+        // polluting the current document; unrelated-origin pending realms do not hold back a matching-origin
+        // sandbox for the current document.
+        if (
+          document === undefined ||
+          (realm.world._tag === "Main" && document.hadMainRealm) ||
+          originMismatch ||
+          duplicateSandbox ||
+          conflictingPending
         ) {
           const alone = navigable.pendingRealms.length === 0
           realm.pending = true

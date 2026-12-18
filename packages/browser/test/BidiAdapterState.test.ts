@@ -13724,4 +13724,42 @@ describe("BiDi sandbox realms across cross-process and aborted navigations", () 
       )
       assert.isEmpty(page.pendingRealms)
     }))
+
+  it.effect("reclaims a waiting same-origin utility sandbox after a same-origin duplicate in the document is destroyed", () =>
+    Effect.gen(function*() {
+      const { createRealm, destroyRealm, docB, page, state, utilitySandbox } = yield* setupDocumentB()
+      createRealm("util-old", "https://origin-b.test", utilitySandbox)
+      assert.isTrue([...docB.realms].some((realm) => realm.bidi === "util-old"))
+      createRealm("util-b", "https://origin-b.test", utilitySandbox)
+      assert.strictEqual(page.pendingRealms.length, 1)
+      assert.strictEqual(page.pendingRealms[0]?.bidi, "util-b")
+      destroyRealm("util-old")
+      yield* state.buffer.flush
+      const utilB = state.realms.get("util-b")!
+      assert.strictEqual(
+        yield* Evaluation.realm(state, docB.id, { _tag: "Isolated", name: "__strider_utility__" }),
+        utilB.id
+      )
+      assert.isEmpty(page.pendingRealms)
+    }))
+
+  it.effect("does not attach a stale mismatched-origin pending sandbox to a subsequent commit of a third origin", () =>
+    Effect.gen(function*() {
+      const { createRealm, destroyRealm, handlers, page, state, utilitySandbox } = yield* setupDocumentB()
+      createRealm("util-old", "https://origin-a.test", utilitySandbox)
+      assert.deepStrictEqual(page.pendingRealms.map((realm) => realm.bidi), ["util-old"])
+      const navC = { context: page.bidi, navigation: "nav-c", url: "https://origin-c.test/", timestamp: 2 }
+      handlers.apply("browsingContext.navigationStarted", navC, { state })
+      createRealm("main-c", "https://origin-c.test")
+      handlers.apply("browsingContext.navigationCommitted", navC, { state })
+      yield* state.buffer.flush
+      const docC = page.document!
+      assert.strictEqual(docC.url, "https://origin-c.test/")
+      assert.isTrue([...docC.realms].some((realm) => realm.bidi === "main-c"))
+      assert.isFalse([...docC.realms].some((realm) => realm.bidi === "util-old"))
+      assert.deepStrictEqual(page.pendingRealms.map((realm) => realm.bidi), ["util-old"])
+      destroyRealm("util-old")
+      yield* state.buffer.flush
+      assert.isEmpty(page.pendingRealms)
+    }))
 })
