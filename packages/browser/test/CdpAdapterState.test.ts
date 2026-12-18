@@ -8095,7 +8095,7 @@ describe("CDP shared worker script patterns", () => {
 
   it.effect("releases the page's credential hold on shared-worker response and clears the attempt on finish, failure, or worker end", () =>
     Effect.gen(function*() {
-      const run = Effect.fnUntraced(function*(endBy: "finish" | "failed" | "ended") {
+      const run = Effect.fnUntraced(function*(endBy: "finish" | "failed" | "ended" | "endedBeforeAnswer") {
         const calls: Array<{ method: string; params: unknown }> = []
         const mock = {
           ...session,
@@ -8159,13 +8159,23 @@ describe("CDP shared worker script patterns", () => {
           authChallenge: { source: "Server", origin, scheme: "basic", realm: "worker" }
         }, pageEvent)
         const obligation = [...state.obligations.values()][0]!
-        yield* Obligations.resolve(state, obligation.id, {
+        const answer = Obligations.resolve(state, obligation.id, {
           _tag: "ProvideCredentials",
           username: "user",
           password: "secret",
           once: true
         })
         const scope = State.credentialsScope(target)
+        if (endBy === "endedBeforeAnswer") {
+          Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+          // A late answer may be refused. Its ended request must leave no hold on the live page.
+          yield* Effect.ignore(answer)
+          yield* state.buffer.flush
+          assert.isFalse(state.credentialsAttempted.get(scope)?.has(worker.targetId) ?? false)
+          assert.isFalse(target.catchesAllRequests ?? false)
+          return
+        }
+        yield* answer
         assert.strictEqual(state.credentialsAttempted.get(scope)?.get(worker.targetId), target)
         assert.deepStrictEqual(
           calls.filter((command) => command.method === "Fetch.enable"),
@@ -8250,6 +8260,7 @@ describe("CDP shared worker script patterns", () => {
       yield* run("finish")
       yield* run("failed")
       yield* run("ended")
+      yield* run("endedBeforeAnswer")
     }).pipe(Effect.scoped))
 
   for (const phase of ["request", "auth"] as const) {
