@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest"
-import { NetworkRequest, Page, Target, Url, UserContext } from "@usestrider/browser"
+import { NetworkRequest, type Page, Target, type Url, type UserContext } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
@@ -54,10 +54,12 @@ const setup = Effect.fnUntraced(function*(enabled = true) {
       hop: `${id}.0` as NetworkRequest.HopId,
       method: "GET",
       url: "https://example.com/" as Url.Url,
+      headerFields: [],
       headers: Headers.empty,
       resourceType: "fetch",
       cause: Option.none(),
       initiator,
+      wallTime: 0,
       at: 0 as NetworkRequest.NetworkRequest["at"]
     })
   const request = sent()
@@ -65,6 +67,8 @@ const setup = Effect.fnUntraced(function*(enabled = true) {
   const fail = (canceled = false, error = "net::ERR_FAILED") =>
     fold.sink({
       _tag: "RequestFailed",
+      requestHeadersBytes: Option.none(),
+      responseHeadersBytes: Option.none(),
       hop: request.hop,
       error,
       canceled,

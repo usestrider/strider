@@ -13,6 +13,7 @@
  *   the first same-origin document, children of a replaced document end without a CDP event, and navigation
  *   outcomes are reported only on affirmative evidence.
  */
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
@@ -71,8 +72,12 @@ export const capabilities = (
       ]),
       entry("network.sizes.request", "unsupported", ["no proven native sent-byte counts"]),
       entry("browser.close", "supported"),
-      entry("network.sizes.responseHeaders", "unsupported"),
-      entry("network.sizes.responseBody", "unsupported"),
+      entry("network.sizes.responseHeaders", "supported", [
+        "unavailable over HTTP/2 and HTTP/3: Chromium counts their headers only as compressed frames"
+      ]),
+      entry("network.sizes.responseBody", "partial", [
+        "unavailable for a content-coded body sent chunked or over HTTP/2 or HTTP/3: Chromium counts it only with its framing"
+      ]),
       entry("network.sizes.encoded", "unsupported"),
       entry("network.sizes.decoded", "supported"),
       entry("network.bodyChunks", "partial", [
@@ -96,7 +101,7 @@ export const capabilities = (
         "a loopback proxy per context for HTTPS and WebSocket over TLS; not with proxy or a reclaimable context"
       ]),
       entry("userContexts.proxy", "supported", [
-        "http, https and socks5 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback stays direct"
+        "http, https and socks5 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback and link-local go through the proxy"
       ]),
       entry("userContexts.proxy.socks4", "unsupported", ["Chromium's SOCKS4 resolves names locally, not at the proxy"]),
       entry("userContexts.proxy.https", "supported", ["the proxy's certificate must be one the browser trusts"]),
@@ -113,6 +118,7 @@ export const capabilities = (
       entry("input.mediaKeys", "supported"),
       entry("input.modifierSides", "supported"),
       entry("initScripts.workers", "supported", ["dedicated workers started after the script was declared"]),
+      entry("initScripts.reusedWindow", "supported"),
       entry("network.serviceWorkers", "partial", [
         "a new service worker's script load isn't reported: Chromium fetches it before the worker starts"
       ]),
@@ -164,8 +170,10 @@ export const capabilities = (
         "opaque partition reachability across surviving descendants and workers is not established; replacement conservatively refuses for the context lifetime"
       ]),
       entry("storageState.partitioned", "supported"),
+      entry("storageState.partitioned.crossSiteAncestor", "supported"),
       entry("popups.opener", "supported"),
       entry("network.responseBody.terminalRedirect", "supported"),
+      entry("network.responseBody.textBytes", "supported"),
       entry("network.requestBody.redirects", "partial", ["earlier hops require complete event-carried data"]),
       entry("network.requestBody.absence", "supported", [
         "native hasPostData reports body presence; empty fallback reports are refused"
@@ -215,14 +223,23 @@ export const capabilities = (
       entry("workers.evaluate", "supported"),
       entry("exceptions.kind", "supported"),
       entry("exceptions.location", "supported"),
+      entry("exceptions.thrownValue", "partial", [
+        "a script from another origin served without CORS, and a timer started by code that page.evaluate or " +
+        "page.evaluateInMainWorld ran, have their exceptions sent without the thrown value, so a thrown value that " +
+        "isn't an Error, such as a string, has a stack written from its frames"
+      ]),
       entry("network.servedBy", "supported", [
         "a script or stylesheet reused from the memory cache within one document produces no request"
       ]),
       entry("cookies", "supported"),
       entry("permissions", "supported"),
       entry("permissions.anyOrigin", "supported"),
+      entry("permissions.localNetwork", "supported", [
+        "local-network-access grants local-network and loopback-network too, which Chromium checks a request to a private or loopback address against"
+      ]),
       entry("interception.responseBody", "supported"),
       entry("interception.responseFulfill", "supported"),
+      entry("interception.fulfillCharset", "supported"),
       entry("interception.responseHeaders", "supported"),
       entry("interception.continueUrl", "supported"),
       entry("interception.abortReason", "supported"),
@@ -231,6 +248,11 @@ export const capabilities = (
       entry("emulation.viewport.mobile", "supported"),
       entry("emulation.viewport.deviceScaleFactor", "supported"),
       entry("emulation.userAgent", "supported"),
+      entry("emulation.userAgent.sharedWorkers", "partial", [
+        "a shared or service worker's navigator.userAgent is the browser's own; its requests send the emulated one"
+      ]),
+      entry("emulation.userAgent.dedicatedWorkerRequests", "supported"),
+      entry("emulation.clientHints", "supported"),
       entry("emulation.locale", "supported"),
       entry("emulation.timezone", "supported"),
       entry("emulation.geolocation", "supported"),
@@ -308,12 +330,19 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
       }
       return state.buffer.flush
     }),
-  lost: (session) => Effect.sync(() => Targets.lost(state, session)),
+  lost: (session) =>
+    Effect.suspend(() => {
+      Targets.lost(state, session)
+      return state.buffer.flush
+    }),
   ended: (session, reason) =>
     Effect.suspend(() => {
       if (session.key === undefined) {
         for (const context of state.contexts.values()) context.proxy = undefined
-        for (const target of state.targets.values()) target.proxyAuth?.clear()
+        for (const target of state.targets.values()) {
+          target.proxyAuth?.clear()
+          target.unroutedAuthPauses?.clear()
+        }
       }
       Targets.ended(state, session, reason)
       return state.buffer.flush
@@ -368,13 +397,17 @@ export const connect: (
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         for (const context of state.contexts.values()) context.proxy = undefined
-        for (const target of state.targets.values()) target.proxyAuth?.clear()
+        for (const target of state.targets.values()) {
+          target.proxyAuth?.clear()
+          target.unroutedAuthPauses?.clear()
+        }
       })
     )
-    const failConnect = (error: Protocol.ProtocolError) =>
-      Launch.fail(new Browser.ConnectionFailed({ stage: "handshake", hint: error.message }), "connect")
-    const version = yield* BrowserCdp.getVersion().pipe(Protocol.on(root), Effect.catch(failConnect))
-    state.defaultUserAgent = version.userAgent
+    const version = yield* BrowserCdp.getVersion().pipe(
+      Protocol.on(root),
+      Effect.catch((error) => Launch.handshakeFailed(error))
+    )
+    state.popupWindowFrame = Declare.popupWindowFrameFor(version.userAgent)
     const info = new Browser.Info({
       product: version.product,
       version: version.product.split("/")[1] ?? version.product,
@@ -406,6 +439,11 @@ export const connect: (
       }
     })
     yield* Declare.applyDownloads(state, defaultEntry).pipe(Effect.ignore)
+    // Reports when Chromium ends a service worker Strider has let go of (`Targets.ended`); no other target
+    yield* Target.setDiscoverTargets({ discover: true, filter: [{ type: "service_worker" }, { exclude: true }] }).pipe(
+      Protocol.on(root),
+      Effect.catch((error) => Launch.handshakeFailed(error))
+    )
     yield* Target.setAutoAttach({
       autoAttach: true,
       waitForDebuggerOnStart: options.ownership === "launched",
@@ -416,10 +454,19 @@ export const connect: (
         { type: "shared_worker" },
         { exclude: true }
       ]
-    }).pipe(Protocol.on(root), Effect.catch(failConnect))
+    }).pipe(Protocol.on(root), Effect.catch((error) => Launch.handshakeFailed(error)))
     // Targets that existed before are attached by now; from here on, new pages were created
     yield* root.drainObserved
+    // A page whose renderer is gone, as one that crashed before, ends as soon as the browser says so, and isn't
+    // listed (`snapshot` in cdpAdapter/targets.ts)
+    yield* Effect.forEach(state.pages.values(), (page) => Deferred.await(page.rendererChecked), { discard: true })
     state.attachedAtConnect = false
+    // A worker is listed once its first sync is done; a connection lists the workers the browser already has.
+    // Each sync ends with its replies, or with the worker's end; a failed one ends the worker.
+    yield* Effect.forEach(state.connectWorkers.splice(0), (session) => state.control.settled(session), {
+      concurrency: "unbounded",
+      discard: true
+    })
     const writer = yield* Effect.serviceOption(VideoWriter.VideoWriter)
     const capabilitySet = yield* SubscriptionRef.make(
       capabilities(info, options.ownership, version.userAgent.includes("HeadlessChrome"), Option.isSome(writer))
@@ -434,6 +481,8 @@ export const connect: (
       info,
       capabilities: capabilitySet,
       pauseScope: options.ownership === "launched" ? "browser" : "related",
+      continueKeepsCookie: false,
+      defaultFocus: "emulated",
       closing: Kit.closing(state),
       closeBrowser: () =>
         Kit.closeBrowser(
@@ -486,6 +535,7 @@ export const connect: (
       setCookies: (context, list) => Storage.setCookies(state, context, list),
       deleteCookies: (context, list) => Storage.setCookies(state, context, Adapter.expired(list)),
       clearCookies: (context) => Storage.clearCookies(state, context),
+      permissionNames: Storage.permissionNames,
       grantPermissions: (context, origin, permissions, setting) =>
         Storage.grantPermissions(state, context, origin, permissions, setting),
       resetPermissions: (context) => Storage.resetPermissions(state, context),

@@ -4,7 +4,7 @@
  */
 import * as Browser from "@usestrider/browser/Browser"
 import * as FilePath from "@usestrider/browser/FilePath"
-import { TestRun } from "@usestrider/browser/test"
+import * as TestRun from "@usestrider/browser/test/TestRun"
 import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
 import { createHash } from "node:crypto"

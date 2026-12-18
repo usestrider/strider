@@ -247,9 +247,8 @@ const replay = (state: State, preloads: Preloads, context: string, held: Held) =
   preloads.held.delete(context)
   folded(preloads, () => {
     for (const event of held.events) {
-      "run" in event
-        ? event.run()
-        : apply(state, event.method, event.params, event.received)
+      if ("run" in event) event.run()
+      else apply(state, event.method, event.params, event.received)
     }
   })
 }

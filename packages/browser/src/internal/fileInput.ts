@@ -52,35 +52,52 @@ export interface LocalMade {
 }
 export type TransferFile = Made | LocalMade
 
+/** Refuses a folder, before anything is sent, where the browser takes files only (`upload.folders`). */
+export const refuseFolders = Effect.fnUntraced(function*(runtime: Runtime.Runtime, selected: ReadonlyArray<Kind>) {
+  if (!selected.includes("Folder")) return
+  const capabilities = yield* SubscriptionRef.get(runtime.model.adapter.capabilities)
+  const entry = capabilities.entries.find((each) => each.name === "upload.folders")
+  if (entry === undefined || entry.status !== "unsupported") return
+  return yield* Effect.fail(
+    new Reason.Unsupported({
+      capability: "upload.folders",
+      backend: runtime.backend,
+      hint: entry.limitations.join("; ") || `${runtime.backend} takes files only`
+    })
+  )
+})
+
 /**
- * Refuses a local folder, before anything is sent, where the browser takes files only (`upload.folders`). It reads
- * the path through the captured `FileSystem`; without one, the adapter refuses it at its own boundary.
+ * Refuses a launched browser's local path with no file, through the captured `FileSystem`, before the browser is
+ * asked: browsers differ on one, Chromium and stock WebKit putting it on the input and Firefox refusing it. Without
+ * a `FileSystem` the browser decides.
  */
-const refuseFolders = Effect.fnUntraced(function*(
+const refuseMissing = Effect.fnUntraced(function*(
   runtime: Runtime.Runtime,
   sources: ReadonlyArray<Source>,
   files: ReadonlyArray<string>
 ) {
   if (Option.isNone(runtime.fileSystem)) return
-  const capabilities = yield* SubscriptionRef.get(runtime.model.adapter.capabilities)
-  const entry = capabilities.entries.find((each) => each.name === "upload.folders")
-  if (entry === undefined || entry.status !== "unsupported") return
   for (let index = 0; index < files.length; index++) {
     if (sources[index]!._tag !== "Local") continue
-    const info = yield* runtime.fileSystem.value.stat(files[index]!).pipe(Effect.option)
-    if (Option.isSome(info) && info.value.type === "Directory") {
-      return yield* Effect.fail(
-        new Reason.Unsupported({
-          capability: "upload.folders",
-          backend: runtime.backend,
-          hint: entry.limitations.join("; ") || `${runtime.backend} takes files only`
-        })
-      )
+    const path = files[index]!
+    const exists = yield* runtime.fileSystem.value.exists(path).pipe(Effect.orElseSucceed(() => false))
+    if (!exists) {
+      return yield* Effect.fail(new Locator.FileUnreadable({ path, hint: "No file is at that path on this machine" }))
     }
   }
 })
 
-/** Select native paths for launched browsers and caller-side transfer for attached browsers. */
+/** Resolves a `Local` path the same way native and transferred uploads do. */
+const resolveLocal = (runtime: Runtime.Runtime, given: string): Option.Option<string> =>
+  runtime.model.adapter.ownership === "launched" && isAbsolute(given)
+    ? Option.some(given)
+    : Option.map(runtime.path, (path) => path.resolve(given))
+
+/**
+ * Select native paths for launched browsers and caller-side transfer for attached browsers, with each file's
+ * kind. A folder is refused where the browser takes files only, and from a transferred selection, which holds files.
+ */
 export const prepare = Effect.fnUntraced(
   function*(runtime: Runtime.Runtime, files: ReadonlyArray<FileInput.FileInput>) {
     const sources = files.map(source)
@@ -98,7 +115,7 @@ export const prepare = Effect.fnUntraced(
       )
     }
     const resolve = (given: string) =>
-      isAbsolute(given) ? Effect.succeed(given) : Option.match(runtime.path, {
+      Option.match(resolveLocal(runtime, given), {
         onNone: () =>
           Effect.fail(
             new Reason.InvalidInput({
@@ -107,21 +124,33 @@ export const prepare = Effect.fnUntraced(
               hint: "The browser layer was built without Path"
             })
           ),
-        onSome: (path) => Effect.succeed(path.resolve(given))
+        onSome: Effect.succeed
       })
     if (paths.length > 0) {
       const files = yield* Effect.forEach(
         paths,
         (from) => from._tag === "Remote" ? Effect.succeed(from.path) : resolve(from.path)
       )
-      yield* refuseFolders(runtime, paths, files)
-      return { _tag: "Paths", files } as const
+      const selected = yield* kinds(runtime, paths)
+      yield* refuseFolders(runtime, selected)
+      yield* refuseMissing(runtime, paths, files)
+      return { _tag: "Paths", files, kinds: selected } as const
+    }
+    const selected = yield* kinds(runtime, sources)
+    if (selected.includes("Folder")) {
+      return yield* Effect.fail(
+        new Reason.InvalidInput({
+          input: "files",
+          expected: "files, for a selection sent from this machine",
+          hint: "A folder is set only by path, in a browser Strider launched"
+        })
+      )
     }
     const made = yield* Effect.forEach(
       sources,
       (from) => transferred(runtime, from as Exclude<Source, { _tag: "Remote" }>)
     )
-    return { _tag: "Made", files: made } as const
+    return { _tag: "Made", files: made, kinds: selected } as const
   }
 )
 
@@ -155,7 +184,9 @@ interface Collector {
   parts: Array<Blob>
 }
 function beginUpload(element: HTMLInputElement, count: number): Collector | false {
-  if (element.type !== "file" || (count > 1 && !element.multiple)) return false
+  if (element.type !== "file" || (count > 0 && element.webkitdirectory) || (count > 1 && !element.multiple)) {
+    return false
+  }
   return { files: [], parts: [] }
 }
 function appendChunk(collector: Collector, encoded: string) {
@@ -174,7 +205,10 @@ function finishFile(collector: Collector, name: string, mimeType: string, lastMo
   collector.parts.length = 0
 }
 function commitUpload(collector: Collector, element: HTMLInputElement) {
-  if (element.type !== "file" || (collector.files.length > 1 && !element.multiple)) return false
+  const count = collector.files.length
+  if (element.type !== "file" || (count > 0 && element.webkitdirectory) || (count > 1 && !element.multiple)) {
+    return false
+  }
   const transfer = new DataTransfer()
   for (const file of collector.files) transfer.items.add(file)
   element.files = transfer.files
@@ -188,7 +222,10 @@ function uploadAll(
   element: HTMLInputElement,
   files: ReadonlyArray<readonly [string, string, number | undefined, string]>
 ) {
-  if (element.type !== "file" || (files.length > 1 && !element.multiple)) return false
+  const count = files.length
+  if (element.type !== "file" || (count > 0 && element.webkitdirectory) || (count > 1 && !element.multiple)) {
+    return false
+  }
   const transfer = new DataTransfer()
   for (const [name, mimeType, lastModified, encoded] of files) {
     const binary = atob(encoded)
@@ -208,14 +245,56 @@ function discardUpload(collector: Collector) {
   collector.files.length = 0
 }
 
-/** Validate native multi-file selection before dispatch; single-file inputs cannot rely on every backend to refuse. */
-export const validateCount = Effect.fnUntraced(
-  function*(runtime: Runtime.Runtime, node: Adapter.NodeBinding, count: number, options: {
+/** What a selected file is, as far as the caller can tell: a `Remote` path is the browser's to read. */
+export type Kind = "Folder" | "File" | "Unknown"
+
+/**
+ * Each source's kind: a `Local` path resolved and read through the captured `FileSystem` (unknown without the
+ * services needed to resolve and read it, or where it can't be read), made bytes a file, and a `Remote` path
+ * unknown.
+ */
+export const kinds = (
+  runtime: Runtime.Runtime,
+  sources: ReadonlyArray<Source>
+): Effect.Effect<ReadonlyArray<Kind>> =>
+  Effect.forEach(sources, (from): Effect.Effect<Kind> => {
+    if (from._tag === "Bytes") return Effect.succeed("File")
+    if (from._tag === "Remote" || Option.isNone(runtime.fileSystem)) return Effect.succeed("Unknown")
+    const resolved = resolveLocal(runtime, from.path)
+    if (Option.isNone(resolved)) return Effect.succeed("Unknown")
+    return runtime.fileSystem.value.stat(resolved.value).pipe(
+      Effect.map((info): Kind => info.type === "Directory" ? "Folder" : "File"),
+      Effect.orElseSucceed((): Kind => "Unknown")
+    )
+  })
+
+/**
+ * What an input takes that a selection of these kinds isn't, or `undefined` where it fits: an input with
+ * `webkitdirectory` takes one folder, and one without takes files, several only with `multiple`.
+ */
+const misfit = (input: { readonly multiple: boolean; readonly directory: boolean }, selected: ReadonlyArray<Kind>) => {
+  if (input.directory) {
+    if (selected.includes("File")) return "a folder, not files, for an input with webkitdirectory"
+    if (selected.length > 1) return "one folder for an input with webkitdirectory"
+    return undefined
+  }
+  if (selected.includes("Folder")) return "files, not a folder, for an input without webkitdirectory"
+  if (selected.length > 1 && !input.multiple) return "at most one file for an input without multiple"
+  return undefined
+}
+
+/**
+ * Checks a selection against the input it is for, before anything is sent: one evaluation reads the input's
+ * `multiple` and `webkitdirectory`, and a selection that doesn't fit fails `InvalidInput`. Kinds the caller can't
+ * tell are left to the browser.
+ */
+export const checkSelection = Effect.fnUntraced(
+  function*(runtime: Runtime.Runtime, node: Adapter.NodeBinding, selected: ReadonlyArray<Kind>, options: {
     readonly page: Option.Option<Model.PageEntry>
     readonly at: MonotonicInstant.MonotonicInstant
     readonly id: Diagnostics.OperationId
   }) {
-    if (count <= 1) return
+    if (selected.length <= 1 && selected.every((kind) => kind === "Unknown")) return
     const realm = yield* Evaluation.documentRealm(
       runtime,
       node.document,
@@ -224,20 +303,20 @@ export const validateCount = Effect.fnUntraced(
     )
     const result = yield* Evaluation.call(runtime, {
       realm,
-      functionDeclaration: "function(element) { return element.multiple }",
+      functionDeclaration:
+        "function(element) { return (element.multiple ? 1 : 0) | (element.webkitdirectory ? 2 : 0) }",
       arguments: [{ _tag: "Node", node }],
       result: "value",
       userActivation: false,
       ...options
     })
-    if (result.type === "boolean" && !result.value) {
+    if (result.type !== "number") return
+    const flags = Number(result.value)
+    const expected = misfit({ multiple: (flags & 1) !== 0, directory: (flags & 2) !== 0 }, selected)
+    if (expected !== undefined) {
       return yield* Effect.fail({
         _tag: "Reason" as const,
-        reason: new Reason.InvalidInput({
-          input: "files",
-          expected: "at most one file for an input without multiple",
-          hint: "The existing selection is unchanged"
-        })
+        reason: new Reason.InvalidInput({ input: "files", expected, hint: "The existing selection is unchanged" })
       })
     }
   }
@@ -288,7 +367,7 @@ export const prepareMade = Effect.fnUntraced(
       _tag: "Reason" as const,
       reason: new Reason.InvalidInput({
         input: "files",
-        expected: "a file input accepting this number of files",
+        expected: "a file input without webkitdirectory, accepting this number of files",
         hint: "The existing selection is unchanged"
       })
     })
@@ -395,8 +474,9 @@ function beginDrop(): Collector {
 }
 /**
  * A drop the page dispatches onto the element: one `DataTransfer` with the collected files, then the data entries,
- * and untrusted `dragenter` and `dragover` at the point, `position` from the padding box or the centre, on the
- * element there when it is inside this one; then `drop` where the `dragover` was canceled, or else `dragleave`.
+ * and untrusted `dragenter` and `dragover` at the point, `position` from the padding box (or for `display: contents`,
+ * from the top left of the bounds of what it renders) or the centre, on the element there when it is inside this one
+ * in the flat tree; then `drop` where the `dragover` was canceled, or else `dragleave`.
  * Returns what came of it: `"unsupported"`, before anything is dispatched, when the document has no native
  * `DataTransfer` or `DragEvent` constructor.
  */
@@ -407,12 +487,78 @@ function dropCollected(
   entries: ReadonlyArray<readonly [string, string]>
 ) {
   if (typeof DataTransfer !== "function" || typeof DragEvent !== "function") return "unsupported"
-  const box = element.getBoundingClientRect()
+  const contents = getComputedStyle(element).display === "contents"
+  const boxOf = (node: Element) => {
+    if (!contents) return node.getBoundingClientRect()
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
+    const visit = (current: Node) => {
+      const shadow = current instanceof Element ? current.shadowRoot : null
+      const assigned = current instanceof HTMLSlotElement ? current.assignedNodes({ flatten: true }) : []
+      const children = shadow !== null
+        ? Array.from(shadow.childNodes)
+        : assigned.length > 0
+        ? assigned
+        : Array.from(current.childNodes)
+      for (const child of children) {
+        if (child instanceof Element && getComputedStyle(child).display === "contents") visit(child)
+        else if (child instanceof Element) {
+          for (const rect of child.getClientRects()) {
+            if (rect.width > 0 && rect.height > 0) {
+              if (rect.left < left) left = rect.left
+              if (rect.top < top) top = rect.top
+              if (rect.right > right) right = rect.right
+              if (rect.bottom > bottom) bottom = rect.bottom
+            }
+          }
+        } else if (child instanceof Text) {
+          const range = node.ownerDocument.createRange()
+          range.selectNodeContents(child)
+          for (const rect of range.getClientRects()) {
+            if (rect.width > 0 && rect.height > 0) {
+              if (rect.left < left) left = rect.left
+              if (rect.top < top) top = rect.top
+              if (rect.right > right) right = rect.right
+              if (rect.bottom > bottom) bottom = rect.bottom
+            }
+          }
+        }
+      }
+    }
+    visit(node)
+    return left === Infinity
+      ? node.getBoundingClientRect()
+      : { left, top, width: right - left, height: bottom - top }
+  }
+  const box = boxOf(element)
   const at = position === null
     ? { x: box.left + box.width / 2, y: box.top + box.height / 2 }
-    : { x: box.left + element.clientLeft + position.x, y: box.top + element.clientTop + position.y }
-  const hit = element.ownerDocument.elementFromPoint(at.x, at.y)
-  const over = hit !== null && (hit === element || element.contains(hit)) ? hit : element
+    : {
+      x: box.left + (contents ? 0 : element.clientLeft) + position.x,
+      y: box.top + (contents ? 0 : element.clientTop) + position.y
+    }
+  const root = element.getRootNode()
+  let hit = root instanceof ShadowRoot
+    ? root.elementFromPoint(at.x, at.y)
+    : element.ownerDocument.elementFromPoint(at.x, at.y)
+  while (hit !== null && hit.shadowRoot !== null) {
+    const shadow = hit.shadowRoot
+    const answer = shadow.elementFromPoint(at.x, at.y)
+    const inner = answer !== null && answer.getRootNode() === shadow ? answer : shadow.elementsFromPoint(at.x, at.y)[0]
+    if (inner === undefined || inner.getRootNode() !== shadow) break
+    hit = inner
+  }
+  const contains = (ancestor: Element, node: Element) => {
+    for (let current: Node | null = node; current !== null;) {
+      if (current === ancestor) return true
+      current = current instanceof Element && current.assignedSlot !== null
+        ? current.assignedSlot
+        : current instanceof ShadowRoot
+        ? current.host
+        : current.parentNode
+    }
+    return false
+  }
+  const over = hit !== null && contains(element, hit) ? hit : element
   const dataTransfer = new DataTransfer()
   if (collector !== null) {
     for (const file of collector.files) dataTransfer.items.add(file)

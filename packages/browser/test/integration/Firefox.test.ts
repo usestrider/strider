@@ -9,22 +9,29 @@ import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
 import { Browser as StriderBrowser } from "@usestrider/browser"
+import * as BidiBrowser from "@usestrider/browser/bidi-protocol/Browser"
 import * as BrowsingContext from "@usestrider/browser/bidi-protocol/BrowsingContext"
 import * as Script from "@usestrider/browser/bidi-protocol/Script"
 import * as Session from "@usestrider/browser/bidi-protocol/Session"
+import * as Storage from "@usestrider/browser/bidi-protocol/Storage"
+import { Firefox } from "@usestrider/browser/firefox"
 import { BidiConnection, Protocol } from "@usestrider/browser/protocol"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
+import * as Redacted from "effect/Redacted"
 import * as Stream from "effect/Stream"
 import * as Tracer from "effect/Tracer"
+import * as path from "node:path"
+import * as Adapter from "../../src/internal/adapter.ts"
 import * as BidiAdapter from "../../src/internal/bidiAdapter.ts"
 import * as BidiWire from "../../src/internal/bidiWire.ts"
 import * as BrowserImpl from "../../src/internal/browser.ts"
 import * as FirefoxLauncher from "../../src/internal/firefoxLauncher.ts"
 import * as ProtocolClient from "../../src/internal/protocolClient.ts"
 import { assertPinned, firefox } from "./browsers.ts"
+import { freePort, heldPort, listening } from "./ports.ts"
 import { fixtures, record } from "./record.ts"
 import { useXvfb } from "./stockWebKit.ts"
 
@@ -196,6 +203,29 @@ describe("Firefox over WebDriver BiDi", () => {
         timeout
       )
 
+      it.effect("listens on the debugging port the caller's args set", () =>
+        Effect.gen(function*() {
+          const port = yield* freePort
+          yield* Layer.build(
+            Firefox.layer({ executablePath: executable, args: [`--remote-debugging-port=${port}`] })
+          )
+          assert.isTrue(yield* listening(port), `nothing listens on ${port}`)
+        }), timeout)
+
+      it.effect(
+        "fails naming the debugging port the caller's args set when another process listens there",
+        () =>
+          Effect.gen(function*() {
+            const port = yield* heldPort
+            const error = yield* Layer.build(
+              Firefox.layer({ executablePath: executable, args: [`--remote-debugging-port=${port}`] })
+            ).pipe(Effect.flip)
+            assert(error._tag === "BrowserError" && error.reason._tag === "ProcessExited", String(error))
+            assert.include(error.reason.hint, `port ${port}`)
+          }),
+        timeout
+      )
+
       it.effect(
         "lists a stock profile's hidden new-tab preload as a default-context page once Firefox makes it a tab",
         () =>
@@ -315,6 +345,16 @@ describe("Firefox over WebDriver BiDi", () => {
         timeout
       )
 
+      it.effect("names the busy debugging port when its argument has a leading plus", () =>
+        Effect.gen(function*() {
+          const port = yield* heldPort
+          const error = yield* Layer.build(
+            Firefox.layer({ executablePath: executable, args: [`--remote-debugging-port=+${port}`] })
+          ).pipe(Effect.flip)
+          assert(error._tag === "BrowserError" && error.reason._tag === "ProcessExited", String(error))
+          assert.include(error.reason.hint, `port ${port}`)
+        }), timeout)
+
       it.effect("keeps the preferences a profile directory of the caller's sets", () =>
         Effect.gen(function*() {
           const fs = yield* FileSystem.FileSystem
@@ -342,6 +382,196 @@ describe("Firefox over WebDriver BiDi", () => {
           assert.include(written, `user_pref("app.update.disabledForTesting", true);`)
         }).pipe(Effect.scoped), timeout)
 
+      it.effect(
+        "restores saved pointer preferences for a headed launch after a headless launch",
+        () =>
+          Effect.gen(function*() {
+            yield* useXvfb()
+            const fs = yield* FileSystem.FileSystem
+            const profile = yield* fs.makeTempDirectoryScoped({ prefix: "strider-firefox-pointer-" })
+            yield* fs.writeFileString(
+              `${profile}/prefs.js`,
+              FirefoxLauncher.userJs({
+                "ui.primaryPointerCapabilities": 0,
+                "ui.allPointerCapabilities": 0
+              })
+            )
+            const read = (headless: boolean) =>
+              Effect.scoped(Effect.gen(function*() {
+                const { launched, transport } = yield* FirefoxLauncher.launch({
+                  executablePath: executable,
+                  userDataDir: profile,
+                  headless
+                })
+                const bidi = yield* BidiConnection.make(transport)
+                const on = Protocol.on(bidi.session)
+                yield* Session.new_({ capabilities: {} }).pipe(on)
+                const { context } = yield* BrowsingContext.create({ type: "tab" }).pipe(on)
+                const result = yield* Script.evaluate({
+                  expression:
+                    "['(hover: hover)', '(any-hover: hover)', '(pointer: fine)', '(any-pointer: fine)'].map(q => matchMedia(q).matches).join(',')",
+                  target: { context },
+                  awaitPromise: false
+                }).pipe(on)
+                yield* BidiBrowser.close().pipe(on)
+                yield* launched.handle.exitCode
+                assert(result.type === "success")
+                return result.result
+              }))
+            assert.deepStrictEqual(yield* read(false), { type: "string", value: "false,false,false,false" })
+            assert.deepStrictEqual(yield* read(true), { type: "string", value: "true,true,true,true" })
+            assert.deepStrictEqual(yield* read(false), { type: "string", value: "false,false,false,false" })
+          }).pipe(Effect.scoped),
+        timeout
+      )
+
+      it.effect(
+        "takes back a launch's preferences as it closes, or at the next launch, and keeps what the session saved",
+        () =>
+          Effect.gen(function*() {
+            const fs = yield* FileSystem.FileSystem
+            const root = yield* fs.makeTempDirectoryScoped({ prefix: "strider-firefox-restored-" })
+            const profile = path.join(root, "profile")
+            const killed = path.join(root, "killed")
+            yield* fs.makeDirectory(profile)
+            yield* fs.writeFileString(
+              path.join(profile, "prefs.js"),
+              // -1.0 is Firefox's default for the second, which it never saves
+              FirefoxLauncher.userJs({ "strider.overridden": "é \"one\"", "layout.css.devPixelsPerPx": "2.0" })
+            )
+            const open = Effect.fnUntraced(
+              function*(userDataDir: string, options: Partial<FirefoxLauncher.Options>) {
+                const { launched, transport } = yield* FirefoxLauncher.launch({
+                  executablePath: executable,
+                  userDataDir,
+                  ...options
+                })
+                const bidi = yield* BidiConnection.make(transport)
+                const on = Protocol.on(bidi.session)
+                yield* Session.new_({ capabilities: {} }).pipe(on)
+                return { on, quit: BidiBrowser.close().pipe(on, Effect.andThen(launched.handle.exitCode)) }
+              }
+            )
+            const check = Effect.fnUntraced(function*(directory: string) {
+              const saved = yield* fs.readFileString(path.join(directory, "prefs.js"))
+              assert.include(saved, `user_pref("strider.overridden", "é \\"one\\"");\n`)
+              assert.include(saved, `user_pref("layout.css.devPixelsPerPx", "2.0");\n`)
+              assert.include(saved, `user_pref("strider.session", 3);\n`)
+              for (
+                const name of [
+                  "strider.unset",
+                  "ui.primaryPointerCapabilities",
+                  "dom.testing.testutils.enabled",
+                  "network.proxy.allow_hijacking_localhost",
+                  "app.update.disabledForTesting"
+                ]
+              ) assert.notInclude(saved, name)
+              assert.isFalse(yield* fs.exists(path.join(directory, "user.js")))
+            })
+
+            yield* Effect.scoped(Effect.gen(function*() {
+              const { on, quit } = yield* open(profile, {
+                allowSystemAccess: true,
+                prefs: {
+                  "strider.overridden": "two",
+                  "strider.unset": true,
+                  "strider.session": 1,
+                  "layout.css.devPixelsPerPx": "-1.0"
+                }
+              })
+              const { contexts } = yield* BrowsingContext.getTree({ "moz:scope": "chrome", maxDepth: 0 }).pipe(on)
+              const changed = yield* Script.evaluate({
+                expression: `Services.prefs.setIntPref("strider.session", 3)`,
+                target: { context: contexts.find(({ url }) => url.startsWith("chrome://browser/"))!.context },
+                awaitPromise: false
+              }).pipe(on)
+              assert.strictEqual(changed.type, "success")
+              yield* Storage.setCookie({
+                cookie: {
+                  name: "kept",
+                  value: Redacted.make({ type: "string", value: "yes" }),
+                  domain: "example.com",
+                  expiry: Math.floor(Date.now() / 1000) + 86_400
+                }
+              }).pipe(on)
+              yield* quit
+              // The folder as it is when the program is killed once Firefox has quit, before the launch's scope closes
+              yield* fs.copy(profile, killed)
+            }))
+            yield* check(profile)
+
+            assert.include(yield* fs.readFileString(path.join(killed, "prefs.js")), `"strider.unset", true`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const { on, quit } = yield* open(killed, {})
+              const { cookies } = yield* Storage.getCookies({ filter: { name: "kept" } }).pipe(on)
+              assert.deepStrictEqual(cookies.map(({ value }) => Redacted.value(value)), [{
+                type: "string",
+                value: "yes"
+              }])
+              yield* quit
+            }))
+            yield* check(killed)
+          }).pipe(Effect.scoped),
+        timeout
+      )
+
+      it.effect(
+        "keeps Firefox's screenshot width refusal distinct from a missing command",
+        () =>
+          Effect.gen(function*() {
+            const { transport } = yield* FirefoxLauncher.launch({ executablePath: executable })
+            const bidi = yield* BidiConnection.make(transport)
+            const on = Protocol.on(bidi.session)
+            yield* Session.new_({ capabilities: {} }).pipe(on)
+            const { context } = yield* BrowsingContext.create({ type: "tab" }).pipe(on)
+            yield* BrowsingContext.navigate({
+              context,
+              url: "data:text/html,<!DOCTYPE html><body style='margin:0'><div style='width:70000px;height:1px'></div>",
+              wait: "complete"
+            }).pipe(on)
+            const error = yield* BrowsingContext.captureScreenshot({
+              context,
+              origin: "document",
+              clip: { type: "box", x: 0, y: 0, width: 70000, height: 1 }
+            }).pipe(on, Effect.flip)
+            assert.include(JSON.stringify(error.reason), "exceeds the maximum allowed screenshot width")
+            assert.notStrictEqual(Adapter.protocolError(error).reason._tag, "Unsupported", JSON.stringify(error.reason))
+          }),
+        timeout
+      )
+
+      it.effect("keeps a rejected screenshot encoding option as a protocol failure", () =>
+        Effect.gen(function*() {
+          const { transport } = yield* FirefoxLauncher.launch({ executablePath: executable })
+          const bidi = yield* BidiConnection.make(transport)
+          const on = Protocol.on(bidi.session)
+          yield* Session.new_({ capabilities: {} }).pipe(on)
+          const { context } = yield* BrowsingContext.create({ type: "tab" }).pipe(on)
+          // A malformed wire option is not evidence that the caller's capture area is too large.
+          const error = yield* BrowsingContext.captureScreenshot({
+            context,
+            origin: "viewport",
+            format: { type: "image/jpeg", quality: 2 }
+          }).pipe(on, Effect.flip)
+          assert.strictEqual(error.reason._tag, "Rejected")
+          assert.strictEqual(Adapter.protocolError(error).reason._tag, "Protocol", error.message)
+        }), timeout)
+
+      it.effect(
+        "creates a missing profile directory, nested and relative to the working directory",
+        () =>
+          Effect.gen(function*() {
+            const fs = yield* FileSystem.FileSystem
+            const parent = yield* fs.makeTempDirectoryScoped({ prefix: "strider-firefox-missing-" })
+            const profile = path.relative(process.cwd(), path.join(parent, "one", "two"))
+            const { transport } = yield* FirefoxLauncher.launch({ executablePath: executable, userDataDir: profile })
+            const bidi = yield* BidiConnection.make(transport)
+            yield* Session.new_({ capabilities: {} }).pipe(Protocol.on(bidi.session))
+            assert.isTrue(yield* fs.exists(path.join(parent, "one", "two", "user.js")))
+          }).pipe(Effect.scoped),
+        timeout
+      )
+
       it.effect("classifies Firefox's error replies with every row of BiDi's table", () =>
         Effect.gen(function*() {
           const { transport: launched } = yield* FirefoxLauncher.launch({ executablePath: executable })
@@ -366,10 +596,17 @@ describe("Firefox over WebDriver BiDi", () => {
           yield* call("session.new", { capabilities: {} })
           const tree = yield* call("browsingContext.getTree", {})
           const context = tree["result"].contexts[0].context
+          // A page taller than Firefox can capture whole
+          yield* call("browsingContext.navigate", {
+            context,
+            url: "data:text/html,<!DOCTYPE html><body style='margin:0'><div style='height:70000px'></div>",
+            wait: "complete"
+          })
           const cases: ReadonlyArray<readonly [string, object]> = [
             ["Nope.nothing", {}],
             ["browsingContext.reload", { context, ignoreCache: true }],
             ["browsingContext.navigate", { context, url: "nosuchscheme:x" }],
+            ["browsingContext.captureScreenshot", { context, origin: "document" }],
             ["browsingContext.navigate", { context }],
             ["browsingContext.navigate", { context: "nope", url: "about:blank" }],
             ["script.callFunction", {

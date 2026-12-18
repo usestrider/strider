@@ -22,6 +22,8 @@ import * as Kit from "../adapterKit.ts"
 import * as FirefoxLauncher from "../firefoxLauncher.ts"
 import * as Proxy from "../proxy.ts"
 import * as Urls from "../urls.ts"
+import * as WorldNames from "../worldNames.ts"
+import * as Capture from "./capture.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache, applyKind, recoverViewport } from "./declare.ts"
 import * as Preloads from "./preloads.ts"
@@ -86,18 +88,8 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         Windows.unpark(state, params.context)
         return
       }
-      if (windows.pages.has(params.context)) {
-        const blank = windows.pages.get(params.context)
-        windows.pages.delete(params.context)
-        windows.added.delete(params.context)
-        // Its window, kept by its blank tab, is idle; the browser keeps at most `Windows.maxIdle`
-        if (blank !== undefined && windows.blanks.has(blank)) {
-          const extra = Windows.idle(state, blank)
-          if (extra.length > 0) {
-            state.buffer.later(Effect.forEach(extra, (tab) => Windows.close(state, tab), { discard: true }))
-          }
-        }
-      }
+      // A recording of the page is stopped, which still finishes its file once the page is gone
+      if (navigable.parent === undefined) Capture.pageEnded(state, params.context)
       removeNavigable(
         state,
         navigable,
@@ -180,7 +172,7 @@ export const confirmFrameRemoval = (state: State, navigable: NavigableEntry) => 
     // A failure, such as a parent frame that is gone and whose end covers this one, keeps the frame
     yield* state.send(Script.evaluate({
       expression: "0",
-      target: { context: parent.bidi, sandbox: "__strider_utility__" },
+      target: { context: parent.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
       awaitPromise: false,
       resultOwnership: "none"
     }))
@@ -200,8 +192,8 @@ export const confirmFrameRemoval = (state: State, navigable: NavigableEntry) => 
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * A proxy as BiDi configures one, for a context or a session. Launched profiles let a proxy carry loopback, so it
- * stays direct here.
+ * A proxy as BiDi configures one, for a context or a session. Only the bypass list goes direct: a profile Strider
+ * launched lets the proxy carry loopback too, and an attached Firefox's own profile decides whether it does.
  */
 export const bidiProxy = (proxy: Adapter.ProxyOptions) =>
   proxy.scheme === "http"
@@ -209,14 +201,14 @@ export const bidiProxy = (proxy: Adapter.ProxyOptions) =>
       proxyType: "manual" as const,
       httpProxy: proxy.server,
       sslProxy: proxy.server,
-      noProxy: [...new Set([...Proxy.loopback, ...proxy.bypass])]
+      noProxy: [...proxy.bypass]
     }
     : {
       // Firefox's SOCKS4 sends names for the proxy to resolve (SOCKS4a)
       proxyType: "manual" as const,
       socksProxy: proxy.server,
       socksVersion: proxy.scheme === "socks4" ? 4 : 5,
-      noProxy: [...new Set([...Proxy.loopback, ...proxy.bypass])]
+      noProxy: [...proxy.bypass]
     }
 
 /** A proxy a launch can't give Firefox, as a context created with it can't have it either. */
@@ -407,8 +399,9 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
       )
     }
     yield* Kit.protocol(state.send(BrowserBidi.removeUserContext({ userContext: context.bidi })))
-    // The command closes the context's navigables before it answers, and their `contextDestroyed` events come
-    // before the reply on the one connection: once they are folded, its pages have ended, so the context ends now
+    // Firefox answers once the context's tabs are gone, but a page that takes its window with it reports its
+    // `contextDestroyed` only after the reply, once the window has closed. The events observed so far are folded,
+    // and the context's pages still open in the model are ended below
     yield* state.root().drainObserved
     context.proxyAttempts?.clear()
     context.proxy = undefined
@@ -423,6 +416,8 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
       // A successful removal confirms every page ended, even if no separate destruction event was observed.
       for (const page of Array.from(state.navigables.values())) {
         if (page.context === context && page.parent === undefined) {
+          // Its recordings are stopped too, which Firefox still finishes after the page is gone
+          Capture.pageEnded(state, page.bidi)
           removeNavigable(
             state,
             page,
@@ -534,6 +529,23 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
   return navigable.id
 })
 
+/**
+ * Whether closing `page` would leave the browser without a tab, counting every top-level context in every window and
+ * user context, the ones Strider never adopted included, but those whose close is under way. A closing page that has
+ * yet to add its window's blank tab counts, since that tab takes its place.
+ */
+const lastTab = (state: State, page: BrowsingContext.BrowsingContext) =>
+  state.send(BrowsingContext.getTree({ maxDepth: 0 })).pipe(
+    Effect.map(({ contexts }) =>
+      contexts.every((info) => {
+        if (info.context === page) return true
+        if (Windows.owes(state, info.context)) return false
+        const other = state.navigables.get(info.context)
+        return other !== undefined && (other.closing !== undefined || other.closeRequested !== undefined)
+      })
+    )
+  )
+
 export const closePage = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ClosePage) {
     const navigable = yield* navigableById(state, id)
@@ -542,36 +554,45 @@ export const closePage = Effect.fnUntraced(
     if (closing !== undefined) navigable.closing = closing
     else navigable.closeRequested = reason
     const windows = Windows.of(state)
+    const addBlank = (last: boolean) =>
+      openBlank(state, navigable.bidi).pipe(
+        Effect.tap((created) =>
+          Effect.sync(() => {
+            windows.pages.set(navigable.bidi, created.context)
+            windows.added.add(navigable.bidi)
+            if (last) windows.last.add(navigable.bidi)
+          })
+        )
+      )
     // A page alone in a window Strider opened leaves the window idle for the next page, kept by a blank tab, unless
-    // Strider is disconnecting
-    const keep = !windows.ending && windows.pages.has(navigable.bidi) && windows.pages.get(navigable.bidi) === undefined
-    // The reply may wait on a beforeunload prompt, which the context's end reports
-    state.buffer.start(
-      (keep
-        ? openBlank(state, navigable.bidi).pipe(
-          Effect.tap((created) =>
-            Effect.sync(() => {
-              windows.pages.set(navigable.bidi, created.context)
-              windows.added.add(navigable.bidi)
-            })
-          ),
-          Effect.ignore
-        )
-        : Effect.void).pipe(
-          Effect.andThen(
-            state.send(BrowsingContext.close({ context: navigable.bidi, promptUnload: options.runBeforeUnload }))
-          ),
-          Effect.onError((cause) =>
-            Effect.gen(function*() {
-              if (closing === undefined) navigable.closeRequested = undefined
-              if (navigable.closing !== closing) return
-              navigable.closing = undefined
-              if (Option.exists(Cause.findErrorOption(cause), Cleanup.sessionEnded)) return
-              if (!navigable.removed) yield* recoverViewport(state, { _tag: "Page", page: navigable.id })
-            })
-          )
-        )
-    )
+    // Strider is disconnecting. Any other page, as a launched browser's first tab or an attached browser's, gets a
+    // blank tab too when it is the browser's last tab: Firefox answers the close of its last tab with success and
+    // keeps the tab, so its end would never come (the case is unspecified, w3c/webdriver-bidi#187). Its window is
+    // then idle, like one Strider opened. One close at a time decides, counts and adds its blank tab, on either path,
+    // so a page and a popup in its window closing together add one between them: a count after the page's blank tab
+    // sees it, and a count before it knows the page will add one (`lastTab`). The closes themselves aren't
+    // serialized. A count or a blank tab that fails fails the close, which isn't sent
+    const before = Effect.suspend(() => {
+      if (windows.ending) return Effect.void
+      if (Windows.owes(state, navigable.bidi)) return addBlank(false)
+      if (windows.pages.has(navigable.bidi)) return Effect.void
+      return lastTab(state, navigable.bidi).pipe(Effect.flatMap((last) => last ? addBlank(true) : Effect.void))
+    }).pipe(windows.lock.withPermits(1))
+    const undo = Effect.fnUntraced(function*(cause: Cause.Cause<unknown>) {
+      if (closing === undefined) navigable.closeRequested = undefined
+      if (navigable.closing !== closing) return
+      navigable.closing = undefined
+      if (Option.exists(Cause.findErrorOption(cause), Cleanup.sessionEnded)) return
+      if (!navigable.removed) yield* recoverViewport(state, { _tag: "Page", page: navigable.id })
+    })
+    yield* Kit.protocol(before.pipe(Effect.onError((cause) => Effect.ignore(undo(cause)))))
+    const close = state.send(
+      BrowsingContext.close({ context: navigable.bidi, promptUnload: options.runBeforeUnload })
+    ).pipe(Effect.onError((cause) => undo(cause)))
+    // With a beforeunload prompt, the reply waits on the prompt's decision, so the close is started apart and the
+    // context's end reports it; a forced close has no prompt to wait on, and returns once Firefox answers it
+    if (options.runBeforeUnload) return state.buffer.start(close)
+    yield* Kit.protocol(close)
   }
 )
 
