@@ -57,6 +57,7 @@ import {
   thenableRejectionStack
 } from "./capabilities.ts"
 import { consoleCalls } from "./consoleCalls.ts"
+import { frameVisibility } from "./frameVisibility.ts"
 import { garbage } from "./garbage.ts"
 import { overlays } from "./overlays.ts"
 import { pageConstructors } from "./pageConstructors.ts"
@@ -260,6 +261,7 @@ export const contents = (
       overlays(it)
       pageConstructors(it)
       animations(it)
+      frameVisibility(it)
       garbage(name, it)
 
       it.effect("preserves viewport assertions while a locator handler is registered", () =>
