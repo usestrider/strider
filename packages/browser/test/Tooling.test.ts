@@ -102,7 +102,9 @@ describe("LaunchProfile", () => {
     assert.isAtLeast(index, 0)
     assert.deepStrictEqual(args.slice(index, index + caller.length), [...caller])
     assert.strictEqual(args.filter((arg) => arg === "--enable-features=CDPScreenshotNewSurface").length, 1)
-    assert.isBelow(args.indexOf(presetDisable!), index)
+    const presetIndex = args.indexOf(presetDisable!)
+    assert.isAtLeast(presetIndex, 0)
+    assert.isBelow(presetIndex, index)
   })
 
   it("launches with a profile value's own arguments, in place of its name's", () => {

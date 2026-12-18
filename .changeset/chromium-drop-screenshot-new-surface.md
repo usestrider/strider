@@ -1,5 +1,6 @@
 ---
 "@usestrider/browser": minor
+"@usestrider/cli": minor
 ---
 
 Chromium's default `LaunchProfile.automation` and `LaunchProfile.concurrent` profiles no longer enable
