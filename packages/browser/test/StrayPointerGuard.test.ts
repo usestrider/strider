@@ -296,6 +296,30 @@ describe("multi-document pointer guard", () => {
       })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
     }))
 
+  it.effect("keeps Chromium's accepted verdict when the target document cannot confirm it on removal", () =>
+    Effect.gen(function*() {
+      const frame = Target.NavigableId.make("tap-frame")
+      const doc = Target.DocumentId.make("tap-document")
+      const h = yield* makeHarness({
+        guardVerdicts: "__striderGuardVerdict",
+        contentFrame: () => Effect.succeedSome(frame),
+        onInput: (): Effect.Effect<void> =>
+          h.emit({ _tag: "GuardDecided", token: h.strayArms.at(-1)!.guardId, blocked: null }),
+        onEngine: (_document, request) =>
+          request.op === "disarm" ? { _tag: "Guarded", blocked: null, decided: false } : undefined,
+        onEvaluate: (_document, _realm, call): Effect.Effect<Adapter.RemoteResult> | undefined =>
+          call.functionDeclaration === Runtime.strayPointerGuardDisarm && h.inputDispatches === 1
+            ? Effect.succeed({ _tag: "Value", value: { type: "string", value: "body (in another document)" } })
+            : undefined
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* h.commitFrame(page.id, frame, doc, "https://example.com/child")
+        yield* page.frame(page.locator("iframe")).locator("#go").tap()
+        assert.strictEqual(h.inputDispatches, 1, "the accepted gesture must not be replayed")
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
+
   it.effect("retries when target guard was undecided and a stray document reported a block", () =>
     Effect.gen(function*() {
       const targetFrame = Target.NavigableId.make("frame-target")
