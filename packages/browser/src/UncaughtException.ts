@@ -71,7 +71,12 @@ import type * as UserContext from "./UserContext.ts"
  *   where the inherited `name` is empty, isn't a string, or is the `Error` a subclass gets: an uncaught
  *   `class ValidationError extends Error {}` reads as `ValidationError` there, and as `Error` on Firefox and stock
  *   WebKit. An inherited `name` containing `": "` is cut there when the error has no own `message`, or when it also
- *   contains the start of a long message (over 100 characters).
+ *   contains the start of a long message (over 100 characters). When an error has no own `message` in its preview
+ *   (such as an inherited prototype message or preview overflow) and replaces `stack` with an unmatched shortened
+ *   stack (over 100 characters), trailing message lines formatted like V8 stack frames (`    at …:line:col`) cannot
+ *   be told apart on the wire from duplicated recursive frames and are cut at the first frame line — and similarly
+ *   when a long own `message` (over 100 characters) ends with the same 49 characters as a duplicated frame line on an
+ *   unmatched copied stack.
  *
  * **Example** (Where a page's script failed to parse)
  *

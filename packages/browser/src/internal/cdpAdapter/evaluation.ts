@@ -685,9 +685,9 @@ const allV8Frames = (tail: string): boolean =>
  * `description.length`, where `description.length` means no frames were appended). Uses `stackHint`, `callFrames`,
  * and `canRepeatTail` so repeated recursive frames are not absorbed into `message`, while genuine V8 repeated-tail
  * messages split at the boundary between the message and its echoed tail: when `realFramesStart` cannot locate the
- * real frames, a repeated tail of V8 location-frame lines is still preserved if `ownStack`'s header confirmed the
- * message (`Prefix` or `Unknown` with `headerPrefix`), and rejected by `allV8Frames` only when both `ownStack` and
- * `callFrames` are absent or unmatched.
+ * real frames and `ownStack`'s preview cannot disambiguate the boundary (`Exact` or a `Prefix` reaching into the next
+ * frame), a repeated tail of V8 location-frame lines is byte-for-byte indistinguishable on the wire from a copied
+ * recursive stack, so `!allV8Frames(tail)` resolves the tie by treating those lines as stack frames (`firstFrame`).
  */
 const stackStart = (
   description: string,
@@ -725,7 +725,6 @@ const stackStart = (
     if (matchesHint(realStart)) return realStart
   }
   if (repeatable) {
-    const headerMatched = hint._tag === "Prefix" || hint.headerPrefix !== undefined
     // V8 builds an Error's description as `name: message` plus `stack` from its first `\n    at `; when `message`
     // itself contains `\n    at `, the tail from that line repeats verbatim right after the message.
     for (
@@ -736,7 +735,7 @@ const stackStart = (
       const tail = description.slice(firstFrame, end)
       const after = end + tail.length
       if (
-        (headerMatched || !allV8Frames(tail)) &&
+        !allV8Frames(tail) &&
         description.startsWith(tail, end) &&
         (after === description.length || description.startsWith(frameLine, after)) &&
         !description.startsWith(tail, after)
@@ -756,7 +755,10 @@ const stackStart = (
  * Where an Error's message is in its description, after `name: `, from the preview's message, whole or shortened: it
  * ends where the frames start, or at the end, so a message line that looks like a frame stays in it. Combines
  * `stackHint`, `callFrames`, `canRepeatTail`, and `allV8Frames` so duplicated top frames are not absorbed into a
- * shortened message while genuine repeated-tail messages keep their full text.
+ * shortened message while genuine repeated-tail messages keep their full text: when `realFramesStart` and
+ * `ownStack`'s preview cannot disambiguate a shortened message whose 49-character suffix matches both `firstFrame`
+ * and a repeated V8 location-frame line, `!allV8Frames(tail)` resolves the wire-ambiguous tie by treating those
+ * repeated frame lines as stack frames rather than message text.
  */
 const messageAt = (
   description: string,
