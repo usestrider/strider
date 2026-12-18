@@ -679,6 +679,22 @@ describe("Chromium adapter, CDP only", () => {
                 true
               ],
               [
+                `class E extends Error {}
+                 E.prototype.message = "boom";
+                 function capture() {
+                   const tmp = new Error("boom");
+                   Error.captureStackTrace(tmp, capture);
+                   return tmp.stack;
+                 }
+                 function rec(n) { return (n ? rec : capture)(n - 1) }
+                 const e = new E();
+                 e.stack = rec(1);
+                 throw e`,
+                "E",
+                "boom",
+                true
+              ],
+              [
                 `const location = ${
                   JSON.stringify(stackLocation)
                 }; const e = new Error("failed to load " + location); e.stack = "Error\\n    at " + location; throw e`,
