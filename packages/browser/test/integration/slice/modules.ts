@@ -1756,6 +1756,71 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
       )
 
       it.effect(
+        "refuses an unknown waitUntil before contacting the browser",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const page = yield* SharedContext.newPage
+            const invalidWaitUntil = "networkidle2" as unknown as PageNavigation.LoadState
+            const target = `${served.origin}/fixture?html=invalid-wait-until`
+
+            const gotoReason = refusal(yield* Effect.exit(page.goto(target, { waitUntil: invalidWaitUntil })))
+            assert.deepInclude(gotoReason, { _tag: "InvalidInput", input: "waitUntil" })
+            assert.include(gotoReason.message, "waitUntil")
+            assert.isFalse(served.served.some((each) => each.path === "/fixture?html=invalid-wait-until"))
+
+            yield* page.goto(fixtureUrl(served.origin, "<iframe src=\"/child\"></iframe>"), { waitUntil: "load" })
+
+            const reloadReason = refusal(yield* Effect.exit(page.reload({ waitUntil: invalidWaitUntil })))
+            assert.deepInclude(reloadReason, { _tag: "InvalidInput", input: "waitUntil" })
+            assert.include(reloadReason.message, "waitUntil")
+
+            const backReason = refusal(yield* Effect.exit(page.back({ waitUntil: invalidWaitUntil })))
+            assert.deepInclude(backReason, { _tag: "InvalidInput", input: "waitUntil" })
+            assert.include(backReason.message, "waitUntil")
+
+            const forwardReason = refusal(yield* Effect.exit(page.forward({ waitUntil: invalidWaitUntil })))
+            assert.deepInclude(forwardReason, { _tag: "InvalidInput", input: "waitUntil" })
+            assert.include(forwardReason.message, "waitUntil")
+
+            const setContentReason = refusal(
+              yield* Effect.exit(page.setContent("<p>never</p>", { waitUntil: invalidWaitUntil }))
+            )
+            assert.deepInclude(setContentReason, { _tag: "InvalidInput", input: "waitUntil" })
+            assert.include(setContentReason.message, "waitUntil")
+
+            const nextExit = yield* Effect.exit(PageNavigation.next(page, { waitUntil: invalidWaitUntil }))
+            assert(Exit.isFailure(nextExit), `expected SubscriptionError(filter.waitUntil), got ${String(nextExit)}`)
+            const nextError = Cause.squash(nextExit.cause)
+            assert(Subscription.isSubscriptionError(nextError), String(nextError))
+            assert.deepInclude(nextError.reason, { _tag: "InvalidInput", input: "filter.waitUntil" })
+            assert.include(nextError.message, "waitUntil")
+
+            const urlExit = yield* Expect.toHaveURL(page, /invalid-wait-until/, { waitUntil: invalidWaitUntil }).pipe(
+              Deadline.within("100 millis"),
+              Effect.exit
+            )
+            assert(Exit.isFailure(urlExit) && Exit.hasDies(urlExit), `expected die, got ${String(urlExit)}`)
+            const urlDefect = Cause.squash(urlExit.cause)
+            assert.instanceOf(urlDefect, Error)
+            assert.include(urlDefect.message, "waitUntil")
+
+            const child = (yield* page.frames).children[0]!
+            assert.isDefined(child)
+            const frame = yield* page.frameById(child.id)
+            const childTarget = `${served.origin}/fixture?html=child-invalid-wait-until`
+            const childExit = yield* Effect.exit(frame.goto(childTarget, { waitUntil: invalidWaitUntil }))
+            assert(Exit.isFailure(childExit), `expected FrameError(waitUntil), got ${String(childExit)}`)
+            const childError = Cause.squash(childExit.cause)
+            assert(Frame.isFrameError(childError), String(childError))
+            assert.deepInclude(childError.reason, { _tag: "InvalidInput", input: "waitUntil" })
+            assert.include(childError.message, "waitUntil")
+            assert.isFalse(served.served.some((each) => each.path === "/fixture?html=child-invalid-wait-until"))
+          })),
+        timeout
+      )
+
+      it.effect(
         "refuses either referrer option while inherited extra headers set Referer",
         () =>
           Effect.scoped(Effect.gen(function*() {
