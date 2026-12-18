@@ -40,6 +40,7 @@
  *   trace viewer reads, and ours.
  */
 import * as ByteSize from "effect/ByteSize"
+import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Encoding from "effect/encoding/Base64"
@@ -57,6 +58,7 @@ import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import type * as NetworkConnection from "../NetworkConnection.ts"
 import * as NetworkRequest from "../NetworkRequest.ts"
 import * as NetworkResponse from "../NetworkResponse.ts"
+import type * as PageNavigation from "../PageNavigation.ts"
 import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
@@ -68,15 +70,23 @@ import * as HeaderFields from "./headerFields.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Recordings from "./recordings.ts"
-import type * as Runtime from "./runtime.ts"
+import * as Runtime from "./runtime.ts"
 import * as SentHeaders from "./sentHeaders.ts"
 import * as Version from "./version.ts"
 import * as WebSocketObservations from "./webSocketObservations.ts"
+
+/** The page's active top-level document at the time a request was published. */
+export interface RecordedDocument {
+  readonly id: Target.DocumentId
+  readonly url: string
+}
 
 /** One hop, as recorded: its request, the model's hop, and what the recording read as it ended. */
 export interface Recorded {
   readonly request: NetworkRequest.NetworkRequest
   readonly hop: Option.Option<Model.HopEntry>
+  /** The page's active top-level document when the request was published, when known. */
+  readonly document?: Option.Option<RecordedDocument> | undefined
   end: Option.Option<Model.HopEnd>
   body: Option.Option<Uint8Array>
   /** The body the hop's request sent (Q164): `None` until it is read, and `Some(None)` where it sent none. */
@@ -93,8 +103,20 @@ export interface Recorded {
 export interface Load {
   readonly navigable: Target.NavigableId
   readonly document: Target.DocumentId
+  /** The document's URL as committed, updated when it first reaches `Loaded`. */
+  url: string
+  /** The navigation that committed this document, when recorded live. */
+  readonly navigation?: PageNavigation.Id | undefined
+  /** The response hop that committed this document, where the browser reported one. */
+  readonly response?: Option.Option<NetworkRequest.HopId> | undefined
   /** When the recording saw it commit. */
   readonly at: MonotonicInstant.MonotonicInstant
+  /** When the document first reached `DomContentLoaded`. */
+  domContentLoadedAt?: MonotonicInstant.MonotonicInstant | undefined
+  /** When the document first reached `Loaded`. */
+  loadedAt?: MonotonicInstant.MonotonicInstant | undefined
+  /** The document's `<title>` as read on load, or `None` when not read or unavailable. */
+  title?: Option.Option<string> | undefined
 }
 
 /** What a recording asks for. */
@@ -102,6 +124,8 @@ export interface Settings {
   readonly content: "embed" | "attach" | "omit"
   /** Whether requests' bodies are read, which only an export that can include them needs. */
   readonly requestBodies: boolean
+  /** Whether each top-level document's title is read once it finishes loading. */
+  readonly readTitles: boolean
   /** Requests whose response bodies aren't read, by resource type, such as a trace's scripts. */
   readonly skipResponses?: ReadonlyArray<NetworkRequest.ResourceType> | undefined
   readonly matches: (url: string) => boolean
@@ -163,14 +187,21 @@ const hasBody = (status: number) =>
   !(status >= 300 && status < 400) && status !== 204 && status !== 205 && status !== 101
 
 /**
- * The page a recorded hop's entry belongs to: its frame where the browser names one, else the page the model folded
- * the hop under, as a Chromium or WebKit WebSocket handshake's, whose frame is unknown.
+ * The top-level page a recorded hop belongs to: the page the model folded the hop under (always the top-level page,
+ * even for iframe, dedicated-worker, and page-bound WebSocket requests), falling back to the request's frame when
+ * the hop is absent (as in unit tests without a model).
  */
-const pageOf = (recorded: Recorded): Option.Option<Target.NavigableId> =>
+const navigableOf = (recorded: Recorded): Option.Option<Target.NavigableId> =>
   Option.orElse(
-    NetworkRequest.frame(recorded.request),
-    () => Option.map(Option.flatMap(recorded.hop, (hop) => hop.page), (page) => page.id)
+    Option.map(Option.flatMap(recorded.hop, (hop) => hop.page), (page) => page.id),
+    () => NetworkRequest.frame(recorded.request)
   )
+
+/** The request id prefix of a hop id (`Q12.1` -> `Q12`), shared by every hop in a redirect chain. */
+const requestPrefix = (hop: NetworkRequest.HopId): string => {
+  const dot = hop.lastIndexOf(".")
+  return dot < 0 ? hop : hop.slice(0, dot)
+}
 
 /** A WebSocket's URL with the scheme its handshake request would have, so either form compares equal. */
 const socketUrl = (url: string): string => url.replace(/^ws(s?):/, "http$1:")
@@ -186,7 +217,20 @@ export const start = (
     const own = yield* Scope.fork(scope)
     const entries: Array<Recorded> = []
     const loads: Array<Load> = []
+    const loadsByDocument = new Map<Target.DocumentId, Load>()
     const count = yield* SubscriptionRef.make(0)
+    const titleReads = new Set<Deferred.Deferred<void>>()
+    let closed = false
+    // Runs after `hops` shuts down so `exportHar` after `remove` never hangs waiting on interrupted fibers.
+    yield* Scope.addFinalizer(
+      own,
+      Effect.sync(() => {
+        closed = true
+        for (const done of titleReads) Deferred.doneUnsafe(done, Exit.void)
+        titleReads.clear()
+        for (const recorded of entries) Deferred.doneUnsafe(recorded.done, Exit.void)
+      })
+    )
     const hops = yield* FiberSet.make<void>().pipe(Scope.provide(own))
     let stopped = false
     // Bodies are read as each hop ends, while the browser still has them
@@ -212,6 +256,44 @@ export const start = (
         recorded.body = yield* runtime.model.adapter.responseBody(recorded.request.hop).pipe(
           Effect.option
         )
+      }
+    })
+    interface QueuedTitle {
+      readonly load: Load
+      readonly done: Deferred.Deferred<void>
+    }
+    const pendingTitles = yield* Queue.unbounded<QueuedTitle>()
+    const readTitle = ({ done, load }: QueuedTitle) =>
+      Effect.gen(function*() {
+        const page = runtime.model.page(load.navigable)
+        if (Option.isNone(page)) return
+        const title = yield* Runtime.readTitle(runtime, page.value, load.document, Operation.idNow()).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.failCause(cause)
+              : Effect.succeed(Option.none<string>())
+          )
+        )
+        if (Option.isSome(title)) load.title = title
+      }).pipe(
+        Operation.detached,
+        Effect.ensuring(
+          Effect.sync(() => {
+            Deferred.doneUnsafe(done, Exit.void)
+            titleReads.delete(done)
+          })
+        )
+      )
+    const beginTitle = Effect.fnUntraced(function*(queued: QueuedTitle) {
+      if (closed) {
+        Deferred.doneUnsafe(queued.done, Exit.void)
+        titleReads.delete(queued.done)
+        return
+      }
+      const fiber = yield* FiberSet.run(hops, readTitle(queued))
+      if (closed || fiber.pollUnsafe() !== undefined) {
+        Deferred.doneUnsafe(queued.done, Exit.void)
+        titleReads.delete(queued.done)
       }
     })
     // The entries recorded but not yet followed, and how many have been
@@ -292,9 +374,16 @@ export const start = (
     // export is still on its way to them. Only following a hop takes an effect, which a fiber starts after.
     yield* Events.observe(target.events.request, (entry) => settings.matches(entry.value.url), (entry) => {
       if (stopped) return
+      const hop = runtime.model.hop(entry.value.hop)
+      const page = Option.flatMap(hop, (each) => each.page)
+      const status = Option.isSome(page) ? page.value.state?.getUnsafe().status : undefined
+      const document = status !== undefined && status._tag === "Open"
+        ? Option.some<RecordedDocument>({ id: status.document.id, url: status.url })
+        : Option.none<RecordedDocument>()
       const recorded: Recorded = {
         request: entry.value,
-        hop: runtime.model.hop(entry.value.hop),
+        hop,
+        document,
         end: Option.none(),
         body: Option.none(),
         requestBody: Option.none(),
@@ -315,12 +404,50 @@ export const start = (
       (entry) => entry.value.frame === entry.value.page && entry.value.outcome._tag === "Committed",
       (entry) => {
         if (stopped || entry.value.outcome._tag !== "Committed") return
-        loads.push({ navigable: entry.value.page, document: entry.value.outcome.document, at: entry.at })
+        const load: Load = {
+          navigable: entry.value.page,
+          document: entry.value.outcome.document,
+          url: entry.value.url,
+          navigation: entry.value.navigation,
+          response: entry.value.outcome.response,
+          at: entry.at,
+          title: Option.none()
+        }
+        loads.push(load)
+        loadsByDocument.set(load.document, load)
+      }
+    ).pipe(Scope.provide(own))
+    yield* Events.observe(
+      target.events.lifecycle,
+      (entry) =>
+        entry.value.frame === entry.value.page &&
+        (entry.value._tag === "DomContentLoaded" || entry.value._tag === "Loaded"),
+      (entry) => {
+        if (stopped) return
+        const event = entry.value
+        if (event._tag !== "DomContentLoaded" && event._tag !== "Loaded") return
+        const load = loadsByDocument.get(event.document)
+        if (load === undefined) return
+        if (event._tag === "DomContentLoaded") {
+          if (load.domContentLoadedAt === undefined) load.domContentLoadedAt = entry.at
+          return
+        }
+        if (load.loadedAt !== undefined) return
+        load.loadedAt = entry.at
+        load.url = event.url
+        if (settings.readTitles) {
+          const done = Deferred.makeUnsafe<void>()
+          titleReads.add(done)
+          Queue.offerUnsafe(pendingTitles, { load, done })
+        }
       }
     ).pipe(Scope.provide(own))
     // A hop taken off the queue is followed and counted whole, so stopping finds it either queued or followed
     yield* Effect.forever(
       Effect.uninterruptibleMask((restore) => Effect.flatMap(restore(Queue.take(unfollowed)), begin))
+    ).pipe(Operation.detached, Effect.forkIn(own))
+    yield* Effect.forever(
+      Effect.uninterruptibleMask((restore) => Effect.flatMap(restore(Queue.take(pendingTitles)), beginTitle))
     ).pipe(Operation.detached, Effect.forkIn(own))
     if (settings.webSocketFrames !== undefined) {
       // The frames subscriptions are made as connections are published, so they end with the recording
@@ -371,19 +498,35 @@ export const start = (
     // Every hop recorded has been taken off the queue to be followed, or is taken here
     const followAll = Effect.flatMap(Queue.clear(unfollowed), (rest) => Effect.forEach(rest, begin, { discard: true }))
       .pipe(Effect.uninterruptible)
+    const readAllTitles = Effect.flatMap(
+      Queue.clear(pendingTitles),
+      (rest) => Effect.forEach(rest, beginTitle, { discard: true })
+    ).pipe(Effect.uninterruptible)
+    const drainPending = Effect.suspend(() => (stopped ? Effect.void : Effect.andThen(followAll, readAllTitles)))
     const settle = Effect.gen(function*() {
       const { at } = yield* Operation.budget
-      const all = [...entries]
-      yield* Effect.forEach(all, (recorded) => Deferred.await(recorded.done), { discard: true }).pipe(
+      yield* drainPending
+      const waiting = [
+        ...entries.map((recorded) => recorded.done),
+        ...titleReads
+      ]
+      yield* Effect.forEach(waiting, Deferred.await, { discard: true }).pipe(
         BrowserClock.until(at),
         Effect.asVoid
       )
     })
-    // A hop that ended has its body read at once; an export waits for that, never for a hop in flight
+    // A hop that ended has its body read at once; an export waits for that and any queued title reads,
+    // never for a hop in flight
     const flush = Effect.gen(function*() {
       const { at } = yield* Operation.budget
-      const ended = entries.filter((recorded) => Option.exists(recorded.hop, (hop) => Deferred.isDoneUnsafe(hop.end)))
-      yield* Effect.forEach(ended, (recorded) => Deferred.await(recorded.done), { discard: true }).pipe(
+      yield* drainPending
+      const waiting = [
+        ...entries
+          .filter((recorded) => Option.exists(recorded.hop, (hop) => Deferred.isDoneUnsafe(hop.end)))
+          .map((recorded) => recorded.done),
+        ...titleReads
+      ]
+      yield* Effect.forEach(waiting, Deferred.await, { discard: true }).pipe(
         BrowserClock.until(at),
         Effect.asVoid
       )
@@ -394,7 +537,10 @@ export const start = (
       own,
       Effect.suspend(() => {
         stopped = true
-        return Effect.andThen(followAll, settings.inFlightAtStop === "wait" ? settle : Effect.void)
+        return Effect.andThen(
+          followAll,
+          settings.inFlightAtStop === "wait" ? Effect.andThen(readAllTitles, settle) : Effect.void
+        )
       })
     )
     return {
@@ -413,6 +559,8 @@ export interface Writing {
   readonly bodies: { readonly _tag: "Embed" } | { readonly _tag: "File"; readonly prefix: string } | {
     readonly _tag: "Omit"
   }
+  /** What `pageref` names: the top-level document (default, for HARs), or the top-level page (for traces). */
+  readonly pageRef?: "document" | "page" | undefined
 }
 
 const redacted = "REDACTED"
@@ -613,7 +761,8 @@ const securityDetailsOf = (details: NetworkResponse.SecurityDetails): typeof Har
 export const entryOf = (
   recorded: Recorded,
   clock: Recordings.Clock,
-  writing: Writing
+  writing: Writing,
+  pageRef?: Option.Option<string>
 ): {
   readonly entry: HarLog.Entry
   readonly files: ReadonlyArray<{ path: string; content: Uint8Array }>
@@ -737,8 +886,18 @@ export const entryOf = (
       content: new TextEncoder().encode(messages.map((message) => `${JSON.stringify(message)}\n`).join(""))
     })
   }
+  const resolvedPageRef = pageRef !== undefined
+    ? pageRef
+    : (writing.pageRef ?? "document") === "page"
+    ? navigableOf(recorded)
+    : minimal
+    ? Option.none<string>()
+    : Option.orElse(
+      Option.map(recorded.document ?? Option.none(), (doc) => doc.id),
+      () => navigableOf(recorded)
+    )
   const entry: HarLog.Entry = {
-    ...Option.match(pageOf(recorded), { onNone: () => ({}), onSome: (page) => ({ pageref: page }) }),
+    ...Option.match(resolvedPageRef, { onNone: () => ({}), onSome: (page) => ({ pageref: page }) }),
     startedDateTime: new Date(request.wallTime).toISOString(),
     time,
     request: {
@@ -809,8 +968,11 @@ export const entryOf = (
 }
 
 /**
- * A HAR 1.2 log of entries, and the body files they name, its creator Strider at the package's version. It has a
- * page for each navigable a load or an entry names, starting at the first of either.
+ * A HAR 1.2 log of entries, and the body files they name, its creator Strider at the package's version. With
+ * `pageRef: "document"` (the default) and `detail: "full"`, it writes one page per recorded top-level document load
+ * (and fallback pages for entries belonging to a pre-existing document or top-level navigable), titled with the
+ * document's `<title>` or redacted URL and timed from its earliest event. With `detail: "minimal"`, `pages` is empty
+ * and entries omit `pageref`. With `pageRef: "page"` (traces), `pageref` names the top-level navigable.
  */
 export const logOf = (
   entries: ReadonlyArray<Recorded>,
@@ -819,43 +981,212 @@ export const logOf = (
   writing: Writing,
   browser: { readonly name: string; readonly version: string }
 ): { readonly log: HarLog.Log; readonly files: ReadonlyArray<{ path: string; content: Uint8Array }> } => {
+  const mode = writing.pageRef ?? "document"
+  const minimal = writing.detail === "minimal"
   const files: Array<{ path: string; content: Uint8Array }> = []
+
+  if (mode === "document" && minimal) {
+    const written = entries.map((recorded) => {
+      const { entry, files: named } = entryOf(recorded, clock, writing, Option.none())
+      files.push(...named)
+      return entry
+    })
+    return {
+      log: {
+        log: {
+          version: "1.2",
+          creator: { name: "Strider", version: Version.version },
+          browser,
+          pages: [],
+          entries: written
+        }
+      },
+      files
+    }
+  }
+
+  if (mode === "page") {
+    const started = new Map<
+      Target.NavigableId,
+      { readonly at: MonotonicInstant.MonotonicInstant; readonly wallTime: number | undefined }
+    >()
+    const see = (id: Target.NavigableId, at: MonotonicInstant.MonotonicInstant, wallTime?: number) => {
+      const first = started.get(id)
+      if (
+        first === undefined || at < first.at ||
+        (at === first.at && first.wallTime === undefined && wallTime !== undefined)
+      ) started.set(id, { at, wallTime })
+    }
+    for (const load of loads) see(load.navigable, load.at)
+    const written = entries.map((recorded) => {
+      const page = navigableOf(recorded)
+      if (Option.isSome(page)) see(page.value, recorded.request.at, recorded.request.wallTime)
+      const { entry, files: named } = entryOf(recorded, clock, writing, minimal ? Option.none() : page)
+      files.push(...named)
+      return entry
+    })
+    const pages = [...started].sort(([, a], [, b]) => a.at - b.at)
+    return {
+      log: {
+        log: {
+          version: "1.2",
+          creator: { name: "Strider", version: Version.version },
+          browser,
+          pages: minimal ? [] : pages.map(([id, { at, wallTime }]) => ({
+            startedDateTime: wallTime !== undefined ? new Date(wallTime).toISOString() : Recordings.wallTime(clock, at),
+            id,
+            title: id,
+            pageTimings: {}
+          })),
+          entries: written
+        }
+      },
+      files
+    }
+  }
+
+  interface PageRecord {
+    readonly id: string
+    readonly title: string
+    at: MonotonicInstant.MonotonicInstant
+    wallTime: number | undefined
+    readonly domContentLoadedAt?: MonotonicInstant.MonotonicInstant | undefined
+    readonly loadedAt?: MonotonicInstant.MonotonicInstant | undefined
+  }
+  const titleOfLoad = (load: Load): string =>
+    Option.getOrElse(load.title ?? Option.none(), () => urlOf(load.url, writing))
+  const loadsByDocument = new Map<Target.DocumentId, Load>()
+  const loadByNavigation = new Map<string, Load>()
+  const loadByResponse = new Map<string, Load>()
+  const loadsByNavigable = new Map<Target.NavigableId, Array<Load>>()
+  const pageEntries = new Map<string, PageRecord>()
+
+  for (const load of loads) {
+    loadsByDocument.set(load.document, load)
+    if (load.navigation !== undefined) {
+      loadByNavigation.set(`${load.navigable}\0${load.navigation}`, load)
+    }
+    if (load.response !== undefined && Option.isSome(load.response)) {
+      loadByResponse.set(`${load.navigable}\0${requestPrefix(load.response.value)}`, load)
+    }
+    const list = loadsByNavigable.get(load.navigable) ?? []
+    list.push(load)
+    loadsByNavigable.set(load.navigable, list)
+    const existing = pageEntries.get(load.document)
+    if (existing === undefined) {
+      pageEntries.set(load.document, {
+        id: load.document,
+        title: titleOfLoad(load),
+        at: load.at,
+        wallTime: undefined,
+        domContentLoadedAt: load.domContentLoadedAt,
+        loadedAt: load.loadedAt
+      })
+    } else if (load.at < existing.at) {
+      existing.at = load.at
+      existing.wallTime = undefined
+    }
+  }
+
+  const seeEntry = (id: string, title: string, at: MonotonicInstant.MonotonicInstant, wallTime: number) => {
+    const existing = pageEntries.get(id)
+    if (existing === undefined) {
+      pageEntries.set(id, { id, title, at, wallTime })
+      return
+    }
+    if (at < existing.at || (at === existing.at && existing.wallTime === undefined)) {
+      existing.at = at
+      existing.wallTime = wallTime
+    }
+  }
+
+  const attribute = (recorded: Recorded): Option.Option<string> => {
+    const { request } = recorded
+    // (a) Top-level document navigation request: match by navigation id or response request prefix
+    if (
+      request.initiator._tag === "Document" &&
+      (Option.isSome(request.initiator.navigation) || request.resourceType === "document")
+    ) {
+      const byNav = Option.isSome(request.initiator.navigation)
+        ? loadByNavigation.get(`${request.initiator.navigable}\0${request.initiator.navigation.value}`)
+        : undefined
+      const matched = byNav ?? loadByResponse.get(`${request.initiator.navigable}\0${requestPrefix(request.hop)}`)
+      if (matched !== undefined) {
+        seeEntry(matched.document, titleOfLoad(matched), request.at, request.wallTime)
+        return Option.some(matched.document)
+      }
+    }
+    // (b) Captured active top-level document at request publication time
+    const doc = recorded.document ?? Option.none()
+    if (Option.isSome(doc)) {
+      const load = loadsByDocument.get(doc.value.id)
+      if (load !== undefined) {
+        seeEntry(load.document, titleOfLoad(load), request.at, request.wallTime)
+        return Option.some(load.document)
+      }
+      seeEntry(doc.value.id, urlOf(doc.value.url, writing), request.at, request.wallTime)
+      return Option.some(doc.value.id)
+    }
+    // (c) Top-level navigable, matching latest load at or before the request, else a fallback page for the navigable
+    const navigable = navigableOf(recorded)
+    if (Option.isSome(navigable)) {
+      const list = loadsByNavigable.get(navigable.value)
+      let latest: Load | undefined
+      if (list !== undefined) {
+        for (const load of list) {
+          if (load.at <= request.at && (latest === undefined || load.at >= latest.at)) {
+            latest = load
+          }
+        }
+      }
+      if (latest !== undefined) {
+        seeEntry(latest.document, titleOfLoad(latest), request.at, request.wallTime)
+        return Option.some(latest.document)
+      }
+      seeEntry(navigable.value, navigable.value, request.at, request.wallTime)
+      return Option.some(navigable.value)
+    }
+    // (d) Shared/service worker or unattributed context request
+    return Option.none<string>()
+  }
+
   const written = entries.map((recorded) => {
-    const { entry, files: named } = entryOf(recorded, clock, writing)
+    const pageRef = attribute(recorded)
+    const { entry, files: named } = entryOf(recorded, clock, writing, pageRef)
     files.push(...named)
     return entry
   })
-  // Each page starts at its navigable's first load or first request, whichever came first
-  const started = new Map<
-    Target.NavigableId,
-    { readonly at: MonotonicInstant.MonotonicInstant; readonly wallTime: number | undefined }
-  >()
-  const see = (id: Target.NavigableId, at: MonotonicInstant.MonotonicInstant, wallTime?: number) => {
-    const first = started.get(id)
-    if (
-      first === undefined || at < first.at ||
-      (at === first.at && first.wallTime === undefined && wallTime !== undefined)
-    ) started.set(id, { at, wallTime })
-  }
-  for (const load of loads) see(load.navigable, load.at)
-  for (const recorded of entries) {
-    const page = pageOf(recorded)
-    if (Option.isSome(page)) see(page.value, recorded.request.at, recorded.request.wallTime)
-  }
-  const pages = [...started].sort(([, a], [, b]) => a.at - b.at)
-  const log: HarLog.Log = {
+
+  const pages: Array<typeof HarLog.Page.Type> = [...pageEntries.values()]
+    .sort((a, b) => a.at - b.at)
+    .map((page) => {
+      const pageTimings: Types.Mutable<(typeof HarLog.Page.Type)["pageTimings"]> = {}
+      if (page.domContentLoadedAt !== undefined) {
+        pageTimings.onContentLoad = Recordings.between(page.at, page.domContentLoadedAt)
+      }
+      if (page.loadedAt !== undefined) {
+        pageTimings.onLoad = Recordings.between(page.at, page.loadedAt)
+      }
+      return {
+        startedDateTime: page.wallTime !== undefined
+          ? new Date(page.wallTime).toISOString()
+          : Recordings.wallTime(clock, page.at),
+        id: page.id,
+        title: page.title,
+        pageTimings
+      }
+    })
+
+  return {
     log: {
-      version: "1.2",
-      creator: { name: "Strider", version: Version.version },
-      browser,
-      pages: writing.detail === "minimal" ? [] : pages.map(([id, { at, wallTime }]) => ({
-        startedDateTime: wallTime !== undefined ? new Date(wallTime).toISOString() : Recordings.wallTime(clock, at),
-        id,
-        title: id,
-        pageTimings: {}
-      })),
-      entries: written
-    }
+      log: {
+        version: "1.2",
+        creator: { name: "Strider", version: Version.version },
+        browser,
+        pages,
+        entries: written
+      }
+    },
+    files
   }
-  return { log, files }
 }

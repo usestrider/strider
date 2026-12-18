@@ -391,6 +391,7 @@ export const record = (
     const { recorder, stop } = yield* HarImpl.start(runtime, found.behind.entry, {
       content: options.content,
       requestBodies: true,
+      readTitles: (options.detail ?? "full") === "full",
       matches,
       webSocketFrames: webSocketFrames === true
         ? "browser"

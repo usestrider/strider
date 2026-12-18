@@ -10,6 +10,7 @@ import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
+import * as Layer from "effect/Layer"
 import type * as Scope from "effect/Scope"
 import * as fs from "node:fs"
 import * as os from "node:os"
@@ -21,6 +22,7 @@ import * as Engine from "../src/internal/engine.ts"
 import * as Events from "../src/internal/events.ts"
 import * as Fake from "../src/internal/fake.ts"
 import * as Handles from "../src/internal/handles.ts"
+import * as HarImpl from "../src/internal/har.ts"
 import type * as Model from "../src/internal/model.ts"
 
 const directory = () => fs.mkdtempSync(path.join(os.tmpdir(), "strider-har-recorder-"))
@@ -54,7 +56,9 @@ const withFakeBrowser = Effect.fnUntraced(function*(
   options: HarnessOptions,
   test: (calls: {
     readonly realms: Array<{ readonly document: Target.DocumentId; readonly world: Adapter.World }>
-    readonly evaluates: Array<{ readonly realm: Target.RealmId; readonly fn: string; readonly args: ReadonlyArray<Adapter.LocalValue> }>
+    readonly evaluates: Array<
+      { readonly realm: Target.RealmId; readonly fn: string; readonly args: ReadonlyArray<Adapter.LocalValue> }
+    >
   }) => Effect.Effect<void, unknown, Browser.Browser | NodeServices.NodeServices | Scope.Scope>
 ) {
   const realms: Array<{ readonly document: Target.DocumentId; readonly world: Adapter.World }> = []
@@ -67,8 +71,10 @@ const withFakeBrowser = Effect.fnUntraced(function*(
   const clock = yield* Clock.clockWith(Effect.succeed)
   const capabilities = new Browser.CapabilitySet({
     entries: Fake.capabilities.map((entry) =>
-      entry.name === "isolatedWorlds" && options.isolatedWorlds === false
-        ? { ...entry, status: "unsupported" as const, limitations: ["shared world"] }
+      entry.name === "isolatedWorlds"
+        ? options.isolatedWorlds === false
+          ? { ...entry, status: "unsupported" as const, limitations: ["shared world"] }
+          : { ...entry, status: "supported" as const, limitations: [] }
         : entry
     )
   })
@@ -93,8 +99,7 @@ const withFakeBrowser = Effect.fnUntraced(function*(
     )
   )
   yield* Effect.scoped(test({ realms, evaluates })).pipe(
-    Effect.provide(backend),
-    Effect.provide(NodeServices.layer),
+    Effect.provide(Layer.provideMerge(backend, NodeServices.layer)),
     Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(clock))
   )
 })
@@ -135,6 +140,30 @@ describe("HarRecorder", () => {
           const minimalFile = path.join(dir, "minimal.har")
           yield* har.exportHar(minimalFile)
           assert.deepStrictEqual(readHar(minimalFile).log.pages, [])
+          assert.strictEqual(calls.realms.length, 0)
+          assert.strictEqual(calls.evaluates.length, 0)
+        }))
+
+      yield* withFakeBrowser({}, (calls) =>
+        Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const found = Handles.target(page)
+          const { recorder: withoutTitles } = yield* HarImpl.start(
+            found.behind.runtime,
+            found.behind.entry as Model.PageEntry,
+            {
+              content: "omit",
+              requestBodies: false,
+              readTitles: false,
+              matches: () => true,
+              webSocketFrames: undefined,
+              inFlightAtStop: "markIncomplete"
+            },
+            yield* Effect.scope
+          )
+          yield* page.goto("https://example.test/no-title-read")
+          yield* withoutTitles.flush
+          assert.strictEqual(withoutTitles.loads.length, 1)
           assert.strictEqual(calls.realms.length, 0)
           assert.strictEqual(calls.evaluates.length, 0)
         }))
@@ -223,7 +252,7 @@ describe("HarRecorder", () => {
                   reason: {
                     _tag: "Gone",
                     target: { _tag: "Document", id: "D1" as Target.DocumentId },
-                    reason: new Target.Replaced({})
+                    reason: new Target.DocumentReplaced({})
                   }
                 })
               )
@@ -270,12 +299,11 @@ describe("HarRecorder", () => {
       const release = yield* Deferred.make<void>()
       yield* withFakeBrowser(
         {
-          evaluate: () =>
-            Effect.gen(function*() {
-              yield* Deferred.succeed(started, undefined)
-              yield* Deferred.await(release)
-              return titleResult("Resolved Later")
-            })
+          evaluate: Effect.fnUntraced(function*() {
+            yield* Deferred.succeed(started, undefined)
+            yield* Deferred.await(release)
+            return titleResult("Resolved Later")
+          })
         },
         () =>
           Effect.gen(function*() {
@@ -300,11 +328,10 @@ describe("HarRecorder", () => {
       const started = yield* Deferred.make<void>()
       yield* withFakeBrowser(
         {
-          evaluate: () =>
-            Effect.gen(function*() {
-              yield* Deferred.succeed(started, undefined)
-              return yield* Effect.never
-            })
+          evaluate: Effect.fnUntraced(function*() {
+            yield* Deferred.succeed(started, undefined)
+            return yield* Effect.never
+          })
         },
         () =>
           Effect.gen(function*() {
