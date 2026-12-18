@@ -697,12 +697,12 @@ export interface Options {
    *
    * **Gotchas**
    *
-   * On Chromium the override is sent to the context's pages, not to pageless workers (CDP exposes no `Security`
-   * domain on worker sessions and has no per-context certificate override, while browser-wide
+   * On Chromium the override is sent to the context's pages, not to service workers or shared workers (CDP exposes
+   * no `Security` domain on worker sessions and has no per-context certificate override, while browser-wide
    * `Security.setIgnoreCertificateErrors` would leak across sibling contexts). Dedicated workers inherit their
    * owning page's override and work. Registering a service worker on an untrusted HTTPS origin fails on the script
    * fetch, a service worker's fetches to untrusted HTTPS origins fail, and a shared worker's fetches to untrusted
-   * HTTPS origins not already loaded by its creating page fail.
+   * HTTPS origins its creating page hasn't already loaded fail.
    *
    * **Example** (A local HTTPS test site)
    *
@@ -745,11 +745,12 @@ export interface Options {
    * Chromium and a Firefox Strider launched support this. A Firefox Strider connected to, stock WebKit, a
    * reclaimable context, and a context that also sets `proxy` refuse it with `Unsupported`. Pages connect to
    * the site over HTTP/1.1.
-   * On Chromium the proxy's self-signed certificate is accepted by the context's pages, not by pageless workers
-   * (CDP has no per-worker or per-context certificate override). Dedicated workers inherit their owning page's
-   * override and work. Registering a service worker on an HTTPS origin fails on the script fetch, a service
-   * worker's HTTPS fetches fail, and a shared worker's fetches to HTTPS origins not already loaded by its creating
-   * page fail.
+   * On Chromium the certificate override for the proxy's self-signed certificate is sent to the context's pages, not
+   * to service workers or shared workers (CDP has no per-worker or per-context certificate override). Dedicated
+   * workers inherit their owning page's override and work. Registering a service worker on a proxied HTTPS origin
+   * fails on the script fetch, a service worker's HTTPS fetches fail, and a shared worker's fetches to HTTPS origins
+   * its creating page hasn't already loaded fail (fetches on an origin the creating page already loaded reuse the
+   * page's accepted certificate state).
    *
    * **Example** (A site that requires a client certificate)
    *

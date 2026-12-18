@@ -199,10 +199,11 @@ it; stock WebKit, a Firefox Strider connected to, a reclaimable context, and a c
 `Unsupported`.
 
 Pages in such a context connect to sites over HTTP/1.1, since the proxy doesn't offer HTTP/2. On Chromium, the
-per-page certificate override that accepts the proxy's self-signed certificate reaches pages and their dedicated
-workers, not pageless workers: registering a service worker on an HTTPS origin fails on the script fetch, all
-service-worker HTTPS fetches fail, and shared-worker fetches to HTTPS origins not already loaded by the creating page
-fail.
+certificate override for the proxy's self-signed certificate is sent to pages (and dedicated workers inherit their
+owning page's override), not to service workers or shared workers: registering a service worker on a proxied HTTPS
+origin fails on the script fetch, all service-worker HTTPS fetches fail, and a shared worker's fetches to HTTPS
+origins its creating page hasn't already loaded fail (fetches on an origin the creating page already loaded still
+succeed).
 
 ## Emulating a device
 

@@ -528,10 +528,12 @@ reclaimable context, and a context with `proxy` of any scheme refuse the option.
 certificate-error option, and browser-root `Security.setIgnoreCertificateErrors` applies browser-wide (silently
 ignoring `browserContextId`), which would break sibling-context isolation; so the override stays per page.
 Dedicated workers inherit their owning page's override and work under both `acceptInsecureCerts` and
-`clientCertificates`, whereas HTTPS service-worker registration fails on the script fetch, service-worker fetches to
-untrusted HTTPS origins (and all HTTPS fetches under `clientCertificates`) fail, and shared-worker fetches to
-untrusted HTTPS origins not already loaded by the creating page (and untouched HTTPS origins under
-`clientCertificates`) fail.
+`clientCertificates`. Under `acceptInsecureCerts`, service-worker registration on untrusted HTTPS origins fails on
+the script fetch, service-worker fetches to untrusted HTTPS origins fail, and a shared worker's fetches to untrusted
+HTTPS origins its creating page hasn't already loaded fail. Under `clientCertificates`, where the loopback proxy
+presents its self-signed certificate for every proxied HTTPS origin, service-worker registration on proxied HTTPS
+origins fails on the script fetch, all service-worker HTTPS fetches fail, and a shared worker's fetches to HTTPS
+origins its creating page hasn't already loaded fail.
 
 Context HTTP credentials install a context-owned auth route before user routes and an auth-phase intercept only
 when configured, following [Pay for what you use](docs/decisions.md#pay-for-what-you-use). Page routes and later

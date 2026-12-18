@@ -97,11 +97,11 @@ export const capabilities = (
       entry("userContexts", "supported"),
       entry("acceptInsecureCerts", "partial", [
         "per-page certificate override on each of the context's pages (dedicated workers inherit it); refused for a reclaimable context",
-        "HTTPS service-worker registration, service-worker fetches to untrusted HTTPS origins, and shared-worker fetches to untrusted HTTPS origins not already loaded by the creating page fail because CDP has no per-worker or per-context certificate override"
+        "service-worker registration on untrusted HTTPS origins, service-worker fetches to untrusted HTTPS origins, and a shared worker's fetches to untrusted HTTPS origins its creating page hasn't already loaded fail because CDP has no per-worker or per-context certificate override"
       ]),
       entry("clientCertificates", "partial", [
         "a loopback proxy per context for HTTPS and WebSocket over TLS; not with proxy or a reclaimable context",
-        "dedicated workers inherit the page's proxy-certificate override; HTTPS service-worker registration, service-worker HTTPS fetches, and shared-worker fetches to untouched HTTPS origins fail because CDP has no per-worker or per-context certificate override"
+        "dedicated workers inherit the page's proxy-certificate override; service-worker registration on proxied HTTPS origins, service-worker HTTPS fetches, and a shared worker's fetches to HTTPS origins its creating page hasn't already loaded fail because CDP has no per-worker or per-context certificate override"
       ]),
       entry("userContexts.proxy", "supported", [
         "http, https and socks5 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback and link-local go through the proxy"
