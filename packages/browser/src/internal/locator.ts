@@ -1423,7 +1423,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           }
           const validated = yield* Effect.raceFirst(
             Effect.as(
-              FileInputImpl.validateCount(owner.runtime, found.node, given.files.length, {
+              FileInputImpl.checkSelection(owner.runtime, found.node, given.kinds, {
                 page: Option.some(owner.page),
                 at: budget.at,
                 id

@@ -5972,6 +5972,118 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      /** Whether a refusal is `InvalidInput`, or `Unsupported` folders where the backend takes no folder at all. */
+      const refusesKind = Effect.fnUntraced(function*(error: unknown, folder: boolean) {
+        const reason = Locator.isLocatorError(error) || FileChooser.isFileChooserError(error)
+          ? error.reason
+          : undefined
+        if (folder && !(yield* supports("upload.folders"))) {
+          return reason?._tag === "Unsupported" && reason.capability === "upload.folders"
+        }
+        return reason?._tag === "InvalidInput"
+      })
+
+      it.effect(
+        "refuses a folder on an input without webkitdirectory, before the input changes",
+        () =>
+          Effect.gen(function*() {
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() => `<input id="d" type="file" multiple>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const result = yield* page.locator("#d").setInputFiles(FileInput.local(folder)).pipe(Effect.exit)
+              const chosen = yield* page.evaluateInMainWorld(chosenFiles)
+              if (Exit.isSuccess(result)) return assert.fail(`Folder was set with ${JSON.stringify(chosen)}`)
+              const refused = Option.getOrThrow(Cause.findErrorOption(result.cause))
+              assert(yield* refusesKind(refused, true), String(refused))
+              assert.deepStrictEqual(chosen, [])
+            }))
+          }),
+        timeout
+      )
+
+      // Path.resolve removes the file/.. segment before native dispatch. A stat of the original spelling
+      // fails because the intermediate component is a file.
+      const relativeFile = `${path.relative(".", import.meta.filename)}/../${path.basename(import.meta.filename)}`
+      // Launched uploads keep an absolute path verbatim rather than resolving it through Path, unlike
+      // relative paths (resolved before native dispatch) and attached paths (always resolved through Path).
+      const absoluteFile = `${import.meta.filename}/../${path.basename(import.meta.filename)}`
+
+      it.effect(
+        "refuses a file on a webkitdirectory input, before the input changes",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<input id="d" type="file" webkitdirectory>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              for (const given of [import.meta.filename, relativeFile]) {
+                const result = yield* page.locator("#d").setInputFiles(FileInput.local(given)).pipe(
+                  Effect.exit
+                )
+                const chosen = yield* page.evaluateInMainWorld(chosenFiles)
+                if (Exit.isSuccess(result)) return assert.fail(`File was set with ${JSON.stringify(chosen)}`)
+                const refused = Option.getOrThrow(Cause.findErrorOption(result.cause))
+                assert(yield* refusesKind(refused, false), String(refused))
+                assert.deepStrictEqual(chosen, [])
+              }
+              const absoluteResult = yield* page.locator("#d").setInputFiles(FileInput.local(absoluteFile)).pipe(
+                Effect.exit
+              )
+              const chosen = yield* page.evaluateInMainWorld(chosenFiles)
+              if (Exit.isSuccess(absoluteResult)) return assert.fail(`File was set with ${JSON.stringify(chosen)}`)
+              const refused = Option.getOrThrow(Cause.findErrorOption(absoluteResult.cause))
+              assert(
+                Locator.isLocatorError(refused) && refused.reason._tag === "FileUnreadable" &&
+                  refused.reason.path === absoluteFile,
+                String(refused)
+              )
+              assert.deepStrictEqual(chosen, [])
+            }))
+          }),
+        timeout
+      )
+
+      for (
+        const [kind, markup] of [
+          ["a folder for a chooser without webkitdirectory", `<input id="d" type="file" multiple>`],
+          ["a file for a webkitdirectory chooser", `<input id="d" type="file" webkitdirectory>`]
+        ] as const
+      ) {
+        it.effect(
+          `fails a chooser's handler given ${kind}, leaving the input unchanged`,
+          () =>
+            Effect.gen(function*() {
+              if (!(yield* supports("fileChooser"))) return
+              const folder = yield* folderOnDisk
+              const given = markup.includes("webkitdirectory") ? relativeFile : folder
+              const { url } = yield* fixture(() => markup)
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* newPage
+                yield* page.goto(url)
+                const decided = yield* Deferred.make<
+                  Exit.Exit<FileChooser.Decision, Effect.Error<ReturnType<ReturnType<typeof FileChooser.choose>>>>
+                >()
+                yield* FileChooser.handle(page, (chooser) =>
+                  FileChooser.choose(FileInput.local(given))(chooser).pipe(
+                    Effect.exit,
+                    Effect.tap((exit) => Deferred.succeed(decided, exit)),
+                    Effect.flatten
+                  ))
+                yield* page.locator("#d").click()
+                const result = yield* Deferred.await(decided)
+                const chosen = yield* page.evaluateInMainWorld(chosenFiles)
+                if (Exit.isSuccess(result)) return assert.fail(`The chooser was given ${JSON.stringify(chosen)}`)
+                const refused = Option.getOrThrow(Cause.findErrorOption(result.cause))
+                assert(yield* refusesKind(refused, given === folder), String(refused))
+                assert.deepStrictEqual(chosen, [])
+              }))
+            }),
+          timeout
+        )
+      }
+
       for (const selector of ["#radio", "#label", "#descendant"]) {
         for (const [checked, trial] of [[true, false], [false, false], [true, true], [false, true]] as const) {
           it.effect(

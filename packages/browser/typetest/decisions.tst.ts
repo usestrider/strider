@@ -1,4 +1,4 @@
-import { Dialog, FileChooser, type Page, Route } from "@usestrider/browser"
+import { type Deadline, Dialog, FileChooser, type Page, Route, type Target } from "@usestrider/browser"
 import { Effect } from "effect"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
@@ -60,7 +60,14 @@ describe("decision Effects", () => {
       }
     }
     expect(chooser.cancel).type.toBe<Effect.Effect<FileChooser.Decision>>()
-    expect<ReturnType<typeof chooser.select>>().type.toBe<Effect.Effect<FileChooser.Decision>>()
+    expect<ReturnType<typeof chooser.select>>().type.toBe<
+      Effect.Effect<FileChooser.Decision, FileChooser.FileChooserError | Target.TargetGone | Deadline.Timeout>
+    >()
+  })
+  it("limits chooser reasons to failures of selection validation and its input read", () => {
+    expect<FileChooser.FileChooserErrorReason["_tag"]>().type.toBe<
+      "InvalidInput" | "Unsupported" | "EvaluationThrown" | "BackendFailure" | "PromptBlocking"
+    >()
   })
   it("requires Effect-only handler returns", () => {
     expect(page.route("**", () => plainRoute)).type.toRaiseError()

@@ -405,6 +405,7 @@ export const connect: (
       Protocol.on(root),
       Effect.catch((error) => Launch.handshakeFailed(error))
     )
+    state.popupWindowFrame = Declare.popupWindowFrameFor(version.userAgent)
     const info = new Browser.Info({
       product: version.product,
       version: version.product.split("/")[1] ?? version.product,
