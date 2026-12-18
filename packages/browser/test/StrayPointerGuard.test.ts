@@ -324,6 +324,38 @@ describe("multi-document pointer guard", () => {
       })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
     }))
 
+  it.effect("honors a blocked target verdict received while an unblocked sibling finishes cleanup", () =>
+    Effect.gen(function*() {
+      const frame = Target.NavigableId.make("target-frame")
+      const doc = Target.DocumentId.make("target-document")
+      const targetReplied = Deferred.makeUnsafe<void>()
+      const releaseSibling = Deferred.makeUnsafe<void>()
+      const h = yield* makeHarness({
+        guardVerdicts: "__striderGuardVerdict",
+        contentFrame: () => Effect.succeedSome(frame),
+        onEngine: (document, request) => {
+          if (document !== doc || request.op !== "disarm" || h.inputDispatches !== 1) return undefined
+          Deferred.doneUnsafe(targetReplied, Effect.void)
+          return { _tag: "Guarded", blocked: null, decided: false }
+        },
+        onEvaluate: (_document, _realm, call): Effect.Effect<Adapter.RemoteResult> | undefined =>
+          call.functionDeclaration === Runtime.strayPointerGuardDisarm && h.inputDispatches === 1
+            ? Deferred.await(releaseSibling).pipe(Effect.as({ _tag: "Value", value: { type: "null" } }))
+            : undefined
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* h.commitFrame(page.id, frame, doc, "https://example.com/child")
+        const click = yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(Effect.forkScoped)
+        yield* Deferred.await(targetReplied)
+        yield* Effect.yieldNow
+        yield* h.emit({ _tag: "GuardDecided", token: h.strayArms[0]!.guardId, blocked: "div#cover" })
+        yield* Deferred.succeed(releaseSibling, undefined)
+        yield* Fiber.join(click)
+        assert.strictEqual(h.inputDispatches, 2, "a blocked first gesture must be retried")
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
+
   it.effect("retries when target guard was undecided and a stray document reported a block", () =>
     Effect.gen(function*() {
       const targetFrame = Target.NavigableId.make("frame-target")
