@@ -716,6 +716,539 @@ describe("CDP paused worker initialization", () => {
         }).pipe(Effect.scoped)
       )
   )
+
+  it.effect(
+    "ends a worker session with modelUnavailable when webSocketWorkerGate fails under Synced.after",
+    () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const browser = yield* makeBrowser
+          const ready = yield* Deferred.make<void>()
+          const workerBinding = yield* Deferred.make<Sent>()
+          const facts: Array<Adapter.Fact> = []
+          const reply = (command: Sent, result: object = {}) =>
+            browser.receive({ id: command.id, sessionId: command.sessionId, result })
+          const send = (sessionId: string, method: string, params: object) =>
+            browser.receive({ sessionId, method, params })
+
+          yield* Effect.gen(function*() {
+            while (true) {
+              const command = yield* browser.next
+              if (command.sessionId === "W1" && command.method === "Runtime.addBinding") {
+                yield* Deferred.succeed(workerBinding, command)
+                continue
+              }
+              const result = command.method === "Browser.getVersion"
+                ? {
+                  protocolVersion: "1.3",
+                  product: "Chrome/155.0.8059.79",
+                  revision: "test",
+                  userAgent: "HeadlessChrome",
+                  jsVersion: "test"
+                }
+                : command.method === "Target.getBrowserContexts"
+                ? { browserContextIds: [] }
+                : command.method === "Page.getFrameTree"
+                ? {
+                  frameTree: {
+                    frame: {
+                      id: "T1",
+                      loaderId: "TOP",
+                      url: "https://example.test/",
+                      securityOrigin: "https://example.test",
+                      mimeType: "text/html"
+                    }
+                  }
+                }
+                : command.method === "Page.addScriptToEvaluateOnNewDocument"
+                ? { identifier: `script-${command.id}` }
+                : {}
+              yield* reply(command, result)
+            }
+          }).pipe(Effect.forkScoped)
+
+          const adapter = yield* CdpAdapter.connect(browser.transport, {
+            ownership: "launched",
+            sink: Effect.fnUntraced(function*(fact) {
+              facts.push(fact)
+              if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
+            })
+          })
+
+          const bridgeScope = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(bridgeScope, Exit.void))
+          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+            _tag: "InitScript",
+            hostBridge: {
+              name: "__striderWebSocket",
+              token: "token",
+              scope: bridgeScope,
+              captured: () => Effect.void,
+              receive: () => false,
+              ended: () => {},
+              failed: () => {}
+            },
+            source: "self.bridged = true",
+            world: { _tag: "Main" },
+            phase: "user",
+            workers: true,
+            timing: "beforeAuthorScript",
+            after: []
+          }).pipe(Scope.provide(bridgeScope))
+
+          yield* browser.receive({
+            method: "Target.attachedToTarget",
+            params: {
+              sessionId: "S1",
+              targetInfo: {
+                targetId: "T1",
+                type: "page",
+                title: "",
+                url: "https://example.test/",
+                attached: true
+              },
+              waitingForDebugger: false
+            }
+          })
+          yield* Deferred.await(ready)
+
+          yield* send("S1", "Target.attachedToTarget", {
+            sessionId: "W1",
+            targetInfo: {
+              targetId: "WT1",
+              type: "worker",
+              title: "https://example.test/worker.js",
+              url: "https://example.test/worker.js",
+              attached: true
+            },
+            waitingForDebugger: true
+          })
+
+          const bindingCommand = yield* Deferred.await(workerBinding)
+          yield* send("W1", "Runtime.executionContextCreated", {
+            context: {
+              id: 1,
+              origin: "https://example.test",
+              name: "",
+              uniqueId: "worker-1"
+            }
+          })
+          yield* drain
+          const added = facts.find(
+            (fact): fact is Extract<Adapter.Fact, { _tag: "RealmAdded" }> =>
+              fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Dedicated"
+          )
+          assert.isDefined(added)
+          assert.isUndefined(facts.find((fact) => fact._tag === "RealmRemoved" && fact.realm === added.realm))
+
+          yield* browser.receive({
+            id: bindingCommand.id,
+            sessionId: bindingCommand.sessionId,
+            error: { code: -32000, message: "bridge binding rejected" }
+          })
+          yield* drain
+
+          assert.isDefined(facts.find((fact) => fact._tag === "RealmRemoved" && fact.realm === added.realm))
+          // A subsequent event on the ended worker session must be ignored.
+          yield* send("W1", "Runtime.consoleAPICalled", {
+            type: "log",
+            args: [{ type: "string", value: "after end" }],
+            executionContextId: 1,
+            timestamp: 1
+          })
+          yield* drain
+          assert.isUndefined(facts.find((fact) => fact._tag === "ConsoleMessage"))
+          yield* browser.lose("test complete")
+        }).pipe(Effect.scoped)
+      )
+  )
+
+  it.effect(
+    "folds post-connect shared-worker events while a non-resume gate reply is pending",
+    () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const browser = yield* makeBrowser
+          const heldLogEnable = yield* Deferred.make<Sent>()
+          const facts: Array<Adapter.Fact> = []
+          const reply = (command: Sent, result: object = {}) =>
+            browser.receive({ id: command.id, sessionId: command.sessionId, result })
+          const send = (sessionId: string, method: string, params: object) =>
+            browser.receive({ sessionId, method, params })
+
+          yield* Effect.gen(function*() {
+            while (true) {
+              const command = yield* browser.next
+              if (command.sessionId === "SHW1" && command.method === "Log.enable") {
+                yield* Deferred.succeed(heldLogEnable, command)
+                continue
+              }
+              const result = command.method === "Browser.getVersion"
+                ? {
+                  protocolVersion: "1.3",
+                  product: "Chrome/155.0.8059.79",
+                  revision: "test",
+                  userAgent: "HeadlessChrome",
+                  jsVersion: "test"
+                }
+                : command.method === "Target.getBrowserContexts"
+                ? { defaultBrowserContextId: "default", browserContextIds: ["default"] }
+                : {}
+              yield* reply(command, result)
+            }
+          }).pipe(Effect.forkScoped)
+
+          yield* CdpAdapter.connect(browser.transport, {
+            ownership: "launched",
+            sink: (fact) =>
+              Effect.sync(() => {
+                facts.push(fact)
+              })
+          })
+
+          yield* browser.receive({
+            method: "Target.attachedToTarget",
+            params: {
+              sessionId: "SHW1",
+              targetInfo: {
+                targetId: "SHWT1",
+                type: "shared_worker",
+                title: "",
+                url: "https://example.test/shared.js",
+                attached: true,
+                browserContextId: "default"
+              },
+              waitingForDebugger: true
+            }
+          })
+          const logEnable = yield* Deferred.await(heldLogEnable)
+          yield* send("SHW1", "Runtime.executionContextCreated", {
+            context: {
+              id: 1,
+              origin: "https://example.test",
+              name: "",
+              uniqueId: "shared-1"
+            }
+          })
+          yield* send("SHW1", "Runtime.consoleAPICalled", {
+            type: "log",
+            args: [{ type: "string", value: "from shared" }],
+            executionContextId: 1,
+            timestamp: 1
+          })
+          yield* drain
+
+          assert.isDefined(
+            facts.find(
+              (fact) => fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Shared"
+            )
+          )
+          assert.isDefined(facts.find((fact) => fact._tag === "ConsoleMessage" && fact.message.text === "from shared"))
+          yield* reply(logEnable)
+          yield* browser.lose("test complete")
+        }).pipe(Effect.scoped)
+      )
+  )
+
+  it.effect(
+    "waits for connect-time service and shared workers to settle before connect returns",
+    () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const browser = yield* makeBrowser
+          const swLogEnable = yield* Deferred.make<Sent>()
+          const shwLogEnable = yield* Deferred.make<Sent>()
+          const realms: Array<Extract<Adapter.Fact, { _tag: "RealmAdded" }>> = []
+          const reply = (command: Sent, result: object = {}) =>
+            browser.receive({ id: command.id, sessionId: command.sessionId, result })
+          const send = (sessionId: string, method: string, params: object) =>
+            browser.receive({ sessionId, method, params })
+
+          yield* Effect.gen(function*() {
+            while (true) {
+              const command = yield* browser.next
+              if (command.sessionId === undefined && command.method === "Target.setAutoAttach") {
+                yield* browser.receive({
+                  method: "Target.attachedToTarget",
+                  params: {
+                    sessionId: "SW1",
+                    targetInfo: {
+                      targetId: "SWT1",
+                      type: "service_worker",
+                      title: "",
+                      url: "https://example.test/sw.js",
+                      attached: true,
+                      browserContextId: "default"
+                    },
+                    waitingForDebugger: false
+                  }
+                })
+                yield* browser.receive({
+                  method: "Target.attachedToTarget",
+                  params: {
+                    sessionId: "SHW1",
+                    targetInfo: {
+                      targetId: "SHWT1",
+                      type: "shared_worker",
+                      title: "",
+                      url: "https://example.test/shared.js",
+                      attached: true,
+                      browserContextId: "default"
+                    },
+                    waitingForDebugger: false
+                  }
+                })
+                yield* reply(command, {})
+                continue
+              }
+              if (command.sessionId === "SW1" && command.method === "Log.enable") {
+                yield* Deferred.succeed(swLogEnable, command)
+                continue
+              }
+              if (command.sessionId === "SHW1" && command.method === "Log.enable") {
+                yield* Deferred.succeed(shwLogEnable, command)
+                continue
+              }
+              const result = command.method === "Browser.getVersion"
+                ? {
+                  protocolVersion: "1.3",
+                  product: "Chrome/155.0.8059.79",
+                  revision: "test",
+                  userAgent: "HeadlessChrome",
+                  jsVersion: "test"
+                }
+                : command.method === "Target.getBrowserContexts"
+                ? { defaultBrowserContextId: "default", browserContextIds: ["default"] }
+                : command.method === "Debugger.setInstrumentationBreakpoint"
+                ? { breakpointId: "bp-1" }
+                : command.method === "Runtime.evaluate"
+                ? { result: { type: "string", value: "installed" } }
+                : {}
+              yield* reply(command, result)
+            }
+          }).pipe(Effect.forkScoped)
+
+          const connecting = yield* CdpAdapter.connect(browser.transport, {
+            ownership: "attached",
+            sink: (fact) =>
+              Effect.sync(() => {
+                if (fact._tag === "RealmAdded" && fact.kind._tag === "Worker") realms.push(fact)
+              })
+          }).pipe(Effect.forkScoped)
+
+          const heldSw = yield* Deferred.await(swLogEnable)
+          const heldShw = yield* Deferred.await(shwLogEnable)
+          yield* send("SW1", "Runtime.executionContextCreated", {
+            context: { id: 1, origin: "https://example.test", name: "", uniqueId: "sw-connect-1" }
+          })
+          yield* send("SHW1", "Runtime.executionContextCreated", {
+            context: { id: 1, origin: "https://example.test", name: "", uniqueId: "shw-connect-1" }
+          })
+          yield* drain
+          assert.isUndefined(connecting.pollUnsafe())
+          assert.strictEqual(realms.length, 0)
+
+          yield* reply(heldSw)
+          yield* reply(heldShw)
+          yield* Fiber.join(connecting)
+          assert.deepStrictEqual(
+            realms.map((fact) => (fact.kind._tag === "Worker" ? fact.kind.worker._tag : "")).sort(),
+            ["Service", "Shared"]
+          )
+          yield* browser.lose("test complete")
+        }).pipe(Effect.scoped)
+      )
+  )
+
+  it.effect(
+    "holds paused dedicated-worker evaluation until Inspector.workerScriptLoaded and releases on early detach",
+    () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const browser = yield* makeBrowser
+          const ready = yield* Deferred.make<void>()
+          const commands: Array<Sent> = []
+          const workerEval = yield* Deferred.make<Sent>()
+          const facts: Array<Adapter.Fact> = []
+          const reply = (command: Sent, result: object = {}) =>
+            browser.receive({ id: command.id, sessionId: command.sessionId, result })
+          const send = (sessionId: string, method: string, params: object) =>
+            browser.receive({ sessionId, method, params })
+
+          yield* Effect.gen(function*() {
+            while (true) {
+              const command = yield* browser.next
+              commands.push(command)
+              if (command.sessionId === "W1" && command.method === "Runtime.callFunctionOn") {
+                yield* Deferred.succeed(workerEval, command)
+                continue
+              }
+              const result = command.method === "Browser.getVersion"
+                ? {
+                  protocolVersion: "1.3",
+                  product: "Chrome/155.0.8059.79",
+                  revision: "test",
+                  userAgent: "HeadlessChrome",
+                  jsVersion: "test"
+                }
+                : command.method === "Target.getBrowserContexts"
+                ? { browserContextIds: [] }
+                : command.method === "Page.getFrameTree"
+                ? {
+                  frameTree: {
+                    frame: {
+                      id: "T1",
+                      loaderId: "TOP",
+                      url: "https://example.test/",
+                      securityOrigin: "https://example.test",
+                      mimeType: "text/html"
+                    }
+                  }
+                }
+                : {}
+              yield* reply(command, result)
+            }
+          }).pipe(Effect.forkScoped)
+
+          const adapter = yield* CdpAdapter.connect(browser.transport, {
+            ownership: "launched",
+            sink: Effect.fnUntraced(function*(fact) {
+              facts.push(fact)
+              if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
+            })
+          })
+
+          yield* browser.receive({
+            method: "Target.attachedToTarget",
+            params: {
+              sessionId: "S1",
+              targetInfo: {
+                targetId: "T1",
+                type: "page",
+                title: "",
+                url: "https://example.test/",
+                attached: true
+              },
+              waitingForDebugger: false
+            }
+          })
+          yield* Deferred.await(ready)
+
+          // 1. Paused dedicated worker holds evaluation until Inspector.workerScriptLoaded.
+          yield* send("S1", "Target.attachedToTarget", {
+            sessionId: "W1",
+            targetInfo: {
+              targetId: "WT1",
+              type: "worker",
+              title: "https://example.test/worker.js",
+              url: "https://example.test/worker.js",
+              attached: true
+            },
+            waitingForDebugger: true
+          })
+          yield* send("W1", "Runtime.executionContextCreated", {
+            context: { id: 1, origin: "https://example.test", name: "", uniqueId: "worker-1" }
+          })
+          yield* drain
+          const w1Realm = facts.find(
+            (fact): fact is Extract<Adapter.Fact, { _tag: "RealmAdded" }> =>
+              fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Dedicated"
+          )
+          assert.isDefined(w1Realm)
+
+          const evaluating = yield* adapter.evaluate(w1Realm.realm, {
+            functionDeclaration: "() => 42",
+            arguments: [],
+            awaitPromise: false,
+            result: "value",
+            userActivation: false
+          }).pipe(Effect.forkScoped)
+          yield* drain
+          assert.isFalse(
+            commands.some((command) => command.sessionId === "W1" && command.method === "Runtime.callFunctionOn")
+          )
+          assert.isUndefined(evaluating.pollUnsafe())
+
+          yield* send("W1", "Inspector.workerScriptLoaded", {})
+          const call = yield* Deferred.await(workerEval)
+          yield* reply(call, {
+            result: { type: "number", value: 42, deepSerializedValue: { type: "number", value: 42 } }
+          })
+          const outcome = yield* Fiber.join(evaluating)
+          assert.deepStrictEqual(outcome, { _tag: "Value", value: { type: "number", value: 42 } })
+
+          // 2. Detaching before Inspector.workerScriptLoaded releases an in-flight evaluation cleanly.
+          yield* send("S1", "Target.attachedToTarget", {
+            sessionId: "W2",
+            targetInfo: {
+              targetId: "WT2",
+              type: "worker",
+              title: "https://example.test/worker2.js",
+              url: "https://example.test/worker2.js",
+              attached: true
+            },
+            waitingForDebugger: true
+          })
+          yield* send("W2", "Runtime.executionContextCreated", {
+            context: { id: 1, origin: "https://example.test", name: "", uniqueId: "worker-2" }
+          })
+          yield* drain
+          const w2Realm = facts.filter(
+            (fact): fact is Extract<Adapter.Fact, { _tag: "RealmAdded" }> =>
+              fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Dedicated"
+          )[1]
+          assert.isDefined(w2Realm)
+
+          const heldEval = yield* adapter.evaluate(w2Realm.realm, {
+            functionDeclaration: "() => 1",
+            arguments: [],
+            awaitPromise: false,
+            result: "value",
+            userActivation: false
+          }).pipe(Effect.flip, Effect.forkScoped)
+          yield* drain
+          assert.isUndefined(heldEval.pollUnsafe())
+          yield* send("S1", "Target.detachedFromTarget", { sessionId: "W2", targetId: "WT2" })
+          const detachedError = yield* Fiber.join(heldEval)
+          assert(detachedError._tag === "AdapterError" && detachedError.reason._tag === "Gone")
+
+          // 3. Attaching and detaching before Synced.after runs never leaves a dangling gate or scriptLoaded hold.
+          yield* send("S1", "Target.attachedToTarget", {
+            sessionId: "W3",
+            targetInfo: {
+              targetId: "WT3",
+              type: "worker",
+              title: "https://example.test/worker3.js",
+              url: "https://example.test/worker3.js",
+              attached: true
+            },
+            waitingForDebugger: true
+          })
+          yield* send("W3", "Runtime.executionContextCreated", {
+            context: { id: 1, origin: "https://example.test", name: "", uniqueId: "worker-3" }
+          })
+          yield* send("S1", "Target.detachedFromTarget", { sessionId: "W3", targetId: "WT3" })
+          yield* drain
+          const w3Realm = facts.filter(
+            (fact): fact is Extract<Adapter.Fact, { _tag: "RealmAdded" }> =>
+              fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Dedicated"
+          )[2]
+          assert.isDefined(w3Realm)
+          assert.isDefined(facts.find((fact) => fact._tag === "RealmRemoved" && fact.realm === w3Realm.realm))
+          assert.isFalse(commands.some((command) => command.sessionId === "W3"))
+          const earlyDetachError = yield* adapter.evaluate(w3Realm.realm, {
+            functionDeclaration: "() => 1",
+            arguments: [],
+            awaitPromise: false,
+            result: "value",
+            userActivation: false
+          }).pipe(Effect.flip)
+          assert(earlyDetachError._tag === "AdapterError" && earlyDetachError.reason._tag === "Gone")
+
+          yield* browser.lose("test complete")
+        }).pipe(Effect.scoped)
+      )
+  )
 })
 
 describe("CDP paused page initialization", () => {
@@ -8192,6 +8725,7 @@ describe("CDP paused cross-site iframe initialization", () => {
         const browser = yield* makeBrowser
         const commands: Array<Sent> = []
         const attachResume = yield* Deferred.make<Sent>()
+        const runningNetworkEnable = yield* Deferred.make<Sent>()
         const realms: Array<Extract<Adapter.Fact, { _tag: "RealmAdded" }>> = []
         let phase: "attach" | "restart" = "attach"
         const reply = (command: Sent, result: object = {}) =>
@@ -8201,6 +8735,20 @@ describe("CDP paused cross-site iframe initialization", () => {
             const command = yield* browser.next
             commands.push(command)
             if (command.sessionId === "SW2") continue
+            if (command.sessionId === "SW3") {
+              if (command.method === "Runtime.addBinding") {
+                yield* browser.receive({
+                  id: command.id,
+                  sessionId: command.sessionId,
+                  error: { code: -32000, message: "binding rejected" }
+                })
+                continue
+              }
+              if (command.method === "Network.enable") {
+                yield* Deferred.succeed(runningNetworkEnable, command)
+                continue
+              }
+            }
             if (command.sessionId === "SW" && phase === "attach") {
               if (command.method === "Runtime.addBinding") {
                 yield* browser.receive({
@@ -8240,6 +8788,8 @@ describe("CDP paused cross-site iframe initialization", () => {
               ? { browserContextIds: [] }
               : command.method === "Debugger.setInstrumentationBreakpoint"
               ? { breakpointId: "bp-1" }
+              : command.method === "Runtime.evaluate"
+              ? { result: { type: "string", value: "installed" } }
               : {}
             yield* reply(command, result)
           }
@@ -8268,7 +8818,8 @@ describe("CDP paused cross-site iframe initialization", () => {
             waitingForDebugger: true
           }
         })
-        // Sent while the initial resume reply is still held: a failing arm command must not abort the gate early.
+        // Post-connect paused service workers unhold before `workerGate`, so events fold immediately even while
+        // `attachResume` is held; `attachResume` being sent proves the failing arm command did not interrupt resume.
         yield* browser.receive({
           sessionId: "SW",
           method: "Runtime.executionContextCreated",
@@ -8283,12 +8834,37 @@ describe("CDP paused cross-site iframe initialization", () => {
         })
         yield* drain
         const firstResume = yield* Deferred.await(attachResume)
-        assert.strictEqual(realms.length, 0)
+        assert.strictEqual(realms.length, 1)
         assert.strictEqual(warnings.length, 1)
         assert.include(warnings[0], "W1")
         yield* reply(firstResume)
         yield* drain
-        assert.strictEqual(realms.length, 1)
+
+        // Already-running post-connect service worker: a failing arm command must not abort `workerGate` early,
+        // so `Synced.after`'s `watch` (`Runtime.evaluate`) still waits for the held sibling `Network.enable` reply.
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "SW3",
+            targetInfo: {
+              targetId: "W3",
+              type: "service_worker",
+              title: "",
+              url: "https://worker.test/sw3.js",
+              attached: true,
+              browserContextId: "default"
+            },
+            waitingForDebugger: false
+          }
+        })
+        const heldSw3Network = yield* Deferred.await(runningNetworkEnable)
+        yield* drain
+        assert.strictEqual(warnings.length, 2)
+        assert.include(warnings[1], "W3")
+        assert.isFalse(commands.some((command) => command.sessionId === "SW3" && command.method === "Runtime.evaluate"))
+        yield* reply(heldSw3Network)
+        yield* drain
+        assert.isTrue(commands.some((command) => command.sessionId === "SW3" && command.method === "Runtime.evaluate"))
 
         // Restarting on the same session: arming failures log warnings while `Runtime.runIfWaitingForDebugger` runs.
         phase = "restart"
@@ -8299,7 +8875,7 @@ describe("CDP paused cross-site iframe initialization", () => {
           command.sessionId === "SW" && command.method === "Runtime.runIfWaitingForDebugger"
         )
         assert.strictEqual(swResumes.length, 2)
-        assert.strictEqual(warnings.length, 3)
+        assert.strictEqual(warnings.length, 4)
 
         // Ending a session while its arming commands are in flight logs no warning.
         yield* browser.receive({
@@ -8323,7 +8899,7 @@ describe("CDP paused cross-site iframe initialization", () => {
           params: { sessionId: "SW2", targetId: "W2" }
         })
         yield* drain
-        assert.strictEqual(warnings.length, 3)
+        assert.strictEqual(warnings.length, 4)
         yield* browser.lose("test complete")
       })
     ).pipe(
