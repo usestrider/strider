@@ -479,12 +479,13 @@ request paused, which may be older than the store.
   and partition eligibility, and sent cookies Firefox wouldn't.
 
 **A challenge no route answers gets the server's response, in a context the library creates.** Headless, a
-browser's own answer to an authentication challenge is a prompt nobody sees: Firefox and stock WebKit wait on it, and
-Chromium fails a navigation with `net::ERR_INVALID_AUTH_CREDENTIALS` and leaves a `fetch` waiting. A timeout that
-stands for a prompt tells a test nothing it can act on, while the server's `401` page is what a visitor without
-credentials sees. So a context the library creates pauses the challenges its backend can, and one no route answers
-is canceled: by default on Firefox, and on Chromium only with `cancelChallenges`, since pausing its documents keeps
-request interception on (Chromium's request interception, below).
+browser's own answer to an authentication challenge is a prompt nobody sees: headless Firefox waits on the prompt,
+stock WebKit either waits on it or cancels the challenged navigation before the `401` commits, and Chromium fails a
+navigation with `net::ERR_INVALID_AUTH_CREDENTIALS` and leaves a `fetch` waiting. A timeout that stands for a prompt
+tells a test nothing it can act on, while the server's `401` page is what a visitor without credentials sees. So a
+context the library creates pauses the challenges its backend can, and one no route answers is canceled: by default on
+Firefox, and on Chromium only with `cancelChallenges`, since pausing its documents keeps request interception on
+(Chromium's request interception, below).
 
 - **Why only documents on Chromium.** Chromium asks about a challenge only for a request it paused as it started, so
   asking about a subresource's would pause every request, a round trip each: about 0.17 ms over a local pipe, and a
@@ -1315,41 +1316,51 @@ explicit lifecycle and target-routing work; a public event API is unnecessary fo
 omits all control names and masks messages because accessible names may themselves contain editable values;
 local capture includes the engine's accessible name and current message.
 
-## Chromium captures use a new surface in automation and concurrent
+## Chromium captures leave `CDPScreenshotNewSurface` off in automation and concurrent
 
-The shared Chromium automation arguments enable `CDPScreenshotNewSurface`; concurrent inherits the same setting
-and adds its three throttling switches. On Chromium 155.0.8059.79, paired off/on runs in both variant orders
-suppressed the slow viewport mode: order-stratified p95 fell from 58–71 ms to 37–41 ms. Repeated five-capture
-batches approached Playwright's two observed modes, with p95 falling from 255–265 ms to about 170 ms. These
-mixed distributions support lower tails, not a fixed median saving, parity, a general element benefit, or a dense
-image improvement. Renderer, encoding, and transfer costs remain unsplit.
+The shared Chromium `automation` launch arguments omit `--enable-features=CDPScreenshotNewSurface`, and
+`concurrent` inherits that setting while adding its three throttling switches, so both profiles use Chromium's
+default `RequestForceRedraw` screenshot path until Chromium fixes
+[upstream issue 590196353](https://issues.chromium.org/issues/590196353) and Strider rolls past it.
 
-Pinned Playwright 1.64.1's `playwright-core/lib/coreBundle.js`, in `chromiumSwitches`, includes
-`process.env.PLAYWRIGHT_LEGACY_SCREENSHOT ? "" : "--enable-features=CDPScreenshotNewSurface"` in its default
-switches. The surrounding switch array filters empty entries and also disables background timer, occluded-window,
-and renderer throttling. Thus setting its legacy opt-out omits the enable switch; it does not explicitly disable
-the feature. This is prior art for the path, not proof of compatibility or a reason to copy its other defaults.
-Strider uses its own measured scope and retains every capture guard and required layout-metrics read.
+PR #73 had enabled `CDPScreenshotNewSurface` in `automation` and `concurrent` after paired off/on runs on
+Chromium 155.0.8059.79 suppressed the slow viewport mode: order-stratified p95 fell from 58–71 ms to 37–41 ms,
+and repeated five-capture batches fell from 255–265 ms to about 170 ms. Those mixed distributions supported lower
+tails, not a fixed median saving, parity, a general element benefit, or a dense image improvement, and renderer,
+encoding, and transfer costs remained unsplit. However, in Chromium's `CDPScreenshotNewSurface` path,
+`RenderWidgetHostImpl::GetSnapshotFromBrowser` calls `ForceRedraw(base::DoNothing())` and immediately calls
+`CopyFromSurface` without waiting for the redraw, exhausting its five immediate retries and rejecting
+`Page.captureScreenshot` with `-32000 "Unable to capture screenshot"` when the compositor frame sink or first
+frame is not ready yet. With the feature off, Chromium waits for `RequestForceRedraw` before copying. Reliability
+on fresh or just-navigated pages outweighs the ~20 ms viewport PNG p95 tail-latency trade-off; Strider keeps its
+capture guards, layout-metrics reads, and `"Chromium returned an empty image"` error clarification for attached
+browsers and callers who opt in.
 
-Captures can drive rendering and are not promised to be unobservable. With both paths, genuinely minimized
-windows under private Xvfb/Openbox remained natively minimized while capture transiently emitted visible/hidden
-page events and animation callbacks; matched no-capture controls emitted neither. All bounded captures returned
-exact interior pixels within ten seconds with live connections. The new path changed observed duration and
-callback counts; those observations do not isolate a new scheduling rule. Only Chromium 155.0.8059.79 on Linux
-was validated; other Chrome/Edge builds and desktop configurations remain unverified. Browser rolls must recheck
-capture, navigation, and genuine minimization, as the browser-pin notes require.
+Captures can drive rendering and are not promised to be unobservable. With both paths on Chromium 155.0.8059.79,
+genuinely minimized windows under private Xvfb/Openbox remained natively minimized while capture transiently
+emitted visible/hidden page events and animation callbacks; matched no-capture controls emitted neither. All
+bounded captures returned exact interior pixels within ten seconds with live connections. The new-surface path
+changed observed duration and callback counts without isolating a new scheduling rule. Only Chromium 155.0.8059.79
+on Linux was validated; other Chrome/Edge builds and desktop configurations remain unverified. Browser rolls must
+check whether Chromium has fixed issue 590196353 (or enabled `CDPScreenshotNewSurface` by default) before
+re-evaluating re-enabling it, and recheck capture, navigation, and genuine minimization, as the browser-pin notes
+require.
 
-Stock, independently constructed custom profiles, and attached browsers keep their behavior. Caller arguments
-remain verbatim after preset arguments. Chromium replaces repeated feature lists: a later enable list omitting
-the surface feature selects the older path on the tested build, and the effective disable list wins. Callers can
-retain the feature by including it in their own enable list, or explicitly disable it. Strider does not merge lists.
+`stock`, independently constructed custom profiles, and attached browsers keep their behavior. Caller arguments
+remain verbatim after preset arguments, and Strider does not merge feature lists. Callers who want the opt-in
+new-surface path can pass `--enable-features=CDPScreenshotNewSurface` in `args`; Chromium replaces repeated
+`--enable-features` and `--disable-features` lists with the last occurrence, and the effective disable list wins
+over enabled features.
 
-Rejected: keeping the legacy default and requiring raw opt-in, given the repeatable tail improvement and bounded
-compatibility checks; enabling automation alone, which contradicts concurrent's inheritance; rewriting caller
-feature lists, which changes raw argument semantics; removing navigation synchronization, adding retries, or
-repairing native screenshot pixels, none of which this launch setting justifies. No runtime version gate or
-assumed fallback for unknown feature names is introduced. The changed unstable default and narrowed previous
-observability contract require a minor release under the release policy, including the CLI launches using it.
+Rejected: keeping `CDPScreenshotNewSurface` enabled by default and waiting for upstream, which leaves sporadic
+empty-image failures on fresh or cold pages in default launches; adding hidden retries in the CDP capture adapter,
+which hides a feature-flag race behind extra latency on real empty-image failures; waiting for
+`requestAnimationFrame` in the page before capture, which deadlocks on open modal dialogs, fails with JavaScript
+disabled, and erases the latency gain; changing `automation` without `concurrent`, which breaks `concurrent`'s
+inheritance; rewriting caller feature lists, which changes raw argument semantics; and removing navigation
+synchronization or repairing native screenshot pixels. No runtime version gate or assumed fallback for unknown
+feature names is introduced. Changing the unstable default launch profile requires a minor release under the
+release policy.
 
 ## Checked actions on ordinary label descendants
 

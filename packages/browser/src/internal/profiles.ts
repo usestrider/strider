@@ -10,11 +10,11 @@ export type Profile = "stock" | "automation" | "concurrent"
  * Each profile's arguments.
  *
  * - `automation` turns off first-run, sync, update and crash-report prompts, the browser's own background
- *   traffic, and the component extensions that would otherwise attach as targets. Chromium also enables
- *   CDPScreenshotNewSurface to request repaint on a new surface for captures. Capture can drive rendering;
- *   the profile does not promise that captures are unobservable to the page. Chromium also hides infobars: Chrome
- *   for Testing adds an "automated testing only" one to each new window shortly after it opens, which takes about
- *   56 px from the page area and so changes the size a page had when it was created.
+ *   traffic, and the component extensions that would otherwise attach as targets. Chromium uses its default
+ *   screenshot path (leaving CDPScreenshotNewSurface off due to upstream Chromium bug 590196353); capture can
+ *   still drive rendering, and the profile does not promise that captures are unobservable to the page. Chromium
+ *   also hides infobars: Chrome for Testing adds an "automated testing only" one to each new window shortly after
+ *   it opens, which takes about 56 px from the page area and so changes the size a page had when it was created.
  * - `concurrent` includes all automation settings and adds the throttling switches for many pages at once.
  *   Pages can observe those (timer cadence, background rendering), so they are opt-in.
  */
@@ -34,7 +34,6 @@ const chromiumAutomation: ReadonlyArray<string> = [
   "--disable-prompt-on-repost",
   "--disable-component-extensions-with-background-pages",
   "--disable-features=Translate,MediaRouter,DialMediaRouteProvider,OptimizationHints,AutofillServerCommunication",
-  "--enable-features=CDPScreenshotNewSurface",
   "--metrics-recording-only",
   "--password-store=basic",
   "--use-mock-keychain"

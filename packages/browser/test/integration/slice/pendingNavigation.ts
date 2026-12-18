@@ -24,7 +24,7 @@ const site = Effect.fnUntraced(function*(skipPending = 0) {
     const answer = () => {
       log.push(`finished ${path}`)
       response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
-      response.end(`<title>${path}</title>`)
+      response.end(`<link rel="icon" href="data:,"><title>${path}</title>`)
     }
     if (path === "/c" && skipPending-- <= 0) {
       arrived()
@@ -61,6 +61,9 @@ export const pendingNavigation = (name: string, backend: Layer.Layer<Browser.Bro
             yield* Trace.record(context, { domSnapshots: true, network: true })
             const page = yield* context.newPage
             yield* page.goto(`${served.origin}/c`, { waitUntil: "load" })
+            // Chromium caches `cache-control: no-store` documents in BFCache unless a `no-store` JS subrequest
+            // disqualifies them before navigating away.
+            yield* page.evaluateInMainWorld(() => fetch("/no-store").then((response) => response.text()))
             yield* page.goto(`${served.origin}/a`, { waitUntil: "load" })
             served.log.length = 0
             yield* page.evaluateInMainWorld(() => {

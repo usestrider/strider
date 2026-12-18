@@ -3193,10 +3193,27 @@ export const declarations = (
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             if (challenges === "unsupported") {
-              // The browser waits on its own answer, and the navigation never commits
-              const waited = yield* Effect.flip(page.goto(`${origin}/auth`).pipe(Deadline.within("2 seconds")))
-              assert(Deadline.isTimeout(waited), String(waited))
-              assert.include(waited.message, `navigating to "${origin}/auth"`)
+              // WebKitGTK cancels a pending challenge when the view's load starts, so a challenge that reaches the
+              // browser before its own navigation's start fails as cancelled; otherwise the browser waits on its own
+              // answer until the deadline. Either way, the 401 never reaches the page.
+              const outcome = yield* Effect.flip(page.goto(`${origin}/auth`).pipe(Deadline.within("2 seconds")))
+              if (Deadline.isTimeout(outcome)) {
+                assert.include(outcome.message, `navigating to "${origin}/auth"`)
+                assert.strictEqual(
+                  Option.getOrUndefined(outcome.hint),
+                  "The navigation had no outcome before the deadline"
+                )
+              } else {
+                assert(Page.isPageError(outcome) && outcome.reason._tag === "NavigationFailed", String(outcome))
+                assert.include(outcome.reason.netError, "Load request cancelled")
+              }
+              assert.notStrictEqual(yield* page.url, `${origin}/auth`)
+              // On timeout the challenged navigation stays pending in PageState.navigating, so a locator read would
+              // wait on it until its own deadline (`page.url` reads the committed URL without waiting). On cancellation
+              // NavigationEnded has cleared the pending navigation.
+              if (!Deadline.isTimeout(outcome)) {
+                assert.strictEqual(yield* page.getByText("who are you?").count, 0)
+              }
               return
             }
             let target = page

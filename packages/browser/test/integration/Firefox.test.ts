@@ -129,6 +129,109 @@ describe("Firefox over WebDriver BiDi", () => {
         timeout
       )
 
+      it.effect(
+        "lists only a stock profile's real default-context tabs as its pages, not the hidden new-tab preload",
+        () =>
+          Effect.gen(function*() {
+            yield* useXvfb()
+            const created: Array<{ context: string; userContext: string; clientWindow: string; url: string }> = []
+            const added: Array<{ context: string; url: string }> = []
+            // Commands sent on the adapter's own connection, whose replies the adapter never sees
+            const baseId = 2_000_000_000
+            const replies = new Map<number, Deferred.Deferred<any>>()
+            let nextId = baseId
+            let send!: (message: string) => Effect.Effect<void, unknown>
+            const call = Effect.fnUntraced(function*(method: string, params: object) {
+              const id = nextId++
+              const reply = yield* Deferred.make<any>()
+              replies.set(id, reply)
+              yield* send(JSON.stringify({ id, method, params }))
+              return yield* Deferred.await(reply)
+            })
+            const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
+              const { transport } = yield* FirefoxLauncher.launch({
+                executablePath: executable,
+                headless: false,
+                profile: "stock"
+              })
+              send = transport.send
+              return yield* BidiAdapter.connect({
+                ...transport,
+                messages: transport.messages.pipe(
+                  Stream.tap((message) =>
+                    Effect.suspend(() => {
+                      const wire = JSON.parse(message)
+                      const reply = replies.get(wire.id)
+                      if (reply !== undefined) {
+                        replies.delete(wire.id)
+                        return Deferred.succeed(reply, wire.result ?? wire)
+                      }
+                      if (wire.method === "browsingContext.contextCreated" && wire.params.parent == null) {
+                        created.push(wire.params)
+                      }
+                      return Effect.void
+                    })
+                  ),
+                  Stream.filter((message) => {
+                    const id = JSON.parse(message).id
+                    return typeof id !== "number" || id < baseId
+                  })
+                )
+              }, {
+                sink: (fact) =>
+                  Effect.suspend(() => {
+                    if (fact._tag === "PageAdded") added.push({ context: fact.context, url: fact.url })
+                    return sink(fact)
+                  }),
+                ownership: "launched"
+              })
+            }))
+            yield* Effect.gen(function*() {
+              const browser = yield* StriderBrowser.Browser
+              const page = yield* StriderBrowser.newPage()
+              yield* page.goto("data:text/html,<title>page</title>")
+              // A real tab of the default context, which opens in a window of its own. It can't be taken to the URL
+              // the preload loads: Firefox refuses browsingContext.navigate to about:newtab ("not allowed in this
+              // context")
+              const context = yield* browser.defaultContext.control
+              yield* context.newPage
+              // Wait with a bounded deadline until Firefox positively announces at least one top-level default-context
+              // hidden preload that browsingContext.getTree omits
+              const deadline = Date.now() + 10_000
+              let treeContexts: ReadonlyArray<{ context: string; userContext: string; url: string }> = []
+              let hiddenPreloads: ReadonlyArray<{ context: string; userContext: string; url: string }> = []
+              while (Date.now() < deadline) {
+                treeContexts = (yield* call("browsingContext.getTree", { maxDepth: 0 })).contexts
+                const listed = new Set(treeContexts.map((each) => each.context))
+                hiddenPreloads = created.filter((each) => each.userContext === "default" && !listed.has(each.context))
+                if (hiddenPreloads.length > 0) break
+                yield* Effect.sleep("100 millis")
+              }
+              const announced = JSON.stringify({ created, treeContexts }, null, 2)
+              assert.isAbove(
+                hiddenPreloads.length,
+                0,
+                `Firefox did not announce a hidden default-context preload within 10 s: ${announced}`
+              )
+              const tabs = treeContexts.filter((each) => each.userContext === "default")
+                .map((each) => each.url).sort()
+              const pages = yield* Effect.forEach(yield* browser.defaultContext.pages, (each) => each.url)
+              assert.deepStrictEqual(
+                pages.map(String).sort(),
+                tabs,
+                `the default context's pages; announced ${announced}`
+              )
+              assert.deepStrictEqual(
+                added.filter((each) => each.context === browser.defaultContext.id).map((each) => String(each.url))
+                  .sort(),
+                tabs,
+                "the default context's PageAdded facts"
+              )
+            }).pipe(Effect.provide(backend))
+          }),
+        timeout
+      )
+
       it.effect("listens on the debugging port the caller's args set", () =>
         Effect.gen(function*() {
           const port = yield* freePort
@@ -148,6 +251,151 @@ describe("Firefox over WebDriver BiDi", () => {
             ).pipe(Effect.flip)
             assert(error._tag === "BrowserError" && error.reason._tag === "ProcessExited", String(error))
             assert.include(error.reason.hint, `port ${port}`)
+          }),
+        timeout
+      )
+
+      it.effect(
+        "lists a stock profile's hidden new-tab preload as a default-context page once Firefox makes it a tab",
+        () =>
+          Effect.gen(function*() {
+            yield* useXvfb()
+            const started = Date.now()
+            const events: Array<{ at: number; method: string; context: string; userContext?: string; url?: string }> =
+              []
+            const created: Array<{ context: string; userContext: string; clientWindow: string; url: string }> = []
+            // Commands sent on the adapter's own connection, whose replies the adapter never sees
+            const baseId = 2_000_000_000
+            const replies = new Map<number, Deferred.Deferred<any>>()
+            let nextId = baseId
+            let send!: (message: string) => Effect.Effect<void, unknown>
+            const call = Effect.fnUntraced(function*(method: string, params: object) {
+              const id = nextId++
+              const reply = yield* Deferred.make<any>()
+              replies.set(id, reply)
+              yield* send(JSON.stringify({ id, method, params }))
+              return yield* Deferred.await(reply)
+            })
+            const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
+              const { transport } = yield* FirefoxLauncher.launch({
+                executablePath: executable,
+                headless: false,
+                profile: "stock",
+                allowSystemAccess: true
+              })
+              send = transport.send
+              return yield* BidiAdapter.connect({
+                ...transport,
+                messages: transport.messages.pipe(
+                  Stream.tap((message) =>
+                    Effect.suspend(() => {
+                      const wire = JSON.parse(message)
+                      const reply = replies.get(wire.id)
+                      if (reply !== undefined) {
+                        replies.delete(wire.id)
+                        return Deferred.succeed(reply, wire.result ?? wire)
+                      }
+                      if (typeof wire.method === "string" && wire.method.startsWith("browsingContext.")) {
+                        const { context, userContext, url, parent } = wire.params
+                        if (parent == null) {
+                          events.push({ at: Date.now() - started, method: wire.method, context, userContext, url })
+                        }
+                        if (wire.method === "browsingContext.contextCreated" && parent == null) {
+                          created.push(wire.params)
+                        }
+                      }
+                      return Effect.void
+                    })
+                  ),
+                  Stream.filter((message) => {
+                    const id = JSON.parse(message).id
+                    return typeof id !== "number" || id < baseId
+                  })
+                )
+              }, { sink, ownership: "launched", allowSystemAccess: true })
+            }))
+            yield* Effect.gen(function*() {
+              const browser = yield* StriderBrowser.Browser
+              const context = yield* browser.defaultContext.control
+              yield* context.newPage
+              // Wait with a bounded deadline until Firefox positively announces a hidden default-context preload
+              // omitted from browsingContext.getTree
+              const preloadDeadline = Date.now() + 10_000
+              let preload: { context: string; userContext: string; clientWindow: string; url: string } | undefined
+              while (Date.now() < preloadDeadline) {
+                const current = (yield* call("browsingContext.getTree", { maxDepth: 0 })).contexts as ReadonlyArray<
+                  { context: string }
+                >
+                const listed = new Set(current.map((each) => each.context))
+                preload = created.findLast((each) => each.userContext === "default" && !listed.has(each.context))
+                if (preload !== undefined) break
+                yield* Effect.sleep("100 millis")
+              }
+              // Announced at about:newtab, or at about:blank when its navigation started first
+              assert(preload !== undefined, `no hidden default-context preload observed: ${JSON.stringify(created)}`)
+              const chrome = (yield* call("browsingContext.getTree", { "moz:scope": "chrome", maxDepth: 0 })).contexts
+                .find((each: { url: string }) => each.url.startsWith("chrome://browser/"))
+              const swapAt = Date.now() - started
+              // Firefox's own new-tab command, which takes the window's preloaded browser for the tab it opens
+              const opened = yield* call("script.evaluate", {
+                expression: `(() => {
+                  const navigables = ChromeUtils.importESModule("chrome://remote/content/shared/NavigableManager.sys.mjs").NavigableManager
+                  const windows = [...Services.wm.getEnumerator("navigator:browser")]
+                  const window = windows.find((each) => each.gBrowser.preloadedBrowser
+                    && navigables.getIdForBrowser(each.gBrowser.preloadedBrowser) === ${
+                  JSON.stringify(preload.context)
+                })
+                  if (!window) return JSON.stringify(windows.map((each) => each.gBrowser.preloadedBrowser
+                    && navigables.getIdForBrowser(each.gBrowser.preloadedBrowser)))
+                  const before = navigables.getIdForBrowser(window.gBrowser.preloadedBrowser)
+                  window.BrowserCommands.openTab()
+                  const selected = window.gBrowser.selectedBrowser
+                  return JSON.stringify({ before, selected: navigables.getIdForBrowser(selected), url: selected.currentURI.spec })
+                })()`,
+                target: { context: chrome.context },
+                awaitPromise: false
+              })
+              // Wait with a bounded deadline for the adopted preload to appear in browser.defaultContext.pages
+              const adoptDeadline = Date.now() + 10_000
+              let tree: ReadonlyArray<{ userContext: string; url: string }> = []
+              let tabs: Array<string> = []
+              let pages: Array<string> = []
+              while (Date.now() < adoptDeadline) {
+                tree = (yield* call("browsingContext.getTree", { maxDepth: 0 })).contexts
+                tabs = tree.filter((each) => each.userContext === "default").map((each) => each.url).sort()
+                pages = (yield* Effect.forEach(yield* browser.defaultContext.pages, (each) => each.url)).map(String)
+                  .sort()
+                if (tabs.includes("about:newtab") && pages.length === tabs.length && pages.includes("about:newtab")) {
+                  break
+                }
+                yield* Effect.sleep("50 millis")
+              }
+              const swap = JSON.stringify({ swapAt, opened, tree, events }, null, 2)
+              // The tab keeps the preload's context, which Firefox announces nothing more of
+              assert(opened.type === "success", swap)
+              const { before, selected } = JSON.parse(opened.result.value)
+              assert.strictEqual(selected, before, swap)
+              assert.strictEqual(before, preload.context, swap)
+              assert.include(tabs, "about:newtab", swap)
+              assert.deepStrictEqual(pages, tabs, swap)
+              const adopted = (yield* Effect.filter(yield* browser.defaultContext.pages, (each) =>
+                Effect.map(each.url, (url) =>
+                  String(url) === "about:newtab")))[0]!
+              const page = yield* adopted.control
+              assert.strictEqual(
+                yield* page.evaluate(() =>
+                  1 + 1
+                ),
+                2
+              )
+              assert.strictEqual(yield* page.locator("body").count, 1)
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => 2), 2)
+              yield* page.goto("data:text/html,<title>Adopted</title><button>Ready</button>", { waitUntil: "load" })
+              assert.strictEqual(yield* page.evaluate(() => document.title), "Adopted")
+              assert.strictEqual(yield* page.getByRole("button", { name: "Ready" }).count, 1)
+              yield* page.close()
+              assert.isFalse((yield* browser.defaultContext.pages).some((each) => each.id === page.id))
+            }).pipe(Effect.provide(backend))
           }),
         timeout
       )

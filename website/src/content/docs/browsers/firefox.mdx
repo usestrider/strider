@@ -62,6 +62,11 @@ const AdasFirefox = Firefox.layer({
 - `LaunchProfile.stock` sets nothing, for Firefox as a person's install shows it, with its first-run page, JSON
   viewer, and popups in tabs. [`LaunchProfile.concurrent`](/docs/tools/testing#concurrent-pages) also turns off
   background timer throttling, for pages that run side by side.
+- When new-tab preloading is on (as under `LaunchProfile.stock` or a `userDataDir` that keeps it), Firefox's hidden
+  `about:newtab` preloads stay out of `defaultContext.pages`. An external top-level `about:blank` or `about:newtab` tab
+  without an opener appears one round trip later once checked against Firefox's tab list, and a tab that takes a
+  preloaded browser appears as an adopted page once Firefox preloads the next browser, once the tab navigates to a URL
+  other than `about:blank` or `about:newtab`, or at a later tab-list check or resync.
 - A `userDataDir` of your own is never deleted. Its `user.js` keeps its own preferences; Strider's go in a block
   after them, and its defaults, such as `accessibility.tagged_pdf_output.enabled`, in a block before them, so a line
   of yours sets them otherwise.

@@ -29,6 +29,7 @@ import {
   navigableOf,
   type NavigationEntry,
   type RealmEntry,
+  sendInRealm,
   type State
 } from "./state.ts"
 import {
@@ -719,11 +720,16 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     navigable.restoring === restoration && !navigable.removed && !realm.ended && pendingRealm() === realm
   const complete = Effect.fnUntraced(function*(realm: RealmEntry) {
     if (!valid(realm)) return
-    const href = yield* state.send(Script.evaluate({
-      expression: "location.href",
-      target: { realm: realm.bidi },
-      awaitPromise: false
-    })).pipe(
+    const href = yield* sendInRealm(
+      state,
+      realm,
+      Script.evaluate({
+        expression: "location.href",
+        target: { realm: realm.bidi },
+        awaitPromise: false
+      }),
+      () => valid(realm)
+    ).pipe(
       Effect.map((result) =>
         result.type === "success" && result.result.type === "string" ? result.result.value : undefined
       ),

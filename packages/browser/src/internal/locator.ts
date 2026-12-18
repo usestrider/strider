@@ -537,7 +537,14 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       for (let index = found.routed.hops.length - 1; index >= 0; index--) {
         const hop = found.routed.hops[index]!
         const parent = yield* Effect.acquireRelease(
-          Runtime.elementIn(runtime, hop.document, hop.steps, { scroll: false }, record.id).pipe(
+          Runtime.elementIn(
+            runtime,
+            hop.document,
+            hop.steps,
+            { scroll: false },
+            record.id,
+            found.routed.hops.slice(0, index)
+          ).pipe(
             Effect.mapError(sendFailure)
           ),
           (parent) => Option.isSome(parent) && parent.value._tag === "Found" ? release(parent.value.node) : Effect.void
@@ -655,14 +662,17 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         let navigating = false
         // Each iframe on the way, named in the document it is in, innermost first: each document is asked in its own
         // realm, so a cross-origin frame's iframe is named by its parent
-        for (const hop of [...answer.routed.hops].reverse()) {
+        for (const [index, hop] of [...answer.routed.hops.entries()].reverse()) {
           if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
             navigating = true
             break
           }
           const response = yield* Effect.raceFirst(
             Effect.map(
-              Runtime.sendToDocument(runtime, page, hop.document, request(hop.steps), id).pipe(
+              Runtime.sendToDocument(runtime, page, hop.document, {
+                ...request(hop.steps),
+                ...Runtime.shownAt(answer.routed.hops, index)
+              }, id).pipe(
                 Effect.mapError(failed)
               ),
               (value) => ({ _tag: "Answer" as const, value })
@@ -2009,7 +2019,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const translated = yield* this.translate(
         answer.routed,
         response.point,
-        { inViewport: true, receivesPointer: false },
+        { visible: true, inViewport: true, receivesPointer: false },
         id
       ).pipe(Effect.mapError((failure) => this.sendFailure("Locator.dragTo", failure, record)))
       if (translated._tag === "Navigating") return translated
@@ -2266,14 +2276,16 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         document: hop.document,
         steps: hop.steps,
         ancestor: true,
-        identity: hop.identity
+        identity: hop.identity,
+        shown: Runtime.shownAt(routed.hops, index)
       })),
       {
         frame: routed.hops.at(-1)?.frame ?? page.id,
         document: routed.document,
         steps: Runtime.split(this.steps).last,
         ancestor: false,
-        identity: undefined
+        identity: undefined,
+        shown: Runtime.shownAt(routed.hops, routed.hops.length)
       }
     ]
     const documents = targets.map((target) => target.document)
@@ -2425,7 +2437,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                   steps: target.steps,
                   ancestor: target.ancestor,
                   ...(target.identity === undefined ? {} : { identity: target.identity }),
-                  guard
+                  guard,
+                  ...target.shown
                 }),
                 (value) => ({ _tag: "Guard" as const, value })
               ),
@@ -2710,7 +2723,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   translate(
     routed: Runtime.Routed,
     point: { readonly x: number; readonly y: number },
-    checks: { readonly inViewport: boolean; readonly receivesPointer: boolean },
+    checks: { readonly visible: boolean; readonly inViewport: boolean; readonly receivesPointer: boolean },
     id: Diagnostics.OperationId
   ): Effect.Effect<
     | {
@@ -2739,9 +2752,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               op: "frame",
               steps: hop.steps,
               scroll: checks.inViewport,
+              visible: checks.visible,
               cap: Runtime.roundCap((yield* Operation.record).left()),
               point: checks.receivesPointer ? at : null,
-              identity: hop.identity
+              identity: hop.identity,
+              ...Runtime.shownAt(routed.hops, index)
             }, id),
             (value) => ({ _tag: "Answer" as const, value })
           ),
@@ -2753,6 +2768,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           return { _tag: "NotReady", reason: { _tag: "NoMatch" } } as const
         }
         const frame = answer.value.value
+        if (checks.visible && frame.shown === "hidden") {
+          return { _tag: "NotReady", reason: { _tag: "NotVisible" } } as const
+        }
         // The iframe moved into view: the point inside it is right, but the next round reads it again
         if (frame.scrolled) return { _tag: "NotReady", reason: { _tag: "OutsideViewport" } } as const
         if (frame.covered !== null) return { _tag: "NotReady", reason: frame.covered } as const
@@ -2785,7 +2803,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     const page = this.owner.page
     const targetFrame = routed.hops.at(-1)?.frame ?? page.id
     return Effect.gen({ self: this }, function*() {
-      for (const hop of routed.hops) {
+      for (const [index, hop] of routed.hops.entries()) {
         if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
           return { _tag: "Navigating", frame: targetFrame } as const
         }
@@ -2795,7 +2813,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               op: "frameFocus",
               steps: hop.steps,
               identity: hop.identity,
-              orNothing
+              orNothing,
+              ...Runtime.shownAt(routed.hops, index)
             }, id).pipe(
               Effect.mapError((failure) =>
                 failure._tag === "Deadline" ? failure : this.sendFailure(operation, failure, record)

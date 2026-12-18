@@ -976,7 +976,7 @@ const runEvaluate = Effect.fnUntraced(function*(
   call: Adapter.EvaluationCall,
   waitForDelivery: boolean
 ) {
-  // A dedicated worker's evaluations wait until its script has loaded or it has ended (`workerGate` in
+  // A dedicated worker's evaluations wait until its script has loaded or it has ended (`attached` / `workerGate` in
   // targets.ts); the operation's deadline bounds the wait, and an ended worker's realm is gone when looked up again
   const held = (yield* realmOf(state, id)).target.scriptLoaded
   if (held !== undefined) yield* Deferred.await(held)

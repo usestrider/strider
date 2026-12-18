@@ -27,7 +27,7 @@ import {
   scaleOfContext,
   withFocusPermit
 } from "./automation.ts"
-import { overrideCapability } from "./capabilities.ts"
+import { noChallenges, overrideCapability } from "./capabilities.ts"
 import * as FileChooser from "./fileChooser.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { type ContextEntry, type PageEntry, placement, type State, type TargetEntry } from "./state.ts"
@@ -341,12 +341,7 @@ export const declare = Effect.fnUntraced(
       )
     }
     if (declaration._tag === "Challenges") {
-      return yield* Effect.fail(
-        Kit.unsupported(
-          "network.challenges",
-          "a challenge waits on the MiniBrowser, and neither the inspector nor Automation can answer it"
-        )
-      )
+      return yield* Effect.fail(Kit.unsupported("network.challenges", noChallenges))
     }
     // Pair before registering a page override, so afterPairing cannot apply this new setting twice.
     if (declaration._tag === "Override" && pageKinds.has(declaration.override._tag)) {
