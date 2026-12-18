@@ -1407,6 +1407,7 @@ describe("CDP crash session cleanup", () => {
         state.targets.set(childSession, child)
         state.targetsById.set("child", child)
 
+        state.pressedAt.set(page.id, { x: 40, y: 50, id: 1, watched: false })
         state.pressedOn.set(page.id, { target: child, x: 10, y: 10 })
         state.touchCapture.set(page.id, { target: child, x: 10, y: 10 })
         state.pointerOn.set(page.id, child)
@@ -1415,6 +1416,7 @@ describe("CDP crash session cleanup", () => {
         const handlers = Targets.register(Kit.handlers<State.Event>())
         handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 1 })
         assert.isFalse(state.pressedOn.has(page.id))
+        assert.isFalse(state.pressedAt.has(page.id), "the next held move must not hit-test the lost press")
         assert.isFalse(state.touchCapture.has(page.id))
         assert.isFalse(state.pointerOn.has(page.id))
         assert.deepStrictEqual(state.pressedIn.get(page.id), [mainFrame])
@@ -4635,6 +4637,7 @@ describe("CDP closed-shadow drag watching", () => {
       assert.deepStrictEqual(evaluatedContexts.slice().sort(), [2, 3])
       assert.isTrue(state.pressedAt.get(page.id)?.watched)
 
+      evaluatedContexts.length = 0
       // Second held move during the same press does not re-run watchPressedShadowRoots
       yield* CdpInput.dispatchInput(
         state,
@@ -4642,6 +4645,11 @@ describe("CDP closed-shadow drag watching", () => {
         [{ _tag: "Mouse", type: "move", x: 65, y: 75, button: "left", buttons: 3, clickCount: 0, modifiers }],
         childInputFrame,
         [childFrame.id]
+      )
+      assert.deepStrictEqual(
+        evaluatedContexts.slice().sort(),
+        [2, 3],
+        "the hit frame can start the drag on a later move"
       )
       assert.strictEqual(hitQueries.length, 1)
 
@@ -6772,9 +6780,11 @@ describe("CdpAdapter state", () => {
       state.navigables.set(child.id, child)
       parent.children.add(child)
       state.pressedIn.set(page.id, [child])
+      state.pressedAt.set(page.id, { x: 40, y: 50, id: 1, watched: false })
       state.pressedOn.set(page.id, { target: owner, x: 30, y: 30 })
       Tree.removeFrame(state, child, new Target.FrameDetached({}), "cdp:Page.frameDetached")
       assert.isFalse(state.pressedOn.has(page.id), "the detached target must receive no later mouse input")
+      assert.isFalse(state.pressedAt.has(page.id), "the next held move must not hit-test the lost press")
       assert.isFalse(state.pressedIn.get(page.id)?.includes(child) ?? false)
     }))
 

@@ -2057,6 +2057,21 @@ describe("Chromium adapter, CDP only", () => {
               yield* page.locator("#host").dragTo(page.locator("#target"))
               const log = yield* page.evaluateInMainWorld(() => (window as any).log)
               assert.strictEqual(log, "1234", order.join(", "))
+
+              // The pressed node is a light-DOM child distributed into the draggable host.
+              order.length = 0
+              const slotted = `<div id="host" draggable="true" style="width:80px;height:80px">
+                <span style="display:block;width:80px;height:80px">Source</span></div>
+                <script>host.attachShadow({mode:"closed"}).innerHTML="<slot></slot>"</script>
+                <div id="target" style="width:80px;height:80px" ondragover="event.preventDefault()"
+                  ondrop="this.textContent='Dropped'">Target</div>`
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(slotted)}`, { waitUntil: "load" })
+              yield* page.locator("#host").dragTo(page.locator("#target"))
+              assert.strictEqual(
+                yield* page.locator("#target").evaluate((el) => el.textContent),
+                "Dropped",
+                order.join(", ")
+              )
             }).pipe(Effect.provide(backend))
           }),
         timeout
@@ -2113,6 +2128,64 @@ describe("Chromium adapter, CDP only", () => {
                 }))
                 assert.strictEqual(yield* resolved.evaluateInMainWorld(() => (window as any).log), "1234")
               }))
+            }),
+          timeout
+        )
+
+        it.effect(
+          "observes an abandoned drag in a closed root reused after document.open()",
+          () =>
+            Effect.gen(function*() {
+              const served = yield* site
+              const fixture = `<div id="host"></div><script>
+                const root = host.attachShadow({mode:"closed"});
+                root.innerHTML = '<div draggable="true" style="width:80px;height:80px">Source</div>';
+                window.replaceDocument = () => {
+                  const saved = host;
+                  document.open();
+                  document.write("<body></body>");
+                  document.close();
+                  document.body.append(saved);
+                  root.firstChild.ondragstart = event => event.target.remove();
+                };
+              </script>`
+              const page = yield* Browser.newPage()
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(fixture)}`)
+              yield* page.mouse.move({ x: 30, y: 30 })
+              const first = yield* page.mouse.hold("left")
+              yield* page.mouse.move({ x: 31, y: 30 })
+              yield* first.release
+              yield* page.evaluateInMainWorld(() =>
+                (window as unknown as { replaceDocument(): void }).replaceDocument()
+              )
+              const second = yield* page.mouse.hold("left")
+              yield* page.mouse.move({ x: 200, y: 30 }).pipe(Deadline.within("3 seconds"))
+              yield* second.release
+              assert.isTrue(yield* page.evaluateInMainWorld(() => document.querySelector("#host")!.clientHeight === 0))
+            }),
+          timeout
+        )
+
+        it.effect(
+          "finishes a held move when a closed-root capture listener removes the source and stops dragstart",
+          () =>
+            Effect.gen(function*() {
+              const served = yield* site
+              const fixture = `<div id="host"></div><script>
+                const root = host.attachShadow({mode:"closed"});
+                root.innerHTML = '<div draggable="true" style="width:80px;height:80px">Source</div>';
+                root.addEventListener("dragstart", event => {
+                  event.stopImmediatePropagation();
+                  event.target.remove();
+                }, true);
+              </script>`
+              const page = yield* Browser.newPage()
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(fixture)}`)
+              yield* page.mouse.move({ x: 30, y: 30 })
+              const held = yield* page.mouse.hold("left")
+              yield* page.mouse.move({ x: 200, y: 30 }).pipe(Deadline.within("3 seconds"))
+              yield* held.release
+              assert.isTrue(yield* page.evaluateInMainWorld(() => document.querySelector("#host")!.clientHeight === 0))
             }),
           timeout
         )
