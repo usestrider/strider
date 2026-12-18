@@ -388,7 +388,31 @@ export interface Hop {
    * removed: the engine's answers for the steps say whether the iframe they find still has this identity.
    */
   readonly identity: string
+  /** How the iframe shows the frame's document, in the document it is in, as its lookup answered. */
+  readonly shown: Engine.FrameShown
 }
+
+/**
+ * How the iframes on the way show the document they lead to: hidden when one isn't rendered, rendered when one is
+ * transparent, and nothing to say for a page's own document.
+ */
+const frameShown = (hops: ReadonlyArray<Hop> | undefined): { readonly frameShown?: Engine.FrameShown } =>
+  hops === undefined || hops.length === 0 ? {} : {
+    frameShown: hops.some((hop) => hop.shown === "hidden")
+      ? "hidden"
+      : hops.some((hop) => hop.shown === "rendered")
+      ? "rendered"
+      : "visible"
+  }
+
+/**
+ * How the iframes on the way show the document of the hop at `index`, the one its iframe is in: those of the hops
+ * before it, so a request into that document carries its own reading.
+ */
+export const shownAt = (
+  hops: ReadonlyArray<Hop>,
+  index: number
+): { readonly frameShown?: Engine.FrameShown } => frameShown(hops.slice(0, index))
 
 /**
  * Where a request went: its document, and the iframes entered on the way, outermost first. For a lookup that
@@ -578,8 +602,13 @@ type Element =
     readonly node: Adapter.NodeBinding
     /** Asked for, the iframe's identity with the frame it holds; `null` when it holds none. */
     readonly identity?: string | null
+    /** Asked for with the identity, how the iframe shows the document it holds, in its own document. */
+    readonly shown?: Engine.FrameShown
   }
   | { readonly _tag: "Response"; readonly response: Engine.Response }
+
+const isFrameShown = (value: unknown): value is Engine.FrameShown =>
+  value === "visible" || value === "rendered" || value === "hidden"
 
 export const elementIn = (
   runtime: Runtime,
@@ -592,6 +621,8 @@ export const elementIn = (
     readonly identify?: boolean
   } | null,
   id: Diagnostics.OperationId,
+  /** The iframes entered on the way to `document`, whose visibility its lookup judges by. */
+  hops: ReadonlyArray<Hop> | undefined,
   /** Answer the control the element stands for, as a form action acts on: a label's control. */
   control = false
 ): Effect.Effect<Option.Option<Element>, SendFailure> =>
@@ -605,6 +636,7 @@ export const elementIn = (
       scroll: frame?.scroll ?? false,
       ...(frame?.validationSteps === undefined ? {} : { validationSteps: frame.validationSteps }),
       ...(frame?.identify === true ? { identify: true } : {}),
+      ...frameShown(hops),
       ...(control ? { control: true } : {})
     }),
     id,
@@ -616,16 +648,18 @@ export const elementIn = (
         if (value.type === "node" && value.node !== undefined) {
           return Effect.succeed(Option.some<Element>({ _tag: "Found", node: value.node }))
         }
-        if (value.type === "array" && value.value?.length === 2) {
-          const [node, identity] = value.value
+        if (value.type === "array" && value.value?.length === 3) {
+          const [node, identity, shown] = value.value
           if (
             node!.type === "node" && node!.node !== undefined &&
-            (identity!.type === "string" || identity!.type === "null")
+            (identity!.type === "string" || identity!.type === "null") &&
+            shown!.type === "string" && isFrameShown(shown!.value)
           ) {
             return Effect.succeed(Option.some<Element>({
               _tag: "Found",
               node: node!.node,
-              identity: identity!.type === "string" ? identity!.value : null
+              identity: identity!.type === "string" ? identity!.value : null,
+              shown: shown!.value
             }))
           }
         }
@@ -667,11 +701,12 @@ const descendants = (
   page: Model.PageEntry,
   document: Target.DocumentId,
   id: Diagnostics.OperationId,
-  hops: ReadonlyArray<Hop> = []
+  hops: ReadonlyArray<Hop> = [],
+  rootDepth = hops.length
 ): Effect.Effect<Array<{ readonly document: Target.DocumentId; readonly hops: ReadonlyArray<Hop> }>, SendFailure> =>
   Effect.gen(function*() {
-    const currentFrame = hops.at(-1)?.frame
-    const rawCounted = askIn(runtime, document, { op: "count", steps: frameElements }, id)
+    const currentFrame = hops.length > rootDepth ? hops.at(-1)?.frame : undefined
+    const rawCounted = askIn(runtime, document, { op: "count", steps: frameElements, ...frameShown(hops) }, id)
     const counted = currentFrame === undefined
       ? yield* rawCounted
       : Option.flatten(
@@ -681,14 +716,15 @@ const descendants = (
     const found: Array<{ readonly document: Target.DocumentId; readonly hops: ReadonlyArray<Hop> }> = []
     for (let index = 0; index < counted.value.count; index++) {
       const steps: ReadonlyArray<Engine.Step> = [...frameElements, { _tag: "Nth", index }]
-      const rawElement = elementIn(runtime, document, steps, { scroll: false, identify: true }, id)
+      const rawElement = elementIn(runtime, document, steps, { scroll: false, identify: true }, id, hops)
       const element = currentFrame === undefined
         ? Option.some(yield* rawElement)
         : yield* Effect.raceFirst(Effect.map(rawElement, Option.some), navigationPending(page, currentFrame))
       if (Option.isNone(element)) return []
       if (Option.isNone(element.value) || element.value.value._tag !== "Found") continue
       const identity = element.value.value.identity
-      if (identity === undefined || identity === null) continue
+      const shown = element.value.value.shown
+      if (identity === undefined || identity === null || shown === undefined) continue
       const rawFrame = runtime.model.adapter.contentFrame(element.value.value.node).pipe(
         Effect.catch((error) =>
           isMoved(error) ? Effect.succeedNone : Effect.fail(fromAdapter(error, id, runtime.backend))
@@ -702,9 +738,9 @@ const descendants = (
       if (pendingNavigation(page.state.getUnsafe(), page.id, frame.value.value) !== undefined) continue
       const child = yield* runtime.model.documentOf(frame.value.value)
       if (Option.isNone(child)) continue
-      const path = [...hops, { document, steps, frame: frame.value.value, identity }]
+      const path = [...hops, { document, steps, frame: frame.value.value, identity, shown }]
       const nested = yield* Effect.raceFirst(
-        Effect.map(descendants(runtime, page, child.value, id, path), Option.some),
+        Effect.map(descendants(runtime, page, child.value, id, path, rootDepth), Option.some),
         navigationPending(page, frame.value.value)
       )
       if (Option.isNone(nested)) continue
@@ -720,20 +756,21 @@ type Search =
   | { readonly _tag: "Answer"; readonly response: Engine.Response }
 
 /**
- * Tests `steps` in `document` and in the document of each frame under it: they go on in the one with matches, and
- * more than one is a strictness failure, whichever loaded first. A frame with no document yet or a pending
- * cross-document navigation is skipped. Steps that begin with a snapshot's ref go to the ref's own document, when
- * it is one of these.
+ * Tests `steps` in `document`, entered through `hops`, and in the document of each frame under it: they go on in the
+ * one with matches, and more than one is a strictness failure, whichever loaded first. A frame with no document yet
+ * or a pending cross-document navigation is skipped. Steps that begin with a snapshot's ref go to the ref's own
+ * document, when it is one of these.
  */
 const search = (
   runtime: Runtime,
   page: Model.PageEntry,
   document: Target.DocumentId,
   steps: ReadonlyArray<Engine.Step>,
-  id: Diagnostics.OperationId
+  id: Diagnostics.OperationId,
+  hops: ReadonlyArray<Hop>
 ): Effect.Effect<Search, SendFailure> =>
   Effect.gen(function*() {
-    const documents = [{ document, hops: [] as ReadonlyArray<Hop> }, ...yield* descendants(runtime, page, document, id)]
+    const documents = [{ document, hops }, ...yield* descendants(runtime, page, document, id, hops)]
     const enter = (each: (typeof documents)[number]): Search => ({ _tag: "One", ...each })
     const first = steps[0]
     if (first !== undefined && first._tag === "Ref") {
@@ -744,9 +781,9 @@ const search = (
     }
     const matched: Array<{ readonly each: (typeof documents)[number]; readonly response: Engine.Response }> = []
     for (const each of documents) {
-      const frame = each.hops.at(-1)?.frame
+      const frame = each.hops.length > hops.length ? each.hops.at(-1)?.frame : undefined
       if (frame !== undefined && pendingNavigation(page.state.getUnsafe(), page.id, frame) !== undefined) continue
-      const rawFound = askIn(runtime, each.document, { op: "candidates", steps }, id)
+      const rawFound = askIn(runtime, each.document, { op: "candidates", steps, ...frameShown(each.hops) }, id)
       const found = frame === undefined
         ? yield* rawFound
         : Option.flatten(yield* Effect.raceFirst(Effect.map(rawFound, Option.some), navigationPending(page, frame)))
@@ -803,7 +840,10 @@ const route = (
         steps = part.slice(1)
         if (navigatingNow(currentFrame)) return Option.some<Navigating>({ _tag: "Navigating", frame: currentFrame })
         const found = yield* Effect.raceFirst(
-          Effect.map(search(runtime, page, document, steps, id), (value) => ({ _tag: "Found" as const, value })),
+          Effect.map(
+            search(runtime, page, document, steps, id, [...hops]),
+            (value) => ({ _tag: "Found" as const, value })
+          ),
           Effect.as(navigationPending(page, currentFrame), { _tag: "Navigating" as const })
         )
         if (found._tag === "Navigating") {
@@ -820,7 +860,8 @@ const route = (
               : { _tag: "Answer", routed, response: found.value.response }
           )
         }
-        hops.push(...found.value.hops)
+        // The search's hops begin with those entered already
+        hops.splice(0, hops.length, ...found.value.hops)
         document = found.value.document
         const enteredFrame = hops.at(-1)?.frame ?? page.id
         if (navigatingNow(enteredFrame)) return Option.some<Navigating>({ _tag: "Navigating", frame: enteredFrame })
@@ -834,11 +875,18 @@ const route = (
       if (navigatingNow(frameHere)) return Option.some<Navigating>({ _tag: "Navigating", frame: frameHere })
       const found = yield* Effect.raceFirst(
         Effect.map(
-          elementIn(runtime, document, steps, {
-            scroll,
-            identify: true,
-            ...(hops.length === 0 ? { validationSteps } : {})
-          }, id),
+          elementIn(
+            runtime,
+            document,
+            steps,
+            {
+              scroll,
+              identify: true,
+              ...(hops.length === 0 ? { validationSteps } : {})
+            },
+            id,
+            hops
+          ),
           (value) => ({ _tag: "Element" as const, value })
         ),
         Effect.as(navigationPending(page, frameHere), { _tag: "Navigating" as const })
@@ -898,8 +946,11 @@ const route = (
           : Option.some<Route>({ _tag: "Missing", routed })
       }
       const identity = element.identity
-      if (identity === undefined || identity === null) return Option.some<Route>({ _tag: "Missing", routed })
-      hops.push({ document, steps, frame: childFrame, identity })
+      const shown = element.shown
+      if (identity === undefined || identity === null || shown === undefined) {
+        return Option.some<Route>({ _tag: "Missing", routed })
+      }
+      hops.push({ document, steps, frame: childFrame, identity, shown })
       document = next.value
     }
     const targetFrame = hops.at(-1)?.frame ?? page.id
@@ -1053,9 +1104,12 @@ const prepareRound = Effect.fnUntraced(function*(
     ((request.action._tag === "Point" && (request.action.position === null || request.checks.inViewport)) ||
       request.checks.receivesPointer)
   ) {
+    if (request.checks.visible && routed.hops.some((hop) => hop.shown === "hidden")) {
+      return { _tag: "Prepared", clip: undefined, frameOrigin: undefined } as const
+    }
     const targetFrame = routed.hops.at(-1)?.frame ?? page.id
     // Read each ancestor in its own document: this also works across origin and process boundaries.
-    for (const hop of routed.hops) {
+    for (const [index, hop] of routed.hops.entries()) {
       if (!waitForNavigation && pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
         return { _tag: "Navigating", frame: targetFrame } as const
       }
@@ -1065,10 +1119,12 @@ const prepareRound = Effect.fnUntraced(function*(
             op: "frame",
             steps: hop.steps,
             scroll: request.checks.inViewport,
+            visible: request.checks.visible,
             cap: request.cap,
             point: null,
             identity: hop.identity,
-            ...(clip === undefined ? {} : { clip })
+            ...(clip === undefined ? {} : { clip }),
+            ...shownAt(routed.hops, index)
           }, id),
           (value) => ({ _tag: "Answer" as const, value })
         ),
@@ -1102,6 +1158,7 @@ const prepareRound = Effect.fnUntraced(function*(
       }
       // Steps that find another iframe than the route's would read another frame's geometry: route again
       if (answer.value.value.held !== true) return { _tag: "Moved" } as const
+      if (request.checks.visible && answer.value.value.shown === "hidden") return { _tag: "Moved" } as const
       if (answer.value.value.scrolled) {
         return {
           _tag: "Answer",
@@ -1244,8 +1301,8 @@ const sendRoutedImpl = (
                   cap: Math.min(request.cap, roundCap(yield* BrowserClock.left(at)))
                 }
                 : request
-              return JSON.stringify(
-                retarget(
+              return JSON.stringify({
+                ...retarget(
                   current.op === "act" && (clip !== undefined || frameOrigin !== undefined)
                     ? {
                       ...current,
@@ -1255,8 +1312,9 @@ const sendRoutedImpl = (
                     : current,
                   last,
                   route._tag === "Missing"
-                )
-              )
+                ),
+                ...frameShown(routed.hops)
+              })
             }),
             id,
             undefined,
@@ -1531,6 +1589,7 @@ export const sendCooperative = <E, R>(
           ) return { _tag: "Changed" as const }
           return { _tag: "Same" as const, route: again.value }
         })
+        let currentShown = frameShown(destination.hops).frameShown
         let navigated = false
         const navigationResult = () =>
           waitForNavigation
@@ -1546,18 +1605,21 @@ export const sendCooperative = <E, R>(
           )
         const drive = Effect.gen(function*() {
           const budget = yield* BrowserClock.left(at)
-          const current = retarget(
-            request.op === "act" && prepared._tag === "Prepared" &&
-              (prepared.clip !== undefined || prepared.frameOrigin !== undefined)
-              ? {
-                ...request,
-                ...(prepared.clip === undefined ? {} : { clip: prepared.clip }),
-                ...(prepared.frameOrigin === undefined ? {} : { frameOrigin: prepared.frameOrigin })
-              }
-              : request,
-            last,
-            routed._tag === "Missing"
-          ) as Engine.CooperativeRequest
+          const current = {
+            ...retarget(
+              request.op === "act" && prepared._tag === "Prepared" &&
+                (prepared.clip !== undefined || prepared.frameOrigin !== undefined)
+                ? {
+                  ...request,
+                  ...(prepared.clip === undefined ? {} : { clip: prepared.clip }),
+                  ...(prepared.frameOrigin === undefined ? {} : { frameOrigin: prepared.frameOrigin })
+                }
+                : request,
+              last,
+              routed._tag === "Missing"
+            ),
+            ...frameShown(destination.hops)
+          } as Engine.CooperativeRequest
           started = true
           const initial = yield* raceNavigation(
             command({ command: "start", request: current, budget, final: options?.final === true })
@@ -1621,7 +1683,7 @@ export const sendCooperative = <E, R>(
               navigated = true
               return navigationResult()
             }
-            const decision = checkedDecision.value
+            let decision = checkedDecision.value
             const left = yield* BrowserClock.left(at)
             if (left <= 0) return "Expired" as const
             if (decision === "restart") {
@@ -1645,6 +1707,11 @@ export const sendCooperative = <E, R>(
               return Option.some(again.value)
             }
             if (again.value._tag === "Changed") return Option.none()
+            const nextShown = frameShown(again.value.route.routed.hops).frameShown
+            if (request.op === "act" && nextShown !== currentShown) {
+              currentShown = nextShown
+              if (decision === "continue") decision = "invalidate"
+            }
             // A handler invalidates viewport coordinates as well as samples and resolved elements.
             if (decision === "invalidate") {
               const reprepared = yield* raceNavigation(
@@ -1670,7 +1737,8 @@ export const sendCooperative = <E, R>(
               ...(prepared._tag === "Prepared" && prepared.clip !== undefined ? { clip: prepared.clip } : {}),
               ...(prepared._tag === "Prepared" && prepared.frameOrigin !== undefined
                 ? { frameOrigin: prepared.frameOrigin }
-                : {})
+                : {}),
+              ...frameShown(again.value.route.routed.hops)
             }
             if (!applying) {
               const resumed = yield* raceNavigation(command(resumePayload))
@@ -1846,7 +1914,9 @@ export const insertText = (
           { _tag: "Nth", index: response.index }
         ],
         null,
-        id
+        id,
+        // The focus leads here, not a route: the lookup is by position, which judges no visibility
+        undefined
       )
       if (Option.isNone(found) || found.value._tag !== "Found") return "nothing"
       const frame = yield* runtime.model.adapter.contentFrame(found.value.node).pipe(
@@ -1934,12 +2004,14 @@ export const elementInDocument = (
   page: Model.PageEntry,
   document: Target.DocumentId,
   steps: ReadonlyArray<Engine.Step>,
-  id: Diagnostics.OperationId
+  id: Diagnostics.OperationId,
+  /** The iframes entered on the way to `document`, whose visibility its lookup judges by. */
+  hops: ReadonlyArray<Hop> | undefined
 ): Effect.Effect<Option.Option<Element>, SendFailure> =>
   Effect.raceFirst(
     Effect.suspend(() =>
       Option.isSome(runtime.model.document(document))
-        ? elementIn(runtime, document, steps, null, id)
+        ? elementIn(runtime, document, steps, null, id, hops)
         : Effect.succeedNone
     ),
     promptBlocked(page)
@@ -1979,7 +2051,7 @@ const elementImpl = (
         }
         return Effect.raceFirst(
           Effect.map(
-            elementIn(runtime, route.routed.document, last, null, id, control),
+            elementIn(runtime, route.routed.document, last, null, id, route.routed.hops, control),
             (value) => ({ _tag: "Element" as const, value })
           ),
           Effect.as(navigationPending(page, targetFrame), { _tag: "Navigating" as const })
@@ -2094,7 +2166,7 @@ export const elements = (
               runtime,
               routed.document,
               Engine.element,
-              JSON.stringify({ steps: last, all: true }),
+              JSON.stringify({ steps: last, all: true, ...frameShown(routed.hops) }),
               id,
               true
             ),

@@ -157,7 +157,15 @@ export const take = (
     ): Effect.fn.Return<ReadonlyArray<Engine.SnapNode>, Runtime.SendFailure> {
       if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, parentFrame) !== undefined) return []
       const found = yield* Effect.raceFirst(
-        Runtime.elementInDocument(owner.runtime, owner.page, parentDocument, [iframeStep], id),
+        Runtime.elementInDocument(
+          owner.runtime,
+          owner.page,
+          parentDocument,
+          [iframeStep],
+          id,
+          // A single Ref lookup by snapshot identity, which judges no visibility
+          undefined
+        ),
         Runtime.navigationPending(owner.page, parentFrame)
       )
       if (Option.isNone(found) || found.value._tag !== "Found") return []
