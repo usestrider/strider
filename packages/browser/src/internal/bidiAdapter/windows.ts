@@ -20,7 +20,11 @@ export const blankUserContext = "default"
 /** A context held back as a possible blank tab, with the frames found in it, which are folded with it. */
 export interface Parked {
   readonly info: Held
-  readonly adopted: boolean
+  adopted: boolean
+  /** Whether a tree has listed it, so it is a tab, not a preload a tree has yet to tell from one. */
+  listed: boolean
+  /** The receive sequence number of its announcement, so a later preload settle only trusts trees received after it. */
+  readonly at: number
 }
 
 /** A held context and its frames, which grow as frames are created in it and shrink as they end. */
@@ -28,7 +32,11 @@ export interface Held extends BrowsingContext.Info {
   readonly children: Array<Held>
 }
 
-const own = (info: BrowsingContext.Info): Held => ({ ...info, children: (info.children ?? []).map(own) })
+const own = (info: BrowsingContext.Info, parent: BrowsingContext.BrowsingContext | null = null): Held => ({
+  ...info,
+  parent: info.parent ?? parent ?? null,
+  children: (info.children ?? []).map((child) => own(child, info.context))
+})
 
 /** The held context or frame of that id, if any. */
 const find = (contexts: ReadonlyArray<Held>, context: string): Held | undefined => {
@@ -46,10 +54,10 @@ const find = (contexts: ReadonlyArray<Held>, context: string): Held | undefined 
  */
 const refresh = (held: Held, info: BrowsingContext.Info) => {
   const { children, ...fields } = info
-  Object.assign(held, fields)
+  Object.assign(held, { ...fields, parent: fields.parent ?? held.parent ?? null })
   for (const child of children ?? []) {
     const known = held.children.find((frame) => frame.context === child.context)
-    if (known === undefined) held.children.push(own(child))
+    if (known === undefined) held.children.push(own(child, held.context))
     else refresh(known, child)
   }
 }
@@ -69,7 +77,7 @@ export interface Windows {
   pending: number
   /**
    * Contexts held back while a blank tab's creation was unanswered, folded once it answers if they aren't it, with
-   * whether a rebuild from the tree found them.
+   * whether a rebuild from the tree found them, and whether a tree listed them.
    */
   readonly parked: Array<Parked>
   /** The blank tabs, by BiDi context. */
@@ -136,29 +144,50 @@ const mayBeBlank = (state: State, info: BrowsingContext.Info): boolean =>
   of(state).pending > 0 && (info.parent === null || info.parent === undefined) && info.originalOpener === null &&
   info.userContext === blankUserContext && info.url === "about:blank"
 
+/** Whether `hold` would hold back a context: one held already, a frame of one, or one that may be a blank tab. */
+export const holds = (state: State, info: BrowsingContext.Info): boolean => {
+  if (state.navigables.has(info.context)) return false
+  const held = of(state).parked.map((parked) => parked.info)
+  return find(held, info.context) !== undefined ||
+    (info.parent !== null && info.parent !== undefined && find(held, info.parent) !== undefined) ||
+    mayBeBlank(state, info)
+}
+
 /**
  * Holds back a context the adapter learns of, by its creation event or a rebuild from the tree, when it could be a
  * blank tab whose creation hasn't answered, and says whether it did. It is held with the frames it was found with,
  * and a frame created in a held context is held in it. A context seen again while held, as by a rebuild after its
  * creation event, is refreshed from the newer view, keeping the frames held since. The creation's reply settles it:
- * the blank tab is dropped, and any other context is folded then, with its frames.
+ * the blank tab is dropped, tree-listed or non-candidate contexts are folded with their frames, and unlisted top-level
+ * blank candidates are handed to preload settling.
  */
-export const hold = (state: State, info: BrowsingContext.Info, adopted: boolean): boolean => {
-  if (state.navigables.has(info.context)) return false
+export const hold = (
+  state: State,
+  info: BrowsingContext.Info,
+  adopted: boolean,
+  listed = false,
+  at = 0
+): boolean => {
+  if (!holds(state, info)) return false
   const windows = of(state)
   const held = windows.parked.map((parked) => parked.info)
   const known = find(held, info.context)
   if (known !== undefined) {
     refresh(known, info)
+    const parked = windows.parked.find((each) => each.info === known)
+    if (parked !== undefined) {
+      if (adopted) parked.adopted = true
+      if (listed) parked.listed = true
+    }
     return true
   }
   const parent = info.parent === null || info.parent === undefined ? undefined : find(held, info.parent)
   if (parent !== undefined) {
-    parent.children.push(own(info))
+    parent.children.push(own(info, parent.context))
     return true
   }
   if (!mayBeBlank(state, info)) return false
-  windows.parked.push({ info: own(info), adopted })
+  windows.parked.push({ info: own(info), adopted, listed, at })
   return true
 }
 
