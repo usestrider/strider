@@ -249,7 +249,14 @@ const interceptsWritten = (target: TargetEntry): void => {
 /** A session ended: its target's realms end, and a page's session takes the page with it. */
 export const ended = (state: State, session: ProtocolClient.Session, reason: Protocol.SessionEnded) => {
   const target = state.targets.get(session)
-  if (target === undefined || target.ended) return
+  if (target === undefined) {
+    // The browser's session ended: so did every service worker Strider let go of
+    if (session.key === undefined) {
+      for (const worker of Array.from(state.releasedWorkers.values())) workerDestroyed(state, worker, Kit.closed(state))
+    }
+    return
+  }
+  if (target.ended) return
   target.ended = true
   // Its requests' `ExtraInfo` and ends can't come now: their held responses go with the headers they have
   releaseHeld(
@@ -292,6 +299,11 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   }
   state.targets.delete(session)
   if (state.targetsById.get(target.targetId) === target) state.targetsById.delete(target.targetId)
+  // A service worker Strider let go of runs until Chromium ends it, which `Target.targetDestroyed` reports
+  if (target.released === true && reason.why === "detached") {
+    state.releasedWorkers.set(target.targetId, target)
+    return
+  }
   state.workerContexts.delete(target)
   const page = target.kind === "page" ? target.page : undefined
   const why: L1Target.CloseReason | undefined = page === undefined
@@ -325,6 +337,15 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
     }
     default:
       return
+  }
+}
+
+/** A service worker Strider let go of has ended: its realm ends with it. */
+const workerDestroyed = (state: State, target: TargetEntry, why: L1Target.CloseReason) => {
+  state.releasedWorkers.delete(target.targetId)
+  state.workerContexts.delete(target)
+  for (const realm of Array.from(state.realms.values())) {
+    if (realm.target === target) removeRealm(state, realm, why)
   }
 }
 
@@ -592,8 +613,8 @@ const gate = Effect.fnUntraced(
 
 // A service worker waiting for the debugger hasn't started, and answers `Runtime.enable` only once it has
 // (recorded): the domains are enabled and the worker resumed in one go, in that order, before any reply. A service
-// worker started again on its session is resumed by `Inspector.targetReloadedAfterCrash` (`register`), without
-// this gate, whose setup the session keeps.
+// worker started again on its session is re-armed and resumed by `Inspector.targetReloadedAfterCrash` (`register`),
+// without this gate, whose other setup the session keeps.
 const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry, waiting: boolean) {
   const on = Protocol.on(target.session)
   // A dedicated worker that gets init scripts pauses before its first script, where its global is whole: one
@@ -619,10 +640,16 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
   // A shared worker's main script is held until its `Fetch.enable` has its reply, and no longer: the worker's other
   // commands are answered only once it runs, which it can't before its script is fetched
   const written = Effect.sync(() => interceptsWritten(target))
+  const service = target.kind === "service_worker"
   yield* Effect.all([
     Runtime.enable().pipe(on),
     Log.enable().pipe(on),
     Network.enable({}).pipe(on),
+    // A service worker reports its version turning redundant through a binding (`watchRedundant`). It pauses before
+    // its script, where the watch is installed ahead of the script's own listeners. One attached without waiting for
+    // the debugger pauses there too when its script hasn't run yet, and these setup commands answer without blocking
+    // even on a busy worker (recorded on Chromium 155).
+    ...(service ? armRedundancyWatch(state, target) : []),
     // Sent before the resume, so a worker this one starts at once is held for its own gate
     ...(target.kind === "worker" ? [autoAttach.pipe(on)] : []),
     ...(pageless(target)
@@ -633,8 +660,132 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     concurrency: "unbounded",
     discard: true
   }).pipe(Effect.ensuring(written), Effect.ignore)
-  return { through: 0, apply: Effect.void } satisfies ProtocolClient.Synced
+  // A worker already running when attached has run its script: the watch goes in from `Synced.after`, once the sync
+  // finishes and the session is unheld, so `FoldControl.settled` never waits on an evaluation (which deadlocks with
+  // held `Debugger.paused` on an idle worker and blocks on a busy one). The evaluation pauses at the breakpoint,
+  // where the watch goes in, unless the worker's script paused first. One whose global has no version yet hasn't
+  // started its script, and keeps the breakpoint until it does.
+  return {
+    through: 0,
+    apply: Effect.void,
+    after: service && !waiting
+      ? Effect.suspend(() => target.watched === true ? Effect.succeed(true) : watch(state, target)).pipe(
+        Effect.flatMap((done) => done ? Debugger.disable().pipe(on, Effect.ignore) : Effect.void)
+      )
+      : undefined
+  } satisfies ProtocolClient.Synced
 })
+
+/**
+ * Arms a service worker's redundancy binding and pre-script breakpoint before its script runs. Each command handles
+ * its own failure—quiet when the session has ended, logged as a warning on a live session—so an arming failure never
+ * interrupts sibling gate commands (`Runtime.enable`, `configureWorker`) or `resume` in `workerGate` or
+ * `Inspector.targetReloadedAfterCrash`.
+ */
+const armRedundancyWatch = (state: State, target: TargetEntry) => {
+  const on = Protocol.on(target.session)
+  const arm = <M extends string, P, A>(command: Protocol.Command<M, P, A>): Effect.Effect<void> =>
+    command.pipe(
+      on,
+      Effect.asVoid,
+      Effect.catch((error) =>
+        target.ended || error.reason._tag === "SessionEnded"
+          ? Effect.void
+          : Effect.logWarning(
+            `The service worker ${target.targetId} failed to arm its redundancy watch (${command.method})`,
+            error
+          )
+      )
+    )
+  return [
+    arm(Runtime.addBinding({ name: state.redundantBinding })),
+    arm(Debugger.enable({})),
+    arm(Debugger.setInstrumentationBreakpoint({ instrumentation: "beforeScriptExecution" }))
+  ]
+}
+
+// Chromium doesn't end a service worker while a session is attached to it, even once its version is redundant and
+// nothing can use it again, and it sends no protocol event when the version turns redundant (recorded on
+// Chromium 155). The worker's own `statechange` says so: unregistered with no page left to control, or replaced by a
+// newer version. A listener reports it through a per-connection random non-identifier binding (`state.redundantBinding`),
+// which keeps no command pending, and Strider then lets go of the worker, which Chromium ends at once. Because `:` and
+// `-` cannot appear in any JavaScript identifier, no top-level declaration (`function`, `var`, `let`, `const`, `class`)
+// can collide with or overwrite the binding during `GlobalDeclarationInstantiation`, and the per-connection UUID keeps
+// already-running scripts and sibling connections from predicting or colliding with it. The worker's realm ends when
+// Chromium destroys its target, not when Strider detaches (`ended`). A worker that still controls a page isn't
+// redundant, so it stays attached.
+//
+// Installed before the worker's script where it can be, so the script's own listeners, which may stop the event's
+// propagation, come after it. The expression is a non-strict IIFE passed top-level `this` with zero free identifiers:
+// V8's `beforeScriptExecution` pause runs after `GlobalDeclarationInstantiation`, when top-level `const`/`let`/`class`
+// bindings already exist uninitialized in the global lexical environment and top-level hoisted `function` declarations
+// have already overwritten configurable own properties on the global object. Capturing `Object` from `{}.__proto__`,
+// the `ServiceWorker` and `EventTarget` methods from `g.serviceWorker`'s prototype chain, and a bound
+// `Function.prototype.call` avoids unqualified global lookups and stays immune to both pre-pause shadowing and
+// post-pause poisoning of `Function.prototype.{call,apply,bind}`, `Reflect.apply`, `ServiceWorker.prototype.state`,
+// and `EventTarget.prototype.removeEventListener`. A classic top-level hoisted `function serviceWorker()` overwrites
+// the own `serviceWorker` property during declaration instantiation before the pause; its install failure is logged
+// by `watch` and the worker still resumes. The report comes before the listener's removal, so a removal that fails
+// can't stop it. Reading `g.serviceWorker` and installing the listener run inside `try ... finally`, deleting the
+// binding's global on normal install or if reading `g.serviceWorker` or installation throws, while keeping it intact
+// when `g.serviceWorker` is `null` (`pending`, before the worker's global has a version yet, which it gets just before
+// its script runs). It answers `absent` once the watch is in.
+const watchRedundant = (binding: string) => {
+  const key = JSON.stringify(binding)
+  return `((g) => { const report = g[${key}]; if (typeof report !== 'function') return 'absent'; ` +
+    "let keep = false; try { " +
+    "const version = g.serviceWorker; if (version === null) { keep = true; return 'pending'; } " +
+    "const Obj = ({}).__proto__.constructor; " +
+    "const call = (() => {}).call.bind((() => {}).call); " +
+    "const swProto = Obj.getPrototypeOf(version); " +
+    "const state = Obj.getOwnPropertyDescriptor(swProto, 'state').get; " +
+    "const etProto = Obj.getPrototypeOf(swProto); " +
+    "const add = etProto.addEventListener; const remove = etProto.removeEventListener; " +
+    "const check = () => { if (call(state, version) !== 'redundant') return; report(''); " +
+    "try { call(remove, version, 'statechange', check); } catch {} }; " +
+    "call(add, version, 'statechange', check); check(); return 'installed'; " +
+    `} finally { if (!keep) delete g[${key}]; } })(this)`
+}
+
+// Installs a service worker's redundancy watch: false while the worker's global has no version yet. A watch that
+// can't be installed is logged, since Strider won't then let go of the worker when it's unregistered.
+const watch = (state: State, target: TargetEntry): Effect.Effect<boolean> =>
+  Runtime.evaluate({ expression: watchRedundant(state.redundantBinding), returnByValue: true }).pipe(
+    Protocol.on(target.session),
+    Effect.flatMap((reply) => {
+      const details = reply.exceptionDetails
+      if (details !== undefined) {
+        return Effect.logWarning(
+          `The service worker ${target.targetId} has no redundancy watch: ${
+            details.exception?.description ?? details.text
+          }`
+        ).pipe(Effect.as(true))
+      }
+      if (reply.result.value === "installed") target.watched = true
+      else if (reply.result.value === "absent" && target.watched !== true) {
+        return Effect.logWarning(`The service worker ${target.targetId} has no redundancy binding`).pipe(
+          Effect.as(true)
+        )
+      }
+      return Effect.succeed(reply.result.value !== "pending")
+    }),
+    Effect.catch((error) =>
+      target.ended || error.reason._tag === "SessionEnded"
+        ? Effect.succeed(true)
+        : Effect.logWarning(`The service worker ${target.targetId} has no redundancy watch`, error).pipe(
+          Effect.as(true)
+        )
+    )
+  )
+
+/** A service worker's version turned redundant: Strider detaches from it so Chromium can end it. */
+const releaseRedundant = (state: State, target: TargetEntry) => {
+  if (target.ended || target.released === true || target.session.key === undefined) return
+  target.released = true
+  state.buffer.later(
+    Target.detachFromTarget({ sessionId: Target.SessionID.make(target.session.key) }).pipe(Protocol.on(state.root()))
+  )
+}
 
 // Ordinary contexts share the original gates. Only an opted-in context gets own gate properties.
 ContextEntry.prototype.gate = gate
@@ -729,11 +880,40 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Target.attachedToTarget, (params, { state, target }) => attached(state, target, params))
     // The session's own end, delivered by `ended`, carries everything
     .on(Target.detachedFromTarget, () => {})
+    // Discovery reports only service workers: one Strider let go of has ended. One destroyed before its detach
+    // reached Strider ends with its session.
+    .on(Target.targetDestroyed, (params, { state }) => {
+      const released = state.releasedWorkers.get(params.targetId)
+      if (released !== undefined) {
+        workerDestroyed(state, released, state.browserEnd ?? new L1Target.RealmDestroyed({}))
+        return
+      }
+      const target = state.targetsById.get(params.targetId)
+      if (target?.released === true) target.released = false
+    })
     // A dedicated worker paused before its first script by its gate's breakpoint: its init scripts run, and it
-    // goes on
+    // goes on. A service worker paused there gets its redundancy watch.
     .on(Debugger.paused, (params, { state, target }) => {
-      if (target === undefined || target.kind !== "worker" || params.reason !== "instrumentation") return
+      if (target === undefined || params.reason !== "instrumentation") return
       const on = Protocol.on(target.session)
+      // The worker always goes on, and the breakpoint stays only while its global has no version yet
+      if (target.kind === "service_worker") {
+        state.buffer.later(
+          Effect.suspend(() => target.watched === true ? Effect.succeed(true) : watch(state, target)).pipe(
+            Effect.flatMap((done) =>
+              Debugger.resume({}).pipe(
+                on,
+                Effect.ignore,
+                Effect.andThen(done ? Debugger.disable().pipe(on) : Effect.void)
+              )
+            )
+          )
+        )
+        return
+      }
+      if (target.kind !== "worker") {
+        return
+      }
       const bundle = target.page === undefined
         ? Option.none<string>()
         : state.registry.workerBundle(placement(target.page))
@@ -745,6 +925,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           Debugger.disable().pipe(on)
         ], { discard: true }).pipe(Effect.ensuring(Effect.sync(() => release(target))))
       )
+    })
+    .on(Runtime.bindingCalled, (params, { state, target }) => {
+      if (params.name === state.redundantBinding && target?.kind === "service_worker") releaseRedundant(state, target)
     })
     // A dedicated worker's script has loaded: evaluations held for it go out
     .on(Inspector.workerScriptLoaded, (_params, { target }) => {
@@ -761,11 +944,18 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     // A service worker that stopped, as `ServiceWorker.stopWorker` stops one, starts again on the session that
     // holds it, with no new attach: `Inspector.targetCrashed`, then this event, then its old realm cleared and a new
-    // one created. It waits for the debugger as a new worker does, so it is resumed after the flush without
-    // holding the already-live session. The rest of its gate's setup holds across the restart: the session's
-    // domains stay enabled, its interception and overrides stay written (recorded on Chromium 155). A shared worker
+    // one created. It waits for the debugger as a new worker does, so the redundancy breakpoint is re-armed and the
+    // worker resumed after the flush without holding the already-live session (the `Debugger` domain was disabled
+    // after its first start). The rest of its gate's setup holds across the restart: the session's domains and
+    // bindings stay enabled, its interception and overrides stay written (recorded on Chromium 155). A shared worker
     // that ends detaches, and one started again is a new target
     .on(Inspector.targetReloadedAfterCrash, (_params, { state, target }) => {
       if (target?.kind !== "service_worker") return
-      state.buffer.later(resume(target.session, true))
+      target.watched = undefined
+      state.buffer.later(
+        Effect.all([
+          ...armRedundancyWatch(state, target),
+          resume(target.session, true)
+        ], { concurrency: "unbounded", discard: true })
+      )
     })
