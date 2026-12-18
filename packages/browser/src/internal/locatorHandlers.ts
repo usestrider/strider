@@ -97,9 +97,32 @@ const failureHint = (error: unknown): string => {
   return "Inspect error for the original callback failure"
 }
 const asFailure = (failure: Runtime.SendFailure): Execution.Failure => failure
-const probe = Effect.fnUntraced(function*(entry: Entry, record: Operation.Record) {
+const probe = Effect.fnUntraced(function*(entry: Entry, record: Operation.Record, final: boolean) {
   yield* Access.check(entry.pageGrant)
   yield* Access.check(entry.locator.owner.grant)
+  if (final) {
+    const answer = yield* Runtime.sendAction(
+      entry.locator.owner.runtime,
+      entry.locator.owner.page,
+      {
+        op: "visible",
+        steps: entry.locator.steps
+      },
+      record.id,
+      record.budget.at,
+      true
+    ).pipe(Effect.mapError(asFailure))
+    if ("_tag" in answer) return "navigating" as const
+    if (answer.response._tag === "Visible") return answer.response.visible
+    return yield* Effect.fail<Execution.Failure>({
+      _tag: "Reason",
+      reason: new Reason.BackendFailure({
+        kind: "IncompatibleResponse",
+        method: "Page.addLocatorHandler",
+        hint: `Trigger ${entry.locator.displayName} returned ${answer.response._tag}`
+      })
+    })
+  }
   const response = yield* Runtime.send(
     entry.locator.owner.runtime,
     entry.locator.owner.page,
@@ -172,7 +195,9 @@ const check = (
       for (const entry of state.entries) {
         if (entry.remaining <= 0 || entry.callback === undefined) continue
         if (entry.noWaitAfter && serviced.has(entry)) continue
-        if (!(yield* probe(entry, record))) continue
+        const visible = yield* probe(entry, record, final)
+        if (visible === "navigating") return "restart" as const
+        if (!visible) continue
         if (final) return "restart" as const
         const callback = entry.callback
         if (callback === undefined || !state.entries.has(entry)) continue
@@ -326,7 +351,7 @@ const activate = (page: Model.PageEntry, state: State) => {
       dispatch(
         Runtime.sendCooperative<Execution.Failure, never>(runtime, target, request, id, at, (_route, last) =>
           check(state, last, asTimeout, attempt === undefined ? undefined : { attempt }), { final: final === true }),
-        Runtime.sendRouted(runtime, target, request, id, at)
+        Runtime.sendAction(runtime, target, request, id, at, final === true)
       ),
     expect: (runtime, target, request, id, at) =>
       dispatch(

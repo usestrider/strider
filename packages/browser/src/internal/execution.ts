@@ -35,7 +35,7 @@ export interface Dispatch {
      * runs once an attempt. Without one, once the operation.
      */
     attempt?: object
-  ) => Effect.Effect<Runtime.Answer | { readonly _tag: "Restart" }, Failure>
+  ) => Effect.Effect<Runtime.Answer | { readonly _tag: "Restart" } | Runtime.Navigating, Failure>
   readonly expect: (
     runtime: Runtime.Runtime,
     page: Model.PageEntry,
@@ -97,7 +97,7 @@ export const annotateWith = (page: Model.PageEntry, annotate: Annotate | undefin
 }
 
 export const ordinary: Dispatch = {
-  action: (runtime, page, request, id, at) => Runtime.sendRouted(runtime, page, request, id, at),
+  action: (runtime, page, request, id, at, final) => Runtime.sendAction(runtime, page, request, id, at, final === true),
   expect: Runtime.send,
   handle: () => Effect.succeed(false),
   handlers: false,

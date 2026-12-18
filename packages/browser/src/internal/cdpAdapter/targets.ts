@@ -54,6 +54,8 @@ import {
   type DispatchContext,
   dispatchContext,
   dropPending,
+  dropUnroutedAuthPauses,
+  endObligations,
   type Event,
   type FrameEntry,
   type PageEntry,
@@ -262,16 +264,23 @@ const interceptsWritten = (target: TargetEntry): void => {
 }
 
 /**
- * Drops per-target network, pause, auth, carried-header, drag, and input capture/pointer state and returns an
- * out-of-process frame to its parent. Returns whether any carried redirect-header entries were dropped.
+ * Drops per-target network, pause, auth, carried-header, drag, and input capture/pointer state, ends non-page
+ * obligations for `target`, and returns an out-of-process frame to its parent. Returns whether any carried
+ * redirect-header or credential-attempt hold on `target` was dropped, together with any other live targets whose
+ * credential-attempt holds were dropped and need their interception reconciled.
  */
-const dropTargetState = (state: State, target: TargetEntry): boolean => {
+const dropTargetState = (
+  state: State,
+  target: TargetEntry,
+  evidence: string
+): { readonly droppedOwnHold: boolean; readonly surviving: ReadonlySet<TargetEntry> } => {
   // Its requests' `ExtraInfo` and ends can't come now: their held responses go with the headers they have
   releaseHeld(
     state,
     (request) => request.target === target || request.responder === target || requestScope(request.target) === target
   )
   target.proxyAuth?.clear()
+  target.unroutedAuthPauses?.clear()
   // Drop input capture, drag, and hover state before returning frame ownership to the parent so `each.owner === target` matches
   if (target.page !== undefined) {
     const pageId = target.page.id
@@ -319,20 +328,90 @@ const dropTargetState = (state: State, target: TargetEntry): boolean => {
     state.awaitingInitiator.delete(key)
     state.earlyHeaders.delete(key)
   }
-  if (target.page === undefined) state.credentialsAttempted.delete(credentialsScope(target))
-  else {
+  let droppedAttemptHold = false
+  const surviving = new Set<TargetEntry>()
+  if (target.page === undefined) {
+    const scope = credentialsScope(target)
+    const own = state.credentialsAttempted.get(scope)
+    if (own !== undefined) {
+      for (const held of own.values()) {
+        if (held === target) droppedAttemptHold = true
+        else if (held !== undefined && !held.ended) surviving.add(held)
+      }
+      state.credentialsAttempted.delete(scope)
+    }
+    if (target.kind === "shared_worker") {
+      // A shared worker's main script pauses on its creating page or frame under `target.targetId`, while its
+      // lifecycle ends here on the worker target.
+      dropUnroutedAuthPauses(state, target, undefined, target.targetId)
+      for (const attempted of state.credentialsAttempted.values()) {
+        if (!attempted.has(target.targetId)) continue
+        const held = attempted.get(target.targetId)
+        attempted.delete(target.targetId)
+        if (held === target) droppedAttemptHold = true
+        else if (held !== undefined && !held.ended) surviving.add(held)
+      }
+    }
+  } else {
     // A worker or frame target ending inside a live page can no longer finish its requests, so their chains'
-    // attempts go with it; the page's other chains keep theirs
+    // attempts go with it; the page's other chains keep theirs, and any surviving target that held interception for
+    // those chains is reconciled.
     const attempted = state.credentialsAttempted.get(credentialsScope(target))
+    const endedRequests = target.kind === "page" ? undefined : new Map<string, Set<TargetEntry>>()
     for (const request of state.requests.values()) {
-      if (request.target === target) attempted?.delete(request.requestId)
+      if (request.target !== target && request.responder !== target) continue
+      dropUnroutedAuthPauses(state, target, request, request.requestId)
+      if (endedRequests !== undefined) {
+        let holders = endedRequests.get(request.requestId)
+        if (holders === undefined) {
+          holders = new Set([target, requestScope(target)])
+          endedRequests.set(request.requestId, holders)
+        }
+        holders.add(request.attribution.target)
+        if (request.attribution.pausedOn !== undefined) holders.add(request.attribution.pausedOn)
+      }
+      if (attempted !== undefined) {
+        const held = attempted.get(request.requestId)
+        attempted.delete(request.requestId)
+        if (held === target) droppedAttemptHold = true
+        else if (held !== undefined && !held.ended) surviving.add(held)
+      }
+    }
+    if (endedRequests !== undefined && endedRequests.size > 0) {
+      endObligations(
+        state,
+        (obligation) =>
+          obligation._tag === "PausedRequest" &&
+          obligation.networkId !== undefined &&
+          (endedRequests.get(obligation.networkId)?.has(obligation.target) ?? false),
+        evidence
+      )
+    }
+    if (attempted !== undefined) {
+      for (const [networkId, held] of attempted) {
+        if (held === target) {
+          attempted.set(networkId, undefined)
+          droppedAttemptHold = true
+        }
+      }
     }
   }
   // Its sockets' handshakes can no longer be sent
   for (const [key, pending] of state.webSocketUrls) {
     if (pending.target === target || requestScope(pending.target) === target) state.webSocketUrls.delete(key)
   }
-  return droppedCarried
+  if (target.kind !== "page") {
+    endObligations(
+      state,
+      (obligation) =>
+        obligation.target === target ||
+        (target.kind === "shared_worker" &&
+          obligation._tag === "PausedRequest" &&
+          obligation.networkId === target.targetId),
+      evidence
+    )
+  }
+  return { droppedOwnHold: droppedCarried || droppedAttemptHold, surviving }
 }
 
 /**
@@ -362,18 +441,19 @@ const crashed = (state: State, target: TargetEntry, evidence: string, received: 
 
 const rendererEnded = (state: State, target: TargetEntry) => {
   Deferred.doneUnsafe(target.rendererChecked ??= Deferred.makeUnsafe(), Effect.void)
-  const droppedCarried = dropTargetState(state, target)
+  const { droppedOwnHold, surviving } = dropTargetState(state, target, "cdp: the iframe's renderer crashed")
   const pageEnd = target.page === undefined ? undefined : state.endedPages.get(target.page.id)
   for (const realm of Array.from(state.realms.values())) {
     if (realm.target === target) {
       removeRealm(state, realm, pageEnd ?? state.browserEnd ?? new L1Target.RealmDestroyed({}))
     }
   }
+  for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
   const session = target.session
   state.buffer.later(
     Effect.sync(() => state.control.failPending(session, "crashed")).pipe(
       Effect.andThen(() =>
-        droppedCarried && !target.ended ? carryIntercepts(state, target).pipe(Effect.ignore) : Effect.void
+        droppedOwnHold && !target.ended ? carryIntercepts(state, target).pipe(Effect.ignore) : Effect.void
       )
     )
   )
@@ -422,7 +502,8 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   Deferred.doneUnsafe(target.rendererChecked ??= Deferred.makeUnsafe(), Effect.void)
   release(target)
   interceptsWritten(target)
-  dropTargetState(state, target)
+  const { surviving } = dropTargetState(state, target, `cdp: the ${target.kind}'s session ended (${reason.why})`)
+  for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
   state.targets.delete(session)
   if (state.targetsById.get(target.targetId) === target) state.targetsById.delete(target.targetId)
   // A service worker Strider let go of runs until Chromium ends it, which `Target.targetDestroyed` reports
@@ -454,15 +535,8 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
       )
     }
   }
-  switch (target.kind) {
-    case "page": {
-      if (page !== undefined && why !== undefined) {
-        endPage(state, page, why, `cdp: the page's session ended (${reason.why})`)
-      }
-      return
-    }
-    default:
-      return
+  if (target.kind === "page" && page !== undefined && why !== undefined) {
+    endPage(state, page, why, `cdp: the page's session ended (${reason.why})`)
   }
 }
 
@@ -601,6 +675,13 @@ const snapshot = Effect.fnUntraced(function*(
       ...(paused ? {} : { runImmediately: true })
     }))
     : Option.none()
+  // The guard's verdict binding, in every engine world the target's documents get (`Input.guardBinding`)
+  const verdicts = page !== undefined && (target.kind === "page" || target.kind === "iframe")
+    ? Option.some(Runtime.addBinding({
+      name: Input.guardBinding,
+      executionContextName: WorldNames.wire(state.worlds, Input.utilityWorld.name)
+    }))
+    : Option.none()
   const read = Effect.sync(() => {
     if (page !== undefined && target.kind === "page") Deferred.doneUnsafe(page.treeRead, Effect.void)
   })
@@ -684,6 +765,9 @@ const snapshot = Effect.fnUntraced(function*(
           Effect.ignore
         ))
       }
+      if (Option.isSome(verdicts)) {
+        replies.push((yield* target.session.start(verdicts.value, scope)).pipe(Effect.ignore))
+      }
       // Browser-owned workers must not wait on a second session here.
       replies.push((yield* target.session.start(autoAttach, scope)).pipe(Effect.asVoid))
       const written = page === undefined ? Effect.void : configureTarget(state, target, page, setup)
@@ -731,7 +815,8 @@ const snapshot = Effect.fnUntraced(function*(
     yield* Effect.all([
       Page.setLifecycleEventsEnabled({ enabled: true }).pipe(on),
       Runtime.enable().pipe(on),
-      Log.enable().pipe(on)
+      Log.enable().pipe(on),
+      Option.isSome(verdicts) ? verdicts.value.pipe(on, Effect.ignore) : Effect.void
     ], { concurrency: "unbounded", discard: true })
     yield* autoAttach.pipe(on)
     const failure = yield* (
@@ -1065,6 +1150,11 @@ export const installHostBridgeGates = Effect.fnUntraced(
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
+/** Handles a service worker's redundancy binding call. */
+export const bindingCalled = (params: Runtime.BindingCalledParams, { state, target }: Event) => {
+  if (params.name === state.redundantBinding && target?.kind === "service_worker") releaseRedundant(state, target)
+}
+
 /**
  * The width and height a `window.open` call's features ask for, as `width` or `innerWidth` and `height` or
  * `innerHeight`, or undefined unless they give both as positive numbers: a window asked for one side only is
@@ -1145,9 +1235,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           Debugger.disable().pipe(on)
         ], { discard: true }).pipe(Effect.ensuring(Effect.sync(() => release(target))))
       )
-    })
-    .on(Runtime.bindingCalled, (params, { state, target }) => {
-      if (params.name === state.redundantBinding && target?.kind === "service_worker") releaseRedundant(state, target)
     })
     // A dedicated worker's script has loaded: evaluations held for it go out
     .on(Inspector.workerScriptLoaded, (_params, { target }) => {

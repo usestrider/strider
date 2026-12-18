@@ -117,7 +117,8 @@ export interface ReadonlyFrame extends ObservedFrame {
   /**
    * Calls `fn` in an isolated world of the frame's current document, where the document's own globals are
    * invisible, and returns its result by value. It has `Page.evaluate`'s rules, and fails with `Unsupported` on
-   * WebKit, which has no isolated worlds.
+   * WebKit, which has no isolated worlds. Waits for any pending cross-document navigation in the frame or its
+   * ancestors to end before running on the resulting document, naming the pending navigation on `Timeout`.
    */
   evaluate<Args extends ReadonlyArray<unknown>, A>(
     fn: (...args: Args) => A | Promise<A>,
@@ -162,7 +163,8 @@ export interface Frame extends ReadonlyFrame {
   ): Effect.Effect<PageNavigation.PageNavigation, FrameError | Target.TargetGone | Deadline.Timeout>
   /**
    * Calls `fn` among the frame's own scripts, in its current document's main world, and returns its result by
-   * value. It has `Page.evaluateInMainWorld`'s rules.
+   * value. It has `Page.evaluateInMainWorld`'s rules, waiting for any pending cross-document navigation in the frame
+   * or its ancestors to end before running on the resulting document.
    */
   evaluateInMainWorld<Args extends ReadonlyArray<unknown>, A>(
     fn: (...args: Args) => A | Promise<A>,
@@ -170,7 +172,8 @@ export interface Frame extends ReadonlyFrame {
   ): Effect.Effect<JSHandle.Serialized<A>, FrameError | Target.TargetGone | Deadline.Timeout>
   /**
    * Calls `fn` in the same world as `Page.evaluateHandle`, in the frame's current document, and returns a handle
-   * on its result, released when the scope closes.
+   * on its result, released when the scope closes. Waits for any pending cross-document navigation in the frame or
+   * its ancestors to end before acquiring a realm.
    */
   evaluateHandle<Args extends ReadonlyArray<unknown>, A>(
     fn: (...args: Args) => A | Promise<A>,

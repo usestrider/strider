@@ -14,6 +14,42 @@ import type * as Url from "../Url.ts"
 import * as BrowserClock from "./browserClock.ts"
 import type * as Model from "./model.ts"
 
+/**
+ * The latest cross-document navigation currently under way in `frame` or any of its ancestors up to `page` (always
+ * including `page`), or `undefined` when none is pending. A child frame's navigation does not block its parent or
+ * sibling frames; an ancestor's or the main frame's blocks every descendant frame.
+ */
+export const pendingNavigation = (
+  state: Model.PageState,
+  page: Target.NavigableId,
+  frame: Target.NavigableId
+): Model.PendingNavigation | undefined => {
+  if (state.navigating.length === 0) return undefined
+  if (frame === page) return state.navigating.findLast((each) => each.frame === page)
+  const chain = new Set<Target.NavigableId>([page, frame])
+  let current = frame
+  while (current !== page) {
+    const entry = state.frames.find((each) => each.id === current)
+    if (entry === undefined || chain.has(entry.parent)) break
+    chain.add(entry.parent)
+    current = entry.parent
+  }
+  return state.navigating.findLast((each) => chain.has(each.frame))
+}
+
+/**
+ * The pending cross-document navigation holding `frame` when `frame` is a child frame and the page's main frame is
+ * not itself navigating (so unrelated frames on the page can still accept input), or `undefined` otherwise.
+ */
+export const childPendingNavigation = (
+  state: Model.PageState,
+  page: Target.NavigableId,
+  frame: Target.NavigableId
+): Model.PendingNavigation | undefined =>
+  frame === page || pendingNavigation(state, page, page) !== undefined
+    ? undefined
+    : pendingNavigation(state, page, frame)
+
 /** Whether a navigation got somewhere: to a document, or to a new place in its own. */
 export const gotSomewhere = (outcome: Model.NavigationOutcome): boolean =>
   outcome._tag === "Committed" || outcome._tag === "SameDocument" || outcome._tag === "Restored" ||

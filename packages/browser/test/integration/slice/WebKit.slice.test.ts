@@ -38,6 +38,7 @@ import { serviceWorkerBlocking } from "./serviceWorkerBlocking.ts"
 import { serviceWorkers } from "./serviceWorkers.ts"
 import { sharedContextChecks } from "./sharedContextChecks.ts"
 import { slice } from "./slice.ts"
+import { stalledNavigation } from "./stalledNavigation.ts"
 import { storageExport } from "./storageExport.ts"
 import { storageReplacement } from "./storageReplacement.ts"
 import { styleTags } from "./styleTags.ts"
@@ -92,5 +93,6 @@ responseSecurityCases("WebKit", backend)
 serviceWorkers("WebKit", backend)
 serviceWorkerBlocking("WebKit", backend)
 baseUrl("WebKit", backend)
+stalledNavigation("WebKit", backend)
 childFrames("WebKit", backend)
 pendingNavigation("WebKit", backend)

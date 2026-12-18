@@ -53,7 +53,28 @@ export type CallReason = Exclude<EvaluationReason, Reason.NotSerializable>
 export type Failure<R extends EvaluationReason = EvaluationReason> =
   | { readonly _tag: "Gone"; readonly error: Target.TargetGone; readonly unsent?: true | undefined }
   | { readonly _tag: "Reason"; readonly reason: R }
-  | { readonly _tag: "Deadline"; readonly error?: Deadline.Timeout | undefined }
+  | {
+    readonly _tag: "Deadline"
+    readonly error?: Deadline.Timeout | undefined
+    readonly hint?: string | undefined
+    readonly pendingNavigation?: true | undefined
+  }
+
+/** Converts a runtime `SendFailure` (such as from `Runtime.awaitNavigations`) into an `Evaluation.Failure`. */
+export const fromSend = (failure: Runtime.SendFailure): Failure<CallReason> => {
+  switch (failure._tag) {
+    case "Gone":
+    case "Reason":
+      return failure
+    case "Deadline":
+      return {
+        _tag: "Deadline",
+        error: failure.error,
+        hint: failure.hint,
+        ...(failure.pendingNavigation === true ? { pendingNavigation: true } : {})
+      }
+  }
+}
 
 /** An adapter's failure, as an evaluation's: a call the browser didn't answer before the deadline is `Deadline`. */
 const fromAdapter = (
@@ -318,23 +339,33 @@ export const pageRealm = (
 ): Effect.Effect<Target.RealmId, Failure> =>
   Effect.gen(function*() {
     while (true) {
+      yield* Runtime.awaitNavigations(page, page.id, id, at).pipe(Effect.mapError(fromSend))
       if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<Failure>({ _tag: "Deadline" })
-      const open = yield* Runtime.openState(page, id).pipe(
+      const open = yield* Effect.raceFirst(
+        Runtime.openState(page, id).pipe(
+          Effect.mapError(fromSend),
+          Effect.map((state) => ({ _tag: "Open" as const, state }))
+        ),
+        Effect.as(Runtime.navigationPending(page, page.id), { _tag: "Navigating" as const })
+      ).pipe(
         BrowserClock.until(at),
-        Effect.mapError((failure): Failure => failure._tag === "Gone" ? failure : { _tag: "Deadline" }),
         Effect.flatMap(
           Option.match({ onNone: () => Effect.fail<Failure>({ _tag: "Deadline" }), onSome: Effect.succeed })
         )
       )
-      const realm = yield* runtime.model.adapter.realm(open.document.id, world).pipe(
-        Effect.map(Option.some),
-        Effect.catch((error) => {
-          const reason = Deadline.isTimeout(error) ? undefined : error.reason
-          if (reason?._tag === "Gone" && (reason.target._tag === "Document" || reason.target._tag === "Realm")) {
-            return Effect.succeed(Option.none<Target.RealmId>())
-          }
-          return Effect.fail(fromAdapter(error, id, runtime.backend))
-        })
+      if (open._tag === "Navigating") continue
+      const realm = yield* Effect.raceFirst(
+        runtime.model.adapter.realm(open.state.document.id, world).pipe(
+          Effect.map(Option.some),
+          Effect.catch((error) => {
+            const reason = Deadline.isTimeout(error) ? undefined : error.reason
+            if (reason?._tag === "Gone" && (reason.target._tag === "Document" || reason.target._tag === "Realm")) {
+              return Effect.succeed(Option.none<Target.RealmId>())
+            }
+            return Effect.fail(fromAdapter(error, id, runtime.backend))
+          })
+        ),
+        Runtime.navigationPending(page, page.id)
       )
       if (Option.isSome(realm)) return realm.value
     }

@@ -4,6 +4,7 @@
  */
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Fetch from "../../cdp/Fetch.ts"
@@ -28,6 +29,7 @@ import {
   type Attribution,
   credentialsScope,
   dropPending,
+  endObligations,
   type Event,
   frameOf,
   type ObligationEntry,
@@ -90,20 +92,76 @@ const heldFor = (state: State, target: TargetEntry, params: Fetch.RequestPausedP
   if (params.networkId === undefined || params.responseStatusCode !== undefined) return undefined
   if (params.responseErrorReason !== undefined) return undefined
   const worker = state.targetsById.get(params.networkId)
-  return worker?.kind === "shared_worker" ? worker.interceptsWritten : undefined
+  return worker?.kind === "shared_worker" && worker.interceptsWritten !== undefined
+    ? { worker, written: worker.interceptsWritten }
+    : undefined
+}
+
+/**
+ * The `Network` id of a challenged hop, from its request record or, if its `Network.requestWillBeSent` hasn't
+ * arrived yet (as for a dedicated worker paused on its parent page), from its pending pause attribution.
+ */
+const authNetworkId = (
+  state: State,
+  target: TargetEntry,
+  requestId: string,
+  direct: RequestEntry | undefined = requestPausedAs(state, target, requestId)
+) => {
+  if (direct !== undefined) return direct.requestId
+  const pending = [...state.pendingAttribution].find(([, entry]) =>
+    entry.pausedOn === target && entry.fetchId === requestId
+  )
+  return pending?.[0].slice(requestKey(target, "").length) ?? target.unroutedAuthPauses?.get(requestId)
+}
+
+/**
+ * Whether a server authentication challenge is covered by an already-attempted credential chain, the `Document`
+ * challenge policy, or a currently declared `request` or `auth` intercept pattern.
+ */
+const websiteChallengeCovered = (
+  state: State,
+  target: TargetEntry,
+  url: string,
+  resourceType: string,
+  networkId: string | undefined
+) => {
+  const attempted = state.credentialsAttempted.get(credentialsScope(target))
+  if (networkId !== undefined && attempted?.has(networkId) === true) return true
+  const where = placementOf(state, target)
+  if (where === undefined) return false
+  if (resourceType === "Document" && state.registry.challenges(where)) return true
+  const intercepts = state.registry.intercepts(where)
+  return [...intercepts.request, ...intercepts.auth].some((pattern) => Declarations.glob(pattern).test(url))
+}
+
+/**
+ * Whether `target` currently has a catch-all request pattern active or in flight (proxy credentials, catch-all
+ * `Fetch.enable` acknowledged or awaiting narrowing, an active credential hold, or carried header changes).
+ */
+const hasCatchAll = (state: State, target: TargetEntry) => {
+  if (target.catchesAllRequests === true) return true
+  const proxy = target.page?.context.proxy ?? state.workerContexts.get(target)?.proxy
+  if (proxy?.credentials !== undefined) return true
+  const attempted = state.credentialsAttempted.get(credentialsScope(target))
+  if (attempted !== undefined && [...attempted.values()].some((held) => held === target)) return true
+  return [...state.carried.values()].some((entry) => entry.target === target)
 }
 
 /**
  * Whether a pause was caught only by the pattern a frame's session has to hold a shared worker's main script
  * (`writeIntercepts`): a request of type `Other` as it starts that no route or authentication pattern wants. A
  * later write's catch-all can be in effect while an earlier write that added the pattern awaits its reply, so a
- * pause that catch-all wants is excluded too: a hop of a redirect chain on this target carrying a header change,
- * and any pause in a context with proxy credentials.
+ * pause that catch-all wants is excluded too: a hop of a redirect chain on this target carrying a header change or
+ * awaiting its credentialed response, and any pause in a context with proxy credentials.
  */
 const onlyForWorkerScripts = (state: State, target: TargetEntry, params: Fetch.RequestPausedParams) => {
   if (target.holdsWorkerScripts !== true || params.resourceType !== "Other") return false
   if (params.responseStatusCode !== undefined || params.responseErrorReason !== undefined) return false
   if (params.networkId !== undefined && state.carried.get(params.networkId)?.target === target) return false
+  if (
+    params.networkId !== undefined &&
+    state.credentialsAttempted.get(credentialsScope(target))?.get(params.networkId) === target
+  ) return false
   const proxy = target.page?.context.proxy ?? state.workerContexts.get(target)?.proxy
   if (proxy?.credentials !== undefined) return false
   const where = placementOf(state, target)
@@ -121,8 +179,17 @@ const onlyForWorkerScripts = (state: State, target: TargetEntry, params: Fetch.R
  * unreported goes on unseen, and one for the icon's path that came before its event waits for it
  * (`State.undecidedPauses`), unless it is that wait's resumption, `decided`.
  */
-const paused = (state: State, target: TargetEntry, params: Fetch.RequestPausedParams, decided = false): void => {
+const paused = (
+  state: State,
+  target: TargetEntry,
+  params: Fetch.RequestPausedParams,
+  decided = false,
+  widened = false
+): void => {
   if (onlyForWorkerScripts(state, target, params)) {
+    if (!Urls.answeredLocally(params.request.url)) {
+      ;(target.unroutedAuthPauses ??= new Map()).set(params.requestId, params.networkId)
+    }
     // Not a request a route wants, so no route, event or attribution sees it
     state.buffer.later(Fetch.continueRequest({ requestId: params.requestId }).pipe(Protocol.on(target.session)))
     return
@@ -141,11 +208,13 @@ const paused = (state: State, target: TargetEntry, params: Fetch.RequestPausedPa
     )
     return
   }
+  const fromCatchAll = widened || hasCatchAll(state, target) ||
+    (params.redirectedRequestId !== undefined && target.unroutedAuthPauses?.has(params.redirectedRequestId) === true)
   const known = params.networkId === undefined ? undefined : requestOfPause(state, target, params.networkId)
   if (!decided && known === undefined && params.networkId !== undefined && Urls.iconPath(params.request.url)) {
     state.undecidedPauses.set(requestKey(target, params.networkId), {
       target,
-      resume: () => paused(state, target, params, true)
+      resume: () => paused(state, target, params, true, fromCatchAll)
     })
     return
   }
@@ -170,6 +239,13 @@ const paused = (state: State, target: TargetEntry, params: Fetch.RequestPausedPa
   const phase = params.responseStatusCode !== undefined || params.responseErrorReason !== undefined
     ? "response"
     : "request"
+  if (phase === "response") target.unroutedAuthPauses?.delete(params.requestId)
+  else if (
+    fromCatchAll &&
+    !websiteChallengeCovered(state, target, params.request.url, params.resourceType, params.networkId)
+  ) {
+    ;(target.unroutedAuthPauses ??= new Map()).set(params.requestId, params.networkId)
+  }
   const key = params.networkId === undefined ? undefined : requestKey(target, params.networkId)
   const attribution = request?.attribution ?? (key === undefined ?
     undefined :
@@ -278,9 +354,18 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target === undefined) return
       const held = heldFor(state, target, params)
       if (held === undefined) return paused(state, target, params)
+      const fromCatchAll = hasCatchAll(state, target) ||
+        (target.holdsWorkerScripts === true && params.resourceType === "Other") ||
+        (params.redirectedRequestId !== undefined &&
+          target.unroutedAuthPauses?.has(params.redirectedRequestId) === true)
       state.buffer.later(
-        Deferred.await(held).pipe(Effect.andThen(state.buffer.run(() => {
-          if (!target.ended) paused(state, target, params)
+        Deferred.await(held.written).pipe(Effect.andThen(state.buffer.run(() => {
+          if (target.ended) return
+          if (held.worker.ended) {
+            state.buffer.later(Fetch.continueRequest({ requestId: params.requestId }).pipe(Protocol.on(target.session)))
+            return
+          }
+          paused(state, target, params, false, fromCatchAll)
         })))
       )
     })
@@ -315,22 +400,22 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         )
         return
       }
-      if (params.authChallenge.source === "Server" && proxy?.credentials !== undefined) {
-        const where = placementOf(state, target)
-        const intercepts = where === undefined ? undefined : state.registry.intercepts(where)
-        const covered =
-          (where !== undefined && params.resourceType === "Document" && state.registry.challenges(where)) ||
-          [...(intercepts?.request ?? []), ...(intercepts?.auth ?? [])].some((pattern) =>
-            Declarations.glob(pattern).test(params.request.url)
-          )
-        // Proxy authentication expands Fetch to every request. Preserve the browser's previous website-auth
-        // behavior outside the request/auth patterns and document challenge policy that already covered it.
-        if (!covered) {
-          state.buffer.later(
-            Fetch.continueWithAuth({ requestId: params.requestId, authChallengeResponse: { response: "Default" } })
-              .pipe(Protocol.on(target.session))
-          )
-          return
+      // The challenge names the Fetch id an earlier pause of the same hop had, which its request kept
+      const request = requestPausedAs(state, target, params.requestId)
+      const networkId = authNetworkId(state, target, params.requestId, request)
+      if (params.authChallenge.source === "Server") {
+        if (hasCatchAll(state, target) || target.unroutedAuthPauses?.has(params.requestId) === true) {
+          // Catch-all Fetch patterns (proxy authentication, carried header changes, credential holds, or worker-script
+          // holds) can attach unrelated requests that challenge during or after interception narrows. Preserve the
+          // browser's previous website-auth behavior outside the request/auth patterns, document challenge policy
+          // and attempted chains that cover the challenge.
+          if (!websiteChallengeCovered(state, target, params.request.url, params.resourceType, networkId)) {
+            state.buffer.later(
+              Fetch.continueWithAuth({ requestId: params.requestId, authChallengeResponse: { response: "Default" } })
+                .pipe(Protocol.on(target.session))
+            )
+            return
+          }
         }
       }
       const obligation = state.ids.obligation()
@@ -342,14 +427,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         phase: "auth",
         attribution: undefined,
         body: postData(params.request),
-        networkId: undefined,
+        networkId,
         hasBody: params.request.hasPostData === true,
         headers: Kit.headersOf(params.request.headers),
         carried: undefined,
         response: undefined
       })
-      // The challenge names the Fetch id an earlier pause of the same hop had, which its request kept
-      const request = requestPausedAs(state, target, params.requestId)
       const hop = request?.hop ?? state.ids.hop(state.ids.request(), 0)
       state.buffer.emit({
         _tag: "ObligationOpened",
@@ -597,27 +680,7 @@ const decide = (
       }
       return Fetch.failRequest({ requestId, errorReason: failReasons[decision.error] }).pipe(on)
     case "ProvideCredentials": {
-      if (decision.once === true) {
-        const direct = requestPausedAs(state, obligation.target, requestId)
-        // Dedicated-worker Network events can arrive on the worker session while Fetch pauses arrive
-        // on its parent page. Before its Network event, the pending attribution supplies the native Network id.
-        const pending = direct === undefined ?
-          [...state.pendingAttribution].find(([, entry]) =>
-            entry.pausedOn === obligation.target && entry.fetchId === requestId
-          ) :
-          undefined
-        const networkId = direct?.requestId ?? pending?.[0].slice(requestKey(obligation.target, "").length)
-        // The attempt is counted by the request's chain from its first pause, since Chromium can challenge a
-        // request before its Network event comes, on the page's session or its worker's
-        const scope = credentialsScope(obligation.target)
-        const attempted = state.credentialsAttempted.get(scope)
-        if (networkId === undefined || attempted?.has(networkId) === true) {
-          return Fetch.continueWithAuth({ requestId, authChallengeResponse: { response: "CancelAuth" } }).pipe(on)
-        }
-        if (attempted === undefined) state.credentialsAttempted.set(scope, new Set([networkId]))
-        else attempted.add(networkId)
-      }
-      return Fetch.continueWithAuth({
+      const send = Fetch.continueWithAuth({
         requestId,
         authChallengeResponse: {
           response: "ProvideCredentials",
@@ -625,6 +688,56 @@ const decide = (
           password: Redacted.make(decision.password)
         }
       }).pipe(on)
+      if (decision.once !== true) return send
+      const networkId = obligation.networkId ?? authNetworkId(state, obligation.target, requestId)
+      // The attempt is counted by the request's chain from its first pause, since Chromium can challenge a
+      // request before its Network event comes, on the page's session or its worker's
+      const scope = credentialsScope(obligation.target)
+      let attempted = state.credentialsAttempted.get(scope)
+      if (networkId === undefined || attempted?.has(networkId) === true) {
+        return Fetch.continueWithAuth({ requestId, authChallengeResponse: { response: "CancelAuth" } }).pipe(on)
+      }
+      if (attempted === undefined) {
+        attempted = new Map()
+        state.credentialsAttempted.set(scope, attempted)
+      }
+      attempted.set(networkId, obligation.target)
+      const map = attempted
+      const rollback = () => {
+        if (map.get(networkId) === obligation.target) map.delete(networkId)
+        if (!obligation.target.ended && obligation.target.page?.ended !== true) {
+          state.buffer.start(carryIntercepts(state, obligation.target).pipe(Effect.ignore))
+        }
+      }
+      return carryIntercepts(state, obligation.target).pipe(
+        Effect.andThen(Effect.suspend(() => {
+          if (!state.obligations.has(obligation.id)) {
+            rollback()
+            return Effect.void
+          }
+          if (map.get(networkId) !== obligation.target) {
+            return state.buffer.run(() => {
+              endObligations(
+                state,
+                (entry) => entry.id === obligation.id,
+                obligation.endedEvidence ?? "cdp:Network.ended"
+              )
+              rollback()
+            })
+          }
+          if (obligation.target.ended || obligation.target.page?.ended === true) {
+            return Effect.fail(
+              new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "targetDestroyed" }) })
+            )
+          }
+          return send
+        })),
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            if (!Exit.isSuccess(exit)) rollback()
+          })
+        )
+      )
     }
     case "DefaultAuth":
     case "CancelAuth":
@@ -645,11 +758,26 @@ export const resolve = Effect.fnUntraced(
     const on = Protocol.on(obligation.target.session)
     switch (obligation._tag) {
       case "PausedRequest": {
-        yield* Kit.protocol(decide(state, obligation, decision))
+        obligation.resolving = true
+        yield* Kit.protocol(decide(state, obligation, decision)).pipe(
+          Effect.onExit((exit) => {
+            if (Exit.isSuccess(exit) || state.obligations.get(id) !== obligation) return Effect.void
+            if (obligation.endedEvidence !== undefined) {
+              const evidence = obligation.endedEvidence
+              return state.buffer.run(() => {
+                if (state.obligations.delete(id)) {
+                  state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
+                }
+              })
+            }
+            obligation.resolving = false
+            return Effect.void
+          })
+        )
         if (decision._tag === "Fail" && obligation.networkId !== undefined) {
           dropPending(state, requestKey(obligation.target, obligation.networkId))
         }
-        state.obligations.delete(id)
+        if (!state.obligations.delete(id)) return yield* Effect.fail(Kit.ended({ _tag: "Obligation", id }))
         yield* state.buffer.run(() =>
           state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "resolved", evidence: "cdp:Fetch" })
         )

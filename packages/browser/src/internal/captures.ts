@@ -28,12 +28,13 @@ const invalid = (operation: string, id: Diagnostics.OperationId, input: string, 
   pageError(operation, new Reason.InvalidInput({ input, expected, hint }), id)
 
 /** A failure to reach the engine or the adapter, as the page's errors say it. */
-const failed = (operation: string, record: Operation.Record) => (failure: Runtime.SendFailure) =>
-  failure._tag === "Gone"
-    ? failure.error
-    : failure._tag === "Reason"
-    ? pageError(operation, failure.reason, record.id)
-    : failure.error ?? record.timeout(Option.some(failure.hint ?? "The page didn't answer before the deadline"))
+const failed = (operation: string, record: Operation.Record) => (failure: Runtime.SendFailure) => {
+  if (failure._tag === "Gone") return failure.error
+  if (failure._tag === "Reason") return pageError(operation, failure.reason, record.id)
+  if (failure.error !== undefined) return failure.error
+  const timeout = record.timeout(Option.some(failure.hint ?? "The page didn't answer before the deadline"))
+  return failure.pendingNavigation === true ? Operation.markPendingNavigationTimeout(timeout) : timeout
+}
 
 type Box = { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
 
@@ -92,97 +93,119 @@ const elementBox = (
         : `the engine answered ${response._tag}`
       return invalid(operation, id, "area", "a locator that matches one element", `${locator.displayName}: ${why}`)
     }
-    let measured: {
-      readonly answer: Runtime.Answer
-      readonly rect: Box
-      readonly scroll: { readonly x: number; readonly y: number }
-    }
-    if (checks === undefined) {
-      const answer = yield* Runtime.sendRouted(runtime, page, { op: "rect", steps: locator.steps }, id, at)
-      const response = answer.response
-      // With its checks off, a capture doesn't wait: the element is there now, or the capture says why it isn't
-      if (response._tag === "NoMatch") {
-        return new Page.PageError({
-          operation,
-          reason: new Locator.NoMatch({
-            hint: `${locator.displayName}: with its checks off, a capture doesn't wait for the element`
-          }),
-          diagnostics: Operation.diagnostics(id)
-        })
+    while (true) {
+      let measured: {
+        readonly answer: Runtime.Answer
+        readonly rect: Box
+        readonly scroll: { readonly x: number; readonly y: number }
       }
-      if (response._tag === "Strict") return strict(response)
-      if (response._tag !== "Rect") return unmatched(response)
-      measured = { answer, rect: response.rect, scroll: response.scroll }
-    } else {
-      // What the checks last saw, as the capture's timeout says it
-      const hint = () =>
-        Option.map(
-          Option.fromNullishOr(record.history.at(-1)?.value as Engine.NotReady | undefined),
-          (reason) => LocatorImpl.explain(reason, checks.stable, false)
-        )
-      // What each round sampled, for the next to go on from: the page keeps none of it, so a capture that ends,
-      // however it ends, leaves nothing there
-      let samples: Engine.MeasureSamples | undefined
-      const rounds = Effect.gen(function*() {
-        while (true) {
-          const left = record.left()
-          if (left <= 0) {
-            return yield* Effect.fail<Runtime.SendFailure>({ _tag: "Deadline", hint: Option.getOrUndefined(hint()) })
-          }
-          const answer = yield* Runtime.sendRouted(
-            runtime,
-            page,
-            {
-              op: "act",
-              steps: locator.steps,
-              checks,
-              cap: Runtime.roundCap(left),
-              action: { _tag: "Measure" },
-              apply: false,
-              ...(samples === undefined ? {} : { samples })
-            },
-            id,
-            at
-          ).pipe(
-            Effect.mapError((failure): Runtime.SendFailure =>
-              failure._tag === "Deadline" && failure.hint === undefined && failure.error === undefined
-                ? { _tag: "Deadline", hint: Option.getOrUndefined(hint()) }
-                : failure
-            )
-          )
-          const response = answer.response
-          if (response._tag === "Strict") return strict(response)
-          if (response._tag === "NotReady") {
-            for (const reason of response.history) record.observe(reason)
-            samples = response.samples
-            continue
-          }
-          if (response._tag !== "Ready" || response.box === undefined) return unmatched(response)
-          return { answer, rect: response.box.rect, scroll: response.box.scroll }
+      if (checks === undefined) {
+        const answer = yield* Runtime.sendRouted(runtime, page, { op: "rect", steps: locator.steps }, id, at)
+        const response = answer.response
+        // With its checks off, a capture doesn't wait: the element is there now, or the capture says why it isn't
+        if (response._tag === "NoMatch") {
+          return new Page.PageError({
+            operation,
+            reason: new Locator.NoMatch({
+              hint: `${locator.displayName}: with its checks off, a capture doesn't wait for the element`
+            }),
+            diagnostics: Operation.diagnostics(id)
+          })
         }
-      })
-      const result = yield* rounds
-      if (Page.isPageError(result)) return result
-      measured = result
+        if (response._tag === "Strict") return strict(response)
+        if (response._tag !== "Rect") return unmatched(response)
+        measured = { answer, rect: response.rect, scroll: response.scroll }
+      } else {
+        // What the checks last saw, as the capture's timeout says it
+        const hint = () =>
+          Option.map(
+            Option.fromNullishOr(record.history.at(-1)?.value as Engine.NotReady | undefined),
+            (reason) => LocatorImpl.explain(reason, checks.stable, false)
+          )
+        // What each round sampled, for the next to go on from: the page keeps none of it, so a capture that ends,
+        // however it ends, leaves nothing there
+        let samples: Engine.MeasureSamples | undefined
+        const rounds = Effect.gen(function*() {
+          while (true) {
+            const left = record.left()
+            if (left <= 0) {
+              return yield* Effect.fail<Runtime.SendFailure>({ _tag: "Deadline", hint: Option.getOrUndefined(hint()) })
+            }
+            const answer = yield* Runtime.sendRouted(
+              runtime,
+              page,
+              {
+                op: "act",
+                steps: locator.steps,
+                checks,
+                cap: Runtime.roundCap(left),
+                action: { _tag: "Measure" },
+                apply: false,
+                ...(samples === undefined ? {} : { samples })
+              },
+              id,
+              at
+            ).pipe(
+              Effect.mapError((failure): Runtime.SendFailure =>
+                failure._tag === "Deadline" && failure.hint === undefined && failure.error === undefined
+                  ? { _tag: "Deadline", hint: Option.getOrUndefined(hint()) }
+                  : failure
+              )
+            )
+            const response = answer.response
+            if (response._tag === "Strict") return strict(response)
+            if (response._tag === "NotReady") {
+              for (const reason of response.history) record.observe(reason)
+              samples = response.samples
+              continue
+            }
+            if (response._tag !== "Ready" || response.box === undefined) return unmatched(response)
+            return { answer, rect: response.box.rect, scroll: response.box.scroll }
+          }
+        })
+        const result = yield* rounds
+        if (Page.isPageError(result)) return result
+        measured = result
+      }
+      const { answer, rect } = measured
+      const targetFrame = answer.routed.hops.at(-1)?.frame ?? page.id
+      let x = rect.x
+      let y = rect.y
+      let scroll = measured.scroll
+      let navigating = false
+      for (const [index, hop] of [...answer.routed.hops.entries()].reverse()) {
+        if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
+          navigating = true
+          break
+        }
+        const frame = yield* Effect.raceFirst(
+          Effect.map(
+            Runtime.sendToDocument(runtime, page, hop.document, {
+              op: "frame",
+              steps: hop.steps,
+              scroll: false,
+              point: null,
+              ...Runtime.shownAt(answer.routed.hops, index)
+            }, id),
+            (value) => ({ _tag: "Answer" as const, value })
+          ),
+          Effect.as(Runtime.navigationPending(page, targetFrame), { _tag: "Navigating" as const })
+        )
+        if (frame._tag === "Navigating") {
+          navigating = true
+          break
+        }
+        if (Option.isNone(frame.value) || frame.value.value._tag !== "Frame") return Option.none()
+        x += frame.value.value.origin.x
+        y += frame.value.value.origin.y
+        scroll = frame.value.value.scroll
+      }
+      if (navigating) {
+        yield* Runtime.awaitNavigations(page, targetFrame, id, at)
+        continue
+      }
+      return Option.some({ x: x + scroll.x, y: y + scroll.y, width: rect.width, height: rect.height })
     }
-    const { answer, rect } = measured
-    let x = rect.x
-    let y = rect.y
-    let scroll = measured.scroll
-    for (const [index, hop] of [...answer.routed.hops.entries()].reverse()) {
-      const frame = yield* Runtime.sendToDocument(runtime, page, hop.document, {
-        op: "frame",
-        steps: hop.steps,
-        scroll: false,
-        point: null,
-        ...Runtime.shownAt(answer.routed.hops, index)
-      }, id)
-      if (Option.isNone(frame) || frame.value._tag !== "Frame") return Option.none()
-      x += frame.value.origin.x
-      y += frame.value.origin.y
-      scroll = frame.value.scroll
-    }
-    return Option.some({ x: x + scroll.x, y: y + scroll.y, width: rect.width, height: rect.height })
   })
 
 /**

@@ -3031,6 +3031,122 @@ export const declarations = (
           assert.strictEqual(second, 0)
         }), timeout)
 
+      it.effect("submits an auth route's credentials once across a request and its redirect chain", () =>
+        Effect.gen(function*() {
+          let origin = ""
+          const attempts: Record<string, number> = {}
+          const server = yield* Effect.acquireRelease(
+            Effect.promise(() =>
+              new Promise<http.Server>((resolve, reject) => {
+                const server = http.createServer((request, response) => {
+                  const url = request.url ?? ""
+                  if (url === "/favicon.ico") {
+                    response.writeHead(204)
+                    response.end()
+                    return
+                  }
+                  if (request.headers.authorization !== undefined) {
+                    attempts[url] = (attempts[url] ?? 0) + 1
+                  }
+                  const authorized =
+                    request.headers.authorization === `Basic ${Buffer.from("strider:secret").toString("base64")}`
+                  if (!authorized) {
+                    response.writeHead(401, {
+                      "www-authenticate": `Basic realm="${url}"`,
+                      "content-type": "text/html"
+                    })
+                    response.end("<title>denied</title>")
+                  } else if (url === "/first/start") {
+                    response.writeHead(302, { location: origin.replace("127.0.0.1", "localhost") + "/second" })
+                    response.end()
+                  } else if (url === "/narrow") {
+                    response.writeHead(302, { location: origin.replace("127.0.0.1", "localhost") + "/narrow-next" })
+                    response.end()
+                  } else {
+                    response.end("<title>signed in</title>")
+                  }
+                })
+                server.once("error", reject)
+                server.listen(0, "127.0.0.1", () =>
+                  resolve(server))
+              })
+            ),
+            (server) =>
+              Effect.promise(() =>
+                new Promise<void>((resolve) => {
+                  server.close(() =>
+                    resolve()
+                  )
+                  server.closeAllConnections()
+                })
+              )
+          )
+          origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`
+          const page = yield* Browser.newPage()
+          const registered = page.route(
+            "**/*",
+            (paused) =>
+              Route.provideCredentials({
+                username: "strider",
+                password: Redacted.make(paused.request.url.endsWith("/wrong") ? "wrong" : "secret")
+              }),
+            { phase: "auth" }
+          )
+          if (!(yield* supports("network.challenges"))) {
+            const error = yield* Effect.flip(registered)
+            assert(Route.isRouteError(error) && error.reason._tag === "Unsupported", String(error))
+            return
+          }
+          const route = yield* registered
+          // A pair the server rejects is submitted once, and the page gets the server's 401
+          const rejected = yield* page.goto(`${origin}/wrong`, { waitUntil: "load" }).pipe(Deadline.within("5 seconds"))
+          assert(rejected._tag === "Committed" && Option.isSome(rejected.response), rejected._tag)
+          assert.strictEqual(rejected.response.value.status, 401)
+          assert.strictEqual(yield* page.title, "denied")
+          assert.strictEqual(attempts["/wrong"], 1)
+          // The redirect's challenge from another origin, on the chain the route already answered, gets the 401 too
+          yield* page.goto(`${origin}/first/start`, { waitUntil: "load" }).pipe(Deadline.within("5 seconds"))
+          assert.strictEqual(yield* page.title, "denied")
+          assert.strictEqual(attempts["/first/start"], 1)
+          assert.strictEqual(attempts["/second"], undefined)
+          // A narrow-pattern auth route also widens interception so its cross-origin redirect's 401 is delivered
+          yield* route.remove
+          yield* page.route(
+            `${origin}/narrow`,
+            () =>
+              Route.provideCredentials({ username: "strider", password: Redacted.make("secret") }),
+            { phase: "auth" }
+          )
+          const narrow = yield* page.goto(`${origin}/narrow`, { waitUntil: "load" }).pipe(Deadline.within("5 seconds"))
+          assert(narrow._tag === "Committed" && Option.isSome(narrow.response), narrow._tag)
+          assert.strictEqual(narrow.response.value.status, 401)
+          assert.strictEqual(yield* page.title, "denied")
+          assert.strictEqual(attempts["/narrow"], 1)
+          assert.strictEqual(attempts["/narrow-next"], undefined)
+        }), timeout)
+
+      it.effect("keeps a rejected auth route's credentials bounded after its last allowed hit", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* Browser.newPage()
+          const registered = page.route(
+            `${origin}/auth`,
+            () =>
+              Route.provideCredentials({ username: "strider", password: Redacted.make("wrong") }),
+            { phase: "auth", times: 1 }
+          )
+          if (!(yield* supports("network.challenges"))) {
+            const error = yield* Effect.flip(registered)
+            assert(Route.isRouteError(error) && error.reason._tag === "Unsupported", String(error))
+            return
+          }
+          yield* registered
+          const rejected = yield* page.goto(`${origin}/auth`, { waitUntil: "load" }).pipe(Deadline.within("5 seconds"))
+          assert(rejected._tag === "Committed" && Option.isSome(rejected.response), rejected._tag)
+          assert.strictEqual(rejected.response.value.status, 401)
+          yield* page.getByText("who are you?").pipe(Expect.toBeVisible)
+        }), timeout)
+
       it.effect("answers an authentication challenge where the backend can", () =>
         Effect.gen(function*() {
           const { origin } = yield* site

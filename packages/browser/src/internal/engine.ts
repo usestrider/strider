@@ -177,6 +177,11 @@ export type Action =
     readonly _tag: "Point"
     readonly position: { readonly x: number; readonly y: number } | null
     readonly guard: boolean
+    /**
+     * Where the guard sends its verdict as it decides: the function in this world the adapter named, and the token
+     * that tells the action it belongs to.
+     */
+    readonly verdict?: { readonly binding: string; readonly token: string } | undefined
     /** The id the armed guard takes, which only a `disarm` naming it removes. */
     readonly guardId?: string | undefined
     readonly checked?: boolean | undefined
@@ -499,8 +504,10 @@ export type Request =
     readonly ancestor: boolean
     /** For an iframe on the way: the identity its lookup answered, which the guarded iframe must still have. */
     readonly identity?: string
+    /** The id this guard takes, which only a `fillDisarm` naming it (or naming none) removes. */
+    readonly guard?: string | undefined
   }
-  | { readonly op: "fillDisarm" }
+  | { readonly op: "fillDisarm"; readonly guard?: string | undefined }
   /**
    * Waits for what the fill guard armed next makes of the input sent through it, answering as soon as it is known:
    * from the input's own event, before a page that its handler closes is gone, and otherwise at `fillDisarm`. Sent
@@ -4848,10 +4855,15 @@ export function engine(render: (root: SnapNode) => string) {
     return blocked
   }
 
-  /** Arms a guard on `element`, the pointer's recipient: the gesture's first trusted event must land in it, or the gesture is stopped. */
-  const arm = (element: Element, id: string) => {
+  /**
+   * Arms a guard on `element`, the pointer's recipient: the gesture's first trusted event must land in it, or the
+   * gesture is stopped. With `verdict`, the guard also sends its verdict as it decides, through the function the
+   * adapter installed in this world, which reaches the host while a reply into the frame is held.
+   */
+  const arm = (element: Element, id: string, verdict?: { readonly binding: string; readonly token: string }) => {
     guard?.remove()
     guard = null
+    const send = verdict === undefined ? undefined : (globalThis as any)[verdict.binding]
     let decided = false
     const handler = (event: Event) => {
       if (!event.isTrusted || current === null) return
@@ -4860,6 +4872,13 @@ export function engine(render: (root: SnapNode) => string) {
         const target = event.composedPath()[0]
         if (!(target instanceof Element) || !flatContains(element, target)) {
           current.blocked = target instanceof Element ? describe(target) : "nothing at that point"
+        }
+        if (typeof send === "function") {
+          try {
+            send(JSON.stringify({ token: verdict!.token, blocked: current.blocked }))
+          } catch {
+            // The reply that removes the guard still carries the verdict
+          }
         }
       }
       if (current.blocked !== null) {
@@ -4882,6 +4901,7 @@ export function engine(render: (root: SnapNode) => string) {
   // form control after selection, so validate at the cancellable native event, before its default mutation, or,
   // where the engine inserts the text itself, at the insertion, before it dispatches anything (`insert`).
   let fillGuard: {
+    readonly id: string | undefined
     remove: () => void
     blocked: string | null
     unsafe: boolean
@@ -4920,7 +4940,8 @@ export function engine(render: (root: SnapNode) => string) {
     fillGuard?.remove()
     fillGuard = null
   }
-  const fillDisarm = (): FillReport => {
+  const fillDisarm = (guard?: string): FillReport => {
+    if (guard !== undefined && fillGuard?.id !== guard) return fillReport()
     settleFill()
     const report = fillReport()
     dropFill()
@@ -4930,6 +4951,7 @@ export function engine(render: (root: SnapNode) => string) {
     steps: ReadonlyArray<Step>,
     ancestor: boolean,
     identity: string | undefined,
+    id: string | undefined,
     shown: FrameShown | undefined
   ) => {
     dropFill()
@@ -4937,6 +4959,7 @@ export function engine(render: (root: SnapNode) => string) {
     const element = matches.length === 1 ? matches[0]! : null
     const types = ["keydown", "keypress", "keyup", "beforeinput"]
     const current = {
+      id,
       remove: () => {
         if (!ancestor) keptWindow?.observe(null)
         for (const type of types) unlisten(type, handler, true)
@@ -5573,7 +5596,7 @@ export function engine(render: (root: SnapNode) => string) {
         for (let current: Element | null = element; current !== null; current = composedParent(current)) {
           if (dom.getAttribute(current, "draggable") === "true") draggable = true
         }
-        if (apply && action.guard) arm(pointerRecipient(element), action.guardId ?? "")
+        if (apply && action.guard) arm(pointerRecipient(element), action.guardId ?? "", action.verdict)
         return { ...answer, point, draggable }
       }
       case "Checked":
@@ -7609,10 +7632,16 @@ export function engine(render: (root: SnapNode) => string) {
           return JSON.stringify(await act(request))
         case "fillGuard":
           return JSON.stringify(
-            armFill(request.steps, request.ancestor, request.identity, shownOf(request)) satisfies Response
+            armFill(
+              request.steps,
+              request.ancestor,
+              request.identity,
+              request.guard,
+              shownOf(request)
+            ) satisfies Response
           )
         case "fillDisarm":
-          return JSON.stringify(fillDisarm() satisfies Response)
+          return JSON.stringify(fillDisarm(request.guard) satisfies Response)
         case "fillWatch":
           return JSON.stringify(await watchFill() satisfies Response)
         case "insert":
