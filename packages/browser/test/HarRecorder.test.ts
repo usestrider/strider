@@ -460,6 +460,139 @@ describe("HarRecorder", () => {
       )
     }))
 
+  it.effect("omits a second document that loads while exportHar awaits the first document's title read", () =>
+    Effect.gen(function*() {
+      const dir = directory()
+      const firstReading = yield* Deferred.make<void>()
+      const releaseFirst = yield* Deferred.make<void>()
+      const secondReading = yield* Deferred.make<void>()
+      const releaseSecond = yield* Deferred.make<void>()
+      let calls = 0
+      yield* withFakeBrowser(
+        {
+          evaluate: Effect.fnUntraced(function*() {
+            const index = ++calls
+            if (index === 1) {
+              yield* Deferred.succeed(firstReading, undefined)
+              yield* Deferred.await(releaseFirst)
+              return titleResult("First Title")
+            }
+            yield* Deferred.succeed(secondReading, undefined)
+            yield* Deferred.await(releaseSecond)
+            return titleResult("Second Title")
+          })
+        },
+        () =>
+          Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const har = yield* Har.record(page, { content: "omit" })
+            yield* page.goto("https://example.test/first")
+            yield* Deferred.await(firstReading)
+            const firstFile = path.join(dir, "first.har")
+            const exporting = yield* har.exportHar(firstFile).pipe(Effect.forkChild)
+            yield* Effect.yieldNow
+            assert.isUndefined(exporting.pollUnsafe(), "exportHar awaits the first title read")
+            // A second document loads while exportHar is still waiting on the first document's title read.
+            yield* page.goto("https://example.test/second")
+            yield* Deferred.await(secondReading)
+            yield* Deferred.succeed(releaseFirst, undefined)
+            yield* Fiber.join(exporting)
+            const firstLog = readHar(firstFile).log
+            assert.deepStrictEqual(firstLog.pages.map((entry) => entry.title), ["First Title"])
+            // Once the second title read resolves, a subsequent export includes both with their titles.
+            yield* Deferred.succeed(releaseSecond, undefined)
+            const secondFile = path.join(dir, "second.har")
+            yield* har.exportHar(secondFile)
+            assert.deepStrictEqual(
+              readHar(secondFile).log.pages.map((entry) => entry.title),
+              ["First Title", "Second Title"]
+            )
+          })
+      )
+    }))
+
+  it.effect("keeps cutoff state when a committed document reaches Loaded while exportHar awaits an earlier read", () =>
+    Effect.gen(function*() {
+      const dir = directory()
+      const firstReading = yield* Deferred.make<void>()
+      const releaseFirst = yield* Deferred.make<void>()
+      const secondReading = yield* Deferred.make<void>()
+      const releaseSecond = yield* Deferred.make<void>()
+      let calls = 0
+      yield* withFakeBrowser(
+        {
+          evaluate: Effect.fnUntraced(function*() {
+            const index = ++calls
+            if (index === 1) {
+              yield* Deferred.succeed(firstReading, undefined)
+              yield* Deferred.await(releaseFirst)
+              return titleResult("First Title")
+            }
+            yield* Deferred.succeed(secondReading, undefined)
+            yield* Deferred.await(releaseSecond)
+            return titleResult("Second Title")
+          })
+        },
+        () =>
+          Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const entry = Handles.target(page).behind.entry as Model.PageEntry
+            const har = yield* Har.record(page, { content: "omit" })
+            yield* page.goto("https://example.test/first")
+            yield* Deferred.await(firstReading)
+            // A second document commits before the export starts, without reaching Loaded yet.
+            const secondDoc = Target.DocumentId.make("D_COMMITTED_BEFORE_EXPORT")
+            Events.publish(entry.events.navigation, {
+              navigation: PageNavigation.Id.make("N_COMMITTED_BEFORE_EXPORT"),
+              page: entry.id,
+              frame: entry.id,
+              url: Url.Url.make("https://example.test/second"),
+              outcome: { _tag: "Committed", document: secondDoc, response: Option.none() }
+            })
+            const firstFile = path.join(dir, "cutoff.har")
+            const exporting = yield* har.exportHar(firstFile).pipe(Effect.forkChild)
+            yield* Effect.yieldNow
+            assert.isUndefined(exporting.pollUnsafe(), "exportHar awaits the first title read")
+            // While exportHar awaits the first read, the committed document reaches DomContentLoaded and Loaded.
+            Events.publish(entry.events.lifecycle, {
+              _tag: "DomContentLoaded",
+              page: entry.id,
+              frame: entry.id,
+              document: secondDoc,
+              url: Url.Url.make("https://example.test/second#loaded")
+            })
+            Events.publish(entry.events.lifecycle, {
+              _tag: "Loaded",
+              page: entry.id,
+              frame: entry.id,
+              document: secondDoc,
+              url: Url.Url.make("https://example.test/second#loaded")
+            })
+            yield* Deferred.await(secondReading)
+            yield* Deferred.succeed(releaseFirst, undefined)
+            yield* Fiber.join(exporting)
+            const firstPages = readHar(firstFile).log.pages
+            assert.strictEqual(firstPages.length, 2)
+            assert.strictEqual(firstPages[0]!.title, "First Title")
+            assert.isNumber(firstPages[0]!.pageTimings.onLoad)
+            assert.strictEqual(firstPages[1]!.id, secondDoc)
+            assert.strictEqual(firstPages[1]!.title, "https://example.test/second")
+            assert.isUndefined(firstPages[1]!.pageTimings.onContentLoad)
+            assert.isUndefined(firstPages[1]!.pageTimings.onLoad)
+            // After the second read finishes, the next export gets the resolved title and lifecycle timings.
+            yield* Deferred.succeed(releaseSecond, undefined)
+            const secondFile = path.join(dir, "after-second-load.har")
+            yield* har.exportHar(secondFile)
+            const secondPages = readHar(secondFile).log.pages
+            assert.strictEqual(secondPages.length, 2)
+            assert.strictEqual(secondPages[1]!.id, secondDoc)
+            assert.strictEqual(secondPages[1]!.title, "Second Title")
+            assert.isNumber(secondPages[1]!.pageTimings.onContentLoad)
+            assert.isNumber(secondPages[1]!.pageTimings.onLoad)
+          })
+      )
+    }))
+
   it.effect("does not hang when exportHar runs after remove interrupts an in-flight title read", () =>
     Effect.gen(function*() {
       const dir = directory()
