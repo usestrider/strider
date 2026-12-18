@@ -13787,6 +13787,45 @@ describe("BiDi sandbox realms across cross-process and aborted navigations", () 
       assert.isFalse(docB.realms.has(destination), "realm destruction does not settle the unanswered navigate")
     }))
 
+  it.effect("reclaims a sandbox after a reply-bound navigation stays in the document despite caller interruption", () =>
+    Effect.gen(function*() {
+      const draining = yield* Deferred.make<void>()
+      const url = "about:blank#fragment"
+      const navigation = "fragment"
+      const { root } = session({ "browsingContext.navigate": { url, navigation } })
+      const { document, facts, page, state } = yield* withPage({}, {}, {
+        ...root,
+        drainObserved: Deferred.succeed(draining, undefined).pipe(Effect.andThen(Effect.never))
+      })
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const sandbox = WorldNames.wire(state.worlds, "__strider_utility__")
+      const create = (realm: string) =>
+        event("script.realmCreated", { context: page.bidi, realm, type: "window", origin: "null", sandbox })
+
+      create("old-sandbox")
+      const command = yield* Navigation.navigate(state, page.id, url, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(draining)
+      const binding = page.commandNavigations.get(navigation)!
+      yield* Fiber.interrupt(command)
+      create("replacement-sandbox")
+      event("script.realmDestroyed", { realm: "old-sandbox" })
+      const replacement = state.realms.get("replacement-sandbox")!
+      assert.isTrue(replacement.pending)
+
+      event("browsingContext.fragmentNavigated", { context: page.bidi, navigation, url, timestamp: 2 })
+      yield* state.buffer.flush
+      assert.isTrue(
+        facts.some((fact) =>
+          fact._tag === "NavigationEnded" && fact.navigation === binding.id && fact.outcome._tag === "SameDocument"
+        )
+      )
+      assert.isTrue(document.realms.has(replacement), "the bound navigation ended on the current document")
+    }))
+
   it.effect("clears navigation ambiguity on a subsequent commit and resumes normal sandbox reclamation", () =>
     Effect.gen(function*() {
       const sent = yield* Deferred.make<void>()
