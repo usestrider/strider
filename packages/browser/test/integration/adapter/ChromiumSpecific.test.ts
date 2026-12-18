@@ -948,6 +948,22 @@ describe("Chromium adapter, CDP only", () => {
                 "Error",
                 prefixTrailMessage,
                 true
+              ],
+              // The stack preview's last 49 characters contain both frame lines. The throw site matches only the last.
+              [
+                `setTimeout(eval(${
+                  JSON.stringify(`(function f() {
+                    class E extends Error {}
+                    E.prototype.message = "x".repeat(100)
+                    const e = new E()
+                    const top = e.stack.split("\\n")[1]
+                    e.stack = "x".repeat(100) + "\\n    at extra\\n" + top
+                    throw e
+                  })\n//# sourceURL=x`)
+                }))`,
+                "E",
+                "x".repeat(100),
+                true
               ]
             ]
             const html = `<script>globalThis.throws = [${
