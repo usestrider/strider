@@ -8479,9 +8479,9 @@ describe("CDP worker beforeScriptExecution pause", () => {
       })
     ).pipe(Effect.scoped))
 
-  it.effect(
-    "exits a dedicated-worker init-script pause with Debugger.disable alone and releases held evaluations",
-    () =>
+  it.effect.each(["succeeds", "is rejected"] as const)(
+    "exits a dedicated-worker init-script pause with Debugger.disable alone and releases held evaluations when the bundle evaluation %s",
+    (evaluation) =>
       withProtocolScheduler((drain) =>
         Effect.gen(function*() {
           const browser = yield* makeBrowser
@@ -8491,6 +8491,14 @@ describe("CDP worker beforeScriptExecution pause", () => {
             while (true) {
               const command = yield* browser.next
               commands.push(command)
+              if (evaluation === "is rejected" && command.sessionId === "W1" && command.method === "Runtime.evaluate") {
+                yield* browser.receive({
+                  id: command.id,
+                  sessionId: command.sessionId,
+                  error: { code: -32000, message: "Evaluation failed" }
+                })
+                continue
+              }
               const result = command.method === "Browser.getVersion"
                 ? {
                   protocolVersion: "1.3",
@@ -8589,7 +8597,7 @@ describe("CDP worker beforeScriptExecution pause", () => {
           yield* drain
           const realm = yield* Deferred.await(workerRealm)
           const evaluating = yield* adapter.evaluate(realm, {
-            functionDeclaration: "() => self.__initRan",
+            functionDeclaration: evaluation === "succeeds" ? "() => self.__initRan" : "() => true",
             arguments: [],
             awaitPromise: false,
             result: "value",
