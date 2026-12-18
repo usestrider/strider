@@ -837,8 +837,74 @@ export class Encode extends Schema.Error<Encode>("@usestrider/browser/protocol/P
  *
  * `why` is `detached` when the browser detached the session or no longer knows it, `targetDestroyed` when its
  * target went away, `connectionLost` when the connection ended, `swapped` when the target moved to a new
- * session, and `modelUnavailable` when the session's events could no longer be followed and a fresh snapshot of
- * its state couldn't be taken.
+ * session, `crashed` when its target crashed, and `modelUnavailable` when the session's events could no longer be
+ * followed and a fresh snapshot of its state couldn't be taken. When `why` is `connectionLost`, `description` says
+ * what ended the connection, such as the code and reason a WebSocket closed with, and the message quotes it. A
+ * session's end ends the sessions under it with the same reason, so in the sessions Strider's Chromium backend
+ * manages for a `Browser` and its pages, a page's workers and out-of-process frames end `crashed` when the page
+ * crashes.
+ *
+ * **Gotchas**
+ *
+ * On Chromium, a crashed page or out-of-process frame keeps its session attached and answers nothing sent on it.
+ * For the sessions it manages, Strider's Chromium backend ends that session as `crashed` after the browser reports
+ * the crash. Commands still waiting on it then fail with this reason, and any sent after that fail at once. A
+ * crashed frame's session ends as soon as the report is handled. A crashed page's ends once Strider has reported the
+ * page as crashed, which waits for what the browser sent earlier: while another page's response is still waiting for
+ * its headers, a command on the crashed page can stay pending until that response is released or the command reaches
+ * its own deadline. If the browser detaches the session before then, `why` is `detached`. A connection opened with
+ * `CdpConnection.make` doesn't end a crashed session by itself: its commands wait out their deadlines.
+ *
+ * **Example** (Telling a crashed renderer from a closed target)
+ *
+ * ```ts import.meta.vitest
+ * import { Runtime } from "@usestrider/browser/cdp"
+ * import { Protocol } from "@usestrider/browser/protocol"
+ * import { Effect } from "effect"
+ *
+ * const title = (page: Protocol.ProtocolSession) =>
+ *   Runtime.evaluate({ expression: "document.title" }).pipe(
+ *     Protocol.on(page),
+ *     Effect.catchReason(
+ *       "ProtocolError",
+ *       "SessionEnded",
+ *       (ended) =>
+ *         Effect.logWarning(
+ *           ended.why === "crashed"
+ *             ? "the renderer crashed"
+ *             : `the session ended: ${ended.why}`
+ *         )
+ *     )
+ *   )
+ * ```
+ *
+ * **Example** (Saying why a command's session ended)
+ *
+ * ```ts import.meta.vitest
+ * import { Runtime } from "@usestrider/browser/cdp"
+ * import { Protocol } from "@usestrider/browser/protocol"
+ * import { Effect } from "effect"
+ *
+ * const reload = Effect.fn("reload")(function*(page: Protocol.ProtocolSession) {
+ *   return yield* Runtime.evaluate({ expression: "location.reload()" }).pipe(
+ *     Protocol.on(page),
+ *     Effect.catchReason("ProtocolError", "SessionEnded", (ended) =>
+ *       // `description` says what ended the connection, when `why` is "connectionLost"
+ *       ended.why === "connectionLost" && ended.description !== undefined
+ *         ? Effect.logWarning(`The connection ended: ${ended.description}`)
+ *         : Effect.logWarning(ended.message))
+ *   )
+ * })
+ *
+ * // "The session ended: connectionLost: The WebSocket closed with code 4123: Oh my!"
+ * const lost = new Protocol.SessionEnded({
+ *   why: "connectionLost",
+ *   description: "The WebSocket closed with code 4123: Oh my!"
+ * }).message
+ *
+ * // "The session ended: detached"
+ * const detached = new Protocol.SessionEnded({ why: "detached" }).message
+ * ```
  *
  * @stability experimental
  * @category reasons
@@ -846,10 +912,14 @@ export class Encode extends Schema.Error<Encode>("@usestrider/browser/protocol/P
  */
 export class SessionEnded extends Schema.Error<SessionEnded>("@usestrider/browser/protocol/Protocol/SessionEnded")({
   _tag: Schema.tag("SessionEnded"),
-  why: Schema.Literals(["detached", "targetDestroyed", "connectionLost", "swapped", "modelUnavailable"])
+  why: Schema.Literals(["detached", "targetDestroyed", "connectionLost", "swapped", "crashed", "modelUnavailable"]),
+  /** What ended the connection, when `why` is `connectionLost`. */
+  description: Schema.optional(Schema.String)
 }) {
   override get message(): string {
-    return `The session ended: ${this.why}`
+    return this.description === undefined
+      ? `The session ended: ${this.why}`
+      : `The session ended: ${this.why}: ${this.description}`
   }
 }
 

@@ -16,6 +16,7 @@ import * as BaseUrl from "./baseUrl.ts"
 import * as Events from "./events.ts"
 import type * as Model from "./model.ts"
 import type * as Runtime from "./runtime.ts"
+import * as SentHeaders from "./sentHeaders.ts"
 /**
  * The requests a page or a context makes (`NetworkRequest`): which entries a filter takes, and the headers the
  * browser sent.
@@ -33,9 +34,18 @@ import type * as UserContext from "../UserContext.ts"
 import * as EventModule from "./eventModule.ts"
 import * as Filters from "./filters.ts"
 import * as Handles from "./handles.ts"
+import * as HeaderFields from "./headerFields.ts"
 import * as Operation from "./operation.ts"
 import * as Sizes from "./requestSizes.ts"
 import * as Timing from "./requestTiming.ts"
+
+/** What a filter asks of a request, in words. */
+const describe = (filter: NetworkRequest.Filter | undefined) =>
+  Filters.described([
+    Filters.describeUrl(filter?.url),
+    Filters.describeAmong("with method", filter?.method),
+    Filters.describeAmong("of type", filter?.resourceType)
+  ])
 
 const plain = EventModule.make<
   Page.ObservedPage | UserContext.ObservedUserContext,
@@ -45,6 +55,7 @@ const plain = EventModule.make<
 >({
   name: "NetworkRequest",
   noun: "a request",
+  describe: (filter) => describe(filter),
   prepare: (target, filter, operation) => {
     const channel = Handles.target(target).behind.entry.events.request
     const method = Filters.among<string>(filter?.method)
@@ -90,8 +101,31 @@ export const headersSent = (
       () => Option.some("The browser hadn't said which headers it sent by the deadline"),
       "waitingForEvent"
     )
-    return Option.getOrElse((yield* hop.state.get).sent, () => request.headers)
+    return HeaderFields.headersOf(SentHeaders.of(hop, yield* hop.state.get))
   }).pipe(Operation.named("NetworkRequest.headersSent", { attributes: { "browser.hop.id": request.hop } }))
+
+/** The request as a route's changes sent it, once the browser took them. */
+export const continued = (
+  target: Page.ObservedPage | UserContext.ObservedUserContext,
+  request: NetworkRequest.NetworkRequest
+): Effect.Effect<Option.Option<NetworkRequest.Continued>> =>
+  Effect.gen(function*() {
+    const { runtime } = Handles.target(target as Page.Page | UserContext.UserContext).behind
+    const hop = runtime.model.hop(request.hop)
+    if (Option.isNone(hop)) return Option.none()
+    return Option.map((yield* hop.value.state.get).continued, ({ body, headers, method, url }) =>
+      new NetworkRequest.Continued({
+        url,
+        method,
+        headers: Option.match(headers, {
+          onNone: () =>
+            hop.value.request.headers,
+          onSome: (given) => HeaderFields.headersOf(HeaderFields.fieldsOf(given))
+        }),
+        // A copy, so a caller's change to it isn't what a HAR records
+        body: Option.map(body, (bytes) => bytes.slice())
+      }))
+  }).pipe(Operation.named("NetworkRequest.continued", { attributes: { "browser.hop.id": request.hop } }))
 
 export const history = plain.history
 
@@ -99,6 +133,46 @@ type Target = Page.ObservedPage | UserContext.ObservedUserContext
 
 type BodyFilter = NetworkRequest.Filter & {
   readonly body?: NetworkRequest.BodyDecoder<unknown, unknown, unknown> | undefined
+}
+
+const otherOwner = "Read it through the page or context that observed it"
+
+const requestUnavailableHints: Record<NetworkRequest.RequestUnavailable["why"], string> = {
+  notRetained:
+    "Strider no longer holds this request; a snapshot, a decoded copy, or an evicted request has no live state",
+  foreignTarget: otherOwner,
+  ownerLost: "Its page, context, frame, worker, or browser connection is gone",
+  timingNotEnabled: "Create the context with `requestTiming: true` to collect timings",
+  sizesNotEnabled: "Create the context with `requestSizes: true` to collect sizes"
+}
+
+/** `NetworkRequest.response`'s hints: it fails only while no response is known. */
+const responseWaitHints: Record<NetworkRequest.ResponseUnavailable["why"], string> = {
+  evicted: "Strider's bounded request index no longer retains this request; acquire the wait sooner",
+  foreignTarget: otherOwner,
+  released: "The scope that acquired the response closed; wait for it inside that scope",
+  targetClosed: "The page or context closed, or the browser connection was lost, before the request had a response"
+}
+
+/** `NetworkRequest.end`'s hints: it can fail after a response arrived, until the request ends. */
+const endWaitHints: Record<NetworkRequest.ResponseUnavailable["why"], string> = {
+  evicted: "Strider's bounded request index no longer retains this request; acquire the wait sooner",
+  foreignTarget: otherOwner,
+  released: "The scope that acquired the end closed; wait for it inside that scope",
+  targetClosed: "The page or context closed, or the browser connection was lost, before the request ended"
+}
+
+const redirectUnavailableHints: Record<NetworkRequest.RedirectUnavailable["why"], string> = {
+  evicted: "Strider no longer holds this request or its neighbor in the chain",
+  foreignTarget: otherOwner,
+  unavailable: "The request was reconstructed, or the browser never reported what the link needs",
+  released: "The scope that acquired the chain closed; read it inside that scope",
+  targetClosed: "The page, context, or browser connection closed"
+}
+
+const redirectUnknownHints: Record<NetworkRequest.RedirectUnknown["why"], string> = {
+  inFlight: "The request hasn't ended; read the link again once it has",
+  completedRedirect: "The browser didn't report what followed the redirect"
 }
 
 const requestError = (request: NetworkRequest.NetworkRequest, reason: NetworkRequest.RequestErrorReason) =>
@@ -116,6 +190,7 @@ class Message extends Inspectable.Class
   readonly [HttpIncomingMessage.TypeId] = HttpIncomingMessage.TypeId
   readonly remoteAddress = Option.none<string>()
   readonly headers: Headers.Headers
+  readonly headerFields: ReadonlyArray<NetworkRequest.HeaderField>
   readonly text: Effect.Effect<string>
   readonly json: HttpIncomingMessage.HttpIncomingMessage<NetworkRequest.RequestError>["json"]
   readonly urlParamsBody: Effect.Effect<UrlParams.UrlParams>
@@ -128,6 +203,7 @@ class Message extends Inspectable.Class
   ) {
     super()
     this.headers = request.headers
+    this.headerFields = request.headerFields
     const bytes = body._tag === "Bytes" ? body.bytes.slice() : undefined
     const unavailable = requestError(
       request,
@@ -172,9 +248,11 @@ class Captured<B> extends Inspectable.Class implements NetworkRequest.CapturedRe
   readonly method: NetworkRequest.NetworkRequest["method"]
   readonly url: NetworkRequest.NetworkRequest["url"]
   readonly headers: Headers.Headers
+  readonly headerFields: ReadonlyArray<NetworkRequest.HeaderField>
   readonly resourceType: NetworkRequest.ResourceType
   readonly initiator: NetworkRequest.Initiator
   readonly cause: Option.Option<NetworkRequest.Cause>
+  readonly wallTime: number
   readonly at: NetworkRequest.NetworkRequest["at"]
   readonly body: Option.Option<B>
   constructor(request: NetworkRequest.NetworkRequest, body: Option.Option<B>) {
@@ -183,9 +261,11 @@ class Captured<B> extends Inspectable.Class implements NetworkRequest.CapturedRe
     this.method = request.method
     this.url = request.url
     this.headers = request.headers
+    this.headerFields = request.headerFields
     this.resourceType = request.resourceType
     this.initiator = request.initiator
     this.cause = request.cause
+    this.wallTime = request.wallTime
     this.at = request.at
     this.body = body
   }
@@ -300,10 +380,12 @@ const collect = (found: ReturnType<typeof Handles.target>, limit: number, operat
 }
 
 const kind = (
-  operation: string
+  operation: string,
+  filter: NetworkRequest.Filter | undefined
 ): Events.Kind<NetworkRequest.NetworkRequest, NetworkRequest.CapturedRequest<unknown>> => ({
   operation,
   noun: "a request",
+  waitingFor: Events.describe("a request", describe(filter)),
   deliver: (request) => new Captured(request, Option.none())
 })
 
@@ -327,7 +409,7 @@ export const next = (
             yield* Effect.context<unknown>()
           )
           return yield* Events.next(
-            kind("NetworkRequest.next"),
+            kind("NetworkRequest.next", filter),
             channel,
             accepts,
             where,
@@ -354,7 +436,7 @@ export const stream = (target: Target, filter?: BodyFilter, where?: Subscription
             yield* Effect.context<unknown>()
           )
           const stream = yield* Events.stream(
-            kind("NetworkRequest.stream"),
+            kind("NetworkRequest.stream", filter),
             channel,
             accepts,
             undefined,
@@ -396,7 +478,7 @@ const observation = <A>(
       Effect.fail(
         new NetworkRequest.RequestError({
           hop: request.hop,
-          reason: new NetworkRequest.RequestUnavailable({ why }),
+          reason: new NetworkRequest.RequestUnavailable({ why, hint: requestUnavailableHints[why] }),
           diagnostics: Operation.diagnosticsNow()
         })
       )
@@ -517,7 +599,7 @@ export const response = (
     const unavailable = (why: NetworkRequest.ResponseUnavailable["why"]) =>
       new NetworkRequest.RequestError({
         hop: request.hop,
-        reason: new NetworkRequest.ResponseUnavailable({ why }),
+        reason: new NetworkRequest.ResponseUnavailable({ why, hint: responseWaitHints[why] }),
         diagnostics: Operation.diagnosticsNow()
       })
     const targetClosed = found.behind.entry.closed
@@ -573,7 +655,7 @@ export const end = (
     const unavailable = (why: NetworkRequest.ResponseUnavailable["why"]) =>
       new NetworkRequest.RequestError({
         hop: request.hop,
-        reason: new NetworkRequest.ResponseUnavailable({ why }),
+        reason: new NetworkRequest.ResponseUnavailable({ why, hint: endWaitHints[why] }),
         diagnostics: Operation.diagnosticsNow()
       })
     const targetClosed = found.behind.entry.closed
@@ -635,7 +717,7 @@ export const failure = (
       Effect.fail(
         new NetworkRequest.RequestError({
           hop: request.hop,
-          reason: new NetworkRequest.RequestUnavailable({ why }),
+          reason: new NetworkRequest.RequestUnavailable({ why, hint: requestUnavailableHints[why] }),
           diagnostics: Operation.diagnosticsNow()
         })
       )
@@ -704,7 +786,7 @@ export const redirects: (
           Effect.fail(
             new NetworkRequest.RequestError({
               hop: request.hop,
-              reason: new NetworkRequest.RedirectUnavailable({ why }),
+              reason: new NetworkRequest.RedirectUnavailable({ why, hint: redirectUnavailableHints[why] }),
               diagnostics: Operation.diagnosticsNow()
             })
           )
@@ -712,7 +794,7 @@ export const redirects: (
           Effect.fail(
             new NetworkRequest.RequestError({
               hop: request.hop,
-              reason: new NetworkRequest.RedirectUnknown({ why }),
+              reason: new NetworkRequest.RedirectUnknown({ why, hint: redirectUnknownHints[why] }),
               diagnostics: Operation.diagnosticsNow()
             })
           )

@@ -11,7 +11,7 @@ import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import { TestClock } from "effect/testing"
 import * as Deadline from "../src/Deadline.ts"
-import * as Adapter from "../src/internal/adapter.ts"
+import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
@@ -81,6 +81,7 @@ const fixture = Effect.fnUntraced(function*(collect: boolean, via: "automation" 
     endedPages: new Map(),
     pageHandles: new Map([[page, "handle"]]),
     requests: new Map([[State.requestKey(session, request.requestId), request]]),
+    webSocketUrls: new Map(),
     hops: new Map([[request.hop, request]]),
     registry: Declarations.make(),
     retire: () => {},

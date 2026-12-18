@@ -53,8 +53,10 @@ const rules = [
       }\n    root = client.root;\n    globalThis.__launchTrace.rootCommand = () => Effect.runPromise(BrowserCdp.getVersion().pipe(Protocol.on(root), Effect.timeout("2 seconds")));`
     ],
     [
-      "    state.defaultUserAgent = version.userAgent",
-      `    ${mark("version.ready")}\n    state.defaultUserAgent = version.userAgent`
+      "    const version = yield* BrowserCdp.getVersion().pipe(Protocol.on(root), Effect.catch(failConnect))",
+      `    const version = yield* BrowserCdp.getVersion().pipe(Protocol.on(root), Effect.catch(failConnect))\n    ${
+        mark("version.ready")
+      }`
     ],
     [
       "    const contextIds = yield* Target.getBrowserContexts()",

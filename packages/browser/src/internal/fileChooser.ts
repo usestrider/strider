@@ -5,9 +5,11 @@ import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Predicate from "effect/Predicate"
 import type * as Scope from "effect/Scope"
+import * as Deadline from "../Deadline.ts"
 import type * as Declaration from "../Declaration.ts"
 import * as FileChooser from "../FileChooser.ts"
 import type * as FileInput from "../FileInput.ts"
+import * as Locator from "../Locator.ts"
 import type * as Page from "../Page.ts"
 import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
@@ -38,10 +40,52 @@ const canceled = decision(undefined)
 const toFileChooser = (chooser: Model.FileChooserEvent): FileChooser.FileChooser =>
   chooser.multiple ? { _tag: "Multiple" } : { _tag: "Single" }
 
-const toPending = (chooser: Model.FileChooserEvent): FileChooser.Pending =>
-  chooser.multiple
-    ? { _tag: "Multiple", select: (files) => decision(files), cancel: canceled }
-    : { _tag: "Single", select: (file) => decision([file]), cancel: canceled }
+/**
+ * Checks the files before they are chosen, so a selection the chooser can't take fails the handler: a folder by
+ * path where the browser takes files only, then, against the chooser's input, a folder for an input without
+ * `webkitdirectory`, or files, or more than one folder, for one with it. Where the browser didn't say which input
+ * opened the chooser, or at most one file is chosen and no file's kind is known here, the browser decides. A failed
+ * read of the input fails the handler.
+ */
+const fits = Effect.fnUntraced(function*(
+  runtime: Runtime.Runtime,
+  page: Model.PageEntry,
+  chooser: Model.FileChooserEvent,
+  files: ReadonlyArray<FileInput.FileInput>
+) {
+  const selected = yield* FileInputImpl.kinds(runtime, files.map(FileInputImpl.source))
+  const refused = (reason: FileChooser.FileChooserErrorReason) =>
+    new FileChooser.FileChooserError({ reason, diagnostics: Operation.diagnosticsNow() })
+  // Local paths go to a launched browser as they are, so a folder is refused where it takes files only
+  if (runtime.model.adapter.ownership === "launched") {
+    yield* FileInputImpl.refuseFolders(runtime, selected).pipe(Effect.mapError(refused))
+  }
+  if (Option.isNone(chooser.element) || (selected.length <= 1 && selected.every((kind) => kind === "Unknown"))) return
+  const record = yield* Operation.start("FileChooser.handle")
+  yield* FileInputImpl.checkSelection(runtime, chooser.element.value, selected, {
+    page: Option.some(page),
+    at: record.budget.at,
+    id: record.id
+  }).pipe(Effect.mapError((failure) =>
+    failure._tag === "Reason"
+      ? refused(failure.reason)
+      : failure._tag === "Gone"
+      ? failure.error
+      : failure.error ?? record.timeout(Option.none())
+  ))
+})
+
+const toPending = (
+  runtime: Runtime.Runtime,
+  page: Model.PageEntry,
+  chooser: Model.FileChooserEvent
+): FileChooser.Pending => {
+  const select = (files: ReadonlyArray<FileInput.FileInput>) =>
+    Effect.andThen(fits(runtime, page, chooser, files), decision(files))
+  return chooser.multiple
+    ? { _tag: "Multiple", select, cancel: canceled }
+    : { _tag: "Single", select: (file) => select([file]), cancel: canceled }
+}
 
 const isDecision = (u: unknown): u is FileChooser.Decision => Predicate.hasProperty(u, DecisionTypeId)
 
@@ -53,6 +97,10 @@ export const { history, next, stream } = EventModule.make<
 >({
   name: "FileChooser",
   noun: "a file chooser",
+  describe: (filter) =>
+    Filters.described([
+      filter?.multiple === undefined ? undefined : filter.multiple ? "that takes multiple files" : "that takes one file"
+    ]),
   prepare: (target, filter, operation) => {
     const behind = Handles.page(target)
     return Filters.requires(behind.runtime, operation, "fileChooser").pipe(Effect.as({
@@ -75,7 +123,7 @@ export const handle = <E, R>(
         page: entry,
         add: (handler) => runtime.model.handleChoosers(entry, handler),
         handler,
-        pending: toPending,
+        pending: (chooser: Model.FileChooserEvent) => toPending(runtime, entry, chooser),
         scopedDecision: true,
         decision: (
           chosen,
@@ -129,7 +177,14 @@ export const handle = <E, R>(
 
 const setPaths = (runtime: Runtime.Runtime, obligation: Adapter.ObligationId, files: ReadonlyArray<string>) => {
   const decision: Adapter.Decision = { _tag: "SetFiles", files }
-  return Effect.as(runtime.model.adapter.resolve(obligation, decision), decision)
+  return runtime.model.adapter.resolve(obligation, decision).pipe(
+    Effect.mapError((error) =>
+      !Deadline.isTimeout(error) && error.reason._tag === "FileUnreadable"
+        ? new Locator.FileUnreadable(error.reason)
+        : error
+    ),
+    Effect.as(decision)
+  )
 }
 
 const prepareMade = Effect.fnUntraced(function*(
@@ -162,15 +217,19 @@ const prepareMade = Effect.fnUntraced(function*(
 export const choose = (
   files: FileInput.FileInput | ReadonlyArray<FileInput.FileInput>
 ) =>
-(chooser: FileChooser.Pending): Effect.Effect<FileChooser.Decision, FileChooser.FileChooserError> => {
+(
+  chooser: FileChooser.Pending
+): Effect.Effect<FileChooser.Decision, FileChooser.FileChooserError | Target.TargetGone | Deadline.Timeout> => {
   const list: ReadonlyArray<FileInput.FileInput> = Array.isArray(files) ? files : [files as FileInput.FileInput]
   if (chooser._tag === "Multiple") return chooser.select(list)
+  // No files clears the input, through the same page-side path as an empty multiple selection
+  if (list.length === 0) return decision([])
   if (list.length === 1) return chooser.select(list[0]!)
   return Effect.fail(
     new FileChooser.FileChooserError({
       reason: new Reason.InvalidInput({
         input: "files",
-        expected: "one file, for a chooser that accepts one",
+        expected: "one file or none, for a chooser that accepts one",
         hint: `${list.length} files were given, so the chooser is canceled rather than given the first`
       }),
       diagnostics: Operation.diagnosticsNow()

@@ -1,28 +1,37 @@
 /**
  * The navigable tree as BiDi reports it: user contexts, navigables, documents, realms and navigations, added and
  * ended, with the facts each change makes. Firefox creates a new document's realm before `navigationCommitted`, so
- * a replacement main realm and its sandboxes are held for the next commit, which excludes the old realms.
+ * a replacement main realm and its sandboxes are held for the next commit, which excludes the old realms, unless
+ * nothing could commit another document, when it replaces the old realms in the same document (`regainWindow`).
  */
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import type * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
+import * as Script from "../../bidi-protocol/Script.ts"
+import * as ConsoleMessage from "../../ConsoleMessage.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
 import * as L1Target from "../../Target.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
+import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache } from "./declare.ts"
-import type {
-  CacheHold,
-  ContextEntry,
-  DocumentEntry,
-  NavigableEntry,
-  NavigationEntry,
-  RealmEntry,
-  State
+import {
+  type CacheHold,
+  type ContextEntry,
+  type DisplacedRealm,
+  type DocumentEntry,
+  type EmittedLogEntry,
+  type NavigableEntry,
+  type NavigationEntry,
+  type RealmEntry,
+  recordEmittedLog,
+  sameWorld,
+  settleChallenge,
+  type State
 } from "./state.ts"
 import * as SystemAccess from "./systemAccess.ts"
 import * as Windows from "./windows.ts"
@@ -128,22 +137,126 @@ export const cancelRestoration = (navigable: NavigableEntry) => {
  */
 const finishRestoration = (navigable: NavigableEntry) => {
   if (navigable.restoring === undefined) return
+  navigable.restoring.keptDocument = true
   Kit.unexpect(navigable.expected, navigable.restoring.navigation)
   navigable.restoring = undefined
 }
 
-/** Removes a realm; one still pending, created and destroyed before its document committed, is never reported. */
-export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.CloseReason) =>
+/** Ends a displaced realm's deferred workers with `reason` and forgets the displaced entry and its aliases. */
+export const endDisplaced = (state: State, displaced: DisplacedRealm, reason: L1Target.CloseReason): void => {
+  for (const bidi of displaced.bidis) {
+    if (state.displacedRealms.get(bidi) === displaced) state.displacedRealms.delete(bidi)
+  }
+  displaced.document.displaced.delete(displaced)
+  for (const worker of Array.from(displaced.workers)) {
+    worker.displacedOwner = undefined
+    removeRealm(state, worker, reason)
+  }
+  displaced.workers.clear()
+}
+
+const endDocumentDisplaced = (state: State, document: DocumentEntry, reason: L1Target.CloseReason): void => {
+  for (const displaced of Array.from(document.displaced)) endDisplaced(state, displaced, reason)
+}
+
+/**
+ * Retires an unended realm of its navigable's current document when a `NoSuchFrame` rejection arrives while a live
+ * same-origin main realm is held pending for an in-flight navigation: true when it did. The realm itself leaves
+ * `state.realms` and `document.realms`, but its dedicated workers stay open on the document until the navigation
+ * resolves (handed to the new main realm by `regainWindow` if the document stays, or ended on commit, navigable
+ * removal, explicit `script.realmDestroyed`, or when no pending same-origin main realm remains).
+ */
+export const displaceRealm = (state: State, realm: RealmEntry): boolean => {
+  if (realm.ended) return false
+  const navigable = realm.navigable
+  if (navigable === undefined || navigable.removed) return false
+  const document = navigable.document
+  if (document === undefined || !document.realms.has(realm)) return false
+  const main = realm.world._tag === "Main"
+  if (!main && realm.workers.size === 0) return false
+  if (
+    !navigable.pendingRealms.some((pending) =>
+      !pending.ended && pending.world._tag === "Main" && pending.origin === realm.origin
+    )
+  ) return false
+  const bidis = new Set<Script.Realm>([realm.bidi, ...realm.aliases])
+  for (const alias of realm.aliases) {
+    if (state.realmAliases.get(alias) === realm) state.realmAliases.delete(alias)
+  }
+  realm.aliases.clear()
+  const ids = new Set<L1Target.RealmId>([realm.id, ...realm.aliasIds])
+  for (const id of realm.aliasIds) {
+    if (state.regainedIds.get(id) === realm) state.regainedIds.delete(id)
+  }
+  realm.aliasIds.clear()
+  realm.regainedLogDedupe.clear()
+  const workers = new Set(realm.workers)
+  const displaced: DisplacedRealm = {
+    bidi: realm.bidi,
+    bidis,
+    ids,
+    document,
+    origin: realm.origin,
+    main,
+    workers
+  }
+  for (const worker of workers) {
+    worker.owner = undefined
+    worker.displacedOwner = displaced
+  }
+  realm.workers.clear()
+  document.displaced.add(displaced)
+  if (main) document.displacedMain = true
+  for (const bidi of bidis) state.displacedRealms.set(bidi, displaced)
+  removeRealm(state, realm, new L1Target.RealmDestroyed({}))
+  return true
+}
+
+/**
+ * Removes a realm; one still pending, created and destroyed before its document committed, is never reported. The
+ * dedicated workers it started, and theirs, end first, for its reason: they can't outlive it, and Firefox can send no
+ * `script.realmDestroyed` for one, as when a cross-site frame is removed, or its page goes to another site while the
+ * worker's script loads. One sent later finds no realm.
+ */
+export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.CloseReason): void =>
   Kit.removeRealm(state.buffer, realm, reason, (realm) => {
+    realm.heldRegain.clear()
+    realm.regainedLogDedupe.clear()
+    for (const worker of Array.from(realm.workers)) removeRealm(state, worker, reason)
+    for (const alias of realm.aliases) {
+      if (state.realmAliases.get(alias) === realm) state.realmAliases.delete(alias)
+    }
+    realm.aliases.clear()
+    for (const id of realm.aliasIds) {
+      if (state.regainedIds.get(id) === realm) state.regainedIds.delete(id)
+    }
+    realm.aliasIds.clear()
+    realm.owner?.workers.delete(realm)
+    realm.displacedOwner?.workers.delete(realm)
+    realm.displacedOwner = undefined
     state.realms.delete(realm.bidi)
     state.realmsById.delete(realm.id)
     state.workerPages.delete(realm)
     realm.navigable?.document?.realms.delete(realm)
     const pending = realm.navigable?.pendingRealms.indexOf(realm) ?? -1
     if (pending >= 0) {
-      cancelRestoration(realm.navigable!)
-      realm.navigable!.pendingRealms.splice(pending, 1)
+      const navigable = realm.navigable!
+      cancelRestoration(navigable)
+      navigable.pendingRealms.splice(pending, 1)
+      const document = navigable.document
+      if (realm.world._tag === "Main" && document !== undefined && document.displaced.size > 0) {
+        for (const displaced of Array.from(document.displaced)) {
+          if (
+            !navigable.pendingRealms.some((other) =>
+              !other.ended && other.world._tag === "Main" && other.origin === displaced.origin
+            )
+          ) {
+            endDisplaced(state, displaced, reason)
+          }
+        }
+      }
     }
+    for (const ended of state.realmEnds) ended(realm, reason)
   })
 
 export const endNavigation = (
@@ -177,6 +290,11 @@ export const endNavigation = (
     const commandEnd = navigation.navigable.commandEnds.get(navigation.id)
     if (commandEnd !== undefined) Deferred.doneUnsafe(commandEnd, Effect.void)
     navigation.starts.clear()
+    if (outcome._tag === "Download" || outcome._tag === "NoContent" || outcome._tag === "SameDocument") {
+      navigation.keptDocument = true
+      // The window's new realm after an earlier download can have come while this one was in flight
+      regainWindow(state, navigation.navigable)
+    }
     // Outstanding commands and their unresolved terminal correlations still need this identity.
     if (navigation.navigable.navigationCommands.size > 0 || navigation.navigable.pendingTerminals.length > 0) return
     for (const [bidi, entry] of navigation.navigable.navigations) {
@@ -201,10 +319,20 @@ export const removeNavigable = (
     state.cache.reloads.delete(navigable.bidi)
     if (navigable.page === navigable) Carry.dropPage(state, navigable.bidi)
     for (const [key, request] of state.requests) {
-      if (request.navigable === navigable) navigable.context.proxyAttempts?.delete(key)
+      if (request.navigable !== navigable) continue
+      navigable.context.proxyAttempts?.delete(key)
+      // A continue still unanswered when its page ends reports nothing: no page gets its response
+      request.answering = undefined
+      if (request.challenge?.pendingContinue === true) request.challenge = undefined
+      // A held challenge that was already continued or never paused did arrive before the page ended
+      else settleChallenge(state, request)
+    }
+    for (const [key, context] of state.siteIcons) {
+      if (context === navigable.bidi) state.siteIcons.delete(key)
     }
     navigable.traversalCommands.clear()
     navigable.navigationCommands.clear()
+    navigable.sentCommands.length = 0
     navigable.commandNavigations.clear()
     navigable.pendingTerminals.length = 0
     navigable.failedNavigation = undefined
@@ -222,6 +350,9 @@ export const removeNavigable = (
     state.touchCapture.delete(navigable.id)
     state.pointerIn.delete(navigable.id)
     if (navigable.document !== undefined) {
+      navigable.document.emittedLogs.console.clear()
+      navigable.document.emittedLogs.javascript.clear()
+      endDocumentDisplaced(state, navigable.document, reason)
       for (const realm of Array.from(navigable.document.realms)) removeRealm(state, realm, reason)
       state.documents.delete(navigable.document.id)
     }
@@ -230,6 +361,10 @@ export const removeNavigable = (
       if (realm.navigable === navigable) removeRealm(state, realm, reason)
     }
     if (navigable.parent !== undefined) return
+    const extra = Windows.pageEnded(state, navigable.bidi)
+    if (extra.length > 0) {
+      state.buffer.later(Effect.forEach(extra, (tab) => Windows.close(state, tab), { discard: true }))
+    }
     releaseReserved(state, navigable.id)
     state.endedPages.set(navigable.id, reason)
     for (const [id, obligation] of state.obligations) {
@@ -261,7 +396,11 @@ export const commit = (
     generation: 0,
     navigation,
     realms: new Set(),
+    displaced: new Set(),
+    emittedLogs: { console: new Map(), javascript: new Map() },
+    displacedMain: false,
     hadMainRealm: false,
+    interactive: false,
     complete: false
   }
   state.documents.set(document.id, document)
@@ -272,17 +411,27 @@ export const commit = (
     navigable: navigable.id,
     url: Urls.reported(url),
     origin,
+    // BiDi reports no frame's name
+    name: Option.none(),
     createdBy,
     replaced: Option.fromUndefinedOr(old?.id),
     evidence
   })
   if (old !== undefined) {
+    old.emittedLogs.console.clear()
+    old.emittedLogs.javascript.clear()
     state.documents.delete(old.id)
     navigable.past.set(old.url, old.id)
-    // Pending realms prove replacement: old realms may remain live until after commit.
+    const displacedMain = old.displacedMain || Array.from(old.displaced).some((displaced) => displaced.main)
+    endDocumentDisplaced(state, old, new L1Target.RealmDestroyed({}))
+    // Pending realms or a displaced main realm prove replacement: old realms may remain live until after commit.
     // Without replacement evidence Firefox can reuse the initial about:blank's realms (probe 2).
-    const replacement = navigable.pendingRealms.some((realm) => !realm.ended)
+    const replacement = navigable.pendingRealms.some((realm) => !realm.ended) || displacedMain
     for (const realm of old.realms) {
+      for (const id of realm.aliasIds) {
+        if (state.regainedIds.get(id) === realm) state.regainedIds.delete(id)
+      }
+      realm.aliasIds.clear()
       if (realm.ended || replacement) continue
       document.realms.add(realm)
       if (realm.world._tag === "Main") document.hadMainRealm = true
@@ -299,6 +448,7 @@ export const commit = (
 
 /** Reports a window's realm as its document's, then what it logged while it was pending. */
 export const addWindowRealm = (state: State, realm: RealmEntry, document: DocumentEntry) => {
+  realm.heldRegain.clear()
   document.realms.add(realm)
   if (realm.world._tag === "Main") document.hadMainRealm = true
   state.buffer.announce(realm, {
@@ -307,6 +457,139 @@ export const addWindowRealm = (state: State, realm: RealmEntry, document: Docume
     origin: realm.origin,
     kind: { _tag: "Window", navigable: document.navigable.id, document: document.id, world: realm.world }
   })
+}
+
+/**
+ * Takes a navigable's pending realms as its current document's, where its pending main realm is that document's window
+ * under a new id rather than the next document's: true when it did. After a page still in its initial about:blank, such
+ * as one written there, starts a download, Firefox reports a new main realm for the same document and window, with no
+ * navigation committed and the old realms, which no longer answer, not reported destroyed until the window goes. The
+ * old realms end here, their BiDi ids (and any earlier aliases) stay aliased onto the new main realm for workers
+ * Firefox still attributes to them, and the dedicated workers they started (live or displaced), which still run, become
+ * the new realm's.
+ *
+ * A realm is taken as that only while nothing could commit another document: no navigation in flight, expected,
+ * reply-bound, or failed with no error page yet, no unfinished early document request, no pending terminal correlation,
+ * no traversal or restoration pending or ambiguous, a single live pending main realm (with any sandboxes of the same
+ * origin), and the same origin as the document's live or displaced main realm. A command still unanswered whose
+ * navigation became a download, had no content, or stayed in the same document commits none: Firefox can send the realm
+ * before its reply.
+ */
+export const regainWindow = (state: State, navigable: NavigableEntry): boolean => {
+  if (navigable.removed) return false
+  const document = navigable.document
+  if (document === undefined) return false
+  const current = Array.from(document.realms).find((realm) => realm.world._tag === "Main" && !realm.ended)
+  const displacedMain = current === undefined
+    ? Array.from(document.displaced).find((displaced) => displaced.main)
+    : undefined
+  const origin = current?.origin ?? displacedMain?.origin
+  const mains = navigable.pendingRealms.filter((realm) => realm.world._tag === "Main" && !realm.ended)
+  const main = mains[0]
+  const navigations = [...navigable.navigations.values()]
+  if (
+    origin === undefined || main === undefined || mains.length > 1 ||
+    navigable.pendingRealms.some((realm) => realm.origin !== origin) ||
+    navigable.restoring !== undefined || navigable.restorationAmbiguous ||
+    navigable.traversalCommands.size > 0 || navigable.expected.list.length > 0 ||
+    navigable.commandNavigations.size > 0 ||
+    navigable.pendingTerminals.length > 0 || navigable.failedNavigation !== undefined ||
+    [...navigable.earlyDocumentRequests.values()].some((entry) => !Deferred.isDoneUnsafe(entry.request.finished)) ||
+    navigations.some((navigation) => !navigation.ended) ||
+    [...navigable.navigationCommands].some((id) =>
+      !navigations.some((navigation) => navigation.id === id && navigation.keptDocument === true)
+    )
+  ) return false
+  const realms = navigable.pendingRealms.splice(0)
+  const recordAlias = (bidi: Script.Realm) => {
+    if (bidi === main.bidi) return
+    main.aliases.add(bidi)
+    state.realmAliases.set(bidi, main)
+  }
+  const recordRegainedId = (id: L1Target.RealmId) => {
+    if (id === main.id) return
+    main.aliasIds.add(id)
+    state.regainedIds.set(id, main)
+  }
+  for (const old of Array.from(document.realms)) {
+    const aliases = [old.bidi, ...old.aliases]
+    for (const alias of old.aliases) {
+      if (state.realmAliases.get(alias) === old) state.realmAliases.delete(alias)
+    }
+    old.aliases.clear()
+    const aliasIds = [old.id, ...old.aliasIds]
+    for (const id of old.aliasIds) {
+      if (state.regainedIds.get(id) === old) state.regainedIds.delete(id)
+    }
+    old.aliasIds.clear()
+    for (const worker of old.workers) {
+      worker.owner = main
+      main.workers.add(worker)
+    }
+    old.workers.clear()
+    if (old !== main) old.regainedBy = main
+    removeRealm(state, old, new L1Target.RealmDestroyed({}))
+    for (const alias of aliases) recordAlias(alias)
+    for (const id of aliasIds) recordRegainedId(id)
+  }
+  for (const displaced of Array.from(document.displaced)) {
+    for (const bidi of displaced.bidis) {
+      if (state.displacedRealms.get(bidi) === displaced) state.displacedRealms.delete(bidi)
+    }
+    document.displaced.delete(displaced)
+    for (const worker of displaced.workers) {
+      worker.displacedOwner = undefined
+      worker.owner = main
+      main.workers.add(worker)
+    }
+    displaced.workers.clear()
+    for (const bidi of displaced.bidis) recordAlias(bidi)
+    for (const id of displaced.ids) recordRegainedId(id)
+  }
+  document.displacedMain = false
+  // Reconcile facts held while these replacement realms were pending for the same window against a snapshot of both
+  // independent emitted-log caches (`document.emittedLogs.console` and `document.emittedLogs.javascript`, covering
+  // both pre-download cached replays and live overlapping emissions): drop held copies matched by the budget, keep
+  // unmatched copies (clearing `frame` on main-world console messages logged while a dedicated worker was alive on the
+  // same origin, and recording each newly emitted held copy in its own cache bucket for any subsequent chained
+  // download), and transfer remaining budget counts to matching recovered realms' `regainedLogDedupe` so post-recovery
+  // replays and late paired copies are dropped once. Keep both `document.emittedLogs` caches intact across recovery.
+  // Only `regainWindow` applies this; `commit` keeps new-document held facts and frames untouched.
+  const budget = new Map<string, EmittedLogEntry>()
+  for (const [key, entry] of document.emittedLogs.console) budget.set(key, { ...entry })
+  for (const [key, entry] of document.emittedLogs.javascript) budget.set(key, { ...entry })
+  for (const realm of realms) {
+    if (realm.heldRegain.size > 0) {
+      let write = 0
+      for (const fact of realm.held) {
+        const meta = realm.heldRegain.get(fact)
+        if (meta !== undefined) {
+          const seen = budget.get(meta.key)
+          if (seen !== undefined && seen.count > 0) {
+            if (seen.count === 1) budget.delete(meta.key)
+            else seen.count--
+            continue
+          }
+          recordEmittedLog(document, meta.kind, realm.origin, realm.world, meta.key)
+        }
+        realm.held[write++] = meta?.suppressFrame && fact._tag === "ConsoleMessage" && Option.isSome(fact.message.frame)
+          ? { ...fact, message: new ConsoleMessage.ConsoleMessage({ ...fact.message, frame: Option.none() }) }
+          : fact
+      }
+      realm.held.length = write
+      realm.heldRegain.clear()
+    }
+  }
+  for (const [key, entry] of budget) {
+    if (entry.count <= 0) continue
+    for (const target of realms) {
+      if (!target.ended && target.origin === entry.origin && sameWorld(target.world, entry.world)) {
+        target.regainedLogDedupe.set(key, (target.regainedLogDedupe.get(key) ?? 0) + entry.count)
+      }
+    }
+  }
+  for (const realm of realms) addWindowRealm(state, realm, document)
+  return true
 }
 
 export const startNavigation = (
@@ -354,6 +637,7 @@ export const startNavigation = (
       }
     }
   }
+  if (!sameDocument) navigable.crossDocumentStarts++
   navigable.navigations.set(bidi, navigation)
   state.navigations.set(bidi, navigation)
   state.buffer.emit({
@@ -361,7 +645,8 @@ export const startNavigation = (
     navigation: navigation.id,
     navigable: navigable.id,
     url: Urls.reported(url),
-    initiatedAs
+    initiatedAs,
+    sameDocument
   })
   return navigation
 }
@@ -420,6 +705,7 @@ export const addNavigable = (state: State, info: {
     traversalCommands: new Set(),
     expected: Kit.makeExpectations(),
     navigationCommands: new Set(),
+    sentCommands: [],
     commandEnds: new Map(),
     commandNavigations: new Map(),
     pendingTerminals: [],
@@ -427,6 +713,7 @@ export const addNavigable = (state: State, info: {
     past: new Map(),
     navigations: new Map(),
     earlyDocumentRequests: new Map(),
+    crossDocumentStarts: 0,
     removed: false
   }
   state.navigables.set(info.context, navigable)
@@ -455,7 +742,7 @@ export const addNavigable = (state: State, info: {
     parent.children.add(navigable)
     state.buffer.emit({ _tag: "FrameAdded", frame: navigable.id, parent: parent.id, page: navigable.page.id })
   }
-  commit(
+  const document = commit(
     state,
     navigable,
     info.url,
@@ -464,6 +751,7 @@ export const addNavigable = (state: State, info: {
     undefined,
     "bidi:browsingContext.contextCreated"
   )
+  state.buffer.later(askReadiness(state, document))
   // BiDi scopes declarations natively, so a new page is ready as it appears, but for Firefox's scripts-off
   // switch, which an observer sets outside BiDi: it is held, published and returned once the switch is confirmed off
   if (parent === undefined) {
@@ -475,6 +763,48 @@ export const addNavigable = (state: State, info: {
   return navigable
 }
 
+/**
+ * Asks a context's first document how far it has loaded. Firefox sends no navigation or load events for a
+ * top-level context's initial about:blank, as a popup's or a new tab's, and an adopted document that had loaded
+ * before we came sent its events then, so for those no event will say it is parsed or complete. A frame's initial
+ * about:blank, and an adopted document still loading, are asked too, and their own events may also report it. The
+ * answer applies only while that document is still current, opened no
+ * second time, and no cross-document navigation has started since it was asked: one that started may have
+ * replaced the document the answer read, and the next document's own events report its readiness. It is read in
+ * Strider's sandbox, which runs with the page's scripts off; a failure, such as a context that closed, reports
+ * nothing.
+ */
+const askReadiness = (state: State, document: DocumentEntry) => {
+  const navigable = document.navigable
+  const starts = navigable.crossDocumentStarts
+  const generation = document.generation
+  return state.send(Script.evaluate({
+    expression: "document.readyState",
+    target: { context: navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
+    awaitPromise: false,
+    resultOwnership: "none"
+  })).pipe(
+    Effect.flatMap((reply) =>
+      state.buffer.run(() => {
+        if (
+          navigable.removed || navigable.document !== document || document.generation !== generation ||
+          navigable.crossDocumentStarts !== starts
+        ) return
+        const readyState = reply.type === "success" && reply.result.type === "string" ? reply.result.value : undefined
+        if (readyState !== "interactive" && readyState !== "complete") return
+        if (!document.interactive && !document.complete) {
+          document.interactive = true
+          state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness: "interactive" })
+        }
+        if (readyState === "complete" && !document.complete) {
+          document.complete = true
+          state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness: "complete" })
+        }
+      })
+    )
+  )
+}
+
 /** Adds a context and the frames in it, as a rebuild from the tree finds them, returning the context's navigable. */
 export const addTree = (state: State, info: BrowsingContext.Info, adopted: boolean): NavigableEntry | undefined => {
   const navigable = addNavigable(state, info, adopted)
@@ -482,8 +812,16 @@ export const addTree = (state: State, info: BrowsingContext.Info, adopted: boole
   return navigable
 }
 
-/** Rebuilds from a fresh tree: contexts that are gone end, new ones are adopted. */
-export const reconcile = (state: State, tree: BrowsingContext.GetTreeResult) => {
+/**
+ * Rebuilds from a fresh tree: contexts that are gone end, new ones are adopted. Of `blanks`, the blank tabs whose
+ * creation had answered when the tree was asked for, those it doesn't list have closed, and their windows are no
+ * longer reused; a blank tab whose creation answered later may be missing from it, and stays.
+ */
+export const reconcile = (
+  state: State,
+  tree: BrowsingContext.GetTreeResult,
+  blanks: ReadonlySet<string> = Windows.of(state).blanks
+) => {
   const seen = new Set<string>()
   const visit = (info: BrowsingContext.Info) => {
     seen.add(info.context)
@@ -509,6 +847,10 @@ export const reconcile = (state: State, tree: BrowsingContext.GetTreeResult) => 
     visit(top)
   }
   for (const info of tree.contexts) visitTree(info)
+  // Before the pages that are gone end, so none of their windows is kept idle by a blank tab that closed with it
+  for (const blank of Array.from(blanks)) {
+    if (!seen.has(blank)) Windows.ended(state, blank)
+  }
   for (const navigable of Array.from(state.navigables.values())) {
     if (navigable.parent === undefined && !seen.has(navigable.bidi)) {
       removeNavigable(state, navigable, new L1Target.ModelUnavailable({}), "bidi:browsingContext.getTree")

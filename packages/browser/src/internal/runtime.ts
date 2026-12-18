@@ -186,7 +186,8 @@ const call = (
   realm: Target.RealmId,
   functionDeclaration: string,
   args: ReadonlyArray<Adapter.LocalValue>,
-  releaseResult?: boolean
+  releaseResult?: boolean,
+  userActivation = false
 ) =>
   runtime.model.adapter.evaluate(realm, {
     functionDeclaration,
@@ -194,7 +195,7 @@ const call = (
     awaitPromise: true,
     result: "value",
     ...(releaseResult === true ? { releaseResult: true } : {}),
-    userActivation: false
+    userActivation
   })
 
 /** The most documents whose engine's realm is remembered at once; a document forgotten installs it again, once. */
@@ -378,7 +379,11 @@ const callInDocument = Effect.fnUntraced(function*(
   replay = true,
   prepareRealm: Effect.Effect<Target.RealmId, Adapter.AdapterError | Deadline.Timeout> = engineRealm(runtime, document),
   // Called when the realm or document was gone, so `None` is not the engine's own `missing`
-  onGone?: () => void
+  onGone?: () => void,
+  // Whether this call applies an action's input, which a trace captures the action phase of just before it is sent
+  input = false,
+  // Whether the call runs as a user gesture, as an action's round that moves the focus does
+  userActivation = false
 ) {
   let sent = false
   return yield* prepareRealm.pipe(
@@ -387,14 +392,15 @@ const callInDocument = Effect.fnUntraced(function*(
         request === undefined || typeof request === "string" ? Effect.succeed(request) : request,
         Effect.fnUntraced(function*(encoded: string | undefined) {
           // Realm lookup and installation cannot apply this round. Its own evaluation may do so once started.
+          if (input) yield* Operation.applyingInput
           if (!replay) {
             const record = yield* Operation.current
-            if (Option.isSome(record)) record.value.markSent()
+            if (Option.isSome(record)) yield* Operation.sending(record.value)
           }
           sent = true
           return yield* encoded === undefined
-            ? call(runtime, realm, functionDeclaration, [], releaseResult)
-            : call(runtime, realm, functionDeclaration, [string(encoded)], releaseResult)
+            ? call(runtime, realm, functionDeclaration, [], releaseResult, userActivation)
+            : call(runtime, realm, functionDeclaration, [string(encoded)], releaseResult, userActivation)
         })
       )
     ),
@@ -402,10 +408,16 @@ const callInDocument = Effect.fnUntraced(function*(
     Effect.catch((error: Adapter.AdapterError | Deadline.Timeout) => {
       if (isMoved(error)) {
         onGone?.()
+        const unsent = !Deadline.isTimeout(error) && error.unsent === true
         return Cache.invalidate(runtime.engineRealms, document).pipe(
           Effect.andThen(
-            replay || !sent
-              ? Effect.succeed(Option.none<Adapter.RemoteResult>())
+            replay || !sent || unsent
+              ? !replay && sent && unsent
+                ? Effect.flatMap(Operation.current, (record) => {
+                  if (Option.isSome(record)) record.value.markNotSent()
+                  return Effect.succeed(Option.none<Adapter.RemoteResult>())
+                })
+                : Effect.succeed(Option.none<Adapter.RemoteResult>())
               : Effect.fail(fromAdapter(error, id, runtime.backend))
           )
         )
@@ -475,7 +487,9 @@ export const elementIn = (
   } | null,
   id: Diagnostics.OperationId,
   /** The iframes entered on the way to `document`, whose visibility its lookup judges by. */
-  hops: ReadonlyArray<Hop> | undefined
+  hops: ReadonlyArray<Hop> | undefined,
+  /** Answer the control the element stands for, as a form action acts on: a label's control. */
+  control = false
 ): Effect.Effect<Option.Option<Element>, SendFailure> =>
   callInDocument(
     runtime,
@@ -487,7 +501,8 @@ export const elementIn = (
       scroll: frame?.scroll ?? false,
       ...(frame?.validationSteps === undefined ? {} : { validationSteps: frame.validationSteps }),
       ...(frame?.identify === true ? { identify: true } : {}),
-      ...frameShown(hops)
+      ...frameShown(hops),
+      ...(control ? { control: true } : {})
     }),
     id,
     frame?.identify === true ? true : undefined
@@ -792,9 +807,11 @@ const prepareRound = Effect.fnUntraced(function*(
 ) {
   const routed = route.routed
   let clip: Engine.Clip | undefined
+  let frameOrigin: { readonly x: number; readonly y: number } | undefined
   if (
     route._tag === "Entered" && request.op === "act" &&
-    ((request.action._tag === "Point" && request.action.position === null) || request.checks.receivesPointer)
+    ((request.action._tag === "Point" && (request.action.position === null || request.checks.inViewport)) ||
+      request.checks.receivesPointer)
   ) {
     // Read each ancestor in its own document: this also works across origin and process boundaries.
     for (const [index, hop] of routed.hops.entries()) {
@@ -843,9 +860,12 @@ const prepareRound = Effect.fnUntraced(function*(
         } as const
       }
       clip = answer.value.viewport
+      frameOrigin = frameOrigin === undefined
+        ? answer.value.origin
+        : { x: frameOrigin.x + answer.value.origin.x, y: frameOrigin.y + answer.value.origin.y }
     }
   }
-  return { _tag: "Prepared", clip } as const
+  return { _tag: "Prepared", clip, frameOrigin } as const
 })
 
 /**
@@ -865,12 +885,13 @@ export const sendRouted = (
   sending?: ((document: Target.DocumentId) => void) | undefined
 ): Effect.Effect<Answer, SendFailure> =>
   Effect.raceFirst(
-    // An action's frames are scrolled into view on its way, so they render (QUIRKS.md, Q110)
+    // An action's frames are scrolled into view on its way, so they render (QUIRKS.md, Q110); a capture's
+    // measure scrolls nothing, since a capture reads the document as it is
     routing(
       runtime,
       page,
       stepsOf(request),
-      request.op === "act",
+      request.op === "act" && request.action._tag !== "Measure",
       id,
       at,
       Effect.fnUntraced(function*(route: Route, last: ReadonlyArray<Engine.Step>) {
@@ -882,12 +903,14 @@ export const sendRouted = (
         if (prepared._tag === "Moved") return Option.none()
         if (prepared._tag === "Answer") return Option.some(prepared.answer)
         const clip = prepared.clip
+        const frameOrigin = prepared.frameOrigin
         const token = request.op === "expect" && request.expectation._tag === "Viewport"
           ? crypto.randomUUID()
           : undefined
         // Plain title reads need the same isolated world and replay rules, but none of the query engine.
         // Backends without isolated worlds retain the existing shared-world engine path.
         const directTitle = request.op === "title" && !(yield* makesNoWorlds(runtime))
+        const applying = request.op === "act" && request.apply && Engine.appliesInRound(request.action)
         sending?.(routed.document)
         const pending = directTitle
           ? callInDocument(
@@ -915,7 +938,13 @@ export const sendRouted = (
                 : request
               return JSON.stringify({
                 ...retarget(
-                  current.op === "act" && clip !== undefined ? { ...current, clip } : current,
+                  current.op === "act" && (clip !== undefined || frameOrigin !== undefined)
+                    ? {
+                      ...current,
+                      ...(clip === undefined ? {} : { clip }),
+                      ...(frameOrigin === undefined ? {} : { frameOrigin })
+                    }
+                    : current,
                   last,
                   route._tag === "Missing"
                 ),
@@ -924,7 +953,12 @@ export const sendRouted = (
             }),
             id,
             undefined,
-            request.op !== "act" || !request.apply || !Engine.appliesInRound(request.action)
+            !applying,
+            engineRealm(runtime, routed.document),
+            undefined,
+            // A round that applies an action checks and applies it in one call
+            applying,
+            applying && Engine.focusesInRound(request.action)
           )
         const owned = token === undefined ? pending : pending.pipe(
           Effect.onExit((exit) =>
@@ -988,6 +1022,7 @@ export const sendCooperative = <E, R>(
         const session = `cooperative-${++cooperativeSessions}-${Math.random().toString(36).slice(2)}`
         let completed = false
         type Payload<T> = T extends unknown ? Omit<T, "document" | "operation" | "session"> : never
+        const applying = request.op === "act" && request.apply && Engine.appliesInRound(request.action)
         const command = (
           value: Payload<Engine.CooperativeCommand>
         ): Effect.Effect<Option.Option<Engine.CooperativeResponse>, SendFailure> =>
@@ -1015,7 +1050,13 @@ export const sendCooperative = <E, R>(
               }),
               id,
               undefined,
-              request.op !== "act" || !request.apply || !Engine.appliesInRound(request.action)
+              !applying,
+              engineRealm(runtime, destination.document),
+              undefined,
+              // Only the resume authorized to check and apply acts; `start` only opens the session, and the
+              // round can still be refused before its check
+              applying && value.command === "resume" && value.decision !== "restart",
+              applying && Engine.focusesInRound(request.action)
             ),
             (reply) => {
               if (Option.isNone(reply)) return Effect.succeed(Option.none<Engine.CooperativeResponse>())
@@ -1084,8 +1125,13 @@ export const sendCooperative = <E, R>(
           const budget = yield* BrowserClock.left(at)
           const current = {
             ...retarget(
-              request.op === "act" && prepared._tag === "Prepared" && prepared.clip !== undefined
-                ? { ...request, clip: prepared.clip }
+              request.op === "act" && prepared._tag === "Prepared" &&
+                (prepared.clip !== undefined || prepared.frameOrigin !== undefined)
+                ? {
+                  ...request,
+                  ...(prepared.clip === undefined ? {} : { clip: prepared.clip }),
+                  ...(prepared.frameOrigin === undefined ? {} : { frameOrigin: prepared.frameOrigin })
+                }
                 : request,
               last,
               routed._tag === "Missing"
@@ -1138,7 +1184,11 @@ export const sendCooperative = <E, R>(
               token: response.token,
               left,
               decision,
-              ...(prepared._tag === "Prepared" && prepared.clip !== undefined ? { clip: prepared.clip } : {})
+              ...(prepared._tag === "Prepared" && prepared.clip !== undefined ? { clip: prepared.clip } : {}),
+              ...(prepared._tag === "Prepared" && prepared.frameOrigin !== undefined
+                ? { frameOrigin: prepared.frameOrigin }
+                : {}),
+              ...frameShown(again.value.routed.hops)
             })
           }
           return Option.none()
@@ -1172,7 +1222,8 @@ export const send = (
 
 /**
  * Sends a request to one document of a page's, such as the guard's `disarm` to the document it was armed in:
- * `None` when the document has ended. A dialog nothing will decide fails it at once, as it does `send`.
+ * `None` when the document has ended, which `onGone` hears of, or when it is there and its engine is missing or
+ * answered with something other than text. A dialog nothing will decide fails it at once, as it does `send`.
  */
 export const sendToDocument = (
   runtime: Runtime,
@@ -1184,19 +1235,36 @@ export const sendToDocument = (
    * Whether a request whose realm went after it was sent may be sent again, as `None`. A request that may have
    * changed the page, such as an insertion, isn't: it fails instead.
    */
-  replay = true
+  replay = true,
+  // Called when the document or its realm was gone, so `None` is not a live document's missing engine or malformed answer
+  onGone?: () => void
 ): Effect.Effect<Option.Option<Engine.Response>, SendFailure> =>
   Effect.raceFirst(
     Effect.suspend(() =>
       Option.isSome(runtime.model.document(document))
-        ? callInDocument(runtime, document, Engine.run, JSON.stringify(request), id, undefined, replay).pipe(
+        ? callInDocument(
+          runtime,
+          document,
+          Engine.run,
+          JSON.stringify(request),
+          id,
+          undefined,
+          replay,
+          engineRealm(runtime, document),
+          onGone,
+          request.op === "insert",
+          request.op === "act" && request.apply && Engine.focusesInRound(request.action)
+        ).pipe(
           Effect.flatMap((value) =>
             Option.isSome(value) && value.value.type === "string"
               ? Effect.asSome(decode(value.value.value))
               : Effect.succeedNone
           )
         )
-        : Effect.succeedNone
+        : Effect.sync(() => {
+          onGone?.()
+          return Option.none()
+        })
     ),
     promptBlocked(page)
   )
@@ -1217,7 +1285,9 @@ export const insertsInPage = (
  * Inserts text through the page's editing command, in the document that has focus, the deepest across frames,
  * for a backend whose protocol has no command to insert text (`Adapter.textInsertion`). With `beforeInput`, the
  * engine first dispatches the cancelable `beforeinput` the browser leaves out of the command, and inserts nothing
- * when the page cancels it.
+ * when the page cancels it. Succeeds with `"nothing"` when the editing command inserted nothing, as where the focus
+ * isn't in an editable element, or the focused frame went before the text reached it, and with `"declined"` when a
+ * page's cancelled `beforeinput` or an armed fill guard stopped the text before the command ran.
  */
 export const insertText = (
   runtime: Runtime,
@@ -1225,7 +1295,7 @@ export const insertText = (
   text: string,
   beforeInput: boolean,
   id: Diagnostics.OperationId
-): Effect.Effect<void, SendFailure> =>
+): Effect.Effect<"inserted" | "declined" | "nothing", SendFailure> =>
   Effect.gen(function*() {
     const { at } = yield* Operation.budget
     let document = (yield* openState(page, id)).document.id
@@ -1240,25 +1310,29 @@ export const insertText = (
         document = (yield* openState(page, id)).document.id
         continue
       }
-      if (answer.value._tag !== "InFrame") return
+      const response = answer.value
+      if (response._tag === "Inserted") {
+        return response.inserted ? "inserted" : response.declined ? "declined" : "nothing"
+      }
+      if (response._tag !== "InFrame") return "nothing"
       const found = yield* elementIn(
         runtime,
         document,
         [
           { _tag: "Css", selector: "iframe, frame" },
-          { _tag: "Nth", index: answer.value.index }
+          { _tag: "Nth", index: response.index }
         ],
         null,
         id,
         // The focus leads here, not a route: the lookup is by position, which judges no visibility
         undefined
       )
-      if (Option.isNone(found) || found.value._tag !== "Found") return
+      if (Option.isNone(found) || found.value._tag !== "Found") return "nothing"
       const frame = yield* runtime.model.adapter.contentFrame(found.value.node).pipe(
         Effect.mapError((error) => fromAdapter(error, id, runtime.backend))
       )
       const next = Option.isNone(frame) ? Option.none() : yield* runtime.model.documentOf(frame.value)
-      if (Option.isNone(next)) return
+      if (Option.isNone(next)) return "nothing"
       document = next.value
     }
   })
@@ -1328,7 +1402,9 @@ export const element = (
   page: Model.PageEntry,
   steps: ReadonlyArray<Engine.Step>,
   id: Diagnostics.OperationId,
-  at: MonotonicInstant.MonotonicInstant
+  at: MonotonicInstant.MonotonicInstant,
+  /** Answer the control the element stands for, as a form action acts on: a label's control. */
+  control = false
 ): Effect.Effect<Found, SendFailure> =>
   Effect.raceFirst(
     routing(runtime, page, steps, false, id, at, (route, last): Effect.Effect<Option.Option<Found>, SendFailure> => {
@@ -1342,7 +1418,7 @@ export const element = (
       if (Option.isSome(stale)) {
         return Effect.succeedSome({ _tag: "Response", response: stale.value, routed: route.routed })
       }
-      return elementIn(runtime, route.routed.document, last, null, id, route.routed.hops).pipe(
+      return elementIn(runtime, route.routed.document, last, null, id, route.routed.hops, control).pipe(
         Effect.flatMap(Option.match({
           onNone: () => Effect.succeedNone,
           onSome: (found) =>
@@ -1447,3 +1523,83 @@ export const pageEnded = (page: Model.PageEntry) =>
       Effect.flatMap(Operation.currentDiagnostics, (diagnostics) =>
         Effect.fail(new Target.TargetGone({ target: { _tag: "Page", id: page.id }, reason, diagnostics })))
   )
+
+/**
+ * An action's calls that may change its page: the one in flight, which the page's end waits for (`pageEndedAfter`),
+ * and the last input call's outcome.
+ */
+export interface InputInFlight {
+  /**
+   * Runs an input call, marking it in flight until it settles. It succeeds with whether its input was taken:
+   * `false` for an insertion stopped before any text went in. `more` says the action has more input to send after
+   * it, so its success doesn't deliver the action's input.
+   */
+  readonly track: <E, R>(effect: Effect.Effect<boolean, E, R>, more: boolean) => Effect.Effect<void, E, R>
+  /**
+   * Runs a call that applies the action in the page and sends no input, marking it in flight until it settles. Its
+   * own answer says whether the action happened, so it leaves `delivered` as it was.
+   */
+  readonly during: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+  readonly settled: Effect.Effect<void>
+  /** The page never saw the last call's input: a guard stopped it. */
+  readonly stopped: () => void
+  /**
+   * Whether the browser took the action's input: its last call took it, with no more to send. An earlier call's
+   * success says nothing of a later one. `undefined` when the action made no input call.
+   */
+  readonly delivered: () => boolean | undefined
+}
+
+export const inputInFlight = (): InputInFlight => {
+  let current: Deferred.Deferred<void> | undefined
+  let delivered: boolean | undefined
+  const during = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+    Effect.suspend(() => {
+      const settled = Deferred.makeUnsafe<void>()
+      current = settled
+      return Effect.ensuring(
+        effect,
+        Effect.suspend(() => {
+          if (current === settled) current = undefined
+          return Deferred.succeed(settled, undefined)
+        })
+      )
+    })
+  return {
+    during,
+    delivered: () => delivered,
+    stopped: () => {
+      if (delivered !== undefined) delivered = false
+    },
+    track: (effect, more) =>
+      Effect.suspend(() => {
+        delivered = false
+        return during(Effect.map(effect, (taken) => {
+          delivered = taken && !more
+        }))
+      }),
+    settled: Effect.suspend(() => current === undefined ? Effect.void : Deferred.await(current))
+  }
+}
+
+/**
+ * The page's end, as `pageEnded`, for an action that may close its own page: once its call in flight, if any, has
+ * settled, so that call answers whether the browser took the input, or the page the change, before the page went.
+ */
+export const pageEndedAfter = (page: Model.PageEntry, input: InputInFlight) =>
+  Deferred.await(page.closed).pipe(Effect.andThen(input.settled), Effect.andThen(pageEnded(page)))
+
+/**
+ * An action's own page ending once the browser took all of the action's input, as `delivered` says, which completes
+ * the action: its input may have closed the page, and what it would read after is gone with it. Any other failure
+ * stays the action's, as does the page's end before the browser took the input.
+ */
+export const completesOnOwnClose =
+  (page: Model.PageEntry, delivered: () => boolean) =>
+  <E, R>(effect: Effect.Effect<void, E, R>): Effect.Effect<void, E, R> =>
+    Effect.catchIf(
+      effect,
+      (failure) =>
+        Target.isTargetGone(failure) && failure.target._tag === "Page" && failure.target.id === page.id && delivered(),
+      () => Effect.void
+    )

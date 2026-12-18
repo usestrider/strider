@@ -15,6 +15,7 @@ import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
+import type * as Engine from "./engine.ts"
 import * as LocatorImpl from "./locator.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
@@ -32,37 +33,50 @@ const failed = (operation: string, record: Operation.Record) => (failure: Runtim
     ? failure.error
     : failure._tag === "Reason"
     ? pageError(operation, failure.reason, record.id)
-    : record.timeout(Option.some("The page didn't answer before the deadline"))
+    : failure.error ?? record.timeout(Option.some(failure.hint ?? "The page didn't answer before the deadline"))
 
 type Box = { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
 
+/** The checks an element capture waits for, of an action's: none but `visible` and `stable`. */
+export const captureChecks = (checks: Page.ScreenshotChecks | undefined): Engine.Checks | undefined => {
+  const visible = checks?.visible ?? true
+  const stable = checks?.stable === false
+    ? 0
+    : typeof checks?.stable === "object"
+    ? checks.stable.frames
+    : 2
+  if (!visible && stable === 0) return undefined
+  return {
+    rendered: false,
+    visible,
+    enabled: false,
+    editable: false,
+    notInert: false,
+    inViewport: false,
+    stable,
+    receivesPointer: false
+  }
+}
+
 /**
  * An element's box in the page's document, in CSS pixels: its box in its frame's viewport, each iframe's origin
- * added, and the page's scroll offset.
+ * added, and the page's scroll offset. With checks, the engine checks the element at each animation frame until
+ * they pass, within the capture's deadline, and the box is the one the passing check read; nothing is scrolled.
+ * Without, the box is read once, now.
  */
 const elementBox = (
   runtime: Runtime.Runtime,
   page: Model.PageEntry,
   locator: LocatorImpl.LocatorImpl,
+  checks: Engine.Checks | undefined,
   operation: string,
-  id: Diagnostics.OperationId,
-  at: Operation.Budget["at"]
+  record: Operation.Record
 ): Effect.Effect<Option.Option<Box> | Page.PageError, Runtime.SendFailure> =>
   Effect.gen(function*() {
-    const answer = yield* Runtime.sendRouted(runtime, page, { op: "rect", steps: locator.steps }, id, at)
-    const response = answer.response
-    // A capture never waits: the element is there now, or the capture says why it isn't (QUIRKS.md, Q126)
-    if (response._tag === "NoMatch") {
-      return new Page.PageError({
-        operation,
-        reason: new Locator.NoMatch({
-          hint: `${locator.displayName}: a capture never waits, and Expect waits for what it expects`
-        }),
-        diagnostics: Operation.diagnostics(id)
-      })
-    }
-    if (response._tag === "Strict") {
-      return new Page.PageError({
+    const id = record.id
+    const at = record.budget.at
+    const strict = (response: Extract<Engine.Response, { _tag: "Strict" }>) =>
+      new Page.PageError({
         operation,
         reason: new Locator.StrictViolation({
           count: response.count,
@@ -72,22 +86,89 @@ const elementBox = (
         }),
         diagnostics: Operation.diagnostics(id)
       })
-    }
-    if (response._tag !== "Rect") {
+    const unmatched = (response: Engine.Response) => {
       const why = response._tag === "StaleRef"
         ? `its ref is stale (${response.why})`
         : `the engine answered ${response._tag}`
-      return invalid(
-        operation,
-        id,
-        "area",
-        "a locator that matches one element",
-        `${locator.displayName}: ${why}; a capture never waits, and Expect waits for what it expects`
-      )
+      return invalid(operation, id, "area", "a locator that matches one element", `${locator.displayName}: ${why}`)
     }
-    let x = response.rect.x
-    let y = response.rect.y
-    let scroll = response.scroll
+    let measured: {
+      readonly answer: Runtime.Answer
+      readonly rect: Box
+      readonly scroll: { readonly x: number; readonly y: number }
+    }
+    if (checks === undefined) {
+      const answer = yield* Runtime.sendRouted(runtime, page, { op: "rect", steps: locator.steps }, id, at)
+      const response = answer.response
+      // With its checks off, a capture doesn't wait: the element is there now, or the capture says why it isn't
+      if (response._tag === "NoMatch") {
+        return new Page.PageError({
+          operation,
+          reason: new Locator.NoMatch({
+            hint: `${locator.displayName}: with its checks off, a capture doesn't wait for the element`
+          }),
+          diagnostics: Operation.diagnostics(id)
+        })
+      }
+      if (response._tag === "Strict") return strict(response)
+      if (response._tag !== "Rect") return unmatched(response)
+      measured = { answer, rect: response.rect, scroll: response.scroll }
+    } else {
+      // What the checks last saw, as the capture's timeout says it
+      const hint = () =>
+        Option.map(
+          Option.fromNullishOr(record.history.at(-1)?.value as Engine.NotReady | undefined),
+          (reason) => LocatorImpl.explain(reason, checks.stable, false)
+        )
+      // What each round sampled, for the next to go on from: the page keeps none of it, so a capture that ends,
+      // however it ends, leaves nothing there
+      let samples: Engine.MeasureSamples | undefined
+      const rounds = Effect.gen(function*() {
+        while (true) {
+          const left = record.left()
+          if (left <= 0) {
+            return yield* Effect.fail<Runtime.SendFailure>({ _tag: "Deadline", hint: Option.getOrUndefined(hint()) })
+          }
+          const answer = yield* Runtime.sendRouted(
+            runtime,
+            page,
+            {
+              op: "act",
+              steps: locator.steps,
+              checks,
+              cap: Runtime.roundCap(left),
+              action: { _tag: "Measure" },
+              apply: false,
+              ...(samples === undefined ? {} : { samples })
+            },
+            id,
+            at
+          ).pipe(
+            Effect.mapError((failure): Runtime.SendFailure =>
+              failure._tag === "Deadline" && failure.hint === undefined && failure.error === undefined
+                ? { _tag: "Deadline", hint: Option.getOrUndefined(hint()) }
+                : failure
+            )
+          )
+          const response = answer.response
+          if (response._tag === "Strict") return strict(response)
+          if (response._tag === "NotReady") {
+            for (const reason of response.history) record.observe(reason)
+            samples = response.samples
+            continue
+          }
+          if (response._tag !== "Ready" || response.box === undefined) return unmatched(response)
+          return { answer, rect: response.box.rect, scroll: response.box.scroll }
+        }
+      })
+      const result = yield* rounds
+      if (Page.isPageError(result)) return result
+      measured = result
+    }
+    const { answer, rect } = measured
+    let x = rect.x
+    let y = rect.y
+    let scroll = measured.scroll
     for (const [index, hop] of [...answer.routed.hops.entries()].reverse()) {
       const frame = yield* Runtime.sendToDocument(runtime, page, hop.document, {
         op: "frame",
@@ -101,8 +182,25 @@ const elementBox = (
       y += frame.value.origin.y
       scroll = frame.value.scroll
     }
-    return Option.some({ x: x + scroll.x, y: y + scroll.y, width: response.rect.width, height: response.rect.height })
+    return Option.some({ x: x + scroll.x, y: y + scroll.y, width: rect.width, height: rect.height })
   })
+
+/**
+ * The smallest rectangle of whole CSS pixels that holds a box, so an element with fractional edges is captured with
+ * its last row and column. Each edge is pulled in by a thousandth of a pixel first, so a box a rounding error past a
+ * whole pixel, as at 10.0000001, isn't widened by one. A side shorter than that would be pulled in to nothing, so a
+ * positive side keeps at least the one whole pixel its start is in.
+ */
+const enclosing = (box: Box): Box => {
+  const side = (start: number, length: number) => {
+    const from = Math.floor(start + 1e-3)
+    const to = Math.ceil(start + length - 1e-3)
+    return to > from ? { from, length: to - from } : { from: Math.floor(start), length: 1 }
+  }
+  const horizontal = side(box.x, box.width)
+  const vertical = side(box.y, box.height)
+  return { x: horizontal.from, y: vertical.from, width: horizontal.length, height: vertical.length }
+}
 
 /** The page's current documents, its frames' included, each with the frame it is the document of. */
 const documentsOf = (
@@ -349,7 +447,6 @@ export const screenshot = (
   return Effect.gen(function*() {
     const record = yield* Operation.record
     const id = record.id
-    const budget = record.budget
     const quality = options?.quality
     const validQuality = quality !== undefined && Number.isInteger(quality) && quality >= 0 && quality <= 100
     if (format !== "png" && format !== "jpeg" && format !== "webp") {
@@ -391,6 +488,24 @@ export const screenshot = (
         )
       )
     }
+    if (options?.checks !== undefined && areaName !== "element") {
+      return yield* Effect.fail(
+        invalid(
+          operation,
+          id,
+          "checks",
+          "checks only with an element area",
+          `a ${areaName} capture has no element to wait for`
+        )
+      )
+    }
+    const frames = options?.checks?.stable
+    if (typeof frames === "object" && !(Number.isInteger(frames.frames) && frames.frames > 0)) {
+      return yield* Effect.fail(
+        invalid(operation, id, "checks", "stable frames that are a positive integer", `${frames.frames} isn't one`)
+      )
+    }
+    const checks = captureChecks(options?.checks)
     const clipScale = typeof area !== "string" && area.clip !== undefined ? area.clip.scale ?? 1 : 1
     if (!(typeof clipScale === "number" && clipScale > 0 && Number.isFinite(clipScale))) {
       return yield* Effect.fail(
@@ -412,7 +527,7 @@ export const screenshot = (
         if (!(locator instanceof LocatorImpl.LocatorImpl) || locator.owner.page.id !== page.id) {
           return yield* Effect.die(new Error("Page.screenshot: the element's locator belongs to another page"))
         }
-        const box = yield* elementBox(runtime, page, locator, operation, id, budget.at).pipe(
+        const box = yield* elementBox(runtime, page, locator, checks, operation, record).pipe(
           Effect.mapError(failed(operation, record))
         )
         if (Page.isPageError(box)) return yield* Effect.fail(box)
@@ -421,7 +536,22 @@ export const screenshot = (
             invalid(operation, id, "area", "an element in a frame that is there", "a frame on its way went")
           )
         }
-        return box
+        // An element with no width or height has nothing to capture, so it's refused here rather than left to each
+        // browser: Chromium and Firefox reject an empty clip, and WebKit captures 1 px
+        const { height, width } = box.value
+        if (!(width > 0 && height > 0)) {
+          return yield* Effect.fail(
+            invalid(
+              operation,
+              id,
+              "area",
+              "an element with a positive width and height",
+              `${locator.displayName} is ${width}×${height}`
+            )
+          )
+        }
+        // The element's measured box, unlike a caller's clip, which is captured as given
+        return Option.map(box, enclosing)
       }
       return Option.none<Box>()
     })
@@ -494,8 +624,10 @@ export const screenshot = (
       }
       record.markSent()
       return yield* runtime.model.adapter.screenshot(page.id, captureOptions).pipe(
+        // A capture the browser refuses, such as one taller than Firefox can take, names the area
         Effect.mapError((error) =>
-          error._tag === "AdapterError" && error.reason._tag === "CaptureInvalidated"
+          error._tag === "AdapterError" &&
+            (error.reason._tag === "CaptureInvalidated" || error.reason._tag === "InvalidInput")
             ? pageError(operation, error.reason, id)
             : failed(operation, record)(Runtime.fromAdapter(error, id, runtime.backend))
         ),

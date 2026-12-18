@@ -745,27 +745,11 @@
   ],
   "selectorDecisions": [
     {
-      "id": "xpath",
-      "value": "XPath",
-      "disposition": "planned",
-      "note": "Add XPath to the locator constructor; it is not implemented yet.",
-      "rows": [
-        "method-frame-locator-value-xpath-and-playwright-selector-dsl",
-        "method-framelocator-locator-value-xpath-and-playwright-selector-dsl",
-        "method-locator-locator-value-xpath-and-playwright-selector-dsl",
-        "method-page-locator-value-xpath-and-playwright-selector-dsl"
-      ]
-    },
-    {
       "id": "selector-dsl",
       "value": "text=, >> and custom selector engines",
       "disposition": "excluded",
-      "note": "Keep these selector forms outside 1.0; use dedicated text/role/filter operations. This does not exclude XPath. Other extensions such as :has-text() have no scope decision here.",
+      "note": "Keep these selector forms outside 1.0; use dedicated text/role/filter operations. The locator rows record the selector string itself as a deliberate difference, with Playwright's CSS extensions; XPath is built, as Locator.xpath.",
       "rows": [
-        "method-frame-locator-value-xpath-and-playwright-selector-dsl",
-        "method-framelocator-locator-value-xpath-and-playwright-selector-dsl",
-        "method-locator-locator-value-xpath-and-playwright-selector-dsl",
-        "method-page-locator-value-xpath-and-playwright-selector-dsl",
         "method-selectors-register",
         "option-selectors-register-contentscript"
       ]

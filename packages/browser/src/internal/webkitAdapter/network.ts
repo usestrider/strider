@@ -13,10 +13,12 @@ import * as Protocol from "../../protocol/Protocol.ts"
 import * as Network from "../../webkit-stock-protocol/Network.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as HeaderFields from "../headerFields.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Sizes from "../requestSizes.ts"
 import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
+import { wireFrames } from "./console.ts"
 import {
   type Event,
   frameKey,
@@ -48,18 +50,43 @@ export const resourceTypes: Readonly<Record<string, NetworkRequest.ResourceType>
 
 // ── Responses ─────────────────────────────────────────────────────────────────────────────────────────────
 
-const emitResponse = (state: State, request: RequestEntry, response: Network.Response) => {
-  if (request.responded === request.hop) return
-  request.responded = request.hop
-  // The headers sent, cookies included, come with the response: the request event's leave cookies out, and a
-  // redirect's response has none (QUIRKS.md, Q181)
-  const sent = response.requestHeaders
+/** Whether WebKit reported headers as sent: an empty map is none. */
+const reported = (headers: Network.Headers | undefined): headers is Network.Headers =>
+  headers !== undefined && Object.keys(headers).length > 0
+
+/**
+ * Reports a hop's headers as sent from `headers`, WebKit's report, if it made one; else, for a hop a route paused,
+ * the headers WebKit accepted the route's continue with, and otherwise the request event's.
+ */
+const emitSent = (state: State, request: RequestEntry, headers: Network.Headers | undefined) => {
+  request.sentPending = false
+  const routed = request.pausedHop === request.hop ? request.routedHeaders : undefined
   state.buffer.emit({
     _tag: "HopHeaders",
     hop: request.hop,
     phase: "request",
-    headers: Kit.headersOf(sent !== undefined && Object.keys(sent).length > 0 ? sent : request.requestHeaders)
+    fields: HeaderFields.fieldsOfJoined(reported(headers) ? headers : routed ?? request.requestHeaders)
   })
+}
+
+/** Reports the headers as sent of a hop a route paused that failed, which WebKit reports none for. */
+const settleSent = (state: State, request: RequestEntry) => {
+  if (request.sentPending || (request.pausedHop === request.hop && request.responded !== request.hop)) {
+    emitSent(state, request, undefined)
+  }
+}
+
+const emitResponse = (state: State, request: RequestEntry, response: Network.Response, redirect = false) => {
+  if (request.responded === request.hop) return
+  request.responded = request.hop
+  // The headers sent, cookies included, come with the response: the request event's leave cookies out. A
+  // redirect's response has none (QUIRKS.md, Q181), nor has one a route paused: its headers as sent, which a
+  // route can have changed, come as its body finishes loading, in `Network.loadingFinished`'s metrics
+  if (reported(response.requestHeaders) || redirect || request.pausedHop !== request.hop) {
+    emitSent(state, request, response.requestHeaders)
+  } else {
+    request.sentPending = true
+  }
   if (request.navigation !== undefined && request.navigation.documentHop === request.hop) {
     request.navigation.status = response.status
     request.navigation.attachment = Object.entries(response.headers).some(([name, value]) =>
@@ -70,13 +97,14 @@ const emitResponse = (state: State, request: RequestEntry, response: Network.Res
     _tag: "ResponseReceived",
     response: new NetworkResponse.NetworkResponse({
       hop: request.hop,
-      url: Urls.reported(response.url),
+      url: Urls.reportedSent(response.url),
       status: Math.min(599, Math.max(100, response.status || 200)) as NetworkResponse.StatusCode,
       statusText: response.statusText,
       httpVersion: Option.none(),
       serverAddress: Option.none(),
       securityDetails: securityDetails(response),
-      headers: Kit.headersOf(response.headers),
+      // The inspector joins a repeated field's values with `, `, `Set-Cookie`'s too
+      ...HeaderFields.of(HeaderFields.fieldsOfJoined(response.headers)),
       servedBy: servedBy(request, response),
       at: Adapter.now()
     })
@@ -109,7 +137,11 @@ const serverAddress = (address: string | undefined) => {
   return parsed === null ? undefined : new NetworkResponse.ServerAddress({ ip: parsed[1]!, port: Number(parsed[2]) })
 }
 
-/** What answered, from the response's source; a route's response is `inspector-override`. */
+/**
+ * What answered, from the response's source; a route's response is `inspector-override`. A 304 the server answered
+ * a revalidation with comes as `memory-cache` or `disk-cache`, the cached response it validated, but the network
+ * answered it; a service worker's or a route's 304 keeps their source.
+ */
 export const servedBy = (request: RequestEntry | undefined, response: Network.Response): NetworkResponse.ServedBy => {
   if (request?.fulfilled === true) return "route"
   switch (response.source) {
@@ -117,7 +149,7 @@ export const servedBy = (request: RequestEntry | undefined, response: Network.Re
       return "network"
     case "memory-cache":
     case "disk-cache":
-      return "cache"
+      return response.status === 304 ? "network" : "cache"
     case "service-worker":
       return "serviceWorker"
     case "inspector-override":
@@ -151,7 +183,31 @@ const webSocketFrame = (
   })
 }
 
+/** Whether a request is a service worker's script download, which alone sends `Sec-Fetch-Dest: serviceworker`. */
+const serviceWorkerScript = (headers: Network.Headers | undefined) =>
+  headers !== undefined &&
+  Object.entries(headers).some(([name, value]) =>
+    name.toLowerCase() === "sec-fetch-dest" && String(value).toLowerCase() === "serviceworker"
+  )
+
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** Ends a WebSocket's handshake that got no response as failed; one that got its response has ended already. */
+const handshakeFailed = (state: State, session: ProtocolClient.Session, requestId: string, error: string) => {
+  const key = requestKey(session, requestId)
+  const request = state.requests.get(key)
+  if (request?.resourceType !== "webSocket" || Deferred.isDoneUnsafe(request.finished)) return
+  state.buffer.emit({
+    _tag: "RequestFailed",
+    hop: request.hop,
+    error,
+    ...Sizes.noHeaders,
+    canceled: false,
+    at: Adapter.now()
+  })
+  Deferred.doneUnsafe(request.finished, Effect.fail(error))
+  state.retire(key)
+}
 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
@@ -160,21 +216,26 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const key = requestKey(session, params.requestId)
       let request = state.requests.get(key)
       if (request !== undefined && params.redirectResponse !== undefined) {
-        request.frame?.page.context.requestTiming?.get(request.hop)?.response(params.redirectResponse.timing)
-        request.frame?.page.context.requestTiming?.get(request.hop)?.finish(params.timestamp)
-        request.frame?.page.context.requestTiming?.delete(request.hop)
-        request.frame?.page.context.requestSizes?.delete(request.hop)
-        emitResponse(state, request, params.redirectResponse)
+        request.context?.requestTiming?.get(request.hop)?.response(params.redirectResponse.timing)
+        request.context?.requestTiming?.get(request.hop)?.finish(params.timestamp)
+        request.context?.requestTiming?.delete(request.hop)
+        request.context?.requestSizes?.delete(request.hop)
+        emitResponse(state, request, params.redirectResponse, true)
         state.buffer.emit({ _tag: "RequestFinished", hop: request.hop, ...Sizes.unknown, at: Adapter.now() })
         // The earlier hop's id stays, so a body read for it says it was a redirect (QUIRKS.md, Q39)
         request.redirects++
         request.hop = state.ids.hop(request.id, request.redirects)
+        request.wallTime = Kit.wallTime(params.walltime * 1000)
         request.url = params.request.url
         request.postData[request.redirects] = params.request.postData
+        request.method = params.request.method
         request.requestHeaders = params.request.headers
         state.hops.set(request.hop, request)
       } else {
-        const frame = state.frames.get(frameKey(target, params.frameId))
+        const reported = state.frames.get(frameKey(target, params.frameId))
+        // A service worker's script download is reported on the registering page's main frame, but is no request
+        // of the page: it is its context's alone, as a service worker's requests are
+        const frame = serviceWorkerScript(params.request.headers) ? undefined : reported
         const loader = loaderKey(target, params.loaderId)
         let navigation: NavigationEntry | undefined
         if (params.type === "Document" && frame !== undefined) {
@@ -201,36 +262,41 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           redirects: 0,
           network: false,
           hop: state.ids.hop(id, 0),
+          wallTime: Kit.wallTime(params.walltime * 1000),
           responded: undefined,
           responseHeaders: undefined,
           url: params.request.url,
           frame,
+          context: reported?.page.context,
           navigation: navigation !== undefined && navigation.documentHop === undefined ? navigation : undefined,
           worker,
           finished: Deferred.makeUnsafe(),
           fulfilled: false,
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
-          cause: Kit.requestCause(params.initiator, params.initiator.stackTrace?.callFrames, 1),
+          cause: Kit.requestCause(params.initiator, wireFrames(params.initiator.stackTrace?.callFrames), 1),
           postData: [params.request.postData],
+          method: params.request.method,
           requestHeaders: params.request.headers,
           kept: undefined
         }
         state.requests.set(key, request)
         state.hops.set(request.hop, request)
       }
-      if (request.frame?.page.context.requestSizes !== undefined) {
-        Sizes.keep(request.frame.page.context.requestSizes, request.hop, request.frame.id)
+      // Kept by its frame, so a removed frame drops them; a script download's by its context
+      const owner = request.frame?.id ?? request.context?.id ?? ""
+      if (request.context?.requestSizes !== undefined) {
+        Sizes.keep(request.context.requestSizes, request.hop, owner)
       }
-      if (request.frame?.page.context.requestTiming !== undefined) {
+      if (request.context?.requestTiming !== undefined) {
         const hop = request.hop
         Timing.keep(
-          request.frame.page.context.requestTiming,
+          request.context.requestTiming,
           hop,
           Timing.collector(
             Timing.webkit,
             { timestamp: params.timestamp, wallTime: params.walltime },
             (timing) => state.buffer.emit({ _tag: "HopTiming", hop, timing }),
-            request.frame.id
+            owner
           )
         )
       }
@@ -240,8 +306,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         request: new NetworkRequest.NetworkRequest({
           hop: request.hop,
           method: Kit.methodOf(params.request.method),
-          url: Urls.reported(params.request.url),
-          headers: Kit.headersOf(params.request.headers),
+          url: Urls.reportedSent(params.request.url),
+          ...HeaderFields.of(HeaderFields.fieldsOfJoined(params.request.headers)),
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
           initiator: request.frame !== undefined
             ? {
@@ -254,8 +320,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             ? { _tag: "Worker", realm: request.worker.realm.id, navigable: Option.none() }
             : { _tag: "Unattributed" },
           cause: request.cause,
+          wallTime: request.wallTime,
           at: Adapter.now()
-        })
+        }),
+        context: request.frame === undefined ? request.context?.id : undefined
       })
     })
     .on(Network.responseReceived, (params, { state, session }) => {
@@ -263,14 +331,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (request !== undefined) {
         request.network = servedBy(request, params.response) === "network" && params.response.status !== 304
         request.responseHeaders = params.response.headers
-        request.frame?.page.context.requestTiming?.get(request.hop)?.response(params.response.timing)
+        request.context?.requestTiming?.get(request.hop)?.response(params.response.timing)
         emitResponse(state, request, params.response)
       }
     })
     .on(Network.loadingFinished, (params, { state, session }) => {
       const request = state.requests.get(requestKey(session, params.requestId))
       if (request === undefined) return
-      const sizes = request.frame?.page.context.requestSizes?.get(request.hop)
+      const sizes = request.context?.requestSizes?.get(request.hop)
       if (sizes !== undefined && request.network) {
         state.buffer.emit({
           _tag: "HopSizes",
@@ -278,9 +346,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           sizes: Sizes.webkit(params.metrics, request.responseHeaders)
         })
       }
-      request.frame?.page.context.requestTiming?.get(request.hop)?.finish(params.timestamp)
-      request.frame?.page.context.requestTiming?.delete(request.hop)
-      request.frame?.page.context.requestSizes?.delete(request.hop)
+      if (request.sentPending) emitSent(state, request, params.metrics?.requestHeaders)
+      request.context?.requestTiming?.get(request.hop)?.finish(params.timestamp)
+      request.context?.requestTiming?.delete(request.hop)
+      request.context?.requestSizes?.delete(request.hop)
       state.buffer.emit({
         _tag: "RequestFinished",
         hop: request.hop,
@@ -312,8 +381,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Network.requestServedFromMemoryCache, (params, { state, session, target }) => {
       // A request answered from the memory cache without a load: its request, response and end at once
       if (target === undefined || Urls.answeredLocally(params.resource.url)) return
-      const frame = state.frames.get(frameKey(target, params.frameId))
+      const reported = state.frames.get(frameKey(target, params.frameId))
       const resource = params.resource
+      const frame = serviceWorkerScript(resource.response?.requestHeaders) ? undefined : reported
       const id = state.ids.request()
       const request: RequestEntry = {
         id,
@@ -323,17 +393,21 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         redirects: 0,
         network: false,
         hop: state.ids.hop(id, 0),
+        // The event gives only the monotonic time the browser served it at
+        wallTime: Date.now(),
         responded: undefined,
         responseHeaders: undefined,
         url: resource.url,
         frame,
+        context: reported?.page.context,
         navigation: undefined,
         worker: undefined,
         finished: Deferred.makeUnsafe(),
         fulfilled: false,
         resourceType: resourceTypes[resource.type] ?? "other",
-        cause: Kit.requestCause(params.initiator, params.initiator.stackTrace?.callFrames, 1),
+        cause: Kit.requestCause(params.initiator, wireFrames(params.initiator.stackTrace?.callFrames), 1),
         postData: [],
+        method: "GET",
         requestHeaders: resource.response?.requestHeaders ?? ({} as Network.Headers),
         kept: undefined
       }
@@ -344,34 +418,36 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         request: new NetworkRequest.NetworkRequest({
           hop: request.hop,
           method: "GET",
-          url: Urls.reported(resource.url),
-          headers: Kit.headersOf(resource.response?.requestHeaders),
+          url: Urls.reportedSent(resource.url),
+          ...HeaderFields.of(HeaderFields.fieldsOfJoined(resource.response?.requestHeaders)),
           resourceType: resourceTypes[resource.type] ?? "other",
           initiator: frame !== undefined
             ? { _tag: "Document", navigable: frame.id, navigation: Option.none() }
             : { _tag: "Unattributed" },
           cause: request.cause,
+          wallTime: request.wallTime,
           at: Adapter.now()
-        })
+        }),
+        context: frame === undefined ? request.context?.id : undefined
       })
       state.buffer.emit({
         _tag: "HopHeaders",
         hop: request.hop,
         phase: "request",
-        headers: Kit.headersOf(resource.response?.requestHeaders)
+        fields: HeaderFields.fieldsOfJoined(resource.response?.requestHeaders)
       })
       request.responded = request.hop
       state.buffer.emit({
         _tag: "ResponseReceived",
         response: new NetworkResponse.NetworkResponse({
           hop: request.hop,
-          url: Urls.reported(resource.url),
+          url: Urls.reportedSent(resource.url),
           status: Math.min(599, Math.max(100, resource.response?.status || 200)) as NetworkResponse.StatusCode,
           statusText: resource.response?.statusText ?? "",
           httpVersion: Option.none(),
           serverAddress: Option.none(),
           securityDetails: resource.response === undefined ? Option.none() : securityDetails(resource.response),
-          headers: Kit.headersOf(resource.response?.headers),
+          ...HeaderFields.of(HeaderFields.fieldsOfJoined(resource.response?.headers)),
           servedBy: "cache",
           at: Adapter.now()
         })
@@ -383,12 +459,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Network.loadingFailed, (params, { state, session }) => {
       const request = state.requests.get(requestKey(session, params.requestId))
       if (request === undefined) return
-      request.frame?.page.context.requestTiming?.delete(request.hop)
-      request.frame?.page.context.requestSizes?.delete(request.hop)
+      settleSent(state, request)
+      request.context?.requestTiming?.delete(request.hop)
+      request.context?.requestSizes?.delete(request.hop)
       state.buffer.emit({
         _tag: "RequestFailed",
         hop: request.hop,
         error: params.errorText,
+        // WebKit's counts come only with a finished load
+        ...Sizes.noHeaders,
         canceled: params.canceled ?? false,
         at: Adapter.now()
       })
@@ -408,21 +487,130 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             "webkit:Network.loadingFailed"
           )
         } else {
-          failLoad(state, navigation, params.errorText, "webkit:Network.loadingFailed")
-          if (!params.canceled) state.errorPageFor.set(navigation.frame, navigation.id)
+          // WebKit cancels the old load before the request that starts its replacement: a navigate command waiting
+          // to start, whose expectations are in the order they were sent
+          const replacement = params.canceled
+            ? Kit.replacement(navigation.frame.expected.list.map((expected) => expected.id), navigation.id)
+            : undefined
+          if (replacement !== undefined) {
+            endNavigation(
+              state,
+              navigation,
+              { _tag: "Superseded", by: replacement },
+              "webkit:Network.loadingFailed"
+            )
+          } else {
+            failLoad(state, navigation, params.errorText, "webkit:Network.loadingFailed")
+            if (!params.canceled) state.errorPageFor.set(navigation.frame, navigation.id)
+          }
         }
       }
     })
     .on(Network.webSocketCreated, (params, { state, page, session }) => {
       const id = state.ids.connection()
       state.connections.set(requestKey(session, params.requestId), id)
+      // Its handshake's request event names no URL
+      // and its connection names the hop its handshake will be, so each is matched to its own
+      const request = state.ids.request()
+      state.webSocketUrls.set(requestKey(session, params.requestId), { url: params.url, request })
       state.buffer.emit({
         _tag: "ConnectionOpened",
         connection: id,
         kind: "webSocket",
         url: Urls.reported(params.url),
+        handshake: state.ids.hop(request, 0),
         navigable: Option.fromUndefinedOr(page?.id)
       })
+    })
+    .on(Network.webSocketWillSendHandshakeRequest, (params, { state, page, session, worker }) => {
+      const key = requestKey(session, params.requestId)
+      const created = state.webSocketUrls.get(key)
+      if (created === undefined || state.requests.has(key)) return
+      const { url } = created
+      state.webSocketUrls.delete(key)
+      // The handshake's events name no frame, and a page's socket could be any of its frames, so the request names
+      // only its page
+      const id = created.request
+      const wallTime = Kit.wallTime(params.walltime * 1000)
+      const request: RequestEntry = {
+        id,
+        session,
+        requestId: params.requestId,
+        loaderId: undefined,
+        redirects: 0,
+        network: false,
+        hop: state.ids.hop(id, 0),
+        wallTime,
+        responded: undefined,
+        url,
+        frame: undefined,
+        context: page?.context ?? worker?.target.page.context,
+        navigation: undefined,
+        worker,
+        finished: Deferred.makeUnsafe(),
+        fulfilled: false,
+        resourceType: "webSocket",
+        cause: Option.none(),
+        postData: [undefined],
+        method: "GET",
+        requestHeaders: params.request.headers,
+        responseHeaders: undefined,
+        kept: undefined
+      }
+      state.requests.set(key, request)
+      state.hops.set(request.hop, request)
+      const fields = HeaderFields.fieldsOfJoined(params.request.headers)
+      state.buffer.emit({
+        _tag: "RequestSent",
+        request: new NetworkRequest.NetworkRequest({
+          hop: request.hop,
+          method: "GET",
+          url: Urls.reportedSent(url),
+          ...HeaderFields.of(fields),
+          resourceType: "webSocket",
+          initiator: worker?.realm !== undefined
+            ? { _tag: "Worker", realm: worker.realm.id, navigable: Option.none() }
+            : { _tag: "Unattributed" },
+          cause: request.cause,
+          wallTime,
+          at: Adapter.now()
+        }),
+        page: worker === undefined ? page?.id : undefined
+      })
+      state.buffer.emit({
+        _tag: "HopHeaders",
+        hop: request.hop,
+        phase: "request",
+        fields
+      })
+    })
+    .on(Network.webSocketHandshakeResponseReceived, (params, { state, session }) => {
+      const key = requestKey(session, params.requestId)
+      const request = state.requests.get(key)
+      if (request === undefined || request.resourceType !== "webSocket" || Deferred.isDoneUnsafe(request.finished)) {
+        return
+      }
+      const { response } = params
+      request.responded = request.hop
+      state.buffer.emit({
+        _tag: "ResponseReceived",
+        response: new NetworkResponse.NetworkResponse({
+          hop: request.hop,
+          url: Urls.reportedSent(request.url),
+          status: Math.min(599, Math.max(100, response.status || 101)) as NetworkResponse.StatusCode,
+          statusText: response.statusText,
+          httpVersion: Option.none(),
+          serverAddress: Option.none(),
+          securityDetails: Option.none(),
+          ...HeaderFields.of(HeaderFields.fieldsOfJoined(response.headers)),
+          servedBy: "network",
+          at: Adapter.now()
+        })
+      })
+      // The handshake ends with its response: the socket's messages are the connection's
+      state.buffer.emit({ _tag: "RequestFinished", hop: request.hop, ...Sizes.unknown, at: Adapter.now() })
+      Deferred.doneUnsafe(request.finished, Effect.void)
+      state.retire(key)
     })
     .on(
       Network.webSocketFrameSent,
@@ -433,11 +621,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       (params, { state, session }) => webSocketFrame(state, session, params.requestId, "received", params.response)
     )
     .on(Network.webSocketFrameError, (params, { state, session }) => {
+      handshakeFailed(state, session, params.requestId, params.errorMessage)
+      state.webSocketUrls.delete(requestKey(session, params.requestId))
       const id = state.connections.get(requestKey(session, params.requestId))
       if (id !== undefined) state.buffer.emit({ _tag: "ConnectionFailed", connection: id, error: params.errorMessage })
     })
     .on(Network.webSocketClosed, (params, { state, session }) => {
       const key = requestKey(session, params.requestId)
+      handshakeFailed(state, session, params.requestId, "WebSocket closed before its handshake's response")
+      state.webSocketUrls.delete(key)
       const id = state.connections.get(key)
       if (id === undefined) return
       state.connections.delete(key)

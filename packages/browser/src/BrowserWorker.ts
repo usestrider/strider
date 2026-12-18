@@ -4,14 +4,23 @@
  * A worker has its owner's access: waiting on a `Page` or a `UserContext` gives a `BrowserWorker` you can evaluate
  * in, and waiting on a page or context you only observe gives an `ObservedBrowserWorker`.
  *
- * A worker is reported when it starts: a dedicated worker to its page and context, and a shared or service worker
- * to its context. Shared and service workers are reported on Chromium only; asking for them on Firefox or WebKit
+ * A worker is reported when it starts: a dedicated worker to its page and context, including one that another
+ * dedicated worker of the page starts, and a shared or service worker to its context. Shared and service workers are reported on Chromium only; asking for them on Firefox or WebKit
  * fails with `Unsupported` (`workers.shared`, `workers.service`).
+ *
+ * A service worker lives until the browser ends it. Once it is unregistered, or a newer version replaces it, Strider
+ * lets go of it, so Chromium can end it and its `closed` gives the reason; one that still controls a page keeps
+ * running until that page leaves it, as the Service Workers specification has it. Strider learns this from the
+ * worker's own `statechange` event, through a listener added before the worker's script runs. A classic worker with a
+ * top-level `function serviceWorker()` declaration overwrites `self.serviceWorker` before Strider's pre-script pause,
+ * and a worker whose script had already run when Strider attached—such as one already running on a browser Strider
+ * connected to—gets the listener after the script's own; in those cases, overwriting `self.serviceWorker`, replacing
+ * the event methods, or stopping `statechange` propagation keeps the worker running.
  *
  * @stability unstable
  * @since 0.1.0
  */
-import * as Effect from "effect/Effect"
+import type * as Effect from "effect/Effect"
 import type * as Inspectable from "effect/Inspectable"
 import type * as Pipeable from "effect/Pipeable"
 import * as Predicate from "effect/Predicate"
@@ -65,6 +74,12 @@ export interface ObservedBrowserWorker extends Pipeable.Pipeable, Inspectable.In
   /**
    * Waits as long as the worker lives, then gives the reason it ended.
    *
+   * **Gotchas**
+   *
+   * On WebKit, a dedicated worker ends when its page's main document is replaced, whichever frame started it: WebKit
+   * can omit the worker's end then, and doesn't say which frame started it. It has ended by the time the new document
+   * is reported. A frame's own navigation leaves it running.
+   *
    * **Example** (Logging when a worker ends)
    *
    * ```ts import.meta.vitest
@@ -99,8 +114,8 @@ export interface BrowserWorker extends ObservedBrowserWorker {
    *
    * Arguments cross by value, as `Page.evaluate`'s do: primitives, `Date`, `RegExp`, `Map`, `Set`, arrays, and
    * plain objects, recursively. A `JSHandle` from the worker's realm, such as one `evaluateHandle` returned,
-   * crosses as the value it refers to; one from another realm, or a value that can't cross, fails with
-   * `NotSerializable`, naming the argument's path.
+   * crosses as the value it refers to, whether it is an argument or nested anywhere inside one; one from another
+   * realm, or a value that can't cross, fails with `NotSerializable`, naming its path.
    *
    * On Chromium, an evaluation in a dedicated worker that has just started waits until the worker's script has
    * loaded and any init scripts for it have run, then goes ahead; if the worker ends first, it fails with the
