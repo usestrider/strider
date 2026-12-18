@@ -348,6 +348,17 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   for (const [key, pending] of state.webSocketUrls) {
     if (pending.target === target || requestScope(pending.target) === target) state.webSocketUrls.delete(key)
   }
+  if (target.kind !== "page") {
+    endObligations(
+      state,
+      (obligation) =>
+        obligation.target === target ||
+        (target.kind === "shared_worker" &&
+          obligation._tag === "PausedRequest" &&
+          obligation.networkId === target.targetId),
+      `cdp: the ${target.kind}'s session ended (${reason.why})`
+    )
+  }
   state.targets.delete(session)
   if (state.targetsById.get(target.targetId) === target) state.targetsById.delete(target.targetId)
   // A service worker Strider let go of runs until Chromium ends it, which `Target.targetDestroyed` reports
@@ -379,25 +390,8 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
       )
     }
   }
-  switch (target.kind) {
-    case "page": {
-      if (page !== undefined && why !== undefined) {
-        endPage(state, page, why, `cdp: the page's session ended (${reason.why})`)
-      }
-      return
-    }
-    default: {
-      endObligations(
-        state,
-        (obligation) =>
-          obligation.target === target ||
-          (target.kind === "shared_worker" &&
-            obligation._tag === "PausedRequest" &&
-            obligation.networkId === target.targetId),
-        `cdp: the ${target.kind}'s session ended (${reason.why})`
-      )
-      return
-    }
+  if (target.kind === "page" && page !== undefined && why !== undefined) {
+    endPage(state, page, why, `cdp: the page's session ended (${reason.why})`)
   }
 }
 

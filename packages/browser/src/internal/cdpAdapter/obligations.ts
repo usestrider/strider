@@ -29,6 +29,7 @@ import {
   type Attribution,
   credentialsScope,
   dropPending,
+  endObligations,
   type Event,
   frameOf,
   type ObligationEntry,
@@ -712,6 +713,12 @@ const decide = (
           if (!state.obligations.has(obligation.id)) {
             rollback()
             return Effect.void
+          }
+          if (map.get(networkId) !== obligation.target) {
+            return state.buffer.run(() => {
+              endObligations(state, (entry) => entry.id === obligation.id, "cdp:Network.ended")
+              rollback()
+            })
           }
           if (obligation.target.ended || obligation.target.page?.ended === true) {
             return Effect.fail(
