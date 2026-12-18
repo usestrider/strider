@@ -158,7 +158,8 @@ export const holds = (state: State, info: BrowsingContext.Info): boolean => {
  * blank tab whose creation hasn't answered, and says whether it did. It is held with the frames it was found with,
  * and a frame created in a held context is held in it. A context seen again while held, as by a rebuild after its
  * creation event, is refreshed from the newer view, keeping the frames held since. The creation's reply settles it:
- * the blank tab is dropped, and any other context is folded then, with its frames.
+ * the blank tab is dropped, tree-listed or non-candidate contexts are folded with their frames, and unlisted top-level
+ * blank candidates are handed to preload settling.
  */
 export const hold = (
   state: State,
