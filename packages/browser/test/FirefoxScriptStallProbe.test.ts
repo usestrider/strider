@@ -2,11 +2,12 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
-import { spawnSync } from "node:child_process"
+import childProcess, { spawnSync } from "node:child_process"
 import * as fs from "node:fs"
-import { stripTypeScriptTypes } from "node:module"
+import { stripTypeScriptTypes, syncBuiltinESMExports } from "node:module"
 import * as os from "node:os"
 import * as path from "node:path"
+import { mock } from "node:test"
 import { afterEach, describe, expect, it } from "vitest"
 import * as FirefoxScriptStallProbe from "./integration/firefoxScriptStallProbe.ts"
 import { settings as stallProbe } from "./integration/stallProbe.ts"
@@ -542,6 +543,93 @@ describe("firefoxScriptStallProbe watchdog", () => {
     expect(tracePayload.vmStat.output.length).toBe(FirefoxScriptStallProbe.limits.traceOutputBytes)
     expect(tracePayload.samples[0].output.length).toBe(FirefoxScriptStallProbe.limits.traceSampleBytes)
     expect(tracePayload.samples[0].retainedInTrace).toBe(FirefoxScriptStallProbe.limits.traceSampleBytes)
+  })
+
+  it("selects live Firefox targets beyond the retained head of a process listing", async () => {
+    const dir = tempDirectory()
+    const unrelated = Array.from(
+      { length: 1800 },
+      (_, i) => `${20000 + i} 1 S 0.0 0:00.01 4000 01:00 - /Applications/Background Service/Contents/MacOS/helper`
+    )
+    const listing = [...unrelated, recordedMacosPs].join("\n")
+    expect(Buffer.byteLength(listing)).toBeGreaterThan(FirefoxScriptStallProbe.limits.outputBytes)
+
+    const commands = mock.method(childProcess, "execFile", (
+      command: string,
+      _args: ReadonlyArray<string>,
+      _options: unknown,
+      done: (error: Error | null, stdout: string, stderr: string) => void
+    ) => done(null, command === "/bin/ps" ? listing : "ok", ""))
+    syncBuiltinESMExports()
+    let result: FirefoxScriptStallProbe.Capture
+    try {
+      const captured = new Promise<FirefoxScriptStallProbe.Capture>((resolve) => {
+        Object.assign(FirefoxScriptStallProbe.settings, {
+          enabled: true,
+          thresholdMs: 1,
+          rootPid: 3814,
+          directory: dir,
+          onCapture: resolve
+        })
+      })
+      const stop = FirefoxScriptStallProbe.watch({ method: "script.evaluate" }, () => () => {})
+      result = await captured
+      stop()
+    } finally {
+      commands.mock.restore()
+      syncBuiltinESMExports()
+    }
+    expect(result.processes.output).toContain("Background Service")
+    expect(result.samples.map((sample) => sample.pid)).toContain(14819)
+    const written = JSON.parse(fs.readFileSync(path.join(dir, result.artifact!), "utf8"))
+    expect(Buffer.byteLength(written.processes.output)).toBeLessThanOrEqual(FirefoxScriptStallProbe.limits.outputBytes)
+  })
+
+  it("bounds trace heads in UTF-8 bytes for non-ASCII command and sample output", async () => {
+    const dir = tempDirectory()
+    const captured = new Promise<FirefoxScriptStallProbe.Capture>((resolve) => {
+      Object.assign(FirefoxScriptStallProbe.settings, {
+        enabled: true,
+        thresholdMs: 1,
+        rootPid: 3814,
+        directory: dir,
+        run: async (command: string, args: ReadonlyArray<string>) =>
+          okCommand(command, args, command === "/bin/ps" ? recordedMacosPs : "界".repeat(5_000)),
+        onCapture: resolve
+      })
+    })
+    const stop = FirefoxScriptStallProbe.watch({ method: "script.evaluate" }, () => () => {})
+    const trace = FirefoxScriptStallProbe.summary(await captured)
+    stop()
+    expect.soft(Buffer.byteLength(trace.uptime.output)).toBeLessThanOrEqual(
+      FirefoxScriptStallProbe.limits.traceOutputBytes
+    )
+    expect(Buffer.byteLength(trace.samples[0]!.output)).toBeLessThanOrEqual(
+      FirefoxScriptStallProbe.limits.traceSampleBytes
+    )
+  })
+
+  it("enforces the artifact byte limit when the sandbox name exceeds the file budget", async () => {
+    const dir = tempDirectory()
+    const captured = new Promise<FirefoxScriptStallProbe.Capture>((resolve) => {
+      Object.assign(FirefoxScriptStallProbe.settings, {
+        enabled: true,
+        thresholdMs: 1,
+        directory: dir,
+        run: async (command: string, args: ReadonlyArray<string>) => okCommand(command, args, ""),
+        onCapture: resolve
+      })
+    })
+    const stop = FirefoxScriptStallProbe.watch({
+      method: "script.evaluate",
+      sandbox: "s".repeat(FirefoxScriptStallProbe.limits.artifactBytes)
+    }, () => () => {})
+    const result = await captured
+    stop()
+    for (const name of fs.readdirSync(dir)) {
+      expect(fs.statSync(path.join(dir, name)).size).toBeLessThanOrEqual(FirefoxScriptStallProbe.limits.artifactBytes)
+    }
+    expect(result.artifact ?? result.artifactError).toBeDefined()
   })
 
   it("enforces intervalMs, busy guard, and artifact file count limit", async () => {
