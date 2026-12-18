@@ -4,8 +4,8 @@
  * file's many cases, which stalls a 7 GB runner. `recycling` gives a suite a Browser that can be replaced by a new
  * launch once it has opened `limit` pages (100).
  *
- * What the code guarantees: the replacement happens only when `Recycler.run` is called (the shared context's `settle`,
- * after a case's scope has closed), and only when nothing the harness owns is live. A page is the harness's while it is
+ * What the code guarantees: the replacement happens only when `Recycler.run` is called (the shared context's `settle`
+ * or `reset`, after a case's scope has closed), and only when nothing the harness owns is live. A page is the harness's while it is
  * open and the library owns it (the model's page `owner`: the scope that created it through `createPage`, or for a popup,
  * its opener's, which holds only when Firefox reports the popup's opener and that opener is owned); pages Firefox opens itself (its `about:blank` and `about:newtab`) have no owner and never block, with
  * no exemption by URL or time. Live contexts and leases are tracked in the proxy: whatever `newContext`, `newPage` or the
@@ -13,7 +13,7 @@
  * exposes no such state for contexts, so those three entry points are wrapped. The old browser's scope is closed and
  * awaited before the next launch. Never at `newContext`, which is not a boundary.
  *
- * What it does not: suites that do not call `settle` (cases that make their own contexts) are never replaced, and a
+ * What it does not: suites that do not call `settle` or `reset` (cases that make their own contexts) are never replaced, and a
  * value kept from before a replacement still belongs to the old browser. Nothing under `src/` changes.
  */
 import { Browser } from "@usestrider/browser"

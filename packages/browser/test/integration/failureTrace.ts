@@ -169,8 +169,8 @@
  * there and answers `indexedDB.databases()`; (3) how long closing that new page took. Each entry holds `probe`,
  * `outcome` (`answered`, `timed out`, `failed: ...`, or `skipped: no origin`) and, except when skipped, `millis`,
  * measured on the host clock. The probes run before the case's failure is reported and never change it or its
- * message; a read that answers, or a page that is gone, runs none. The entries are in the trace of the failing case
- * only.
+ * message; a read that answers, a page that is gone, or a case interrupted before its page closes runs none. The
+ * entries are in the trace of the failing case only.
  *
  * What they can show: whether the original page still ran a script, and whether the fresh page's whole sequence
  * (open, navigate, call) completed in 2 seconds. What they can't: step 2 is one outcome, so a timeout or failure
