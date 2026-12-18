@@ -247,8 +247,9 @@ export interface OpenOptions {
  */
 export interface Writable {
   /**
-   * Sends a message to this side. Text stays text and binary keeps its exact bytes. It fails with `InvalidState`
-   * while the connection is not open and with `Overflow` past the limits.
+   * Sends a message to this side. Text stays text and binary keeps its exact bytes. It fails with `TargetGone` once
+   * the connection's realm has retired, with `InvalidState` while the connection is not open on a live realm, and with
+   * `Overflow` past the limits.
    *
    * **Example** (Greeting the page)
    *
@@ -263,7 +264,9 @@ export interface Writable {
   send(message: Message): Effect.Effect<void, WebSocketRouteError | Target.TargetGone | Deadline.Timeout>
   /**
    * Closes this side with a code and reason that the page sees in its `close` event, or the real server receives as a
-   * native close. A code outside 1000 and 3000–4999, or a reason over 123 UTF-8 bytes, fails with `InvalidInput`.
+   * native close. A code outside 1000 and 3000–4999, or a reason over 123 UTF-8 bytes, fails with `InvalidInput`. Once
+   * the connection's realm has retired, a valid close fails with `TargetGone`; on a live realm, closing a connection
+   * that is already closed is a no-op.
    *
    * **Details**
    *
