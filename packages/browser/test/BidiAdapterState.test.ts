@@ -673,6 +673,27 @@ describe("BidiAdapter state", () => {
         ], [false, false])
       }))
 
+    it.effect("hides a settling candidate when its settle tree is rejected, keeping only its live realms", () =>
+      Effect.gen(function*() {
+        const { event, refuse, state, tree } = yield* preloads()
+        const ran: Array<string> = []
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* event("script.realmCreated", windowRealm("privileged"), 2)
+        assert.isTrue(Preloads.defer(state, "privileged", () => ran.push("before-failure")))
+        yield* refuse("browsingContext.getTree")
+        // Already hidden after the rejected settle, so further deferred work is dropped instead of recorded.
+        assert.isTrue(Preloads.defer(state, "privileged", () => ran.push("after-failure")))
+        yield* event("browsingContext.contextCreated", info("P2"), 3)
+        yield* tree(["C1", "P1"], 4)
+        // Adopted from a snapshot (not replayed from a recording), using the kept live realm on Unsupported.
+        assert.isFalse(state.navigables.has("P1"))
+        yield* tree(["P1"], 5)
+        yield* refuse("script.getRealms")
+        assert.isTrue(state.navigables.has("P1"))
+        assert.isTrue(state.realms.has("privileged"))
+        assert.deepStrictEqual(ran, [])
+      }))
+
     it.effect("publishes the replacement realm on the document committed during a preload snapshot", () =>
       Effect.gen(function*() {
         const { event, facts, realms, state, tree } = yield* preloads()
