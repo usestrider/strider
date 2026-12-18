@@ -10761,8 +10761,7 @@ const replayBridge = Effect.fnUntraced(function*(until: "adoption" | "scope clos
     })
   }
   yield* Deferred.await(barrier)
-  if (until === "scope closes") yield* Scope.close(scope, Exit.void)
-  if (until === "realm ends") {
+  if (until !== "adoption") {
     yield* browser.receive({
       type: "event",
       method: "script.message",
@@ -10782,7 +10781,20 @@ const replayBridge = Effect.fnUntraced(function*(until: "adoption" | "scope clos
       }
     })
     yield* Deferred.await(captureBarrier)
-    yield* browser.receive({ type: "event", method: "script.realmDestroyed", params: { realm: "held-main" } })
+    if (until === "realm ends") {
+      yield* browser.receive({ type: "event", method: "script.realmDestroyed", params: { realm: "held-main" } })
+    } else {
+      yield* Effect.gen(function*() {
+        while (true) {
+          const command = yield* browser.next
+          assert.strictEqual(command.method, "script.disown")
+          assert.deepStrictEqual(command.params, { handles: ["installation"], target: { realm: "held-main" } })
+          received.push("disown")
+          yield* browser.receive({ type: "success", id: command.id, result: {} })
+        }
+      }).pipe(Effect.forkScoped)
+      yield* Scope.close(scope, Exit.void)
+    }
   }
   assert.notInclude(received, "held-message", "a held realm's message was delivered before a tab held it")
   yield* browser.receive({
@@ -10798,8 +10810,11 @@ const replayBridge = Effect.fnUntraced(function*(until: "adoption" | "scope clos
 it.effect("delivers a held tab's host-bridge message when its realm is adopted", () =>
   Effect.map(replayBridge("adoption"), (received) => assert.include(received, "held-message")))
 
-it.effect("drops a held tab's queued message when the bridge closes before adoption", () =>
-  Effect.map(replayBridge("scope closes"), (received) => assert.notInclude(received, "held-message")))
+it.effect("drops a held tab's queued message and disowns its capture when the bridge closes before adoption", () =>
+  Effect.map(replayBridge("scope closes"), (received) => {
+    assert.notInclude(received, "held-message")
+    assert.deepStrictEqual(received.filter((event) => event === "disown"), ["disown"])
+  }))
 
 it.effect("delivers a held bridge capture before ending its realm in the same replay", () =>
   Effect.map(
@@ -10988,6 +11003,7 @@ it.effect("holds a pending window realm's host-bridge messages until RealmAdded 
         }),
       receive: (realm, payload) => {
         const after = isRealmDelivered(realm)
+        if (realm !== fixture.realm.id) timeline.push("receive")
         state.buffer.start(Effect.flatMap(payload, (value) =>
           Effect.sync(() => {
             if (value === "barrier") {
@@ -11076,14 +11092,7 @@ it.effect("holds a pending window realm's host-bridge messages until RealmAdded 
       TestClock.withLive
     )
     assert.isTrue(isRealmDelivered(pendingRealm.id), "RealmAdded must reach the sink on navigationCommitted")
-    assert.deepStrictEqual(
-      timeline.filter((entry) => entry.startsWith("captured:")),
-      ["captured:after"]
-    )
-    assert.deepStrictEqual(
-      timeline.filter((entry) => entry.startsWith("receive:")),
-      ["receive:after:socket-created"]
-    )
+    assert.deepStrictEqual(timeline, ["captured:after", "receive", "receive:after:socket-created"])
   }))
 
 it.effect("discards parked host-bridge messages and disowns handles when a pending window realm ends before commit", () =>

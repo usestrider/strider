@@ -7032,9 +7032,11 @@ describe("CDP WebSocket bridge", () => {
       )
   )
 
-  it.effect(
-    "discards parked captures and binding calls and releases capture objects when a held realm is destroyed before ExtraInfo",
-    () =>
+  for (const closing of ["realm", "bridge"] as const) {
+    const title = closing === "realm"
+      ? "discards parked captures and binding calls and releases capture objects when a held realm is destroyed before ExtraInfo"
+      : "discards parked calls and releases captures when ExtraInfo arrives during bridge removal"
+    it.effect(title, () =>
       withProtocolScheduler((drain) =>
         Effect.gen(function*() {
           const browser = yield* makeBrowser
@@ -7055,10 +7057,16 @@ describe("CDP WebSocket bridge", () => {
             failed: () => void calls.push("failed")
           }
           const ready = yield* Deferred.make<void>()
+          const removing = yield* Deferred.make<void>()
+          const reply = yield* Deferred.make<void>()
           const send = (method: string, params: object) => browser.receive({ sessionId: "S1", method, params })
           yield* Effect.gen(function*() {
             while (true) {
               const command = yield* browser.next
+              if (closing === "bridge" && command.method === "Runtime.removeBinding") {
+                yield* Deferred.succeed(removing, undefined)
+                yield* Deferred.await(reply)
+              }
               if (command.method === "Runtime.releaseObject") {
                 const objectId = (command.params as { objectId?: string } | undefined)?.objectId
                 if (objectId !== undefined) released.push(objectId)
@@ -7208,14 +7216,18 @@ describe("CDP WebSocket bridge", () => {
           yield* send("Runtime.bindingCalled", { name: bridge.name, payload: "two", executionContextId: 3 })
           yield* browser.delivered
           yield* drain
-          yield* send("Runtime.executionContextDestroyed", {
-            executionContextId: 3,
-            executionContextUniqueId: "context-3"
-          })
-          yield* browser.delivered
-          yield* drain
-          assert.deepStrictEqual(released, ["holder-discard"], "parked capture object must be released on removeRealm")
-
+          if (closing === "realm") {
+            yield* send("Runtime.executionContextDestroyed", {
+              executionContextId: 3,
+              executionContextUniqueId: "context-3"
+            })
+            yield* browser.delivered
+            yield* drain
+            assert.deepStrictEqual(released, ["holder-discard"])
+          } else {
+            yield* Scope.close(bridgeScope, Exit.void).pipe(Effect.forkChild)
+            yield* Deferred.await(removing)
+          }
           yield* send("Network.responseReceivedExtraInfo", {
             requestId: "L2",
             blockedCookies: [],
@@ -7228,11 +7240,14 @@ describe("CDP WebSocket bridge", () => {
           })
           yield* browser.delivered
           yield* drain
-          assert.deepStrictEqual(calls, [], "no host-bridge callback may fire for a realm destroyed while held")
+          yield* Deferred.succeed(reply, undefined)
+          yield* drain
+          assert.deepStrictEqual(calls, [])
+          assert.deepStrictEqual(released, ["holder-discard"])
           yield* browser.lose("test complete")
         }).pipe(Effect.scoped)
-      )
-  )
+      ))
+  }
 })
 
 describe("CDP context publication", () => {
