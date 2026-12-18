@@ -8,7 +8,7 @@ import * as Script from "../../bidi-protocol/Script.ts"
 import type * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Declarations from "../declarations.ts"
-import { placement, type RealmEntry, type State } from "./state.ts"
+import { placement, type RealmEntry, sendInRealm, type State } from "./state.ts"
 
 export const channel = (bridge: Adapter.HostBridge): Script.ChannelValue => ({
   type: "channel",
@@ -64,12 +64,16 @@ export const prepare = Effect.fnUntraced(
         realm.ended || realm.world._tag !== "Main" || realm.navigable === undefined ||
         !Declarations.covers(scope, placement(realm.navigable))
       ) continue
-      yield* state.send(Script.callFunction({
-        functionDeclaration: `(send) => { globalThis[${JSON.stringify(bridge.name)}] = send }`,
-        target: { realm: realm.bidi },
-        arguments: [channel(bridge)],
-        awaitPromise: false
-      })).pipe(Effect.mapError(Adapter.protocolError))
+      yield* sendInRealm(
+        state,
+        realm,
+        Script.callFunction({
+          functionDeclaration: `(send) => { globalThis[${JSON.stringify(bridge.name)}] = send }`,
+          target: { realm: realm.bidi },
+          arguments: [channel(bridge)],
+          awaitPromise: false
+        })
+      ).pipe(Effect.mapError(Adapter.protocolError))
     }
   }
 )
