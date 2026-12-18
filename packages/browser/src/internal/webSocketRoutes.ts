@@ -360,6 +360,10 @@ export const register = <E, R>(
     ) {
       if (connection.released) return
       connection.released = true
+      if (destroyed) {
+        connection.realmState.retired = true
+        connection.realmState.reason ??= ended
+      }
       yield* SubscriptionRef.set(connection.status, "closed")
       connections.delete(`${connection.realm}:${connection.id}`)
       if (uncertain) {
@@ -980,28 +984,48 @@ export const register = <E, R>(
       Effect.provideContext(environment),
       Effect.forkIn(scope)
     )
-    const teardown = Scope.close(bridgeScope, Exit.void).pipe(
-      Effect.catchCause((cause) => Handlers.report("WebSocket bridge teardown failed", cause)),
-      // Stop handler, incoming, and fault fibers before releasing shared installation handles.
-      Effect.ensuring(
-        Scope.close(scope, Exit.void).pipe(
-          Effect.catchCause((cause) => Handlers.report("WebSocket consumer teardown failed", cause)),
-          Effect.ensuring(Effect.sync(() => {
-            realmStates.clear()
-            realms.clear()
-          }))
-        )
-      ),
-      Effect.ensuring(Effect.suspend(() => Effect.forEach([...captured.keys()], release, { discard: true }))),
-      // Intake bounds this set; start every discard even if another release stalls.
-      Effect.ensuring(Effect.suspend(() =>
-        Effect.forEach(
-          [...owned],
-          (item) => item.release,
-          { concurrency: "unbounded", discard: true }
-        )
-      ))
-    )
+    let tornDown: Deferred.Deferred<void> | undefined
+    // Single-flight local teardown: settles any remaining open connections before closing scopes, clearing realm
+    // maps, and releasing shared installation handles and accepted payloads.
+    const runTeardown = Effect.suspend(() => {
+      if (tornDown !== undefined) return Deferred.await(tornDown)
+      const done = Deferred.makeUnsafe<void>()
+      tornDown = done
+      live = false
+      return Scope.close(bridgeScope, Exit.void).pipe(
+        Effect.catchCause((cause) => Handlers.report("WebSocket bridge teardown failed", cause)),
+        Effect.ensuring(
+          Effect.gen(function*() {
+            for (const connection of connections.values()) {
+              yield* forget(connection, true, false, connection.realmState.reason)
+            }
+            yield* Queue.clear(incoming)
+          })
+        ),
+        // Stop handler, incoming, and fault fibers before releasing shared installation handles.
+        Effect.ensuring(
+          Scope.close(scope, Exit.void).pipe(
+            Effect.catchCause((cause) => Handlers.report("WebSocket consumer teardown failed", cause)),
+            Effect.ensuring(Effect.sync(() => {
+              realmStates.clear()
+              realms.clear()
+            }))
+          )
+        ),
+        Effect.ensuring(Effect.suspend(() => Effect.forEach([...captured.keys()], release, { discard: true }))),
+        // Intake bounds this set; start every discard even if another release stalls.
+        Effect.ensuring(Effect.suspend(() =>
+          Effect.forEach(
+            [...owned],
+            (item) => item.release,
+            { concurrency: "unbounded", discard: true }
+          )
+        )),
+        Effect.ensuring(Effect.sync(() => Deferred.doneUnsafe(done, Effect.void))),
+        Operation.detached,
+        Effect.uninterruptible
+      )
+    })
     const cleanup = Effect.gen(function*() {
       if (!live) return
       live = false
@@ -1011,6 +1035,7 @@ export const register = <E, R>(
         const state = realmStates.get(realm)
         const result = yield* evaluate(realm, Shim.command(token, { type: "remove" }), state).pipe(Effect.exit)
         if (Exit.isSuccess(result)) acknowledged.add(realm)
+        else if (Cause.hasInterruptsOnly(result.cause)) return yield* Effect.interrupt
         else {
           const error = Option.getOrUndefined(Exit.findErrorOption(result))
           if (Target.isTargetGone(error)) {
@@ -1033,40 +1058,17 @@ export const register = <E, R>(
       }
       yield* Queue.clear(incoming)
     }).pipe(
-      Effect.ensuring(teardown),
+      Effect.ensuring(runTeardown),
       Operation.detached
     )
     let removing: Fiber.Fiber<void, never> | undefined
-    let tornDown: Deferred.Deferred<void> | undefined
-    // If the model scope already closed before removal could run inside it, finish local teardown without
-    // propagating a model-shutdown interrupt out of the registration's finalizer.
-    const finishTeardown = Effect.suspend(() => {
-      if (tornDown !== undefined) return Deferred.await(tornDown)
-      const done = Deferred.makeUnsafe<void>()
-      tornDown = done
-      if (!live) {
-        Deferred.doneUnsafe(done, Effect.void)
-        return Effect.void
-      }
-      live = false
-      return Effect.gen(function*() {
-        for (const connection of connections.values()) {
-          yield* forget(connection, true, false, connection.realmState.reason)
-        }
-        yield* Queue.clear(incoming)
-      }).pipe(
-        Effect.ensuring(teardown),
-        Effect.ensuring(Effect.sync(() => Deferred.doneUnsafe(done, Effect.void))),
-        Operation.detached
-      )
-    })
     const joinRemoval = (fiber: Fiber.Fiber<void, never>) =>
       Fiber.await(fiber).pipe(
         Effect.flatMap((exit) =>
           Exit.isSuccess(exit)
             ? Effect.void
             : Cause.hasInterruptsOnly(exit.cause)
-            ? finishTeardown
+            ? runTeardown
             : Effect.failCause(exit.cause)
         )
       )
