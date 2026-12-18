@@ -864,6 +864,70 @@ describe("PendingNavigation", () => {
       }))
   }
 
+  it.effect("waits for a pending navigation on a nested frame.anyFrame search root instead of collapsing descendants", () =>
+    Effect.gen(function*() {
+      const child = Target.NavigableId.make("child")
+      const childDocument = Target.DocumentId.make("child-doc")
+      const reading = yield* Deferred.make<void>()
+      let candidatesCalls = 0
+      const h = yield* makeHarness({
+        contentFrame: () => Effect.succeedSome(child),
+        onEvaluate: (document, _realm, call) => {
+          if (call.functionDeclaration === Engine.element) {
+            return Effect.succeed({
+              _tag: "Value",
+              value: {
+                type: "array",
+                value: [
+                  { type: "node", node: { document, binding: "iframe" } },
+                  { type: "string", value: "iframe-identity" },
+                  { type: "string", value: "visible" }
+                ]
+              }
+            })
+          }
+          if (call.functionDeclaration !== Engine.run) return undefined
+          const arg = call.arguments[0]
+          if (arg?._tag !== "Value" || arg.value.type !== "string") return undefined
+          const request = JSON.parse(arg.value.value) as Engine.Request
+          if (
+            document === childDocument && request.op === "count" && request.steps[0]?._tag === "Css" &&
+            request.steps[0].selector === "iframe, frame"
+          ) {
+            return Deferred.succeed(reading, undefined).pipe(Effect.andThen(Effect.never))
+          }
+          return undefined
+        },
+        onEngine: (_document, request) => {
+          if (request.op === "candidates") {
+            candidatesCalls++
+            return { _tag: "Strict", candidates: [], count: 0, visible: 0 }
+          }
+          if (request.op === "count") {
+            return { _tag: "Count", count: 0 }
+          }
+          return undefined
+        }
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+        yield* h.commitNavigation(child, "loaded", childDocument, "https://example.com/child")
+        const fiber = yield* page.frame(page.locator("iframe")).anyFrame.locator("button").count.pipe(
+          Deadline.within("200 millis"),
+          Effect.result,
+          Effect.forkScoped
+        )
+        yield* Deferred.await(reading)
+        yield* h.startNavigation(child, "nav-root", "https://example.com/stall")
+        yield* TestClock.adjust("250 millis")
+        const outcome = yield* Fiber.join(fiber)
+        assert(outcome._tag === "Failure" && Deadline.isTimeout(outcome.failure), String(outcome))
+        assert.include(outcome.failure.message, "nav-root")
+        assert.strictEqual(candidatesCalls, 0)
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
+
   it.effect("keeps a handler's caught navigation timeout out of a later property check's history", () =>
     Effect.gen(function*() {
       const h = yield* makeHarness({
