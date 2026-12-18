@@ -786,7 +786,7 @@ const opfsEntry = (source: Source, id: Diagnostics.OperationId) =>
 
 /** Where a context's storage state is written from: a document the route fulfills. */
 const seedPath = "/__strider_storage_state__"
-/** Matches every origin's seed URL on a seed page without resolving against the context's `baseUrl`. */
+/** Matches every origin's seed URL on a seed page without resolving against the context's `baseURL`. */
 const seedRoutePattern = new RegExp(`^https?://[^/]+${seedPath}/`)
 const normalizeUrl = (url: string): string => URL.parse(url)?.href ?? url
 
