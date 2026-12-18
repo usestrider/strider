@@ -648,12 +648,15 @@ describe("Chromium adapter, CDP only", () => {
             const wrappedMessage = `wrapped:\n    at ${stackLocation}`
             const longWrappedMessage = `${"a".repeat(60)}\n    at ${stackLocation}`
             const cases: ReadonlyArray<readonly [string, string, string, boolean]> = [
+              // Wire-ambiguous shortened copied-stack cases: with no own `message` preview and unmatched `callFrames`,
+              // a repeated V8 location-frame line is byte-for-byte identical on the wire to a copied recursive stack,
+              // so CDP splits at the first frame line.
               [
                 `class E extends Error {}; E.prototype.message = ${
                   JSON.stringify(wrappedMessage)
                 }; const e = new E(); e.stack = new Error(e.message).stack; throw e`,
                 "E",
-                wrappedMessage,
+                "wrapped:",
                 true
               ],
               [
@@ -661,13 +664,39 @@ describe("Chromium adapter, CDP only", () => {
                   JSON.stringify(longWrappedMessage)
                 }; const e = new E(); e.stack = new Error(e.message).stack; throw e`,
                 "E",
-                longWrappedMessage,
+                "a".repeat(60),
                 true
               ],
               [
                 `class E extends Error {}; E.prototype.message = ${
                   JSON.stringify(wrappedMessage)
                 }; const e = new E(); const tmp = new Error(e.message); tmp.name = ""; e.stack = tmp.stack; throw e`,
+                "E",
+                "wrapped:",
+                true
+              ],
+              [
+                `const e = new Error(${JSON.stringify(wrappedMessage)}); e.stack = new Error(e.message).stack; throw e`,
+                "Error",
+                wrappedMessage,
+                true
+              ],
+              [
+                `const e = new Error(${
+                  JSON.stringify(longWrappedMessage)
+                }); e.stack = new Error(e.message).stack; throw e`,
+                "Error",
+                longWrappedMessage,
+                true
+              ],
+              [
+                `throw new DOMException(${JSON.stringify(wrappedMessage)}, "AbortError")`,
+                "AbortError",
+                wrappedMessage,
+                false
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = ${JSON.stringify(wrappedMessage)}; throw new E()`,
                 "E",
                 wrappedMessage,
                 true

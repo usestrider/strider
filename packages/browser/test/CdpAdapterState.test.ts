@@ -7428,6 +7428,7 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
     const longWrappedFrame = `${"a".repeat(60)}\n    at foo (https://example.test/scripts/scripts/app.js:1:1)`
     const wrappedLocation = `wrapped:\n    at ${location}`
     const longWrappedLocation = `${"a".repeat(60)}\n    at ${location}`
+    const shortWrappedLocation = "wrapped:\n    at a.js:1:2"
 
     // 1. Shortened own message ending in stack location, shortened ownStack with `at >= 0`
     emit(1, loadDescription, [
@@ -7671,7 +7672,7 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
       [],
       true
     )
-    // 34. Inherited message ending in formatted location, shortened ownStack (`Prefix`, header `"Error: wrapped:"`) and unmatched callFrames
+    // 34. Wire-ambiguous: inherited message ending in formatted location, shortened ownStack (`Prefix` stops before second frame) and unmatched callFrames -> splits at first frame
     emit(
       34,
       `E: ${wrappedLocation}\n    at ${location}\n    at copied (https://example.test/app.js:1:20)`,
@@ -7685,7 +7686,7 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
       false,
       [callFrame("origin", "https://example.test/app.js", 1, 5)]
     )
-    // 35. Long-first-line inherited message ending in formatted location, shortened ownStack (`Unknown`, headerPrefix) and unmatched callFrames
+    // 35. Wire-ambiguous: long-first-line inherited message ending in formatted location, shortened ownStack (`Unknown`, headerPrefix) and unmatched callFrames -> splits at first frame
     emit(
       35,
       `E: ${longWrappedLocation}\n    at ${location}\n    at copied (https://example.test/app.js:1:20)`,
@@ -7699,7 +7700,7 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
       false,
       [callFrame("origin", "https://example.test/app.js", 1, 5)]
     )
-    // 36. Inherited message ending in formatted location, empty-name shortened ownStack (`Prefix`, header `"wrapped:"`) and unmatched callFrames
+    // 36. Wire-ambiguous: inherited message ending in formatted location, empty-name shortened ownStack (`Prefix` stops before second frame) and unmatched callFrames -> splits at first frame
     emit(
       36,
       `E: ${wrappedLocation}\n    at ${location}\n    at copied (https://example.test/app.js:1:20)`,
@@ -7733,6 +7734,64 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
         callFrame("rec", "https://example.test/app.js", 1, 1),
         callFrame("top", "https://example.test/app.js", 3, 1)
       ]
+    )
+    // 38. Recursive `rec(1)` captured in a helper that returns before throw (shortened ownStack header `"Error: boom"`, unmatched callFrames)
+    emit(
+      38,
+      `E: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at top (https://example.test/app.js:3:1)`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(
+            `Error: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at top (https://example.test/app.js:3:1)`
+          )
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 9, 1)]
+    )
+    // 39. Inherited `wrappedLocation` with matched callFrames (`realFramesStart` preserves full message)
+    emit(
+      39,
+      `E: ${wrappedLocation}\n    at ${location}\n    at copied (https://example.test/app.js:1:20)`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`Error: ${wrappedLocation}\n    at copied (https://example.test/app.js:1:20)`)
+        }
+      ],
+      false,
+      [callFrame("copied", "https://example.test/app.js", 1, 20)]
+    )
+    // 40. Inherited location message with unshortened (`<= 100`-char) copied stack (`Exact` preserves full message)
+    emit(
+      40,
+      `E: ${shortWrappedLocation}\n    at a.js:1:2\n    at copied (a.js:2:1)`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: `Error: ${shortWrappedLocation}\n    at copied (a.js:2:1)`
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 1, 5)]
+    )
+    // 41. Inherited location message with shortened copied stack whose first 50 preview chars cross into the second frame line (`Prefix` preserves full message)
+    emit(
+      41,
+      `E: ${shortWrappedLocation}\n    at a.js:1:2\n    at copied (${location})`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`Error: ${shortWrappedLocation}\n    at copied (${location})`)
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 1, 5)]
     )
 
     yield* state.buffer.flush
@@ -7774,9 +7833,13 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
       ["E", "first\n    at fake\n    at fake", true],
       ["Error", longWrappedFrame, true],
       ["AbortError", "first\n    at fake", true],
+      ["E", "wrapped:", true],
+      ["E", "a".repeat(60), true],
+      ["E", "wrapped:", true],
+      ["E", "boom", true],
+      ["E", "boom", true],
       ["E", wrappedLocation, true],
-      ["E", longWrappedLocation, true],
-      ["E", wrappedLocation, true],
-      ["E", "boom", true]
+      ["E", shortWrappedLocation, true],
+      ["E", shortWrappedLocation, true]
     ])
   }).pipe(Effect.scoped))
