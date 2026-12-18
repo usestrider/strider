@@ -144,6 +144,12 @@ export interface Settings {
   readonly inFlightAtStop: "wait" | "markIncomplete"
 }
 
+/** A frozen snapshot of the entries and loads present at a flush or settle cutoff. */
+export interface Snapshot {
+  readonly entries: ReadonlyArray<Recorded>
+  readonly loads: ReadonlyArray<Load>
+}
+
 /** A recording's entries, as they are while it lives and as it left them when it stopped. */
 export interface Recorder {
   readonly clock: Recordings.Clock
@@ -151,10 +157,16 @@ export interface Recorder {
   /** The top-level document loads it saw, whether or not the browser reported a request for them. */
   readonly loads: ReadonlyArray<Load>
   readonly count: SubscriptionRef.SubscriptionRef<number>
-  /** Waits, within the deadline in force, for the hops still in flight and their bodies. */
-  readonly settle: Effect.Effect<void>
-  /** Waits, within the deadline in force, for the bodies of the hops that have ended. */
-  readonly flush: Effect.Effect<void>
+  /**
+   * Drains queued hops and title reads, waits within the deadline in force for in-flight hops, their bodies, and
+   * pending title reads present at the cutoff, and returns a frozen snapshot of those entries and loads.
+   */
+  readonly settle: Effect.Effect<Snapshot>
+  /**
+   * Drains queued hops and title reads, waits within the deadline in force for the bodies of hops already ended and
+   * pending title reads present at the cutoff, and returns a frozen snapshot of those entries and loads.
+   */
+  readonly flush: Effect.Effect<Snapshot>
 }
 
 /** Declares body collection for a page or context in the caller's scope, as a recording needs before requests. */
@@ -230,6 +242,7 @@ export const start = (
     const loadsByDocument = new Map<Target.DocumentId, Load>()
     const count = yield* SubscriptionRef.make(0)
     const titleReads = new Set<Deferred.Deferred<void>>()
+    const titleDone = new WeakMap<Load, Deferred.Deferred<void>>()
     let closed = false
     // Runs after `hops` shuts down so `exportHar` after `remove` never hangs waiting on interrupted fibers.
     yield* Scope.addFinalizer(
@@ -448,6 +461,7 @@ export const start = (
         if (settings.readTitles) {
           const done = Deferred.makeUnsafe<void>()
           titleReads.add(done)
+          titleDone.set(load, done)
           Queue.offerUnsafe(pendingTitles, { load, done })
         }
       }
@@ -513,43 +527,76 @@ export const start = (
       (rest) => Effect.forEach(rest, beginTitle, { discard: true })
     ).pipe(Effect.uninterruptible)
     const drainPending = Effect.suspend(() => (stopped ? Effect.void : Effect.andThen(followAll, readAllTitles)))
-    const settle = Effect.gen(function*() {
-      const { at } = yield* Operation.budget
-      yield* drainPending
-      const waiting = [
-        ...entries.map((recorded) => recorded.done),
-        ...titleReads
-      ]
-      yield* Effect.forEach(waiting, Deferred.await, { discard: true }).pipe(
-        BrowserClock.until(at),
-        Effect.asVoid
-      )
-    })
-    // A hop that ended has its body read at once; an export waits for that and any queued title reads,
-    // never for a hop in flight
-    const flush = Effect.gen(function*() {
-      const { at } = yield* Operation.budget
-      yield* drainPending
-      const waiting = [
-        ...entries
-          .filter((recorded) => Option.exists(recorded.hop, (hop) => Deferred.isDoneUnsafe(hop.end)))
-          .map((recorded) => recorded.done),
-        ...titleReads
-      ]
-      yield* Effect.forEach(waiting, Deferred.await, { discard: true }).pipe(
-        BrowserClock.until(at),
-        Effect.asVoid
-      )
-    })
+    // Snapshot the entries and loads present at the cutoff, await only their pending body/title reads (plus in-flight
+    // hops for `settle`) under the operation budget, and return frozen copies so later loads, lifecycle updates, or
+    // frames don't leak into the written HAR.
+    const snapshot = (mode: "flush" | "settle"): Effect.Effect<Snapshot> =>
+      Effect.gen(function*() {
+        const { at } = yield* Operation.budget
+        yield* drainPending
+        const cutoffEntries = entries.slice()
+        const cutoffLoads = loads.slice()
+        const waiting: Array<Deferred.Deferred<void>> = []
+        const entryStates = cutoffEntries.map((recorded) => {
+          const awaited = mode === "settle" || Option.exists(recorded.hop, (hop) => Deferred.isDoneUnsafe(hop.end))
+          if (awaited) {
+            if (!Deferred.isDoneUnsafe(recorded.done)) waiting.push(recorded.done)
+            return { recorded, cutoff: undefined }
+          }
+          return {
+            recorded,
+            cutoff: {
+              end: recorded.end,
+              body: recorded.body,
+              requestBody: recorded.requestBody,
+              frames: recorded.frames.slice(),
+              observedBy: recorded.observedBy
+            }
+          }
+        })
+        const loadStates = cutoffLoads.map((load) => {
+          const read = titleDone.get(load)
+          if (read !== undefined && !Deferred.isDoneUnsafe(read)) waiting.push(read)
+          return {
+            load,
+            url: load.url,
+            domContentLoadedAt: load.domContentLoadedAt,
+            loadedAt: load.loadedAt,
+            hasTitleRead: read !== undefined
+          }
+        })
+        if (waiting.length > 0) {
+          yield* Effect.forEach(waiting, Deferred.await, { discard: true }).pipe(
+            BrowserClock.until(at),
+            Effect.asVoid
+          )
+        }
+        return {
+          entries: entryStates.map(({ cutoff, recorded }): Recorded =>
+            cutoff === undefined
+              ? { ...recorded, frames: recorded.frames.slice() }
+              : { ...recorded, ...cutoff }
+          ),
+          loads: loadStates.map(({ domContentLoadedAt, hasTitleRead, load, loadedAt, url }): Load => ({
+            ...load,
+            url,
+            domContentLoadedAt,
+            loadedAt,
+            title: hasTitleRead ? load.title : Option.none()
+          }))
+        }
+      })
+    const settle = snapshot("settle")
+    const flush = snapshot("flush")
     // Stopping records nothing published after it, follows every hop recorded before it, and waits for those in
-    // flight only when asked
+    // flight and pending title reads only when asked
     yield* Scope.addFinalizer(
       own,
       Effect.suspend(() => {
         stopped = true
         return Effect.andThen(
           followAll,
-          settings.inFlightAtStop === "wait" ? Effect.andThen(readAllTitles, settle) : Effect.void
+          settings.inFlightAtStop === "wait" ? Effect.andThen(readAllTitles, Effect.asVoid(settle)) : Effect.void
         )
       })
     )

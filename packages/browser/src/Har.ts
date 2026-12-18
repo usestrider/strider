@@ -427,7 +427,9 @@ export const record = (
       }),
       exportHar: (path, exportOptions) =>
         Effect.gen(function*() {
-          yield* (options.inFlightAtStop ?? "markIncomplete") === "wait" ? recorder.settle : recorder.flush
+          const snapshot = yield* (options.inFlightAtStop ?? "markIncomplete") === "wait"
+            ? recorder.settle
+            : recorder.flush
           const resolved = yield* Recordings.resolve(runtime, path)
           // Bodies in resourcesDir are named relative to the HAR's directory, which must hold them
           const resources = options.resourcesDir === undefined
@@ -449,8 +451,8 @@ export const record = (
             }
           }
           const { log, files } = HarImpl.logOf(
-            recorder.entries,
-            recorder.loads,
+            snapshot.entries,
+            snapshot.loads,
             recorder.clock,
             {
               detail: options.detail ?? "full",

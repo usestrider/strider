@@ -963,10 +963,10 @@ export const start = Effect.fnUntraced(function*(
     files.unshift({ path: "trace.trace", content: `${lines}\n` })
     if (Option.isSome(network)) {
       const recorder = network.value
-      yield* recorder.flush
+      const snapshot = yield* recorder.flush
       const { files: bodies, log } = HarImpl.logOf(
-        recorder.entries,
-        recorder.loads,
+        snapshot.entries,
+        snapshot.loads,
         recorder.clock,
         {
           detail: "full",
