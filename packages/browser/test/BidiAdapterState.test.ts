@@ -13343,7 +13343,7 @@ describe("BiDi null realm lookup retry", () => {
       assert.strictEqual(navWorld.page.document?.url, "https://example.test/back")
     }))
 
-  it.effect("stops retrying immediately when target realm ends (RealmEntry and Script.Realm) or restoration becomes invalid", () =>
+  it.effect("stops retrying immediately when target realm ends (RealmEntry and Script.Realm), bridge closes, or restoration becomes invalid", () =>
     Effect.gen(function*() {
       // (a) Script.Realm ended in state.realms
       let endedScriptRealmAttempts = 0
@@ -13401,7 +13401,39 @@ describe("BiDi null realm lookup retry", () => {
       assert.isTrue(Exit.isFailure(bridgeExit))
       assert.strictEqual(bridgeAttempts, 1)
 
-      // (d) !valid(realm) in navigation.ts traverse complete while realm itself is still alive
+      // (d) bridge.scope closes during hostBridge.prepare while the target realm is still alive
+      let closedBridgeAttempts = 0
+      const bridgeScope = yield* Scope.make()
+      const closedBridgeRoot = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          if (command.method !== "script.callFunction") return Effect.succeed({})
+          return Effect.gen(function*() {
+            closedBridgeAttempts++
+            yield* Scope.close(bridgeScope, Exit.void)
+            return yield* Effect.fail(nullRealmError("script.callFunction"))
+          })
+        },
+        subscribe: () => Effect.succeed(Stream.empty),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const closedBridgeWorld = yield* withPage({}, {}, closedBridgeRoot)
+      const closedBridgeExit = yield* Effect.exit(
+        HostBridge.prepare(closedBridgeWorld.state, { _tag: "Browser" }, {
+          name: "closed-bridge",
+          token: "token",
+          scope: bridgeScope,
+          captured: () => Effect.void,
+          receive: () => true,
+          ended: () => {},
+          failed: () => {}
+        })
+      )
+      assert.isTrue(Exit.isFailure(closedBridgeExit))
+      assert.strictEqual(closedBridgeAttempts, 1)
+      assert.isFalse(closedBridgeWorld.realm.ended)
+
+      // (e) !valid(realm) in navigation.ts traverse complete while realm itself is still alive
       let navAttempts = 0
       const navWorld = yield* withPage({
         "browsingContext.traverseHistory": Effect.sync(() => {
