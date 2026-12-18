@@ -135,8 +135,8 @@ export interface Options {
    *
    * `exportHar` awaits pending `<title>` reads (and the bodies of already-ended requests) present at the export
    * cutoff under its budget in both modes. Stopping (`remove` or scope close) may interrupt in-flight title reads
-   * under `"markIncomplete"` (leaving affected pages to fall back to their redacted URL), and drains pending title
-   * reads under `"wait"`.
+   * under `"markIncomplete"` (leaving affected pages to fall back to their URL, redacted unless `include` names
+   * `"credentials"`), and drains pending title reads under `"wait"`.
    *
    * @default "markIncomplete"
    */

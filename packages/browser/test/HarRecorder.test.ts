@@ -7,6 +7,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
 import {
   Browser,
+  Deadline,
   Har,
   NetworkConnection,
   NetworkRequest,
@@ -24,6 +25,7 @@ import * as Headers from "effect/http/Headers"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
+import * as TestClock from "effect/testing/TestClock"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -55,6 +57,7 @@ interface RecordedLog {
     readonly entries: ReadonlyArray<{
       readonly pageref?: string
       readonly _frameref?: string
+      readonly _incomplete?: boolean
       readonly request: { readonly url: string }
       readonly response: { readonly status: number }
       readonly _webSocketMessages?: ReadonlyArray<{ readonly data: string }>
@@ -612,6 +615,137 @@ describe("HarRecorder", () => {
           assert.deepStrictEqual(first, ["before"])
         }))
     }))
+
+  it.effect(
+    "captures an in-flight response that finishes during settle while keeping cutoff frames and frozen post-wait state",
+    () =>
+      Effect.gen(function*() {
+        yield* withFakeBrowser({}, ({ publish }) =>
+          Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const har = yield* Har.record(page, { content: "omit", webSocketFrames: true, inFlightAtStop: "wait" })
+            const socketHop = NetworkRequest.HopId.make("socket.0")
+            const connection = NetworkConnection.Id.make("socket")
+            const socketUrl = Url.Url.make("wss://example.test/socket")
+            const settledHop = NetworkRequest.HopId.make("settled.0")
+            const settledUrl = Url.Url.make("https://example.test/settled")
+            const lateHop = NetworkRequest.HopId.make("late.0")
+            const lateUrl = Url.Url.make("https://example.test/late")
+            const sendRequest = (
+              hop: NetworkRequest.HopId,
+              url: Url.Url,
+              resourceType: NetworkRequest.ResourceType
+            ) =>
+              publish({
+                _tag: "RequestSent",
+                request: new NetworkRequest.NetworkRequest({
+                  hop,
+                  method: "GET",
+                  url,
+                  headers: Headers.empty,
+                  headerFields: [],
+                  resourceType,
+                  initiator: { _tag: "Document", navigable: page.id, navigation: Option.none() },
+                  cause: Option.none(),
+                  wallTime: 0,
+                  at: Adapter.now()
+                })
+              })
+            const finishRequest = (
+              hop: NetworkRequest.HopId,
+              url: Url.Url,
+              status: number,
+              statusText: string
+            ) =>
+              Effect.andThen(
+                publish({
+                  _tag: "ResponseReceived",
+                  response: new NetworkResponse.NetworkResponse({
+                    hop,
+                    url,
+                    status: status as NetworkResponse.StatusCode,
+                    statusText,
+                    httpVersion: Option.some("http/1.1"),
+                    headers: Headers.empty,
+                    headerFields: [],
+                    servedBy: "network",
+                    serverAddress: Option.none(),
+                    securityDetails: Option.none(),
+                    at: Adapter.now()
+                  })
+                }),
+                publish({
+                  _tag: "RequestFinished",
+                  hop,
+                  transferBytes: Option.none(),
+                  bodyBytes: Option.none(),
+                  requestHeadersBytes: Option.none(),
+                  responseHeadersBytes: Option.none(),
+                  at: Adapter.now()
+                })
+              )
+            const message = (text: string) =>
+              publish({
+                _tag: "ConnectionFrame",
+                connection,
+                frame: new NetworkConnection.Frame({
+                  direction: "received",
+                  payload: { _tag: "Text", text },
+                  at: Adapter.now()
+                })
+              })
+            yield* publish({
+              _tag: "ConnectionOpened",
+              connection,
+              kind: "webSocket",
+              navigable: Option.some(page.id),
+              url: socketUrl,
+              handshake: socketHop
+            })
+            yield* sendRequest(socketHop, socketUrl, "webSocket")
+            yield* finishRequest(socketHop, socketUrl, 101, "Switching Protocols")
+            yield* message("before")
+            yield* sendRequest(settledHop, settledUrl, "fetch")
+            yield* sendRequest(lateHop, lateUrl, "fetch")
+            const file = path.join(directory(), "settle.har")
+            const fs = Option.getOrThrow(Handles.target(page).behind.runtime.fileSystem)
+            // Deliver lateHop after settle returns, before logOf serializes the snapshot.
+            const lookup = vi.spyOn(fs, "realPath").mockImplementationOnce((dir) =>
+              finishRequest(lateHop, lateUrl, 200, "OK").pipe(Effect.as(dir))
+            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => lookup.mockRestore()))
+            const exporting = yield* har.exportHar(file).pipe(Deadline.within("100 millis"), Effect.forkChild)
+            yield* Effect.yieldNow
+            assert.isUndefined(exporting.pollUnsafe(), "exportHar waits for in-flight requests in settle")
+            yield* message("after")
+            yield* finishRequest(settledHop, settledUrl, 200, "OK")
+            yield* TestClock.adjust("10 millis")
+            assert.isUndefined(exporting.pollUnsafe(), "exportHar still waits for lateHop until the deadline")
+            yield* TestClock.adjust("90 millis")
+            yield* Fiber.join(exporting)
+            const firstEntries = readHar(file).log.entries
+            const firstByUrl = new Map(firstEntries.map((entry) => [entry.request.url, entry]))
+            assert.deepStrictEqual(
+              firstByUrl.get(socketUrl)?._webSocketMessages?.map((frame) => frame.data),
+              ["before"]
+            )
+            assert.strictEqual(firstByUrl.get(settledUrl)?.response.status, 200)
+            assert.isUndefined(firstByUrl.get(settledUrl)?._incomplete)
+            assert.strictEqual(firstByUrl.get(lateUrl)?.response.status, -1)
+            assert.strictEqual(firstByUrl.get(lateUrl)?._incomplete, true)
+            yield* har.exportHar(file)
+            const secondEntries = readHar(file).log.entries
+            const secondByUrl = new Map(secondEntries.map((entry) => [entry.request.url, entry]))
+            assert.deepStrictEqual(
+              secondByUrl.get(socketUrl)?._webSocketMessages?.map((frame) => frame.data),
+              ["before", "after"]
+            )
+            assert.strictEqual(secondByUrl.get(settledUrl)?.response.status, 200)
+            assert.strictEqual(secondByUrl.get(lateUrl)?.response.status, 200)
+            assert.isUndefined(secondByUrl.get(lateUrl)?._incomplete)
+          }))
+      })
+  )
 
   it.effect("omits a second document that loads while exportHar awaits the first document's title read", () =>
     Effect.gen(function*() {

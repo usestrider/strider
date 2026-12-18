@@ -101,6 +101,8 @@ export interface RecordedDocument {
 export interface Recorded {
   readonly request: NetworkRequest.NetworkRequest
   readonly hop: Option.Option<Model.HopEntry>
+  /** Snapshot of `hop.state` captured for an export; absent on live entries and direct `entryOf` callers. */
+  readonly hopState?: Option.Option<Model.HopState> | undefined
   /** The page's active top-level document when the request was published, when known. */
   readonly document?: Option.Option<RecordedDocument> | undefined
   end: Option.Option<Model.HopEnd>
@@ -230,6 +232,10 @@ const requestPrefix = (hop: NetworkRequest.HopId): string => {
   const dot = hop.lastIndexOf(".")
   return dot < 0 ? hop : hop.slice(0, dot)
 }
+
+/** A hop's current state, or `None` when absent (including stubbed hops in unit tests without a `state` ref). */
+const hopStateOf = (hop: Option.Option<Model.HopEntry>): Option.Option<Model.HopState> =>
+  Option.flatMap(hop, (entry) => entry.state === undefined ? Option.none() : Option.some(entry.state.getUnsafe()))
 
 /** A WebSocket's URL with the scheme its handshake request would have, so either form compares equal. */
 const socketUrl = (url: string): string => url.replace(/^ws(s?):/, "http$1:")
@@ -534,8 +540,8 @@ export const start = (
     ).pipe(Effect.uninterruptible)
     const drainPending = Effect.suspend(() => (stopped ? Effect.void : Effect.andThen(followAll, readAllTitles)))
     // Snapshot the entries and loads present at the cutoff, await only their pending body/title reads (plus in-flight
-    // hops for `settle`) under the operation budget, and return frozen copies so later loads, lifecycle updates, or
-    // frames don't leak into the written HAR.
+    // hops for `settle`) under the operation budget, and return frozen copies so later responses, loads, lifecycle
+    // updates, or frames don't leak into the written HAR.
     const snapshot = (mode: "flush" | "settle"): Effect.Effect<Snapshot> =>
       Effect.gen(function*() {
         const { at } = yield* Operation.budget
@@ -544,19 +550,22 @@ export const start = (
         const cutoffLoads = loads.slice()
         const waiting: Array<Deferred.Deferred<void>> = []
         const entryStates = cutoffEntries.map((recorded) => {
+          const frames = recorded.frames.slice()
+          const observedBy = recorded.observedBy
           const awaited = mode === "settle" || Option.exists(recorded.hop, (hop) => Deferred.isDoneUnsafe(hop.end))
           if (awaited) {
             if (!Deferred.isDoneUnsafe(recorded.done)) waiting.push(recorded.done)
-            return { recorded, cutoff: undefined }
+            return { recorded, frames, observedBy, cutoff: undefined }
           }
           return {
             recorded,
+            frames,
+            observedBy,
             cutoff: {
+              hopState: hopStateOf(recorded.hop),
               end: recorded.end,
               body: recorded.body,
-              requestBody: recorded.requestBody,
-              frames: recorded.frames.slice(),
-              observedBy: recorded.observedBy
+              requestBody: recorded.requestBody
             }
           }
         })
@@ -578,10 +587,15 @@ export const start = (
           )
         }
         return {
-          entries: entryStates.map(({ cutoff, recorded }): Recorded =>
+          entries: entryStates.map(({ cutoff, frames, observedBy, recorded }): Recorded =>
             cutoff === undefined
-              ? { ...recorded, frames: recorded.frames.slice() }
-              : { ...recorded, ...cutoff }
+              ? {
+                ...recorded,
+                hopState: hopStateOf(recorded.hop),
+                frames,
+                observedBy
+              }
+              : { ...recorded, ...cutoff, frames, observedBy }
           ),
           loads: loadStates.map(({ domContentLoadedAt, hasTitleRead, load, loadedAt, url }): Load => ({
             ...load,
@@ -833,8 +847,8 @@ export const entryOf = (
   const { request } = recorded
   // A worker's request belongs to the frame that started it, where the browser says
   const frame = NetworkRequest.frame(request)
-  // What the hop received, as it is now
-  const received_ = Option.map(recorded.hop, (hop) => hop.state.getUnsafe())
+  // What the hop received, frozen at the export snapshot when present or read live otherwise
+  const received_ = recorded.hopState ?? hopStateOf(recorded.hop)
   const response = Option.flatMap(received_, (state) => state.response)
   const end = recorded.end
   const minimal = writing.detail === "minimal"
