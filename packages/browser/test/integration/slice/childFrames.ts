@@ -62,5 +62,40 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
           }),
         timeout
       )
+
+      it.effect(
+        "reads and evaluates on the parent page while child iframes are removed concurrently",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<p>top</p><input id="parent-field" value="safe">`), {
+              waitUntil: "load"
+            })
+            const field = page.locator("#parent-field")
+            for (let round = 0; round < 10; round++) {
+              yield* page.evaluateInMainWorld(() => {
+                for (let i = 0; i < 4; i++) {
+                  const frame = document.createElement("iframe")
+                  frame.srcdoc = "<p>child</p>"
+                  document.body.appendChild(frame)
+                }
+              })
+              const [, ...reads] = yield* Effect.all(
+                [
+                  page.evaluateInMainWorld(() => {
+                    for (const frame of document.querySelectorAll("iframe")) frame.remove()
+                  }),
+                  ...Array.from({ length: 4 }, () => field.readValue),
+                  ...Array.from({ length: 2 }, () => page.evaluate(() => document.readyState))
+                ],
+                { concurrency: "unbounded" }
+              )
+              assert.deepStrictEqual(reads.slice(0, 4), ["safe", "safe", "safe", "safe"])
+              assert.deepStrictEqual(reads.slice(4), ["complete", "complete"])
+            }
+          }),
+        timeout
+      )
     })
   })
