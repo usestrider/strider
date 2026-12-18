@@ -1924,6 +1924,194 @@ describe("CDP crash session cleanup", () => {
   )
 
   it.effect(
+    "clears credential holds, unroutedAuthPauses, and open auth obligations and narrows Fetch.enable after failPending when an iframe crashes",
+    () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const order: Array<string> = []
+          const childFetchCalls: Array<{ readonly method: string; readonly params: unknown }> = []
+          const inFlight: Array<Deferred.Deferred<unknown, Protocol.ProtocolError>> = []
+          let deferFetch = false
+          const mainSession = {
+            ...session,
+            key: "main",
+            start: () => Effect.succeed(Effect.succeed({ result: {}, received: 1 }))
+          } as unknown as ProtocolClient.Session
+          const childSession = {
+            ...session,
+            key: "child",
+            send: (command: Protocol.Command<string, unknown, unknown>) =>
+              Effect.suspend(() => {
+                if (command.method === "Fetch.disable" || command.method === "Fetch.enable") {
+                  order.push(command.method)
+                  childFetchCalls.push({ method: command.method, params: command.params })
+                  if (deferFetch) {
+                    const reply = Deferred.makeUnsafe<unknown, Protocol.ProtocolError>()
+                    inFlight.push(reply)
+                    return Deferred.await(reply)
+                  }
+                }
+                return Effect.succeed({})
+              }),
+            start: (command: Protocol.Command<string, unknown, unknown>) =>
+              Effect.sync(() => {
+                if (command.method === "Fetch.disable" || command.method === "Fetch.enable") {
+                  order.push(command.method)
+                  childFetchCalls.push({ method: command.method, params: command.params })
+                }
+                return Effect.succeed({ result: {}, received: 1 })
+              })
+          } as unknown as ProtocolClient.Session
+          const fixture = yield* withPage(mainSession)
+          const state: State.State = {
+            ...fixture.state,
+            control: {
+              ...control,
+              failPending: (targetSession, why) => {
+                if (targetSession !== childSession) return
+                order.push(`failPending:${why}`)
+                const error = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why }) })
+                for (const reply of inFlight.splice(0)) Deferred.doneUnsafe(reply, Exit.fail(error))
+              }
+            }
+          }
+          const { facts, page, target: parent } = fixture
+          Object.assign(parent, { page })
+          state.targets.set(mainSession, parent)
+          state.targetsById.set("T1", parent)
+          const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, parent)
+          const child: State.TargetEntry = {
+            ...parent,
+            kind: "iframe",
+            targetId: "child",
+            session: childSession,
+            frame,
+            page,
+            intercepts: "",
+            interceptWrites: undefined,
+            unroutedAuthPauses: undefined,
+            configured: true,
+            rendererChecked: Deferred.makeUnsafe()
+          }
+          child.event = State.dispatchContext(state, child)
+          Deferred.doneUnsafe(child.rendererChecked!, Effect.void)
+          frame.owner = child
+          state.targets.set(childSession, child)
+          state.targetsById.set("child", child)
+
+          const url = `${origin}/iframe-auth-crash`
+          yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+            _tag: "Intercept",
+            patterns: [url],
+            phases: ["auth"]
+          })
+          assert.isFalse(child.catchesAllRequests ?? false)
+
+          const handlers = Targets.register(Obligations.register(Network.register(Kit.handlers<State.Event>())))
+          const childEvent = { state, target: child, received: 0 }
+          const first = { ...sent(url), requestId: "R1", frameId: "child" }
+          handlers.apply("Network.requestWillBeSent", first, childEvent)
+          handlers.apply("Fetch.requestPaused", {
+            requestId: "F1",
+            networkId: "R1",
+            frameId: "child",
+            resourceType: "Fetch",
+            request: first.request
+          }, childEvent)
+          handlers.apply("Fetch.authRequired", {
+            requestId: "F1",
+            frameId: "child",
+            resourceType: "Fetch",
+            request: first.request,
+            authChallenge: { source: "Server", origin, scheme: "basic", realm: "iframe" }
+          }, childEvent)
+          const firstObligation = [...state.obligations.values()][0]!
+          yield* Obligations.resolve(state, firstObligation.id, {
+            _tag: "ProvideCredentials",
+            username: "user",
+            password: "secret",
+            once: true
+          })
+          yield* state.buffer.flush
+          yield* drain
+
+          const scope = State.credentialsScope(child)
+          assert.strictEqual(state.credentialsAttempted.get(scope)?.get("R1"), child)
+          assert.isTrue(child.catchesAllRequests)
+
+          const unrouted = { ...sent(`${origin}/unrouted`), requestId: "R2", frameId: "child" }
+          handlers.apply("Network.requestWillBeSent", unrouted, childEvent)
+          handlers.apply("Fetch.requestPaused", {
+            requestId: "F2",
+            networkId: "R2",
+            frameId: "child",
+            resourceType: "Fetch",
+            request: unrouted.request
+          }, childEvent)
+          assert.isTrue(child.unroutedAuthPauses?.has("F2"))
+
+          const second = { ...sent(url), requestId: "R3", frameId: "child" }
+          handlers.apply("Network.requestWillBeSent", second, childEvent)
+          handlers.apply("Fetch.requestPaused", {
+            requestId: "F3",
+            networkId: "R3",
+            frameId: "child",
+            resourceType: "Fetch",
+            request: second.request
+          }, childEvent)
+          handlers.apply("Fetch.authRequired", {
+            requestId: "F3",
+            frameId: "child",
+            resourceType: "Fetch",
+            request: second.request,
+            authChallenge: { source: "Server", origin, scheme: "basic", realm: "iframe" }
+          }, childEvent)
+          yield* state.buffer.flush
+          yield* drain
+          const openObligation = [...state.obligations.values()][0]!
+
+          order.length = 0
+          childFetchCalls.length = 0
+          deferFetch = true
+          handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 1 })
+          yield* state.buffer.flush
+          yield* drain
+          assert.isTrue(child.catchesAllRequests)
+          deferFetch = false
+          for (const reply of inFlight.splice(0)) Deferred.doneUnsafe(reply, Exit.succeed({}))
+          yield* drain
+
+          assert.isFalse(child.ended)
+          assert.isFalse(state.obligations.has(openObligation.id))
+          const endedFacts = facts.filter((fact) =>
+            fact._tag === "ObligationEnded" && fact.obligation === openObligation.id
+          )
+          assert.strictEqual(endedFacts.length, 1)
+          assert.strictEqual(
+            endedFacts[0]!._tag === "ObligationEnded" ? endedFacts[0]!.reason : undefined,
+            "targetGone"
+          )
+          assert.strictEqual(
+            endedFacts[0]!._tag === "ObligationEnded" ? endedFacts[0]!.evidence : undefined,
+            "cdp: the iframe's renderer crashed"
+          )
+          assert.strictEqual(child.unroutedAuthPauses?.size ?? 0, 0)
+          assert.strictEqual(state.credentialsAttempted.get(scope)?.size ?? 0, 0)
+          assert.deepStrictEqual(order, ["failPending:crashed", "Fetch.enable"])
+          assert.deepStrictEqual(childFetchCalls, [{
+            method: "Fetch.enable",
+            params: {
+              patterns: [{ urlPattern: url, requestStage: "Request" }],
+              handleAuthRequests: true
+            }
+          }])
+          assert.isFalse(child.catchesAllRequests)
+          assert.notStrictEqual(child.intercepts, "pending")
+        }).pipe(Effect.scoped)
+      )
+  )
+
+  it.effect(
     "releases the mouse normally after an intercepted drag source crashes during DOM.describeNode",
     () =>
       withProtocolScheduler((drain) =>
