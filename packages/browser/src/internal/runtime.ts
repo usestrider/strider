@@ -173,6 +173,12 @@ const gone = (target: Target.Description, reason: Target.CloseReason, id: Diagno
  */
 export const pendingNavigation = Navigated.pendingNavigation
 
+/**
+ * The pending cross-document navigation holding `frame` when `frame` is a child frame and the page's main frame is
+ * not itself navigating (so unrelated frames on the page can still accept input), or `undefined` otherwise.
+ */
+export const childPendingNavigation = Navigated.childPendingNavigation
+
 /** The timeout hint naming a pending cross-document navigation, its URL redacted under `preset`. */
 export const pendingNavigationHint = (
   page: Model.PageEntry,

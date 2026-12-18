@@ -443,7 +443,7 @@ export interface PendingNavigation {
  * including `page`), or `undefined` when none is pending. A child frame's navigation does not block its parent or
  * sibling frames; an ancestor's or the main frame's blocks every descendant frame.
  */
-export { pendingNavigation } from "./navigated.ts"
+export { childPendingNavigation, pendingNavigation } from "./navigated.ts"
 
 /** An unconfirmed fill-guard removal tracked across pending navigations on its page. */
 export interface PendingFillGuard {

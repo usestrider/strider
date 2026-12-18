@@ -376,6 +376,28 @@ export const make = Effect.fnUntraced(function*(options: {
     change: (open: Extract<Model.PageStatus, { _tag: "Open" }>) => Model.PageStatus
   ) => update(page.state, (state) => state.status._tag === "Open" ? { ...state, status: change(state.status) } : state)
 
+  const syncInputGuard = Effect.fnUntraced(function*(page: Model.PageEntry) {
+    if (page.inputGuard.pending.size === 0) return
+    const state = page.state.getUnsafe()
+    for (const item of page.inputGuard.pending) {
+      if (item.done || !documents.has(item.document)) continue
+      const polled = item.removal.pollUnsafe()
+      if (polled !== undefined) {
+        const exit = Exit.isSuccess(polled) ? polled.value : polled
+        if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause) && !page.inputGuard.broken) {
+          page.inputGuard.broken = true
+          yield* page.input.resize(0)
+        }
+        continue
+      }
+      if (!item.holding && Navigated.childPendingNavigation(state, page.id, item.frame) === undefined) {
+        item.holding = true
+        page.inputGuard.holds++
+        yield* page.input.resize(0)
+      }
+    }
+  })
+
   /** The navigation's entry, made now if it isn't there yet. */
   const navigation = (id: PageNavigation.Id): Model.NavigationEntry =>
     Option.getOrElse(navigations.get(id), () => {
@@ -963,6 +985,7 @@ export const make = Effect.fnUntraced(function*(options: {
                 ...state,
                 navigating: [...state.navigating, { navigation: fact.navigation, frame: fact.navigable, url: fact.url }]
               }))
+              yield* syncInputGuard(page.value)
             }
           }
           return
@@ -1144,26 +1167,7 @@ export const make = Effect.fnUntraced(function*(options: {
               ...state,
               navigating: state.navigating.filter((each) => each.navigation !== fact.navigation)
             }))
-            if (pending.inputGuard.pending.size > 0) {
-              const state = pending.state.getUnsafe()
-              for (const item of pending.inputGuard.pending) {
-                if (item.done || !documents.has(item.document)) continue
-                const polled = item.removal.pollUnsafe()
-                if (polled !== undefined) {
-                  const exit = Exit.isSuccess(polled) ? polled.value : polled
-                  if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause) && !pending.inputGuard.broken) {
-                    pending.inputGuard.broken = true
-                    yield* pending.input.resize(0)
-                  }
-                  continue
-                }
-                if (!item.holding && Navigated.pendingNavigation(state, pending.id, item.frame) === undefined) {
-                  item.holding = true
-                  pending.inputGuard.holds++
-                  yield* pending.input.resize(0)
-                }
-              }
-            }
+            yield* syncInputGuard(pending)
           }
           const start = started.get(fact.navigation)
           if (Option.isSome(start)) {

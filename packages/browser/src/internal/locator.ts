@@ -2499,9 +2499,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         return Effect.gen({ self: this }, function*() {
           const cleanupId = record.id
           const guardState = page.inputGuard
-          const navigationEnded = (frame: Target.NavigableId): Effect.Effect<void> =>
+          const childNavigationIs = (frame: Target.NavigableId, expected: boolean): Effect.Effect<void> =>
             page.state.changes.pipe(
-              Stream.filter((state) => Runtime.pendingNavigation(state, page.id, frame) === undefined),
+              Stream.filter((state) =>
+                (Runtime.childPendingNavigation(state, page.id, frame) !== undefined) === expected
+              ),
               Stream.runHead,
               Effect.flatMap(Option.match({
                 onNone: () => Effect.never,
@@ -2539,13 +2541,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               holding: false,
               done: false
             }
-            // Close the permit while we still own it for main-frame guards and any non-navigating child frame.
+            // Close the permit while we still own it unless only a child-frame navigation holds removal.
             // Taking it again in the cleanup fiber would queue behind already waiting input, which must not run
             // through the guard we are removing.
-            if (
-              entry.frame === page.id ||
-              Runtime.pendingNavigation(page.state.getUnsafe(), page.id, entry.frame) === undefined
-            ) {
+            if (Runtime.childPendingNavigation(page.state.getUnsafe(), page.id, entry.frame) === undefined) {
               item.holding = true
               guardState.holds++
               yield* page.input.resize(0)
@@ -2563,10 +2562,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               guardState.holds--
               return guardState.holds === 0 && !guardState.broken ? page.input.resize(1) : Effect.void
             })
-            const releaseHoldWhileNavigating = Effect.suspend(() => {
+            const releaseHoldWhileChildNavigating = Effect.suspend(() => {
               if (
                 !item.holding ||
-                Runtime.pendingNavigation(page.state.getUnsafe(), page.id, item.frame) === undefined
+                Runtime.childPendingNavigation(page.state.getUnsafe(), page.id, item.frame) === undefined
               ) {
                 return Effect.void
               }
@@ -2586,15 +2585,15 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               })
             yield* Effect.gen(function*() {
               while (true) {
-                const navigating = item.frame !== page.id &&
-                  Runtime.pendingNavigation(page.state.getUnsafe(), page.id, item.frame) !== undefined
-                if (!navigating) {
+                const childNavigating =
+                  Runtime.childPendingNavigation(page.state.getUnsafe(), page.id, item.frame) !== undefined
+                if (!childNavigating) {
                   yield* acquireHold
                   const settled = item.frame === page.id
                     ? yield* Effect.map(Fiber.join(item.removal), (exit) => ({ _tag: "Done" as const, exit }))
                     : yield* Effect.raceFirst(
                       Effect.map(Fiber.join(item.removal), (exit) => ({ _tag: "Done" as const, exit })),
-                      Effect.as(Runtime.navigationPending(page, item.frame), { _tag: "Navigating" as const })
+                      Effect.as(childNavigationIs(item.frame, true), { _tag: "ChildNavigating" as const })
                     )
                   if (settled._tag === "Done") {
                     item.done = true
@@ -2605,13 +2604,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                     yield* releaseHold
                     return
                   }
-                  yield* releaseHoldWhileNavigating
+                  yield* releaseHoldWhileChildNavigating
                   continue
                 }
-                yield* releaseHoldWhileNavigating
+                yield* releaseHoldWhileChildNavigating
                 const settled = yield* Effect.raceFirst(
                   Effect.map(Fiber.join(item.removal), (exit) => ({ _tag: "Done" as const, exit })),
-                  Effect.as(navigationEnded(item.frame), { _tag: "Ended" as const })
+                  Effect.as(childNavigationIs(item.frame, false), { _tag: "ChildNavigationCleared" as const })
                 )
                 if (settled._tag === "Done") {
                   item.done = true

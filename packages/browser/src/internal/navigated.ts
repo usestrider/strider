@@ -37,6 +37,19 @@ export const pendingNavigation = (
   return state.navigating.findLast((each) => chain.has(each.frame))
 }
 
+/**
+ * The pending cross-document navigation holding `frame` when `frame` is a child frame and the page's main frame is
+ * not itself navigating (so unrelated frames on the page can still accept input), or `undefined` otherwise.
+ */
+export const childPendingNavigation = (
+  state: Model.PageState,
+  page: Target.NavigableId,
+  frame: Target.NavigableId
+): Model.PendingNavigation | undefined =>
+  frame === page || pendingNavigation(state, page, page) !== undefined
+    ? undefined
+    : pendingNavigation(state, page, frame)
+
 /** Whether a navigation got somewhere: to a document, or to a new place in its own. */
 export const gotSomewhere = (outcome: Model.NavigationOutcome): boolean =>
   outcome._tag === "Committed" || outcome._tag === "SameDocument" || outcome._tag === "Restored" ||
