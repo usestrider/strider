@@ -94,6 +94,35 @@ describe("The inspector socket's frames", () => {
     assert.throws(() => InspectorSocket.makeFrameReader()(hex("0000000101")), /frame of 1 bytes/)
   })
 
+  it("reads a 100 MiB SendMessageToFrontend frame in 64 KiB chunks in linear time", () => {
+    const payload = "a".repeat(100 * 1024 * 1024)
+    const name = new TextEncoder().encode("SendMessageToFrontend\0")
+    const parameters = GVariant.encode("(tts)", [1n, 2n, payload])
+    const framed = new Uint8Array(5 + name.length + parameters.length)
+    new DataView(framed.buffer).setUint32(0, name.length + parameters.length, false)
+    framed[4] = 1
+    framed.set(name, 5)
+    framed.set(parameters, 5 + name.length)
+
+    const read = InspectorSocket.makeFrameReader()
+    const messages: Array<InspectorSocket.Incoming> = []
+    const chunkSize = 64 * 1024
+    const started = performance.now()
+    for (let offset = 0; offset < framed.length; offset += chunkSize) {
+      messages.push(...read(framed.subarray(offset, offset + chunkSize)))
+    }
+    const elapsed = performance.now() - started
+
+    assert.strictEqual(messages.length, 1)
+    const message = messages[0]!
+    assert(message._tag === "SendMessageToFrontend")
+    assert.strictEqual(message.connection, 1n)
+    assert.strictEqual(message.target, 2n)
+    assert.strictEqual(message.message.length, payload.length)
+    assert.isTrue(message.message === payload)
+    assert.isBelow(elapsed, 5_000, `expected linear framing under 5000 ms, took ${elapsed.toFixed(1)} ms`)
+  }, 60_000)
+
   it.live("connects, sends, and reads until the server goes", () =>
     Effect.gen(function*() {
       const received: Array<Uint8Array> = []
