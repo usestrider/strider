@@ -1,0 +1,723 @@
+/**
+ * Fast unit tests for the multi-document pointer guard: target `decided` precedence, lightweight stray-document
+ * arm/disarm scripts (including out-of-order disarm before arm and gesture-start filtering), zero extra work on
+ * single-document pages, skipping navigating siblings, and tolerating broken/sandboxed sibling frames.
+ */
+import { assert, describe, it } from "@effect/vitest"
+import { Browser, Deadline, type Dialog, Locator, type PageNavigation, Target, type Url } from "@usestrider/browser"
+import * as Clock from "effect/Clock"
+import * as Deferred from "effect/Deferred"
+import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
+import * as Option from "effect/Option"
+import * as TestClock from "effect/testing/TestClock"
+import * as Adapter from "../src/internal/adapter.ts"
+import * as BrowserImpl from "../src/internal/browser.ts"
+import * as BrowserClock from "../src/internal/browserClock.ts"
+import * as Engine from "../src/internal/engine.ts"
+import * as Fake from "../src/internal/fake.ts"
+import * as Runtime from "../src/internal/runtime.ts"
+import * as Protocol from "../src/protocol/Protocol.ts"
+
+const makeHarness = Effect.fnUntraced(function*(options: {
+  readonly onEngine?: (
+    document: Target.DocumentId,
+    request: Engine.Request
+  ) => Engine.Response | undefined
+  readonly onRealm?: (
+    document: Target.DocumentId,
+    world: Adapter.World
+  ) => Effect.Effect<Target.RealmId, Adapter.AdapterError> | undefined
+  readonly onEvaluate?: (
+    document: Target.DocumentId,
+    realm: Target.RealmId,
+    call: Parameters<Adapter.AdapterConnection["evaluate"]>[1]
+  ) => Effect.Effect<Adapter.RemoteResult, Adapter.AdapterError> | undefined
+  readonly onInput?: (
+    events: ReadonlyArray<Adapter.InputEvent>
+  ) => Effect.Effect<void, Adapter.AdapterError>
+  readonly contentFrame?: Adapter.AdapterConnection["contentFrame"]
+  readonly guardVerdicts?: string
+} = {}) {
+  let emitFact!: (fact: Adapter.Fact) => Effect.Effect<void>
+  const engineInstalls: Array<Target.DocumentId> = []
+  const strayArms: Array<{ readonly document: Target.DocumentId; readonly guardId: string }> = []
+  const strayDisarms: Array<{ readonly document: Target.DocumentId; readonly guardId: string }> = []
+  let inputDispatches = 0
+  const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+
+  const layer = BrowserImpl.layer((sink) =>
+    Fake.connect([], {
+      info: new Browser.Info(Fake.info),
+      capabilities: new Browser.CapabilitySet({
+        entries: Fake.capabilities.map((entry) =>
+          entry.name === "isolatedWorlds" ? { ...entry, status: "supported" as const, limitations: [] } : entry
+        )
+      })
+    })(sink).pipe(Effect.map((fake): Adapter.AdapterConnection => {
+      emitFact = sink
+      return {
+        ...fake,
+        ...(options.guardVerdicts === undefined ? {} : { guardVerdicts: options.guardVerdicts }),
+        realm: (document, world) => {
+          const custom = options.onRealm?.(document, world)
+          if (custom !== undefined) return custom
+          return Effect.succeed(
+            Target.RealmId.make(`${document}:${world._tag === "Main" ? "main" : world.name}`)
+          )
+        },
+        contentFrame: options.contentFrame ?? (() => Effect.succeedNone),
+        dispatchInput: (_page, events) => {
+          inputDispatches++
+          return options.onInput ? options.onInput(events) : Effect.void
+        },
+        evaluate: Effect.fnUntraced(function*(realm, call) {
+          const document = realm.slice(0, realm.lastIndexOf(":")) as Target.DocumentId
+          if (call.functionDeclaration === Engine.install) {
+            engineInstalls.push(document)
+            return { _tag: "Value", value: { type: "string", value: "installed" } } as const
+          }
+          if (call.functionDeclaration === Runtime.strayPointerGuardArm) {
+            const arg = call.arguments[0]
+            const guardId = arg?._tag === "Value" && arg.value.type === "string" ? arg.value.value : ""
+            strayArms.push({ document, guardId })
+          }
+          if (call.functionDeclaration === Runtime.strayPointerGuardDisarm) {
+            const arg = call.arguments[0]
+            const guardId = arg?._tag === "Value" && arg.value.type === "string" ? arg.value.value : ""
+            strayDisarms.push({ document, guardId })
+          }
+          if (options.onEvaluate !== undefined) {
+            const custom = options.onEvaluate(document, realm, call)
+            if (custom !== undefined) return yield* custom
+          }
+          if (call.functionDeclaration === Runtime.strayPointerGuardArm) {
+            return { _tag: "Value", value: { type: "undefined" } } as const
+          }
+          if (call.functionDeclaration === Runtime.strayPointerGuardDisarm) {
+            return { _tag: "Value", value: { type: "null" } } as const
+          }
+          if (call.functionDeclaration === Engine.run) {
+            const raw = call.arguments[0]
+            const request = JSON.parse(
+              raw?._tag === "Value" && raw.value.type === "string" ? raw.value.value : "{}"
+            ) as Engine.Request
+            const override = options.onEngine?.(document, request)
+            if (override !== undefined) {
+              return { _tag: "Value", value: { type: "string", value: JSON.stringify(override) } } as const
+            }
+            switch (request.op) {
+              case "frame":
+                return {
+                  _tag: "Value",
+                  value: {
+                    type: "string",
+                    value: JSON.stringify({
+                      _tag: "Frame",
+                      held: true,
+                      scrolled: false,
+                      covered: null,
+                      scroll: { x: 0, y: 0 },
+                      origin: { x: 0, y: 0 },
+                      viewport: { left: 0, top: 0, right: 100, bottom: 100 }
+                    })
+                  }
+                } as const
+              case "act":
+                return {
+                  _tag: "Value",
+                  value: {
+                    type: "string",
+                    value: JSON.stringify({
+                      _tag: "Ready",
+                      element: "<button>",
+                      scrolled: false,
+                      point: { x: 10, y: 10 },
+                      draggable: false,
+                      checked: null,
+                      fill: null,
+                      selected: null
+                    })
+                  }
+                } as const
+              case "disarm":
+                return {
+                  _tag: "Value",
+                  value: {
+                    type: "string",
+                    value: JSON.stringify({ _tag: "Guarded", blocked: null, decided: true })
+                  }
+                } as const
+              default:
+                return {
+                  _tag: "Value",
+                  value: { type: "string", value: JSON.stringify({ _tag: "Count", count: 0 }) }
+                } as const
+            }
+          }
+          if (call.functionDeclaration === Engine.element) {
+            return {
+              _tag: "Value",
+              value: {
+                type: "array",
+                value: [
+                  { type: "node", node: { document, binding: `node:${document}` } },
+                  { type: "string", value: `id:${document}` },
+                  { type: "string", value: "visible" }
+                ]
+              }
+            } as const
+          }
+          return { _tag: "Value", value: { type: "undefined" } } as const
+        })
+      }
+    }))
+  )
+
+  const commitFrame = Effect.fnUntraced(function*(
+    page: Target.NavigableId,
+    frame: Target.NavigableId,
+    document: Target.DocumentId,
+    url: string
+  ) {
+    yield* emitFact({ _tag: "FrameAdded", frame, parent: page, page })
+    yield* emitFact({
+      _tag: "NavigationStarted",
+      navigation: `init:${frame}` as PageNavigation.Id,
+      navigable: frame,
+      url: url as Url.Url,
+      initiatedAs: "crossDocument",
+      sameDocument: false
+    })
+    yield* emitFact({
+      _tag: "DocumentCommitted",
+      navigable: frame,
+      document,
+      url: url as Url.Url,
+      origin: "https://example.com",
+      name: Option.none(),
+      createdBy: { _tag: "Navigation", navigation: `init:${frame}` as PageNavigation.Id },
+      replaced: Option.none(),
+      evidence: "test"
+    })
+    yield* emitFact({
+      _tag: "NavigationEnded",
+      navigation: `init:${frame}` as PageNavigation.Id,
+      outcome: { _tag: "Committed", document, response: Option.none() },
+      evidence: "test"
+    })
+  })
+
+  return {
+    layer,
+    clock,
+    emit: (fact: Adapter.Fact) => emitFact(fact),
+    commitFrame,
+    engineInstalls,
+    strayArms,
+    strayDisarms,
+    get inputDispatches() {
+      return inputDispatches
+    }
+  }
+})
+
+describe("multi-document pointer guard", () => {
+  it.effect("makes zero stray guard calls on single-document pages, hover, and receivesPointer: false", () =>
+    Effect.gen(function*() {
+      const child = Target.NavigableId.make("child-1")
+      const childDoc = Target.DocumentId.make("child-doc-1")
+      const h = yield* makeHarness({ contentFrame: () => Effect.succeedSome(child) })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* page.locator("#btn").click()
+        assert.deepStrictEqual(h.strayArms, [])
+        assert.deepStrictEqual(h.strayDisarms, [])
+
+        // Add a child frame: hover and receivesPointer: false still arm nothing.
+        yield* h.commitFrame(page.id, child, childDoc, "https://example.com/child")
+        yield* page.locator("#btn").hover()
+        yield* page.locator("#btn").click({ checks: { receivesPointer: false } })
+        assert.deepStrictEqual(h.strayArms, [])
+        assert.deepStrictEqual(h.strayDisarms, [])
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
+
+  it.effect("arms lightweight stray guards without installing engine.ts into unrelated frames", () =>
+    Effect.gen(function*() {
+      const targetFrame = Target.NavigableId.make("frame-target")
+      const targetDoc = Target.DocumentId.make("doc-target")
+      const siblingFrame = Target.NavigableId.make("frame-sibling")
+      const siblingDoc = Target.DocumentId.make("doc-sibling")
+      const h = yield* makeHarness({ contentFrame: () => Effect.succeedSome(targetFrame) })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* h.commitFrame(page.id, targetFrame, targetDoc, "https://example.com/target")
+        yield* h.commitFrame(page.id, siblingFrame, siblingDoc, "https://example.com/sibling")
+
+        yield* page.frame(page.locator("#target")).locator("#pay").click()
+
+        assert.notInclude(h.engineInstalls, siblingDoc)
+        assert.include(h.strayArms.map((entry) => entry.document), siblingDoc)
+        assert.include(h.strayDisarms.map((entry) => entry.document), siblingDoc)
+        assert.notInclude(h.strayArms.map((entry) => entry.document), targetDoc)
+        assert.strictEqual(h.strayArms.length, 2) // main doc + sibling doc
+        assert.strictEqual(h.strayDisarms.length, 2)
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
+
+  it.effect("never retries dblclick once the target guard already decided (accepted click 1)", () =>
+    Effect.gen(function*() {
+      const targetFrame = Target.NavigableId.make("frame-target")
+      const targetDoc = Target.DocumentId.make("doc-target")
+      const siblingFrame = Target.NavigableId.make("frame-sibling")
+      const siblingDoc = Target.DocumentId.make("doc-sibling")
+      const h = yield* makeHarness({
+        contentFrame: () => Effect.succeedSome(targetFrame),
+        onEngine: (document, request) =>
+          document === targetDoc && request.op === "disarm"
+            ? { _tag: "Guarded", blocked: null, decided: true }
+            : undefined,
+        onEvaluate: (document, _realm, call) =>
+          document === siblingDoc && call.functionDeclaration === Runtime.strayPointerGuardDisarm
+            ? Effect.succeed({
+              _tag: "Value" as const,
+              value: { type: "string" as const, value: "button#decoy (in another document)" }
+            })
+            : undefined
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* h.commitFrame(page.id, targetFrame, targetDoc, "https://example.com/target")
+        yield* h.commitFrame(page.id, siblingFrame, siblingDoc, "https://example.com/sibling")
+
+        yield* page.frame(page.locator("#target")).locator("#pay").dblclick()
+        assert.strictEqual(h.inputDispatches, 1)
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
+
+  it.effect("retries when target guard was undecided and a stray document reported a block", () =>
+    Effect.gen(function*() {
+      const targetFrame = Target.NavigableId.make("frame-target")
+      const targetDoc = Target.DocumentId.make("doc-target")
+      const siblingFrame = Target.NavigableId.make("frame-sibling")
+      const siblingDoc = Target.DocumentId.make("doc-sibling")
+      let attempt = 0
+      const h = yield* makeHarness({
+        contentFrame: () => Effect.succeedSome(targetFrame),
+        onEngine: (document, request) => {
+          if (document === targetDoc && request.op === "disarm") {
+            return { _tag: "Guarded", blocked: null, decided: attempt > 1 }
+          }
+          return undefined
+        },
+        onInput: () =>
+          Effect.sync(() => {
+            attempt++
+          }),
+        onEvaluate: (document, _realm, call) =>
+          document === siblingDoc && call.functionDeclaration === Runtime.strayPointerGuardDisarm
+            ? Effect.succeed({
+              _tag: "Value" as const,
+              value: attempt === 1
+                ? { type: "string" as const, value: "button#decoy (in another document)" }
+                : { type: "null" as const }
+            })
+            : undefined
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* h.commitFrame(page.id, targetFrame, targetDoc, "https://example.com/target")
+        yield* h.commitFrame(page.id, siblingFrame, siblingDoc, "https://example.com/sibling")
+
+        yield* page.frame(page.locator("#target")).locator("#pay").click()
+        assert.strictEqual(h.inputDispatches, 2)
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
+
+  it.effect("does not stall on held target disarm when a stray document blocked and sourceFrame starts navigating", () =>
+    Effect.gen(function*() {
+      const targetFrame = Target.NavigableId.make("frame-target")
+      const targetDoc1 = Target.DocumentId.make("doc-target-1")
+      const targetDoc2 = Target.DocumentId.make("doc-target-2")
+      const siblingFrame = Target.NavigableId.make("frame-sibling")
+      const siblingDoc = Target.DocumentId.make("doc-sibling")
+      const targetDisarmStarted = Deferred.makeUnsafe<void>()
+      const releaseTargetDisarm = Deferred.makeUnsafe<void>()
+      let attempt = 0
+      const h = yield* makeHarness({
+        guardVerdicts: "__strider_guard__",
+        contentFrame: () => Effect.succeedSome(targetFrame),
+        onInput: () =>
+          Effect.sync(() => {
+            attempt++
+          }),
+        onEvaluate: (document, _realm, call) => {
+          if (document === targetDoc1 && call.functionDeclaration === Engine.run) {
+            const raw = call.arguments[0]
+            const request = JSON.parse(
+              raw?._tag === "Value" && raw.value.type === "string" ? raw.value.value : "{}"
+            ) as Engine.Request
+            if (request.op === "disarm") {
+              // Chromium holds target disarm while targetFrame navigates; target never saw the click.
+              return Deferred.succeed(targetDisarmStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseTargetDisarm)),
+                Effect.as({
+                  _tag: "Value" as const,
+                  value: {
+                    type: "string" as const,
+                    value: JSON.stringify({ _tag: "Guarded", blocked: null, decided: false })
+                  }
+                })
+              )
+            }
+          }
+          if (document === siblingDoc && call.functionDeclaration === Runtime.strayPointerGuardDisarm) {
+            return Effect.succeed({
+              _tag: "Value" as const,
+              value: attempt === 1
+                ? { type: "string" as const, value: "button#decoy (in another document)" }
+                : { type: "null" as const }
+            })
+          }
+          return undefined
+        }
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* h.commitFrame(page.id, targetFrame, targetDoc1, "https://example.com/target")
+        yield* h.commitFrame(page.id, siblingFrame, siblingDoc, "https://example.com/sibling")
+
+        const clickFiber = yield* page.frame(page.locator("#target")).locator("#pay").click().pipe(
+          Deadline.within("5 seconds"),
+          Effect.forkScoped
+        )
+        yield* Deferred.await(targetDisarmStarted)
+        // Start navigation on sourceFrame while target disarm is held and stray already reported a block.
+        yield* h.emit({
+          _tag: "NavigationStarted",
+          navigation: "nav-target" as PageNavigation.Id,
+          navigable: targetFrame,
+          url: "https://example.com/target-2" as Url.Url,
+          initiatedAs: "crossDocument",
+          sameDocument: false
+        })
+        // Because disarmSent stopped waiting on targetDoc1's held disarm, clickFiber released page.input and is now
+        // waiting for targetFrame's navigation — so an unrelated main-frame click succeeds immediately.
+        yield* page.locator("#main").click().pipe(Deadline.within("1 second"))
+        // Commit the new document and end navigation; targetDoc1's held disarm is still blocked until we release it.
+        yield* h.emit({
+          _tag: "DocumentCommitted",
+          navigable: targetFrame,
+          document: targetDoc2,
+          url: "https://example.com/target-2" as Url.Url,
+          origin: "https://example.com",
+          name: Option.none(),
+          createdBy: { _tag: "Navigation", navigation: "nav-target" as PageNavigation.Id },
+          replaced: Option.some(targetDoc1),
+          evidence: "test"
+        })
+        yield* h.emit({
+          _tag: "NavigationEnded",
+          navigation: "nav-target" as PageNavigation.Id,
+          outcome: {
+            _tag: "Committed",
+            document: targetDoc2,
+            response: Option.none()
+          },
+          evidence: "test"
+        })
+        yield* Fiber.join(clickFiber)
+        // 1 diverted click on targetDoc1 + 1 main-frame click + 1 retried click on targetDoc2
+        assert.strictEqual(h.inputDispatches, 3)
+        yield* Deferred.succeed(releaseTargetDisarm, undefined)
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
+
+  it.effect("skips navigating sibling frames and does not stall if a sibling starts navigating while arming", () =>
+    Effect.gen(function*() {
+      const targetFrame = Target.NavigableId.make("frame-target")
+      const targetDoc = Target.DocumentId.make("doc-target")
+      const alreadyNavigating = Target.NavigableId.make("frame-nav-1")
+      const alreadyNavigatingDoc = Target.DocumentId.make("doc-nav-1")
+      const stallsWhileArming = Target.NavigableId.make("frame-nav-2")
+      const stallsWhileArmingDoc = Target.DocumentId.make("doc-nav-2")
+      const armStalled = Deferred.makeUnsafe<void>()
+      const releaseStalled = Deferred.makeUnsafe<void>()
+      const h = yield* makeHarness({
+        contentFrame: () => Effect.succeedSome(targetFrame),
+        onEvaluate: (document, _realm, call) => {
+          if (document === stallsWhileArmingDoc && call.functionDeclaration === Runtime.strayPointerGuardArm) {
+            return Deferred.succeed(armStalled, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseStalled)),
+              Effect.as({ _tag: "Value" as const, value: { type: "undefined" as const } })
+            )
+          }
+          if (document === stallsWhileArmingDoc && call.functionDeclaration === Runtime.strayPointerGuardDisarm) {
+            return Deferred.await(releaseStalled).pipe(
+              Effect.as({ _tag: "Value" as const, value: { type: "null" as const } })
+            )
+          }
+          return undefined
+        }
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* h.commitFrame(page.id, targetFrame, targetDoc, "https://example.com/target")
+        yield* h.commitFrame(page.id, alreadyNavigating, alreadyNavigatingDoc, "https://example.com/nav1")
+        yield* h.commitFrame(page.id, stallsWhileArming, stallsWhileArmingDoc, "https://example.com/nav2")
+
+        // First sibling is already navigating before click starts.
+        yield* h.emit({
+          _tag: "NavigationStarted",
+          navigation: "nav-sib-1" as PageNavigation.Id,
+          navigable: alreadyNavigating,
+          url: "https://example.com/slow1" as Url.Url,
+          initiatedAs: "crossDocument",
+          sameDocument: false
+        })
+
+        const clickFiber = yield* page.frame(page.locator("#target")).locator("#pay").click().pipe(
+          Deadline.within("5 seconds"),
+          Effect.forkScoped
+        )
+        // Second sibling begins navigating while its arm call is in flight.
+        yield* Deferred.await(armStalled)
+        yield* h.emit({
+          _tag: "NavigationStarted",
+          navigation: "nav-sib-2" as PageNavigation.Id,
+          navigable: stallsWhileArming,
+          url: "https://example.com/slow2" as Url.Url,
+          initiatedAs: "crossDocument",
+          sameDocument: false
+        })
+
+        yield* Fiber.join(clickFiber)
+        assert.notInclude(h.strayArms.map((entry) => entry.document), alreadyNavigatingDoc)
+        assert.notInclude(h.strayDisarms.map((entry) => entry.document), alreadyNavigatingDoc)
+        // Second sibling was recorded in armedOthers before arming, so detached disarm was queued for it.
+        assert.include(h.strayDisarms.map((entry) => entry.document), stallsWhileArmingDoc)
+        yield* Deferred.succeed(releaseStalled, undefined)
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
+
+  it.effect("tolerates sandboxed, crashed, throwing, and tampered sibling frames while preserving PromptBlocking", () =>
+    Effect.gen(function*() {
+      const targetFrame = Target.NavigableId.make("frame-target")
+      const targetDoc = Target.DocumentId.make("doc-target")
+      const sandboxedFrame = Target.NavigableId.make("frame-sandbox")
+      const sandboxedDoc = Target.DocumentId.make("doc-sandbox")
+      const crashedFrame = Target.NavigableId.make("frame-crashed")
+      const crashedDoc = Target.DocumentId.make("doc-crashed")
+      const throwingFrame = Target.NavigableId.make("frame-throwing")
+      const throwingDoc = Target.DocumentId.make("doc-throwing")
+      const tamperedFrame = Target.NavigableId.make("frame-tampered")
+      const tamperedDoc = Target.DocumentId.make("doc-tampered")
+      const h = yield* makeHarness({
+        contentFrame: () => Effect.succeedSome(targetFrame),
+        onRealm: (document) => {
+          if (document === sandboxedDoc) {
+            return Effect.fail(
+              new Adapter.AdapterError({
+                reason: {
+                  _tag: "Protocol",
+                  error: new Protocol.ProtocolError({
+                    reason: new Protocol.Rejected({
+                      method: "Page.createIsolatedWorld",
+                      reason: "Unrecognized",
+                      code: -32000,
+                      description: "Sandboxed iframe without allow-scripts"
+                    })
+                  })
+                }
+              })
+            )
+          }
+          if (document === crashedDoc) {
+            return Effect.fail(
+              new Adapter.AdapterError({
+                reason: {
+                  _tag: "Gone",
+                  target: { _tag: "Frame", id: crashedFrame },
+                  reason: new Target.PageCrashed({})
+                }
+              })
+            )
+          }
+          return undefined
+        },
+        onEvaluate: (document, _realm, call) => {
+          if (
+            document === throwingDoc &&
+            (call.functionDeclaration === Runtime.strayPointerGuardArm ||
+              call.functionDeclaration === Runtime.strayPointerGuardDisarm)
+          ) {
+            return Effect.succeed({
+              _tag: "Exception" as const,
+              text: "TypeError: frozen global",
+              exception: { type: "string" as const, value: "TypeError: frozen global" },
+              stack: Option.none()
+            })
+          }
+          if (document === tamperedDoc && call.functionDeclaration === Runtime.strayPointerGuardDisarm) {
+            // Invalid forged text must be rejected defensively by validateStrayBlocked.
+            return Effect.succeed({
+              _tag: "Value" as const,
+              value: { type: "string" as const, value: "forged secret payload" }
+            })
+          }
+          return undefined
+        }
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* h.commitFrame(page.id, targetFrame, targetDoc, "https://example.com/target")
+        yield* h.commitFrame(page.id, sandboxedFrame, sandboxedDoc, "https://example.com/sandbox")
+        yield* h.commitFrame(page.id, crashedFrame, crashedDoc, "https://example.com/crashed")
+        yield* h.commitFrame(page.id, throwingFrame, throwingDoc, "https://example.com/throwing")
+        yield* h.commitFrame(page.id, tamperedFrame, tamperedDoc, "https://example.com/tampered")
+
+        yield* page.frame(page.locator("#target")).locator("#pay").click()
+        assert.strictEqual(h.inputDispatches, 1)
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+
+      // PromptBlocking during stray arming is still surfaced promptly.
+      const blockedArm = Deferred.makeUnsafe<void>()
+      const hPrompt = yield* makeHarness({
+        contentFrame: () => Effect.succeedSome(targetFrame),
+        onEvaluate: (document, _realm, call) =>
+          document === sandboxedDoc && call.functionDeclaration === Runtime.strayPointerGuardArm
+            ? Deferred.succeed(blockedArm, undefined).pipe(Effect.andThen(Effect.never))
+            : undefined
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage({ dialogs: "leaveOpen" })
+        yield* hPrompt.commitFrame(page.id, targetFrame, targetDoc, "https://example.com/target")
+        yield* hPrompt.commitFrame(page.id, sandboxedFrame, sandboxedDoc, "https://example.com/sandbox")
+        const clicking = yield* page.frame(page.locator("#target")).locator("#pay").click().pipe(
+          Deadline.within("5 seconds"),
+          Effect.flip,
+          Effect.forkScoped
+        )
+        yield* Deferred.await(blockedArm)
+        yield* hPrompt.emit({
+          _tag: "ObligationOpened",
+          obligation: "prompt-1" as Adapter.ObligationId,
+          subject: {
+            _tag: "Prompt",
+            page: page.id,
+            prompt: "prompt-1" as Dialog.PromptId,
+            kind: "alert",
+            message: "Hold on",
+            defaultValue: ""
+          }
+        })
+        yield* TestClock.adjust("10 millis")
+        const error = yield* Fiber.join(clicking)
+        assert.isTrue(Locator.isLocatorError(error))
+        if (Locator.isLocatorError(error)) {
+          assert.strictEqual(error.reason._tag, "PromptBlocking")
+        }
+      })).pipe(Effect.provide(hPrompt.layer), Effect.provideService(BrowserClock.CurrentClock, hPrompt.clock))
+    }))
+
+  it("handles out-of-order disarm before arm, bounds disarmed ids, and triggers only on trusted gesture starts", () => {
+    const key = Symbol.for("@usestrider/browser/strayPointerGuard")
+    const listeners = new Map<string, Set<(event: any) => void>>()
+    const fakeWindow = {
+      addEventListener: (type: string, fn: (event: any) => void, capture: boolean) => {
+        assert.isTrue(capture)
+        let set = listeners.get(type)
+        if (!set) {
+          set = new Set()
+          listeners.set(type, set)
+        }
+        set.add(fn)
+      },
+      removeEventListener: (type: string, fn: (event: any) => void, capture: boolean) => {
+        assert.isTrue(capture)
+        listeners.get(type)?.delete(fn)
+      }
+    }
+    class FakeElement {
+      readonly localName: string
+      readonly id: string
+      readonly classList: { readonly length: number; readonly item: (i: number) => string | null }
+      constructor(localName: string, id: string, classes: ReadonlyArray<string>) {
+        this.localName = localName
+        this.id = id
+        this.classList = { length: classes.length, item: (i: number) => classes[i] ?? null }
+      }
+      getAttribute(name: string) {
+        return name === "id" ? this.id : null
+      }
+    }
+    const fakeGlobal: Record<PropertyKey, any> = {}
+    const arm = new Function("globalThis", "window", "Element", `return (${Runtime.strayPointerGuardArm})`)(
+      fakeGlobal,
+      fakeWindow,
+      FakeElement
+    ) as (id: string) => void
+    const disarm = new Function("globalThis", "window", "Element", `return (${Runtime.strayPointerGuardDisarm})`)(
+      fakeGlobal,
+      fakeWindow,
+      FakeElement
+    ) as (id: string) => string | null
+    const countListeners = () => Array.from(listeners.values()).reduce((sum, set) => sum + set.size, 0)
+    const dispatch = (type: string, isTrusted: boolean, target: unknown) => {
+      let prevented = false
+      let stopped = false
+      const event = {
+        type,
+        isTrusted,
+        target,
+        composedPath: () => [target],
+        preventDefault: () => {
+          prevented = true
+        },
+        stopImmediatePropagation: () => {
+          stopped = true
+        }
+      }
+      for (const fn of listeners.get(type) ?? []) fn(event)
+      return { prevented, stopped }
+    }
+
+    // 1. Out-of-order disarm before arm turns late arm into a no-op with zero leaked listeners.
+    assert.isNull(disarm("out-of-order"))
+    arm("out-of-order")
+    assert.strictEqual(countListeners(), 0)
+    assert.strictEqual(fakeGlobal[key].active.size, 0)
+
+    // 2. Disarmed tombstone set stays bounded at 64 entries.
+    for (let i = 0; i < 80; i++) assert.isNull(disarm(`late-${i}`))
+    assert.strictEqual(fakeGlobal[key].disarmed.size, 64)
+    assert.isFalse(fakeGlobal[key].disarmed.has("late-0"))
+    assert.isTrue(fakeGlobal[key].disarmed.has("late-79"))
+
+    // 3. Cross-frame dragTo drop (pointerup / mouseup) and untrusted events are NOT blocked.
+    arm("drop-ok")
+    assert.strictEqual(countListeners(), 10)
+    const btn = new FakeElement("button", "drop", ["zone", "active", "ignored-third"])
+    assert.deepStrictEqual(dispatch("pointerup", true, btn), { prevented: false, stopped: false })
+    assert.deepStrictEqual(dispatch("mouseup", true, btn), { prevented: false, stopped: false })
+    assert.deepStrictEqual(dispatch("pointerdown", false, btn), { prevented: false, stopped: false })
+    assert.isNull(disarm("drop-ok"))
+    assert.strictEqual(countListeners(), 0)
+
+    // 4. Trusted gesture-start (pointerdown) triggers blocked with safe description and stops rest of gesture.
+    arm("intercept")
+    assert.deepStrictEqual(dispatch("pointerdown", true, btn), { prevented: true, stopped: true })
+    assert.deepStrictEqual(dispatch("mousedown", true, btn), { prevented: true, stopped: true })
+    assert.deepStrictEqual(dispatch("mouseup", true, btn), { prevented: true, stopped: true })
+    assert.deepStrictEqual(dispatch("click", true, btn), { prevented: true, stopped: true })
+    assert.strictEqual(disarm("intercept"), "button#drop.zone.active (in another document)")
+    assert.strictEqual(countListeners(), 0)
+
+    // 5. Non-Element target falls back to "another document".
+    arm("non-element")
+    assert.deepStrictEqual(dispatch("touchstart", true, {}), { prevented: true, stopped: true })
+    assert.strictEqual(disarm("non-element"), "another document")
+    assert.strictEqual(countListeners(), 0)
+  })
+})
