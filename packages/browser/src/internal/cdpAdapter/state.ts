@@ -197,9 +197,20 @@ export interface TargetEntry {
   viewport?: { readonly width: number; readonly height: number } | null | undefined
   /** For a page: the browser window that holds it, once read. */
   windowId?: number | undefined
+  /**
+   * For a popup: the size its opener's `window.open` asked for, as its window confirmed it at its gate, which its
+   * context's viewport doesn't change.
+   */
+  windowSize?: WindowSize | undefined
   overrideLock?: Semaphore.Semaphore | undefined
   viewportLock?: Semaphore.Semaphore | undefined
   scriptLock?: Semaphore.Semaphore | undefined
+}
+
+/** A width and height `window.open` asked for. */
+export interface WindowSize {
+  readonly width: number
+  readonly height: number
 }
 
 /** A session pointer input goes on, and the origin of its viewport in the page's coordinates. */
@@ -240,6 +251,13 @@ export interface PageEntry {
    * layout metrics, and once sent, held until the capture settles or the page's main document is replaced.
    */
   captureLock?: Semaphore.Semaphore | undefined
+  /**
+   * The width and height each `window.open` called from the page or any of its frames asked for with both given,
+   * oldest first. `Page.windowOpen` arrives on the page's session or on an out-of-process iframe's session, names no
+   * popup, and arrives for a call the browser blocks too, so the owning `PageEntry` holds the queue for the page and
+   * all of its frames, and a popup takes the oldest its window's size confirms, dropping those before it.
+   */
+  windowOpens?: Array<WindowSize> | undefined
 }
 
 export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
@@ -762,6 +780,11 @@ export interface State extends Kit.Ending {
   readonly connectWorkers: Array<ProtocolClient.Session>
   /** Whether a launch gave the whole browser a proxy, which a context created without one must not take. */
   launchProxy: boolean
+  /**
+   * The measured popup window frame height for the connected headless Chromium build, or undefined when the build is
+   * headed or its platform is unmeasured.
+   */
+  popupWindowFrame: number | undefined
 }
 
 /** A connection's empty state, with the release that retiring a request needs (`responses.ts`). */
@@ -848,7 +871,8 @@ export const make = (options: {
     redundantBinding: `__strider:service-worker-redundant:${crypto.randomUUID()}`,
     attachedAtConnect: true,
     connectWorkers: [],
-    launchProxy: false
+    launchProxy: false,
+    popupWindowFrame: undefined
   }
   return state
 }

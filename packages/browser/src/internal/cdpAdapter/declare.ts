@@ -138,36 +138,45 @@ const dimensions = Effect.fnUntraced(function*(state: State, target: TargetEntry
   return { width: value[0], height: value[1] }
 })
 
+/**
+ * The size a viewport override gives a page: the override's, or for a popup whose window confirmed the size its
+ * opener asked for, that size, which its context's viewport doesn't change. A viewport declared on the popup itself
+ * sizes it.
+ */
+const overrideSize = (state: State, target: TargetEntry, override: Adapter.Override & { readonly _tag: "Viewport" }) =>
+  target.windowSize !== undefined && target.page !== undefined &&
+    override === state.registry.overrides({ context: target.page.context.id }).get("Viewport")
+    ? target.windowSize
+    : { width: override.width, height: override.height }
+
 // The screen takes the viewport's size, and a mobile viewport's orientation follows its shape: without them, Chromium
 // keeps the real window's screen, so `screen`, `screen.orientation` and `window.orientation` ignore the viewport and
 // no `orientationchange` fires when it turns. Clearing the override restores the screen with the rest.
-const deviceMetrics = (override: Extract<Adapter.Override, { readonly _tag: "Viewport" }>) => ({
-  width: override.width,
-  height: override.height,
+const deviceMetrics = (
+  override: Extract<Adapter.Override, { readonly _tag: "Viewport" }>,
+  size: { readonly width: number; readonly height: number } = override
+) => ({
+  width: size.width,
+  height: size.height,
   deviceScaleFactor: override.deviceScaleFactor,
   mobile: override.mobile,
-  screenWidth: override.width,
-  screenHeight: override.height,
+  screenWidth: size.width,
+  screenHeight: size.height,
   ...(override.mobile
     ? {
-      screenOrientation: override.width > override.height
+      screenOrientation: size.width > size.height
         ? { type: "landscapePrimary" as const, angle: 90 }
         : { type: "portraitPrimary" as const, angle: 0 }
     }
     : {})
 })
 
-const viewport = (
+const applyViewport = (
   state: State,
   target: TargetEntry,
   effective: ReadonlyMap<Adapter.Override["_tag"], Adapter.Override>
-) => {
-  // Chromium refuses the device-metrics commands on any target that isn't top-level: an out-of-process iframe takes
-  // its size from its frame in the parent page.
-  // Measuring needs a running renderer too, and an iframe waiting for the debugger has none until its setup ends.
-  if (target.kind !== "page") return Effect.void
-  const lock = target.viewportLock ??= Semaphore.makeUnsafe(1)
-  return lock.withPermits(1)(Effect.suspend(() => {
+) =>
+  Effect.suspend(() => {
     const override = (target.page === undefined ? effective : state.registry.overrides(placement(target.page))).get(
       "Viewport"
     )
@@ -178,7 +187,9 @@ const viewport = (
             Effect.match({ onFailure: () => null, onSuccess: (value) => value })
           )
         }
-        yield* Emulation.setDeviceMetricsOverride(deviceMetrics(override)).pipe(Protocol.on(target.session))
+        yield* Emulation.setDeviceMetricsOverride(
+          deviceMetrics(override, overrideSize(state, target, override))
+        ).pipe(Protocol.on(target.session))
       })
     }
     return Effect.gen(function*() {
@@ -210,7 +221,19 @@ const viewport = (
       )
       target.viewport = undefined
     }).pipe(Effect.scoped)
-  }))
+  })
+
+const viewport = (
+  state: State,
+  target: TargetEntry,
+  effective: ReadonlyMap<Adapter.Override["_tag"], Adapter.Override>
+) => {
+  // Chromium refuses the device-metrics commands on any target that isn't top-level: an out-of-process iframe takes
+  // its size from its frame in the parent page.
+  // Measuring needs a running renderer too, and an iframe waiting for the debugger has none until its setup ends.
+  if (target.kind !== "page") return Effect.void
+  const lock = target.viewportLock ??= Semaphore.makeUnsafe(1)
+  return lock.withPermits(1)(applyViewport(state, target, effective))
 }
 
 /** A time zone as written, which the declaration checked, in the form Chromium takes. */
@@ -901,6 +924,49 @@ const popupBaseline = Effect.fnUntraced(function*(
 })
 
 /**
+ * How much taller than its page headless Chromium makes a popup's window, chosen from `Browser.getVersion`'s user
+ * agent, or undefined when the browser is headed or its platform is unmeasured. Measured by
+ * `Browser.getWindowForTarget` at a popup's gate on Chromium 155: 34 px on Linux (popup location bar) and 62 px on
+ * macOS (28 px window titlebar plus 34 px popup location bar), and as wide as asked, for sizes within the screen.
+ */
+export const popupWindowFrameFor = (userAgent: string): number | undefined => {
+  if (!userAgent.includes("HeadlessChrome")) return undefined
+  if (userAgent.includes("Macintosh")) return 62
+  if (userAgent.includes("Linux") && !userAgent.includes("Android")) return 34
+  return undefined
+}
+
+/**
+ * The size a popup's opener asked `window.open` for, confirmed by the popup's window: in a window other than its
+ * opener's, the oldest of the opener's requests whose width is the window's and whose height is the window's less
+ * `state.popupWindowFrame`. Requests before it opened no popup, as a call the browser blocked, or one this popup's
+ * window doesn't fit, and are dropped. A browser without a measured popup frame (headed or an unmeasured platform), a
+ * tab in its opener's window, a popup whose window fits none, as one the browser clamped to the screen, or one whose
+ * own or live opener's window can't be read, has none.
+ */
+const confirmedSize = Effect.fnUntraced(function*(state: State, target: TargetEntry, page: PageEntry) {
+  const frame = state.popupWindowFrame
+  if (frame === undefined) return undefined
+  const opener = page.openerId === undefined ? undefined : state.targetsById.get(page.openerId)
+  const queue = opener?.page?.windowOpens
+  if (opener === undefined || queue === undefined || queue.length === 0) return undefined
+  const window = yield* BrowserCdp.getWindowForTarget({ targetId: target.targetId as Target.TargetID }).pipe(
+    Protocol.on(state.root()),
+    Effect.option
+  )
+  if (Option.isNone(window)) return undefined
+  target.windowId = window.value.windowId
+  const theirs = opener.windowId === undefined && opener.ended
+    ? Option.none()
+    : yield* windowOf(state, opener).pipe(Effect.option)
+  if (Option.isSome(theirs) ? theirs.value === window.value.windowId : !opener.ended) return undefined
+  const { width, height } = window.value.bounds
+  const index = queue.findIndex((asked) => asked.width === width && asked.height + frame === height)
+  if (index === -1) return undefined
+  return queue.splice(0, index + 1)[index]
+})
+
+/**
  * What a dedicated worker starts with, from its page's declarations: its cache setting, by the rule a page's
  * follows, and its user agent and languages, which set its `navigator.languages` and the headers of its requests.
  * Chromium takes its locale, time zone and `navigator.userAgent` from its page, but not its languages. Each is one
@@ -1014,10 +1080,15 @@ export const configureTarget = Effect.fnUntraced(
         ),
         // Viewport has its own permit and fresh registry read. Its renderer wait must not
         // hold up locale or other overrides, including when this target is still configuring.
-        Effect.suspend(() => {
-          const overrides = state.registry.overrides(placement(page))
-          return overrides.has("Viewport") ? viewport(state, target, overrides) : Effect.void
-        })
+        target.kind !== "page"
+          ? Effect.void
+          : (target.viewportLock ??= Semaphore.makeUnsafe(1)).withPermits(1)(
+            Effect.gen(function*() {
+              target.windowSize = yield* confirmedSize(state, target, page)
+              const overrides = state.registry.overrides(placement(page))
+              if (overrides.has("Viewport")) yield* applyViewport(state, target, overrides)
+            })
+          )
       ], { concurrency: "unbounded", discard: true })
     } else {
       yield* Effect.all([
@@ -1034,10 +1105,13 @@ export const configureTarget = Effect.fnUntraced(
         }),
         Effect.gen(function*() {
           yield* (target.viewportLock ??= Semaphore.makeUnsafe(1)).takeScoped(1)
+          // Kept whether or not the context has a viewport now, so one it declares later keeps this size too
+          target.windowSize = yield* confirmedSize(state, target, page)
           const override = state.registry.overrides(placement(page)).get("Viewport")
           if (override?._tag !== "Viewport") {
             return
           }
+          const size = overrideSize(state, target, override)
           const baseline = yield* popupBaseline(state, target, page)
           if (baseline !== undefined) {
             target.viewport = baseline
@@ -1061,13 +1135,13 @@ export const configureTarget = Effect.fnUntraced(
                 const valid = Array.isArray(value) && value.length === 4 &&
                   value.every((n) => typeof n === "number" && Number.isFinite(n) && n > 0)
                 const late = valid &&
-                  ((value[0] === override.width && value[1] === override.height) ||
-                    (value[2] === override.width && value[3] === override.height))
+                  ((value[0] === size.width && value[1] === size.height) ||
+                    (value[2] === size.width && value[3] === size.height))
                 target.viewport = valid && !late ? { width: value[0], height: value[1] } : null
               }
             )
           }
-          yield* setup.send(Emulation.setDeviceMetricsOverride(deviceMetrics(override)))
+          yield* setup.send(Emulation.setDeviceMetricsOverride(deviceMetrics(override, size)))
         })
       ], { concurrency: "unbounded", discard: true })
     }

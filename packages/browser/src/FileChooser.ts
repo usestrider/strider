@@ -96,6 +96,30 @@ export type FileChooser = typeof FileChooser.Type
  * `select` and `cancel` are Effects: return one directly from a handler, or use `return yield*` after other
  * work in a generator. Its result is the decision the handler machinery sends to the browser.
  *
+ * `select` checks the files before it decides. On a launched browser that takes files only (Firefox, stock WebKit),
+ * a local folder fails with `FileChooserError`, reason `Unsupported`. Against the input that opened the chooser,
+ * where the browser names it, a local folder for an input without `webkitdirectory`, or a local file, bytes, or more
+ * than one selection for one with it, fails with reason `InvalidInput`; a `remote` path's kind is left to the
+ * browser. A failed read of that input fails `select` too, with the read's reason, `Target.TargetGone`, or
+ * `Deadline.Timeout`. A handler that fails leaves the chooser canceled, so the input's selection isn't changed and
+ * no `input` or `change` event fires.
+ *
+ * **Example** (Choosing files by how many the chooser takes)
+ *
+ * ```ts import.meta.vitest
+ * import { FileChooser, FileInput, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const attachReceipts = Effect.fn("attachReceipts")(function*(page: Page.Page) {
+ *   const march = FileInput.local("./march.pdf")
+ *   yield* FileChooser.handle(page, (chooser) =>
+ *     chooser._tag === "Multiple"
+ *       ? chooser.select([march, FileInput.local("./april.pdf")])
+ *       : chooser.select(march))
+ *   yield* page.getByRole("button", { name: "Attach receipts" }).click()
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -103,12 +127,14 @@ export type FileChooser = typeof FileChooser.Type
 export type Pending =
   | {
     readonly _tag: "Single"
-    select(file: FileInput.FileInput): Effect.Effect<Decision>
+    select(file: FileInput.FileInput): Effect.Effect<Decision, FileChooserError | Target.TargetGone | Deadline.Timeout>
     readonly cancel: Effect.Effect<Decision>
   }
   | {
     readonly _tag: "Multiple"
-    select(files: ReadonlyArray<FileInput.FileInput>): Effect.Effect<Decision>
+    select(
+      files: ReadonlyArray<FileInput.FileInput>
+    ): Effect.Effect<Decision, FileChooserError | Target.TargetGone | Deadline.Timeout>
     readonly cancel: Effect.Effect<Decision>
   }
 
@@ -292,7 +318,13 @@ export const handle = <E, R>(
  * **Gotchas**
  *
  * A `Single` chooser given several files fails the handler with `InvalidInput`, so the chooser is canceled
- * rather than given the first file. Given none, it clears the input, as a `Multiple` chooser does.
+ * rather than given the first file; given none, it clears the input, as a `Multiple` chooser does. A selection
+ * of the wrong kind for the input that opened the chooser fails the handler too: a local folder for an input
+ * without `webkitdirectory`, or a local file, bytes, or more than one selection for one with it, with
+ * `InvalidInput`; and a local folder on a launched browser that takes files only, with `Unsupported`. A `remote`
+ * path's kind, and every kind where the browser didn't say which input opened the chooser, are left to the browser.
+ * A failed read of the input fails the handler too. A canceled chooser leaves the input's selection unchanged, with
+ * no `input` or `change` event.
  *
  * Launched local files use native paths, with `Path` needed only for relative paths, and may combine with
  * remote paths. Attached local files transfer through captured `FileSystem` and `Path` services and may combine
@@ -344,7 +376,8 @@ export const handle = <E, R>(
 export const choose = (
   files: FileInput.FileInput | ReadonlyArray<FileInput.FileInput>
 ) =>
-(chooser: Pending): Effect.Effect<Decision, FileChooserError> => FileChooserImpl.choose(files)(chooser)
+(chooser: Pending): Effect.Effect<Decision, FileChooserError | Target.TargetGone | Deadline.Timeout> =>
+  FileChooserImpl.choose(files)(chooser)
 
 /**
  * Schema for the reasons choosing files can fail.
@@ -353,7 +386,13 @@ export const choose = (
  * @category schemas
  * @since 0.1.0
  */
-export const FileChooserErrorReason = Schema.Union([Reason.InvalidInput])
+export const FileChooserErrorReason = Schema.Union([
+  Reason.InvalidInput,
+  Reason.Unsupported,
+  Reason.EvaluationThrown,
+  Reason.BackendFailure,
+  Reason.PromptBlocking
+])
 
 /**
  * The reasons choosing files can fail.
@@ -367,7 +406,27 @@ export type FileChooserErrorReason = typeof FileChooserErrorReason.Type
 const FileChooserErrorTypeId = "~@usestrider/browser/FileChooser/FileChooserError"
 
 /**
- * Error for files that don't fit the chooser.
+ * Error when a selection doesn't fit the chooser or the input that opened it can't be read.
+ *
+ * **Example** (Canceling when a selection doesn't fit the chooser)
+ *
+ * ```ts import.meta.vitest
+ * import { FileChooser, FileInput, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const attachFiles = Effect.fn("attachFiles")(
+ *   function*(page: Page.Page, files: ReadonlyArray<FileInput.FileInput>) {
+ *     yield* FileChooser.handle(
+ *       page,
+ *       (chooser) =>
+ *         FileChooser.choose(files)(chooser).pipe(
+ *           Effect.catchReason("FileChooserError", "InvalidInput", () => chooser.cancel)
+ *         )
+ *     )
+ *     yield* page.getByRole("button", { name: "Attach" }).click()
+ *   }
+ * )
+ * ```
  *
  * @stability unstable
  * @category errors
