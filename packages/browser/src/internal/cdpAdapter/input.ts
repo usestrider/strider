@@ -233,13 +233,16 @@ const releaseObject = (state: State, target: TargetEntry, objectId: Runtime.Remo
  * Watches a document for the trusted `dragstart` a held move fires, and its source, the event's first target before
  * an open shadow tree retargets it. `window` alone sees only the host of a closed shadow tree, so `watch(node, pressId)`
  * also attaches the same capture listeners to every closed `ShadowRoot` enclosing the press point (behind any capture
- * listener the page added there first). A bubble-phase `dragstart` listener on `window` records whether the current
- * event completed propagation without being stopped: if a pre-existing closed-root capture listener calls
- * `stopImmediatePropagation()`, `w.bubbled` stays `false` so `dragStarted` does not treat a watched host as proof of a
- * live drag. On a new document generation (such as `document.open()`), closed-root tracking resets and all three
- * `window` listeners are installed again. Chromium abandons a drag whose `dragstart` removes or hides its source, or
- * replaces its document, and fires `dragend` on the source, which a source out of the document gets itself. A document
- * that is gone, or ends meanwhile, starts no drag, so it is left out.
+ * listener the page added there first) and a bubble-phase `dragstart` listener on each watched host (`r.host`, behind
+ * any pre-existing listener on the host). That host bubble listener sets `w.bubbled` only when `w.source` is still
+ * `e.currentTarget`, confirming the host before any `document`/ancestor bubble listener — or the host's own
+ * `stopPropagation()` — can stop propagation, while staying `false` if capture on the host or a pre-existing capture
+ * listener on the closed root stops `dragstart` before reaching the host's bubble listener, or if a pre-existing
+ * listener on the host calls `stopImmediatePropagation()`. On a new document generation (such as `document.open()`),
+ * closed-root tracking resets and the `window` capture listeners are installed again so reused roots and hosts are
+ * re-registered on the next press. Chromium abandons a drag whose `dragstart` removes or hides its source, or replaces
+ * its document, and fires `dragend` on the source, which a source out of the document gets itself. A document that is
+ * gone, or ends meanwhile, starts no drag, so it is left out.
  */
 const watchDragStart = Effect.fnUntraced(function*(state: State, document: DocumentEntry, target: TargetEntry) {
   if (target.ended || rendererGone(target)) return
@@ -261,17 +264,17 @@ const watchDragStart = Effect.fnUntraced(function*(state: State, document: Docum
           "if(w.source!==undefined&&w.source!==s)w.source.removeEventListener('dragend',w.end,true);" +
           "if(w.event!==e){w.ended=false;w.bubbled=false}w.event=e;w.source=s;" +
           "s.addEventListener('dragend',w.end,{capture:true,once:true})};" +
-          "w.bubble=(e)=>{if(e.isTrusted&&w.event===e)w.bubbled=true};" +
+          "w.bubble=(e)=>{if(e.isTrusted&&w.event===e&&w.source===e.currentTarget)w.bubbled=true};" +
           "w.watch=(node,pressId)=>{w.hit=new WeakRef(node);w.hitPress=pressId;" +
           "for(let r=node.getRootNode();r&&r!==document&&r.host!==undefined;r=r.host.getRootNode()){" +
           "if(r.mode==='closed'){if(!w.roots.has(r)){w.roots.add(r);" +
-          "r.addEventListener('dragstart',w.listen,true);r.addEventListener('dragend',w.end,true)}" +
+          "r.addEventListener('dragstart',w.listen,true);r.addEventListener('dragend',w.end,true);" +
+          "r.host.addEventListener('dragstart',w.bubble,false)}" +
           "w.hosts.add(r.host)}}}}" +
           "w.event=undefined;w.ended=false;w.bubbled=false;w.roots=new WeakSet();w.hosts=new WeakSet();" +
           "w.hit=undefined;w.hitPress=0;" +
           "if(w.source!==undefined){w.source.removeEventListener('dragend',w.end,true);w.source=undefined}" +
-          "addEventListener('dragstart',w.listen,true);addEventListener('dragstart',w.bubble,false);" +
-          "addEventListener('dragend',w.end,true)}"
+          "addEventListener('dragstart',w.listen,true);addEventListener('dragend',w.end,true)}"
       )
     )
     watching.set(realm, generation)
@@ -396,11 +399,14 @@ const dropOrphanedDrag = (state: State, page: PageEntry, source: TargetEntry) =>
  * Whether a watched document fired a `dragstart` since it was last asked whose drag is owed an interception:
  * its listeners didn't cancel it, no `dragend` reached its source, and the source is still connected. When the source
  * contains the pressed hit node for `pressId` (covering direct hits, same-tree descendants, and light-DOM children
- * slotted into a draggable host) or the source's closed shadow root was watched and this `dragstart` bubbled back to
- * `window` unstopped (`w.hosts.has(s) && w.bubbled`), `Runtime.evaluate` returns `true` and the move waits for
- * `Input.dragIntercepted` directly. Otherwise, `DOM.describeNode` checks whether the source hosts an unwatched or
- * propagation-stopped closed shadow root (`ClosedShadow` fallback); a target whose renderer crashed or ended while
- * identifying the source is reported so an orphaned announcement can be dropped.
+ * slotted into a draggable host) or the source's closed shadow root was watched and this `dragstart` reached the
+ * host's bubble-phase listener without being refined (`w.hosts.has(s) && w.bubbled`), `Runtime.evaluate` returns `true`
+ * and the move waits for `Input.dragIntercepted` directly — including when the host's own `stopPropagation()` or a
+ * bubbling ancestor such as `document` stops propagation after it. Otherwise, `DOM.describeNode` checks whether the
+ * source hosts a closed shadow root, falling back to `ClosedShadow` when the root was unwatched, when capture on the
+ * host or a pre-existing capture listener on the closed root stopped `dragstart` before reaching the host's bubble
+ * listener, or when a pre-existing listener on the host itself called `stopImmediatePropagation()`; a target whose
+ * renderer crashed or ended while identifying the source is reported so an orphaned announcement can be dropped.
  */
 const dragStarted = Effect.fnUntraced(function*(
   state: State,
