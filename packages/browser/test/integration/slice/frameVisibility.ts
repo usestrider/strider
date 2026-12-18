@@ -66,6 +66,29 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
       assert.strictEqual(yield* frame.locator("#count").readText, "0")
     }).pipe(Effect.scoped))
 
+  it.effect("reports NotVisible when clicking inside an empty iframe", () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      yield* page.goto(
+        fixtureUrl(
+          origin,
+          `<iframe style="width:0;height:0;border:0" src="${fixtureUrl(origin, counter("Empty"))}"></iframe>`
+        ),
+        { waitUntil: "load" }
+      )
+      const frame = page.frame(page.locator("iframe"))
+      const button = frame.locator("button")
+      assert.isFalse(yield* button.isVisible)
+      const error = yield* button.click().pipe(Deadline.within("1 second"), Effect.flip)
+      assert(Deadline.isTimeout(error), String(error))
+      assert(
+        error.history.some((entry) => (entry.value as { _tag: string })._tag === "NotVisible"),
+        JSON.stringify(error.history)
+      )
+      assert.strictEqual(yield* frame.locator("#count").readText, "0")
+    }).pipe(Effect.scoped))
+
   it.effect("excludes a visible-filtered inner iframe when its outer iframe is hidden", () =>
     Effect.gen(function*() {
       const { origin } = yield* site
