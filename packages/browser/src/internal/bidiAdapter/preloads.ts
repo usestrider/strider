@@ -20,7 +20,7 @@
  *
  * When Firefox opens a tab with its own new-tab command, the tab takes the preload as it is: the same context, with no
  * event at all. So a hidden preload is adopted once a later tree lists it: the one that settles the window's next
- * preload, which Firefox makes at once, or one a navigation of it away from `about:newtab` asks for, as a preload never
+ * preload, which Firefox makes at once, or one a navigation of it away from `about:blank` and `about:newtab` asks for, as a preload never
  * makes one. It is built from a snapshot of its own: a sequenced tree rooted at it (propagating parent ids down nested
  * children, which Firefox omits), added as adopted documents, and a sequenced `script.getRealms` for each of its frames
  * — or, only on `Protocol.Unsupported` (as for privileged `about:newtab` scope), the window realms alive at the rooted
@@ -34,8 +34,9 @@
  * missing, as `getRealms` by context reports window realms. A rebuild from the tree takes any held context's live
  * window realms as `Unsupported` fallback, adds it from that tree, and queries `script.getRealms` concurrently for each
  * added context (`realmsOf`), tracking pending realm queries so `HostBridge.prepare` waits for covered queries and
- * any realm destroyed while the lookup is pending isn't revived. A tab that took a preload when Firefox made no next one, and that
- * hasn't navigated, is a page only at the next rebuild.
+ * any realm destroyed while the lookup is pending isn't revived. A tab that took a preload when Firefox made no next
+ * one, and that hasn't navigated away from `about:blank` and `about:newtab`, is a page only at a later tab-list check
+ * or the next rebuild.
  *
  * The events don't always come in order. A preload's `navigationStarted` and `navigationCommitted` can come before
  * its `contextCreated`, with a null user context; a preload made before the session subscribed, as the first
@@ -416,7 +417,7 @@ export const claim = (
     return true
   }
   if (held.phase !== "hidden") held.events.push(event)
-  // A navigation away from its own page, which a preload never makes: a tab may hold it now
+  // A navigation away from about:blank and about:newtab, which a preload never makes: a tab may hold it now
   const url = field(params, "url")
   if (
     held.phase === "hidden" && method === "browsingContext.navigationStarted" && typeof url === "string" &&
