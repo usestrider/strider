@@ -646,6 +646,7 @@ describe("Chromium adapter, CDP only", () => {
             const longInheritedMessage = `${"a".repeat(60)}\n    at fake\nlast`
             const stackLocation = `https://example.test/${"scripts/".repeat(10)}app.js:1:2`
             const wrappedMessage = `wrapped:\n    at ${stackLocation}`
+            const longWrappedMessage = `${"a".repeat(60)}\n    at ${stackLocation}`
             const cases: ReadonlyArray<readonly [string, string, string, boolean]> = [
               [
                 `class E extends Error {}; E.prototype.message = ${
@@ -653,6 +654,28 @@ describe("Chromium adapter, CDP only", () => {
                 }; const e = new E(); e.stack = new Error(e.message).stack; throw e`,
                 "E",
                 wrappedMessage,
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = ${
+                  JSON.stringify(longWrappedMessage)
+                }; const e = new E(); e.stack = new Error(e.message).stack; throw e`,
+                "E",
+                longWrappedMessage,
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = ${
+                  JSON.stringify(wrappedMessage)
+                }; const e = new E(); const tmp = new Error(e.message); tmp.name = ""; e.stack = tmp.stack; throw e`,
+                "E",
+                wrappedMessage,
+                true
+              ],
+              [
+                `class E extends Error {}; E.prototype.message = "boom"; function leaf() { const e = new E(); const tmp = new Error("boom"); Error.captureStackTrace(tmp, leaf); e.stack = tmp.stack; throw e } function rec(n) { (n ? rec : leaf)(n - 1) } rec(1)`,
+                "E",
+                "boom",
                 true
               ],
               [

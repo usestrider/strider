@@ -7426,6 +7426,8 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
     const shortTailStack = `Error: ${"x".repeat(80)}\n    at real (a.js:1:1)`
     const repeatedIdenticalFrames = `\n    at rec (https://example.test/app.js:1:1)`
     const longWrappedFrame = `${"a".repeat(60)}\n    at foo (https://example.test/scripts/scripts/app.js:1:1)`
+    const wrappedLocation = `wrapped:\n    at ${location}`
+    const longWrappedLocation = `${"a".repeat(60)}\n    at ${location}`
 
     // 1. Shortened own message ending in stack location, shortened ownStack with `at >= 0`
     emit(1, loadDescription, [
@@ -7669,6 +7671,69 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
       [],
       true
     )
+    // 34. Inherited message ending in formatted location, shortened ownStack (`Prefix`, header `"Error: wrapped:"`) and unmatched callFrames
+    emit(
+      34,
+      `E: ${wrappedLocation}\n    at ${location}\n    at copied (https://example.test/app.js:1:20)`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`Error: ${wrappedLocation}\n    at copied (https://example.test/app.js:1:20)`)
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 1, 5)]
+    )
+    // 35. Long-first-line inherited message ending in formatted location, shortened ownStack (`Unknown`, headerPrefix) and unmatched callFrames
+    emit(
+      35,
+      `E: ${longWrappedLocation}\n    at ${location}\n    at copied (https://example.test/app.js:1:20)`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`Error: ${longWrappedLocation}\n    at copied (https://example.test/app.js:1:20)`)
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 1, 5)]
+    )
+    // 36. Inherited message ending in formatted location, empty-name shortened ownStack (`Prefix`, header `"wrapped:"`) and unmatched callFrames
+    emit(
+      36,
+      `E: ${wrappedLocation}\n    at ${location}\n    at copied (https://example.test/app.js:1:20)`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`${wrappedLocation}\n    at copied (https://example.test/app.js:1:20)`)
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 1, 5)]
+    )
+    // 37. Recursive `rec(1)` with matching ownStack header (`"Error: boom"`) and description frames matching a trailing suffix of callFrames
+    emit(
+      37,
+      `E: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at top (https://example.test/app.js:3:1)`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(
+            `Error: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at top (https://example.test/app.js:3:1)`
+          )
+        }
+      ],
+      false,
+      [
+        callFrame("leaf", "https://example.test/app.js", 4, 1),
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("top", "https://example.test/app.js", 3, 1)
+      ]
+    )
 
     yield* state.buffer.flush
     const exceptions = facts
@@ -7708,6 +7773,10 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
       ["Error", longWrappedFrame, true],
       ["E", "first\n    at fake\n    at fake", true],
       ["Error", longWrappedFrame, true],
-      ["AbortError", "first\n    at fake", true]
+      ["AbortError", "first\n    at fake", true],
+      ["E", wrappedLocation, true],
+      ["E", longWrappedLocation, true],
+      ["E", wrappedLocation, true],
+      ["E", "boom", true]
     ])
   }).pipe(Effect.scoped))
