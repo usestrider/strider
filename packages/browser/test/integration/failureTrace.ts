@@ -91,12 +91,15 @@
  *
  * In hosted macOS jobs, `firefoxScriptStallProbe.ts` watches WebDriver BiDi `script.evaluate` and
  * `script.callFunction` calls (`bidiAdapter/evaluation.ts` via `tracePlugin.ts`) and adds `firefox-script-stall-start`
- * and `firefox-script-stall` entries when a call goes 10 s without exiting: `ps`, `uptime`, `vm_stat`, and parallel
+ * and `firefox-script-stall` entries when a call goes 10 s without exiting: `ps` (target selection runs on the full
+ * listing before its retained output is capped to 128 KiB UTF-8 bytes), `uptime`, `vm_stat`, and parallel
  * `/usr/bin/sample <pid> 1` across up to 8 live Firefox processes descended from the test worker (parents first, then
  * `plugin-container` `tab` children sorted by RSS descending). Fast calls allocate no trace connection, captures run
- * at most once every 60 s per test process without blocking the call, and full artifacts go to
- * `.data/macos-crash-reports/firefox-script-stall-<pid>-<n>.json` (strictly within 1 MiB each, at most 8 files).
- * `scripts/integration-macos.md` states its bounds.
+ * at most once every 60 s per test process without blocking the call, trace heads are capped in UTF-8 bytes (2 KiB per
+ * non-sample command, 4 KiB per sample) with bounded call metadata (256 UTF-8 bytes per identifier, 120 characters for
+ * `expression`/`functionDeclaration`), and full artifacts go to
+ * `.data/macos-crash-reports/firefox-script-stall-<pid>-<n>.json` (strictly within 1 MiB UTF-8 bytes each, verified
+ * before writing, at most 8 files). `scripts/integration-macos.md` states its bounds.
  *
  * In hosted macOS jobs, `stallProbe.ts` adds a `stall-probe` entry to a `--remote-debugging-pipe` child's process
  * connection when its first pipe write has had no byte back for 10 s while it runs: its process tree, `sample` of

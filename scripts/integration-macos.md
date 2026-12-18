@@ -175,19 +175,23 @@ and `script.callFunction` calls (`bidiAdapter/evaluation.ts` via `tracePlugin.ts
 is set. Fast calls that exit before 10 s disarm without allocating a trace connection. If a call stays unanswered for
 10 s (`thresholdMs`), at most once every 60 s (`intervalMs`) in each test process and one at a time (`busy`), it
 captures in parallel without blocking the call: `ps -axo pid,ppid,stat,%cpu,time,rss,etime,wchan,command`, `uptime`,
-and `vm_stat` (5 s timeout and at most 128 KiB of output each), selects live Firefox parent process(es) strictly
-descended from the worker and their live `plugin-container` `tab` children sorted by RSS descending (tie-broken by PID
-descending, excluding `socket`, `rdd`, `crashhelper`, zombies and `<defunct>`), and runs `/usr/bin/sample <pid> 1`
-(10 s timeout each) in parallel across up to 8 processes (parents first, then top-RSS tabs). The probe's own commands
-are excluded from process tracing. Each capture writes `.data/macos-crash-reports/firefox-script-stall-<node pid>-<n>.json`
-(at most 8 files per run, strictly within 1 MiB each, shrinking samples evenly and iterating if escaping or UTF-8
-encoding still exceeds 1 MiB) and emits `firefox-script-stall-start` and compact `firefox-script-stall` entries in the
-failure trace (call previews capped at 120 characters, command heads 2 KiB, sample heads 4 KiB; retained on passes when
+and `vm_stat` (5 s timeout each, 4 MiB child `maxBuffer`, and at most 128 KiB UTF-8 bytes of retained output each,
+sliced on UTF-8 codepoint boundaries). Target selection reads the full untruncated `ps` output before truncation so
+late rows on a busy runner are never dropped: it selects live Firefox parent process(es) strictly descended from the
+worker and their live `plugin-container` `tab` children sorted by RSS descending (tie-broken by PID descending,
+excluding `socket`, `rdd`, `crashhelper`, zombies and `<defunct>`), and runs `/usr/bin/sample <pid> 1` (10 s timeout
+each) in parallel across up to 8 processes (parents first, then top-RSS tabs). The probe's own commands are excluded
+from process tracing. Each capture writes `.data/macos-crash-reports/firefox-script-stall-<node pid>-<n>.json` (at most
+8 files per run, strictly within 1 MiB UTF-8 bytes each, shrinking samples and then command outputs evenly on UTF-8
+codepoint boundaries and refusing to write via `artifactError` if the serialized file still exceeds 1 MiB) and emits
+`firefox-script-stall-start` and compact `firefox-script-stall` entries in the failure trace (call identifiers capped
+at 256 UTF-8 bytes each, `expression`/`functionDeclaration` previews at 120 characters, command heads at 2 KiB UTF-8
+bytes, sample heads at 4 KiB UTF-8 bytes, with `retainedInTrace` reporting UTF-8 bytes; retained on passes when
 `STRIDER_TRACE_RETAIN_PASSES=1`). `adapter/FirefoxScriptStallProbe.test.ts` (selected by `STRIDER_INTEGRATION_JOB=firefox`)
-verifies real parent and `tab` `"Call graph"` capture on a slow `page.evaluate`, zero captures on a fast one, and
-removes its synthetic artifact on cleanup. `slice/Firefox.slice.test.ts` also opts into `FirefoxCrashReports` and sets
-`prefs: { "remote.log.level": "Warn" }` on its suite browser layer so Firefox's 10 s `MessageHandlerFrameParent` stall
-ping warnings appear in stderr traces.
+verifies real parent and `tab` `"Call graph"` capture on a slow `page.evaluate`, zero captures or starts on a fast one,
+and removes its synthetic artifact on cleanup. `slice/Firefox.slice.test.ts` also opts into `FirefoxCrashReports` and
+sets `prefs: { "remote.log.level": "Warn" }` on its suite browser layer so Firefox's 10 s `MessageHandlerFrameParent`
+stall ping warnings appear in stderr traces.
 
 The worker test and deliberate-crash test, plus both files' shared contexts, retain their ordinary bounded
 protocol/process histories on passing runs too. These four scopes are independent of the optional 16 MiB
