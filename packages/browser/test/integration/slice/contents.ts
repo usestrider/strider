@@ -6872,6 +6872,88 @@ register(function (self, n) {
           assert.deepStrictEqual(cookie.sameSite, Option.some("none"))
         })), timeout)
 
+      it.effect("keeps host-only localhost cookies off subdomains, removes them, and stores __Host- cookies", () =>
+        Effect.gen(function*() {
+          const { crossSite } = yield* site
+          const port = new URL(crossSite).port
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const jar = page.context.cookies
+
+            // Host-only cookie scoped by localhost URL stays host-only and is not sent to sub.localhost
+            yield* jar.set({ name: "host", value: "1", scope: { url: crossSite } })
+            // Where a context lists only the cookies its pages are sent (QUIRKS.md, Q225), a page at localhost shows it
+            yield* page.goto(`${crossSite}/`, { waitUntil: "load" })
+            assert.strictEqual(
+              (yield* jar.list).find((cookie) =>
+                cookie.name === "host"
+              )?.domain,
+              "localhost"
+            )
+
+            const subdomain = `http://sub.localhost:${port}/`
+            yield* page.route(`${subdomain}**`, () =>
+              Route.fulfill(HttpServerResponse.text("<p>sub</p>", { contentType: "text/html" })))
+            yield* page.goto(subdomain, { waitUntil: "load" })
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                document.cookie
+              ),
+              ""
+            )
+
+            // Removing a host-only cookie set by document.cookie on localhost
+            yield* page.goto(
+              fixtureUrl(crossSite, `<script>document.cookie = "doc=3; path=/"</script><p>doc</p>`),
+              { waitUntil: "load" }
+            )
+            assert.strictEqual(
+              (yield* jar.list).find((cookie) =>
+                cookie.name === "doc"
+              )?.domain,
+              "localhost"
+            )
+            yield* jar.remove({ name: "doc" })
+            assert.isUndefined((yield* jar.list).find((cookie) => cookie.name === "doc"))
+            assert.notInclude(yield* page.evaluateInMainWorld(() => document.cookie), "doc=3")
+
+            // Valid __Host- cookie and explicit .probe.test domain cookie on routed https://probe.test/ and subdomain
+            yield* jar.set({
+              name: "__Host-token",
+              value: "ok",
+              scope: { url: "https://probe.test/" },
+              secure: true
+            })
+            yield* jar.set({
+              name: "wide",
+              value: "2",
+              scope: { domain: ".probe.test", path: "/" },
+              secure: true
+            })
+            yield* page.route(
+              "https://probe.test/**",
+              () => Route.fulfill(HttpServerResponse.text("<p>probe</p>", { contentType: "text/html" }))
+            )
+            yield* page.route(
+              "https://sub.probe.test/**",
+              () => Route.fulfill(HttpServerResponse.text("<p>sub</p>", { contentType: "text/html" }))
+            )
+            yield* page.goto("https://probe.test/", { waitUntil: "load" })
+            const listed = yield* jar.list
+            const hostPrefix = listed.find((cookie) => cookie.name === "__Host-token")
+            assert.isDefined(hostPrefix)
+            assert.strictEqual(hostPrefix.domain, "probe.test")
+            assert.strictEqual(hostPrefix.path, "/")
+            assert.isTrue(hostPrefix.secure)
+            assert.strictEqual(listed.find((cookie) => cookie.name === "wide")?.domain, ".probe.test")
+            const probeCookies = (yield* page.evaluateInMainWorld(() => document.cookie)).split("; ").sort()
+            assert.deepStrictEqual(probeCookies, ["__Host-token=ok", "wide=2"])
+
+            yield* page.goto("https://sub.probe.test/", { waitUntil: "load" })
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.cookie), "wide=2")
+          }))
+        }), timeout)
+
       it.effect("restores a partitioned cookie to its top-level site's frames alone", () =>
         Effect.gen(function*() {
           const { crossSite, origin } = yield* site
