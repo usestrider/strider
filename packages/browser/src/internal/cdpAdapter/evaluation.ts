@@ -535,8 +535,28 @@ const shortened = (value: string): boolean => value.length === 100 && value[50] 
 
 type StackHint =
   | { readonly _tag: "Exact"; readonly index: number }
-  | { readonly _tag: "Prefix"; readonly header: string; readonly prefix: string; readonly maxIndex: number }
+  | {
+    readonly _tag: "Prefix"
+    readonly header: string
+    readonly prefix: string
+    readonly exact: string
+    readonly maxIndex: number
+  }
   | { readonly _tag: "Unknown"; readonly headerPrefix: string | undefined }
+
+/**
+ * Whether `description` at `index` can be the appended tail of a shortened `ownStack` `Prefix` hint: an actual
+ * over-100-character stack starts before `hint.maxIndex` with `hint.prefix`, while a literal 100-character stack
+ * with `…` at index 50 starts at `hint.maxIndex` and matches `hint.exact` verbatim.
+ */
+const matchesPrefix = (
+  description: string,
+  hint: Extract<StackHint, { readonly _tag: "Prefix" }>,
+  index: number
+): boolean =>
+  index < hint.maxIndex
+    ? description.startsWith(hint.prefix, index)
+    : index === hint.maxIndex && description.startsWith(hint.exact, index)
 
 /**
  * What an Error preview's own `stack` property tells us about where V8 appended stack frames to `description`: V8
@@ -578,6 +598,7 @@ const stackHint = (
       _tag: "Prefix",
       header: stackPrefix.slice(0, at),
       prefix: stackPrefix.slice(at),
+      exact: ownStack.slice(at),
       maxIndex: description.length - (100 - at)
     }
   }
@@ -685,9 +706,9 @@ const allV8Frames = (tail: string): boolean =>
  * `description.length`, where `description.length` means no frames were appended). Uses `stackHint`, `callFrames`,
  * and `canRepeatTail` so repeated recursive frames are not absorbed into `message`, while genuine V8 repeated-tail
  * messages split at the boundary between the message and its echoed tail: when `realFramesStart` cannot locate the
- * real frames and `ownStack`'s preview cannot disambiguate the boundary (`Exact` or a `Prefix` reaching into the next
- * frame), a repeated tail of V8 location-frame lines is byte-for-byte indistinguishable on the wire from a copied
- * recursive stack, so `!allV8Frames(tail)` resolves the tie by treating those lines as stack frames (`firstFrame`).
+ * real frames and `ownStack` is neither unshortened (`Exact`) nor a shortened `Prefix` reaching past the first frame,
+ * a repeated tail of V8 location-frame lines is byte-for-byte indistinguishable on the wire from a copied recursive
+ * stack, so `!allV8Frames(tail)` resolves the tie by treating those lines as stack frames (`firstFrame`).
  */
 const stackStart = (
   description: string,
@@ -704,8 +725,7 @@ const stackStart = (
   const messageStart = colon >= 0 && colon + 2 <= firstFrame ? colon + 2 : undefined
   const boundary = hint._tag === "Prefix" ? hint.prefix : frameLine
   const maxStart = hint._tag === "Prefix" ? hint.maxIndex : description.length
-  const matchesHint = (index: number): boolean =>
-    hint._tag !== "Prefix" || (index <= maxStart && description.startsWith(hint.prefix, index))
+  const matchesHint = (index: number): boolean => hint._tag !== "Prefix" || matchesPrefix(description, hint, index)
   const repeatable = canRepeatTail(description, hint, firstFrame, messageStart)
   const realStart = realFramesStart(description, firstFrame, callFrames)
   if (realStart !== undefined) {
@@ -732,6 +752,7 @@ const stackStart = (
       end >= 0 && end <= maxStart;
       end = description.indexOf(boundary, end + 1)
     ) {
+      if (!matchesHint(end)) continue
       const tail = description.slice(firstFrame, end)
       const after = end + tail.length
       if (
@@ -746,7 +767,7 @@ const stackStart = (
   }
   if (hint._tag === "Prefix") {
     const at = description.indexOf(hint.prefix)
-    if (at >= 0 && at <= maxStart) return at
+    if (at >= 0 && matchesPrefix(description, hint, at)) return at
   }
   return firstFrame
 }
@@ -756,9 +777,10 @@ const stackStart = (
  * ends where the frames start, or at the end, so a message line that looks like a frame stays in it. Combines
  * `stackHint`, `callFrames`, `canRepeatTail`, and `allV8Frames` so duplicated top frames are not absorbed into a
  * shortened message while genuine repeated-tail messages keep their full text: when `realFramesStart` and
- * `ownStack`'s preview cannot disambiguate a shortened message whose 49-character suffix matches both `firstFrame`
- * and a repeated V8 location-frame line, `!allV8Frames(tail)` resolves the wire-ambiguous tie by treating those
- * repeated frame lines as stack frames rather than message text.
+ * `ownStack`'s preview cannot disambiguate a shortened message where both `firstFrame` and a later repeated V8
+ * location-frame boundary produce the same shortened 100-character message preview (over 100 characters, or an exact
+ * 100-character literal with `…` at index 50), `!allV8Frames(tail)` resolves the wire-ambiguous tie by treating
+ * those repeated frame lines as stack frames rather than message text.
  */
 const messageAt = (
   description: string,
@@ -776,25 +798,26 @@ const messageAt = (
       const end = start + prefix.length
       if (hint._tag === "Exact") return end === hint.index ? { start, end } : undefined
       if (hint._tag === "Prefix") {
-        return end <= hint.maxIndex && description.startsWith(hint.prefix, end) ? { start, end } : undefined
+        return matchesPrefix(description, hint, end) ? { start, end } : undefined
       }
       return end === description.length || description.startsWith(frameLine, end) ? { start, end } : undefined
     }
+    const fitsMessage = (end: number): boolean =>
+      end - start > 100
+        ? description.startsWith(suffix, end - suffix.length)
+        : end - start === 100 && description.startsWith(message, start)
     if (hint._tag === "Exact") {
-      const end = hint.index
-      return end >= start + prefix.length + suffix.length && description.startsWith(suffix, end - suffix.length)
-        ? { start, end }
-        : undefined
+      return fitsMessage(hint.index) ? { start, end: hint.index } : undefined
     }
-    const boundary = hint._tag === "Prefix" ? hint.prefix : frameLine
+    const fitsBoundary = (end: number): boolean =>
+      hint._tag === "Prefix"
+        ? matchesPrefix(description, hint, end)
+        : end === description.length || description.startsWith(frameLine, end)
     const maxEnd = hint._tag === "Prefix" ? hint.maxIndex : description.length
     const firstFrame = description.indexOf(frameLine, start)
     if (firstFrame >= 0) {
-      const minEnd = start + prefix.length + suffix.length
-      const firstFrameMatchesSuffix = firstFrame >= minEnd &&
-        firstFrame <= maxEnd &&
-        description.startsWith(suffix, firstFrame - suffix.length)
-      if (hint._tag === "Prefix" && firstFrameMatchesSuffix && description.startsWith(hint.prefix, firstFrame)) {
+      const firstFrameFits = fitsMessage(firstFrame) && fitsBoundary(firstFrame)
+      if (hint._tag === "Prefix" && firstFrameFits) {
         return { start, end: firstFrame }
       }
       const repeatable = canRepeatTail(description, hint, firstFrame, start)
@@ -806,22 +829,15 @@ const messageAt = (
             const half = length / 2
             const end = firstFrame + half
             if (
-              end >= minEnd &&
-              end <= maxEnd &&
-              description.startsWith(suffix, end - suffix.length) &&
-              description.startsWith(boundary, end) &&
+              fitsMessage(end) &&
+              fitsBoundary(end) &&
               description.slice(firstFrame, end) === description.slice(end, realStart)
             ) {
               return { start, end }
             }
           }
         }
-        if (
-          realStart >= minEnd &&
-          realStart <= maxEnd &&
-          description.startsWith(suffix, realStart - suffix.length) &&
-          description.startsWith(boundary, realStart)
-        ) {
+        if (fitsMessage(realStart) && fitsBoundary(realStart)) {
           return { start, end: realStart }
         }
       }
@@ -829,19 +845,19 @@ const messageAt = (
         // V8 builds an Error's description as `name: message` plus `stack` from its first `\n    at `; when `message`
         // itself contains `\n    at `, the tail from that line repeats verbatim right after the message.
         const searchFrom = Math.min(maxEnd, description.length) - suffix.length
-        if (searchFrom >= start + prefix.length) {
+        if (searchFrom >= start + prefix.length + 1) {
           for (
             let at = description.lastIndexOf(suffix, searchFrom);
-            at >= start + prefix.length;
+            at >= start + prefix.length + 1;
             at = description.lastIndexOf(suffix, at - 1)
           ) {
             const end = at + suffix.length
             if (end <= firstFrame) break
-            if (!description.startsWith(boundary, end)) continue
+            if (!fitsMessage(end) || !fitsBoundary(end)) continue
             const tail = description.slice(firstFrame, end)
             const after = end + tail.length
             if (
-              (!firstFrameMatchesSuffix || !allV8Frames(tail)) &&
+              (!firstFrameFits || !allV8Frames(tail)) &&
               description.startsWith(tail, end) &&
               (after === description.length || description.startsWith(frameLine, after))
             ) {
@@ -851,24 +867,14 @@ const messageAt = (
         }
       }
     }
-    if (hint._tag === "Prefix") {
-      const maxAt = hint.maxIndex - suffix.length
-      for (
-        let at = description.indexOf(suffix, start + prefix.length);
-        at >= 0 && at <= maxAt;
-        at = description.indexOf(suffix, at + 1)
-      ) {
-        const end = at + suffix.length
-        if (description.startsWith(hint.prefix, end)) return { start, end }
-      }
-    }
+    const maxAt = maxEnd - suffix.length
     for (
-      let at = description.indexOf(suffix, start + prefix.length);
-      at >= 0;
+      let at = description.indexOf(suffix, start + prefix.length + 1);
+      at >= 0 && at <= maxAt;
       at = description.indexOf(suffix, at + 1)
     ) {
       const end = at + suffix.length
-      if (end === description.length || description.startsWith(frameLine, end)) return { start, end }
+      if (fitsMessage(end) && fitsBoundary(end)) return { start, end }
     }
     return undefined
   }
