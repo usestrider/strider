@@ -758,9 +758,31 @@ Rejected: taking the size after the clear as the baseline, which would confirm w
 the original size; keeping a popup's first measurement when it's alone in its window, which a tab opened alone in a
 new window breaks; comparing that measurement with the configured viewport to detect an inherited size, which mobile
 emulation breaks by laying the page out at another size; telling a popup window from a tab by window bounds, whose
-platform chrome differs; reading the window's type from `Page.windowOpen`'s features, which aren't tied to the
-target they open; and skipping a removed context's restore, which would leave a released `context.emulate` waiting
-on the same popup.
+platform chrome differs; reading the window's type from `Page.windowOpen`'s features alone, which aren't tied to the
+target they open (the next paragraph confirms them by the popup's window); and skipping a removed context's restore,
+which would leave a released `context.emulate` waiting on the same popup.
+
+A popup whose opener asked `window.open` for a width and a height gets that size, not its context's viewport:
+Chromium sizes the popup's window from the call's `width` and `height` (or `innerWidth` and `innerHeight`), and its
+override is set to them, with the context's scale and `mobile`. A call naming one side only leaves the window at its
+default size, so it counts for nothing, as Playwright applies features only when both are given. `Page.windowOpen`
+reports the features on the opener's page or out-of-process frame session before the popup attaches but names no
+target, and arrives for a call the browser blocks too, so each owning page keeps its calls' sizes in order, and at
+its gate a popup in a window other than
+its opener's takes the oldest that its window's bounds confirm (`Browser.getWindowForTarget`: the asked width, and
+the asked height plus the headless window's measured frame — 34 px on Linux headless Chromium 155 and 62 px on macOS
+headless Chrome for Testing 155, chosen from `Browser.getVersion`'s user agent), dropping the older ones. Headed
+windows and unmeasured platforms skip recording and confirmation altogether and take the context's viewport. A tab
+in its opener's window, a popup whose window confirms none, as one the browser clamped to the screen, or one whose
+own or live opener's window can't be read, also takes the context's viewport. The
+confirmed size is kept on the popup whether or not its context has a viewport at its gate, so a viewport the context
+declares later leaves it too. A viewport declared on the popup itself still sizes it. Firefox keeps the context's
+viewport for such a popup, since WebDriver BiDi reports no features. Rejected: taking the opener's oldest call by order
+alone, which a blocked call shifts onto the next popup; checking only that the popup has a window of its own, which
+can't tell two popup windows apart; leaving the popup's size to its window alone, which comes out a pixel short of the
+asked height on Chromium and far from it in headless Firefox; and telling a sized popup on Firefox by its hidden
+location bar, which also hides for a popup opened with features but no size, and whose window's own size is wrong
+anyway.
 
 Apart from that queued reading, which runs in the main world before any page script can, measure in the named
 `__strider_viewport` isolated world for the target's main frame, as the restore and a page already running do,

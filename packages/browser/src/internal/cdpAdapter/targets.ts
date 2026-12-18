@@ -56,6 +56,7 @@ import {
   settleUndecided,
   type State,
   type TargetEntry,
+  type WindowSize,
   type WorkerGate
 } from "./state.ts"
 import { addFrame, commit, contextFor, endNavigation, endPage, newFrame, removeRealm } from "./tree.ts"
@@ -864,9 +865,39 @@ const crashed = (state: State, target: TargetEntry, evidence: string) => {
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
+/**
+ * The width and height a `window.open` call's features ask for, as `width` or `innerWidth` and `height` or
+ * `innerHeight`, or undefined unless they give both as positive numbers: a window asked for one side only is
+ * left at its default size.
+ */
+const askedSize = (features: ReadonlyArray<string>): WindowSize | undefined => {
+  let width = 0
+  let height = 0
+  for (const feature of features) {
+    const match = /^(?:inner)?(width|height)=(\d+)/i.exec(feature.trim())
+    if (match === null) continue
+    const value = Number(match[2])
+    if (match[1]!.toLowerCase() === "width") width = value
+    else height = value
+  }
+  return width > 0 && height > 0 ? { width, height } : undefined
+}
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Target.attachedToTarget, (params, { state, target }) => attached(state, target, params))
+    // Arrives on the opener's page or out-of-process frame session before its popup attaches, and for a call the
+    // browser blocks, which opens nothing
+    .on(Page.windowOpen, (params, { state, target }) => {
+      if (
+        state.popupWindowFrame === undefined ||
+        (target?.kind !== "page" && target?.kind !== "iframe") ||
+        target.page === undefined ||
+        target.page.ended
+      ) return
+      const size = askedSize(params.windowFeatures)
+      if (size !== undefined) (target.page.windowOpens ??= []).push(size)
+    })
     // The session's own end, delivered by `ended`, carries everything
     .on(Target.detachedFromTarget, () => {})
     // Discovery reports only service workers: one Strider let go of has ended. One destroyed before its detach
