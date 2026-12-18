@@ -89,6 +89,14 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
    * leaves it unset. Only an observed commit resets this ambiguity.
    */
   restorationAmbiguous: boolean
+  /**
+   * Set when a `navigate` or `reload` command ends via caller interruption or a non-`Unsupported` error reply without
+   * positive stayed-document evidence and before any navigation for that command was observed in `navigations`, since
+   * the browser may still commit that navigation and produce a destination sandbox after the command's tracking is
+   * gone. Blocks `reclaimPendingSandboxes` (not `regainWindow`) until an observed `commit` or `removeNavigable` resets
+   * it.
+   */
+  navigationAmbiguous: boolean
   /** Traversal commands awaiting replies or their observation drain, including invalidated owners. */
   readonly traversalCommands: Set<PageNavigation.Id>
   /** Navigations started by a command that the browser hasn't announced yet, oldest first. */

@@ -500,9 +500,20 @@ const sendNavigation = (
     navigable.navigationCommands.add(id)
     const ended = Deferred.makeUnsafe<void>()
     navigable.commandEnds.set(id, ended)
-    // Reconsider `regainWindow` on cleanup only with positive evidence the command stayed on the current document
-    // without starting a cross-document navigation; never on interruption or a generic error reply.
+    // Reconsider `regainWindow` / `reclaimPendingSandboxes` on cleanup only with positive evidence the command stayed
+    // on the current document without starting a cross-document navigation; never on interruption or a generic error
+    // reply. When the command ends that way before any navigation for `id` has been observed in `navigations`, mark
+    // `navigationAmbiguous` so later realm destruction does not reclaim a pending destination sandbox onto the
+    // departing document before an observed `commit` (or `removeNavigable`) clears the uncertainty.
     let reconsiderRegain = false
+    const markNavigationAmbiguous = () => {
+      if (
+        !navigable.removed && !reconsiderRegain &&
+        ![...navigable.navigations.values()].some((entry) => entry.id === id)
+      ) {
+        navigable.navigationAmbiguous = true
+      }
+    }
     return Effect.raceFirst(command, Effect.as(Deferred.await(ended), undefined)).pipe(
       Effect.tap((reply) =>
         state.buffer.run(() => {
@@ -559,7 +570,10 @@ const sendNavigation = (
                   error: error.message,
                   evidence: "bidi:browsingContext.navigate"
                 }),
-                state.buffer.run(() => commandSettled(state, navigable, id, error.message))
+                state.buffer.run(() => {
+                  markNavigationAmbiguous()
+                  commandSettled(state, navigable, id, error.message)
+                })
               )
             ),
             id
@@ -568,6 +582,7 @@ const sendNavigation = (
       Effect.onInterrupt(() =>
         state.buffer.run(() => {
           Kit.unexpect(navigable.expected, id)
+          markNavigationAmbiguous()
         })
       ),
       Effect.ensuring(state.buffer.run(() => {

@@ -357,6 +357,7 @@ export const removeNavigable = (
     navigable.commandNavigations.clear()
     navigable.pendingTerminals.length = 0
     navigable.failedNavigation = undefined
+    navigable.navigationAmbiguous = false
     navigable.earlyDocumentRequests.clear()
     navigable.expected.list.length = 0
     for (const [bidi, navigation] of navigable.navigations) {
@@ -409,6 +410,7 @@ export const commit = (
 ): DocumentEntry => {
   cancelRestoration(navigable)
   navigable.restorationAmbiguous = false
+  navigable.navigationAmbiguous = false
   const old = navigable.document
   const document: DocumentEntry = {
     id: state.ids.document(),
@@ -635,12 +637,14 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
  *
  * A same-origin duplicate sandbox or an aborted same-origin navigation's prospective main realm can temporarily
  * hold a current-document sandbox in `pendingRealms`; once that conflicting realm ends and no navigation, traversal,
- * restoration (or restoration ambiguity), command, or early document request remains active, Firefox keeps reusing
- * the live sandbox without sending another `script.realmCreated`, so reclaiming it here prevents `Evaluation.realm`
- * from looping on `DocumentReplaced`. Held console and javascript logs are reconciled against `document.emittedLogs`
- * before announcement (`reconcileRegainedLogs`). A failed or aborted navigation's `failedNavigation` does not block
- * reclaiming a same-origin sandbox against a non-opaque `liveMain` (error pages have `"null"` origin), only against
- * `"null"` `liveMain`.
+ * restoration (or restoration/navigation command ambiguity), command, or early document request remains active,
+ * Firefox keeps reusing the live sandbox without sending another `script.realmCreated`, so reclaiming it here
+ * prevents `Evaluation.realm` from looping on `DocumentReplaced`. Held console and javascript logs are reconciled
+ * against `document.emittedLogs` before announcement (`reconcileRegainedLogs`). `navigationAmbiguous` persists
+ * after an interrupted or generic-error `navigate`/`reload` command whose navigation was never observed and clears
+ * only on an observed `commit` or `removeNavigable`. A failed or aborted navigation's `failedNavigation` does not
+ * block reclaiming a same-origin sandbox against a non-opaque `liveMain` (error pages have `"null"` origin), only
+ * against `"null"` `liveMain`.
  */
 export const reclaimPendingSandboxes = (state: State, navigable: NavigableEntry): boolean => {
   if (navigable.removed) return false
@@ -654,6 +658,7 @@ export const reclaimPendingSandboxes = (state: State, navigable: NavigableEntry)
   if (
     navigable.restoring !== undefined ||
     navigable.restorationAmbiguous ||
+    navigable.navigationAmbiguous ||
     navigable.traversalCommands.size > 0 ||
     navigable.expected.list.length > 0 ||
     navigable.commandNavigations.size > 0 ||
@@ -800,6 +805,7 @@ export const addNavigable = (state: State, info: {
     pendingRealms: [],
     restoring: undefined,
     restorationAmbiguous: false,
+    navigationAmbiguous: false,
     traversalCommands: new Set(),
     expected: Kit.makeExpectations(),
     navigationCommands: new Set(),

@@ -13787,6 +13787,53 @@ describe("BiDi sandbox realms across cross-process and aborted navigations", () 
       assert.isFalse(docB.realms.has(destination), "realm destruction does not settle the unanswered navigate")
     }))
 
+  it.effect("clears navigation ambiguity on a subsequent commit and resumes normal sandbox reclamation", () =>
+    Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const { createRealm, destroyRealm, docB, handlers, page, state, utilitySandbox } = yield* setupDocumentB({
+        "browsingContext.navigate": Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
+      })
+      createRealm("old-sandbox", "https://origin-b.test", utilitySandbox)
+      const waiting = yield* Navigation.navigate(state, page.id, "https://origin-b.test/next", {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(sent)
+      createRealm("destination-sandbox", "https://origin-b.test", utilitySandbox)
+      const destination = state.realms.get("destination-sandbox")!
+      yield* Fiber.interrupt(waiting)
+      assert.isTrue(page.navigationAmbiguous)
+      destroyRealm("old-sandbox")
+      assert.isFalse(docB.realms.has(destination))
+
+      const navNext = { context: page.bidi, navigation: "nav-next", url: "https://origin-b.test/next", timestamp: 2 }
+      handlers.apply("browsingContext.navigationStarted", navNext, { state })
+      createRealm("main-next", "https://origin-b.test")
+      handlers.apply("browsingContext.navigationCommitted", navNext, { state })
+      yield* state.buffer.flush
+      const docNext = page.document!
+      assert.isFalse(page.navigationAmbiguous)
+      assert.strictEqual(docNext.url, "https://origin-b.test/next")
+      assert.isTrue(docNext.realms.has(destination))
+      assert.strictEqual(
+        yield* Evaluation.realm(state, docNext.id, { _tag: "Isolated", name: "__strider_utility__" }),
+        destination.id
+      )
+      assert.isEmpty(page.pendingRealms)
+
+      // After the commit clears `navigationAmbiguous`, normal sandbox reclamation resumes on the new document
+      createRealm("util-replacement", "https://origin-b.test", utilitySandbox)
+      assert.deepStrictEqual(page.pendingRealms.map((realm) => realm.bidi), ["util-replacement"])
+      destroyRealm("destination-sandbox")
+      yield* state.buffer.flush
+      const replacement = state.realms.get("util-replacement")!
+      assert.strictEqual(
+        yield* Evaluation.realm(state, docNext.id, { _tag: "Isolated", name: "__strider_utility__" }),
+        replacement.id
+      )
+      assert.isEmpty(page.pendingRealms)
+    }))
+
   it.effect("delivers a cached console message once when a waiting sandbox rejoins the same document", () =>
     Effect.gen(function*() {
       const { createRealm, destroyRealm, facts, handlers, page, state, utilitySandbox } = yield* setupDocumentB()
