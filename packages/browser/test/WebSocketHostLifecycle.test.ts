@@ -12,6 +12,7 @@ import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
+import * as Handles from "../src/internal/handles.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import { harness } from "./utils/WebSocketHostHarness.ts"
 
@@ -1248,7 +1249,7 @@ const openSocketForShutdown = Effect.fnUntraced(function*(getBridge: () => Adapt
     { _tag: "Worker", realm },
     { isAlive: () => true }
   ))
-  return { socket: yield* Deferred.await(opened), registration }
+  return { socket: yield* Deferred.await(opened), registration, context }
 })
 
 it.effect("closes open sockets when the browser scope ends during registration removal", () =>
@@ -1326,5 +1327,38 @@ it.effect("reports realm loss after browser shutdown for a socket that had alrea
     yield* registration.remove
     const close = yield* socket.page.close().pipe(Effect.result)
     assert.strictEqual(close._tag, "Failure", "the socket's realm ended after the socket drained")
+    if (close._tag === "Failure") assert.isTrue(Target.isTargetGone(close.failure))
+  }))
+
+it.effect("retires retained sockets when the browser closes during bridge teardown", () =>
+  Effect.gen(function*() {
+    const outer = yield* Effect.scope
+    const retained = yield* Deferred.make<WebSocketRoute.Connection>()
+    const closingBridge = yield* Deferred.make<void>()
+    const closingBrowser = yield* Deferred.make<void>()
+    const removed = yield* Deferred.make<void>()
+    yield* harness(
+      (getBridge) =>
+        Effect.gen(function*() {
+          const { context, registration, socket } = yield* openSocketForShutdown(getBridge)
+          yield* Deferred.succeed(retained, socket)
+          yield* Scope.addFinalizer(
+            getBridge().scope,
+            Deferred.succeed(closingBridge, undefined).pipe(Effect.andThen(Deferred.await(closingBrowser)))
+          )
+          yield* registration.remove.pipe(Deferred.into(removed), Effect.forkIn(outer))
+          yield* Deferred.await(closingBridge)
+          // The browser starts shutting down after the remove command succeeded, before its bridge finishes closing.
+          yield* Scope.addFinalizer(
+            Handles.context(context).runtime.model.scope,
+            Deferred.succeed(closingBrowser, undefined)
+          )
+        }),
+      () => Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
+    )
+    yield* Deferred.await(removed)
+    const socket = yield* Deferred.await(retained)
+    const close = yield* socket.page.close().pipe(Effect.result)
+    assert.strictEqual(close._tag, "Failure")
     if (close._tag === "Failure") assert.isTrue(Target.isTargetGone(close.failure))
   }))
