@@ -6,6 +6,7 @@ import {
   Deadline,
   NetworkConnection,
   NetworkRequest,
+  NetworkResponse,
   PageNavigation,
   Reason,
   Route,
@@ -17,6 +18,7 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Layer from "effect/Layer"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
@@ -2007,11 +2009,13 @@ const sentHeaders = Effect.fnUntraced(
     holdStop = false,
     blockStop = false,
     blockStart = false,
-    pdf: { holdPrint?: boolean; holdRead?: boolean } = {}
+    pdf: { holdPrint?: boolean; holdRead?: boolean } = {},
+    responseBodyError?: { readonly code: number; readonly message: string }
   ) {
     const browser = yield* makeBrowser
     const ready = yield* Deferred.make<void>()
     const settled = yield* Queue.unbounded<void>()
+    const obligationsEnded = yield* Queue.unbounded<Extract<Adapter.Fact, { readonly _tag: "ObligationEnded" }>>()
     const facts: Array<Adapter.Fact> = []
     const commands: Array<Sent> = []
     const screenshotWork = yield* Queue.unbounded<Sent>()
@@ -2060,6 +2064,10 @@ const sentHeaders = Effect.fnUntraced(
         if (command.method === "Page.printToPDF" || command.method === "IO.read") {
           yield* Queue.offer(pdfWork, command)
           if (command.method === "Page.printToPDF" ? pdf.holdPrint : pdf.holdRead) continue
+        }
+        if (responseBodyError !== undefined && command.method === "Network.getResponseBody") {
+          yield* browser.receive({ id: command.id, sessionId: command.sessionId, error: responseBodyError })
+          continue
         }
         const result = command.method === "Runtime.evaluate"
           ? { result: { type: "number", value: 2 } }
@@ -2122,6 +2130,7 @@ const sentHeaders = Effect.fnUntraced(
           facts.push(fact)
           if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
           if (fact._tag === "ConnectionOpened") yield* Queue.offer(settled, undefined)
+          if (fact._tag === "ObligationEnded") yield* Queue.offer(obligationsEnded, fact)
         })
       }).pipe(Effect.tap((adapter) =>
         Effect.sync(() => {
@@ -2182,6 +2191,7 @@ const sentHeaders = Effect.fnUntraced(
       pdfWork,
       pdfCloseDeadlines,
       preparation,
+      obligationsEnded,
       facts
     }
   }
@@ -2736,6 +2746,195 @@ describe("Chromium public sent-header waiting", () => {
         if (terminal === "fails") assert.strictEqual(headers.cookie, "flavor=oat")
         else assert.deepStrictEqual(headers, request.headers)
       }).pipe(onTestClock))
+  }
+})
+
+describe("Chromium fulfilled redirect bodies", () => {
+  // Chromium delivers Fetch events (browser process) apart from Network events (renderer process):
+  // Fetch.requestPaused for a redirect's next hop can arrive before Network.requestWillBeSent
+  // announces that hop with redirectResponse (Chromium 155.0.8059.79, Linux, headless).
+  for (const timing of ["before", "during"] as const) {
+    it.effect(
+      timing === "before"
+        ? "reads a fulfilled redirect final hop when it fulfills before its Network.requestWillBeSent"
+        : "reads a fulfilled redirect final hop when its Network.requestWillBeSent arrives during the route handler",
+      () =>
+        Effect.gen(function*() {
+          const { page, send, barrier, obligationsEnded } = yield* sentHeaders(
+            false,
+            false,
+            false,
+            false,
+            false,
+            {},
+            { code: -32000, message: "No data found for resource with given identifier" }
+          )
+          const origin = "http://127.0.0.1:33957"
+          const redirectUrl = `${origin}/redirect`
+          const finalUrl = `${origin}/final`
+          const frameId = "76F3487A52CF4F79FE4AD28961E44D32"
+          const networkId = "74346.3"
+          const requestHeaders = { Accept: "*/*", Referer: `${origin}/start` }
+          const finalEntered = yield* Deferred.make<void>()
+          const releaseFinal = yield* Deferred.make<void>()
+          const control = yield* page.control
+          yield* control.route(redirectUrl, () =>
+            Route.fulfill(HttpServerResponse.text("redirect body", {
+              status: 302,
+              headers: { location: finalUrl }
+            })))
+          yield* control.route(finalUrl, () =>
+            Effect.gen(function*() {
+              yield* Deferred.succeed(finalEntered, undefined)
+              if (timing === "during") yield* Deferred.await(releaseFinal)
+              return yield* Route.fulfill(HttpServerResponse.text("final body"))
+            }))
+          const responded = yield* NetworkResponse.next(control, {
+            url: finalUrl,
+            body: (message) => message.text
+          })
+          yield* send({
+            method: "Network.requestWillBeSent",
+            params: {
+              requestId: networkId,
+              loaderId: "initial",
+              documentURL: `${origin}/start`,
+              request: {
+                url: redirectUrl,
+                method: "GET",
+                headers: requestHeaders,
+                mixedContentType: "none",
+                initialPriority: "High",
+                referrerPolicy: "strict-origin-when-cross-origin",
+                isSameSite: true
+              },
+              timestamp: 206.995,
+              wallTime: 1795492805.07,
+              initiator: { type: "script" },
+              redirectHasExtraInfo: false,
+              type: "Fetch",
+              frameId,
+              hasUserGesture: false
+            }
+          } as never)
+          yield* barrier
+          yield* send({
+            method: "Fetch.requestPaused",
+            params: {
+              requestId: "interception-job-2.0",
+              request: {
+                url: redirectUrl,
+                method: "GET",
+                headers: requestHeaders,
+                initialPriority: "High",
+                referrerPolicy: "strict-origin-when-cross-origin"
+              },
+              frameId,
+              resourceType: "Fetch",
+              networkId
+            }
+          } as never)
+          yield* Queue.take(obligationsEnded)
+          yield* send({
+            method: "Fetch.requestPaused",
+            params: {
+              requestId: "interception-job-2.1",
+              request: {
+                url: finalUrl,
+                method: "GET",
+                headers: requestHeaders,
+                initialPriority: "High",
+                referrerPolicy: "strict-origin-when-cross-origin"
+              },
+              frameId,
+              resourceType: "Fetch",
+              networkId,
+              redirectedRequestId: "interception-job-2.0"
+            }
+          } as never)
+          const finalWillBeSent = {
+            method: "Network.requestWillBeSent",
+            params: {
+              requestId: networkId,
+              loaderId: "initial",
+              documentURL: `${origin}/start`,
+              request: {
+                url: finalUrl,
+                method: "GET",
+                headers: requestHeaders,
+                mixedContentType: "none",
+                initialPriority: "High",
+                referrerPolicy: "strict-origin-when-cross-origin",
+                isSameSite: true
+              },
+              timestamp: 206.996,
+              wallTime: 1795492805.071,
+              initiator: { type: "script" },
+              redirectHasExtraInfo: false,
+              redirectResponse: {
+                url: redirectUrl,
+                status: 302,
+                statusText: "Found",
+                headers: { location: finalUrl, "content-type": "text/plain; charset=utf-8" },
+                mimeType: "text/plain",
+                charset: "utf-8",
+                connectionReused: false,
+                connectionId: 0,
+                encodedDataLength: 0,
+                securityState: "unknown"
+              },
+              type: "Fetch",
+              frameId,
+              hasUserGesture: false
+            }
+          } as never
+          if (timing === "before") {
+            yield* Queue.take(obligationsEnded)
+            yield* send(finalWillBeSent)
+          } else {
+            yield* Deferred.await(finalEntered)
+            yield* send(finalWillBeSent)
+            yield* barrier
+            yield* Deferred.succeed(releaseFinal, undefined)
+            yield* Queue.take(obligationsEnded)
+          }
+          yield* send({
+            method: "Network.responseReceived",
+            params: {
+              requestId: networkId,
+              loaderId: "initial",
+              timestamp: 206.997,
+              type: "Fetch",
+              response: {
+                url: finalUrl,
+                status: 200,
+                statusText: "OK",
+                headers: { "content-type": "text/plain; charset=utf-8" },
+                mimeType: "text/plain",
+                charset: "utf-8",
+                connectionReused: false,
+                connectionId: 0,
+                encodedDataLength: 10,
+                securityState: "unknown"
+              },
+              hasExtraInfo: false,
+              frameId
+            }
+          } as never)
+          yield* send({
+            method: "Network.loadingFinished",
+            params: {
+              requestId: networkId,
+              timestamp: 206.998,
+              encodedDataLength: 10
+            }
+          } as never)
+          yield* barrier
+          const response = yield* responded
+          assert.strictEqual(response.status, 200)
+          assert.strictEqual(response.body, "final body")
+        }).pipe(onTestClock)
+    )
   }
 })
 
