@@ -8259,3 +8259,370 @@ describe("CDP paused cross-site iframe initialization", () => {
       ).pipe(Effect.scoped)
   )
 })
+
+describe("CDP worker beforeScriptExecution pause", () => {
+  it.effect("exits a service-worker instrumentation pause with Debugger.disable alone when watch finishes", () => {
+    const warnings: Array<string> = []
+    const logger = Logger.make((entry) => {
+      if (entry.logLevel === "Warn") {
+        warnings.push(String(Array.isArray(entry.message) ? entry.message[0] : entry.message))
+      }
+    })
+    return withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const commands: Array<Sent> = []
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            commands.push(command)
+            if (command.method === "Runtime.evaluate") {
+              if (command.sessionId === "SW_INSTALLED") {
+                yield* browser.receive({
+                  id: command.id,
+                  sessionId: command.sessionId,
+                  result: { result: { type: "string", value: "installed" } }
+                })
+                continue
+              }
+              if (command.sessionId === "SW_ABSENT") {
+                yield* browser.receive({
+                  id: command.id,
+                  sessionId: command.sessionId,
+                  result: { result: { type: "string", value: "absent" } }
+                })
+                continue
+              }
+              if (command.sessionId === "SW_EXC") {
+                yield* browser.receive({
+                  id: command.id,
+                  sessionId: command.sessionId,
+                  result: {
+                    result: { type: "object" },
+                    exceptionDetails: {
+                      exceptionId: 1,
+                      text: "Uncaught",
+                      lineNumber: 0,
+                      columnNumber: 0,
+                      exception: { type: "object", description: "TypeError: shadowed serviceWorker" }
+                    }
+                  }
+                })
+                continue
+              }
+              if (command.sessionId === "SW_ERR") {
+                yield* browser.receive({
+                  id: command.id,
+                  sessionId: command.sessionId,
+                  error: { code: -32000, message: "evaluation failed" }
+                })
+                continue
+              }
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Debugger.setInstrumentationBreakpoint"
+              ? { breakpointId: "bp-1" }
+              : {}
+            yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+          }
+        }).pipe(Effect.forkScoped)
+        yield* CdpAdapter.connect(browser.transport, {
+          ownership: "launched",
+          sink: () => Effect.void
+        })
+        const sessions = [
+          ["SW_INSTALLED", "W1"],
+          ["SW_ABSENT", "W2"],
+          ["SW_EXC", "W3"],
+          ["SW_ERR", "W4"]
+        ] as const
+        for (const [sessionId, targetId] of sessions) {
+          yield* browser.receive({
+            method: "Target.attachedToTarget",
+            params: {
+              sessionId,
+              targetInfo: {
+                targetId,
+                type: "service_worker",
+                title: "",
+                url: `https://worker.test/${targetId}.js`,
+                attached: true,
+                browserContextId: "default"
+              },
+              waitingForDebugger: true
+            }
+          })
+        }
+        yield* drain
+        for (const [sessionId] of sessions) {
+          yield* browser.receive({
+            sessionId,
+            method: "Debugger.paused",
+            params: { callFrames: [], reason: "instrumentation" }
+          })
+        }
+        yield* drain
+        // A further pause once `watched` is already true skips `watch` and exits with `Debugger.disable` alone.
+        yield* browser.receive({
+          sessionId: "SW_INSTALLED",
+          method: "Debugger.paused",
+          params: { callFrames: [], reason: "instrumentation" }
+        })
+        yield* drain
+
+        const methodsFor = (sessionId: string) =>
+          commands.filter((command) => command.sessionId === sessionId).map((command) => command.method)
+
+        for (const [sessionId] of sessions) {
+          const methods = methodsFor(sessionId)
+          assert.notInclude(methods, "Debugger.resume", sessionId)
+          assert.strictEqual(
+            methods.filter((method) => method === "Debugger.disable").length,
+            sessionId === "SW_INSTALLED" ? 2 : 1,
+            sessionId
+          )
+          assert.strictEqual(
+            methods.filter((method) => method === "Runtime.evaluate").length,
+            1,
+            sessionId
+          )
+        }
+        assert.strictEqual(warnings.length, 3)
+        yield* browser.lose("test complete")
+      })
+    ).pipe(
+      Effect.scoped,
+      Effect.provideService(Logger.CurrentLoggers, new Set([logger]))
+    )
+  })
+
+  it.effect("keeps a pending service-worker breakpoint armed with Debugger.resume alone until watch installs", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const commands: Array<Sent> = []
+        let watchCalls = 0
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            commands.push(command)
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Debugger.setInstrumentationBreakpoint"
+              ? { breakpointId: "bp-1" }
+              : command.method === "Runtime.evaluate"
+              ? { result: { type: "string", value: ++watchCalls === 1 ? "pending" : "installed" } }
+              : {}
+            yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+          }
+        }).pipe(Effect.forkScoped)
+        yield* CdpAdapter.connect(browser.transport, {
+          ownership: "launched",
+          sink: () => Effect.void
+        })
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "SW",
+            targetInfo: {
+              targetId: "W1",
+              type: "service_worker",
+              title: "",
+              url: "https://worker.test/sw.js",
+              attached: true,
+              browserContextId: "default"
+            },
+            waitingForDebugger: true
+          }
+        })
+        yield* drain
+
+        // First pause: `serviceWorker` is still null (`pending`), so only `Debugger.resume` goes out.
+        yield* browser.receive({
+          sessionId: "SW",
+          method: "Debugger.paused",
+          params: { callFrames: [], reason: "instrumentation" }
+        })
+        yield* drain
+        const swMethods = () => commands.filter((command) => command.sessionId === "SW").map((command) => command.method)
+        assert.strictEqual(swMethods().filter((method) => method === "Debugger.resume").length, 1)
+        assert.strictEqual(swMethods().filter((method) => method === "Debugger.disable").length, 0)
+
+        // Second pause: watch installs, so `Debugger.disable` goes out alone without another `Debugger.resume`.
+        yield* browser.receive({
+          sessionId: "SW",
+          method: "Debugger.paused",
+          params: { callFrames: [], reason: "instrumentation" }
+        })
+        yield* drain
+        assert.strictEqual(swMethods().filter((method) => method === "Debugger.resume").length, 1)
+        assert.strictEqual(swMethods().filter((method) => method === "Debugger.disable").length, 1)
+        yield* browser.lose("test complete")
+      })
+    ).pipe(Effect.scoped))
+
+  it.effect(
+    "exits a dedicated-worker init-script pause with Debugger.disable alone and releases held evaluations",
+    () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const browser = yield* makeBrowser
+          const commands: Array<Sent> = []
+          const workerRealm = yield* Deferred.make<Extract<Adapter.Fact, { _tag: "RealmAdded" }>["realm"]>()
+          yield* Effect.gen(function*() {
+            while (true) {
+              const command = yield* browser.next
+              commands.push(command)
+              const result = command.method === "Browser.getVersion"
+                ? {
+                  protocolVersion: "1.3",
+                  product: "Chrome/155.0.8059.79",
+                  revision: "test",
+                  userAgent: "HeadlessChrome",
+                  jsVersion: "test"
+                }
+                : command.method === "Target.getBrowserContexts"
+                ? { browserContextIds: [], defaultBrowserContextId: "default" }
+                : command.method === "Page.getFrameTree"
+                ? {
+                  frameTree: {
+                    frame: {
+                      id: "T1",
+                      loaderId: "L1",
+                      url: "https://page.test/",
+                      domainAndRegistry: "page.test",
+                      securityOrigin: "https://page.test",
+                      mimeType: "text/html"
+                    }
+                  }
+                }
+                : command.method === "Page.addScriptToEvaluateOnNewDocument"
+                ? { identifier: `script-${command.id}` }
+                : command.method === "Debugger.setInstrumentationBreakpoint"
+                ? { breakpointId: "bp-1" }
+                : command.method === "Runtime.evaluate"
+                ? { result: { type: "undefined" } }
+                : command.method === "Runtime.callFunctionOn"
+                ? { result: { type: "boolean", value: true, deepSerializedValue: { type: "boolean", value: true } } }
+                : {}
+              yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+            }
+          }).pipe(Effect.forkScoped)
+          const adapter = yield* CdpAdapter.connect(browser.transport, {
+            ownership: "launched",
+            sink: (fact) =>
+              fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Dedicated"
+                ? Deferred.succeed(workerRealm, fact.realm).pipe(Effect.asVoid)
+                : Effect.void
+          })
+          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+            _tag: "InitScript",
+            source: "self.__initRan = true",
+            world: { _tag: "Main" },
+            phase: "user",
+            workers: true,
+            timing: "beforeAuthorScript",
+            after: []
+          })
+          yield* browser.receive({
+            method: "Target.attachedToTarget",
+            params: {
+              sessionId: "P1",
+              targetInfo: {
+                targetId: "T1",
+                type: "page",
+                title: "",
+                url: "https://page.test/",
+                attached: true,
+                browserContextId: "default"
+              },
+              waitingForDebugger: false
+            }
+          })
+          yield* drain
+          yield* browser.receive({
+            sessionId: "P1",
+            method: "Target.attachedToTarget",
+            params: {
+              sessionId: "W1",
+              targetInfo: {
+                targetId: "worker-1",
+                type: "worker",
+                title: "",
+                url: "https://page.test/worker.js",
+                attached: true,
+                parentFrameId: "T1"
+              },
+              waitingForDebugger: true
+            }
+          })
+          yield* browser.receive({
+            sessionId: "W1",
+            method: "Runtime.executionContextCreated",
+            params: {
+              context: {
+                id: 1,
+                origin: "https://page.test",
+                name: "",
+                uniqueId: "worker-ctx-1"
+              }
+            }
+          })
+          yield* drain
+          const realm = yield* Deferred.await(workerRealm)
+          const evaluating = yield* adapter.evaluate(realm, {
+            functionDeclaration: "() => self.__initRan",
+            arguments: [],
+            awaitPromise: false,
+            result: "value",
+            userActivation: false
+          }).pipe(Effect.forkScoped)
+          yield* drain
+          assert.isFalse(
+            commands.some((command) => command.sessionId === "W1" && command.method === "Runtime.callFunctionOn"),
+            "evaluation went out before the init-script pause completed"
+          )
+
+          yield* browser.receive({
+            sessionId: "W1",
+            method: "Debugger.paused",
+            params: { callFrames: [], reason: "instrumentation" }
+          })
+          yield* drain
+          const outcome = yield* Fiber.join(evaluating)
+          assert.deepStrictEqual(outcome, { _tag: "Value", value: { type: "boolean", value: true } })
+
+          const workerCommands = commands.filter((command) => command.sessionId === "W1")
+          const evalIndex = workerCommands.findIndex((command) =>
+            command.method === "Runtime.evaluate" &&
+            typeof command.params?.expression === "string" &&
+            command.params.expression.includes("self.__initRan = true")
+          )
+          const disableIndex = workerCommands.findIndex((command) => command.method === "Debugger.disable")
+          const callIndex = workerCommands.findIndex((command) => command.method === "Runtime.callFunctionOn")
+          assert.notStrictEqual(evalIndex, -1)
+          assert.isAbove(disableIndex, evalIndex)
+          assert.isAbove(callIndex, disableIndex)
+          assert.isFalse(workerCommands.some((command) => command.method === "Debugger.resume"))
+          yield* browser.lose("test complete")
+        })
+      ).pipe(Effect.scoped)
+  )
+})
