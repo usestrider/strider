@@ -27,6 +27,7 @@ import { emitResponse, mayMissExtraInfo, release, servedBy } from "./responses.t
 import {
   credentialsScope,
   dropPending,
+  dropUnroutedAuthPauses,
   type Event,
   type ExtraInfo,
   type FrameEntry,
@@ -35,6 +36,7 @@ import {
   pendingAttributionOf,
   placementOf,
   type RequestEntry,
+  requestHolders,
   requestInitiator,
   requestKey,
   requestOfPause,
@@ -199,6 +201,45 @@ const dropCarried = (state: State, networkId: string) => {
 }
 
 /**
+ * The credential-attempt maps a request's `Network` id can sit in: every scope when a shared worker's main script
+ * reports on the worker after pausing on its creating page or frame, otherwise the target's own credentials scope.
+ */
+const attemptedScopes = (state: State, target: TargetEntry, networkId: string) => {
+  if (target.kind === "shared_worker" && networkId === target.targetId) {
+    return [...state.credentialsAttempted.values()]
+  }
+  const attempted = state.credentialsAttempted.get(credentialsScope(target))
+  return attempted === undefined ? [] : [attempted]
+}
+
+/**
+ * Releases a chain's temporary interception hold once its final response headers arrive, keeping the attempt record
+ * until the request ends.
+ */
+const releaseAttemptHold = (state: State, target: TargetEntry, networkId: string) => {
+  const heldTargets = new Set<TargetEntry>()
+  for (const attempted of attemptedScopes(state, target, networkId)) {
+    const held = attempted.get(networkId)
+    if (held === undefined) continue
+    attempted.set(networkId, undefined)
+    if (!held.ended) heldTargets.add(held)
+  }
+  for (const held of heldTargets) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
+}
+
+/** A request's chain needs no attempt record or interception hold once it ends. */
+const dropAttempted = (state: State, target: TargetEntry, networkId: string) => {
+  const heldTargets = new Set<TargetEntry>()
+  for (const attempted of attemptedScopes(state, target, networkId)) {
+    if (!attempted.has(networkId)) continue
+    const held = attempted.get(networkId)
+    attempted.delete(networkId)
+    if (held !== undefined && !held.ended) heldTargets.add(held)
+  }
+  for (const held of heldTargets) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
+}
+
+/**
  * A request's proxy-authentication records end with it: those of the target it ends on, and of the targets its
  * current hop was sent and paused on, which a handover to another session leaves behind.
  */
@@ -207,6 +248,34 @@ const dropProxyAuth = (target: TargetEntry, request: RequestEntry | undefined, r
     for (const [id, auth] of holder?.proxyAuth ?? []) {
       if (auth.networkId === requestId) holder!.proxyAuth!.delete(id)
     }
+  }
+}
+
+/**
+ * Ends open auth obligations for a request that has failed or finished, or preserves the terminal evidence on an
+ * in-flight resolving obligation so it ends if its answer fails or is interrupted.
+ */
+const endAuthObligations = (
+  state: State,
+  target: TargetEntry,
+  request: RequestEntry | undefined,
+  networkId: string,
+  evidence: string
+) => {
+  const holders = requestHolders(state, target, request, networkId)
+  for (const [id, obligation] of state.obligations) {
+    if (
+      obligation._tag !== "PausedRequest" ||
+      obligation.phase !== "auth" ||
+      obligation.networkId !== networkId ||
+      !holders.has(obligation.target)
+    ) continue
+    if (obligation.resolving === true) {
+      obligation.endedEvidence ??= evidence
+      continue
+    }
+    state.obligations.delete(id)
+    state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
   }
 }
 
@@ -223,7 +292,6 @@ const endCommitWait = (state: State, request: RequestEntry) => {
  */
 export const emptyErrorStatus = (navigation: NavigationEntry) =>
   navigation.failed === "net::ERR_HTTP_RESPONSE_CODE_FAILURE" && navigation.responded && navigation.status !== 407
-
 /** Ends a request as failed, as the browser's `Network.loadingFailed` reports it; a request already ended stays so. */
 const fail = (state: State, target: TargetEntry, requestId: string, errorText: string, canceled: boolean) => {
   const key = requestKey(target, requestId)
@@ -231,11 +299,13 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
   resumeUndecided(state, target, requestId)
   dropCarried(state, requestId)
   dropPending(state, key)
-  state.credentialsAttempted.get(credentialsScope(target))?.delete(requestId)
+  dropAttempted(state, target, requestId)
   state.unreported.delete(key)
   const routed = state.routeFailed.delete(key)
   const request = state.requests.get(key)
   dropProxyAuth(target, request, requestId)
+  dropUnroutedAuthPauses(state, target, request, requestId)
+  if (!routed) endAuthObligations(state, target, request, requestId, "cdp:Network.loadingFailed")
   if (request === undefined) {
     // Chromium sends no `Network.requestWillBeSent` for a navigation it blocks before sending its request, as one the
     // page's content security policy refuses; its `Network.loadingFailed` carries the navigation's loader id, on the
@@ -661,7 +731,9 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       const { state, target } = event
       if (target === undefined) return
       if (awaited(Network.responseReceived.method, params.requestId, params, event)) return
+      releaseAttemptHold(state, target, params.requestId)
       const request = state.requests.get(requestKey(target, params.requestId))
+      dropUnroutedAuthPauses(state, target, request, params.requestId)
       if (request === undefined) return
       if (target.kind === "worker" && request.target !== target) request.responder = target
       if (request.workerScript) unannouncedRedirects(state, request, params.response)
@@ -715,10 +787,12 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       resumeUndecided(state, target, params.requestId)
       dropCarried(state, params.requestId)
       dropPending(state, key)
-      state.credentialsAttempted.get(credentialsScope(target))?.delete(params.requestId)
+      dropAttempted(state, target, params.requestId)
       state.unreported.delete(key)
       const request = state.requests.get(key)
       dropProxyAuth(target, request, params.requestId)
+      dropUnroutedAuthPauses(state, target, request, params.requestId)
+      endAuthObligations(state, target, request, params.requestId, "cdp:Network.loadingFinished")
       // A request the next commit already ended stays failed
       if (request === undefined || Deferred.isDoneUnsafe(request.finished)) return
       const sizes = request.frame?.page.context.requestSizes?.get(request.hop)

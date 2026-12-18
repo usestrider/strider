@@ -35,6 +35,7 @@ import * as HostBridge from "./hostBridge.ts"
 import {
   type ContextEntry,
   contextLock,
+  credentialsScope,
   downloadDirectory,
   forgetRetiredFrames,
   type PageEntry,
@@ -685,14 +686,13 @@ const writeIntercepts = Effect.fnUntraced(function*(
     const proxyAuth = context.proxy?.credentials !== undefined
     const challenges = state.registry.challenges(where)
     const carrying = [...state.carried.values()].some((entry) => entry.target === target)
-    const key = JSON.stringify({ intercepts, challenges, proxyAuth, carrying })
-    if (key === target.intercepts) {
-      if (tracking.inFlight !== undefined && tracking.inFlight.key === key) {
-        yield* Deferred.await(tracking.inFlight.done)
-        continue
-      }
-      return
-    }
+    // A chain credentials were sent for keeps its challenges answered here until its final response headers arrive,
+    // it fails, or its target ends, so a later challenge is cancelled and the page gets the server's response, even
+    // once the route that answered has gone or only matched an earlier hop: without the interceptor, Chromium fails
+    // the request with `net::ERR_INVALID_AUTH_CREDENTIALS`
+    const attempting = [...(state.credentialsAttempted.get(credentialsScope(target))?.values() ?? [])].some((entry) =>
+      entry === target
+    )
     // Chromium fetches a shared worker's main script through the session of the frame that created the worker, as a
     // request of type `Other`, and builds the worker's loader once that script has been fetched: a `Fetch.enable` on
     // the worker's own session that reaches the browser later is answered but never applied, so the worker's requests
@@ -700,7 +700,7 @@ const writeIntercepts = Effect.fnUntraced(function*(
     // request, a frame's session pauses `Other` requests as they start, so the worker's script can be held until
     // the worker's interception is in place (`Obligations`); any other `Other` request goes on at once. Where a
     // pattern already pauses every request as it starts, the script is paused anyway, and nothing is added
-    const everyRequest = proxyAuth || carrying ||
+    const everyRequest = proxyAuth || carrying || attempting ||
       [...intercepts.request, ...intercepts.auth].some((pattern) => /^\*+$/.test(pattern))
     const holdsWorkerScripts = (target.kind === "page" || target.kind === "iframe") &&
       intercepts.request.length > 0 && !everyRequest
@@ -709,11 +709,13 @@ const writeIntercepts = Effect.fnUntraced(function*(
     // document is, a pause a page's load hardly notices; pausing every request would cost each of them a round trip
     // (QUIRKS.md, Q254)
     const patterns = [
-      ...[...new Set([...intercepts.request, ...intercepts.auth])].map((urlPattern) => ({
-        urlPattern,
-        requestStage: "Request" as const
-      })),
-      ...(proxyAuth || carrying ? [{ urlPattern: "*", requestStage: "Request" as const }] : []),
+      ...[
+        ...new Set([...intercepts.request, ...intercepts.auth, ...(proxyAuth || carrying || attempting ? ["*"] : [])])
+      ]
+        .map((urlPattern) => ({
+          urlPattern,
+          requestStage: "Request" as const
+        })),
       ...(holdsWorkerScripts
         ? [{ urlPattern: "*", resourceType: "Other" as const, requestStage: "Request" as const }]
         : []),
@@ -722,6 +724,15 @@ const writeIntercepts = Effect.fnUntraced(function*(
         : []),
       ...intercepts.response.map((urlPattern) => ({ urlPattern, requestStage: "Response" as const }))
     ]
+    const handleAuthRequests = intercepts.auth.length > 0 || challenges || proxyAuth || attempting
+    const key = JSON.stringify({ patterns, holdsWorkerScripts, handleAuthRequests })
+    if (key === target.intercepts) {
+      if (tracking.inFlight !== undefined && tracking.inFlight.key === key) {
+        yield* Deferred.await(tracking.inFlight.done)
+        continue
+      }
+      return
+    }
     // Enabled only while a pattern needs it, since Chromium slows every request while its interceptor is installed,
     // whatever it pauses. Enabled from disabled, the reply comes before the page has the interceptor: Chromium sends
     // the frame its new loaders one way, so a request the page starts meanwhile goes past. A command the page answers
@@ -731,28 +742,36 @@ const writeIntercepts = Effect.fnUntraced(function*(
     // installed from its start, with a pattern no request matches (QUIRKS.md, Q46 and Q103). Holding a worker's
     // script needs a request intercept, so its pattern is never what a disabled target would have kept
     const worker = target.kind !== "page" && target.kind !== "iframe"
-    // An `Other` pause can come from the added pattern as soon as the command is sent, before its reply. Writes can
+    // A pause from an added catch-all or worker-script pattern can arrive as soon as the command is sent, before its
+    // reply, and can keep arriving until a narrowing `Fetch.enable` or `Fetch.disable` is acknowledged. Writes can
     // overlap, as a declaration's and a gate's or a carried header's do, so each is tracked by the order it was sent;
-    // a `Fetch.disable` is a write that drops the pattern
-    const writes = target.workerScriptWrites ??= {
+    // a `Fetch.disable` is a write that drops both patterns
+    const writes = target.interceptWrites ??= {
       sent: 0,
       acknowledged: 0,
       acknowledgedHolds: false,
-      inFlight: new Set()
+      acknowledgedAll: false,
+      inFlightHolds: new Set(),
+      inFlightAll: new Set()
     }
     const tracked = <A, E, R>(command: Effect.Effect<A, E, R>) => {
       const write = ++writes.sent
-      if (holdsWorkerScripts) writes.inFlight.add(write)
-      target.holdsWorkerScripts = writes.acknowledgedHolds || writes.inFlight.size > 0
+      if (holdsWorkerScripts) writes.inFlightHolds.add(write)
+      if (everyRequest) writes.inFlightAll.add(write)
+      target.holdsWorkerScripts = writes.acknowledgedHolds || writes.inFlightHolds.size > 0
+      target.catchesAllRequests = writes.acknowledgedAll || writes.inFlightAll.size > 0
       return command.pipe(
         Effect.onExit((exit) =>
           Effect.sync(() => {
-            writes.inFlight.delete(write)
+            writes.inFlightHolds.delete(write)
+            writes.inFlightAll.delete(write)
             if (Exit.isSuccess(exit) && write > writes.acknowledged) {
               writes.acknowledged = write
               writes.acknowledgedHolds = holdsWorkerScripts
+              writes.acknowledgedAll = everyRequest
             }
-            target.holdsWorkerScripts = writes.acknowledgedHolds || writes.inFlight.size > 0
+            target.holdsWorkerScripts = writes.acknowledgedHolds || writes.inFlightHolds.size > 0
+            target.catchesAllRequests = writes.acknowledgedAll || writes.inFlightAll.size > 0
           })
         )
       )
@@ -799,7 +818,7 @@ const writeIntercepts = Effect.fnUntraced(function*(
     }
     const enable = Fetch.enable({
       patterns: patterns.length > 0 ? patterns : [{ urlPattern: nothing, requestStage: "Request" as const }],
-      handleAuthRequests: intercepts.auth.length > 0 || challenges || proxyAuth
+      handleAuthRequests
     })
     const alreadyEnabled = tracking.fetch === "enabled"
     // A crashed out-of-process frame has no renderer to answer `Runtime.evaluate` and no live document to catch up,
@@ -818,9 +837,11 @@ const writeIntercepts = Effect.fnUntraced(function*(
 })
 
 /**
- * Pauses every request on `target` while a redirect chain there carries a continue's header change, so each later
- * hop can carry it whatever its URL, and goes back to the declared patterns once none does. Only a page that changed
- * a request's headers pays for it, and only while that request is in flight.
+ * Pauses every request on `target` while a redirect chain there carries a continue's header change, or was sent
+ * credentials and still awaits its final response headers, so each later hop can carry the change, or have its
+ * challenge cancelled, whatever its URL, and goes back to the declared patterns once none does (for credentials,
+ * at `Network.responseReceived`, failure, or target end). Only a page that changed a request's headers or answered
+ * a challenge pays for it, and only while that window lasts.
  */
 export const carryIntercepts = (state: State, target: TargetEntry) =>
   target.kind === "worker" || target.page === undefined || (rendererGone(target) && target.kind !== "iframe")
