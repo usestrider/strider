@@ -10784,3 +10784,37 @@ describe("CDP worker beforeScriptExecution pause", () => {
       ).pipe(Effect.scoped)
   )
 })
+
+describe("Chromium certificate capability notes", () => {
+  it("reports acceptInsecureCerts and clientCertificates as partial with worker limitations", () => {
+    const info = new Browser.Info({
+      protocol: "cdp",
+      product: "HeadlessChrome/155.0.8059.79",
+      version: "155.0.8059.79",
+      revision: "test"
+    })
+    for (const ownership of ["launched", "attached"] as const) {
+      const capabilities = CdpAdapter.capabilities(info, ownership, true)
+      const acceptInsecure = capabilities.entries.find((entry) => entry.name === "acceptInsecureCerts")
+      assert.isDefined(acceptInsecure)
+      assert.strictEqual(acceptInsecure.status, "partial")
+      const acceptNotes = acceptInsecure.limitations.join(" ")
+      assert.include(acceptNotes, "dedicated workers")
+      assert.include(acceptNotes, "service-worker registration on untrusted HTTPS origins")
+      assert.include(acceptNotes, "service-worker fetches to untrusted HTTPS origins")
+      assert.include(
+        acceptNotes,
+        "shared worker's fetches to untrusted HTTPS origins its creating page hasn't already loaded"
+      )
+
+      const clientCerts = capabilities.entries.find((entry) => entry.name === "clientCertificates")
+      assert.isDefined(clientCerts)
+      assert.strictEqual(clientCerts.status, "partial")
+      const clientNotes = clientCerts.limitations.join(" ")
+      assert.include(clientNotes, "dedicated workers")
+      assert.include(clientNotes, "service-worker registration on proxied HTTPS origins")
+      assert.include(clientNotes, "service-worker HTTPS fetches")
+      assert.include(clientNotes, "shared worker's fetches to HTTPS origins its creating page hasn't already loaded")
+    }
+  })
+})
