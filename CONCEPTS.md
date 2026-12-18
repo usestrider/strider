@@ -537,7 +537,7 @@ request and its whole redirect chain, even across origins; attempt state is kept
 first interception, since Chromium can challenge a request before it reports the request's network events, and ends
 with that request, the worker or frame that made it, or its page. On Chromium, submitting credentials holds
 request/auth interception (`urlPattern: "*"`, `handleAuthRequests: true`) on the answering target until that chain
-receives its final response headers (`Network.responseReceived`), fails, or its target or page ends — even if the
+receives its final response headers (`Network.responseReceived`), fails, its renderer crashes, or its target or page ends — even if the
 auth route has expired or only matched an earlier hop — so a rejected or redirected challenge on that chain is still
 cancelled and delivers the server's response. While the hold lasts (including while the narrowing `Fetch.enable` or `Fetch.disable` awaits its reply), unrelated
 requests on the same target pause briefly at the request stage and continue immediately, keeping Chromium's default

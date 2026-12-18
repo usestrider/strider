@@ -709,7 +709,9 @@ const writeIntercepts = Effect.fnUntraced(function*(
     // document is, a pause a page's load hardly notices; pausing every request would cost each of them a round trip
     // (QUIRKS.md, Q254)
     const patterns = [
-      ...[...new Set([...intercepts.request, ...intercepts.auth, ...(proxyAuth || carrying || attempting ? ["*"] : [])])]
+      ...[
+        ...new Set([...intercepts.request, ...intercepts.auth, ...(proxyAuth || carrying || attempting ? ["*"] : [])])
+      ]
         .map((urlPattern) => ({
           urlPattern,
           requestStage: "Request" as const
