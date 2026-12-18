@@ -151,6 +151,48 @@ describe("SharedContext", () => {
       assert.notStrictEqual(yield* Fiber.join(next), original)
     }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(Browser.layerTest("")))))
 
+  it.effect("does not leak the exclusive turn permit when a waiting guarded case is interrupted", () =>
+    Effect.gen(function*() {
+      const enteredFirst = yield* Deferred.make<void>()
+      const releaseFirst = yield* Deferred.make<void>()
+      let waitingRan = false
+
+      const first = yield* Effect.forkChild(
+        guarded("holding turn", () =>
+          Effect.gen(function*() {
+            yield* Deferred.succeed(enteredFirst, undefined)
+            yield* Deferred.await(releaseFirst)
+          }))
+      )
+      yield* Deferred.await(enteredFirst)
+
+      const waiting = yield* Effect.forkChild(
+        guarded("interrupted while waiting", () =>
+          Effect.sync(() => {
+            waitingRan = true
+          })),
+        { startImmediately: true }
+      )
+      yield* Effect.yieldNow
+      assert.isFalse(waitingRan)
+      assert.isUndefined(waiting.pollUnsafe())
+
+      const waitingExit = yield* Fiber.interrupt(waiting).pipe(Effect.andThen(Fiber.await(waiting)))
+      assert.isTrue(Exit.isFailure(waitingExit) && Cause.hasInterrupts(waitingExit.cause))
+      assert.isFalse(waitingRan)
+
+      yield* Deferred.succeed(releaseFirst, undefined)
+      yield* Fiber.join(first)
+
+      let afterRan = false
+      yield* guarded("following case after interrupted waiter", () =>
+        Effect.gen(function*() {
+          afterRan = true
+          yield* SharedContext.newPage
+        }))
+      assert.isTrue(afterRan)
+    }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(Browser.layerTest("")))))
+
   it.effect("shares one recovered context across concurrent acquisitions in the next case", () =>
     Effect.gen(function*() {
       const shared = yield* SharedContext.Shared
