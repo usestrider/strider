@@ -647,9 +647,14 @@ describe("Chromium adapter, CDP only", () => {
             const stackLocation = `https://example.test/${"scripts/".repeat(10)}app.js:1:2`
             const wrappedMessage = `wrapped:\n    at ${stackLocation}`
             const longWrappedMessage = `${"a".repeat(60)}\n    at ${stackLocation}`
-            // A 99-character first line cannot itself produce a shortened CDP message preview.
+            // A 99-character or 100-character non-ellipsis first line cannot produce a shortened CDP message preview.
             const firstLine = "a".repeat(50) + stackLocation.slice(-49)
             const messageWithShortCandidate = `${firstLine}\n    at ${stackLocation}`
+            const firstLine100 = `${"a".repeat(50)}X${stackLocation.slice(-49)}`
+            const messageWithNonEllipsisCandidate = `${firstLine100}\n    at ${stackLocation}`
+            const literal100Ellipsis = `${"a".repeat(50)}…${"b".repeat(49)}`
+            const firstLine101 = `${"a".repeat(50)}XX${stackLocation.slice(-49)}`
+            const messageWithAmbiguousCandidate = `${firstLine101}\n    at ${stackLocation}`
             const cases: ReadonlyArray<readonly [string, string, string, boolean]> = [
               // Wire-ambiguous shortened copied-stack cases: with no own `message` preview and unmatched `callFrames`,
               // a repeated V8 location-frame line is byte-for-byte identical on the wire to a copied recursive stack,
@@ -698,6 +703,28 @@ describe("Chromium adapter, CDP only", () => {
                 }); e.stack = new Error(e.message).stack; throw e`,
                 "Error",
                 messageWithShortCandidate,
+                true
+              ],
+              [
+                `const e = new Error(${
+                  JSON.stringify(messageWithNonEllipsisCandidate)
+                }); e.stack = new Error(e.message).stack; throw e`,
+                "Error",
+                messageWithNonEllipsisCandidate,
+                true
+              ],
+              [
+                `throw new Error(${JSON.stringify(literal100Ellipsis)})`,
+                "Error",
+                literal100Ellipsis,
+                true
+              ],
+              [
+                `const e = new Error(${
+                  JSON.stringify(messageWithAmbiguousCandidate)
+                }); e.stack = new Error(e.message).stack; throw e`,
+                "Error",
+                firstLine101,
                 true
               ],
               [

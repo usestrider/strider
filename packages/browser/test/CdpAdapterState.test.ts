@@ -7429,6 +7429,19 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
     const wrappedLocation = `wrapped:\n    at ${location}`
     const longWrappedLocation = `${"a".repeat(60)}\n    at ${location}`
     const shortWrappedLocation = "wrapped:\n    at a.js:1:2"
+    const firstLine99 = "a".repeat(50) + location.slice(-49)
+    const message99 = `${firstLine99}\n    at ${location}`
+    const firstLine100 = `${"a".repeat(50)}X${location.slice(-49)}`
+    const message100 = `${firstLine100}\n    at ${location}`
+    const literal100Ellipsis = `${"a".repeat(50)}…${"b".repeat(49)}`
+    const firstLine101 = `${"a".repeat(50)}XX${location.slice(-49)}`
+    const message101 = `${firstLine101}\n    at ${location}`
+    const stackUrlPrefix = `https://example.test/${"p".repeat(16)}`
+    const stackUrlSuffix = `${"b".repeat(45)}:1:2`
+    const nonEllipsisFrame = `${stackUrlPrefix}X${stackUrlSuffix}`
+    const ellipsisFrame = `${stackUrlPrefix}…${stackUrlSuffix}`
+    const longPrefixStack = `Error\n    at ${stackUrlPrefix}123456\n    at ${nonEllipsisFrame}`
+    const literal100Stack = `Error\n    at ${ellipsisFrame}`
 
     // 1. Shortened own message ending in stack location, shortened ownStack with `at >= 0`
     emit(1, loadDescription, [
@@ -7793,6 +7806,98 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
       false,
       [callFrame("origin", "https://example.test/app.js", 1, 5)]
     )
+    // 42. Shortened own message with 99-char first line ending in `location.slice(-49)` (cannot produce shortened preview; preserves full message)
+    emit(
+      42,
+      `Error: ${message99}\n    at ${location}\n    at copied (https://example.test/app.js:1:20)`,
+      [
+        { name: "message", type: "string", value: shorten(message99) },
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`Error: ${message99}\n    at copied (https://example.test/app.js:1:20)`)
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 1, 5)]
+    )
+    // 43. Shortened own message with 100-char non-ellipsis first line ending in `location.slice(-49)` (cannot produce shortened preview; preserves full message)
+    emit(
+      43,
+      `Error: ${message100}\n    at ${location}\n    at copied (https://example.test/app.js:1:20)`,
+      [
+        { name: "message", type: "string", value: shorten(message100) },
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`Error: ${message100}\n    at copied (https://example.test/app.js:1:20)`)
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 1, 5)]
+    )
+    // 44. Literal 100-char own message with `"…"` at index 50 (with stack) preserves full 100-char message
+    emit(
+      44,
+      `Error: ${literal100Ellipsis}\n    at origin (https://example.test/app.js:1:5)`,
+      [
+        { name: "message", type: "string", value: literal100Ellipsis },
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`Error: ${literal100Ellipsis}\n    at origin (https://example.test/app.js:1:5)`)
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 1, 5)]
+    )
+    // 45. Literal 100-char own message with `"…"` at index 50 (`Exact` non-frame stack) preserves full 100-char message
+    emit(
+      45,
+      `Error: ${literal100Ellipsis}`,
+      [
+        { name: "message", type: "string", value: literal100Ellipsis },
+        { name: "stack", type: "string", value: "Custom: trace" }
+      ]
+    )
+    // 46. Shortened own message with 101-char first line ending in `location.slice(-49)` and unmatched copied stack (wire-ambiguous: cuts at first frame line)
+    emit(
+      46,
+      `Error: ${message101}\n    at ${location}\n    at copied (https://example.test/app.js:1:20)`,
+      [
+        { name: "message", type: "string", value: shorten(message101) },
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`Error: ${message101}\n    at copied (https://example.test/app.js:1:20)`)
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 1, 5)]
+    )
+    // 47. `stackHint` `Prefix` exact 100-char boundary: rejects non-ellipsis frame at `maxIndex`
+    emit(
+      47,
+      `E: boom\n    at ${stackUrlPrefix}123456\n    at ${nonEllipsisFrame}`,
+      [{ name: "stack", type: "string", value: shorten(longPrefixStack) }],
+      false,
+      [callFrame("", `${stackUrlPrefix}X${"b".repeat(45)}`, 1, 2)]
+    )
+    // 48. `stackHint` `Prefix` exact 100-char boundary: accepts literal 100-char `ownStack` with `"…"` at index 50
+    emit(
+      48,
+      `E: first\n    at fake\nlast\n    at ${ellipsisFrame}`,
+      [{ name: "stack", type: "string", value: literal100Stack }]
+    )
+    // 49. `stackHint` `Prefix` exact 100-char boundary in `messageAt`: accepts literal 100-char `ownStack` with `"…"` at index 50
+    emit(
+      49,
+      `Error: first\n    at fake\nlast\n    at ${ellipsisFrame}`,
+      [
+        { name: "message", type: "string", value: "first\n    at fake\nlast" },
+        { name: "stack", type: "string", value: literal100Stack }
+      ]
+    )
 
     yield* state.buffer.flush
     const exceptions = facts
@@ -7840,6 +7945,14 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
       ["E", "boom", true],
       ["E", wrappedLocation, true],
       ["E", shortWrappedLocation, true],
-      ["E", shortWrappedLocation, true]
+      ["E", shortWrappedLocation, true],
+      ["Error", message99, true],
+      ["Error", message100, true],
+      ["Error", literal100Ellipsis, true],
+      ["Error", literal100Ellipsis, false],
+      ["Error", firstLine101, true],
+      ["E", "boom", true],
+      ["E", "first\n    at fake\nlast", true],
+      ["Error", "first\n    at fake\nlast", true]
     ])
   }).pipe(Effect.scoped))
