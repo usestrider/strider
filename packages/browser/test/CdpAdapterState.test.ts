@@ -8633,6 +8633,330 @@ describe("CDP shared worker script patterns", () => {
       })
     }).pipe(Effect.scoped))
 
+  it.effect("ends an aborted request's auth obligation when its in-flight cancel or default answer is rejected", () =>
+    Effect.gen(function*() {
+      const run = Effect.fnUntraced(function*(decision: { readonly _tag: "CancelAuth" | "DefaultAuth" }) {
+        const answering = yield* Deferred.make<void>()
+        const reply = yield* Deferred.make<void>()
+        const mock = {
+          ...session,
+          send: (command: { method: string }) =>
+            command.method === "Fetch.continueWithAuth"
+              ? Deferred.succeed(answering, undefined).pipe(
+                Effect.andThen(Deferred.await(reply)),
+                Effect.andThen(Effect.fail(
+                  new Protocol.ProtocolError({
+                    reason: new Protocol.Rejected({
+                      method: command.method,
+                      reason: "InvalidArgument",
+                      code: -32602,
+                      description: "Invalid InterceptionId"
+                    })
+                  })
+                ))
+              )
+              : Effect.succeed({})
+        } as unknown as ProtocolClient.Session
+        const { state, page, target, facts } = yield* withPage(mock)
+        Object.assign(target, { page })
+        state.targets.set(mock, target)
+        const url = `${origin}/auth-${decision._tag}`
+        yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+          _tag: "Intercept",
+          patterns: [url],
+          phases: ["auth"]
+        })
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const event = { state, target, received: 0 }
+        const start = sent(url)
+        const pause = { requestId: "F1", frameId: "T1", resourceType: "Fetch", request: start.request }
+        handlers.apply("Network.requestWillBeSent", start, event)
+        handlers.apply("Fetch.requestPaused", { ...pause, networkId: "R1" }, event)
+        handlers.apply("Fetch.authRequired", {
+          ...pause,
+          authChallenge: { source: "Server", origin, scheme: "basic", realm: "site" }
+        }, event)
+        const obligation = [...state.obligations.values()][0]!
+        const answer = yield* Obligations.resolve(state, obligation.id, decision).pipe(Effect.exit, Effect.forkChild)
+        yield* Deferred.await(answering)
+        handlers.apply("Network.loadingFailed", {
+          requestId: "R1",
+          timestamp: 2,
+          type: "Fetch",
+          errorText: "net::ERR_ABORTED",
+          canceled: true
+        }, event)
+        yield* Deferred.succeed(reply, undefined)
+        assert.isTrue(Exit.isFailure(yield* Fiber.join(answer)))
+        yield* state.buffer.flush
+
+        const ended = facts.flatMap((fact) =>
+          fact._tag === "ObligationEnded" && fact.obligation === obligation.id
+            ? [{ reason: fact.reason, evidence: fact.evidence }]
+            : []
+        )
+        assert.deepStrictEqual({ open: state.obligations.has(obligation.id), ended }, {
+          open: false,
+          ended: [{ reason: "targetGone", evidence: "cdp:Network.loadingFailed" }]
+        })
+      })
+
+      yield* run({ _tag: "CancelAuth" })
+      yield* run({ _tag: "DefaultAuth" })
+    }).pipe(Effect.scoped))
+
+  it.effect("ends an aborted request's auth obligation, rolls back credentialsAttempted, and narrows interception when in-flight ProvideCredentials is interrupted", () =>
+    Effect.gen(function*() {
+      const calls: Array<{ method: string; params: unknown }> = []
+      const answering = yield* Deferred.make<void>()
+      const narrowed = yield* Deferred.make<void>()
+      let armed = false
+      let enables = 0
+      const mock = {
+        ...session,
+        start: () => Effect.succeed(Effect.succeed({})),
+        send: (command: { method: string; params: unknown }) =>
+          Effect.suspend(() => {
+            calls.push({ method: command.method, params: command.params })
+            if (armed && command.method === "Fetch.enable") {
+              enables++
+              if (enables === 2) return Deferred.succeed(narrowed, undefined).pipe(Effect.as({}))
+              return Effect.succeed({})
+            }
+            if (command.method === "Fetch.continueWithAuth") {
+              return Deferred.succeed(answering, undefined).pipe(Effect.andThen(Effect.never))
+            }
+            return Effect.succeed({})
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page, target, facts } = yield* withPage(mock)
+      Object.assign(target, { page })
+      state.targets.set(mock, target)
+      const url = `${origin}/auth-interrupted`
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [url],
+        phases: ["auth"]
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const event = { state, target, received: 0 }
+      const start = sent(url)
+      const pause = { requestId: "F1", frameId: "T1", resourceType: "Fetch", request: start.request }
+      handlers.apply("Network.requestWillBeSent", start, event)
+      handlers.apply("Fetch.requestPaused", { ...pause, networkId: "R1" }, event)
+      handlers.apply("Fetch.authRequired", {
+        ...pause,
+        authChallenge: { source: "Server", origin, scheme: "basic", realm: "site" }
+      }, event)
+      const obligation = [...state.obligations.values()][0]!
+      calls.length = 0
+      armed = true
+
+      const answer = yield* Obligations.resolve(state, obligation.id, {
+        _tag: "ProvideCredentials",
+        username: "user",
+        password: "secret",
+        once: true
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(answering)
+      handlers.apply("Network.loadingFailed", {
+        requestId: "R1",
+        timestamp: 2,
+        type: "Fetch",
+        errorText: "net::ERR_ABORTED",
+        canceled: true
+      }, event)
+      yield* Fiber.interrupt(answer)
+      const exit = yield* Fiber.await(answer)
+      yield* state.buffer.flush
+      yield* Deferred.await(narrowed)
+
+      assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))
+      assert.strictEqual(state.credentialsAttempted.get(State.credentialsScope(target))?.size ?? 0, 0)
+      assert.isFalse(target.catchesAllRequests ?? false)
+      assert.deepStrictEqual(
+        calls.filter((command) => command.method === "Fetch.enable"),
+        [
+          {
+            method: "Fetch.enable",
+            params: {
+              patterns: [
+                { urlPattern: url, requestStage: "Request" },
+                { urlPattern: "*", requestStage: "Request" }
+              ],
+              handleAuthRequests: true
+            }
+          },
+          {
+            method: "Fetch.enable",
+            params: {
+              patterns: [{ urlPattern: url, requestStage: "Request" }],
+              handleAuthRequests: true
+            }
+          }
+        ]
+      )
+      const ended = facts.flatMap((fact) =>
+        fact._tag === "ObligationEnded" && fact.obligation === obligation.id
+          ? [{ reason: fact.reason, evidence: fact.evidence }]
+          : []
+      )
+      assert.deepStrictEqual({ open: state.obligations.has(obligation.id), ended }, {
+        open: false,
+        ended: [{ reason: "targetGone", evidence: "cdp:Network.loadingFailed" }]
+      })
+    }).pipe(Effect.scoped))
+
+  it.effect("ends an auth obligation once with resolved when Network.loadingFinished arrives while its answer succeeds", () =>
+    Effect.gen(function*() {
+      const answering = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<void>()
+      const mock = {
+        ...session,
+        send: (command: { method: string }) =>
+          command.method === "Fetch.continueWithAuth"
+            ? Deferred.succeed(answering, undefined).pipe(
+              Effect.andThen(Deferred.await(reply)),
+              Effect.as({})
+            )
+            : Effect.succeed({})
+      } as unknown as ProtocolClient.Session
+      const { state, page, target, facts } = yield* withPage(mock)
+      Object.assign(target, { page })
+      state.targets.set(mock, target)
+      const url = `${origin}/auth-finished`
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [url],
+        phases: ["auth"]
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const event = { state, target, received: 0 }
+      const start = sent(url)
+      const pause = { requestId: "F1", frameId: "T1", resourceType: "Fetch", request: start.request }
+      handlers.apply("Network.requestWillBeSent", start, event)
+      handlers.apply("Fetch.requestPaused", { ...pause, networkId: "R1" }, event)
+      handlers.apply("Fetch.authRequired", {
+        ...pause,
+        authChallenge: { source: "Server", origin, scheme: "basic", realm: "site" }
+      }, event)
+      const obligation = [...state.obligations.values()][0]!
+      const answer = yield* Obligations.resolve(state, obligation.id, {
+        _tag: "ProvideCredentials",
+        username: "user",
+        password: "secret",
+        once: true
+      }).pipe(Effect.exit, Effect.forkChild)
+      yield* Deferred.await(answering)
+      handlers.apply("Network.loadingFinished", {
+        requestId: "R1",
+        timestamp: 2,
+        encodedDataLength: 0
+      }, event)
+      yield* Deferred.succeed(reply, undefined)
+      assert.isTrue(Exit.isSuccess(yield* Fiber.join(answer)))
+      yield* state.buffer.flush
+
+      const ended = facts.flatMap((fact) =>
+        fact._tag === "ObligationEnded" && fact.obligation === obligation.id
+          ? [{ reason: fact.reason, evidence: fact.evidence }]
+          : []
+      )
+      assert.deepStrictEqual({ open: state.obligations.has(obligation.id), ended }, {
+        open: false,
+        ended: [{ reason: "resolved", evidence: "cdp:Fetch" }]
+      })
+    }).pipe(Effect.scoped))
+
+  it.effect("does not emit a second ObligationEnded when Targets.ended already removed a rejected in-flight auth obligation", () =>
+    Effect.gen(function*() {
+      const answering = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<void>()
+      const mock = {
+        ...session,
+        start: () => Effect.succeed(Effect.succeed({})),
+        send: (command: { method: string }) =>
+          command.method === "Fetch.continueWithAuth"
+            ? Deferred.succeed(answering, undefined).pipe(
+              Effect.andThen(Deferred.await(reply)),
+              Effect.andThen(Effect.fail(
+                new Protocol.ProtocolError({
+                  reason: new Protocol.Rejected({
+                    method: command.method,
+                    reason: "InvalidArgument",
+                    code: -32602,
+                    description: "Invalid InterceptionId"
+                  })
+                })
+              ))
+            )
+            : Effect.succeed({})
+      } as unknown as ProtocolClient.Session
+      const iframeWire = {
+        ...mock,
+        key: "iframe" as Protocol.SessionKey
+      } as unknown as ProtocolClient.Session
+      const { state, page, target, facts } = yield* withPage(mock)
+      Object.assign(target, { page })
+      state.targets.set(mock, target)
+      const iframe: State.TargetEntry = {
+        ...target,
+        page,
+        kind: "iframe",
+        targetId: "IF1",
+        session: iframeWire,
+        intercepts: "",
+        interceptWrites: undefined,
+        unroutedAuthPauses: undefined,
+        ended: false
+      }
+      state.targets.set(iframeWire, iframe)
+      state.targetsById.set(iframe.targetId, iframe)
+      const url = `${origin}/iframe-auth-gone`
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [url],
+        phases: ["auth"]
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const iframeEvent = { state, target: iframe, received: 0 }
+      const start = sent(url)
+      const pause = { requestId: "F1", frameId: "IF1", resourceType: "Fetch", request: start.request }
+      handlers.apply("Network.requestWillBeSent", start, iframeEvent)
+      handlers.apply("Fetch.requestPaused", { ...pause, networkId: "R1" }, iframeEvent)
+      handlers.apply("Fetch.authRequired", {
+        ...pause,
+        authChallenge: { source: "Server", origin, scheme: "basic", realm: "iframe" }
+      }, iframeEvent)
+      const obligation = [...state.obligations.values()][0]!
+      const answer = yield* Obligations.resolve(state, obligation.id, {
+        _tag: "ProvideCredentials",
+        username: "user",
+        password: "secret",
+        once: true
+      }).pipe(Effect.exit, Effect.forkChild)
+      yield* Deferred.await(answering)
+      handlers.apply("Network.loadingFailed", {
+        requestId: "R1",
+        timestamp: 2,
+        type: "Fetch",
+        errorText: "net::ERR_ABORTED",
+        canceled: true
+      }, iframeEvent)
+      Targets.ended(state, iframe.session, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+      yield* Deferred.succeed(reply, undefined)
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(answer)))
+      yield* state.buffer.flush
+
+      const endedReasons = facts.flatMap((fact) =>
+        fact._tag === "ObligationEnded" && fact.obligation === obligation.id ? [fact.reason] : []
+      )
+      assert.deepStrictEqual({ open: state.obligations.has(obligation.id), endedReasons }, {
+        open: false,
+        endedReasons: ["targetGone"]
+      })
+    }).pipe(Effect.scoped))
+
   it.effect("ends open auth obligations on Network.loadingFailed before ProvideCredentials on a live shared worker and an aborted page request", () =>
     Effect.gen(function*() {
       const run = Effect.fnUntraced(function*(kind: "sharedWorker" | "abortedPage") {
