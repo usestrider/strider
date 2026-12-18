@@ -20,7 +20,7 @@ export const blankUserContext = "default"
 /** A context held back as a possible blank tab, with the frames found in it, which are folded with it. */
 export interface Parked {
   readonly info: Held
-  readonly adopted: boolean
+  adopted: boolean
   /** Whether a tree has listed it, so it is a tab, not a preload a tree has yet to tell from one. */
   listed: boolean
   /** The receive sequence number of its announcement, so a later preload settle only trusts trees received after it. */
@@ -174,7 +174,10 @@ export const hold = (
   if (known !== undefined) {
     refresh(known, info)
     const parked = windows.parked.find((each) => each.info === known)
-    if (parked !== undefined && listed) parked.listed = true
+    if (parked !== undefined) {
+      if (adopted) parked.adopted = true
+      if (listed) parked.listed = true
+    }
     return true
   }
   const parent = info.parent === null || info.parent === undefined ? undefined : find(held, info.parent)

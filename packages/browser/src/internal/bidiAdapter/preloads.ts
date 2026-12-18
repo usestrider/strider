@@ -30,7 +30,7 @@
  * missing, as `getRealms` by context reports window realms. A rebuild from the tree takes any held context's live
  * window realms as `Unsupported` fallback, adds it from that tree, and queries `script.getRealms` concurrently for each
  * added context (`realmsOf`), tracking pending realm queries so `HostBridge.prepare` waits for covered queries and
- * realms destroyed after a reply aren't revived. A tab that took a preload when Firefox made no next one, and that
+ * any realm destroyed while the lookup is pending isn't revived. A tab that took a preload when Firefox made no next one, and that
  * hasn't navigated, is a page only at the next rebuild.
  *
  * The events don't always come in order. A preload's `navigationStarted` and `navigationCommitted` can come before
@@ -99,8 +99,8 @@ interface Held {
 interface PendingRealms {
   readonly contexts: ReadonlySet<string>
   readonly done: Deferred.Deferred<void>
-  /** Realms destroyed while this `realmsOf` batch was pending, mapped to their destruction receive sequence. */
-  readonly destroyed: Map<string, number>
+  /** Realms destroyed while this `realmsOf` batch is pending. */
+  readonly destroyed: Set<string>
 }
 
 interface Preloads {
@@ -361,8 +361,7 @@ export const claim = (
   if (method === "script.realmDestroyed" && preloads.pendingRealms.size > 0) {
     const destroyedRealm = field(params, "realm")
     if (typeof destroyedRealm === "string") {
-      const at = received ?? Infinity
-      for (const pending of preloads.pendingRealms) pending.destroyed.set(destroyedRealm, at)
+      for (const pending of preloads.pendingRealms) pending.destroyed.add(destroyedRealm)
     }
   }
   const event: Recorded = { method, params, received }
@@ -377,8 +376,8 @@ export const claim = (
       return true
     }
     if (
-      state.navigables.has(info.context) || preloads.held.has(info.context) || info.originalOpener !== null ||
-      info.userContext !== "default" || !announced.has(info.url)
+      state.navigables.has(info.context) || preloads.held.has(info.context) || Windows.hidden(state, info.context) ||
+      info.originalOpener !== null || info.userContext !== "default" || !announced.has(info.url)
     ) return false
     const held = makeHeld(received ?? 0, "settling", info.context)
     held.events.push(event)
@@ -462,6 +461,7 @@ export const holdParked = (state: State, info: BrowsingContext.Info, at: number,
       existing.phase = "parked"
       existing.fromReconcile = true
       existing.events = []
+      resolveAdopted(existing)
     }
     return
   }
@@ -639,7 +639,7 @@ const snapshot = (state: State, preloads: Preloads, context: string, held: Held)
         { concurrency: "unbounded" }
       )
       yield* state.buffer.run(() => {
-        if (preloads.held.get(context) !== held) return
+        if (preloads.held.get(context) !== held || held.phase !== "adopting") return
         preloads.held.delete(context)
         if (top === undefined) return
         // Reconstruct window realms alive at `tree.received` from `liveBeforeAdopting` + events `<= tree.received`
@@ -672,19 +672,6 @@ const snapshot = (state: State, preloads: Preloads, context: string, held: Held)
             }
           }
         }
-        // Build realms destroyed in post-tree events up to any given receive sequence
-        const postTreeDestroyedAt = new Map<string, number>()
-        for (const event of held.events) {
-          if (
-            !("run" in event) && event.method === "script.realmDestroyed" &&
-            (event.received === undefined || event.received > tree.received)
-          ) {
-            const realmId = field(event.params, "realm")
-            if (typeof realmId === "string") {
-              postTreeDestroyedAt.set(realmId, event.received ?? Infinity)
-            }
-          }
-        }
         folded(preloads, () => {
           for (const frame of frames) addAdopted(state, frame)
           const batches: Array<{ readonly at: number; readonly realms: ReadonlyArray<Script.RealmInfo> }> = []
@@ -713,12 +700,8 @@ const snapshot = (state: State, preloads: Preloads, context: string, held: Held)
             const existingAtTree: Array<Script.RealmInfo> = []
             const atReply: Array<Script.RealmInfo> = []
             for (const realm of entry.realms) {
-              const destroyedAt = postTreeDestroyedAt.get(realm.realm)
-              if (liveAtTree.has(realm.realm) && (destroyedAt === undefined || destroyedAt > entry.at)) {
-                existingAtTree.push(realm)
-              } else {
-                atReply.push(realm)
-              }
+              if (liveAtTree.has(realm.realm)) existingAtTree.push(realm)
+              else atReply.push(realm)
             }
             if (existingAtTree.length > 0) batches.push({ at: tree.received, realms: existingAtTree })
             if (atReply.length > 0) batches.push({ at: entry.at, realms: atReply })
@@ -764,7 +747,7 @@ const snapshot = (state: State, preloads: Preloads, context: string, held: Held)
       // for the next tree that lists it
       Effect.catch(() =>
         state.buffer.run(() => {
-          if (preloads.held.get(context) !== held) return
+          if (preloads.held.get(context) !== held || held.phase !== "adopting") return
           held.phase = "hidden"
           held.events = []
         })
@@ -852,9 +835,9 @@ export const take = (state: State, context: string): Map<string, Array<Script.Re
 
 /**
  * Folds the realms of contexts a rebuild from the tree added, by concurrent sequenced `script.getRealms` for each,
- * falling back to `fallback` only on `Protocol.Unsupported`, skipping realms already present or destroyed at or after
- * the reply (or after the rebuild for fallback). Registers pending realm-query tracking synchronously so callers like
- * `HostBridge.prepare` can wait via `awaitRealms`.
+ * falling back to `fallback` only on `Protocol.Unsupported`, skipping realms already present or destroyed while the
+ * lookup is pending. Registers pending realm-query tracking synchronously so callers like `HostBridge.prepare` can
+ * wait via `awaitRealms`.
  */
 export const realmsOf = (
   state: State,
@@ -865,7 +848,7 @@ export const realmsOf = (
   const pending: PendingRealms = {
     contexts: new Set(contexts),
     done: Deferred.makeUnsafe<void>(),
-    destroyed: new Map()
+    destroyed: new Set()
   }
   preloads.pendingRealms.add(pending)
   return Effect.suspend(() => {
@@ -880,8 +863,7 @@ export const realmsOf = (
               if (!state.navigables.has(context)) return
               folded(preloads, () => {
                 for (const realm of result.realms) {
-                  const destroyedAt = pending.destroyed.get(realm.realm)
-                  if (!state.realms.has(realm.realm) && (destroyedAt === undefined || destroyedAt < received)) {
+                  if (!state.realms.has(realm.realm) && !pending.destroyed.has(realm.realm)) {
                     apply(state, "script.realmCreated", realm, received)
                   }
                 }
