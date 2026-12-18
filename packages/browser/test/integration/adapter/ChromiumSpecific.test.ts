@@ -2077,6 +2077,23 @@ describe("Chromium adapter, CDP only", () => {
                 "Dropped",
                 order.join(", ")
               )
+
+              // The host starts the drag. A document bubble listener sees it and stops further propagation.
+              order.length = 0
+              const stopped = `<div id="host" draggable="true" style="width:80px;height:80px"></div>
+                <script>
+                  host.attachShadow({mode:"closed"}).innerHTML='<div style="width:80px;height:80px">Source</div>';
+                  document.addEventListener("dragstart", event => event.stopPropagation());
+                </script>
+                <div id="target" style="width:80px;height:80px" ondragover="event.preventDefault()"
+                  ondrop="this.textContent='Dropped'">Target</div>`
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(stopped)}`, { waitUntil: "load" })
+              yield* page.locator("#host").dragTo(page.locator("#target"))
+              assert.strictEqual(
+                yield* page.locator("#target").evaluate((el) => el.textContent),
+                "Dropped",
+                order.join(", ")
+              )
             }).pipe(Effect.provide(backend))
           }),
         timeout
