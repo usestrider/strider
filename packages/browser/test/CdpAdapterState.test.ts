@@ -11653,6 +11653,14 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
     const prefixTrailPad = "z".repeat(49)
     const prefixTrailFirstLine = `${"a".repeat(52)}${prefixTrailPad}`
     const prefixTrailMessage = `${prefixTrailFirstLine}\n${prefixTopFrame}\n${prefixTrailPad}`
+    const suffixTopFrame = "    at f (x:1:1)"
+    const inherited100 = "x".repeat(100)
+    const inheritedRepeated = `${"x".repeat(60)}\n    at fake`
+    const repeatedTopFrame = "    at f (test.js:1:12)"
+    const suffixMsg = `${"z".repeat(60)}${"\n    at a".repeat(6)}`
+    const suffixMsgTopUrl = "https://example.test/abc"
+    const suffixMsgTopFrame = `    at f (${suffixMsgTopUrl}:1:1)`
+    const suffixNonShortTail = "\n    at extra: foo\n    at f (https://ab.test:1:1)"
 
     // 1. Shortened own message ending in stack location, shortened ownStack with `at >= 0`
     emit(1, loadDescription, [
@@ -12148,6 +12156,71 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
       false,
       [callFrame("origin", "https://example.test/app.js", 9, 1)]
     )
+    // 53. `Unknown` stack hint with `"\n    at extra"` visible in `stackSuffix` and `callFrames` matching only `topFrame` -> preserves inherited 100-char message
+    emit(
+      53,
+      `E: ${inherited100}\n    at extra\n${suffixTopFrame}`,
+      [{ name: "stack", type: "string", value: shorten(`${inherited100}\n    at extra\n${suffixTopFrame}`) }],
+      false,
+      [callFrame("f", "x", 1, 1)]
+    )
+    // 54. `Unknown` stack hint with duplicated `"\n    at e1\n    at e1"` visible in `stackSuffix` -> half-split honors `maxIndex`
+    emit(
+      54,
+      `E: ${inherited100}\n    at e1\n    at e1\n${suffixTopFrame}`,
+      [{ name: "stack", type: "string", value: shorten(`${inherited100}\n    at e1\n    at e1\n${suffixTopFrame}`) }],
+      false,
+      [callFrame("f", "x", 1, 1)]
+    )
+    // 55. `Unknown` stack hint with repeated-tail inherited message and `"\n    at fake\n    at extra"` visible in `stackSuffix` -> rejects `realStart` past `maxIndex` and splits at the second `"\n    at fake"`
+    emit(
+      55,
+      `E: ${inheritedRepeated}\n    at fake\n    at extra\n${repeatedTopFrame}`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`Error: ${inheritedRepeated}\n    at extra\n${repeatedTopFrame}`)
+        }
+      ],
+      false,
+      [callFrame("f", "test.js", 1, 12)]
+    )
+    // 56. `messageAt` with shortened own message and `Unknown` `maxIndex` before `realStart` -> preserves exact 114-char message
+    emit(
+      56,
+      `Error: ${suffixMsg}\n    at a\n${suffixMsgTopFrame}`,
+      [
+        { name: "message", type: "string", value: shorten(suffixMsg) },
+        { name: "stack", type: "string", value: shorten(`${"z".repeat(60)}\n    at a\n${suffixMsgTopFrame}`) }
+      ],
+      false,
+      [callFrame("f", suffixMsgTopUrl, 1, 1)]
+    )
+    // 57. `messageAt` with non-shortened own message (`suffix === undefined`) rejects a boundary past `Unknown` `maxIndex`
+    emit(
+      57,
+      `A: B${suffixNonShortTail}`,
+      [
+        { name: "message", type: "string", value: "foo" },
+        { name: "stack", type: "string", value: shorten(`${"x".repeat(60)}${suffixNonShortTail}`) }
+      ]
+    )
+    // 58. `messageAt` with non-shortened own message (`suffix === undefined`) accepts the boundary at `Unknown` `maxIndex`
+    emit(
+      58,
+      `A: B: foo${suffixNonShortTail}`,
+      [
+        { name: "message", type: "string", value: "foo" },
+        { name: "stack", type: "string", value: shorten(`${"x".repeat(60)}${suffixNonShortTail}`) }
+      ]
+    )
+    // 59. `stackHint` with `at >= 0` in `stackPrefix` and `!description.endsWith(stackSuffix)` does not treat frames as absent
+    emit(
+      59,
+      "E: boom\n    at real (a.js:1:1)",
+      [{ name: "stack", type: "string", value: shorten(`Error\n    at foo (${"a".repeat(100)}.js:1:1)`) }]
+    )
 
     yield* state.buffer.flush
     const exceptions = facts
@@ -12206,6 +12279,13 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
       ["Error", "first\n    at fake\nlast", true],
       ["Error", prefixDupMessage, true],
       ["Error", prefixTrailMessage, true],
-      ["Error", prefixDupFirstLine, true]
+      ["Error", prefixDupFirstLine, true],
+      ["E", inherited100, true],
+      ["E", inherited100, true],
+      ["E", inheritedRepeated, true],
+      ["Error", suffixMsg, true],
+      ["A: B", "foo", true],
+      ["A: B", "foo", true],
+      ["E", "boom", true]
     ])
   }).pipe(Effect.scoped))

@@ -964,6 +964,20 @@ describe("Chromium adapter, CDP only", () => {
                 "E",
                 "x".repeat(100),
                 true
+              ],
+              // Shortened own message repeating "\n    at a" with an extra "\n    at a" visible in the stack preview's suffix.
+              [
+                `setTimeout(eval(${
+                  JSON.stringify(`(function f() {
+                    const e = new Error("z".repeat(60) + "\\n    at a".repeat(6))
+                    const top = e.stack.split("\\n")[7]
+                    e.stack = "z".repeat(60) + "    at a\\n    at a\\n" + top
+                    throw e
+                  })\n//# sourceURL=https://example.test`)
+                }))`,
+                "Error",
+                "z".repeat(60) + "\n    at a".repeat(6),
+                true
               ]
             ]
             const html = `<script>globalThis.throws = [${
