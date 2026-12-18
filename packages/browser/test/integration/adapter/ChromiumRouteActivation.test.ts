@@ -8,6 +8,7 @@ import { assert, describe, layer } from "@effect/vitest"
 import { Browser, Dialog, type Page, Route } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
@@ -46,9 +47,11 @@ describe("Chromium route activation", () => {
           const { origin } = yield* site
           const page = yield* Browser.newPage()
           yield* page.goto(`${origin}/hello`, { waitUntil: "load" })
+          const { offset, slack } = yield* clockOffset(page)
           yield* page.evaluateInMainWorld(() => {
             const results: Array<{ at: number; text: string }> = []
             const started: Array<number> = []
+            ;(globalThis as any).__paused = true
             ;(globalThis as any).__results = results
             ;(globalThis as any).__started = started // Pauses the timer, and says whether every request started before a time has its result
             ;(globalThis as any).__settled = (before: number) => {
@@ -69,7 +72,6 @@ describe("Chromium route activation", () => {
               )
             }, 2)
           })
-          const { offset, slack } = yield* clockOffset(page)
           for (let sample = 0; sample < 30; sample++) {
             yield* page.evaluateInMainWorld(() => {
               ;(globalThis as any).__paused = false
@@ -79,8 +81,8 @@ describe("Chromium route activation", () => {
             const [declared, removing] = yield* Effect.scoped(Effect.gen(function*() {
               yield* page.route(`${origin}/json*`, () => Route.fulfill(HttpServerResponse.text("routed")))
               const declared = now()
-              // Long enough for the timer to start several requests under the route
-              yield* Effect.sleep("30 millis")
+              // Long enough for the timer to start several requests inside (declared + slack, removing - slack)
+              yield* Effect.sleep(Duration.millis(Math.ceil(30 + 2 * slack)))
               const removing = now()
               // A request the route paused but hasn't decided goes on when the route is removed, so the route stays
               // until every request started under it has its result
@@ -98,17 +100,19 @@ describe("Chromium route activation", () => {
             yield* Effect.sleep("30 millis")
             const results = yield* page.evaluateInMainWorld(() => {
               ;(globalThis as any).__started.length = 0
-              return (globalThis as any).__results.splice(0)
+              return (globalThis as any).__results.splice(0) as Array<{ at: number; text: string }>
             })
-            const missed = (results as Array<{ at: number; text: string }>).filter((result) =>
-              result.at - offset > declared + slack && result.at - offset < removing - slack && result.text !== "routed"
+            const inWindow = results.filter((result) =>
+              result.at - offset > declared + slack && result.at - offset < removing - slack
             )
+            const missed = inWindow.filter((result) => result.text !== "routed")
             assert.deepStrictEqual(missed, [], `sample ${sample}: requests started after the route was declared`)
-            assert.isTrue(
-              (results as Array<{ at: number; text: string }>).some((result) =>
-                result.at - offset > declared + slack && result.at - offset < removing - slack
-              ),
-              `sample ${sample}: no request started under the route`
+            assert.isAbove(
+              inWindow.length,
+              0,
+              `sample ${sample}: no request started under the route (window=${
+                (removing - declared - 2 * slack).toFixed(1)
+              }ms, slack=${slack.toFixed(1)}ms, results=${results.length})`
             )
           }
         })),
@@ -141,7 +145,7 @@ describe("Chromium route activation", () => {
           yield* page.route(`${origin}/json*`, () =>
             Effect.sync(() => routed++).pipe(Effect.andThen(Route.fulfill(HttpServerResponse.text("routed")))))
           const declared = now()
-          yield* Effect.sleep("300 millis")
+          yield* Effect.sleep(Duration.millis(Math.ceil(300 + 2 * slack)))
           const releasing = now()
           yield* release
           yield* Fiber.join(navigating)
