@@ -665,6 +665,11 @@ describe("Chromium adapter, CDP only", () => {
             const literal100Ellipsis = `${"a".repeat(50)}…${"b".repeat(49)}`
             const firstLine101 = `${"a".repeat(50)}XX${stackLocation.slice(-49)}`
             const messageWithAmbiguousCandidate = `${firstLine101}\n    at ${stackLocation}`
+            const prefixEvalUrl = `https://example.test/${"scripts/".repeat(10)}prefix.js`
+            const prefixTopFrame = `    at f (${prefixEvalUrl}:1:26)`
+            const prefixDupMessage = `${"a".repeat(52)}${prefixTopFrame.slice(-49)}\n${prefixTopFrame}`
+            const prefixTrailPad = "z".repeat(49)
+            const prefixTrailMessage = `${"a".repeat(52)}${prefixTrailPad}\n${prefixTopFrame}\n${prefixTrailPad}`
             const cases: ReadonlyArray<readonly [string, string, string, boolean]> = [
               // Wire-ambiguous shortened copied-stack cases: with no own `message` preview and unmatched `callFrames`,
               // a repeated V8 location-frame line is byte-for-byte identical on the wire to a copied recursive stack,
@@ -922,6 +927,26 @@ describe("Chromium adapter, CDP only", () => {
                 `throw new Error("a".repeat(60) + "b".repeat(49) + "\\n    at fake\\n" + "b".repeat(49))`,
                 "Error",
                 repeatedSuffix,
+                true
+              ],
+              [
+                `eval(${
+                  JSON.stringify(
+                    `function f() { const e = new Error(); const top = e.stack.split("\\n")[1]; e.message = "a".repeat(52) + top.slice(-49) + "\\n" + top; throw e } f()\n//# sourceURL=${prefixEvalUrl}`
+                  )
+                })`,
+                "Error",
+                prefixDupMessage,
+                true
+              ],
+              [
+                `eval(${
+                  JSON.stringify(
+                    `function f() { const e = new Error(); const top = e.stack.split("\\n")[1]; const z = "z".repeat(49); e.message = "a".repeat(52) + z + "\\n" + top + "\\n" + z; throw e } f()\n//# sourceURL=${prefixEvalUrl}`
+                  )
+                })`,
+                "Error",
+                prefixTrailMessage,
                 true
               ]
             ]

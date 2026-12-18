@@ -11645,6 +11645,14 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
     const ellipsisFrame = `${stackUrlPrefix}…${stackUrlSuffix}`
     const longPrefixStack = `Error\n    at ${stackUrlPrefix}123456\n    at ${nonEllipsisFrame}`
     const literal100Stack = `Error\n    at ${ellipsisFrame}`
+    const prefixTopUrl = `https://example.test/${"scripts/".repeat(10)}app.js`
+    const prefixTopFrame = `    at f (${prefixTopUrl}:1:2)`
+    const prefixOwnStack = `Error\n${prefixTopFrame}\n    at outer (https://example.test/app.js:2:1)`
+    const prefixDupFirstLine = `${"a".repeat(52)}${prefixTopFrame.slice(-49)}`
+    const prefixDupMessage = `${prefixDupFirstLine}\n${prefixTopFrame}`
+    const prefixTrailPad = "z".repeat(49)
+    const prefixTrailFirstLine = `${"a".repeat(52)}${prefixTrailPad}`
+    const prefixTrailMessage = `${prefixTrailFirstLine}\n${prefixTopFrame}\n${prefixTrailPad}`
 
     // 1. Shortened own message ending in stack location, shortened ownStack with `at >= 0`
     emit(1, loadDescription, [
@@ -12101,6 +12109,45 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
         { name: "stack", type: "string", value: literal100Stack }
       ]
     )
+    // 50. `Prefix` stack hint with matching `callFrames` and duplicated real top frame in shortened `e.message` -> preserves full message
+    emit(
+      50,
+      `Error: ${prefixDupMessage}\n${prefixTopFrame}\n    at outer (https://example.test/app.js:2:1)`,
+      [
+        { name: "message", type: "string", value: shorten(prefixDupMessage) },
+        { name: "stack", type: "string", value: shorten(prefixOwnStack) }
+      ],
+      false,
+      [
+        callFrame("f", prefixTopUrl, 1, 2),
+        callFrame("outer", "https://example.test/app.js", 2, 1)
+      ]
+    )
+    // 51. `Prefix` stack hint with matching `callFrames` and non-frame trailing line after `Prefix`-matching line -> preserves full message
+    emit(
+      51,
+      `Error: ${prefixTrailMessage}\n${prefixTopFrame}\n    at outer (https://example.test/app.js:2:1)`,
+      [
+        { name: "message", type: "string", value: shorten(prefixTrailMessage) },
+        { name: "stack", type: "string", value: shorten(prefixOwnStack) }
+      ],
+      false,
+      [
+        callFrame("f", prefixTopUrl, 1, 2),
+        callFrame("outer", "https://example.test/app.js", 2, 1)
+      ]
+    )
+    // 52. `Prefix` stack hint with unmatched `callFrames` for the duplicated top-frame payload -> fallback loop still cuts at `firstFrame`
+    emit(
+      52,
+      `Error: ${prefixDupMessage}\n${prefixTopFrame}\n    at outer (https://example.test/app.js:2:1)`,
+      [
+        { name: "message", type: "string", value: shorten(prefixDupMessage) },
+        { name: "stack", type: "string", value: shorten(prefixOwnStack) }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 9, 1)]
+    )
 
     yield* state.buffer.flush
     const exceptions = facts
@@ -12156,6 +12203,9 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
       ["Error", firstLine101, true],
       ["E", "boom", true],
       ["E", "first\n    at fake\nlast", true],
-      ["Error", "first\n    at fake\nlast", true]
+      ["Error", "first\n    at fake\nlast", true],
+      ["Error", prefixDupMessage, true],
+      ["Error", prefixTrailMessage, true],
+      ["Error", prefixDupFirstLine, true]
     ])
   }).pipe(Effect.scoped))
