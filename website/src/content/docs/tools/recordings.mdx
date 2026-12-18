@@ -221,17 +221,22 @@ const cartFixture = Effect.fn("cartFixture")(function*(page: Page.Page) {
 
 - With the default `detail: "full"`, `pages` holds one entry per top-level document load, keyed by its document id,
   with `pageTimings.onContentLoad` and `onLoad` when reached. Once each top-level document finishes loading, the
-  recording makes one best-effort round trip into the page (apart from any operation) to read its `<title>`, keeping
-  an empty `<title>` as `""` and falling back to the document's URL (redacted unless `include` names
-  `"credentials"`) if the read fails or the page moves on. Requests from iframes and dedicated workers share their
-  top-level document's `pageref` while keeping their own frame in `_frameref`. With `detail: "minimal"`, `pages` is
-  empty, entries omit `pageref`, and no title reads are made.
+  recording performs one best-effort `<title>` read (apart from any operation), keeping an empty `<title>` as `""` and
+  falling back to the document's URL (redacted unless `include` names `"credentials"`) if the read fails or the page
+  moves on. On a cold document, that read may first pay one-time setup work: creating the isolated world or sandbox on
+  Chromium and Firefox, or installing the query engine in the page's world on stock WebKit (reinstalling it if
+  missing). Requests from iframes and dedicated workers share their top-level document's `pageref` while keeping their
+  own frame in `_frameref`. With `detail: "minimal"`, `pages` is empty, entries omit `pageref`, and no title reads are
+  made.
 - Timings are Strider's own measurements, not the [page clock](/docs/events/page-clock)'s, so they
   compare across browsers.
 - `entries`, a watchable number, counts what the recording has. Wait for the response a fixture is for, as above,
   rather than for a count, which any call the page load made satisfies.
-- `exportHar` writes what's recorded so far. With `inFlightAtStop: "wait"`, it first waits for the requests in
-  flight; otherwise they're marked incomplete. The recording stops when its scope closes.
+- `exportHar` snapshots and writes what's recorded so far, awaiting pending `<title>` reads (and the bodies of
+  already-ended requests) present at the export cutoff under its budget in both `inFlightAtStop` modes. With
+  `inFlightAtStop: "wait"`, it also waits for requests still in flight; otherwise they're marked incomplete. Stopping
+  the recording (`remove` or scope close) may interrupt in-flight title reads under the default `"markIncomplete"`,
+  and drains them under `"wait"`.
 - `exportHar` writes the HAR a piece at a time, so a failed or interrupted export removes the file it was writing
   and doesn't restore one that was there before. Body files it wrote into `resourcesDir` stay. A zip
   (`content: "attach"` without `resourcesDir`) is built in memory first, so a HAR that can't be encoded leaves a

@@ -98,9 +98,10 @@ export interface Options {
    * **Details**
    *
    * With `"full"` (the default), the recording writes one page per top-level document load, records `pageTimings`
-   * (`onContentLoad` and `onLoad`), and reads each top-level document's `<title>` from the page once it finishes
-   * loading (one extra round trip into the page per load, best effort, falling back to the document's URL redacted
-   * unless `include` names `"credentials"`).
+   * (`onContentLoad` and `onLoad`), and performs one best-effort `<title>` read per top-level load once the document
+   * finishes loading (falling back to the document's URL redacted unless `include` names `"credentials"`). On a cold
+   * document, that read may first pay one-time setup work: creating the isolated world or sandbox on Chromium and
+   * Firefox, or installing the query engine in the page's world on stock WebKit (reinstalling it if missing).
    *
    * With `"minimal"`, entries leave out headers, cookies, `postData`, timings, `pageref`, the server's address and
    * TLS details, and sizes: request and response `bodySize` are -1, and `_transferSize` and `content.compression`
@@ -129,6 +130,13 @@ export interface Options {
   readonly webSocketFrames?: boolean | WebSocketObservation.Options | undefined
   /**
    * Whether stopping and exporting wait for requests still in flight, or mark them incomplete.
+   *
+   * **Details**
+   *
+   * `exportHar` awaits pending `<title>` reads (and the bodies of already-ended requests) present at the export
+   * cutoff under its budget in both modes. Stopping (`remove` or scope close) may interrupt in-flight title reads
+   * under `"markIncomplete"` (leaving affected pages to fall back to their redacted URL), and drains pending title
+   * reads under `"wait"`.
    *
    * @default "markIncomplete"
    */
@@ -216,12 +224,16 @@ export interface Recording extends Declaration.Registration {
  *   `content` is `"omit"`, the response body, read as the hop finishes.
  * - With `detail: "full"` (the default), `pages` has one page per top-level document committed while it records,
  *   keyed by the document's id, even for a document the browser sends no request for, such as a `data:` URL, and
- *   whatever `url` filters out. Once a top-level document reaches `complete`, the recording makes one best-effort
- *   round trip into the page (apart from any operation; in the utility world on Chromium and Firefox, or through the
- *   engine in the page's world on stock WebKit) to read its `<title>`. An empty `<title>` stays `""`; if the read
- *   fails or the page has already navigated away, `title` falls back to the document's URL, with credentials redacted
- *   unless `include` names `"credentials"`. `pageTimings` records `onContentLoad` and `onLoad` relative to the
- *   page's start when each lifecycle event is reached.
+ *   whatever `url` filters out. Once a top-level document reaches `complete`, the recording performs one best-effort
+ *   `<title>` read per top-level load (apart from any operation; in the utility world on Chromium and Firefox, or
+ *   through the query engine in the page's world on stock WebKit). On a cold document, that read may first pay
+ *   one-time setup work: creating the isolated world or sandbox on Chromium and Firefox, or installing the query
+ *   engine in the page's world on stock WebKit (reinstalling it if missing). An empty `<title>` stays `""`; if the
+ *   read fails or the page has already navigated away, `title` falls back to the document's URL, with credentials
+ *   redacted unless `include` names `"credentials"`. `pageTimings` records `onContentLoad` and `onLoad` relative to
+ *   the page's start when each lifecycle event is reached. `exportHar` awaits pending title reads present at its
+ *   cutoff under its budget in both `inFlightAtStop` modes, while stopping (`remove` or scope close) may interrupt
+ *   in-flight title reads under `"markIncomplete"` and drains them under `"wait"`.
  * - Each full-detail entry's `pageref` names its top-level document: an iframe's or dedicated worker's requests share
  *   their top-level document's `pageref` while keeping their own frame in `_frameref`; a request whose frame is
  *   unknown (such as a Chromium or WebKit WebSocket handshake) names its page's document with no `_frameref`, and a

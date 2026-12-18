@@ -14,16 +14,22 @@
  *   navigable), so iframe and dedicated-worker requests share their top-level document's `pageref` while keeping
  *   their own `_frameref`; shared/service worker and unattributed context requests have neither. When `readTitles` is
  *   true (`Har.record` at `detail: "full"`), the first top-level `Loaded` event of each recorded load queues one
- *   detached, best-effort `Runtime.readTitle` read (ignoring later `document.open()`/`setContent` loads and iframes);
- *   an empty `<title>` stays `""`, and failures or navigations away fall back to the document's redacted URL.
- *   `pageTimings.onContentLoad` and `onLoad` are measured from the page's start when first reached. Traces pass
- *   `readTitles: false` and `pageRef: "page"` so `trace.network` keeps the top-level `NavigableId` as `pageref`
- *   (matching `pageId` in `trace.trace`, including for iframe requests) with zero title reads.
+ *   detached, best-effort `Runtime.readTitle` read (ignoring later `document.open()`/`setContent` loads and iframes;
+ *   on a cold document this may first create the isolated world/sandbox on Chromium and Firefox, or install the query
+ *   engine in the page's world on stock WebKit, reinstalling if missing); an empty `<title>` stays `""`, and failures
+ *   or navigations away fall back to the document's redacted URL. `pageTimings.onContentLoad` and `onLoad` are
+ *   measured from the page's start when first reached. Traces pass `readTitles: false` and `pageRef: "page"` so
+ *   `trace.network` keeps the top-level `NavigableId` as `pageref` (matching `pageId` in `trace.trace`, including for
+ *   iframe requests) with zero title reads.
  * - **Order.** A request, a load, a lifecycle timestamp, a connection or a frame is recorded as the event is
  *   published, inside the fold (`Events.observe`), so entries, loads and frames are in the order they were published,
  *   and an event published before stopping or an export, such as a navigation's before `goto` returns, is in the HAR.
- *   Nothing published after stopping is. Reading a hop's bodies and a document's title is left to fibers, which
- *   exporting drains and awaits under `Operation.budget`, and stopping drains when `inFlightAtStop: "wait"`.
+ *   Nothing published after stopping is. Reading a hop's bodies and a document's title is left to fibers. Exporting
+ *   drains queued hops and title reads, snapshots the entries and loads at that cutoff, awaits the cutoff's pending
+ *   body and title reads (and in-flight hops under `inFlightAtStop: "wait"`) under `Operation.budget`, and writes
+ *   frozen copies of those cutoff items so later loads, lifecycle updates, or frames don't leak into the export.
+ *   Stopping (`remove` or scope close) may interrupt in-flight title reads under `"markIncomplete"`, and drains them
+ *   under `"wait"`.
  * - **Times.** An entry's `startedDateTime`, and a page's when it starts with a request, is when the browser started
  *   the hop, by the browser's wall clock (`NetworkRequest`'s `wallTime`), so a busy host doesn't date it late; a
  *   page that starts with a load uses wall time anchored as the recording starts (`Recordings.wallTime`). Timings
