@@ -16,8 +16,11 @@
  *
  * A case that fails or is interrupted resets the shared context uninterruptibly (`reset`), draining notes and replacing
  * the context (recycling the browser if at the page limit) without probing old origins or reading cookies, and without
- * masking the case's own failure. When a case is interrupted, `newPage`'s finalizer skips `readStorage` and
- * `shared.read` so a stalled page closes within Vitest's hook timeout while `reset` still isolates the next case.
+ * masking the case's own failure. When a case is interrupted before `newPage`'s finalizer starts, the finalizer skips
+ * `readStorage` and `shared.read` (and runs no stalled-read probes) so a stalled page closes promptly; when an
+ * interrupt arrives during an ongoing closing read, the bounded teardown finishes and `guard` serializes cases through
+ * `exclusive` so the next guarded case waits until the predecessor's finalizers and `reset` complete. Concurrent
+ * recovery after a failed `reset` is serialized through one acquisition so callers share the replacement context.
  */
 import { assert, type Vitest } from "@effect/vitest"
 import { Browser, Deadline, type Page, type StorageState, UserContext } from "@usestrider/browser"
@@ -30,6 +33,7 @@ import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
+import * as Semaphore from "effect/Semaphore"
 import type { TestContext, TestOptions } from "vitest"
 import type * as Adapter from "../../../src/internal/adapter.ts"
 import type * as BoundedAdapter from "../../../src/internal/boundedAdapter.ts"
@@ -169,6 +173,8 @@ const readPage = Effect.fnUntraced(
 
 export class Shared extends Context.Service<Shared, {
   readonly current: Effect.Effect<UserContext.UserContext>
+  /** Serializes guarded cases so a case cannot start before its predecessor finishes teardown and `reset`. */
+  readonly exclusive: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
   /** Reads, from a case's page about to close, the storage its context's documents committed at, and notes it. */
   readonly read: (page: Page.Page) => Effect.Effect<void>
   /** The scope that lives as long as the suite: background work the harness still owns runs in it. */
@@ -188,11 +194,14 @@ export const layer = <E>(backend: Layer.Layer<Browser.Browser, E>) =>
     Effect.gen(function*() {
       const browser = yield* Browser.Browser
       const outer = yield* Effect.scope
-      // Set when the suite runs over `recycling` (Firefox): its browser is replaced in `settle` or `reset`, after the case's scope has closed, once it has opened 100 pages and nothing the harness owns is live (pages Firefox opens itself don't count).
+      // Set when the suite runs over `recycling` (Firefox): its browser is replaced in `settle`, `reset`, or recovery `open`, after the case's scope has closed, once it has opened 100 pages (or a prior relaunch failed) and nothing the harness owns is live (pages Firefox opens itself don't count).
       const recycler = yield* Effect.serviceOption(Recycler)
       const declared = new Set<Declared>()
       const watched = new WeakSet<object>()
+      const turn = Semaphore.makeUnsafe(1)
+      const openLock = Semaphore.makeUnsafe(1)
       const open = Effect.gen(function*() {
+        if (Option.isSome(recycler)) yield* recycler.value.run
         const scope = yield* Scope.fork(outer)
         return yield* Effect.gen(function*() {
           const context = yield* browser.newContext().pipe(Scope.provide(scope))
@@ -225,8 +234,16 @@ export const layer = <E>(backend: Layer.Layer<Browser.Browser, E>) =>
         return stats.pages >= stats.limit
       })
 
-      const replace = Effect.fnUntraced(
-        function*(recycle: boolean) {
+      const ensureOpen = openLock.withPermits(1)(
+        Effect.uninterruptible(Effect.gen(function*() {
+          if (held !== undefined) return held
+          held = yield* open
+          return held
+        }))
+      )
+
+      const replace = openLock.withPermits(1)(
+        Effect.uninterruptible(Effect.gen(function*() {
           const previous = held
           held = undefined
           if (previous !== undefined) {
@@ -235,10 +252,8 @@ export const layer = <E>(backend: Layer.Layer<Browser.Browser, E>) =>
               yield* Effect.logError("Shared context disposal failed", closed.cause)
             }
           }
-          if (recycle) yield* Option.getOrThrow(recycler).run.pipe(Operation.detached)
           held = yield* open
-        },
-        Effect.uninterruptible
+        }))
       )
 
       const left = Effect.fnUntraced(function*(current: Held) {
@@ -270,13 +285,9 @@ export const layer = <E>(backend: Layer.Layer<Browser.Browser, E>) =>
         current: Effect.suspend(() =>
           held !== undefined
             ? Effect.succeed(held.context)
-            : Effect.uninterruptible(
-              Effect.map(open.pipe(Effect.orDie), (opened) => {
-                held = opened
-                return opened.context
-              })
-            )
+            : Effect.map(ensureOpen.pipe(Effect.orDie), (opened) => opened.context)
         ),
+        exclusive: (effect) => turn.withPermits(1)(effect),
         owner: outer,
         note: (found) => Effect.sync(() => void notes.push(...found)),
         read: (page) =>
@@ -288,13 +299,13 @@ export const layer = <E>(backend: Layer.Layer<Browser.Browser, E>) =>
           }),
         reset: Effect.uninterruptible(Effect.gen(function*() {
           notes.length = 0
-          yield* replace(yield* shouldRecycle)
+          yield* replace
         })),
         settle: Effect.uninterruptible(Effect.gen(function*() {
           const current = held
           if (current === undefined) {
             const found = notes.splice(0)
-            yield* replace(yield* shouldRecycle)
+            yield* replace
             return [...new Set(found)]
           }
           // A top-level origin no closing page read, as one whose page the case closed itself, is read from a page
@@ -316,7 +327,7 @@ export const layer = <E>(backend: Layer.Layer<Browser.Browser, E>) =>
           const checked = yield* Effect.exit(left(current))
           const recycle = yield* shouldRecycle
           if (Exit.isFailure(checked)) {
-            const replaced = yield* Effect.exit(replace(recycle))
+            const replaced = yield* Effect.exit(replace)
             if (Exit.isFailure(replaced)) {
               yield* Effect.logError("Shared context replacement failed", replaced.cause)
             }
@@ -324,7 +335,7 @@ export const layer = <E>(backend: Layer.Layer<Browser.Browser, E>) =>
           }
           const found = checked.value
           if (found.length > 0 || unread || recycle) {
-            yield* replace(recycle)
+            yield* replace
           }
           return found
         }))
@@ -460,9 +471,10 @@ export const current = Effect.gen(function*() {
 
 /**
  * A page in the shared context, closed with the scope. Before it closes, the context's cookies and storage are read
- * from it while its document is still there, under a detached 5-second deadline; when the scope exits due to
- * interruption, the read is skipped so a stalled page closes promptly while `guard`'s `reset` still isolates the
- * context.
+ * from it while its document is still there, under a detached 5-second deadline. If the scope is already interrupted
+ * when the finalizer starts, the read (and any stalled-read probes) is skipped so a stalled page closes promptly; if
+ * an interrupt arrives once the read is already running, the bounded teardown finishes while `guard`'s `exclusive`
+ * turn holds the next case until `reset` completes.
  */
 export const newPage = Effect.gen(function*() {
   const shared = yield* Shared
@@ -480,9 +492,10 @@ export const newPage = Effect.gen(function*() {
 })
 
 /**
- * The suite's cases, each checked once its scope has closed: a passing case that left anything in the shared context
- * fails, naming what it left. A case that failed or was interrupted resets the shared context uninterruptibly and
- * reports its own failure.
+ * The suite's cases, serialized through `Shared.exclusive` and checked once each case's scope has closed: a passing
+ * case that left anything in the shared context fails, naming what it left. A case that failed or was interrupted
+ * resets the shared context uninterruptibly before releasing the turn, so even if teardown outlasts Vitest's hook
+ * timeout the next guarded case waits for `reset` to finish, and reports its own failure.
  */
 export const guard = <R>(it: { readonly effect: Vitest.Tester<R | Shared | Scope.Scope> }) => ({
   effect: <A, E>(
@@ -491,20 +504,22 @@ export const guard = <R>(it: { readonly effect: Vitest.Tester<R | Shared | Scope
     timeout?: number | TestOptions
   ) =>
     it.effect(name, (context) =>
-      Effect.uninterruptibleMask((restore) =>
-        Effect.gen(function*() {
-          const shared = yield* Shared
-          const exit = yield* Effect.exit(restore(Effect.scoped(self(context))))
-          if (Exit.isFailure(exit)) {
-            const reset = yield* Effect.exit(shared.reset)
-            if (Exit.isFailure(reset)) {
-              yield* Effect.logError("Shared context reset failed", reset.cause)
-            }
-            return yield* exit
-          }
-          const left = yield* shared.settle
-          assert.deepStrictEqual(left, [], `"${name}" left in the shared context: ${left.join("; ")}`)
-          return exit.value
-        })
-      ), timeout)
+      Effect.flatMap(Effect.service(Shared), (shared) =>
+        shared.exclusive(
+          Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function*() {
+              const exit = yield* Effect.exit(restore(Effect.scoped(self(context))))
+              if (Exit.isFailure(exit)) {
+                const reset = yield* Effect.exit(shared.reset)
+                if (Exit.isFailure(reset)) {
+                  yield* Effect.logError("Shared context reset failed", reset.cause)
+                }
+                return yield* exit
+              }
+              const left = yield* shared.settle
+              assert.deepStrictEqual(left, [], `"${name}" left in the shared context: ${left.join("; ")}`)
+              return exit.value
+            })
+          )
+        )), timeout)
 })

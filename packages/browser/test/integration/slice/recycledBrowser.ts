@@ -4,14 +4,16 @@
  * file's many cases, which stalls a 7 GB runner. `recycling` gives a suite a Browser that can be replaced by a new
  * launch once it has opened `limit` pages (100).
  *
- * What the code guarantees: the replacement happens only when `Recycler.run` is called (the shared context's `settle`
- * or `reset`, after a case's scope has closed), and only when nothing the harness owns is live. A page is the harness's while it is
+ * What the code guarantees: the replacement happens only when `Recycler.run` is called (the shared context's `settle`,
+ * `reset` or recovery `open`, after a case's scope has closed), and only when nothing the harness owns is live. A page is the harness's while it is
  * open and the library owns it (the model's page `owner`: the scope that created it through `createPage`, or for a popup,
  * its opener's, which holds only when Firefox reports the popup's opener and that opener is owned); pages Firefox opens itself (its `about:blank` and `about:newtab`) have no owner and never block, with
  * no exemption by URL or time. Live contexts and leases are tracked in the proxy: whatever `newContext`, `newPage` or the
  * default context's `control` hands out stays live until the scope that acquired it closes. The browser's own model
  * exposes no such state for contexts, so those three entry points are wrapped. The old browser's scope is closed and
- * awaited before the next launch. Never at `newContext`, which is not a boundary.
+ * awaited before the next launch, and `run` is serialized and uninterruptible. If a relaunch fails, the retired browser
+ * is already detached so the proxy refuses to forward calls or reads to it, `due` stays true, `launches` only counts
+ * successful launches, and the next `run` launches a fresh browser. Never at `newContext`, which is not a boundary.
  *
  * What it does not: suites that do not call `settle` or `reset` (cases that make their own contexts) are never replaced, and a
  * value kept from before a replacement still belongs to the old browser. Nothing under `src/` changes.
@@ -23,6 +25,7 @@ import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
+import * as Semaphore from "effect/Semaphore"
 import { appendFileSync, mkdirSync } from "node:fs"
 import * as Handles from "../../../src/internal/handles.ts"
 import { sharedAcquisition } from "../failureTrace.ts"
@@ -44,7 +47,7 @@ export const recycling = <E, R>(
   Layer.effectContext(Effect.gen(function*() {
     const outer = yield* Effect.scope
     const services = yield* Effect.context<R>()
-    let scope: Scope.Closeable = yield* Scope.fork(outer)
+    let scope: Scope.Closeable | undefined = yield* Scope.fork(outer)
     let pages = 0
     let launches = 1
     const live = new Set<unknown>()
@@ -70,12 +73,15 @@ export const recycling = <E, R>(
       }
       return browser
     })
-    let current = yield* launch(scope)
+    let current: Browser.Browser | undefined = yield* launch(scope).pipe(
+      Effect.onError(() => scope === undefined ? Effect.void : Scope.close(scope, Exit.void))
+    )
     // Live pages are what the browser itself reports (`browser.pages`, which includes the default context's);
     // live contexts and leases are those `newContext`, `newPage` and the default context's `control` handed out whose scope is still open.
     const held: Effect.Effect<Array<string>> = Effect.gen(function*() {
       const out: Array<string> = []
       for (const handle of live) out.push(`handle:${String((handle as any)?.id ?? "?")}`)
+      if (current === undefined) return out
       const open = yield* (current as any).pages.waitFor(() => true) as Effect.Effect<ReadonlyArray<unknown>>
       for (const page of open) {
         const entry = Handles.page(page as any).entry as any
@@ -107,28 +113,42 @@ export const recycling = <E, R>(
       }
     }
     const idle: Effect.Effect<boolean> = Effect.gen(function*() {
+      if (current === undefined) return true
       if (pages < limit) return false
       const holding = yield* held
       if (holding.length > 0) record(holding)
       return holding.length === 0
     })
     const due = idle
-    const run = Effect.gen(function*() {
-      if (!(yield* idle)) return false
-      yield* Scope.close(scope, Exit.void)
-      scope = yield* Scope.fork(outer)
-      pages = 0
-      launches++
-      live.clear()
-      // The replacement serves the cases after this one, so its connection is the shared context's, as the first
-      // launch's is: a failing later case's trace keeps its traffic.
-      current = yield* Effect.acquireUseRelease(
-        Effect.sync(sharedAcquisition),
-        () => launch(scope),
-        (release) => Effect.sync(release)
-      )
-      return true
-    })
+    const runLock = Semaphore.makeUnsafe(1)
+    const run = Effect.uninterruptible(
+      runLock.withPermits(1)(Effect.gen(function*() {
+        if (!(yield* idle)) return false
+        const previousScope = scope
+        current = undefined
+        scope = undefined
+        pages = 0
+        live.clear()
+        if (previousScope !== undefined) {
+          const closed = yield* Effect.exit(Scope.close(previousScope, Exit.void))
+          if (Exit.isFailure(closed)) {
+            yield* Effect.logError("Recycled browser disposal failed", closed.cause)
+          }
+        }
+        const nextScope = yield* Scope.fork(outer)
+        // The replacement serves the cases after this one, so its connection is the shared context's, as the first
+        // launch's is: a failing later case's trace keeps its traffic.
+        const launched = yield* Effect.acquireUseRelease(
+          Effect.sync(sharedAcquisition),
+          () => launch(nextScope),
+          (release) => Effect.sync(release)
+        ).pipe(Effect.onError(() => Scope.close(nextScope, Exit.void)))
+        scope = nextScope
+        current = launched
+        launches++
+        return true
+      }))
+    )
     const track = (acquire: Effect.Effect<any, unknown, Scope.Scope>) =>
       acquire.pipe(
         Effect.tap((handle) =>
@@ -152,11 +172,19 @@ export const recycling = <E, R>(
       wrappers.set(real, wrapper)
       return wrapper
     }
-    const proxy = new Proxy(current as object, {
+    const unavailable = () => new Error("Recycled browser is unavailable after a failed relaunch")
+    const proxy = new Proxy({} as Browser.Browser, {
       get: (_target, key) => {
         // A handle given out is live until the scope it was acquired in closes.
         if (key === "newContext" || key === "newPage") {
-          return (...args: Array<unknown>) => track((current as any)[key](...args))
+          return (...args: Array<unknown>) =>
+            Effect.suspend(() =>
+              current === undefined ? Effect.die(unavailable()) : track((current as any)[key](...args))
+            )
+        }
+        if (current === undefined) {
+          if (typeof key === "symbol" || key === "then") return undefined
+          throw unavailable()
         }
         if (key === "defaultContext") return defaultWrapper((current as any).defaultContext)
         // The list gives the default context as the same wrapper, so its `control` is tracked there too.
@@ -168,7 +196,7 @@ export const recycling = <E, R>(
         }
         return Reflect.get(current as object, key)
       }
-    }) as Browser.Browser
+    })
     return Context.make(Browser.Browser, proxy).pipe(
       Context.add(Recycler, Recycler.of({ due, run, stats: Effect.sync(() => ({ launches, pages, limit })) }))
     )
