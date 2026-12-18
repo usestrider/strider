@@ -1294,3 +1294,34 @@ it.effect("reports realm loss to a retained endpoint when removal starts after b
     assert.strictEqual(close._tag, "Failure")
     if (close._tag === "Failure") assert.isTrue(Target.isTargetGone(close.failure))
   }))
+
+it.effect("reports realm loss after browser shutdown for a socket that had already drained", () =>
+  Effect.gen(function*() {
+    const retained = yield* Deferred.make<{
+      socket: WebSocketRoute.Connection
+      registration: WebSocketRoute.Registration
+    }>()
+    yield* harness(
+      (getBridge) =>
+        Effect.gen(function*() {
+          const { registration, socket } = yield* openSocketForShutdown(getBridge)
+          const events = yield* socket.events
+          const bridge = getBridge()
+          assert.isTrue(bridge.receive(
+            socket.realm,
+            Effect.succeed(JSON.stringify({ token: bridge.token, type: "closed", id: "1", code: 1000 })),
+            socket.initiator,
+            { isAlive: () => true }
+          ))
+          yield* Stream.runDrain(events)
+          yield* socket.page.close()
+          yield* Deferred.succeed(retained, { registration, socket })
+        }),
+      () => Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
+    )
+    const { registration, socket } = yield* Deferred.await(retained)
+    yield* registration.remove
+    const close = yield* socket.page.close().pipe(Effect.result)
+    assert.strictEqual(close._tag, "Failure", "the socket's realm ended after the socket drained")
+    if (close._tag === "Failure") assert.isTrue(Target.isTargetGone(close.failure))
+  }))
