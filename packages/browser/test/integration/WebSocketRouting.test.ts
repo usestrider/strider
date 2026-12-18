@@ -106,9 +106,12 @@ for (const [name, backend] of backends) {
                 (socket) => socket.open({}).pipe(Effect.tap(() => Deferred.succeed(opened, socket))),
                 { implementation: "script" }
               )
-              yield* page.evaluateInMainWorld(() => {
-                new WebSocket("ws://example.invalid/socket")
-              })
+              yield* page.evaluateInMainWorld(() =>
+                new Promise<void>((resolve) => {
+                  const socket = new WebSocket("ws://example.invalid/socket")
+                  socket.onopen = () => resolve()
+                })
+              )
               const socket = yield* Deferred.await(opened)
               yield* registration.remove
               yield* socket.page.close()
