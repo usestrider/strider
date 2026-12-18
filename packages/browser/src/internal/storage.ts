@@ -120,9 +120,12 @@ const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput
   if (input.scope.url !== undefined) {
     const parsed = HttpUrl.fromString(input.scope.url)
     if (Result.isFailure(parsed)) {
-      return invalid("scope", "an absolute URL", `${JSON.stringify(input.scope.url)} doesn't parse`)
+      return invalid("scope", "an http or https URL", `${JSON.stringify(input.scope.url)} doesn't parse`)
     }
     const url = parsed.success
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return invalid("scope", "an http or https URL", `${JSON.stringify(input.scope.url)} isn't one`)
+    }
     domain = url.hostname
     path = defaultPath(url.pathname)
     // A cookie for an https URL is Secure unless the caller says otherwise, so SameSite=None, which needs Secure, is kept

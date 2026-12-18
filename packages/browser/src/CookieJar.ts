@@ -132,10 +132,20 @@ export interface Input {
   readonly name: Name | string
   readonly value: string | Redacted.Redacted<string>
   /**
-   * Where the cookie applies: `{ url }`, or `{ domain, path }`.
+   * Where the cookie applies: `{ url }`, or `{ domain, path }`. A `{ url }` scope accepts only `http:` and `https:`
+   * URLs (taking the URL's host and RFC 6265's default path), and fails with `InvalidInput` for any other scheme or
+   * an unparseable URL.
    */
   readonly scope:
-    | { readonly url: Url.Url | string; readonly domain?: never; readonly path?: never }
+    | {
+      /**
+       * An `http:` or `https:` URL. Any other scheme (such as `about:blank`, `data:`, `file:`, `ftp:`, or `ws:`) or an
+       * unparseable URL fails with `InvalidInput`.
+       */
+      readonly url: Url.Url | string
+      readonly domain?: never
+      readonly path?: never
+    }
     | { readonly domain: Domain | string; readonly path: string; readonly url?: never }
   /**
    * When it expires.
@@ -305,6 +315,9 @@ export interface CookieJar {
    * Sets a cookie. A change, not a declaration: it isn't undone when a scope closes.
    *
    * **Gotchas**
+   *
+   * A `{ url }` scope accepts only `http:` and `https:` URLs; any other scheme (such as `about:blank`, `data:`,
+   * `file:`, `ftp:`, or `ws:`) or an unparseable URL fails with `InvalidInput` before reaching the browser.
    *
    * A cookie with an empty name is set, and sent as its value alone, on Chromium and WebKit; Firefox refuses it as
    * `Unsupported` (`cookies.nameless`). A cookie whose name and value are both empty is `InvalidInput`, since a
