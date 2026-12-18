@@ -1362,3 +1362,61 @@ it.effect("retires retained sockets when the browser closes during bridge teardo
     assert.strictEqual(close._tag, "Failure")
     if (close._tag === "Failure") assert.isTrue(Target.isTargetGone(close.failure))
   }))
+
+it.effect("keeps the page close reason on a context-routed retained socket after its context closes", () =>
+  harness((getBridge, emit) =>
+    Effect.gen(function*() {
+      const { reason, socket } = yield* Effect.scoped(Effect.gen(function*() {
+        const context = yield* Browser.newContext()
+        const opened = yield* Deferred.make<WebSocketRoute.Connection>()
+        const registration = yield* context.routeWebSocket(
+          "**",
+          (socket) => socket.open({}).pipe(Effect.tap(() => Deferred.succeed(opened, socket))),
+          { implementation: "script" }
+        )
+        const page = yield* context.newPage
+        const pageState = yield* Handles.page(page).entry.state.get
+        assert.strictEqual(pageState.status._tag, "Open")
+        if (pageState.status._tag !== "Open") return yield* Effect.die("expected open page")
+        const realm = Target.RealmId.make("R-context-page-close")
+        yield* emit({
+          _tag: "RealmAdded",
+          realm,
+          origin: "null",
+          kind: {
+            _tag: "Window",
+            navigable: page.id,
+            document: pageState.status.document.id,
+            world: { _tag: "Main" }
+          }
+        })
+        const bridge = getBridge()
+        assert.isTrue(bridge.receive(
+          realm,
+          Effect.succeed(JSON.stringify({ token: bridge.token, type: "create", id: "1", url: "ws://example.com/" })),
+          { _tag: "Frame", page: page.id, frame: page.id },
+          { isAlive: () => true }
+        ))
+        const socket = yield* Deferred.await(opened)
+        yield* registration.remove
+        yield* socket.page.close()
+        yield* page.close({ reason: "finished routing" })
+        const reason = yield* page.closed
+        yield* emit({ _tag: "RealmRemoved", realm, reason })
+        const afterPageClose = yield* socket.page.close().pipe(Effect.result)
+        assert.strictEqual(afterPageClose._tag, "Failure", "closing a retained socket after its page closes must fail")
+        if (afterPageClose._tag === "Failure") {
+          assert.isTrue(Target.isTargetGone(afterPageClose.failure))
+          if (Target.isTargetGone(afterPageClose.failure)) assert.deepStrictEqual(afterPageClose.failure.reason, reason)
+        }
+        return { reason, socket }
+      }))
+      const afterContextClose = yield* socket.page.close().pipe(Effect.result)
+      assert.strictEqual(afterContextClose._tag, "Failure")
+      if (afterContextClose._tag === "Failure") {
+        assert.isTrue(Target.isTargetGone(afterContextClose.failure))
+        if (Target.isTargetGone(afterContextClose.failure)) {
+          assert.deepStrictEqual(afterContextClose.failure.reason, reason)
+        }
+      }
+    }), () => Effect.succeed({ _tag: "Value", value: { type: "undefined" } })))
