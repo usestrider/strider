@@ -647,6 +647,9 @@ describe("Chromium adapter, CDP only", () => {
             const stackLocation = `https://example.test/${"scripts/".repeat(10)}app.js:1:2`
             const wrappedMessage = `wrapped:\n    at ${stackLocation}`
             const longWrappedMessage = `${"a".repeat(60)}\n    at ${stackLocation}`
+            // A 99-character first line cannot itself produce a shortened CDP message preview.
+            const firstLine = "a".repeat(50) + stackLocation.slice(-49)
+            const messageWithShortCandidate = `${firstLine}\n    at ${stackLocation}`
             const cases: ReadonlyArray<readonly [string, string, string, boolean]> = [
               // Wire-ambiguous shortened copied-stack cases: with no own `message` preview and unmatched `callFrames`,
               // a repeated V8 location-frame line is byte-for-byte identical on the wire to a copied recursive stack,
@@ -687,6 +690,14 @@ describe("Chromium adapter, CDP only", () => {
                 }); e.stack = new Error(e.message).stack; throw e`,
                 "Error",
                 longWrappedMessage,
+                true
+              ],
+              [
+                `const e = new Error(${
+                  JSON.stringify(messageWithShortCandidate)
+                }); e.stack = new Error(e.message).stack; throw e`,
+                "Error",
+                messageWithShortCandidate,
                 true
               ],
               [
