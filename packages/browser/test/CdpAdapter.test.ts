@@ -7875,4 +7875,317 @@ describe("CDP paused cross-site iframe initialization", () => {
       yield* reply(resumeCommand)
       yield* browser.lose("test complete")
     }).pipe(Effect.scoped))
+
+  it.effect("logs live-session service-worker watch arming errors without interrupting resume or warning on session end", () => {
+    const warnings: Array<string> = []
+    const logger = Logger.make((entry) => {
+      if (entry.logLevel === "Warn") {
+        warnings.push(String(Array.isArray(entry.message) ? entry.message[0] : entry.message))
+      }
+    })
+    return withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const commands: Array<Sent> = []
+        const attachResume = yield* Deferred.make<Sent>()
+        const realms: Array<Extract<Adapter.Fact, { _tag: "RealmAdded" }>> = []
+        let phase: "attach" | "restart" = "attach"
+        const reply = (command: Sent, result: object = {}) =>
+          browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            commands.push(command)
+            if (command.sessionId === "SW2") continue
+            if (command.sessionId === "SW" && phase === "attach") {
+              if (command.method === "Runtime.addBinding") {
+                yield* browser.receive({
+                  id: command.id,
+                  sessionId: command.sessionId,
+                  error: { code: -32000, message: "binding rejected" }
+                })
+                continue
+              }
+              if (command.method === "Runtime.runIfWaitingForDebugger") {
+                yield* Deferred.succeed(attachResume, command)
+                continue
+              }
+            }
+            if (command.sessionId === "SW" && phase === "restart") {
+              if (
+                command.method === "Debugger.enable" ||
+                command.method === "Debugger.setInstrumentationBreakpoint"
+              ) {
+                yield* browser.receive({
+                  id: command.id,
+                  sessionId: command.sessionId,
+                  error: { code: -32000, message: `${command.method} rejected` }
+                })
+                continue
+              }
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Debugger.setInstrumentationBreakpoint"
+              ? { breakpointId: "bp-1" }
+              : {}
+            yield* reply(command, result)
+          }
+        }).pipe(Effect.forkScoped)
+        yield* CdpAdapter.connect(browser.transport, {
+          ownership: "launched",
+          sink: (fact) =>
+            Effect.sync(() => {
+              if (fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Service") {
+                realms.push(fact)
+              }
+            })
+        })
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "SW",
+            targetInfo: {
+              targetId: "W1",
+              type: "service_worker",
+              title: "",
+              url: "https://worker.test/sw.js",
+              attached: true,
+              browserContextId: "default"
+            },
+            waitingForDebugger: true
+          }
+        })
+        // Sent while the initial resume reply is still held: a failing arm command must not abort the gate early.
+        yield* browser.receive({
+          sessionId: "SW",
+          method: "Runtime.executionContextCreated",
+          params: {
+            context: {
+              id: 1,
+              origin: "https://worker.test",
+              name: "",
+              uniqueId: "sw-1"
+            }
+          }
+        })
+        yield* drain
+        const firstResume = yield* Deferred.await(attachResume)
+        assert.strictEqual(realms.length, 0)
+        assert.strictEqual(warnings.length, 1)
+        assert.include(warnings[0], "W1")
+        yield* reply(firstResume)
+        yield* drain
+        assert.strictEqual(realms.length, 1)
+
+        // Restarting on the same session: arming failures log warnings while `Runtime.runIfWaitingForDebugger` runs.
+        phase = "restart"
+        yield* browser.receive({ sessionId: "SW", method: "Inspector.targetCrashed", params: {} })
+        yield* browser.receive({ sessionId: "SW", method: "Inspector.targetReloadedAfterCrash", params: {} })
+        yield* drain
+        const swResumes = commands.filter((command) =>
+          command.sessionId === "SW" && command.method === "Runtime.runIfWaitingForDebugger"
+        )
+        assert.strictEqual(swResumes.length, 2)
+        assert.strictEqual(warnings.length, 3)
+
+        // Ending a session while its arming commands are in flight logs no warning.
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "SW2",
+            targetInfo: {
+              targetId: "W2",
+              type: "service_worker",
+              title: "",
+              url: "https://worker.test/sw2.js",
+              attached: true,
+              browserContextId: "default"
+            },
+            waitingForDebugger: true
+          }
+        })
+        yield* drain
+        yield* browser.receive({
+          method: "Target.detachedFromTarget",
+          params: { sessionId: "SW2", targetId: "W2" }
+        })
+        yield* drain
+        assert.strictEqual(warnings.length, 3)
+        yield* browser.lose("test complete")
+      })
+    ).pipe(
+      Effect.scoped,
+      Effect.provideService(Logger.CurrentLoggers, new Set([logger]))
+    )
+  })
+
+  it.effect(
+    "uses a per-connection non-identifier service-worker redundancy binding and ignores unrelated binding calls",
+    () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const connectWithServiceWorker = Effect.gen(function*() {
+            const browser = yield* makeBrowser
+            const commands: Array<Sent> = []
+            yield* Effect.gen(function*() {
+              while (true) {
+                const command = yield* browser.next
+                commands.push(command)
+                const result = command.method === "Browser.getVersion"
+                  ? {
+                    protocolVersion: "1.3",
+                    product: "Chrome/155.0.8059.79",
+                    revision: "test",
+                    userAgent: "HeadlessChrome",
+                    jsVersion: "test"
+                  }
+                  : command.method === "Target.getBrowserContexts"
+                  ? { browserContextIds: [] }
+                  : command.method === "Debugger.setInstrumentationBreakpoint"
+                  ? { breakpointId: "bp-1" }
+                  : command.method === "Runtime.evaluate"
+                  ? { result: { type: "string", value: "installed" } }
+                  : {}
+                yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+              }
+            }).pipe(Effect.forkScoped)
+            yield* CdpAdapter.connect(browser.transport, {
+              ownership: "launched",
+              sink: () => Effect.void
+            })
+            yield* browser.receive({
+              method: "Target.attachedToTarget",
+              params: {
+                sessionId: "SW",
+                targetInfo: {
+                  targetId: "W1",
+                  type: "service_worker",
+                  title: "",
+                  url: "https://worker.test/sw.js",
+                  attached: true,
+                  browserContextId: "default"
+                },
+                waitingForDebugger: true
+              }
+            })
+            yield* drain
+            const addBinding = commands.find((command) =>
+              command.sessionId === "SW" && command.method === "Runtime.addBinding"
+            )
+            assert.isDefined(addBinding)
+            const name = addBinding.params?.name
+            assert.isString(name)
+            if (typeof name !== "string") throw new Error("expected string binding name")
+            return { browser, commands, name }
+          })
+
+          const first = yield* connectWithServiceWorker
+          const second = yield* connectWithServiceWorker
+
+          assert.include(first.name, ":")
+          assert.include(second.name, ":")
+          assert.notStrictEqual(first.name, second.name)
+
+          const detaches = () => first.commands.filter((command) => command.method === "Target.detachFromTarget")
+
+          // Verify the watcher expression keeps the binding on `pending` and deletes it in `finally` on both install
+          // and a throwing install (e.g. classic top-level hoisted `function serviceWorker() {}`).
+          yield* first.browser.receive({
+            sessionId: "SW",
+            method: "Debugger.paused",
+            params: { callFrames: [], reason: "instrumentation" }
+          })
+          yield* drain
+          const evaluate = first.commands.find((command) =>
+            command.sessionId === "SW" && command.method === "Runtime.evaluate"
+          )
+          assert.isDefined(evaluate)
+          const expression = evaluate.params?.expression
+          assert.isString(expression)
+          if (typeof expression !== "string") throw new Error("expected string expression")
+          const runWatch = new Function(`return ${expression}`) as (this: Record<string, unknown>) => unknown
+
+          const pendingGlobal: Record<string, unknown> = { [first.name]: () => {}, serviceWorker: null }
+          assert.strictEqual(runWatch.call(pendingGlobal), "pending")
+          assert.isTrue(Object.hasOwn(pendingGlobal, first.name))
+
+          const hoistedGlobal: Record<string, unknown> = { [first.name]: () => {}, serviceWorker: function() {} }
+          assert.throws(() => runWatch.call(hoistedGlobal))
+          assert.isFalse(Object.hasOwn(hoistedGlobal, first.name))
+
+          // At connect the worker has already run and may have replaced the version accessor.
+          const runningGlobal = {
+            [first.name]: () => {},
+            get serviceWorker(): never {
+              throw new Error("version unavailable")
+            }
+          }
+          assert.throws(() => runWatch.call(runningGlobal), "version unavailable")
+          assert.isFalse(Object.hasOwn(runningGlobal, first.name), "a failed version read left the binding installed")
+
+          let state = "activated"
+          const listeners: Array<() => void> = []
+          const reported: Array<string> = []
+          const etProto = {
+            addEventListener(_type: string, listener: () => void) {
+              listeners.push(listener)
+            },
+            removeEventListener(_type: string, listener: () => void) {
+              const index = listeners.indexOf(listener)
+              if (index >= 0) listeners.splice(index, 1)
+            }
+          }
+          const swProto = Object.create(etProto)
+          Object.defineProperty(swProto, "state", { get: () => state })
+          const version = Object.create(swProto)
+          const liveGlobal: Record<string, unknown> = {
+            [first.name]: (payload: string) => {
+              reported.push(payload)
+            },
+            serviceWorker: version
+          }
+          assert.strictEqual(runWatch.call(liveGlobal), "installed")
+          assert.isFalse(Object.hasOwn(liveGlobal, first.name))
+          assert.strictEqual(reported.length, 0)
+          state = "redundant"
+          for (const listener of listeners.slice()) listener()
+          assert.deepStrictEqual(reported, [""])
+          assert.strictEqual(listeners.length, 0)
+
+          yield* first.browser.receive({
+            sessionId: "SW",
+            method: "Runtime.bindingCalled",
+            params: { name: "__striderServiceWorkerRedundant", payload: "", executionContextId: 1 }
+          })
+          yield* first.browser.receive({
+            sessionId: "SW",
+            method: "Runtime.bindingCalled",
+            params: { name: second.name, payload: "", executionContextId: 1 }
+          })
+          yield* drain
+          assert.strictEqual(detaches().length, 0)
+
+          yield* first.browser.receive({
+            sessionId: "SW",
+            method: "Runtime.bindingCalled",
+            params: { name: first.name, payload: "", executionContextId: 1 }
+          })
+          yield* drain
+          assert.strictEqual(detaches().length, 1)
+          assert.strictEqual(detaches()[0]?.params?.sessionId, "SW")
+
+          yield* first.browser.lose("test complete")
+          yield* second.browser.lose("test complete")
+        })
+      ).pipe(Effect.scoped)
+  )
 })

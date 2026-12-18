@@ -60,6 +60,7 @@ it.effect("matches script connections to HTTP-filtered handshakes from their own
             headers: Headers.empty,
             cause: Option.none(),
             initiator: { _tag: "Document", navigable: Target.NavigableId.make(id), navigation: Option.none() },
+            wallTime: 0,
             at: 0 as NetworkRequest.NetworkRequest["at"]
           })
         )
@@ -109,6 +110,7 @@ it.effect("matches script connections to HTTP-filtered handshakes from their own
           headers: Headers.empty,
           cause: Option.none(),
           initiator: { _tag: "Document", navigable: Target.NavigableId.make("ws-page"), navigation: Option.none() },
+          wallTime: 0,
           at: 0 as NetworkRequest.NetworkRequest["at"]
         })
       )
@@ -189,6 +191,7 @@ it.effect("keeps same-URL iframe handshakes with no messages under script observ
             headers: Headers.empty,
             cause: Option.none(),
             initiator: { _tag: "Unattributed" },
+            wallTime: 0,
             at: 0 as NetworkRequest.NetworkRequest["at"]
           })
         )
@@ -256,6 +259,7 @@ it.effect("detaches script messages when a second same-URL handshake or connecti
           headers: Headers.empty,
           cause: Option.none(),
           initiator: { _tag: "Unattributed" },
+          wallTime: 0,
           at: 0 as NetworkRequest.NetworkRequest["at"]
         })
       const open = Effect.fnUntraced(function*(id: string, path: string) {
@@ -426,6 +430,7 @@ it.effect("matches same-URL iframe handshakes when the handshake names its frame
             headers: Headers.empty,
             cause: Option.none(),
             initiator: { _tag: "Document", navigable: Target.NavigableId.make(id), navigation: Option.none() },
+            wallTime: 0,
             at: 0 as NetworkRequest.NetworkRequest["at"]
           })
         )
@@ -440,6 +445,7 @@ it.effect("matches same-URL iframe handshakes when the handshake names its frame
             headers: Headers.empty,
             cause: Option.none(),
             initiator: { _tag: "Unattributed" },
+            wallTime: 0,
             at: 0 as NetworkRequest.NetworkRequest["at"]
           })
         )
@@ -551,6 +557,7 @@ it.effect("attaches a large pending WebSocket frame backlog without overflowing 
           headers: Headers.empty,
           cause: Option.none(),
           initiator: { _tag: "Unattributed" },
+          wallTime: 0,
           at: 0 as NetworkRequest.NetworkRequest["at"]
         })
       )
@@ -613,6 +620,7 @@ it.effect("keeps a large frame backlog when its handshake is reported later", ()
           headerFields: [],
           cause: Option.none(),
           initiator: { _tag: "Document", navigable: page, navigation: Option.none() },
+          wallTime: 0,
           at: 0 as NetworkRequest.NetworkRequest["at"]
         })
       )
@@ -661,6 +669,7 @@ for (const boundary of ["stops", "exports"] as const) {
               headerFields: [],
               cause: Option.none(),
               initiator: { _tag: "Document", navigable: page, navigation: Option.none() },
+              wallTime: 0,
               at: 0 as NetworkRequest.NetworkRequest["at"]
             })
           )
