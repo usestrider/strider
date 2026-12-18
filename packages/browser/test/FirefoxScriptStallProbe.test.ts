@@ -749,6 +749,42 @@ describe("firefoxScriptStallProbe watchdog", () => {
     expect(fs.readdirSync(dir)).toEqual([])
   })
 
+  it("keeps discarded stderr out of the artifact and trace when a probe command fails", async () => {
+    const dir = tempDirectory()
+    const script = path.join(dir, "failure.cjs")
+    fs.writeFileSync(
+      script,
+      [
+        "process.stderr.write(\"x\".repeat(3000) + \"AFTER_TRACE_HEAD\")",
+        "process.stderr.write(\"y\".repeat(131072) + \"AFTER_ARTIFACT_HEAD\")",
+        "process.exitCode = 1"
+      ].join("\n")
+    )
+
+    const captured = new Promise<FirefoxScriptStallProbe.Capture>((resolve) => {
+      Object.assign(FirefoxScriptStallProbe.settings, {
+        enabled: true,
+        thresholdMs: 1,
+        directory: dir,
+        run: (command: string, args: ReadonlyArray<string>, timeout: number) =>
+          command === "/usr/bin/uptime"
+            ? FirefoxScriptStallProbe.defaultRun(process.execPath, [script], timeout)
+            : Promise.resolve(okCommand(command, args, "")),
+        onCapture: resolve
+      })
+    })
+    const stop = FirefoxScriptStallProbe.watch({ method: "script.evaluate" }, () => () => {})
+    const result = await captured
+    stop()
+    expect(result.uptime.ok).toBe(false)
+    expect(result.uptime.output).toContain("AFTER_TRACE_HEAD")
+    expect(result.artifact).toBeDefined()
+    const written = fs.readFileSync(path.join(dir, result.artifact!), "utf8")
+    expect.soft(written.includes("AFTER_ARTIFACT_HEAD")).toBe(false)
+    const trace = JSON.stringify(FirefoxScriptStallProbe.summary(result))
+    expect(trace.includes("AFTER_TRACE_HEAD")).toBe(false)
+  })
+
   it("isolates failing or throwing commands without aborting the capture", async () => {
     const dir = tempDirectory()
     const traceEvents: Array<{ kind: string; payload: any }> = []
