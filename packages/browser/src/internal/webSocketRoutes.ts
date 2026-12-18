@@ -95,6 +95,7 @@ type State = "connecting" | "open" | "closed"
 interface RealmState {
   retired: boolean
   reason?: Target.CloseReason | undefined
+  page?: Model.PageEntry | undefined
 }
 interface Connection {
   readonly id: string
@@ -185,11 +186,15 @@ export const register = <E, R>(
     const connections = new Map<string, Connection>()
     const realms = new Set<Target.RealmId>()
     const realmStates = new Map<Target.RealmId, RealmState>()
+    const ownerPage = (realm: Target.RealmId): Model.PageEntry | undefined =>
+      page ?? Option.getOrUndefined(runtime.model.realmPage(realm))
     const realmState = (realm: Target.RealmId): RealmState => {
       let state = realmStates.get(realm)
       if (state === undefined) {
-        state = { retired: false }
+        state = { retired: false, page: ownerPage(realm) }
         realmStates.set(realm, state)
+      } else {
+        state.page ??= ownerPage(realm)
       }
       return state
     }
@@ -244,22 +249,25 @@ export const register = <E, R>(
     let live = true
     const blocked = new Set<Target.RealmId>()
     const destroying = new Set<Target.RealmId>()
-    const ownerClosedReason = (): Target.CloseReason | undefined => {
-      const contextClosed = entry.state.getUnsafe().closed
-      if (Option.isSome(contextClosed)) return contextClosed.value
-      if (page !== undefined) {
-        const status = page.state.getUnsafe().status
+    const ownerClosedReason = (state?: RealmState | undefined): Target.CloseReason | undefined => {
+      const owner = state?.page ?? page
+      if (owner !== undefined) {
+        const status = owner.state.getUnsafe().status
         if (status._tag === "Closed") return status.reason
       }
+      const contextClosed = entry.state.getUnsafe().closed
+      if (Option.isSome(contextClosed)) return contextClosed.value
       return undefined
     }
-    const browserEnded = () =>
+    const ownerEnded = (state?: RealmState | undefined) =>
       runtime.model.scope.state._tag === "Closed" ||
       Deferred.isDoneUnsafe(runtime.model.lost) ||
-      ownerClosedReason() !== undefined
-    const isRealmRetired = (realm: Target.RealmId, state?: RealmState | undefined) =>
-      Boolean((state ?? realmStates.get(realm))?.retired) || destroying.has(realm) || browserEnded()
-    const retiredReason = (state?: RealmState | undefined) => state?.reason ?? ownerClosedReason()
+      ownerClosedReason(state) !== undefined
+    const isRealmRetired = (realm: Target.RealmId, state?: RealmState | undefined) => {
+      const current = state ?? realmStates.get(realm)
+      return Boolean(current?.retired) || destroying.has(realm) || ownerEnded(current)
+    }
+    const retiredReason = (state?: RealmState | undefined) => state?.reason ?? ownerClosedReason(state)
     const faults = yield* Queue.unbounded<
       { realm: Target.RealmId; destroyed: boolean; reason?: Target.CloseReason | undefined }
     >()
@@ -884,7 +892,8 @@ export const register = <E, R>(
           return false
         }
         const existing = realmStates.get(realm)
-        const state = existing ?? { retired: false }
+        const state = existing ?? { retired: false, page: ownerPage(realm) }
+        if (existing !== undefined) state.page ??= ownerPage(realm)
         let released = false
         const item: Incoming = {
           realm,
@@ -892,7 +901,7 @@ export const register = <E, R>(
           payload: Deferred.await(reference(realm)).pipe(Effect.andThen(payload)),
           origin,
           destroyed: false,
-          alive: () => !item.destroyed && !state.retired && !browserEnded() && ownership.isAlive(),
+          alive: () => !item.destroyed && !state.retired && !ownerEnded(state) && ownership.isAlive(),
           release: Effect.suspend(() => {
             if (released) return Effect.void
             released = true
@@ -1003,10 +1012,9 @@ export const register = <E, R>(
     let tornDown: Deferred.Deferred<void> | undefined
     let retireOnTeardown = false
     const retireTrackedRealms = () => {
-      const reason = ownerClosedReason()
       for (const state of realmStates.values()) {
         state.retired = true
-        state.reason ??= reason
+        state.reason ??= ownerClosedReason(state)
       }
     }
     // Single-flight local teardown: settles any remaining open connections before closing scopes, clearing realm
@@ -1015,7 +1023,7 @@ export const register = <E, R>(
       Effect.suspend(() => {
         if (retireRealms) retireOnTeardown = true
         if (tornDown !== undefined) {
-          if (retireOnTeardown || browserEnded()) retireTrackedRealms()
+          if (retireOnTeardown || ownerEnded()) retireTrackedRealms()
           return Deferred.await(tornDown)
         }
         const done = Deferred.makeUnsafe<void>()
@@ -1025,7 +1033,7 @@ export const register = <E, R>(
           Effect.catchCause((cause) => Handlers.report("WebSocket bridge teardown failed", cause)),
           Effect.ensuring(
             Effect.gen(function*() {
-              if (retireOnTeardown || browserEnded()) retireTrackedRealms()
+              if (retireOnTeardown || ownerEnded()) retireTrackedRealms()
               for (const connection of connections.values()) {
                 yield* forget(connection, true, false, retiredReason(connection.realmState))
               }
@@ -1037,7 +1045,7 @@ export const register = <E, R>(
             Scope.close(scope, Exit.void).pipe(
               Effect.catchCause((cause) => Handlers.report("WebSocket consumer teardown failed", cause)),
               Effect.ensuring(Effect.sync(() => {
-                if (retireOnTeardown || browserEnded()) retireTrackedRealms()
+                if (retireOnTeardown || ownerEnded()) retireTrackedRealms()
                 realmStates.clear()
                 realms.clear()
               }))
@@ -1083,7 +1091,12 @@ export const register = <E, R>(
       for (const connection of connections.values()) {
         const gone = goneRealms.get(connection.realm)
         if (isRealmRetired(connection.realm, connection.realmState) || gone !== undefined) {
-          yield* forget(connection, true, false, connection.realmState.reason ?? gone ?? ownerClosedReason())
+          yield* forget(
+            connection,
+            true,
+            false,
+            connection.realmState.reason ?? gone ?? ownerClosedReason(connection.realmState)
+          )
         } else if (acknowledged.has(connection.realm)) yield* forget(connection, false)
         else yield* forget(connection, false, true)
       }

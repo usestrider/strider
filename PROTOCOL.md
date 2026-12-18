@@ -493,8 +493,9 @@ Adapter responsibilities:
   that exact realm through the fact buffer. Routing records per-realm retirement and its close reason synchronously on
   the realm state shared by its connections and queued payloads, skips queued connection-lock waiters so they exit
   quietly after release or retirement, and fails commands and operations (including `close`) on a retired realm or once
-  the owning browser, context, or page has closed with `TargetGone` carrying the recorded or owner close
-  reason—preserving an announced realm reason over a late generic `RealmDestroyed` reply—even after its holder is
+  the owning browser, context, or page has closed with `TargetGone` carrying the recorded realm reason or the narrowest
+  closed owner's reason (page before context)—preserving an announced realm reason over a late generic `RealmDestroyed`
+  reply—even after its holder is
   released and its active map entry is removed, so ordinary realm destruction reclaims leases without reporting a
   user-handler or bridge failure. During registration removal, a `TargetGone` reply for that exact realm retires its
   connections with that close reason instead of treating removal as a normal drain; browser-shutdown teardown during
