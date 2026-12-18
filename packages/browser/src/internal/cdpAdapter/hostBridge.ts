@@ -64,6 +64,7 @@ let pending:
         readonly known: Map<string, L1Target.RealmId>
         readonly failed: Set<L1Target.RealmId>
         overflow: boolean
+        closed: boolean
       }
     >
   >
@@ -77,6 +78,7 @@ export const discard = (state: State, realm: RealmEntry): void => {
   const holders = pending?.get(realm.target)
   if (holders === undefined) return
   for (const holder of holders.values()) {
+    if (holder.closed) continue
     holder.failed.delete(realm.id)
     let write = 0
     for (let i = 0; i < holder.captures.length; i++) {
@@ -101,6 +103,7 @@ export const flush = (state: State, target: TargetEntry): void => {
   const holders = pending?.get(target)
   if (holders === undefined) return
   for (const holder of holders.values()) {
+    if (holder.closed) continue
     if (holder.overflow) {
       for (const event of holder.captures.splice(0)) releaseCapture(state, target, event)
       holder.events.length = 0
@@ -189,7 +192,6 @@ export const prepare = Effect.fnUntraced(
         deferred = new Map()
         awaiting.set(target, deferred)
       }
-      let closed = false
       const known = new Map<string, L1Target.RealmId>()
       const holder = {
         bridge,
@@ -197,7 +199,8 @@ export const prepare = Effect.fnUntraced(
         captures: [] as Array<Runtime.ConsoleAPICalledParams>,
         known,
         failed: new Set<L1Target.RealmId>(),
-        overflow: false
+        overflow: false,
+        closed: false
       }
       deferred.set(bridge.name, holder)
       const lifetime = yield* Scope.fork(bridge.scope)
@@ -209,7 +212,7 @@ export const prepare = Effect.fnUntraced(
               message.args[0]?.value !== "__striderWebSocketCapture:" + bridge.token ||
               message.args[1]?.objectId === undefined
             ) return
-            if (closed) {
+            if (holder.closed) {
               releaseCapture(state, target, message)
               return
             }
@@ -227,7 +230,7 @@ export const prepare = Effect.fnUntraced(
       yield* events.pipe(
         Stream.runForEach((event) =>
           Effect.sync(() => {
-            if (closed || event.name !== bridge.name) return
+            if (holder.closed || event.name !== bridge.name) return
             const realm = state.realmsByContext.get(contextKey(target, event.executionContextId))
             if (!isReady(realm)) {
               if (holder.overflow) {
@@ -249,7 +252,7 @@ export const prepare = Effect.fnUntraced(
           })
         ),
         Effect.onExit((exit) =>
-          closed || (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)) ?
+          holder.closed || (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)) ?
             Effect.void :
             Target.getTargets().pipe(
               Protocol.on(state.root()),
@@ -274,7 +277,7 @@ export const prepare = Effect.fnUntraced(
       yield* created.pipe(
         Stream.runForEach(() =>
           Effect.sync(() => {
-            if (!closed) flush(state, target)
+            if (!holder.closed) flush(state, target)
           })
         ),
         Effect.forkIn(lifetime)
@@ -283,7 +286,7 @@ export const prepare = Effect.fnUntraced(
       yield* committed.pipe(
         Stream.runForEach(() =>
           Effect.sync(() => {
-            if (!closed) flush(state, target)
+            if (!holder.closed) flush(state, target)
           })
         ),
         Effect.forkIn(lifetime)
@@ -294,7 +297,7 @@ export const prepare = Effect.fnUntraced(
       yield* destroyed.pipe(
         Stream.runForEach((event) =>
           Effect.sync(() => {
-            if (closed) return
+            if (holder.closed) return
             const id = known.get(event.executionContextUniqueId ?? "")
             if (id !== undefined) {
               known.delete(event.executionContextUniqueId ?? "")
@@ -310,7 +313,7 @@ export const prepare = Effect.fnUntraced(
       yield* cleared.pipe(
         Stream.runForEach(() =>
           Effect.sync(() => {
-            if (closed) return
+            if (holder.closed) return
             const reason = target.page === undefined ? state.browserEnd : closingReason(state, target.page)
             for (const realm of known.values()) bridge.ended(realm, reason)
             known.clear()
@@ -322,19 +325,12 @@ export const prepare = Effect.fnUntraced(
       yield* Scope.addFinalizer(
         lifetime,
         Effect.suspend(() => {
-          // Retire synchronously before sending `Runtime.removeBinding` so `flush` and incoming events cannot
-          // deliver parked captures or binding calls while teardown is in flight.
-          closed = true
+          // Stop delivery synchronously before sending `Runtime.removeBinding` while keeping `deferred` and
+          // `target.event.handlers` intact until removal settles so late captures stay out of `ConsoleMessage`.
+          holder.closed = true
           const parkedCaptures = holder.captures.splice(0)
           holder.events.length = 0
           holder.failed.clear()
-          names.delete(bridge.name)
-          deferred.delete(bridge.name)
-          if (deferred.size === 0) awaiting.delete(target)
-          if (names.size === 0) {
-            if (target.event.handlers === installation.table) target.event.handlers = installation.base
-            installs.delete(target)
-          }
           return Runtime.removeBinding({ name: bridge.name }).pipe(
             Protocol.on(target.session),
             Effect.ignore,
@@ -350,7 +346,16 @@ export const prepare = Effect.fnUntraced(
                     ),
                 { concurrency: "unbounded", discard: true }
               )
-            )
+            ),
+            Effect.ensuring(Effect.sync(() => {
+              names.delete(bridge.name)
+              deferred.delete(bridge.name)
+              if (deferred.size === 0) awaiting.delete(target)
+              if (names.size === 0) {
+                if (target.event.handlers === installation.table) target.event.handlers = installation.base
+                installs.delete(target)
+              }
+            }))
           )
         })
       )
