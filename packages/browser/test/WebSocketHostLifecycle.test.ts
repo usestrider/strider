@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest"
 import { Browser, Deadline, Target, type WebSocketRoute } from "@usestrider/browser"
+import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -418,3 +419,296 @@ for (const kind of ["other error", "other realm", "other target"] as const) {
       )
   })
 }
+
+it.effect("retires an in-flight fromPage handler transitioning to ack after realm retirement without logging a handler failure", () => {
+  const errors: Array<{ readonly message: unknown; readonly cause: string }> = []
+  const opened = Deferred.makeUnsafe<void>()
+  const sendStarted = Deferred.makeUnsafe<void>()
+  const finishSend = Deferred.makeUnsafe<void>()
+  const holderReleased = Deferred.makeUnsafe<void>()
+  return harness(
+    (getBridge) =>
+      Effect.gen(function*() {
+        const context = yield* Browser.newContext()
+        const registration = yield* context.routeWebSocket("**", (socket) =>
+          socket.open({
+            fromPage: (_message, page) => page.send({ _tag: "Text", data: "pong" })
+          }).pipe(Effect.tap(() => Deferred.succeed(opened, undefined))), { implementation: "script" })
+        const bridge = getBridge()
+        const realm = Target.RealmId.make("R-retire-ack")
+        const origin = { _tag: "Worker" as const, realm }
+        assert.isTrue(
+          bridge.receive(
+            realm,
+            Effect.succeed(
+              JSON.stringify({ token: bridge.token, type: "create", id: "1", url: "ws://example.com/", protocols: [] })
+            ),
+            origin,
+            { isAlive: () => true }
+          )
+        )
+        yield* Deferred.await(opened)
+        assert.isTrue(
+          bridge.receive(
+            realm,
+            Effect.succeed(
+              JSON.stringify({
+                token: bridge.token,
+                type: "message",
+                id: "1",
+                direction: "page",
+                sequence: 1,
+                bytes: 4,
+                message: { _tag: "Text", data: "ping" }
+              })
+            ),
+            origin,
+            { isAlive: () => true }
+          )
+        )
+        yield* Deferred.await(sendStarted)
+        bridge.ended(realm, new Target.DocumentReplaced({}))
+        yield* Deferred.await(holderReleased)
+        yield* registration.remove
+        assert.deepStrictEqual(
+          errors,
+          [],
+          "retiring a realm while a fromPage fiber advances to ack must not log a handler failure"
+        )
+      }),
+    (_realm, request) =>
+      Effect.gen(function*() {
+        if (request.functionDeclaration.includes("\"type\":\"send\"")) {
+          Deferred.doneUnsafe(sendStarted, Effect.void)
+          yield* Deferred.await(finishSend)
+        }
+        return { _tag: "Value" as const, value: { type: "undefined" as const } }
+      }),
+    {
+      releaseHandles: () =>
+        Effect.sync(() => {
+          // The installation holder is already removed from shared while the forked Scope.close has not run yet.
+          Deferred.doneUnsafe(finishSend, Effect.void)
+          Deferred.doneUnsafe(holderReleased, Effect.void)
+        })
+    }
+  ).pipe(
+    Effect.provideService(
+      Logger.CurrentLoggers,
+      new Set([Logger.make((entry) => {
+        if (entry.logLevel === "Error") {
+          errors.push({ message: entry.message, cause: Cause.pretty(entry.cause) })
+        }
+      })])
+    )
+  )
+})
+
+it.effect("retires a queued close waiter on connection.lock after realm retirement without logging a handler failure", () => {
+  const errors: Array<{ readonly message: unknown; readonly cause: string }> = []
+  const opened = Deferred.makeUnsafe<void>()
+  const ackStarted = Deferred.makeUnsafe<void>()
+  const finishAck = Deferred.makeUnsafe<void>()
+  const closeQueued = Deferred.makeUnsafe<void>()
+  const faultPaused = Deferred.makeUnsafe<void>()
+  const resumeFaults = Deferred.makeUnsafe<void>()
+  const holderReleased = Deferred.makeUnsafe<void>()
+  const closeDispatchedAfterRetire: Array<string> = []
+  const faultSentinel = Target.RealmId.make("R-retire-lock-sentinel")
+  let retired = false
+  return harness(
+    (getBridge) =>
+      Effect.gen(function*() {
+        const context = yield* Browser.newContext()
+        const registration = yield* context.routeWebSocket("**", (socket) =>
+          socket.open({
+            fromPage: (_message, page) => page.send({ _tag: "Text", data: "pong" })
+          }).pipe(Effect.tap(() => Deferred.succeed(opened, undefined))), { implementation: "script" })
+        const bridge = getBridge()
+        const realm = Target.RealmId.make("R-retire-lock-waiter")
+        const origin = { _tag: "Worker" as const, realm }
+        assert.isTrue(
+          bridge.receive(
+            realm,
+            Effect.succeed(
+              JSON.stringify({ token: bridge.token, type: "create", id: "1", url: "ws://example.com/", protocols: [] })
+            ),
+            origin,
+            { isAlive: () => true }
+          )
+        )
+        yield* Deferred.await(opened)
+        assert.isTrue(
+          bridge.receive(
+            realm,
+            Effect.succeed(
+              JSON.stringify({
+                token: bridge.token,
+                type: "message",
+                id: "1",
+                direction: "page",
+                sequence: 1,
+                bytes: 4,
+                message: { _tag: "Text", data: "ping" }
+              })
+            ),
+            origin,
+            { isAlive: () => true }
+          )
+        )
+        yield* Deferred.await(ackStarted)
+        assert.isTrue(
+          bridge.receive(
+            realm,
+            Effect.succeed(
+              JSON.stringify({ token: bridge.token, type: "close", id: "1", code: 1000, reason: "" })
+            ),
+            origin,
+            { isAlive: () => true }
+          )
+        )
+        // A following envelope proves the close envelope has been processed and its fiber forked.
+        assert.isTrue(
+          bridge.receive(
+            realm,
+            Deferred.succeed(closeQueued, undefined).pipe(
+              Effect.as(JSON.stringify({ token: "ignored", type: "ready", id: "" }))
+            ),
+            origin,
+            { isAlive: () => true }
+          )
+        )
+        yield* Deferred.await(closeQueued)
+        // Let the forked close fiber park on connection.lock.
+        yield* Effect.yieldNow
+        // Hold the serial faults consumer so retirement runs synchronously after the lock waiter is scheduled
+        // and before Scope.close runs: the woken close fiber then executes after the holder has been released.
+        yield* bridge.captured(faultSentinel, "sentinel" as Adapter.HandleId)
+        bridge.failed(faultSentinel)
+        yield* Deferred.await(faultPaused)
+        retired = true
+        bridge.ended(realm, new Target.DocumentReplaced({}))
+        Deferred.doneUnsafe(finishAck, Effect.void)
+        Deferred.doneUnsafe(resumeFaults, Effect.void)
+        yield* Deferred.await(holderReleased)
+        yield* registration.remove
+        assert.deepStrictEqual(closeDispatchedAfterRetire, [])
+        assert.deepStrictEqual(
+          errors,
+          [],
+          "waking a queued close waiter after realm retirement must not log a handler failure"
+        )
+      }),
+    (realm, request) =>
+      Effect.gen(function*() {
+        if (realm === faultSentinel && request.functionDeclaration.includes("\"type\":\"faultRealm\"")) {
+          Deferred.doneUnsafe(faultPaused, Effect.void)
+          yield* Deferred.await(resumeFaults)
+        }
+        if (request.functionDeclaration.includes("\"type\":\"ack\"")) {
+          Deferred.doneUnsafe(ackStarted, Effect.void)
+          yield* Deferred.await(finishAck)
+        }
+        if (retired && request.functionDeclaration.includes("\"type\":\"close\"")) {
+          closeDispatchedAfterRetire.push(request.functionDeclaration)
+        }
+        return { _tag: "Value" as const, value: { type: "undefined" as const } }
+      }),
+    {
+      releaseHandles: (handles) =>
+        Effect.sync(() => {
+          if (handles.includes("shim" as Adapter.HandleId)) {
+            Deferred.doneUnsafe(holderReleased, Effect.void)
+          }
+        })
+    }
+  ).pipe(
+    Effect.provideService(
+      Logger.CurrentLoggers,
+      new Set([Logger.make((entry) => {
+        if (entry.logLevel === "Error") {
+          errors.push({ message: entry.message, cause: Cause.pretty(entry.cause) })
+        }
+      })])
+    )
+  )
+})
+
+it.effect("closes handler fibers before releasing installation handles during registration.remove on a live realm", () => {
+  const errors: Array<{ readonly message: unknown; readonly cause: string }> = []
+  const opened = Deferred.makeUnsafe<void>()
+  const sendStarted = Deferred.makeUnsafe<void>()
+  const finishSend = Deferred.makeUnsafe<void>()
+  return harness(
+    (getBridge) =>
+      Effect.gen(function*() {
+        const context = yield* Browser.newContext()
+        const registration = yield* context.routeWebSocket("**", (socket) =>
+          socket.open({
+            fromPage: (_message, page) => page.send({ _tag: "Text", data: "pong" })
+          }).pipe(Effect.tap(() => Deferred.succeed(opened, undefined))), { implementation: "script" })
+        const bridge = getBridge()
+        const realm = Target.RealmId.make("R-remove-live")
+        const origin = { _tag: "Worker" as const, realm }
+        assert.isTrue(
+          bridge.receive(
+            realm,
+            Effect.succeed(
+              JSON.stringify({ token: bridge.token, type: "create", id: "1", url: "ws://example.com/", protocols: [] })
+            ),
+            origin,
+            { isAlive: () => true }
+          )
+        )
+        yield* Deferred.await(opened)
+        assert.isTrue(
+          bridge.receive(
+            realm,
+            Effect.succeed(
+              JSON.stringify({
+                token: bridge.token,
+                type: "message",
+                id: "1",
+                direction: "page",
+                sequence: 1,
+                bytes: 4,
+                message: { _tag: "Text", data: "ping" }
+              })
+            ),
+            origin,
+            { isAlive: () => true }
+          )
+        )
+        yield* Deferred.await(sendStarted)
+        yield* registration.remove
+        assert.deepStrictEqual(
+          errors,
+          [],
+          "removing a registration on a live realm must not release the installation handle before stopping handler fibers"
+        )
+      }),
+    (_realm, request) =>
+      Effect.gen(function*() {
+        if (request.functionDeclaration.includes("\"type\":\"send\"")) {
+          Deferred.doneUnsafe(sendStarted, Effect.void)
+          yield* Deferred.await(finishSend)
+        }
+        return { _tag: "Value" as const, value: { type: "undefined" as const } }
+      }),
+    {
+      releaseHandles: () =>
+        Effect.sync(() => {
+          Deferred.doneUnsafe(finishSend, Effect.void)
+        })
+    }
+  ).pipe(
+    Effect.provideService(
+      Logger.CurrentLoggers,
+      new Set([Logger.make((entry) => {
+        if (entry.logLevel === "Error") {
+          errors.push({ message: entry.message, cause: Cause.pretty(entry.cause) })
+        }
+      })])
+    )
+  )
+})
