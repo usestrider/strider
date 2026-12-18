@@ -94,6 +94,8 @@ export interface Runtime {
   readonly path: Option.Option<Path.Path>
   /** Where the engine is installed, per document (`makeEngineRealms`). */
   readonly engineRealms: EngineRealms
+  /** Unique scope prefix for this connection's stray pointer guards, isolating independent connections. */
+  readonly guardScope: string
   /** The page clocks installed, by the page or context that owns each. */
   readonly timelines: Clock.Timelines
   /**
@@ -315,6 +317,7 @@ export const openState = (page: Model.PageEntry, id: Diagnostics.OperationId) =>
   )
 
 const string = (value: string): Adapter.LocalValue => ({ _tag: "Value", value: { type: "string", value } })
+const number = (value: number): Adapter.LocalValue => ({ _tag: "Value", value: { type: "number", value } })
 
 const call = (
   runtime: Runtime,
@@ -1985,24 +1988,31 @@ export const insertText = (
 /**
  * Lightweight stray-document pointer guard arm script. Runs in the document's utility world (or main world where the
  * backend makes no worlds) without installing the full query engine. State lives under
- * `Symbol.for("@usestrider/browser/strayPointerGuard")` with `{ active, disarmed }` (bounded to 64 ids) so an
- * out-of-order `disarm(id)` before `arm(id)` turns the late `arm(id)` into a no-op and never leaks listeners.
- * Only trusted gesture-start events (`pointerdown`, `mousedown`, `touchstart`) trigger `blocked`, so a cross-frame
- * `dragTo` drop (`pointerup`/`mouseup` in the destination document) is not blocked; once blocked, that event and
- * every remaining guarded event are stopped.
+ * `Symbol.for("@usestrider/browser/strayPointerGuard")` as `{ scopes: Map<string, { active, maxDisarmed }> }`,
+ * keyed by per-connection/per-page `scope` with a monotonic sequence watermark `maxDisarmed` (O(1) memory per scope,
+ * zero eviction) so any out-of-order or delayed `arm(scope, seq)` with `seq <= maxDisarmed` is a no-op and never
+ * leaks listeners. Only trusted gesture-start events (`pointerdown`, `mousedown`, `touchstart`) trigger `blocked`,
+ * so a cross-frame `dragTo` drop (`pointerup`/`mouseup` in the destination document) is not blocked; once blocked,
+ * that event and every remaining guarded event are stopped.
  */
-export const strayPointerGuardArm = `function(id) {
+export const strayPointerGuardArm = `function(scope, seq) {
+  if (typeof scope !== "string" || typeof seq !== "number" || !Number.isFinite(seq)) return;
   const key = Symbol.for("@usestrider/browser/strayPointerGuard");
-  let state = globalThis[key];
-  if (!state || !(state.active instanceof Map) || !(state.disarmed instanceof Set)) {
-    state = { active: new Map(), disarmed: new Set() };
-    globalThis[key] = state;
+  let root = globalThis[key];
+  if (!root || !(root.scopes instanceof Map)) {
+    root = { scopes: new Map() };
+    globalThis[key] = root;
   }
-  if (state.disarmed.delete(id)) return;
-  const previous = state.active.get(id);
+  let state = root.scopes.get(scope);
+  if (!state || !(state.active instanceof Map) || typeof state.maxDisarmed !== "number") {
+    state = { active: new Map(), maxDisarmed: 0 };
+    root.scopes.set(scope, state);
+  }
+  if (seq <= state.maxDisarmed) return;
+  const previous = state.active.get(seq);
   if (previous) {
     previous.remove();
-    state.active.delete(id);
+    state.active.delete(seq);
   }
   const GUARDED = [
     "pointerdown",
@@ -2058,35 +2068,37 @@ export const strayPointerGuardArm = `function(id) {
     event.stopImmediatePropagation();
   };
   for (const type of GUARDED) window.addEventListener(type, handler, true);
-  state.active.set(id, entry);
+  state.active.set(seq, entry);
 }`
 
 /**
- * Lightweight stray-document pointer guard disarm script. Removes the capture listeners for `id` and returns the
- * intercepted element description (or `null`); if `id` is not active yet, records it in the bounded `disarmed` set
- * (max 64) so a late out-of-order `arm(id)` becomes a no-op.
+ * Lightweight stray-document pointer guard disarm script. Advances `maxDisarmed` for `scope` to at least `seq`,
+ * removes capture listeners for `seq` and any active entry with `activeSeq <= maxDisarmed`, and returns `seq`'s
+ * intercepted element description (or `null`).
  */
-export const strayPointerGuardDisarm = `function(id) {
+export const strayPointerGuardDisarm = `function(scope, seq) {
+  if (typeof scope !== "string" || typeof seq !== "number" || !Number.isFinite(seq)) return null;
   const key = Symbol.for("@usestrider/browser/strayPointerGuard");
-  let state = globalThis[key];
-  if (!state || !(state.active instanceof Map) || !(state.disarmed instanceof Set)) {
-    state = { active: new Map(), disarmed: new Set() };
-    globalThis[key] = state;
+  let root = globalThis[key];
+  if (!root || !(root.scopes instanceof Map)) {
+    root = { scopes: new Map() };
+    globalThis[key] = root;
   }
-  const entry = state.active.get(id);
-  if (!entry) {
-    state.disarmed.delete(id);
-    while (state.disarmed.size >= 64) {
-      const oldest = state.disarmed.values().next().value;
-      if (oldest === undefined) break;
-      state.disarmed.delete(oldest);
+  let state = root.scopes.get(scope);
+  if (!state || !(state.active instanceof Map) || typeof state.maxDisarmed !== "number") {
+    state = { active: new Map(), maxDisarmed: 0 };
+    root.scopes.set(scope, state);
+  }
+  if (seq > state.maxDisarmed) state.maxDisarmed = seq;
+  let blocked = null;
+  for (const [activeSeq, entry] of Array.from(state.active.entries())) {
+    if (activeSeq <= state.maxDisarmed) {
+      state.active.delete(activeSeq);
+      entry.remove();
+      if (activeSeq === seq && typeof entry.blocked === "string") blocked = entry.blocked;
     }
-    state.disarmed.add(id);
-    return null;
   }
-  state.active.delete(id);
-  entry.remove();
-  return typeof entry.blocked === "string" ? entry.blocked : null;
+  return blocked;
 }`
 
 const strayBlockedPattern = /^(?:another document|\S{1,200} \(in another document\))$/
@@ -2111,7 +2123,8 @@ const runStrayPointerGuard = (
   runtime: Runtime,
   document: Target.DocumentId,
   functionDeclaration: string,
-  guardId: string,
+  scope: string,
+  seq: number,
   id: Diagnostics.OperationId
 ): Effect.Effect<Option.Option<Adapter.RemoteValue>, SendFailure> =>
   Effect.suspend(() => {
@@ -2120,7 +2133,7 @@ const runStrayPointerGuard = (
     const run = Effect.gen(function*() {
       const world = yield* ownWorld(runtime, utilityWorld)
       const realm = yield* runtime.model.adapter.realm(document, world)
-      return yield* call(runtime, realm, functionDeclaration, [string(guardId)])
+      return yield* call(runtime, realm, functionDeclaration, [string(scope), number(seq)])
     })
     return Effect.raceFirst(
       Effect.map(run, (result) => ({ _tag: "Result" as const, result })),
@@ -2149,23 +2162,25 @@ const runStrayPointerGuard = (
 export const armStrayPointerGuard = (
   runtime: Runtime,
   document: Target.DocumentId,
-  guardId: string,
+  scope: string,
+  seq: number,
   id: Diagnostics.OperationId
 ): Effect.Effect<void, SendFailure> =>
-  Effect.asVoid(runStrayPointerGuard(runtime, document, strayPointerGuardArm, guardId, id))
+  Effect.asVoid(runStrayPointerGuard(runtime, document, strayPointerGuardArm, scope, seq, id))
 
 /**
- * Removes the lightweight stray-document pointer guard `guardId` from `document` and returns a validated
+ * Removes the lightweight stray-document pointer guard `(scope, seq)` from `document` and returns a validated
  * description of the intercepted element if it stopped a trusted gesture start, or `None`.
  */
 export const disarmStrayPointerGuard = (
   runtime: Runtime,
   document: Target.DocumentId,
-  guardId: string,
+  scope: string,
+  seq: number,
   id: Diagnostics.OperationId
 ): Effect.Effect<Option.Option<string>, SendFailure> =>
   Effect.map(
-    runStrayPointerGuard(runtime, document, strayPointerGuardDisarm, guardId, id),
+    runStrayPointerGuard(runtime, document, strayPointerGuardDisarm, scope, seq, id),
     (value) =>
       Option.isSome(value) && value.value.type === "string"
         ? validateStrayBlocked(value.value.value)

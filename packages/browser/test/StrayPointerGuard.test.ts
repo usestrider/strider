@@ -77,15 +77,19 @@ const makeHarness = Effect.fnUntraced(function*(options: {
             engineInstalls.push(document)
             return { _tag: "Value", value: { type: "string", value: "installed" } } as const
           }
+          const readStrayGuardId = () => {
+            const scopeArg = call.arguments[0]
+            const seqArg = call.arguments[1]
+            const scope = scopeArg?._tag === "Value" && scopeArg.value.type === "string" ? scopeArg.value.value : ""
+            const seq = seqArg?._tag === "Value" && seqArg.value.type === "number" ? seqArg.value.value : 0
+            const pagePart = scope.includes(":") ? scope.slice(scope.indexOf(":") + 1) : scope
+            return `${pagePart}:${seq}`
+          }
           if (call.functionDeclaration === Runtime.strayPointerGuardArm) {
-            const arg = call.arguments[0]
-            const guardId = arg?._tag === "Value" && arg.value.type === "string" ? arg.value.value : ""
-            strayArms.push({ document, guardId })
+            strayArms.push({ document, guardId: readStrayGuardId() })
           }
           if (call.functionDeclaration === Runtime.strayPointerGuardDisarm) {
-            const arg = call.arguments[0]
-            const guardId = arg?._tag === "Value" && arg.value.type === "string" ? arg.value.value : ""
-            strayDisarms.push({ document, guardId })
+            strayDisarms.push({ document, guardId: readStrayGuardId() })
           }
           if (options.onEvaluate !== undefined) {
             const custom = options.onEvaluate(document, realm, call)
@@ -713,7 +717,7 @@ describe("multi-document pointer guard", () => {
       })).pipe(Effect.provide(hPrompt.layer), Effect.provideService(BrowserClock.CurrentClock, hPrompt.clock))
     }))
 
-  it("handles out-of-order disarm before arm, bounds disarmed ids, and triggers only on trusted gesture starts", () => {
+  it("handles out-of-order disarm before arm via per-scope watermark, isolates scopes, and triggers only on trusted gesture starts", () => {
     const key = Symbol.for("@usestrider/browser/strayPointerGuard")
     const listeners = new Map<string, Set<(event: any) => void>>()
     const fakeWindow = {
@@ -749,12 +753,12 @@ describe("multi-document pointer guard", () => {
       fakeGlobal,
       fakeWindow,
       FakeElement
-    ) as (id: string) => void
+    ) as (scope: string, seq: number) => void
     const disarm = new Function("globalThis", "window", "Element", `return (${Runtime.strayPointerGuardDisarm})`)(
       fakeGlobal,
       fakeWindow,
       FakeElement
-    ) as (id: string) => string | null
+    ) as (scope: string, seq: number) => string | null
     const countListeners = () => Array.from(listeners.values()).reduce((sum, set) => sum + set.size, 0)
     const dispatch = (type: string, isTrusted: boolean, target: unknown) => {
       let prevented = false
@@ -774,46 +778,56 @@ describe("multi-document pointer guard", () => {
       for (const fn of listeners.get(type) ?? []) fn(event)
       return { prevented, stopped }
     }
+    const scopeA = "conn-a:page-1"
+    const scopeB = "conn-b:page-1"
 
     // 1. Out-of-order disarm before arm turns late arm into a no-op with zero leaked listeners.
-    assert.isNull(disarm("out-of-order"))
-    arm("out-of-order")
+    assert.isNull(disarm(scopeA, 1))
+    arm(scopeA, 1)
     assert.strictEqual(countListeners(), 0)
-    assert.strictEqual(fakeGlobal[key].active.size, 0)
+    assert.strictEqual(fakeGlobal[key].scopes.get(scopeA).active.size, 0)
+    assert.strictEqual(fakeGlobal[key].scopes.get(scopeA).maxDisarmed, 1)
 
-    // 2. Disarmed tombstone set stays bounded at 64 entries.
-    for (let i = 0; i < 80; i++) assert.isNull(disarm(`late-${i}`))
-    assert.strictEqual(fakeGlobal[key].disarmed.size, 64)
-    assert.isFalse(fakeGlobal[key].disarmed.has("late-0"))
-    assert.isTrue(fakeGlobal[key].disarmed.has("late-79"))
+    // 2. Monotonic watermark keeps O(1) state per scope without evicting earlier sequences.
+    for (let seq = 2; seq <= 81; seq++) assert.isNull(disarm(scopeA, seq))
+    assert.strictEqual(fakeGlobal[key].scopes.get(scopeA).active.size, 0)
+    assert.strictEqual(fakeGlobal[key].scopes.get(scopeA).maxDisarmed, 81)
 
-    // 3. Cross-frame dragTo drop (pointerup / mouseup) and untrusted events are NOT blocked.
-    arm("drop-ok")
+    // 3. Independent scopes (e.g. another connection on stock WebKit) stay isolated.
+    arm(scopeB, 1)
+    assert.strictEqual(countListeners(), 10)
+    assert.isNull(disarm(scopeA, 82))
+    assert.strictEqual(countListeners(), 10)
+    assert.isNull(disarm(scopeB, 1))
+    assert.strictEqual(countListeners(), 0)
+
+    // 4. Cross-frame dragTo drop (pointerup / mouseup) and untrusted events are NOT blocked.
+    arm(scopeA, 83)
     assert.strictEqual(countListeners(), 10)
     const btn = new FakeElement("button", "drop", ["zone", "active", "ignored-third"])
     assert.deepStrictEqual(dispatch("pointerup", true, btn), { prevented: false, stopped: false })
     assert.deepStrictEqual(dispatch("mouseup", true, btn), { prevented: false, stopped: false })
     assert.deepStrictEqual(dispatch("pointerdown", false, btn), { prevented: false, stopped: false })
-    assert.isNull(disarm("drop-ok"))
+    assert.isNull(disarm(scopeA, 83))
     assert.strictEqual(countListeners(), 0)
 
-    // 4. Trusted gesture-start (pointerdown) triggers blocked with safe description and stops rest of gesture.
-    arm("intercept")
+    // 5. Trusted gesture-start (pointerdown) triggers blocked with safe description and stops rest of gesture.
+    arm(scopeA, 84)
     assert.deepStrictEqual(dispatch("pointerdown", true, btn), { prevented: true, stopped: true })
     assert.deepStrictEqual(dispatch("mousedown", true, btn), { prevented: true, stopped: true })
     assert.deepStrictEqual(dispatch("mouseup", true, btn), { prevented: true, stopped: true })
     assert.deepStrictEqual(dispatch("click", true, btn), { prevented: true, stopped: true })
-    assert.strictEqual(disarm("intercept"), "button#drop.zone.active (in another document)")
+    assert.strictEqual(disarm(scopeA, 84), "button#drop.zone.active (in another document)")
     assert.strictEqual(countListeners(), 0)
 
-    // 5. Non-Element target falls back to "another document".
-    arm("non-element")
+    // 6. Non-Element target falls back to "another document".
+    arm(scopeA, 85)
     assert.deepStrictEqual(dispatch("touchstart", true, {}), { prevented: true, stopped: true })
-    assert.strictEqual(disarm("non-element"), "another document")
+    assert.strictEqual(disarm(scopeA, 85), "another document")
     assert.strictEqual(countListeners(), 0)
 
     // A call still in flight can arrive after other interrupted actions have also requested cleanup.
-    arm("late-0")
+    arm(scopeA, 2)
     assert.strictEqual(countListeners(), 0, "a delayed arm must leave the document free of gesture listeners")
   })
 })
