@@ -6,8 +6,9 @@
  *
  * Bounded diagnostic history; independent of the optional drift fixture sampler.
  *
- * In the Firefox adapter files (`adapter/Firefox.adapter.test.ts`, `adapter/FirefoxSpecific.test.ts` and
- * `adapter/FirefoxCrashReportsWritten.test.ts`, which opt in), Firefox's crash reports are kept too, once the browser
+ * In the opted-in Firefox suites (`adapter/Firefox.adapter.test.ts`, `adapter/FirefoxSpecific.test.ts`,
+ * `adapter/FirefoxCrashReportsWritten.test.ts` and `slice/Firefox.slice.test.ts`), Firefox's crash reports are kept
+ * too, once the browser
  * that wrote them has exited: those that arrive while a test
  * runs, such as a browser's started for it, in `.data/integration-failures/<test file>-<test id>-<pid>-firefox-crash/`
  * when that test failed; the rest, such as a browser's the file's tests shared or one recycled during a passing test,
@@ -88,6 +89,19 @@
  * reply, at most once every 20 s in a test process, one at a time, never blocking the call; and to every case that
  * fails, on any backend, taken as it fails, before its trace is saved. `scripts/integration-macos.md` states its bounds.
  *
+ * In hosted macOS jobs, `firefoxScriptStallProbe.ts` watches WebDriver BiDi `script.evaluate` and
+ * `script.callFunction` calls (`bidiAdapter/evaluation.ts` via `tracePlugin.ts`) and adds `firefox-script-stall-start`
+ * and `firefox-script-stall` entries when a call goes 10 s without exiting: `ps` (target selection inspects the listing
+ * up to its 4 MiB child `maxBuffer` before its retained output is capped to 128 KiB UTF-8 bytes), `uptime`, `vm_stat`,
+ * and parallel `/usr/bin/sample <pid> 1` across up to 8 live Firefox processes descended from the test worker (parents
+ * first, then `plugin-container` `tab` children sorted by RSS descending). Fast calls allocate no trace connection,
+ * captures run at most once every 60 s per test process without blocking the call, failed commands record a bounded
+ * 512 UTF-8 byte failure summary without duplicating stderr, trace heads are capped in UTF-8 bytes (2 KiB per
+ * non-sample command, 4 KiB per sample) with bounded call metadata (256 UTF-8 bytes per identifier, 120 characters for
+ * `expression`/`functionDeclaration`), and full artifacts go to
+ * `.data/macos-crash-reports/firefox-script-stall-<pid>-<n>.json` (strictly within 1 MiB UTF-8 bytes each, verified
+ * before writing, at most 8 files). `scripts/integration-macos.md` states its bounds.
+ *
  * In hosted macOS jobs, `stallProbe.ts` adds a `stall-probe` entry to a `--remote-debugging-pipe` child's process
  * connection when its first pipe write has had no byte back for 10 s while it runs: its process tree, `sample` of
  * it and up to six descendants (first 4 KiB each here; up to 128 KiB in its file under `.data/macos-crash-reports/`),
@@ -114,7 +128,7 @@
  * and late cleanup on a pass, independent of the 16 MiB passing quota below; `scripts/integration-macos.md` says when
  * this applies.
  *
- * STRIDER_TRACE_RETAIN_PASSES=1 additionally saves host/engine, `content-window-*`, and `page-call-probe*` diagnostic entries (plus overflow/attribution),
+ * STRIDER_TRACE_RETAIN_PASSES=1 additionally saves host/engine, `content-window-*`, `page-call-probe*`, and `firefox-script-stall*` diagnostic entries (plus overflow/attribution),
  * and one `firefox-page-create` record per `browsingContext.create` (built, reused, or blank; created, failed, or
  * unanswered; its reply time), from passing scopes for an investigation; passing raw protocol traffic is discarded, except for those scopes. Existing per-scope memory,
  * child spool and payload bounds remain in force. Passing artifacts together consume at most 16 MiB UTF-8 per test
