@@ -120,6 +120,7 @@ export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.Cl
         !left.some((each) => each.owner === frame.owner)
       ) {
         state.pressedOn.delete(frame.page.id)
+        state.pressedAt.delete(frame.page.id)
       }
     }
     retireFrame(state, frame.page.context, frame.frameId)

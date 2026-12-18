@@ -236,14 +236,16 @@ export interface PointerTarget {
 }
 
 /**
- * Where a page's primary mouse button was pressed, in the page's viewport coordinates, with a monotonic press id and
- * whether closed shadow roots enclosing that point have already been watched for this press.
+ * Where a page's primary mouse button was pressed, in the page's viewport coordinates, with a monotonic press id,
+ * whether closed shadow roots enclosing that point have already been watched for this press, and the hit document
+ * discovered by that watch so later held moves of the same press keep checking it while it stays live.
  */
 export interface PressedAt {
   readonly x: number
   readonly y: number
   readonly id: number
   watched: boolean
+  hitDocument?: DocumentEntry | undefined
 }
 
 export interface PageEntry {

@@ -233,10 +233,13 @@ const releaseObject = (state: State, target: TargetEntry, objectId: Runtime.Remo
  * Watches a document for the trusted `dragstart` a held move fires, and its source, the event's first target before
  * an open shadow tree retargets it. `window` alone sees only the host of a closed shadow tree, so `watch(node, pressId)`
  * also attaches the same capture listeners to every closed `ShadowRoot` enclosing the press point (behind any capture
- * listener the page added there first, so a pre-existing page capture listener calling `stopImmediatePropagation` can
- * hide the inner source from it). Chromium abandons a drag whose `dragstart` removes or hides its source, or replaces
- * its document, and fires `dragend` on the source, which a source out of the document gets itself. A document that is
- * gone, or ends meanwhile, starts no drag, so it is left out.
+ * listener the page added there first). A bubble-phase `dragstart` listener on `window` records whether the current
+ * event completed propagation without being stopped: if a pre-existing closed-root capture listener calls
+ * `stopImmediatePropagation()`, `w.bubbled` stays `false` so `dragStarted` does not treat a watched host as proof of a
+ * live drag. On a new document generation (such as `document.open()`), closed-root tracking resets and all three
+ * `window` listeners are installed again. Chromium abandons a drag whose `dragstart` removes or hides its source, or
+ * replaces its document, and fires `dragend` on the source, which a source out of the document gets itself. A document
+ * that is gone, or ends meanwhile, starts no drag, so it is left out.
  */
 const watchDragStart = Effect.fnUntraced(function*(state: State, document: DocumentEntry, target: TargetEntry) {
   if (target.ended || rendererGone(target)) return
@@ -250,21 +253,25 @@ const watchDragStart = Effect.fnUntraced(function*(state: State, document: Docum
       id,
       dragCall(
         "function(){let w=globalThis.__striderDrag;if(w===undefined){" +
-          "w=globalThis.__striderDrag={event:undefined,source:undefined,ended:false," +
-          "roots:new WeakSet(),hosts:new WeakSet(),hit:undefined,hitPress:0,end:undefined,listen:undefined,watch:undefined};" +
+          "w=globalThis.__striderDrag={event:undefined,source:undefined,ended:false,bubbled:false," +
+          "roots:new WeakSet(),hosts:new WeakSet(),hit:undefined,hitPress:0," +
+          "end:undefined,listen:undefined,bubble:undefined,watch:undefined};" +
           "w.end=(e)=>{if(e.isTrusted)w.ended=true};" +
           "w.listen=(e)=>{if(!e.isTrusted)return;const s=e.composedPath()[0];" +
           "if(w.source!==undefined&&w.source!==s)w.source.removeEventListener('dragend',w.end,true);" +
-          "if(w.event!==e)w.ended=false;w.event=e;w.source=s;" +
+          "if(w.event!==e){w.ended=false;w.bubbled=false}w.event=e;w.source=s;" +
           "s.addEventListener('dragend',w.end,{capture:true,once:true})};" +
+          "w.bubble=(e)=>{if(e.isTrusted&&w.event===e)w.bubbled=true};" +
           "w.watch=(node,pressId)=>{w.hit=new WeakRef(node);w.hitPress=pressId;" +
           "for(let r=node.getRootNode();r&&r!==document&&r.host!==undefined;r=r.host.getRootNode()){" +
           "if(r.mode==='closed'){if(!w.roots.has(r)){w.roots.add(r);" +
           "r.addEventListener('dragstart',w.listen,true);r.addEventListener('dragend',w.end,true)}" +
           "w.hosts.add(r.host)}}}}" +
-          "w.event=undefined;w.ended=false;" +
+          "w.event=undefined;w.ended=false;w.bubbled=false;w.roots=new WeakSet();w.hosts=new WeakSet();" +
+          "w.hit=undefined;w.hitPress=0;" +
           "if(w.source!==undefined){w.source.removeEventListener('dragend',w.end,true);w.source=undefined}" +
-          "addEventListener('dragstart',w.listen,true);addEventListener('dragend',w.end,true)}"
+          "addEventListener('dragstart',w.listen,true);addEventListener('dragstart',w.bubble,false);" +
+          "addEventListener('dragend',w.end,true)}"
       )
     )
     watching.set(realm, generation)
@@ -387,12 +394,13 @@ const dropOrphanedDrag = (state: State, page: PageEntry, source: TargetEntry) =>
 
 /**
  * Whether a watched document fired a `dragstart` since it was last asked whose drag is owed an interception:
- * its listeners didn't cancel it, no `dragend` reached its source, and the source is still connected. When the
- * source's closed shadow root was already watched (its host is in `w.hosts`) or the source itself was the pressed hit
- * node for `pressId`, `Runtime.evaluate` returns `true` and the move waits for `Input.dragIntercepted` directly.
- * Otherwise, `DOM.describeNode` checks whether the source hosts an unwatched closed shadow root (`ClosedShadow`
- * fallback); a target whose renderer crashed or ended while identifying the source is reported so an orphaned
- * announcement can be dropped.
+ * its listeners didn't cancel it, no `dragend` reached its source, and the source is still connected. When the source
+ * contains the pressed hit node for `pressId` (covering direct hits, same-tree descendants, and light-DOM children
+ * slotted into a draggable host) or the source's closed shadow root was watched and this `dragstart` bubbled back to
+ * `window` unstopped (`w.hosts.has(s) && w.bubbled`), `Runtime.evaluate` returns `true` and the move waits for
+ * `Input.dragIntercepted` directly. Otherwise, `DOM.describeNode` checks whether the source hosts an unwatched or
+ * propagation-stopped closed shadow root (`ClosedShadow` fallback); a target whose renderer crashed or ended while
+ * identifying the source is reported so an orphaned announcement can be dropped.
  */
 const dragStarted = Effect.fnUntraced(function*(
   state: State,
@@ -417,8 +425,10 @@ const dragStarted = Effect.fnUntraced(function*(
         expression:
           `(()=>{const w=globalThis.__striderDrag;if(w===undefined)return null;const e=w.event;const s=w.source;` +
           `const ended=w.ended===true||s?.isConnected!==true;` +
-          `const watched=s!==undefined&&(w.hosts.has(s)||(${pressId}!==0&&w.hitPress===${pressId}&&w.hit?.deref()===s));` +
-          `w.event=undefined;w.ended=false;` +
+          `const hitNode=${pressId}!==0&&w.hitPress===${pressId}?w.hit?.deref():undefined;` +
+          `const watched=s!==undefined&&((hitNode!==undefined&&typeof s.contains==='function'&&s.contains(hitNode))||` +
+          `(w.hosts.has(s)&&w.bubbled===true));` +
+          `w.event=undefined;w.ended=false;w.bubbled=false;` +
           `if(s!==undefined){s.removeEventListener('dragend',w.end,true);w.source=undefined}` +
           `if(e!==undefined){w.hit=undefined;w.hitPress=0}` +
           `return e!==undefined&&!e.defaultPrevented&&!ended?(watched?true:s):null})()`,
@@ -613,8 +623,12 @@ const frameBoxes = Effect.fnUntraced(function*(state: State, page: PageEntry, ta
 })
 
 /** Where a page's held press went, while its session is still attached (`captured`). */
-const pressTarget = (state: State, page: L1Target.NavigableId): PointerTarget | undefined =>
-  captured(state, state.pressedOn, page)
+const pressTarget = (state: State, page: L1Target.NavigableId): PointerTarget | undefined => {
+  const had = state.pressedOn.has(page)
+  const held = captured(state, state.pressedOn, page)
+  if (had && held === undefined) state.pressedAt.delete(page)
+  return held
+}
 
 /**
  * Where a page's held input went, while its session is still attached and its renderer is live. A session that ends
@@ -925,8 +939,25 @@ export const dispatchInput = Effect.fnUntraced(
           if (press !== undefined && !press.watched && state.drags.get(page.id) === undefined) {
             const watched = yield* watchPressedShadowRoots(state, page, captured, press)
             press.watched = true
-            if (watched !== undefined && !candidates.some((each) => each.document === watched.document)) {
-              candidates.push(watched)
+            if (watched !== undefined) {
+              press.hitDocument = watched.document
+              if (!candidates.some((each) => each.document === watched.document)) {
+                candidates.push(watched)
+              }
+            }
+          } else if (press?.hitDocument !== undefined) {
+            const hitFrame = press.hitDocument.frame
+            if (
+              hitFrame.page === page && !hitFrame.removed &&
+              hitFrame.document === press.hitDocument && !frameCrashed(state, hitFrame)
+            ) {
+              const hitTarget = hitFrame.owner
+              yield* watchDragStart(state, press.hitDocument, hitTarget)
+              if (!candidates.some((each) => each.document === press.hitDocument)) {
+                candidates.push({ document: press.hitDocument, target: hitTarget })
+              }
+            } else {
+              press.hitDocument = undefined
             }
           }
           yield* leaveSessions(state, page, captured.target, modifierBits(event.modifiers))
