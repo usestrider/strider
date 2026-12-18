@@ -501,6 +501,38 @@ describe("multi-document pointer guard", () => {
       })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
     }))
 
+  it.effect("waits for the drag destination if its navigation begins while stray guards are arming", () =>
+    Effect.gen(function*() {
+      const frame = Target.NavigableId.make("destination")
+      const doc = Target.DocumentId.make("destination-doc")
+      const arming = Deferred.makeUnsafe<void>()
+      const h = yield* makeHarness({
+        contentFrame: () => Effect.succeedSome(frame),
+        onEvaluate: (document, _realm, call) =>
+          document === doc && call.functionDeclaration === Runtime.strayPointerGuardArm
+            ? Deferred.succeed(arming, undefined).pipe(Effect.andThen(Effect.never))
+            : undefined
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* h.commitFrame(page.id, frame, doc, "https://example.com/destination")
+        yield* page.locator("#source").dragTo(page.frame(page.locator("iframe")).locator("#drop")).pipe(
+          Effect.forkScoped
+        )
+        yield* Deferred.await(arming)
+        yield* h.emit({
+          _tag: "NavigationStarted",
+          navigation: "destination-navigation" as PageNavigation.Id,
+          navigable: frame,
+          url: "https://example.com/next" as Url.Url,
+          initiatedAs: "crossDocument",
+          sameDocument: false
+        })
+        yield* TestClock.adjust("10 millis")
+        assert.strictEqual(h.inputDispatches, 0, "drag input must wait for the destination navigation")
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
+
   it.effect("tolerates sandboxed, crashed, throwing, and tampered sibling frames while preserving PromptBlocking", () =>
     Effect.gen(function*() {
       const targetFrame = Target.NavigableId.make("frame-target")
@@ -719,5 +751,9 @@ describe("multi-document pointer guard", () => {
     assert.deepStrictEqual(dispatch("touchstart", true, {}), { prevented: true, stopped: true })
     assert.strictEqual(disarm("non-element"), "another document")
     assert.strictEqual(countListeners(), 0)
+
+    // A call still in flight can arrive after other interrupted actions have also requested cleanup.
+    arm("late-0")
+    assert.strictEqual(countListeners(), 0, "a delayed arm must leave the document free of gesture listeners")
   })
 })
