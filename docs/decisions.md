@@ -2919,3 +2919,14 @@ already on its way out and neither Chromium nor stock WebKit lets Strider act on
 navigation to end is the one consistent behavior all three browsers share. Rejected: failing early on Chromium and
 stock WebKit while Firefox acts on the old document, which would split behavior by engine and break callers expecting
 the next page; and leaving the three browsers divergent with opaque deadline timeouts.
+
+## Implicit roles beyond HTML-AAM's table
+
+The engine's implicit roles follow HTML-AAM, with two additions where its table gives no role: an `svg` is an `img`,
+as Chromium exposes it and Playwright reports it, and an input of type `file` is a `button`, while `date`, `time`,
+`datetime-local`, `month`, and `week` are a `textbox`, as Playwright reports them. A browser that doesn't support a
+type, as Firefox doesn't support `week` and `month`, treats the input as `text`, so it is a `textbox` there too.
+`password` and `color` stay roleless ([Password snapshot designation](#password-snapshot-designation)). Rejected:
+HTML-AAM's "no role" for these, which leaves controls a user sees with nothing `getByRole` finds; and each
+browser's own accessibility roles, which differ between Chromium, Firefox, and WebKit and would make the same
+query match differently on each.

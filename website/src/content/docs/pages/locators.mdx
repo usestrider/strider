@@ -47,7 +47,9 @@ Prefer `getByRole`: roles and names are what assistive technology sees, and they
 classes. An accessible name is what a screen reader announces for an element: a button's text, a field's label, or
 its `aria-label`. They're computed by [HTML-AAM](https://www.w3.org/TR/html-aam-1.0/) and
 [accname 1.2](https://www.w3.org/TR/accname-1.2/). Where those and Playwright disagree on a native element's name,
-such as a submit input's with a blank `value`, Strider gives the name Chromium computes.
+such as a submit input's with a blank `value`, Strider gives the name Chromium computes. Strider also gives roles to
+a few elements HTML-AAM leaves without one: an `svg` is an `img`, a `file` input is a `button`, and date and time
+inputs are a `textbox`.
 
 CSS searches open shadow roots, and its combinators cross into them: a shadow root's top-level elements are its
 host's children, so `my-host > .child` and `section .child` find `.child` in the shadow tree of a `my-host` inside a
