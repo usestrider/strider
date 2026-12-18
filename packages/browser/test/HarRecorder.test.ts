@@ -5,7 +5,17 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Har, NetworkRequest, PageNavigation, Target, Trace, Url } from "@usestrider/browser"
+import {
+  Browser,
+  Har,
+  NetworkConnection,
+  NetworkRequest,
+  NetworkResponse,
+  PageNavigation,
+  Target,
+  Trace,
+  Url
+} from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -46,6 +56,8 @@ interface RecordedLog {
       readonly pageref?: string
       readonly _frameref?: string
       readonly request: { readonly url: string }
+      readonly response: { readonly status: number }
+      readonly _webSocketMessages?: ReadonlyArray<{ readonly data: string }>
     }>
   }
 }
@@ -59,6 +71,7 @@ interface HarnessOptions {
 const withFakeBrowser = Effect.fnUntraced(function*(
   options: HarnessOptions,
   test: (calls: {
+    readonly publish: Adapter.Sink
     readonly realms: Array<{ readonly document: Target.DocumentId; readonly world: Adapter.World }>
     readonly evaluates: Array<
       { readonly realm: Target.RealmId; readonly fn: string; readonly args: ReadonlyArray<Adapter.LocalValue> }
@@ -82,8 +95,10 @@ const withFakeBrowser = Effect.fnUntraced(function*(
         : entry
     )
   })
+  const connected = yield* Deferred.make<Adapter.Sink>()
   const backend = BrowserImpl.layer((sink) =>
     Fake.connect([], { info: new Browser.Info(Fake.info), capabilities })(sink).pipe(
+      Effect.tap(() => Deferred.succeed(connected, sink)),
       Effect.map((fake): Adapter.AdapterConnection => ({
         ...fake,
         realm: (document, world) => {
@@ -102,10 +117,11 @@ const withFakeBrowser = Effect.fnUntraced(function*(
       }))
     )
   )
-  yield* Effect.scoped(test({ realms, evaluates })).pipe(
-    Effect.provide(Layer.provideMerge(backend, NodeServices.layer)),
-    Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(clock))
-  )
+  yield* Effect.scoped(Effect.flatMap(Deferred.await(connected), (publish) => test({ realms, evaluates, publish })))
+    .pipe(
+      Effect.provide(Layer.provideMerge(backend, NodeServices.layer)),
+      Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(clock))
+    )
 })
 
 const titleResult = (title: string): Adapter.RemoteResult => ({
@@ -458,6 +474,143 @@ describe("HarRecorder", () => {
             for (const entry of first) assert.strictEqual(entry.title, "During export")
           })
       )
+    }))
+
+  it.effect("keeps a response received after the export cutoff for the next HAR", () =>
+    Effect.gen(function*() {
+      const awaitingResponse = yield* Deferred.make<void>()
+      const deliverResponse = yield* Deferred.make<void>()
+      const finished = yield* Deferred.make<void>()
+      const backend = BrowserImpl.layer((sink) =>
+        Fake.connect([{ _tag: "Response", name: "late" }], {
+          info: new Browser.Info(Fake.info),
+          capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+        })((fact) => {
+          if (fact._tag === "ResponseReceived") {
+            return Deferred.succeed(awaitingResponse, undefined).pipe(
+              Effect.andThen(Deferred.await(deliverResponse)),
+              Effect.andThen(sink(fact))
+            )
+          }
+          return fact._tag === "RequestFinished"
+            ? sink(fact).pipe(Effect.andThen(Deferred.succeed(finished, undefined)), Effect.asVoid)
+            : sink(fact)
+        })
+      )
+      yield* Effect.scoped(Effect.gen(function*() {
+        const context = yield* Browser.newContext()
+        const har = yield* Har.record(context, { content: "omit" })
+        yield* context.newPage
+        yield* Deferred.await(awaitingResponse)
+        const file = path.join(directory(), "response.har")
+        const fs = Option.getOrThrow(Handles.target(context).behind.runtime.fileSystem)
+        // Deliver the response once flush has returned, before the writer serializes its snapshot.
+        const lookup = vi.spyOn(fs, "realPath").mockImplementationOnce((dir) =>
+          Deferred.succeed(deliverResponse, undefined).pipe(
+            Effect.andThen(Deferred.await(finished)),
+            Effect.as(dir)
+          )
+        )
+        yield* Effect.addFinalizer(() => Effect.sync(() => lookup.mockRestore()))
+        yield* har.exportHar(file)
+        const first = readHar(file).log.entries.map((entry) => entry.response.status)
+        yield* har.exportHar(file)
+        assert.deepStrictEqual(readHar(file).log.entries.map((entry) => entry.response.status), [200])
+        assert.deepStrictEqual(first, [-1])
+      })).pipe(Effect.provide(Layer.provideMerge(backend, NodeServices.layer)))
+    }))
+
+  it.effect("keeps frames on a finished handshake at the cutoff while export waits for a title", () =>
+    Effect.gen(function*() {
+      const reading = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      yield* withFakeBrowser({
+        evaluate: () =>
+          Deferred.succeed(reading, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.as(titleResult("Socket page"))
+          )
+      }, ({ publish }) =>
+        Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const har = yield* Har.record(page, { content: "omit", webSocketFrames: true, inFlightAtStop: "wait" })
+          yield* page.goto("https://example.test/chat")
+          yield* Deferred.await(reading)
+          const hop = NetworkRequest.HopId.make("socket.0")
+          const connection = NetworkConnection.Id.make("socket")
+          const url = Url.Url.make("wss://example.test/socket")
+          yield* publish({
+            _tag: "ConnectionOpened",
+            connection,
+            kind: "webSocket",
+            navigable: Option.some(page.id),
+            url,
+            handshake: hop
+          })
+          yield* publish({
+            _tag: "RequestSent",
+            request: new NetworkRequest.NetworkRequest({
+              hop,
+              method: "GET",
+              url,
+              headers: Headers.empty,
+              headerFields: [],
+              resourceType: "webSocket",
+              initiator: { _tag: "Document", navigable: page.id, navigation: Option.none() },
+              cause: Option.none(),
+              wallTime: 0,
+              at: Adapter.now()
+            })
+          })
+          yield* publish({
+            _tag: "ResponseReceived",
+            response: new NetworkResponse.NetworkResponse({
+              hop,
+              url,
+              status: 101 as NetworkResponse.StatusCode,
+              statusText: "Switching Protocols",
+              httpVersion: Option.some("http/1.1"),
+              headers: Headers.empty,
+              headerFields: [],
+              servedBy: "network",
+              serverAddress: Option.none(),
+              securityDetails: Option.none(),
+              at: Adapter.now()
+            })
+          })
+          yield* publish({
+            _tag: "RequestFinished",
+            hop,
+            transferBytes: Option.none(),
+            bodyBytes: Option.none(),
+            requestHeadersBytes: Option.none(),
+            responseHeadersBytes: Option.none(),
+            at: Adapter.now()
+          })
+          const message = (text: string) =>
+            publish({
+              _tag: "ConnectionFrame",
+              connection,
+              frame: new NetworkConnection.Frame({
+                direction: "received",
+                payload: { _tag: "Text", text },
+                at: Adapter.now()
+              })
+            })
+          yield* message("before")
+          const file = path.join(directory(), "frames.har")
+          const exporting = yield* har.exportHar(file).pipe(Effect.forkChild)
+          yield* Effect.yieldNow
+          assert.isUndefined(exporting.pollUnsafe())
+          yield* message("after")
+          yield* Deferred.succeed(release, undefined)
+          yield* Fiber.join(exporting)
+          const messages = () => readHar(file).log.entries[0]!._webSocketMessages?.map((frame) => frame.data)
+          const first = messages()
+          yield* har.exportHar(file)
+          assert.deepStrictEqual(messages(), ["before", "after"])
+          assert.deepStrictEqual(first, ["before"])
+        }))
     }))
 
   it.effect("omits a second document that loads while exportHar awaits the first document's title read", () =>
