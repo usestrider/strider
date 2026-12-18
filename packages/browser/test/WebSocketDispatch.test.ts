@@ -134,7 +134,7 @@ it("does not probe popup-replay deduplication during ordinary CDP context dispat
   } as unknown as CdpState.FrameEntry
   const state = {
     ids,
-    buffer: { emit: (fact: Adapter.Fact) => facts.push(fact) },
+    buffer: { emit: (fact: Adapter.Fact) => facts.push(fact), onDelivered: () => {} },
     frames: new Map([["frame", frame]]),
     realms: new Map(),
     realmsByContext: new Map(),
@@ -177,7 +177,7 @@ it.effect("preserves a WebSocket target's realm identity when a known execution 
     } as unknown as CdpState.FrameEntry
     const state = {
       ids,
-      buffer: { emit: (fact: Adapter.Fact) => facts.push(fact) },
+      buffer: { emit: (fact: Adapter.Fact) => facts.push(fact), onDelivered: () => {} },
       frames: new Map([["frame", frame]]),
       realms: new Map(),
       realmsByContext: new Map(),

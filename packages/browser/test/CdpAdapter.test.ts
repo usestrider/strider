@@ -6329,6 +6329,941 @@ describe("CDP WebSocket bridge", () => {
       assert.isTrue(Option.isSome(realm), "the parked binding call must reach the bridge")
       yield* browser.lose("test complete")
     }).pipe(Effect.scoped))
+
+  it.effect(
+    "holds host-bridge captures and binding calls until RealmAdded reaches the sink after a held document response",
+    () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const browser = yield* makeBrowser
+          const bridgeScope = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(bridgeScope, Exit.void))
+          const deliveredRealms = new Set<string>()
+          let fixtureRealm: string | undefined
+          const timeline: Array<string> = []
+          const payloads = yield* Queue.unbounded<Effect.Effect<string, Adapter.AdapterError>>()
+          const bridge: Adapter.HostBridge = {
+            name: "__striderWebSocketHeldDocTest",
+            token: "token",
+            scope: bridgeScope,
+            captured: (realm) =>
+              Effect.sync(() => {
+                timeline.push(`captured:${deliveredRealms.has(realm) ? "after" : "before"}`)
+              }),
+            receive: (realm, payload) => {
+              timeline.push(`receive:${deliveredRealms.has(realm) ? "after" : "before"}`)
+              Queue.offerUnsafe(payloads, payload)
+              return true
+            },
+            ended: () => {},
+            failed: () => {}
+          }
+          const ready = yield* Deferred.make<void>()
+          const send = (method: string, params: object) => browser.receive({ sessionId: "S1", method, params })
+          yield* Effect.gen(function*() {
+            while (true) {
+              const command = yield* browser.next
+              yield* browser.receive({
+                id: command.id,
+                sessionId: command.sessionId,
+                result: command.method === "Browser.getVersion"
+                  ? {
+                    protocolVersion: "1.3",
+                    product: "Chrome/155.0.8059.79",
+                    revision: "test",
+                    userAgent: "HeadlessChrome",
+                    jsVersion: "test"
+                  }
+                  : command.method === "Target.getBrowserContexts"
+                  ? { browserContextIds: [] }
+                  : command.method === "Page.getFrameTree"
+                  ? {
+                    frameTree: {
+                      frame: {
+                        id: "T1",
+                        loaderId: "initial",
+                        url: "https://target.test/",
+                        securityOrigin: "https://target.test",
+                        mimeType: "text/html"
+                      }
+                    }
+                  }
+                  : command.method === "Page.addScriptToEvaluateOnNewDocument"
+                  ? { identifier: `script-${command.id}` }
+                  : {}
+              })
+            }
+          }).pipe(Effect.forkScoped)
+          const adapter = yield* CdpAdapter.connect(browser.transport, {
+            ownership: "launched",
+            sink: (fact) =>
+              Effect.sync(() => {
+                if (fact._tag === "RealmAdded") {
+                  deliveredRealms.add(fact.realm)
+                  if (fact.origin === "https://fixture.test") {
+                    fixtureRealm = fact.realm
+                    timeline.push("RealmAdded")
+                  }
+                }
+                if (fact._tag === "PageReady" || fact._tag === "PageInitializationFailed") {
+                  Deferred.doneUnsafe(ready, Effect.void)
+                }
+              })
+          })
+          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+            _tag: "InitScript",
+            hostBridge: bridge,
+            source: "",
+            world: { _tag: "Main" },
+            phase: "user",
+            workers: false,
+            timing: "beforeAuthorScript",
+            after: []
+          })
+          yield* browser.receive({
+            method: "Target.attachedToTarget",
+            params: {
+              sessionId: "S1",
+              targetInfo: { targetId: "T1", type: "page", title: "", url: "https://target.test/", attached: true },
+              waitingForDebugger: false
+            }
+          })
+          yield* Deferred.await(ready)
+
+          const fixtureUrl = "https://fixture.test/page"
+          yield* send("Page.frameStartedNavigating", {
+            frameId: "T1",
+            url: fixtureUrl,
+            loaderId: "L2",
+            navigationType: "differentDocument"
+          })
+          yield* send("Network.requestWillBeSent", {
+            requestId: "L2",
+            loaderId: "L2",
+            documentURL: fixtureUrl,
+            request: {
+              url: fixtureUrl,
+              method: "GET",
+              headers: { "User-Agent": "HeadlessChrome/155.0.0.0" },
+              mixedContentType: "none",
+              initialPriority: "VeryHigh",
+              referrerPolicy: "strict-origin-when-cross-origin",
+              isSameSite: true
+            },
+            timestamp: 100.1,
+            wallTime: 1795492800.1,
+            initiator: { type: "other" },
+            redirectHasExtraInfo: false,
+            type: "Document",
+            frameId: "T1",
+            hasUserGesture: false
+          })
+          yield* send("Network.responseReceived", {
+            requestId: "L2",
+            loaderId: "L2",
+            timestamp: 100.11,
+            type: "Document",
+            response: {
+              url: fixtureUrl,
+              status: 200,
+              statusText: "OK",
+              headers: { "content-type": "text/html; charset=utf-8" },
+              mimeType: "text/html",
+              charset: "utf-8",
+              connectionReused: true,
+              connectionId: 1,
+              remoteIPAddress: "127.0.0.1",
+              remotePort: 443,
+              fromDiskCache: false,
+              fromServiceWorker: false,
+              fromPrefetchCache: false,
+              encodedDataLength: 100,
+              protocol: "http/1.1",
+              securityState: "secure"
+            },
+            hasExtraInfo: true,
+            frameId: "T1"
+          })
+          yield* send("Page.frameNavigated", {
+            frame: {
+              id: "T1",
+              loaderId: "L2",
+              name: "",
+              url: fixtureUrl,
+              securityOrigin: "https://fixture.test",
+              mimeType: "text/html"
+            },
+            type: "Navigation"
+          })
+          yield* send("Runtime.executionContextCreated", {
+            context: {
+              id: 3,
+              uniqueId: "context-3",
+              origin: "https://fixture.test",
+              name: "",
+              auxData: { frameId: "T1", isDefault: true, type: "default" }
+            }
+          })
+          yield* send("Runtime.consoleAPICalled", {
+            type: "debug",
+            args: [
+              { type: "string", value: "__striderWebSocketCapture:token" },
+              { type: "object", objectId: "holder-3" }
+            ],
+            executionContextId: 3,
+            timestamp: 100.12
+          })
+          const expectedPayloads = [
+            JSON.stringify({ token: "token", sequence: 1, type: "ready", id: "" }),
+            JSON.stringify({
+              token: "token",
+              sequence: 2,
+              type: "socketCreated",
+              id: "observed-1",
+              url: "ws://127.0.0.1/ws"
+            }),
+            JSON.stringify({
+              token: "token",
+              sequence: 3,
+              type: "socketMessage",
+              id: "observed-1",
+              direction: "page",
+              message: { _tag: "Text", data: "ping" }
+            }),
+            JSON.stringify({ token: "token", sequence: 4, type: "socketClosed", id: "observed-1" })
+          ]
+          for (const payload of expectedPayloads) {
+            yield* send("Runtime.bindingCalled", { name: bridge.name, payload, executionContextId: 3 })
+          }
+          yield* browser.delivered
+          yield* drain
+          assert.isUndefined(fixtureRealm, "RealmAdded must still be held before ExtraInfo arrives")
+          assert.deepStrictEqual(
+            [...timeline],
+            [],
+            "host bridge must not fire before RealmAdded has been delivered to the sink"
+          )
+
+          yield* send("Network.responseReceivedExtraInfo", {
+            requestId: "L2",
+            blockedCookies: [],
+            headers: { "content-type": "text/html; charset=utf-8" },
+            resourceIPAddressSpace: "Loopback",
+            statusCode: 200,
+            headersText: "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\n\r\n",
+            cookiePartitionKeyOpaque: false,
+            exemptedCookies: []
+          })
+          yield* browser.delivered
+          yield* drain
+          assert.isDefined(fixtureRealm, "RealmAdded must reach the sink once ExtraInfo releases the hold")
+          assert.strictEqual(
+            timeline[0],
+            "RealmAdded",
+            "RealmAdded must reach the sink before any host-bridge callback"
+          )
+          assert.deepStrictEqual(
+            timeline.filter((entry) => entry.startsWith("captured:")),
+            ["captured:after"]
+          )
+          assert.deepStrictEqual(
+            timeline.filter((entry) => entry.startsWith("receive:")),
+            ["receive:after", "receive:after", "receive:after", "receive:after"]
+          )
+          const receivedPayloads: Array<string> = []
+          for (const item of yield* Queue.clear(payloads)) {
+            receivedPayloads.push(yield* item)
+          }
+          assert.deepStrictEqual(receivedPayloads, expectedPayloads)
+          yield* browser.lose("test complete")
+        }).pipe(Effect.scoped)
+      )
+  )
+
+  it.effect(
+    "does not drop a script-observed WebSocket connection opened inline while a document response waits for ExtraInfo",
+    () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const browser = yield* makeBrowser
+          const ready = yield* Deferred.make<void>()
+          const send = (method: string, params: object) => browser.receive({ sessionId: "S1", method, params })
+          let bindingName: string | undefined
+          let bridgeToken: string | undefined
+          yield* Effect.gen(function*() {
+            while (true) {
+              const command = yield* browser.next
+              if (command.method === "Runtime.enable" && command.sessionId === "S1") {
+                yield* send("Runtime.executionContextCreated", {
+                  context: {
+                    id: 1,
+                    uniqueId: "main-1",
+                    origin: "http://127.0.0.1",
+                    name: "",
+                    auxData: { frameId: "T1", isDefault: true, type: "default" }
+                  }
+                })
+              }
+              if (command.method === "Runtime.addBinding") {
+                bindingName = (command.params as { name?: string } | undefined)?.name
+              }
+              if (command.method === "Page.addScriptToEvaluateOnNewDocument") {
+                const source = (command.params as { source?: string } | undefined)?.source ?? ""
+                const match = /__striderWebSocketCapture:([^"]+)/.exec(source)
+                if (match !== null) bridgeToken = match[1]
+              }
+              const result = command.method === "Browser.getVersion"
+                ? {
+                  protocolVersion: "1.3",
+                  product: "Chrome/155.0.8059.79",
+                  revision: "test",
+                  userAgent: "HeadlessChrome",
+                  jsVersion: "test"
+                }
+                : command.method === "Target.getBrowserContexts"
+                ? { browserContextIds: [] }
+                : command.method === "Page.getFrameTree"
+                ? {
+                  frameTree: {
+                    frame: {
+                      id: "T1",
+                      loaderId: "initial",
+                      url: "http://127.0.0.1/initial",
+                      securityOrigin: "http://127.0.0.1",
+                      mimeType: "text/html"
+                    }
+                  }
+                }
+                : command.method === "Page.addScriptToEvaluateOnNewDocument"
+                ? { identifier: `script-${command.id}` }
+                : command.method === "Runtime.callFunctionOn" || command.method === "Runtime.evaluate"
+                ? { result: { type: "object", objectId: "initial-holder" } }
+                : {}
+              yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+            }
+          }).pipe(Effect.forkScoped)
+          const services = yield* Layer.build(BrowserImpl.layer((sink) =>
+            CdpAdapter.connect(browser.transport, {
+              ownership: "launched",
+              sink: Effect.fnUntraced(function*(fact) {
+                yield* sink(fact)
+                if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
+              })
+            })
+          ))
+          yield* browser.receive({
+            method: "Target.attachedToTarget",
+            params: {
+              sessionId: "S1",
+              targetInfo: {
+                targetId: "T1",
+                type: "page",
+                title: "",
+                url: "http://127.0.0.1/initial",
+                attached: true
+              },
+              waitingForDebugger: false
+            }
+          })
+          yield* Deferred.await(ready)
+          const service = Context.get(services, Browser.Browser)
+          const observed = (yield* service.pages.waitFor((pages) => pages.length > 0))[0]!
+          const page = yield* observed.control
+          yield* page.observeWebSockets({ implementation: "script" })
+          assert.isDefined(bindingName, "observeWebSockets must add its CDP binding")
+          assert.isDefined(bridgeToken, "observeWebSockets must install its preload script")
+
+          const watched = yield* NetworkConnection.next(page, { kind: "webSocket", observedBy: "script" })
+          const waiting = yield* Effect.forkScoped(watched)
+          const fixtureUrl = "http://127.0.0.1/fixture"
+          yield* send("Page.frameStartedNavigating", {
+            frameId: "T1",
+            url: fixtureUrl,
+            loaderId: "L2",
+            navigationType: "differentDocument"
+          })
+          yield* send("Network.requestWillBeSent", {
+            requestId: "L2",
+            loaderId: "L2",
+            documentURL: fixtureUrl,
+            request: {
+              url: fixtureUrl,
+              method: "GET",
+              headers: { "User-Agent": "HeadlessChrome/155.0.0.0" },
+              mixedContentType: "none",
+              initialPriority: "VeryHigh",
+              referrerPolicy: "strict-origin-when-cross-origin",
+              isSameSite: true
+            },
+            timestamp: 100.1,
+            wallTime: 1795492800.1,
+            initiator: { type: "other" },
+            redirectHasExtraInfo: false,
+            type: "Document",
+            frameId: "T1",
+            hasUserGesture: false
+          })
+          yield* send("Network.responseReceived", {
+            requestId: "L2",
+            loaderId: "L2",
+            timestamp: 100.11,
+            type: "Document",
+            response: {
+              url: fixtureUrl,
+              status: 200,
+              statusText: "OK",
+              headers: { "content-type": "text/html; charset=utf-8" },
+              mimeType: "text/html",
+              charset: "utf-8",
+              connectionReused: true,
+              connectionId: 1,
+              remoteIPAddress: "127.0.0.1",
+              remotePort: 80,
+              fromDiskCache: false,
+              fromServiceWorker: false,
+              fromPrefetchCache: false,
+              encodedDataLength: 100,
+              protocol: "http/1.1",
+              securityState: "insecure"
+            },
+            hasExtraInfo: true,
+            frameId: "T1"
+          })
+          yield* send("Page.frameNavigated", {
+            frame: {
+              id: "T1",
+              loaderId: "L2",
+              name: "",
+              url: fixtureUrl,
+              securityOrigin: "http://127.0.0.1",
+              mimeType: "text/html"
+            },
+            type: "Navigation"
+          })
+          yield* send("Runtime.executionContextCreated", {
+            context: {
+              id: 3,
+              uniqueId: "context-3",
+              origin: "http://127.0.0.1",
+              name: "",
+              auxData: { frameId: "T1", isDefault: true, type: "default" }
+            }
+          })
+          yield* send("Runtime.consoleAPICalled", {
+            type: "debug",
+            args: [
+              { type: "string", value: `__striderWebSocketCapture:${bridgeToken}` },
+              { type: "object", objectId: "holder-3" }
+            ],
+            executionContextId: 3,
+            timestamp: 100.12
+          })
+          for (
+            const payload of [
+              { token: bridgeToken, sequence: 1, type: "ready", id: "" },
+              { token: bridgeToken, sequence: 2, type: "socketCreated", id: "observed-1", url: "ws://127.0.0.1/ws" },
+              { token: bridgeToken, sequence: 3, type: "socketOpened", id: "observed-1" },
+              {
+                token: bridgeToken,
+                sequence: 4,
+                type: "socketMessage",
+                id: "observed-1",
+                direction: "page",
+                message: { _tag: "Text", data: "ping" }
+              },
+              {
+                token: bridgeToken,
+                sequence: 5,
+                type: "socketMessage",
+                id: "observed-1",
+                direction: "server",
+                message: { _tag: "Text", data: "pong" }
+              },
+              { token: bridgeToken, sequence: 6, type: "socketClosed", id: "observed-1" }
+            ]
+          ) {
+            yield* send("Runtime.bindingCalled", {
+              name: bindingName,
+              payload: JSON.stringify(payload),
+              executionContextId: 3
+            })
+          }
+          yield* browser.delivered
+          yield* drain
+          yield* send("Network.responseReceivedExtraInfo", {
+            requestId: "L2",
+            blockedCookies: [],
+            headers: { "content-type": "text/html; charset=utf-8" },
+            resourceIPAddressSpace: "Loopback",
+            statusCode: 200,
+            headersText: "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\n\r\n",
+            cookiePartitionKeyOpaque: false,
+            exemptedCookies: []
+          })
+          yield* browser.delivered
+          yield* drain
+          assert.isDefined(
+            waiting.pollUnsafe(),
+            "NetworkConnection.next must receive the script-observed WebSocket connection after ExtraInfo releases RealmAdded"
+          )
+          const socket = yield* Fiber.join(waiting)
+          assert.strictEqual(socket.url, "ws://127.0.0.1/ws")
+          assert.strictEqual(socket.observedBy, "script")
+          assert.strictEqual((yield* socket.closed)._tag, "NetworkConnectionClosed")
+          yield* browser.lose("test complete")
+        }).pipe(Effect.scoped)
+      )
+  )
+
+  it.effect(
+    "delivers a burst of more than 64 binding calls parked during holdForDocument in FIFO order without overflowing",
+    () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const browser = yield* makeBrowser
+          const bridgeScope = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(bridgeScope, Exit.void))
+          const deliveredRealms = new Set<string>()
+          const timeline: Array<string> = []
+          const receivedPayloads: Array<string> = []
+          const failed: Array<string> = []
+          const bridge: Adapter.HostBridge = {
+            name: "__striderWebSocketBurstTest",
+            token: "token",
+            scope: bridgeScope,
+            captured: (realm) =>
+              Effect.sync(() => {
+                timeline.push(`captured:${deliveredRealms.has(realm) ? "after" : "before"}`)
+              }),
+            receive: (realm, payload) => {
+              timeline.push(`receive:${deliveredRealms.has(realm) ? "after" : "before"}`)
+              if (Exit.isSuccess(Effect.runSyncExit(payload))) {
+                receivedPayloads.push(Effect.runSync(payload))
+              }
+              return true
+            },
+            ended: () => {},
+            failed: (realm) => {
+              failed.push(realm)
+            }
+          }
+          const ready = yield* Deferred.make<void>()
+          const send = (method: string, params: object) => browser.receive({ sessionId: "S1", method, params })
+          yield* Effect.gen(function*() {
+            while (true) {
+              const command = yield* browser.next
+              yield* browser.receive({
+                id: command.id,
+                sessionId: command.sessionId,
+                result: command.method === "Browser.getVersion"
+                  ? {
+                    protocolVersion: "1.3",
+                    product: "Chrome/155.0.8059.79",
+                    revision: "test",
+                    userAgent: "HeadlessChrome",
+                    jsVersion: "test"
+                  }
+                  : command.method === "Target.getBrowserContexts"
+                  ? { browserContextIds: [] }
+                  : command.method === "Page.getFrameTree"
+                  ? {
+                    frameTree: {
+                      frame: {
+                        id: "T1",
+                        loaderId: "initial",
+                        url: "https://target.test/",
+                        securityOrigin: "https://target.test",
+                        mimeType: "text/html"
+                      }
+                    }
+                  }
+                  : command.method === "Page.addScriptToEvaluateOnNewDocument"
+                  ? { identifier: `script-${command.id}` }
+                  : {}
+              })
+            }
+          }).pipe(Effect.forkScoped)
+          const adapter = yield* CdpAdapter.connect(browser.transport, {
+            ownership: "launched",
+            sink: (fact) =>
+              Effect.sync(() => {
+                if (fact._tag === "RealmAdded") {
+                  deliveredRealms.add(fact.realm)
+                  if (fact.origin === "https://burst.test") timeline.push("RealmAdded")
+                }
+                if (fact._tag === "PageReady" || fact._tag === "PageInitializationFailed") {
+                  Deferred.doneUnsafe(ready, Effect.void)
+                }
+              })
+          })
+          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+            _tag: "InitScript",
+            hostBridge: bridge,
+            source: "",
+            world: { _tag: "Main" },
+            phase: "user",
+            workers: false,
+            timing: "beforeAuthorScript",
+            after: []
+          })
+          yield* browser.receive({
+            method: "Target.attachedToTarget",
+            params: {
+              sessionId: "S1",
+              targetInfo: { targetId: "T1", type: "page", title: "", url: "https://target.test/", attached: true },
+              waitingForDebugger: false
+            }
+          })
+          yield* Deferred.await(ready)
+
+          const url = "https://burst.test/page"
+          yield* send("Page.frameStartedNavigating", {
+            frameId: "T1",
+            url,
+            loaderId: "L2",
+            navigationType: "differentDocument"
+          })
+          yield* send("Network.requestWillBeSent", {
+            requestId: "L2",
+            loaderId: "L2",
+            documentURL: url,
+            request: {
+              url,
+              method: "GET",
+              headers: { "User-Agent": "HeadlessChrome/155.0.0.0" },
+              mixedContentType: "none",
+              initialPriority: "VeryHigh",
+              referrerPolicy: "strict-origin-when-cross-origin",
+              isSameSite: true
+            },
+            timestamp: 100.1,
+            wallTime: 1795492800.1,
+            initiator: { type: "other" },
+            redirectHasExtraInfo: false,
+            type: "Document",
+            frameId: "T1",
+            hasUserGesture: false
+          })
+          yield* send("Network.responseReceived", {
+            requestId: "L2",
+            loaderId: "L2",
+            timestamp: 100.11,
+            type: "Document",
+            response: {
+              url,
+              status: 200,
+              statusText: "OK",
+              headers: { "content-type": "text/html; charset=utf-8" },
+              mimeType: "text/html",
+              charset: "utf-8",
+              connectionReused: true,
+              connectionId: 1,
+              remoteIPAddress: "127.0.0.1",
+              remotePort: 443,
+              fromDiskCache: false,
+              fromServiceWorker: false,
+              fromPrefetchCache: false,
+              encodedDataLength: 100,
+              protocol: "http/1.1",
+              securityState: "secure"
+            },
+            hasExtraInfo: true,
+            frameId: "T1"
+          })
+          yield* send("Page.frameNavigated", {
+            frame: {
+              id: "T1",
+              loaderId: "L2",
+              name: "",
+              url,
+              securityOrigin: "https://burst.test",
+              mimeType: "text/html"
+            },
+            type: "Navigation"
+          })
+          yield* send("Runtime.executionContextCreated", {
+            context: {
+              id: 3,
+              uniqueId: "context-3",
+              origin: "https://burst.test",
+              name: "",
+              auxData: { frameId: "T1", isDefault: true, type: "default" }
+            }
+          })
+          yield* send("Runtime.consoleAPICalled", {
+            type: "debug",
+            args: [
+              { type: "string", value: "__striderWebSocketCapture:token" },
+              { type: "object", objectId: "holder-burst" }
+            ],
+            executionContextId: 3,
+            timestamp: 100.12
+          })
+          const expected = Array.from({ length: 100 }, (_, i) => JSON.stringify({ seq: i + 1 }))
+          for (const payload of expected) {
+            yield* send("Runtime.bindingCalled", { name: bridge.name, payload, executionContextId: 3 })
+          }
+          yield* browser.delivered
+          yield* drain
+          assert.deepStrictEqual(timeline, [])
+          assert.deepStrictEqual(failed, [])
+
+          yield* send("Network.responseReceivedExtraInfo", {
+            requestId: "L2",
+            blockedCookies: [],
+            headers: { "content-type": "text/html; charset=utf-8" },
+            resourceIPAddressSpace: "Loopback",
+            statusCode: 200,
+            headersText: "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\n\r\n",
+            cookiePartitionKeyOpaque: false,
+            exemptedCookies: []
+          })
+          yield* browser.delivered
+          yield* drain
+          assert.deepStrictEqual(failed, [], "a burst of 100 binding calls must fit within the 4096 parking bound")
+          assert.strictEqual(timeline[0], "RealmAdded")
+          assert.deepStrictEqual(
+            timeline.filter((entry) => entry.startsWith("captured:")),
+            ["captured:after"]
+          )
+          assert.deepStrictEqual(receivedPayloads, expected)
+          yield* browser.lose("test complete")
+        }).pipe(Effect.scoped)
+      )
+  )
+
+  for (const closing of ["realm", "bridge"] as const) {
+    const title = closing === "realm"
+      ? "discards parked captures and binding calls and releases capture objects when a held realm is destroyed before ExtraInfo"
+      : "discards parked calls and releases captures when ExtraInfo arrives during bridge removal"
+    it.effect(title, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const browser = yield* makeBrowser
+          const bridgeScope = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(bridgeScope, Exit.void))
+          const calls: Array<string> = []
+          const consoleMessages: Array<string> = []
+          const released: Array<string> = []
+          const bridge: Adapter.HostBridge = {
+            name: "__striderWebSocketDiscardTest",
+            token: "token",
+            scope: bridgeScope,
+            captured: () => Effect.sync(() => void calls.push("captured")),
+            receive: () => {
+              calls.push("receive")
+              return true
+            },
+            ended: () => void calls.push("ended"),
+            failed: () => void calls.push("failed")
+          }
+          const ready = yield* Deferred.make<void>()
+          const removing = yield* Deferred.make<void>()
+          const reply = yield* Deferred.make<void>()
+          const send = (method: string, params: object) => browser.receive({ sessionId: "S1", method, params })
+          yield* Effect.gen(function*() {
+            while (true) {
+              const command = yield* browser.next
+              if (closing === "bridge" && command.method === "Runtime.removeBinding") {
+                yield* Deferred.succeed(removing, undefined)
+                yield* Deferred.await(reply)
+              }
+              if (command.method === "Runtime.releaseObject") {
+                const objectId = (command.params as { objectId?: string } | undefined)?.objectId
+                if (objectId !== undefined) released.push(objectId)
+              }
+              yield* browser.receive({
+                id: command.id,
+                sessionId: command.sessionId,
+                result: command.method === "Browser.getVersion"
+                  ? {
+                    protocolVersion: "1.3",
+                    product: "Chrome/155.0.8059.79",
+                    revision: "test",
+                    userAgent: "HeadlessChrome",
+                    jsVersion: "test"
+                  }
+                  : command.method === "Target.getBrowserContexts"
+                  ? { browserContextIds: [] }
+                  : command.method === "Page.getFrameTree"
+                  ? {
+                    frameTree: {
+                      frame: {
+                        id: "T1",
+                        loaderId: "initial",
+                        url: "https://target.test/",
+                        securityOrigin: "https://target.test",
+                        mimeType: "text/html"
+                      }
+                    }
+                  }
+                  : command.method === "Page.addScriptToEvaluateOnNewDocument"
+                  ? { identifier: `script-${command.id}` }
+                  : {}
+              })
+            }
+          }).pipe(Effect.forkScoped)
+          const adapter = yield* CdpAdapter.connect(browser.transport, {
+            ownership: "launched",
+            sink: (fact) => {
+              if (fact._tag === "ConsoleMessage") consoleMessages.push(fact.message.text)
+              return fact._tag === "PageReady" || fact._tag === "PageInitializationFailed"
+                ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid)
+                : Effect.void
+            }
+          })
+          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+            _tag: "InitScript",
+            hostBridge: bridge,
+            source: "",
+            world: { _tag: "Main" },
+            phase: "user",
+            workers: false,
+            timing: "beforeAuthorScript",
+            after: []
+          })
+          yield* browser.receive({
+            method: "Target.attachedToTarget",
+            params: {
+              sessionId: "S1",
+              targetInfo: { targetId: "T1", type: "page", title: "", url: "https://target.test/", attached: true },
+              waitingForDebugger: false
+            }
+          })
+          yield* Deferred.await(ready)
+
+          const url = "https://discard.test/page"
+          yield* send("Page.frameStartedNavigating", {
+            frameId: "T1",
+            url,
+            loaderId: "L2",
+            navigationType: "differentDocument"
+          })
+          yield* send("Network.requestWillBeSent", {
+            requestId: "L2",
+            loaderId: "L2",
+            documentURL: url,
+            request: {
+              url,
+              method: "GET",
+              headers: { "User-Agent": "HeadlessChrome/155.0.0.0" },
+              mixedContentType: "none",
+              initialPriority: "VeryHigh",
+              referrerPolicy: "strict-origin-when-cross-origin",
+              isSameSite: true
+            },
+            timestamp: 100.1,
+            wallTime: 1795492800.1,
+            initiator: { type: "other" },
+            redirectHasExtraInfo: false,
+            type: "Document",
+            frameId: "T1",
+            hasUserGesture: false
+          })
+          yield* send("Network.responseReceived", {
+            requestId: "L2",
+            loaderId: "L2",
+            timestamp: 100.11,
+            type: "Document",
+            response: {
+              url,
+              status: 200,
+              statusText: "OK",
+              headers: { "content-type": "text/html; charset=utf-8" },
+              mimeType: "text/html",
+              charset: "utf-8",
+              connectionReused: true,
+              connectionId: 1,
+              remoteIPAddress: "127.0.0.1",
+              remotePort: 443,
+              fromDiskCache: false,
+              fromServiceWorker: false,
+              fromPrefetchCache: false,
+              encodedDataLength: 100,
+              protocol: "http/1.1",
+              securityState: "secure"
+            },
+            hasExtraInfo: true,
+            frameId: "T1"
+          })
+          yield* send("Page.frameNavigated", {
+            frame: {
+              id: "T1",
+              loaderId: "L2",
+              name: "",
+              url,
+              securityOrigin: "https://discard.test",
+              mimeType: "text/html"
+            },
+            type: "Navigation"
+          })
+          yield* send("Runtime.executionContextCreated", {
+            context: {
+              id: 3,
+              uniqueId: "context-3",
+              origin: "https://discard.test",
+              name: "",
+              auxData: { frameId: "T1", isDefault: true, type: "default" }
+            }
+          })
+          const capture = (objectId: string) =>
+            send("Runtime.consoleAPICalled", {
+              type: "debug",
+              args: [
+                { type: "string", value: "__striderWebSocketCapture:token" },
+                { type: "object", objectId }
+              ],
+              executionContextId: 3,
+              timestamp: 100.12
+            })
+          yield* capture("holder-discard")
+          yield* send("Runtime.bindingCalled", { name: bridge.name, payload: "one", executionContextId: 3 })
+          yield* send("Runtime.bindingCalled", { name: bridge.name, payload: "two", executionContextId: 3 })
+          yield* browser.delivered
+          yield* drain
+          if (closing === "realm") {
+            yield* send("Runtime.executionContextDestroyed", {
+              executionContextId: 3,
+              executionContextUniqueId: "context-3"
+            })
+            yield* browser.delivered
+            yield* drain
+            assert.deepStrictEqual(released, ["holder-discard"])
+          } else {
+            yield* Scope.close(bridgeScope, Exit.void).pipe(Effect.forkChild)
+            yield* Deferred.await(removing)
+            yield* capture("holder-in-flight")
+            yield* send("Runtime.consoleAPICalled", {
+              type: "debug",
+              args: [{ type: "string", value: "ordinary message" }],
+              executionContextId: 3,
+              timestamp: 100.13
+            })
+          }
+          yield* send("Network.responseReceivedExtraInfo", {
+            requestId: "L2",
+            blockedCookies: [],
+            headers: { "content-type": "text/html; charset=utf-8" },
+            resourceIPAddressSpace: "Loopback",
+            statusCode: 200,
+            headersText: "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\n\r\n",
+            cookiePartitionKeyOpaque: false,
+            exemptedCookies: []
+          })
+          yield* browser.delivered
+          yield* drain
+          yield* Deferred.succeed(reply, undefined)
+          yield* drain
+          assert.deepStrictEqual(calls, [])
+          assert.deepStrictEqual(
+            released.sort(),
+            closing === "realm" ? ["holder-discard"] : ["holder-discard", "holder-in-flight"]
+          )
+          assert.deepStrictEqual(consoleMessages, closing === "realm" ? [] : ["ordinary message"])
+          yield* browser.lose("test complete")
+        }).pipe(Effect.scoped)
+      ))
+  }
 })
 
 describe("CDP context publication", () => {

@@ -689,7 +689,13 @@ export type Override =
   /** Whether the scope's requests go past any service worker to the network. */
   | { readonly _tag: "ServiceWorkersBypassed"; readonly bypassed: boolean }
 
-/** A host transport that belongs to one declaration: a WebSocket routing or a binding. */
+/**
+ * A host transport that belongs to one declaration: a WebSocket routing or a binding.
+ *
+ * Adapters deliver `captured`, `receive`, and `failed` for a realm only after that realm's `RealmAdded` fact has
+ * finished in the sink (`FactBuffer.onDelivered`), so L1's model already owns the realm before any connection or
+ * bridge event is reported for it.
+ */
 export interface HostBridge {
   readonly name: string
   readonly token: string

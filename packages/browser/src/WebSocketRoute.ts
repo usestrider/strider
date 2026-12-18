@@ -247,8 +247,9 @@ export interface OpenOptions {
  */
 export interface Writable {
   /**
-   * Sends a message to this side. Text stays text and binary keeps its exact bytes. It fails with `InvalidState`
-   * while the connection is not open and with `Overflow` past the limits.
+   * Sends a message to this side. Text stays text and binary keeps its exact bytes. It fails with `TargetGone` once
+   * the connection's realm has retired, with `InvalidState` while the connection is not open on a live realm, and with
+   * `Overflow` past the limits.
    *
    * **Example** (Greeting the page)
    *
@@ -263,7 +264,9 @@ export interface Writable {
   send(message: Message): Effect.Effect<void, WebSocketRouteError | Target.TargetGone | Deadline.Timeout>
   /**
    * Closes this side with a code and reason that the page sees in its `close` event, or the real server receives as a
-   * native close. A code outside 1000 and 3000–4999, or a reason over 123 UTF-8 bytes, fails with `InvalidInput`.
+   * native close. A code outside 1000 and 3000–4999, or a reason over 123 UTF-8 bytes, fails with `InvalidInput`. Once
+   * the connection's realm has retired, a valid close fails with `TargetGone`; on a live realm, closing a connection
+   * that is already closed is a no-op.
    *
    * **Details**
    *
@@ -545,7 +548,8 @@ export interface Connection {
   >
   /**
    * Answers the page with a mock instead of connecting to the server, and produces the connection's `Decision` for
-   * the handler to return. It fails with `InvalidState` if the connection was already decided.
+   * the handler to return. It fails with `TargetGone` once the connection's realm has retired, and with `InvalidState`
+   * if the connection was already decided or closed on a live realm.
    *
    * **Example** (Echoing every message)
    *
@@ -563,8 +567,8 @@ export interface Connection {
   /**
    * Connects the page's socket to the real server from inside the page, so cookies, origin, and TLS stay the
    * browser's own. Messages are forwarded unchanged unless a handler takes a direction over. The `Server` it produces
-   * is the connection's `Decision`, for the handler to return. It fails with `InvalidState` if the connection was
-   * already decided.
+   * is the connection's `Decision`, for the handler to return. It fails with `TargetGone` once the connection's realm
+   * has retired, and with `InvalidState` if the connection was already decided or closed on a live realm.
    *
    * **Example** (Dropping messages the server must not see)
    *
@@ -586,8 +590,9 @@ export interface Connection {
   ): Effect.Effect<Server, WebSocketRouteError | Target.TargetGone | Deadline.Timeout, R>
   /**
    * Fails the page's socket instead of answering it: the page sees an `error` event and then a close with code 1006,
-   * as for a server it cannot reach. It produces the connection's `Decision` for the handler to return, and fails
-   * with `InvalidState` if the connection was already decided.
+   * as for a server it cannot reach. It produces the connection's `Decision` for the handler to return. It fails with
+   * `TargetGone` once the connection's realm has retired, and with `InvalidState` if the connection was already decided
+   * or closed on a live realm.
    *
    * **Example** (Refusing sockets to one host)
    *

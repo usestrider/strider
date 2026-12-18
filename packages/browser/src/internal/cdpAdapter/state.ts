@@ -313,6 +313,8 @@ export interface RealmEntry extends Kit.RealmNode {
   readonly frame: FrameEntry | undefined
   readonly world: Adapter.World
   readonly origin: string
+  /** Whether this realm's `RealmAdded` fact has been delivered to the sink (`FactBuffer.onDelivered`). */
+  delivered: boolean
 }
 
 /**

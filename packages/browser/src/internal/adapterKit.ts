@@ -17,7 +17,9 @@
  *   in order with the events. A realm reported ahead of its document is held (`Pending`): what it logs
  *   meanwhile is held with it, and reported after it is announced; one that ends unannounced is never reported.
  *   A fact that must come before ones already due, such as a response its headers delay, takes its place with
- *   `hold`, and the facts after that place wait for it.
+ *   `hold`, and the facts after that place wait for it. `onDelivered` runs a synchronous hook in `deliver` right
+ *   after the facts emitted before it finish in the sink, honoring `hold` and running before later facts in the
+ *   same flush.
  * - **Fire and forget** (`later`, `start`). Commands the fold can't wait for, and work an operation leaves running,
  *   run in fibers of a `FiberSet` in the connection's scope, so they end with the connection rather than outliving
  *   it. Never `Effect.forkDetach`.
@@ -293,6 +295,11 @@ export interface FactBuffer {
    */
   readonly afterDelivery: (effect: Effect.Effect<unknown, unknown>) => void
   /**
+   * Registers a synchronous callback right after every fact emitted so far, to run in `deliver` as soon as those
+   * preceding facts finish in the sink: honors `hold()` and runs before any fact emitted after it in the same flush.
+   */
+  readonly onDelivered: (callback: () => void) => void
+  /**
    * Starts work now that outlives the operation starting it, such as a watch on a page, in the connection's scope:
    * its failure is ignored, and it ends with the connection. From the fold, use `later`.
    */
@@ -332,7 +339,7 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
     interface Mark {
       readonly start: Effect.Effect<unknown, unknown>
     }
-    // A caller waiting for every fact emitted so far to be delivered
+    // A caller waiting for every fact emitted so far to be delivered, or an `onDelivered` hook running right after them
     interface DeliveryWaiter {
       readonly resume: () => void
     }
@@ -454,6 +461,7 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
       },
       later: (effect) => void queued.push(effect),
       afterDelivery: (effect) => void into.push({ start: effect }),
+      onDelivered: (callback) => void into.push({ resume: callback }),
       start: (effect) => void fork(Effect.ignore(effect)),
       waitFor: <A>(check: () => A | undefined) =>
         Effect.callback<A>((resume) => {
