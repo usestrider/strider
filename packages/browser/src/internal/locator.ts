@@ -2853,7 +2853,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         ) => Effect.Effect<void, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
         /** The frame holding the routed source element for this attempt. */
         readonly sourceFrame: Target.NavigableId
-        /** Removes the guard the round armed before releasing the input permit or switching paths. */
+        /**
+         * Starts detached removal of the guard the round armed before releasing the input permit or switching paths,
+         * awaiting it only while the source frame is not navigating and no prompt blocks the page.
+         */
         readonly disarm: Effect.Effect<void>
         /** The attempt this input belongs to, which any further check of the action's shares. */
         readonly attempt: object
