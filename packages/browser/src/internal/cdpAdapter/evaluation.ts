@@ -531,7 +531,10 @@ const exceptionParts = (
 const frameLine = "\n    at "
 const v8FrameLine = /^    at .+(?::\d+:\d+\)?| \((?:<anonymous>|native)\))$/
 
-/** Whether V8 shortened a preview's string, which it does past 100 characters: its first 50, `…`, and its last 49. */
+/**
+ * Whether a preview string has V8's shortened shape (100 UTF-16 code units with `…` at index 50), which covers both
+ * strings past 100 code units and a literal 100-code-unit string with `…` at index 50.
+ */
 const shortened = (value: string): boolean => value.length === 100 && value[50] === "…"
 
 type StackHint =
@@ -543,7 +546,11 @@ type StackHint =
     readonly exact: string
     readonly maxIndex: number
   }
-  | { readonly _tag: "Unknown"; readonly headerPrefix: string | undefined }
+  | {
+    readonly _tag: "Unknown"
+    readonly headerPrefix: string | undefined
+    readonly maxIndex: number | undefined
+  }
 
 /**
  * Whether `description` at `index` can be the appended tail of a shortened `ownStack` `Prefix` hint: an actual
@@ -559,41 +566,62 @@ const matchesPrefix = (
     ? description.startsWith(hint.prefix, index)
     : index === hint.maxIndex && description.startsWith(hint.exact, index)
 
+/** Whether `index` in `description` is a valid boundary for V8's appended stack frames under `hint`. */
+const matchesStackBoundary = (
+  description: string,
+  hint: StackHint,
+  index: number
+): boolean => {
+  switch (hint._tag) {
+    case "Exact":
+      return index === hint.index
+    case "Prefix":
+      return matchesPrefix(description, hint, index)
+    case "Unknown":
+      return hint.maxIndex !== undefined
+        ? index <= hint.maxIndex && description.startsWith(frameLine, index)
+        : index === description.length || description.startsWith(frameLine, index)
+  }
+}
+
 /**
  * What an Error preview's own `stack` property tells us about where V8 appended stack frames to `description`: V8
  * appends `e.stack.slice(e.stack.indexOf("\n    at "))` only when `e.stack` is a primitive string containing
  * `"\n    at "`. Any non-string own `stack` (objects including `null` and boxed strings, functions, user accessors,
- * and non-string primitives) causes V8 to append no frames (`Exact` at `description.length`). For a shortened string
- * `stack`, `Prefix` carries the header before its first `"\n    at "` alongside the frame prefix, and `Unknown`
- * retains the 50-character `headerPrefix` when the first `"\n    at "` falls past the preview prefix.
+ * and non-string primitives) causes V8 to append no frames (`Exact` at `description.length`). For a shortened-shape
+ * string `stack`, `!description.endsWith(stackSuffix)` still yields `Exact` when `stackPrefix` has no `"\n    at "`
+ * and `stackSuffix` either has no `"\n    at "` or ends `description` from its first `"\n    at "`. Otherwise,
+ * `Prefix` carries the header before its first `"\n    at "` alongside the frame prefix, and `Unknown` retains both
+ * the 50-character `headerPrefix` and the upper bound `maxIndex` of any `"\n    at "` visible in `stackSuffix`.
  */
 const stackHint = (
   description: string,
   ownStackProperty: Runtime.PropertyPreview | undefined
 ): StackHint => {
-  if (ownStackProperty === undefined) return { _tag: "Unknown", headerPrefix: undefined }
+  if (ownStackProperty === undefined) return { _tag: "Unknown", headerPrefix: undefined, maxIndex: undefined }
   if (ownStackProperty.type !== "string") return { _tag: "Exact", index: description.length }
   const ownStack = ownStackProperty.value
-  if (ownStack === undefined) return { _tag: "Unknown", headerPrefix: undefined }
+  if (ownStack === undefined) return { _tag: "Unknown", headerPrefix: undefined, maxIndex: undefined }
   if (!shortened(ownStack)) {
     const at = ownStack.indexOf(frameLine)
     if (at < 0) return { _tag: "Exact", index: description.length }
     const tail = ownStack.slice(at)
     return description.endsWith(tail)
       ? { _tag: "Exact", index: description.length - tail.length }
-      : { _tag: "Unknown", headerPrefix: undefined }
+      : { _tag: "Unknown", headerPrefix: undefined, maxIndex: undefined }
   }
   const stackPrefix = ownStack.slice(0, 50)
   const stackSuffix = ownStack.slice(51)
+  const at = stackPrefix.indexOf(frameLine)
+  const suffixAt = stackSuffix.indexOf(frameLine)
   if (!description.endsWith(stackSuffix)) {
-    const suffixAt = stackSuffix.indexOf(frameLine)
+    if (at >= 0) return { _tag: "Unknown", headerPrefix: undefined, maxIndex: undefined }
     if (suffixAt < 0) return { _tag: "Exact", index: description.length }
     const tail = stackSuffix.slice(suffixAt)
     return description.endsWith(tail)
       ? { _tag: "Exact", index: description.length - tail.length }
-      : { _tag: "Unknown", headerPrefix: undefined }
+      : { _tag: "Unknown", headerPrefix: undefined, maxIndex: undefined }
   }
-  const at = stackPrefix.indexOf(frameLine)
   if (at >= 0) {
     return {
       _tag: "Prefix",
@@ -603,7 +631,11 @@ const stackHint = (
       maxIndex: description.length - (100 - at)
     }
   }
-  return { _tag: "Unknown", headerPrefix: stackPrefix }
+  return {
+    _tag: "Unknown",
+    headerPrefix: stackPrefix,
+    maxIndex: suffixAt >= 0 ? description.length - (stackSuffix.length - suffixAt) : undefined
+  }
 }
 
 /**
@@ -707,9 +739,10 @@ const allV8Frames = (tail: string): boolean =>
  * `description.length`, where `description.length` means no frames were appended). Uses `stackHint`, `callFrames`,
  * and `canRepeatTail` so repeated recursive frames are not absorbed into `message`, while genuine V8 repeated-tail
  * messages split at the boundary between the message and its echoed tail: when `realFramesStart` cannot locate the
- * real frames and `ownStack` is neither unshortened (`Exact`) nor a shortened `Prefix` reaching past the first frame,
- * a repeated tail of V8 location-frame lines is byte-for-byte indistinguishable on the wire from a copied recursive
- * stack, so `!allV8Frames(tail)` resolves the tie by treating those lines as stack frames (`firstFrame`).
+ * real frames and `stackHint` resolves to neither a known boundary (`Exact`, whether unshortened or resolved from
+ * `!description.endsWith(stackSuffix)`) nor a shortened `Prefix` reaching past the first frame, a repeated tail of V8
+ * location-frame lines is byte-for-byte indistinguishable on the wire from a copied recursive stack, so
+ * `!allV8Frames(tail)` resolves the tie by treating those lines as stack frames (`firstFrame`).
  */
 const stackStart = (
   description: string,
@@ -725,8 +758,8 @@ const stackStart = (
     : description.indexOf(": ")
   const messageStart = colon >= 0 && colon + 2 <= firstFrame ? colon + 2 : undefined
   const boundary = hint._tag === "Prefix" ? hint.prefix : frameLine
-  const maxStart = hint._tag === "Prefix" ? hint.maxIndex : description.length
-  const matchesHint = (index: number): boolean => hint._tag !== "Prefix" || matchesPrefix(description, hint, index)
+  const maxStart = hint.maxIndex ?? description.length
+  const matchesHint = (index: number): boolean => matchesStackBoundary(description, hint, index)
   const repeatable = canRepeatTail(description, hint, firstFrame, messageStart)
   const realStart = realFramesStart(description, firstFrame, callFrames)
   if (realStart !== undefined) {
@@ -797,11 +830,7 @@ const messageAt = (
     const start = found + 2
     if (suffix === undefined) {
       const end = start + prefix.length
-      if (hint._tag === "Exact") return end === hint.index ? { start, end } : undefined
-      if (hint._tag === "Prefix") {
-        return matchesPrefix(description, hint, end) ? { start, end } : undefined
-      }
-      return end === description.length || description.startsWith(frameLine, end) ? { start, end } : undefined
+      return matchesStackBoundary(description, hint, end) ? { start, end } : undefined
     }
     const fitsMessage = (end: number): boolean =>
       end - start > 100
@@ -810,11 +839,8 @@ const messageAt = (
     if (hint._tag === "Exact") {
       return fitsMessage(hint.index) ? { start, end: hint.index } : undefined
     }
-    const fitsBoundary = (end: number): boolean =>
-      hint._tag === "Prefix"
-        ? matchesPrefix(description, hint, end)
-        : end === description.length || description.startsWith(frameLine, end)
-    const maxEnd = hint._tag === "Prefix" ? hint.maxIndex : description.length
+    const fitsBoundary = (end: number): boolean => matchesStackBoundary(description, hint, end)
+    const maxEnd = hint.maxIndex ?? description.length
     const firstFrame = description.indexOf(frameLine, start)
     if (firstFrame >= 0) {
       const firstFrameFits = fitsMessage(firstFrame) && fitsBoundary(firstFrame)
