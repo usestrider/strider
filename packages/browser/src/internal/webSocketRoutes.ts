@@ -92,9 +92,14 @@ const Envelope = Schema.Struct({
 type Envelope = typeof Envelope.Type
 
 type State = "connecting" | "open" | "closed"
+interface RealmState {
+  retired: boolean
+  reason?: Target.CloseReason | undefined
+}
 interface Connection {
   readonly id: string
   readonly realm: Target.RealmId
+  readonly realmState: RealmState
   readonly alive: () => boolean
   readonly lease: Admission.Lease
   readonly scope: Scope.Closeable
@@ -179,6 +184,21 @@ export const register = <E, R>(
     const accounting = allocation.budget
     const connections = new Map<string, Connection>()
     const realms = new Set<Target.RealmId>()
+    const realmStates = new Map<Target.RealmId, RealmState>()
+    const realmState = (realm: Target.RealmId): RealmState => {
+      let state = realmStates.get(realm)
+      if (state === undefined) {
+        state = { retired: false }
+        realmStates.set(realm, state)
+      }
+      return state
+    }
+    const realmGone = (realm: Target.RealmId, reason?: Target.CloseReason | undefined) =>
+      new Target.TargetGone({
+        target: { _tag: "Realm", id: realm },
+        reason: reason ?? new Target.RealmDestroyed({}),
+        diagnostics: Operation.diagnosticsNow()
+      })
     let holders = installations.get(entry)
     if (holders === undefined) {
       holders = new Map()
@@ -212,6 +232,7 @@ export const register = <E, R>(
     const unconfirmed = new Map<Target.RealmId, Array<Admission.Lease>>()
     type Incoming = {
       realm: Target.RealmId
+      realmState: RealmState
       payload: Effect.Effect<string, Adapter.AdapterError>
       origin: WebSocketRoute.Initiator
       destroyed: boolean
@@ -234,13 +255,20 @@ export const register = <E, R>(
     /** A realm that ended: its payloads stop, and its connections and installation are released. */
     const retire = (realm: Target.RealmId, reason?: Target.CloseReason | undefined) => {
       if (destroying.has(realm)) return
-      let known = realms.has(realm) || unconfirmed.has(realm)
+      const state = realmStates.get(realm)
+      let known = realms.has(realm) || unconfirmed.has(realm) || state !== undefined
       for (const item of owned) {
         if (item.realm !== realm || item.destroyed) continue
         item.destroyed = true
         known = true
       }
       if (!known) return
+      // Mark retirement synchronously on the realm's state so connections, queued payloads, and in-flight
+      // commands observe TargetGone with its CloseReason even after faults clears the active map and holder.
+      if (state !== undefined) {
+        state.retired = true
+        state.reason = reason
+      }
       destroying.add(realm)
       Deferred.doneUnsafe(reference(realm), Effect.void)
       realms.delete(realm)
@@ -253,8 +281,12 @@ export const register = <E, R>(
         ? fail(failure.reason as typeof WebSocketRoute.WebSocketRouteErrorReason.Type)
         : failure.error
     }
-    const evaluate = (realm: Target.RealmId, functionDeclaration: string) =>
+    const evaluate = (realm: Target.RealmId, functionDeclaration: string, state?: RealmState | undefined) =>
       Effect.suspend(() => {
+        const current = state ?? realmStates.get(realm)
+        if (current?.retired || destroying.has(realm)) {
+          return Effect.fail(realmGone(realm, current?.reason))
+        }
         const holder = shared.get(realm)
         return holder === undefined || !holder.users.has(token)
           ? Effect.fail(
@@ -284,12 +316,20 @@ export const register = <E, R>(
             Effect.void
         )
       )
-    const command = (connection: Pick<Connection, "id" | "realm">, value: Record<string, unknown>) =>
-      evaluate(connection.realm, Shim.command(token, { id: connection.id, ...value })).pipe(
-        Effect.tapError(() =>
+    const command = (
+      connection: Pick<Connection, "id" | "realm" | "realmState">,
+      value: Record<string, unknown>
+    ) =>
+      evaluate(connection.realm, Shim.command(token, { id: connection.id, ...value }), connection.realmState).pipe(
+        Effect.tapError((error) =>
           Effect.suspend(() => {
             const current = connections.get(`${connection.realm}:${connection.id}`)
-            if (current !== undefined && !current.alive()) bridge.ended(current.realm)
+            if (current !== undefined && !current.alive()) {
+              bridge.ended(
+                current.realm,
+                Target.isTargetGone(error) ? error.reason : current.realmState.reason
+              )
+            }
             return Effect.void
           })
         )
@@ -329,7 +369,12 @@ export const register = <E, R>(
       // Reclaim only after the realm has stopped accepting and conversion chains have acknowledged draining.
       const drained = yield* command(connection, { type: "drain" }).pipe(Effect.exit)
       if (Exit.isSuccess(drained)) yield* forget(connection, false)
-      else yield* forget(connection, false, true)
+      else {
+        const gone = Option.filter(Exit.findErrorOption(drained), Target.isTargetGone)
+        const ended = connection.realmState.reason ?? (Option.isSome(gone) ? gone.value.reason : undefined)
+        if (!connection.alive()) yield* forget(connection, true, false, ended)
+        else yield* forget(connection, false, true, ended)
+      }
     })
     const run = (connection: Connection, effect: Effect.Effect<void, unknown>, bounded = true) =>
       effect.pipe(
@@ -344,15 +389,21 @@ export const register = <E, R>(
               )
             ) :
           (self) => self,
-        Effect.catchCause((cause) =>
-          Cause.hasInterruptsOnly(cause)
-            ? Effect.void
-            : Option.exists(Cause.findErrorOption(cause), Target.isTargetGone)
-            ? forget(connection, !connection.alive(), connection.alive())
-            : Handlers.report("WebSocket routing handler failed; closing the connection", cause).pipe(
-              Effect.andThen(terminate(connection, "routing handler failed"))
+        Effect.catchCause((cause) => {
+          if (Cause.hasInterruptsOnly(cause)) return Effect.void
+          const gone = Option.filter(Cause.findErrorOption(cause), Target.isTargetGone)
+          if (Option.isSome(gone)) {
+            return forget(
+              connection,
+              !connection.alive(),
+              connection.alive(),
+              connection.realmState.reason ?? gone.value.reason
             )
-        ),
+          }
+          return Handlers.report("WebSocket routing handler failed; closing the connection", cause).pipe(
+            Effect.andThen(terminate(connection, "routing handler failed"))
+          )
+        }),
         Scope.provide(connection.scope),
         Effect.provideContext(environment),
         Effect.forkIn(connection.scope),
@@ -362,6 +413,9 @@ export const register = <E, R>(
       message._tag === "Text" ? message : { _tag: "Binary", data: Encoding.encode(message.data) }
     const writable = (connection: Connection, direction: "page" | "server"): WebSocketRoute.Writable => ({
       send: Effect.fnUntraced(function*(message: WebSocketRoute.Message) {
+        if (connection.realmState.retired || destroying.has(connection.realm)) {
+          return yield* Effect.fail(realmGone(connection.realm, connection.realmState.reason))
+        }
         if (SubscriptionRef.getUnsafe(connection.status) !== "open") {
           return yield* Effect.fail(
             fail(invalidState(SubscriptionRef.getUnsafe(connection.status)))
@@ -408,20 +462,32 @@ export const register = <E, R>(
       )
     })
     const create = Effect.fnUntraced(
-      function*(realm: Target.RealmId, message: Envelope, origin: WebSocketRoute.Initiator, alive: () => boolean) {
+      function*(
+        realm: Target.RealmId,
+        state: RealmState,
+        message: Envelope,
+        origin: WebSocketRoute.Initiator,
+        alive: () => boolean
+      ) {
         if (!alive() || !live) return
         const owner = `${realm}:${message.id}`
         if (connections.has(owner)) return
         // The page sends the URL: check it against this route's pattern as the shim did.
         if (!matches(message.url ?? "")) {
-          return yield* command({ realm, id: message.id }, { type: "fail", reason: "constructor url" }).pipe(
-            Effect.andThen(command({ realm, id: message.id }, { type: "drain" }))
+          return yield* command({ realm, realmState: state, id: message.id }, {
+            type: "fail",
+            reason: "constructor url"
+          }).pipe(
+            Effect.andThen(command({ realm, realmState: state, id: message.id }, { type: "drain" }))
           )
         }
         const lease = allocation.admit(owner, 1)
         const reject = () =>
-          command({ realm, id: message.id }, { type: "fail", reason: "constructor admission" }).pipe(
-            Effect.andThen(command({ realm, id: message.id }, { type: "drain" }))
+          command({ realm, realmState: state, id: message.id }, {
+            type: "fail",
+            reason: "constructor admission"
+          }).pipe(
+            Effect.andThen(command({ realm, realmState: state, id: message.id }, { type: "drain" }))
           )
         if (lease === undefined) return yield* reject()
         const child = yield* Scope.fork(scope)
@@ -433,6 +499,7 @@ export const register = <E, R>(
         const connection: Connection = {
           id: message.id,
           realm,
+          realmState: state,
           alive,
           lease,
           scope: child,
@@ -449,6 +516,9 @@ export const register = <E, R>(
             handlers: WebSocketRoute.MockHandlers<E2, R2> | WebSocketRoute.ProxyHandlers<E2, R2>,
             protocol?: string
           ) {
+            if (connection.realmState.retired || destroying.has(connection.realm)) {
+              return yield* Effect.fail(realmGone(connection.realm, connection.realmState.reason))
+            }
             if (SubscriptionRef.getUnsafe(status) === "closed") {
               return yield* Effect.fail(fail(invalidState("closed")))
             }
@@ -520,21 +590,26 @@ export const register = <E, R>(
         // Failing is a decision too: it is recorded before the page is told, and the page is told apart from the
         // handler, since closing the connection ends the scope the handler runs in. It is also told apart from the
         // operation, whose deadline would otherwise cut the refusal short after the decision has returned.
-        const refuse = Effect.suspend(() => {
-          if (SubscriptionRef.getUnsafe(status) === "closed") {
-            return Effect.fail(fail(invalidState("closed")))
+        const refuse = Effect.suspend(
+          (): Effect.Effect<WebSocketRoute.Decision, WebSocketRoute.WebSocketRouteError | Target.TargetGone> => {
+            if (connection.realmState.retired || destroying.has(connection.realm)) {
+              return Effect.fail(realmGone(connection.realm, connection.realmState.reason))
+            }
+            if (SubscriptionRef.getUnsafe(status) === "closed") {
+              return Effect.fail(fail(invalidState("closed")))
+            }
+            if (connection.mode !== undefined) {
+              return Effect.fail(fail(invalidState("already opened")))
+            }
+            connection.mode = "failed"
+            Deferred.doneUnsafe(decided, Effect.void)
+            return terminate(connection, "routing handler failed the connection").pipe(
+              Operation.detached,
+              Effect.forkIn(scope),
+              Effect.as(WebSocketDecision.decision)
+            )
           }
-          if (connection.mode !== undefined) {
-            return Effect.fail(fail(invalidState("already opened")))
-          }
-          connection.mode = "failed"
-          Deferred.doneUnsafe(decided, Effect.void)
-          return terminate(connection, "routing handler failed the connection").pipe(
-            Operation.detached,
-            Effect.forkIn(scope),
-            Effect.as(WebSocketDecision.decision)
-          )
-        })
+        )
         const handle: WebSocketRoute.Connection = {
           id: WebSocketRoute.Id.make(`${token}:${realm}:${message.id}`),
           realm,
@@ -619,13 +694,19 @@ export const register = <E, R>(
       }
     )
     const process = Effect.fnUntraced(
-      function*(realm: Target.RealmId, envelope: Envelope, origin: WebSocketRoute.Initiator, alive: () => boolean) {
+      function*(
+        realm: Target.RealmId,
+        state: RealmState,
+        envelope: Envelope,
+        origin: WebSocketRoute.Initiator,
+        alive: () => boolean
+      ) {
         if (envelope.token !== token || !live || !alive() || blocked.has(realm)) return
         if (envelope.type === "ready") {
           realms.add(realm)
           return
         }
-        if (envelope.type === "create") return yield* create(realm, envelope, origin, alive)
+        if (envelope.type === "create") return yield* create(realm, state, envelope, origin, alive)
         const connection = connections.get(`${realm}:${envelope.id}`)
         if (connection === undefined) return
         if (envelope.type === "error") {
@@ -663,35 +744,48 @@ export const register = <E, R>(
           }
           Events.publish(connection.events, { _tag: "Message", direction, message })
           const callback = direction === "page" ? connection.fromPage : connection.fromServer
-          const deliver = callback === undefined
-            ? (connection.mode === "proxy"
-              ? writable(connection, direction === "page" ? "server" : "page").send(message)
-              : Effect.void)
-            : callback(message)
           yield* run(
             connection,
             connection.lock.withPermits(1)(
-              deliver.pipe(
-                Effect.andThen(command(connection, { type: "ack", direction, sequence: envelope.sequence })),
-                Effect.andThen(Effect.sync(() => accounting.complete(connection.lease, direction, envelope.sequence!)))
-              )
+              Effect.suspend(() => {
+                if (connection.released || !connection.alive() || !live) return Effect.void
+                const deliver = callback === undefined
+                  ? (connection.mode === "proxy"
+                    ? writable(connection, direction === "page" ? "server" : "page").send(message)
+                    : Effect.void)
+                  : callback(message)
+                return deliver.pipe(
+                  Effect.andThen(command(connection, { type: "ack", direction, sequence: envelope.sequence })),
+                  Effect.andThen(
+                    Effect.sync(() => accounting.complete(connection.lease, direction, envelope.sequence!))
+                  )
+                )
+              })
             )
           )
         } else if (envelope.type === "close") {
           yield* run(
             connection,
             connection.lock.withPermits(1)(
-              command(connection, { type: "close", direction: "server", code: envelope.code, reason: envelope.reason })
-                .pipe(
-                  Effect.andThen(
-                    command(connection, {
-                      type: "close",
-                      direction: "page",
-                      code: envelope.code,
-                      reason: envelope.reason
-                    })
+              Effect.suspend(() =>
+                connection.released || !connection.alive() || !live
+                  ? Effect.void
+                  : command(connection, {
+                    type: "close",
+                    direction: "server",
+                    code: envelope.code,
+                    reason: envelope.reason
+                  }).pipe(
+                    Effect.andThen(
+                      command(connection, {
+                        type: "close",
+                        direction: "page",
+                        code: envelope.code,
+                        reason: envelope.reason
+                      })
+                    )
                   )
-                )
+              )
             )
           )
         } else if (envelope.type === "closed") {
@@ -707,7 +801,11 @@ export const register = <E, R>(
           yield* run(
             connection,
             connection.lock.withPermits(1)(
-              command(connection, { type: "drain" }).pipe(Effect.andThen(forget(connection, false)))
+              Effect.suspend(() =>
+                connection.released || !connection.alive() || !live
+                  ? Effect.void
+                  : command(connection, { type: "drain" }).pipe(Effect.andThen(forget(connection, false)))
+              )
             )
           )
         } else if (envelope.type === "fault") yield* terminate(connection, envelope.reason ?? "routing failed")
@@ -722,6 +820,7 @@ export const register = <E, R>(
           if (!live || destroying.has(realm) || isAlive?.() === false) {
             return adapter.releaseHandles([handle])
           }
+          realmState(realm)
           const previous = shared.get(realm)
           if (previous === undefined) shared.set(realm, { handle, users: new Set([token]) })
           else {
@@ -743,13 +842,16 @@ export const register = <E, R>(
           fault(realm)
           return false
         }
+        const existing = realmStates.get(realm)
+        const state = existing ?? { retired: false }
         let released = false
         const item: Incoming = {
           realm,
+          realmState: state,
           payload: Deferred.await(reference(realm)).pipe(Effect.andThen(payload)),
           origin,
           destroyed: false,
-          alive: () => !item.destroyed && ownership.isAlive(),
+          alive: () => !item.destroyed && !state.retired && ownership.isAlive(),
           release: Effect.suspend(() => {
             if (released) return Effect.void
             released = true
@@ -767,6 +869,7 @@ export const register = <E, R>(
           }).pipe(Effect.uninterruptible)
         }
         if (Queue.offerUnsafe(incoming, item)) {
+          if (existing === undefined) realmStates.set(realm, state)
           owned.add(item)
           return true
         }
@@ -776,14 +879,20 @@ export const register = <E, R>(
       failed: fault,
       ended: retire
     }
-    /** A payload whose fetch found its own realm gone: an end its notification may announce only later. */
-    const goneRealm = (cause: Cause.Cause<unknown>, realm: Target.RealmId) =>
-      Option.exists(
-        Cause.findErrorOption(cause),
-        (error) =>
+    /** A payload fetch or constructor rejection whose realm is already gone: an end its event may announce only later. */
+    const goneRealm = (cause: Cause.Cause<unknown>, realm: Target.RealmId): Option.Option<Target.CloseReason> =>
+      Option.flatMap(Cause.findErrorOption(cause), (error) => {
+        if (
           error instanceof Adapter.AdapterError && error.reason._tag === "Gone" &&
           error.reason.target._tag === "Realm" && error.reason.target.id === realm
-      )
+        ) {
+          return Option.some(error.reason.reason)
+        }
+        if (Target.isTargetGone(error) && error.target._tag === "Realm" && error.target.id === realm) {
+          return Option.some(error.reason)
+        }
+        return Option.none()
+      })
     yield* Stream.fromQueue(incoming).pipe(
       Stream.runForEach((incoming) =>
         incoming.payload.pipe(
@@ -801,20 +910,19 @@ export const register = <E, R>(
               : Schema.decodeUnknownEffect(Envelope)(JSON.parse(payload)).pipe(
                 Effect.flatMap((message) =>
                   incoming.alive()
-                    ? process(incoming.realm, message, incoming.origin, incoming.alive)
+                    ? process(incoming.realm, incoming.realmState, message, incoming.origin, incoming.alive)
                     : Effect.void
                 )
               )
           }),
-          Effect.catchCause((cause) =>
-            !incoming.alive() || !live
-              ? Effect.void
-              : goneRealm(cause, incoming.realm)
-              ? Effect.sync(() => retire(incoming.realm))
-              : Handlers.report("WebSocket bridge failed", cause).pipe(
-                Effect.andThen(Effect.sync(() => fault(incoming.realm)))
-              )
-          ),
+          Effect.catchCause((cause) => {
+            if (!incoming.alive() || !live) return Effect.void
+            const gone = goneRealm(cause, incoming.realm)
+            if (Option.isSome(gone)) return Effect.sync(() => retire(incoming.realm, gone.value))
+            return Handlers.report("WebSocket bridge failed", cause).pipe(
+              Effect.andThen(Effect.sync(() => fault(incoming.realm)))
+            )
+          }),
           Effect.ensuring(incoming.release)
         )
       ),
@@ -826,7 +934,8 @@ export const register = <E, R>(
       Stream.runForEach((event) =>
         Effect.gen(function*() {
           if (!event.destroyed) {
-            yield* evaluate(event.realm, Shim.command(token, { type: "faultRealm" })).pipe(Effect.ignore)
+            yield* evaluate(event.realm, Shim.command(token, { type: "faultRealm" }), realmStates.get(event.realm))
+              .pipe(Effect.ignore)
           }
           for (const connection of connections.values()) {
             if (connection.realm !== event.realm) continue
@@ -841,6 +950,7 @@ export const register = <E, R>(
             blocked.delete(event.realm)
             destroying.delete(event.realm)
             realms.delete(event.realm)
+            realmStates.delete(event.realm)
             yield* release(event.realm)
           }
         })
@@ -854,7 +964,8 @@ export const register = <E, R>(
       live = false
       const acknowledged = new Set<Target.RealmId>()
       for (const realm of realms) {
-        const result = yield* evaluate(realm, Shim.command(token, { type: "remove" })).pipe(Effect.exit)
+        const state = realmStates.get(realm)
+        const result = yield* evaluate(realm, Shim.command(token, { type: "remove" }), state).pipe(Effect.exit)
         if (Exit.isSuccess(result)) acknowledged.add(realm)
         else {
           const error = Option.getOrUndefined(Exit.findErrorOption(result))
@@ -863,7 +974,9 @@ export const register = <E, R>(
         }
       }
       for (const connection of connections.values()) {
-        if (acknowledged.has(connection.realm)) yield* forget(connection, false)
+        if (connection.realmState.retired || destroying.has(connection.realm)) {
+          yield* forget(connection, true, false, connection.realmState.reason)
+        } else if (acknowledged.has(connection.realm)) yield* forget(connection, false)
         else yield* forget(connection, false, true)
       }
       yield* Queue.clear(incoming)
@@ -871,12 +984,13 @@ export const register = <E, R>(
       Effect.ensuring(
         Scope.close(bridgeScope, Exit.void).pipe(
           Effect.catchCause((cause) => Handlers.report("WebSocket bridge teardown failed", cause)),
-          Effect.ensuring(Effect.suspend(() => Effect.forEach([...captured.keys()], release, { discard: true }))),
+          // Stop handler, incoming, and fault fibers before releasing shared installation handles.
           Effect.ensuring(
             Scope.close(scope, Exit.void).pipe(
               Effect.catchCause((cause) => Handlers.report("WebSocket consumer teardown failed", cause))
             )
           ),
+          Effect.ensuring(Effect.suspend(() => Effect.forEach([...captured.keys()], release, { discard: true }))),
           // Intake bounds this set; start every discard even if another release stalls.
           Effect.ensuring(Effect.suspend(() =>
             Effect.forEach(
