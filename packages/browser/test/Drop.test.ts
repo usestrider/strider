@@ -72,7 +72,7 @@ for (
           selected: null
         }
       }))
-      const element = vi.spyOn(Runtime, "element").mockReturnValue(Effect.succeed({
+      const element = vi.spyOn(Runtime, "elementOrNavigating").mockReturnValue(Effect.succeed({
         _tag: "Found",
         routed,
         node: { document, binding: "zone" }
@@ -179,7 +179,7 @@ it.live("Locator.dragTo: an unexpected synthetic drag result fails typed, keepin
         selected: null
       }
     }))
-    const element = vi.spyOn(Runtime, "element").mockReturnValue(Effect.succeed({
+    const element = vi.spyOn(Runtime, "elementOrNavigating").mockReturnValue(Effect.succeed({
       _tag: "Found",
       routed,
       node: { document, binding: "card" }

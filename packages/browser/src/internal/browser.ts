@@ -521,7 +521,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
               reason: new Page.InitializationFailed({
                 step: "install the isolated world",
                 hint: failure._tag === "Deadline"
-                  ? "The page had no document to install it in before the deadline; a page attached with a dialog open reports none until it closes"
+                  ? failure.hint ??
+                    "The page had no document to install it in before the deadline; a page attached with a dialog open reports none until it closes"
                   : failure._tag === "Gone"
                   ? failure.error.message
                   : failure.reason.message

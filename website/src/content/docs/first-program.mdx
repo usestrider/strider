@@ -44,7 +44,8 @@ the `Scope` from `Effect.scoped` ends: on success, failure, or interruption.
 
 [`page.goto(url)`](/docs/api/browser/Page#Page.goto) returns when the navigation commits, which is when it has
 succeeded or failed. `{ waitUntil: "load" }` waits for the load too. Actions and expectations wait for their
-elements, so the commit is enough for them. A read, such as `page.title`, never waits, so read after the load or
+elements, so the commit is enough for them. A read, such as `page.title`, never waits for a match or load (only for an
+already-pending cross-document navigation to end), so read after the load or
 after an expectation. A 404 still commits: `goto` returns the navigation, with its response.
 
 ## Locators and actions
@@ -68,7 +69,8 @@ does, since the cart can change after `click` returns. It's the program's only w
 
 ## Reads
 
-`page.title` is a read: an `Effect` that reads the title when it runs, never waiting or retrying. Actions are
+`page.title` is a read: an `Effect` that reads the title when it runs, never waiting for a match or retrying (it waits
+only for an already-pending cross-document navigation to end). Actions are
 calls, reads are values, and only `Expect.to*` retries. So check a value with an expectation, and read only what
 you then use, such as a title to log.
 

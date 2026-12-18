@@ -465,6 +465,6 @@ export const fail = <E>(
     ? record.timeout(Option.some(
       record.dispatch._tag === "MayHaveBeenSent"
         ? "The document didn't answer before the deadline; the element may still be loading"
-        : "The page had no document to add the element to before the deadline"
+        : failure.hint ?? "The page had no document to add the element to before the deadline"
     ))
     : error(failure.reason)

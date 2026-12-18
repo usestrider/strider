@@ -196,7 +196,7 @@ describe("FileInput across a connection", () => {
                 selected: null
               }
             }))
-            const element = vi.spyOn(Runtime, "element").mockReturnValue(
+            const element = vi.spyOn(Runtime, "elementOrNavigating").mockReturnValue(
               Effect.succeed({ _tag: "Found", node, routed })
             )
             yield* Effect.addFinalizer(() =>
@@ -587,7 +587,7 @@ describe("resolved path and unknown selection checks", () => {
           selected: null
         }
       }))
-      const element = vi.spyOn(Runtime, "element").mockReturnValue(
+      const element = vi.spyOn(Runtime, "elementOrNavigating").mockReturnValue(
         Effect.succeed({ _tag: "Found", node, routed })
       )
       yield* Effect.addFinalizer(() =>
