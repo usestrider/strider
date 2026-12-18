@@ -346,7 +346,7 @@ const cartCount = Effect.fn("cartCount")(function*(page: Page.Page) {
 With no badge on the page, `cartCount` fails with:
 
 ```
-Locator.readText cart badge: Nothing matched (A read never waits; Expect waits for what it expects)
+Locator.readText cart badge: Nothing matched (A read never waits for a match; Expect waits for what it expects)
 ```
 
 A label names that locator only: one built from it, such as `badge.first` or `badge.filter({ visible: true })`, is

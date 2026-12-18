@@ -471,6 +471,8 @@ export interface Options {
    * it. The document keeps its number in later snapshots, even when other iframes are added or removed, and the
    * page never gives that number to another document: when the iframe navigates, its new document gets a new one.
    * If Strider has to rebuild a document's refs, which makes the old ones stale, that document gets a new number too.
+   * While a child frame has a pending cross-document navigation, its iframe node stays in the tree and its contents are
+   * omitted so it does not block the rest of the snapshot.
    *
    * With `false`, no frame is read: each iframe is a node with its own ref and no children, so a snapshot of the
    * page doesn't change when an embedded page does.

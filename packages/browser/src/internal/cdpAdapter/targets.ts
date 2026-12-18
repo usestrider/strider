@@ -675,6 +675,13 @@ const snapshot = Effect.fnUntraced(function*(
       ...(paused ? {} : { runImmediately: true })
     }))
     : Option.none()
+  // The guard's verdict binding, in every engine world the target's documents get (`Input.guardBinding`)
+  const verdicts = page !== undefined && (target.kind === "page" || target.kind === "iframe")
+    ? Option.some(Runtime.addBinding({
+      name: Input.guardBinding,
+      executionContextName: WorldNames.wire(state.worlds, Input.utilityWorld.name)
+    }))
+    : Option.none()
   const read = Effect.sync(() => {
     if (page !== undefined && target.kind === "page") Deferred.doneUnsafe(page.treeRead, Effect.void)
   })
@@ -758,6 +765,9 @@ const snapshot = Effect.fnUntraced(function*(
           Effect.ignore
         ))
       }
+      if (Option.isSome(verdicts)) {
+        replies.push((yield* target.session.start(verdicts.value, scope)).pipe(Effect.ignore))
+      }
       // Browser-owned workers must not wait on a second session here.
       replies.push((yield* target.session.start(autoAttach, scope)).pipe(Effect.asVoid))
       const written = page === undefined ? Effect.void : configureTarget(state, target, page, setup)
@@ -805,7 +815,8 @@ const snapshot = Effect.fnUntraced(function*(
     yield* Effect.all([
       Page.setLifecycleEventsEnabled({ enabled: true }).pipe(on),
       Runtime.enable().pipe(on),
-      Log.enable().pipe(on)
+      Log.enable().pipe(on),
+      Option.isSome(verdicts) ? verdicts.value.pipe(on, Effect.ignore) : Effect.void
     ], { concurrency: "unbounded", discard: true })
     yield* autoAttach.pipe(on)
     const failure = yield* (
@@ -1139,6 +1150,11 @@ export const installHostBridgeGates = Effect.fnUntraced(
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
+/** Handles a service worker's redundancy binding call. */
+export const bindingCalled = (params: Runtime.BindingCalledParams, { state, target }: Event) => {
+  if (params.name === state.redundantBinding && target?.kind === "service_worker") releaseRedundant(state, target)
+}
+
 /**
  * The width and height a `window.open` call's features ask for, as `width` or `innerWidth` and `height` or
  * `innerHeight`, or undefined unless they give both as positive numbers: a window asked for one side only is
@@ -1219,9 +1235,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           Debugger.disable().pipe(on)
         ], { discard: true }).pipe(Effect.ensuring(Effect.sync(() => release(target))))
       )
-    })
-    .on(Runtime.bindingCalled, (params, { state, target }) => {
-      if (params.name === state.redundantBinding && target?.kind === "service_worker") releaseRedundant(state, target)
     })
     // A dedicated worker's script has loaded: evaluations held for it go out
     .on(Inspector.workerScriptLoaded, (_params, { target }) => {

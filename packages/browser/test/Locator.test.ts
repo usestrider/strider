@@ -1137,7 +1137,7 @@ it.effect("dispatchEvent preserves uncertain dispatch and never retries a call w
       const document = Option.getOrThrow(yield* runtime.model.documentOf(entry.id))
       const routed = { document, hops: [] }
       let lookups = 0
-      const element = vi.spyOn(Runtime, "element").mockImplementation(() =>
+      const element = vi.spyOn(Runtime, "elementOrNavigating").mockImplementation(() =>
         Effect.gen(function*() {
           lookups++
           if (lookups === 1) {
@@ -1229,7 +1229,7 @@ it.effect("dispatchEvent uses the bound node's document when a frame commits dur
       const page = yield* Browser.newPage()
       const { entry, runtime } = Handles.page(page)
       current = Option.getOrThrow(yield* runtime.model.documentOf(entry.id))
-      const element = vi.spyOn(Runtime, "element").mockReturnValue(Effect.succeed({
+      const element = vi.spyOn(Runtime, "elementOrNavigating").mockReturnValue(Effect.succeed({
         _tag: "Found",
         node: { document: current, binding: "target" },
         routed: { document: "previous-frame-document" as Target.DocumentId, hops: [] }

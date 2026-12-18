@@ -36,6 +36,7 @@ import { serviceWorkerBlocking } from "./serviceWorkerBlocking.ts"
 import { serviceWorkers } from "./serviceWorkers.ts"
 import { sharedContextChecks } from "./sharedContextChecks.ts"
 import { slice } from "./slice.ts"
+import { stalledNavigation } from "./stalledNavigation.ts"
 import { stalledReadProbes } from "./stalledReadProbes.ts"
 import { storageExport } from "./storageExport.ts"
 import { storageReplacement } from "./storageReplacement.ts"
@@ -100,5 +101,6 @@ responseSecurityCases("Firefox", backend)
 serviceWorkers("Firefox", backend)
 serviceWorkerBlocking("Firefox", backend)
 baseUrl("Firefox", backend)
+stalledNavigation("Firefox", backend)
 childFrames("Firefox", backend)
 pendingNavigation("Firefox", backend)

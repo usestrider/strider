@@ -12,10 +12,12 @@
  * (`readable.ts`). The fold's tables, which find an entity by id, are its own, and its indexes of requests and
  * navigations are bounded (`networkIndex.ts`).
  */
+import * as Cause from "effect/Cause"
 import type * as Context from "effect/Context"
 import * as DateTime from "effect/DateTime"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Scope from "effect/Scope"
@@ -37,6 +39,7 @@ import * as Events from "./events.ts"
 import * as Execution from "./execution.ts"
 import * as Input from "./input.ts"
 import type * as Model from "./model.ts"
+import * as Navigated from "./navigated.ts"
 import * as NetworkIndex from "./networkIndex.ts"
 import type * as Obligations from "./obligations.ts"
 import * as Readable from "./readable.ts"
@@ -118,6 +121,8 @@ export interface Fold {
   ) => Effect.Effect<void, never, Scope.Scope>
   readonly navigation: (id: PageNavigation.Id) => Effect.Effect<Model.NavigationEntry>
   readonly forget: (id: PageNavigation.Id) => Effect.Effect<void>
+  readonly guardVerdict: (token: string) => Effect.Effect<Deferred.Deferred<string | null>>
+  readonly forgetGuard: (token: string) => Effect.Effect<void>
   readonly register: <K extends "promptHandlers" | "chooserHandlers">(
     page: Model.PageEntry,
     key: K,
@@ -371,6 +376,28 @@ export const make = Effect.fnUntraced(function*(options: {
     change: (open: Extract<Model.PageStatus, { _tag: "Open" }>) => Model.PageStatus
   ) => update(page.state, (state) => state.status._tag === "Open" ? { ...state, status: change(state.status) } : state)
 
+  const syncInputGuard = Effect.fnUntraced(function*(page: Model.PageEntry) {
+    if (page.inputGuard.pending.size === 0) return
+    const state = page.state.getUnsafe()
+    for (const item of page.inputGuard.pending) {
+      if (item.done || !documents.has(item.document)) continue
+      const polled = item.removal.pollUnsafe()
+      if (polled !== undefined) {
+        const exit = Exit.isSuccess(polled) ? polled.value : polled
+        if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause) && !page.inputGuard.broken) {
+          page.inputGuard.broken = true
+          yield* page.input.resize(0)
+        }
+        continue
+      }
+      if (!item.holding && Navigated.childPendingNavigation(state, page.id, item.frame) === undefined) {
+        item.holding = true
+        page.inputGuard.holds++
+        yield* page.input.resize(0)
+      }
+    }
+  })
+
   /** The navigation's entry, made now if it isn't there yet. */
   const navigation = (id: PageNavigation.Id): Model.NavigationEntry =>
     Option.getOrElse(navigations.get(id), () => {
@@ -378,6 +405,9 @@ export const make = Effect.fnUntraced(function*(options: {
       navigations.set(id, entry)
       return entry
     })
+
+  // The pointer guards whose verdict an action waits for, by token, until it has it
+  const guards = new Map<string, Deferred.Deferred<string | null>>()
 
   // ── Ending things ──
 
@@ -841,8 +871,8 @@ export const make = Effect.fnUntraced(function*(options: {
             }),
             closed: yield* Deferred.make<Target.CloseReason>(),
             input: yield* Semaphore.make(1),
+            inputGuard: { holds: 0, broken: false, pending: new Set() },
             inputState: Input.make(),
-            documentStarts: yield* cell(0),
             frameRefs: { numbers: new Map(), last: 0 },
             navigated: Events.navigated(),
             events: {
@@ -950,12 +980,12 @@ export const make = Effect.fnUntraced(function*(options: {
               url: fact.url
             })
             if (!fact.sameDocument) {
-              yield* update(page.value.documentStarts, (count) => count + 1)
               navigatingPages.set(fact.navigation, page.value)
               yield* update(page.value.state, (state) => ({
                 ...state,
-                navigating: [...state.navigating, { navigation: fact.navigation, frame: fact.navigable }]
+                navigating: [...state.navigating, { navigation: fact.navigation, frame: fact.navigable, url: fact.url }]
               }))
+              yield* syncInputGuard(page.value)
             }
           }
           return
@@ -1113,6 +1143,15 @@ export const make = Effect.fnUntraced(function*(options: {
           else realmOwners.delete(fact.realm)
           return
         }
+        case "GuardDecided": {
+          // A verdict nothing waits for, such as one that came after its action had the reply, is dropped
+          const verdict = guards.get(fact.token)
+          if (verdict !== undefined) {
+            guards.delete(fact.token)
+            yield* Deferred.succeed(verdict, fact.blocked)
+          }
+          return
+        }
         case "ErrorDocumentAttributed": {
           // Provenance only: the original observation already changed the document tree. In particular,
           // late attribution of an ended document must not revive it or reset the current page's readiness.
@@ -1128,6 +1167,7 @@ export const make = Effect.fnUntraced(function*(options: {
               ...state,
               navigating: state.navigating.filter((each) => each.navigation !== fact.navigation)
             }))
+            yield* syncInputGuard(pending)
           }
           const start = started.get(fact.navigation)
           if (Option.isSome(start)) {
@@ -1566,6 +1606,13 @@ export const make = Effect.fnUntraced(function*(options: {
     configure: (context, settings) => apply(update(context.state, (state) => ({ ...state, settings }))),
     navigation: (id) => apply(Effect.sync(() => navigation(id))),
     forget: (id) => apply(Effect.sync(() => void navigations.delete(id))),
+    guardVerdict: (token) =>
+      apply(Effect.sync(() => {
+        const verdict = Deferred.makeUnsafe<string | null>()
+        guards.set(token, verdict)
+        return verdict
+      })),
+    forgetGuard: (token) => apply(Effect.sync(() => void guards.delete(token))),
     register: (page, key, handler) =>
       scoped(
         update(page.state, (state) => ({ ...state, [key]: [...state[key], handler] })),
