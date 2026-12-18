@@ -1,16 +1,18 @@
 /**
- * HAR recorder title reads and lifecycle tracking without a real browser: verifying full vs minimal detail,
- * trace silence, single reads per document load, best-effort fallback on failures/defects, flush waiting,
- * shutdown after remove, and shared-world engine fallback.
+ * HAR recorder unit tests without a real browser: publication ordering across stop/export drains, full vs minimal
+ * detail, trace silence, single title reads per document load, best-effort fallback on failures/defects, flush and
+ * `inFlightAtStop: "wait"` waiting, shutdown after remove, and shared-world engine fallback.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Har, Target, Trace, Url } from "@usestrider/browser"
+import { Browser, Har, NetworkRequest, PageNavigation, Target, Trace, Url } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
+import * as Headers from "effect/http/Headers"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
 import * as fs from "node:fs"
 import * as os from "node:os"
@@ -24,6 +26,7 @@ import * as Fake from "../src/internal/fake.ts"
 import * as Handles from "../src/internal/handles.ts"
 import * as HarImpl from "../src/internal/har.ts"
 import type * as Model from "../src/internal/model.ts"
+import { harness } from "./utils/WebSocketHostHarness.ts"
 
 const directory = () => fs.mkdtempSync(path.join(os.tmpdir(), "strider-har-recorder-"))
 
@@ -110,6 +113,94 @@ const titleResult = (title: string): Adapter.RemoteResult => ({
 })
 
 const readHar = (file: string): RecordedLog => JSON.parse(fs.readFileSync(file, "utf8"))
+
+describe("A HAR recording", () => {
+  const page = Target.NavigableId.make("page")
+  const start = Effect.fnUntraced(function*() {
+    const context = yield* Browser.newContext()
+    const found = Handles.target(context)
+    const target = found.behind.entry as Model.ContextEntry
+    const started = yield* HarImpl.start(found.behind.runtime, target, {
+      content: "omit",
+      requestBodies: false,
+      readTitles: false,
+      matches: () => true,
+      webSocketFrames: undefined,
+      inFlightAtStop: "markIncomplete"
+    }, yield* Effect.scope)
+    return { target, ...started }
+  })
+  // A document load and its request, as the browser reports them before the navigation's caller resumes
+  const load = (target: Model.ContextEntry, id = "1") => {
+    Events.publish(
+      target.events.request,
+      new NetworkRequest.NetworkRequest({
+        hop: NetworkRequest.HopId.make(`Q${id}`),
+        method: "GET",
+        url: Url.Url.make("http://example.com/"),
+        resourceType: "document",
+        headers: Headers.empty,
+        headerFields: [],
+        cause: Option.none(),
+        initiator: { _tag: "Document", navigable: page, navigation: Option.none() },
+        wallTime: 0,
+        at: 0 as NetworkRequest.NetworkRequest["at"]
+      })
+    )
+    Events.publish(target.events.navigation, {
+      navigation: PageNavigation.Id.make(`N${id}`),
+      page,
+      frame: page,
+      url: Url.Url.make("http://example.com/"),
+      outcome: { _tag: "Committed", document: Target.DocumentId.make(`D${id}`), response: Option.none() }
+    })
+  }
+
+  it.effect("keeps what was published before it stopped, though its consumers hadn't taken it yet", () =>
+    harness(() =>
+      Effect.gen(function*() {
+        const { target, recorder, stop } = yield* start()
+        load(target)
+        yield* stop
+        assert.deepStrictEqual(recorder.entries.map((entry) => String(entry.request.hop)), ["Q1"])
+        assert.deepStrictEqual(recorder.loads.map((load) => String(load.document)), ["D1"])
+        load(target)
+        yield* recorder.flush
+        assert.strictEqual(recorder.entries.length, 1, "nothing published after it stopped")
+        assert.strictEqual(recorder.loads.length, 1, "nothing published after it stopped")
+      })
+    ))
+
+  it.effect("exports what was published before the export, though its consumers hadn't taken it yet", () =>
+    harness(() =>
+      Effect.gen(function*() {
+        const { target, recorder } = yield* start()
+        load(target)
+        yield* recorder.flush
+        assert.deepStrictEqual(recorder.entries.map((entry) => String(entry.request.hop)), ["Q1"])
+        assert.deepStrictEqual(recorder.loads.map((load) => String(load.document)), ["D1"])
+      })
+    ))
+  it.effect("keeps publication order when live consumers overlap an export drain", () =>
+    harness(() =>
+      Effect.gen(function*() {
+        const { target, recorder } = yield* start()
+        for (let i = 0; i < 1000; i++) load(target, String(i))
+        const later = yield* Effect.forkChild(Effect.sync(() => load(target, "1000")))
+        yield* recorder.flush
+        yield* Fiber.join(later)
+        yield* recorder.flush
+        assert.deepStrictEqual(
+          recorder.entries.map((entry) => String(entry.request.hop)),
+          Array.from({ length: 1001 }, (_, i) => `Q${i}`)
+        )
+        assert.deepStrictEqual(
+          recorder.loads.map((entry) => String(entry.document)),
+          Array.from({ length: 1001 }, (_, i) => `D${i}`)
+        )
+      })
+    ))
+})
 
 describe("HarRecorder", () => {
   it.effect("reads titles on full detail, and makes zero title reads on minimal detail or traces", () =>
@@ -345,6 +436,39 @@ describe("HarRecorder", () => {
             const log = readHar(file).log
             assert.strictEqual(log.pages.length, 1)
             assert.strictEqual(log.pages[0]!.title, "https://example.test/removed")
+          })
+      )
+    }))
+
+  it.effect("waits in remove for an in-flight title read when inFlightAtStop is wait", () =>
+    Effect.gen(function*() {
+      const dir = directory()
+      const started = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      yield* withFakeBrowser(
+        {
+          evaluate: Effect.fnUntraced(function*() {
+            yield* Deferred.succeed(started, undefined)
+            yield* Deferred.await(release)
+            return titleResult("Resolved Before Stop")
+          })
+        },
+        () =>
+          Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const har = yield* Har.record(page, { content: "embed", inFlightAtStop: "wait" })
+            yield* page.goto("https://example.test/wait-on-stop")
+            yield* Deferred.await(started)
+            const removing = yield* har.remove.pipe(Effect.forkChild)
+            yield* Effect.yieldNow
+            assert.isUndefined(removing.pollUnsafe(), "remove waits for the in-flight title read")
+            yield* Deferred.succeed(release, undefined)
+            yield* Fiber.join(removing)
+            const file = path.join(dir, "wait-on-stop.har")
+            yield* har.exportHar(file)
+            const log = readHar(file).log
+            assert.strictEqual(log.pages.length, 1)
+            assert.strictEqual(log.pages[0]!.title, "Resolved Before Stop")
           })
       )
     }))
