@@ -33,6 +33,7 @@ import {
   type ObligationEntry,
   pendingHop,
   placementOf,
+  rendererGone,
   type RequestEntry,
   requestInitiator,
   requestKey,
@@ -680,12 +681,13 @@ export const resolve = Effect.fnUntraced(
           if (frame === undefined || renderer === undefined) return yield* Effect.fail(Kit.foreign(obligation.prompt))
           // Chromium treats a frame removed before its answer as letting the close go on, which doesn't end the
           // attempt the refusal was for, so a removed frame confirms nothing. Neither does a renderer whose session
-          // has ended: the frame's owner now is another renderer, whose reply says nothing of this one's answer.
+          // has ended or whose renderer has crashed: the frame's owner now is another renderer, whose reply says
+          // nothing of this one's answer, and a crashed iframe's open session cannot answer renderer commands.
           // Either can happen with the command in flight, so both are checked again once it returns: a frame in its
           // page's process can be removed while the page's session lives on and replies, and a session that ends
           // fails the command before the adapter has marked the renderer ended.
           const gone = Kit.ended({ _tag: "Frame", id: frame.id })
-          const lost = () => frame.removed || renderer.ended
+          const lost = () => frame.removed || renderer.ended || rendererGone(renderer)
           if (lost()) return yield* Effect.fail(gone)
           yield* Runtime.getIsolateId().pipe(
             Protocol.on(renderer.session),
