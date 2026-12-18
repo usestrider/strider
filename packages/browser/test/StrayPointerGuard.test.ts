@@ -501,6 +501,42 @@ describe("multi-document pointer guard", () => {
       })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
     }))
 
+  it.effect("keeps subsequent mouse input behind live sibling cleanup after interruption", () =>
+    Effect.gen(function*() {
+      const child = Target.NavigableId.make("child")
+      const doc = Target.DocumentId.make("child-document")
+      const lookingUpRealm = Deferred.makeUnsafe<void>()
+      const releaseRealm = Deferred.makeUnsafe<void>()
+      let sent = false
+      const h = yield* makeHarness({
+        onInput: () =>
+          Effect.sync(() => {
+            sent = true
+          }),
+        onRealm: (document, world) =>
+          document === doc && sent
+            ? Deferred.succeed(lookingUpRealm, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseRealm)),
+              Effect.as(Target.RealmId.make(`${document}:${world._tag === "Main" ? "main" : world.name}`))
+            )
+            : undefined
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* h.commitFrame(page.id, child, doc, "https://example.com/child")
+        const first = yield* page.locator("#main").click().pipe(Effect.forkScoped)
+        yield* Deferred.await(lookingUpRealm)
+        yield* Fiber.interrupt(first).pipe(Effect.forkScoped)
+        const next = yield* page.mouse.click({ x: 10, y: 10 }).pipe(Effect.forkScoped)
+        yield* TestClock.adjust("10 millis")
+        assert.isEmpty(h.strayDisarms)
+        assert.strictEqual(h.inputDispatches, 1, "the next gesture must wait for the installed guard to come off")
+        yield* Deferred.succeed(releaseRealm, undefined)
+        yield* Fiber.join(next)
+        assert.strictEqual(h.inputDispatches, 2)
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
+
   it.effect("waits for the drag destination if its navigation begins while stray guards are arming", () =>
     Effect.gen(function*() {
       const frame = Target.NavigableId.make("destination")
