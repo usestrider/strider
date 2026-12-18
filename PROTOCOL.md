@@ -458,12 +458,24 @@ Adapter responsibilities:
   an execution context it already knows, and holds back the bridge's capture messages. Dedicated-worker bindings are armed before its existing before-script
   breakpoint. A paused page, such as an empty-URL popup, gets the bindings in its ordinary staged setup, ahead of
   the preloads and with its intercepts, headers and overrides, all before its one resume; its realms are ingested as
-  ordinary sequenced events after the frame-tree snapshot. At most 64 early
-  binding envelopes per target wait for their model realm; overflow fails its routing closed. BiDi uses channel-valued arguments of scoped preloads and immediate realm calls.
+  ordinary sequenced events after the frame-tree snapshot. Both CDP and BiDi gate `HostBridge` delivery (`captured`,
+  `receive`, and overflow failures) on the target realm's `RealmAdded` fact having been delivered to the sink
+  (`realm.delivered`, set synchronously from `FactBuffer.onDelivered` right after `RealmAdded` finishes in the sink,
+  honoring `hold()` and running before later facts in the same flush), so L1's model always owns the realm before the
+  bridge reports connections or events for it. On CDP, at most 4096 early binding envelopes (matching the host bridge
+  admission bound) and 64 captures per target wait for their realm to be delivered; overflow releases parked captures
+  and fails each delivered main realm on the target once; destroying a realm while held discards its parked captures
+  and events and releases parked capture object IDs (`HostBridge.discard`), and `webSocketGate` flushes parked bridge
+  items only after `state.buffer.flush`. BiDi uses channel-valued arguments of scoped preloads and immediate realm
+  calls, parking `script.message` events whenever the realm is pending or not yet delivered (including during
+  `Preloads.defer` replay, bounded at 4096 per realm with overflow disowning parked handles and failing the realm once
+  delivered), flushing parked messages in FIFO order from `FactBuffer.onDelivered` (queuing object captures through
+  `enqueueCapture` so `realmDestroyed` stays ordered behind them), and dropping parked messages while disowning parked
+  object handles if a pending realm ends before commit.
   Installation returns a frozen routing holder rather than publishing one on the page global. Current-document
   evaluations retain that result as a remote handle; preloads transfer the holder to the opted-in backend bridge
   (CDP/WebKit console arguments, BiDi root-owned channel values). Early CDP captures wait with binding envelopes
-  for their exact live realm. Intake waits for capture under its browser-clock budget.
+  for their exact delivered live realm. Intake waits for capture under its browser-clock budget.
   Commands and route additions use only the captured handle, never a global lookup. Registrations share the
   holder per context/realm; duplicate handles are released, and the retained handle is released after the final
   registration drains or the realm ends. Preload bundles share a lexical holder. BiDi groups a context's routing
@@ -493,7 +505,7 @@ Adapter responsibilities:
   ordinary destruction as a user-handler failure.
 - **The adapter kit** (`src/internal/adapterKit.ts`, 2026-10-30) holds what every adapter does alike, so an adapter keeps its state in one object its per-domain modules take, rather than one closure over every table:
   - ids that remember what the connection minted, as ranges of each kind's counter, and lookups that fail an ended one as `Gone` and another connection's as `Foreign`;
-  - a fact buffer: facts delivered at the fold's flush, in order, a realm reported ahead of its document held with what it logs until it is announced; waits on the model (a document's main realm) checked after every flush; and commands the fold can't wait for, run after the flush, or once every fact before them is delivered where a held place keeps some back, in a `FiberSet` in the connection's scope, so they end with it;
+  - a fact buffer: facts delivered at the fold's flush, in order, a realm reported ahead of its document held with what it logs until it is announced, and synchronous `onDelivered` hooks running right after preceding facts finish in the sink (honoring `hold()` and running before later facts in the same flush); waits on the model (a document's main realm) checked after every flush; and commands the fold can't wait for, run after the flush, or once every fact before them is delivered where a held place keeps some back, in a `FiberSet` in the connection's scope, so they end with it;
   - the navigations a command started, matched to the browser's by URL, oldest first, and one that never started reported in one step of the worker (Q233);
   - typed event handlers, which give the fold its events and their handlers from one table;
   - base64 that fails as an incompatible reply rather than giving empty bytes, an argument resolver that fails a handle or node it can't resolve as `Gone` rather than sending an empty reference, and a realm's failure that is `Gone` when its realm or session ended.
