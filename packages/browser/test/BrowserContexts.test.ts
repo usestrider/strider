@@ -246,4 +246,14 @@ describe("Browser.contexts", () => {
       assert.strictEqual(error.reason.input, "downloads")
       assert.include(error.reason.hint, "without Effect's Path")
     }).pipe(Effect.provide(Browser.layerTest(""))))
+
+  it.effect("refuses an out-of-range geolocation on context creation", () =>
+    Effect.gen(function*() {
+      const error = yield* Effect.scoped(
+        Browser.newContext({ emulation: { geolocation: { latitude: 10, longitude: 200 } } })
+      ).pipe(Effect.flip)
+      assert(UserContext.isUserContextError(error), String(error))
+      assert(error.reason._tag === "InvalidInput", String(error))
+      assert.strictEqual(error.reason.input, "geolocation.longitude")
+    }).pipe(Effect.provide(Browser.layerTest(""))))
 })

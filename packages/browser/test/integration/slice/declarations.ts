@@ -3934,6 +3934,34 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("rejects invalid geolocation coordinates before applying any field", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const width = yield* page.evaluateInMainWorld(() =>
+            innerWidth
+          )
+          const targetWidth = width === 640 ? 641 : 640
+          for (
+            const [geolocation, input] of [
+              [{ latitude: 10, longitude: 200 }, "geolocation.longitude"],
+              [{ latitude: 95, longitude: 10 }, "geolocation.latitude"],
+              [{ latitude: 10, longitude: 10, accuracy: -1 }, "geolocation.accuracy"]
+            ] as const
+          ) {
+            const error = yield* Effect.flip(
+              page.emulate({ viewport: { width: targetWidth, height: 480 }, geolocation })
+            )
+            assert(Declaration.isDeclarationError(error) && error.reason._tag === "InvalidInput", String(error))
+            assert.strictEqual(error.reason.input, input)
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                innerWidth
+              ),
+              width
+            )
+          }
+        }), timeout)
+
       // ── Permissions ──
 
       it.effect("grants a permission and takes it back, and to every origin where the backend can", () =>
