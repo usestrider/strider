@@ -6,6 +6,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it, layer } from "@effect/vitest"
 import { Browser, Deadline } from "@usestrider/browser"
+import { Chromium } from "@usestrider/browser/chromium"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -894,6 +895,19 @@ describe("Chromium launcher", () => {
         assert(error.reason._tag === "ProcessExited")
         assert.deepStrictEqual(error.reason.code, Option.some(3))
         assert.include(error.reason.stderrTail, "broken profile")
+      }))
+
+    it.effect("reports ProcessExited with exit code and stderr when Chromium.layer's executable exits at once", () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-bad-chromium-" })
+        const executablePath = `${directory}/chromium`
+        yield* fs.writeFileString(executablePath, "#!/bin/sh\necho \"bad chromium executable\" >&2\nexit 17\n")
+        yield* fs.chmod(executablePath, 0o755)
+        const error = yield* Layer.build(Chromium.layer({ executablePath })).pipe(Effect.scoped, Effect.flip)
+        assert(error._tag === "BrowserError" && error.reason._tag === "ProcessExited", String(error))
+        assert.deepStrictEqual(error.reason.code, Option.some(17))
+        assert.include(error.reason.stderrTail, "bad chromium executable")
       }))
 
     it.effect("hands a nonempty exited process group to the release after five seconds", () =>

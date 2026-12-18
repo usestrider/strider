@@ -147,6 +147,64 @@ describe("Chromium adapter, CDP only", () => {
       )
 
       it.effect(
+        "reports ProcessExited with stderr when Chromium exits before the pipe handshake",
+        () =>
+          Effect.gen(function*() {
+            const fs = yield* FileSystem.FileSystem
+            // 1. An immediately-exiting executable
+            const badDir = yield* fs.makeTempDirectoryScoped({ prefix: "strider-bad-chromium-" })
+            const badExecutable = `${badDir}/chromium`
+            yield* fs.writeFileString(badExecutable, "#!/bin/sh\necho \"bad chromium executable\" >&2\nexit 17\n")
+            yield* fs.chmod(badExecutable, 0o755)
+            const bad = yield* Layer.build(Chromium.layer({ executablePath: badExecutable })).pipe(
+              Effect.scoped,
+              Effect.flip
+            )
+
+            // 2. Real Chromium launched on a locked userDataDir
+            const lockedDir = yield* fs.makeTempDirectoryScoped({ prefix: "strider-locked-profile-pipe-" })
+            const locked = yield* Effect.scoped(
+              Effect.gen(function*() {
+                const browser = yield* Browser.Browser
+                assertPinned("Chromium", browser.info.version, chromium.version)
+                return yield* Layer.build(
+                  Chromium.layer({ executablePath: executable, userDataDir: lockedDir })
+                ).pipe(Effect.scoped, Effect.flip)
+              }).pipe(Effect.provide(Chromium.layer({ executablePath: executable, userDataDir: lockedDir })))
+            )
+
+            // 3. Real Chromium launched on a read-only userDataDir
+            const readOnlyDir = yield* fs.makeTempDirectoryScoped({ prefix: "strider-readonly-profile-" })
+            yield* fs.chmod(readOnlyDir, 0o555)
+            const readOnly = yield* Layer.build(
+              Chromium.layer({ executablePath: executable, userDataDir: readOnlyDir })
+            ).pipe(
+              Effect.scoped,
+              Effect.flip,
+              Effect.ensuring(fs.chmod(readOnlyDir, 0o755).pipe(Effect.ignore))
+            )
+
+            const summary = [
+              `bad: ${String(bad)}`,
+              `locked: ${String(locked)}`,
+              `readOnly: ${String(readOnly)}`
+            ].join("\n")
+            assert(bad._tag === "BrowserError" && bad.reason._tag === "ProcessExited", summary)
+            assert.deepStrictEqual(bad.reason.code, Option.some(17))
+            assert.include(bad.reason.stderrTail, "bad chromium executable")
+            assert(locked._tag === "BrowserError" && locked.reason._tag === "ProcessExited", summary)
+            assert(Option.isSome(locked.reason.code))
+            assert.notStrictEqual(locked.reason.code.value, 0)
+            assert.isAbove(locked.reason.stderrTail.trim().length, 0)
+            assert(readOnly._tag === "BrowserError" && readOnly.reason._tag === "ProcessExited", summary)
+            assert(Option.isSome(readOnly.reason.code))
+            assert.notStrictEqual(readOnly.reason.code.value, 0)
+            assert.isAbove(readOnly.reason.stderrTail.trim().length, 0)
+          }),
+        timeout
+      )
+
+      it.effect(
         "relaunches a caller-owned profile repeatedly over the debugging port",
         () =>
           Effect.gen(function*() {
