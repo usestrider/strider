@@ -87,7 +87,7 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
                     for (const frame of document.querySelectorAll("iframe")) frame.remove()
                   }),
                   ...Array.from({ length: 4 }, () => field.readValue),
-                  ...Array.from({ length: 2 }, () => page.evaluate(() => document.readyState))
+                  ...Array.from({ length: 2 }, () => page.evaluateInMainWorld(() => document.readyState))
                 ],
                 { concurrency: "unbounded" }
               )
