@@ -2070,6 +2070,162 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      // Firefox BiDi reports dedicated-worker requests against the starting document rather than the worker realm
+      if (name !== "Firefox") {
+        it.effect(
+          "attributes a dedicated worker's requests to its worker realm on page, context and routes",
+          () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const scriptUrl = (tag: string, js: string) =>
+                `${origin}/script?tag=${encodeURIComponent(tag)}&js=${encodeURIComponent(js)}`
+              const nestedUrl = scriptUrl(
+                "nested",
+                `fetch("/json?worker=nested").then((r) => r.text()).then(() => postMessage("nested-done"))`
+              )
+              const mainUrl = scriptUrl(
+                "main",
+                `(async () => {
+              await fetch("/json?worker=main-req").then((r) => r.text());
+              await fetch("/json?worker=main-res").then((r) => r.text());
+              await fetch("/redirect-to?to=" + encodeURIComponent("/json?worker=main-redirect")).then((r) => r.text());
+              const nested = new Worker(${JSON.stringify(nestedUrl)});
+              nested.onmessage = () => postMessage("main-done");
+            })()`
+              )
+              const iframeWorkerUrl = scriptUrl(
+                "iframe",
+                `fetch("/json?worker=iframe").then((r) => r.text()).then(() => postMessage("iframe-done"))`
+              )
+              const workerFrame = fixtureUrl(
+                origin,
+                `<script>new Worker(${
+                  JSON.stringify(iframeWorkerUrl)
+                }).onmessage = () => parent.postMessage("iframe-done", "*")</script>`
+              )
+              const stepFrame = fixtureUrl(origin, `<script>location.replace(${JSON.stringify(workerFrame)})</script>`)
+              const url = fixtureUrl(
+                origin,
+                `<script>
+              window.workersDone = Promise.all([
+                new Promise((resolve) => { new Worker(${
+                  JSON.stringify(mainUrl)
+                }).onmessage = (event) => resolve(event.data) }),
+                new Promise((resolve) => {
+                  window.addEventListener("message", (event) => { if (event.data === "iframe-done") resolve(event.data) })
+                })
+              ])
+            </script><iframe src="${stepFrame}"></iframe>`
+              )
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                const routedMainReq = yield* Deferred.make<NetworkRequest.NetworkRequest>()
+                const routedMainRes = yield* Deferred.make<NetworkRequest.NetworkRequest>()
+                const routedIframe = yield* Deferred.make<NetworkRequest.NetworkRequest>()
+                const routedNested = yield* Deferred.make<NetworkRequest.NetworkRequest>()
+                yield* page.route(
+                  `${origin}/json?worker=main-req`,
+                  ({ request }) => Deferred.succeed(routedMainReq, request).pipe(Effect.andThen(Route.continue))
+                )
+                yield* page.route(
+                  `${origin}/json?worker=main-res`,
+                  ({ request }) => Deferred.succeed(routedMainRes, request).pipe(Effect.andThen(Route.continue)),
+                  { phase: "response" }
+                )
+                yield* page.route(
+                  `${origin}/json?worker=iframe`,
+                  ({ request }) => Deferred.succeed(routedIframe, request).pipe(Effect.andThen(Route.continue))
+                )
+                yield* page.route(
+                  `${origin}/json?worker=nested`,
+                  ({ request }) => Deferred.succeed(routedNested, request).pipe(Effect.andThen(Route.continue))
+                )
+
+                const mainWorkerNext = yield* BrowserWorker.next(page, { url: `${origin}/script?tag=main*` })
+                const nestedWorkerNext = yield* BrowserWorker.next(page, { url: `${origin}/script?tag=nested*` })
+                const iframeWorkerNext = yield* BrowserWorker.next(page, { url: `${origin}/script?tag=iframe*` })
+
+                const pageMainReq = yield* NetworkRequest.next(page, { url: `${origin}/json?worker=main-req` })
+                const ctxMainReq = yield* NetworkRequest.next(page.context, { url: `${origin}/json?worker=main-req` })
+                const pageMainRes = yield* NetworkRequest.next(page, { url: `${origin}/json?worker=main-res` })
+                const pageRedirect = yield* NetworkRequest.next(page, { url: `${origin}/json?worker=main-redirect` })
+                const pageIframeReq = yield* NetworkRequest.next(page, { url: `${origin}/json?worker=iframe` })
+                const ctxIframeReq = yield* NetworkRequest.next(page.context, { url: `${origin}/json?worker=iframe` })
+                const pageNestedReq = yield* NetworkRequest.next(page, { url: `${origin}/json?worker=nested` })
+                const ctxNestedReq = yield* NetworkRequest.next(page.context, { url: `${origin}/json?worker=nested` })
+
+                yield* page.goto(url)
+                yield* page.evaluateInMainWorld(() => (window as any).workersDone)
+
+                const mainWorker = yield* mainWorkerNext
+                const nestedWorker = yield* nestedWorkerNext
+                const iframeWorker = yield* iframeWorkerNext
+                const iframe = (yield* page.frames).children[0]
+                assert.isDefined(iframe)
+
+                const expectedMain = {
+                  _tag: "Worker",
+                  realm: mainWorker.realm,
+                  navigable: Option.some(page.id)
+                } as const
+                assert.deepStrictEqual((yield* pageMainReq).initiator, expectedMain, "main worker fetch on page")
+                assert.deepStrictEqual((yield* ctxMainReq).initiator, expectedMain, "main worker fetch on context")
+                assert.deepStrictEqual(
+                  (yield* Deferred.await(routedMainReq)).initiator,
+                  expectedMain,
+                  "main worker fetch in request route"
+                )
+                assert.deepStrictEqual(
+                  (yield* pageMainRes).initiator,
+                  expectedMain,
+                  "main worker response-routed fetch"
+                )
+                assert.deepStrictEqual(
+                  (yield* Deferred.await(routedMainRes)).initiator,
+                  expectedMain,
+                  "main worker fetch in response route"
+                )
+                assert.deepStrictEqual((yield* pageRedirect).initiator, expectedMain, "main worker redirected fetch")
+
+                const expectedIframe = {
+                  _tag: "Worker",
+                  realm: iframeWorker.realm,
+                  navigable: Option.some(iframe.id)
+                } as const
+                assert.deepStrictEqual((yield* pageIframeReq).initiator, expectedIframe, "iframe worker fetch on page")
+                assert.deepStrictEqual(
+                  (yield* ctxIframeReq).initiator,
+                  expectedIframe,
+                  "iframe worker fetch on context"
+                )
+                assert.deepStrictEqual(
+                  (yield* Deferred.await(routedIframe)).initiator,
+                  expectedIframe,
+                  "iframe worker fetch in route"
+                )
+
+                const expectedNested = {
+                  _tag: "Worker",
+                  realm: nestedWorker.realm,
+                  navigable: Option.some(page.id)
+                } as const
+                assert.deepStrictEqual((yield* pageNestedReq).initiator, expectedNested, "nested worker fetch on page")
+                assert.deepStrictEqual(
+                  (yield* ctxNestedReq).initiator,
+                  expectedNested,
+                  "nested worker fetch on context"
+                )
+                assert.deepStrictEqual(
+                  (yield* Deferred.await(routedNested)).initiator,
+                  expectedNested,
+                  "nested worker fetch in route"
+                )
+              }))
+            }),
+          timeout
+        )
+      }
+
       it.effect(
         "says what started a request: the page's markup, or a script, with its stack",
         () =>
