@@ -142,6 +142,7 @@ const withPage = Effect.fnUntraced(function*(
     origin: "null",
     ended: false,
     pending: false,
+    delivered: true,
     held: [],
     workers: new Set(),
     heldRegain: new Map(),
@@ -8827,6 +8828,7 @@ describe("BidiAdapter state", () => {
         origin: "null",
         ended: false,
         pending: true,
+        delivered: false,
         held: [],
         workers: new Set(),
         heldRegain: new Map(),
@@ -11081,6 +11083,276 @@ it.effect("holds a pending window realm's host-bridge messages until RealmAdded 
     assert.deepStrictEqual(
       timeline.filter((entry) => entry.startsWith("receive:")),
       ["receive:after:socket-created"]
+    )
+  }))
+
+it.effect("discards parked host-bridge messages and disowns handles when a pending window realm ends before commit", () =>
+  Effect.gen(function*() {
+    const browser = yield* makeBrowser
+    const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+    const destroyed = yield* Deferred.make<void>()
+    let state: State.State
+    const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, {
+      fold: () => ({
+        events: handlers.events,
+        apply: (_session, method, params, received) =>
+          Effect.sync(() => handlers.apply(method, params, { state, received })).pipe(
+            Effect.andThen(Effect.suspend(() => state.buffer.flush)),
+            Effect.andThen(
+              method === "script.realmDestroyed"
+                ? Deferred.succeed(destroyed, undefined).pipe(Effect.asVoid)
+                : Effect.void
+            )
+          ),
+        lost: () => Effect.void,
+        ended: () => Effect.void
+      })
+    })
+    const fixture = yield* withPage({}, {}, client.root)
+    state = fixture.state
+    yield* state.buffer.flush
+    const barrier = yield* Deferred.make<void>()
+    const calls: Array<string> = []
+    const bridge: Adapter.HostBridge = {
+      name: "test-channel",
+      token: "test-token",
+      scope: yield* Effect.scope,
+      captured: (realm) =>
+        Effect.sync(() => {
+          if (realm !== fixture.realm.id) calls.push("captured")
+        }),
+      receive: (realm, payload) => {
+        state.buffer.start(Effect.flatMap(payload, (value) =>
+          Effect.sync(() => {
+            if (realm === fixture.realm.id && value === "barrier") {
+              Deferred.doneUnsafe(barrier, Effect.void)
+              return
+            }
+            calls.push(`receive:${value}`)
+          })))
+        return true
+      },
+      ended: (realm) => {
+        if (realm !== fixture.realm.id) calls.push("ended")
+      },
+      failed: (realm) => {
+        if (realm !== fixture.realm.id) calls.push("failed")
+      }
+    }
+    const preparing = yield* HostBridge.prepare(state, { _tag: "Browser" }, bridge).pipe(Effect.forkChild)
+    const command = yield* browser.next
+    yield* browser.receive({
+      type: "success",
+      id: command.id,
+      result: { type: "success", realm: fixture.realm.bidi, result: { type: "undefined" } }
+    })
+    yield* Fiber.join(preparing)
+
+    const navigation = {
+      context: fixture.page.bidi,
+      navigation: "N1",
+      url: "https://discard-pending.test/page",
+      timestamp: 1
+    }
+    yield* browser.receive({ type: "event", method: "browsingContext.navigationStarted", params: navigation })
+    yield* browser.receive({
+      type: "event",
+      method: "script.realmCreated",
+      params: {
+        realm: "pending-discard",
+        type: "window",
+        context: fixture.page.bidi,
+        origin: "https://discard-pending.test"
+      }
+    })
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "object", handle: "holder-pending-1" },
+        source: { realm: "pending-discard", context: fixture.page.bidi }
+      }
+    })
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "object", handle: "holder-pending-2" },
+        source: { realm: "pending-discard", context: fixture.page.bidi }
+      }
+    })
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "string", value: "socket-created" },
+        source: { realm: "pending-discard", context: fixture.page.bidi }
+      }
+    })
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "string", value: "barrier" },
+        source: { realm: fixture.realm.bidi, context: fixture.page.bidi }
+      }
+    })
+    yield* Deferred.await(barrier)
+    assert.deepStrictEqual(calls, [])
+
+    yield* browser.receive({
+      type: "event",
+      method: "script.realmDestroyed",
+      params: { realm: "pending-discard" }
+    })
+    yield* Deferred.await(destroyed)
+    const disown = yield* browser.next
+    assert.strictEqual(disown.method, "script.disown")
+    assert.deepStrictEqual(disown.params, {
+      handles: ["holder-pending-1", "holder-pending-2"],
+      target: { realm: "pending-discard" }
+    })
+    yield* browser.receive({ type: "success", id: disown.id, result: {} })
+    yield* browser.receive({
+      type: "event",
+      method: "browsingContext.navigationCommitted",
+      params: { ...navigation, timestamp: 2 }
+    })
+    yield* state.buffer.flush
+    yield* Effect.yieldNow
+    assert.deepStrictEqual(calls, [], "a pending realm destroyed before commit must never fire host-bridge callbacks")
+  }))
+
+it.effect("orders RealmAdded in the sink before bridge.receive and bridge.captured during Preloads.defer replay", () =>
+  Effect.gen(function*() {
+    const browser = yield* makeBrowser
+    const handlers = Evaluation.register(Contexts.register(Kit.handlers<State.Event>()))
+    let state: State.State
+    const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, {
+      fold: () => ({
+        events: handlers.events,
+        apply: (_session, method, params, received) =>
+          Effect.sync(() => handlers.apply(method, params, { state, received })).pipe(
+            Effect.andThen(Effect.suspend(() => state.buffer.flush))
+          ),
+        lost: () => Effect.void,
+        ended: () => Effect.void
+      })
+    })
+    const fixture = yield* withPage({}, {}, client.root)
+    state = fixture.state
+    yield* state.buffer.flush
+    const barrier = yield* Deferred.make<void>()
+    const capturedDone = yield* Deferred.make<void>()
+    const receivedDone = yield* Deferred.make<void>()
+    const timeline: Array<string> = []
+    const isRealmDelivered = (realm: Target.RealmId) =>
+      fixture.facts.some((fact) => fact._tag === "RealmAdded" && fact.realm === realm)
+    const bridge: Adapter.HostBridge = {
+      name: "test-channel",
+      token: "test-token",
+      scope: yield* Effect.scope,
+      captured: (realm) =>
+        Effect.sync(() => {
+          if (realm === fixture.realm.id) return
+          timeline.push(`captured:${isRealmDelivered(realm) ? "after" : "before"}`)
+          Deferred.doneUnsafe(capturedDone, Effect.void)
+        }),
+      receive: (realm, payload) => {
+        const after = isRealmDelivered(realm)
+        state.buffer.start(Effect.flatMap(payload, (value) =>
+          Effect.sync(() => {
+            if (value === "barrier") {
+              Deferred.doneUnsafe(barrier, Effect.void)
+              return
+            }
+            timeline.push(`receive:${after ? "after" : "before"}:${value}`)
+            Deferred.doneUnsafe(receivedDone, Effect.void)
+          })))
+        return true
+      },
+      ended: () => {},
+      failed: () => {}
+    }
+    const preparing = yield* HostBridge.prepare(state, { _tag: "Browser" }, bridge).pipe(Effect.forkChild)
+    const command = yield* browser.next
+    yield* browser.receive({
+      type: "success",
+      id: command.id,
+      result: { type: "success", realm: fixture.realm.bidi, result: { type: "undefined" } }
+    })
+    yield* Fiber.join(preparing)
+
+    const info = {
+      context: "held-tab-order",
+      userContext: "default",
+      originalOpener: null,
+      parent: null,
+      children: null,
+      clientWindow: "window",
+      url: "about:blank"
+    }
+    yield* browser.receive({ type: "event", method: "browsingContext.contextCreated", params: info })
+    const tree = yield* browser.next
+    assert.strictEqual(tree.method, "browsingContext.getTree")
+    yield* browser.receive({
+      type: "event",
+      method: "script.realmCreated",
+      params: { realm: "held-main-order", type: "window", context: "held-tab-order", origin: "null" }
+    })
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "object", handle: "holder-preload" },
+        source: { realm: "held-main-order", context: "held-tab-order" }
+      }
+    })
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "string", value: "preload-msg" },
+        source: { realm: "held-main-order", context: "held-tab-order" }
+      }
+    })
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "string", value: "barrier" },
+        source: { realm: fixture.realm.bidi, context: fixture.page.bidi }
+      }
+    })
+    yield* Deferred.await(barrier)
+    assert.deepStrictEqual(timeline, [])
+
+    yield* browser.receive({
+      type: "success",
+      id: tree.id,
+      result: { contexts: [{ ...info, context: fixture.page.bidi }, info] }
+    })
+    yield* Effect.all([Deferred.await(capturedDone), Deferred.await(receivedDone)]).pipe(
+      Effect.timeoutOption("1 second"),
+      TestClock.withLive
+    )
+    const heldRealm = state.realms.get("held-main-order")
+    assert.isDefined(heldRealm)
+    assert.isTrue(isRealmDelivered(heldRealm.id))
+    assert.deepStrictEqual(
+      timeline.filter((entry) => entry.startsWith("captured:")),
+      ["captured:after"]
+    )
+    assert.deepStrictEqual(
+      timeline.filter((entry) => entry.startsWith("receive:")),
+      ["receive:after:preload-msg"]
     )
   }))
 
@@ -13412,6 +13684,7 @@ describe("BiDi null realm lookup retry", () => {
         origin: "null",
         ended: false,
         pending: false,
+        delivered: true,
         held: [],
         workers: new Set(),
         heldRegain: new Map(),

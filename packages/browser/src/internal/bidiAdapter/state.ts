@@ -236,6 +236,8 @@ export interface RealmEntry extends Kit.RealmNode {
   readonly regainedLogDedupe: Map<string, number>
   readonly world: Adapter.World
   readonly origin: string
+  /** Whether this realm's `RealmAdded` fact has been delivered to the sink (`FactBuffer.onDelivered`). */
+  delivered: boolean
 }
 
 export interface NavigationEntry extends Kit.NavigationNode {

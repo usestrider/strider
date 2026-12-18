@@ -184,6 +184,40 @@ describe("AdapterKit", () => {
         assert.deepStrictEqual(seen, ["later", "unheld", "PageReady", "held"])
       }).pipe(Effect.scoped))
 
+    it.effect("runs onDelivered synchronously right after preceding facts, honoring hold() and before later facts", () =>
+      Effect.gen(function*() {
+        const seen: Array<string> = []
+        const buffer = yield* Kit.makeFactBuffer((fact) =>
+          Effect.sync(() => void seen.push(fact._tag === "PageReady" ? `ready:${fact.page}` : fact._tag))
+        )
+        const ids = Kit.makeIds()
+        const first = ids.navigable()
+        const second = ids.navigable()
+        const held = ids.navigable()
+        buffer.emit({ _tag: "PageReady", page: first })
+        buffer.onDelivered(() => void seen.push("after-first"))
+        const release = buffer.hold()
+        buffer.emit({ _tag: "PageReady", page: second })
+        buffer.onDelivered(() => void seen.push("after-second"))
+        buffer.emit({ _tag: "PageInitializationFailed", page: second, description: "later" })
+        yield* buffer.flush
+        assert.deepStrictEqual(seen, [`ready:${first}`, "after-first"])
+        release(() => {
+          buffer.emit({ _tag: "PageReady", page: held })
+          buffer.onDelivered(() => void seen.push("after-held"))
+        })
+        yield* buffer.flush
+        assert.deepStrictEqual(seen, [
+          `ready:${first}`,
+          "after-first",
+          `ready:${held}`,
+          "after-held",
+          `ready:${second}`,
+          "after-second",
+          "PageInitializationFailed"
+        ])
+      }).pipe(Effect.scoped))
+
     it.effect("waits for facts still being delivered by an earlier flush", () =>
       Effect.gen(function*() {
         const entered = yield* Deferred.make<void>()

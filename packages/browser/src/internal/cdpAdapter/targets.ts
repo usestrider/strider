@@ -1125,16 +1125,16 @@ ContextEntry.prototype.workerGate = workerGate
 // A context with a script WebSocket route gates its pages as any other context does: the bridge's bindings and
 // capture script are part of the staged setup, so a page that opens with no URL, such as a popup, gets them with its
 // routes, headers and overrides before its one resume. Its first navigation is then intercepted like any other.
-// Bridge calls that arrived before their realm was known are delivered once the snapshot is installed.
+// Bridge calls that arrived before their realm was delivered reach the bridge once `state.buffer.flush` delivers it.
 export const webSocketGate: ContextGate = Effect.fnUntraced(
   function*(state, target, page, waiting, adopted) {
     const synced = yield* gate(state, target, page, waiting, adopted)
     return {
       ...synced,
-      apply: synced.apply.pipe(Effect.andThen(Effect.suspend(() => {
-        HostBridge.flush(state, target)
-        return state.buffer.flush
-      })))
+      apply: synced.apply.pipe(
+        Effect.andThen(state.buffer.flush),
+        Effect.andThen(Effect.sync(() => HostBridge.flush(state, target)))
+      )
     }
   }
 )

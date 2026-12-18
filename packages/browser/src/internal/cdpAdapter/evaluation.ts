@@ -235,7 +235,11 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, { 
         context: Option.fromUndefinedOr((target.page?.context ?? state.workerContexts.get(target))?.id)
       }
     })
-    HostBridge.flush(state, target)
+    state.buffer.onDelivered(() => {
+      if (realm.ended) return
+      realm.delivered = true
+      HostBridge.flush(state, target)
+    })
     return
   }
   const frame = frameOf(state, auxData.frameId)
@@ -262,7 +266,11 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, { 
     origin: context.origin,
     kind: { _tag: "Window", navigable: frame.id, document: document.id, world: realm.world }
   })
-  HostBridge.flush(state, target)
+  state.buffer.onDelivered(() => {
+    if (realm.ended) return
+    realm.delivered = true
+    HostBridge.flush(state, target)
+  })
 }
 
 /** The categories of the `Log.entryAdded` sources that name one; the application cache's count as `storage`. */

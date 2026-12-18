@@ -1,4 +1,10 @@
-/** Bindings are created only for targets covered by a declaration that carries a host bridge. */
+/**
+ * Bindings are created only for targets covered by a declaration that carries a host bridge.
+ *
+ * Captures, binding calls, and overflow failures wait until the target realm's `RealmAdded` fact has reached the
+ * sink (`realm.delivered`, set from `FactBuffer.onDelivered`), so L1's model always owns the realm before the host
+ * bridge reports connections or events for it, even while `holdForDocument` holds `RealmAdded` in `FactBuffer`.
+ */
 import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -28,6 +34,18 @@ const origin = (realm: RealmEntry): WebSocketRoute.Initiator =>
   realm.frame === undefined
     ? { _tag: "Worker", realm: realm.id }
     : { _tag: "Frame", page: realm.frame.page.id, frame: realm.frame.id }
+const maxPendingCaptures = 64
+const maxPendingEvents = 4096
+
+const isReady = (realm: RealmEntry | undefined): realm is RealmEntry =>
+  realm !== undefined && !realm.ended && !realm.pending && realm.delivered
+
+const releaseCapture = (state: State, target: TargetEntry, event: Runtime.ConsoleAPICalledParams): void => {
+  const objectId = event.args[1]?.objectId
+  if (objectId === undefined) return
+  state.buffer.start(Runtime.releaseObject({ objectId }).pipe(Protocol.on(target.session), Effect.ignore))
+}
+
 let installed:
   | WeakMap<
     TargetEntry,
@@ -44,28 +62,61 @@ let pending:
         readonly events: Array<Runtime.BindingCalledParams>
         readonly captures: Array<Runtime.ConsoleAPICalledParams>
         readonly known: Map<string, L1Target.RealmId>
+        readonly failed: Set<L1Target.RealmId>
         overflow: boolean
       }
     >
   >
   | undefined
-// Delivers the calls and captures parked for a realm the fold didn't know yet. The fold calls it whenever it makes
-// a realm usable, as its context is created or a pending one is announced, so a call parked while the target's
-// session was held reaches the bridge once the sync folds its realm, with no later event to prompt it.
+
+/**
+ * Drops parked captures and binding calls for a realm that ended before delivery, releasing any parked capture
+ * remote objects. No-op on targets without an active host bridge (`pending` WeakMap lookup only).
+ */
+export const discard = (state: State, realm: RealmEntry): void => {
+  const holders = pending?.get(realm.target)
+  if (holders === undefined) return
+  for (const holder of holders.values()) {
+    holder.failed.delete(realm.id)
+    let write = 0
+    for (let i = 0; i < holder.captures.length; i++) {
+      const event = holder.captures[i]!
+      if (event.executionContextId === realm.contextId) releaseCapture(state, realm.target, event)
+      else holder.captures[write++] = event
+    }
+    holder.captures.length = write
+    write = 0
+    for (let i = 0; i < holder.events.length; i++) {
+      const event = holder.events[i]!
+      if (event.executionContextId !== realm.contextId) holder.events[write++] = event
+    }
+    holder.events.length = write
+  }
+}
+
+// Delivers the calls and captures parked for a realm whose `RealmAdded` hadn't reached the sink yet. Called from
+// `FactBuffer.onDelivered` right after `RealmAdded` finishes in the sink, so a call parked behind `holdForDocument`
+// or while the target's session was held reaches the bridge as soon as L1 knows the realm, with no later event needed.
 export const flush = (state: State, target: TargetEntry): void => {
   const holders = pending?.get(target)
   if (holders === undefined) return
   for (const holder of holders.values()) {
     if (holder.overflow) {
-      for (const realm of state.realms.values()) {
-        if (realm.target === target && realm.world._tag === "Main" && !realm.ended) holder.bridge.failed(realm.id)
-      }
+      for (const event of holder.captures.splice(0)) releaseCapture(state, target, event)
       holder.events.length = 0
+      for (const realm of state.realms.values()) {
+        if (
+          realm.target === target && realm.world._tag === "Main" && isReady(realm) && !holder.failed.has(realm.id)
+        ) {
+          holder.failed.add(realm.id)
+          holder.bridge.failed(realm.id)
+        }
+      }
       continue
     }
     for (const event of holder.captures.splice(0)) {
       const realm = state.realmsByContext.get(contextKey(target, event.executionContextId))
-      if (realm === undefined || realm.ended || realm.pending) {
+      if (!isReady(realm)) {
         holder.captures.push(event)
         continue
       }
@@ -81,7 +132,7 @@ export const flush = (state: State, target: TargetEntry): void => {
     }
     for (const event of holder.events.splice(0)) {
       const realm = state.realmsByContext.get(contextKey(target, event.executionContextId))
-      if (realm !== undefined && !realm.ended && !realm.pending) {
+      if (isReady(realm)) {
         holder.known.set(realm.uniqueId, realm.id)
         holder.bridge.receive(realm.id, Effect.succeed(event.payload), origin(realm), { isAlive: () => !realm.ended })
       } else holder.events.push(event)
@@ -144,6 +195,7 @@ export const prepare = Effect.fnUntraced(
         events: [] as Array<Runtime.BindingCalledParams>,
         captures: [] as Array<Runtime.ConsoleAPICalledParams>,
         known,
+        failed: new Set<L1Target.RealmId>(),
         overflow: false
       }
       deferred.set(bridge.name, holder)
@@ -156,8 +208,11 @@ export const prepare = Effect.fnUntraced(
               message.args[0]?.value !== "__striderWebSocketCapture:" + bridge.token ||
               message.args[1]?.objectId === undefined
             ) return
-            if (holder.captures.length < 64) holder.captures.push(message)
-            else holder.overflow = true
+            if (!holder.overflow && holder.captures.length < maxPendingCaptures) holder.captures.push(message)
+            else {
+              releaseCapture(state, target, message)
+              holder.overflow = true
+            }
             flush(state, target)
           })
         ),
@@ -169,16 +224,21 @@ export const prepare = Effect.fnUntraced(
           Effect.sync(() => {
             if (event.name !== bridge.name) return
             const realm = state.realmsByContext.get(contextKey(target, event.executionContextId))
-            if (realm === undefined || realm.ended || realm.pending) {
-              if (holder.events.length < 64) holder.events.push(event)
+            if (!isReady(realm)) {
+              if (holder.overflow) {
+                flush(state, target)
+                return
+              }
+              if (holder.events.length < maxPendingEvents) holder.events.push(event)
               else {
                 holder.overflow = true
                 flush(state, target)
               }
               return
             }
-            // A capture may have arrived before the realm fold; a later binding proves it is now usable.
+            // A capture may have arrived before the realm was delivered; flush parked items in FIFO order first.
             flush(state, target)
+            if (holder.overflow) return
             known.set(realm.uniqueId, realm.id)
             bridge.receive(realm.id, Effect.succeed(event.payload), origin(realm), { isAlive: () => !realm.ended })
           })
@@ -263,8 +323,11 @@ export const prepare = Effect.fnUntraced(
             )
           )),
           Effect.andThen(Effect.sync(() => {
+            holder.events.length = 0
+            holder.failed.clear()
             names.delete(bridge.name)
             deferred.delete(bridge.name)
+            if (deferred.size === 0) awaiting.delete(target)
             if (names.size === 0) {
               if (target.event.handlers === installation.table) target.event.handlers = installation.base
               installs.delete(target)
