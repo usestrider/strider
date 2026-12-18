@@ -6,6 +6,7 @@ import {
   Deadline,
   NetworkConnection,
   NetworkRequest,
+  NetworkResponse,
   PageNavigation,
   Reason,
   Route,
@@ -482,6 +483,239 @@ describe("CDP paused worker initialization", () => {
       assert.include(beforeResume, "Network.emulateNetworkConditionsByRule")
       assert.include(beforeResume, "Network.overrideNetworkState")
     }).pipe(Effect.scoped))
+
+  it.effect(
+    "delivers a dedicated worker's script responses before a page command returns while worker gate replies are pending",
+    () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const browser = yield* makeBrowser
+          const ready = yield* Deferred.make<void>()
+          const workerAutoAttach = yield* Deferred.make<Sent>()
+          const workerResumed = yield* Deferred.make<void>()
+          const calls = yield* Queue.unbounded<Sent>()
+          const facts: Array<Adapter.Fact> = []
+          const pageUrl = "http://127.0.0.1/"
+          const workerUrl = "http://127.0.0.1/redirect-worker-repeat.js"
+          const reply = (command: Sent, result: object = {}) =>
+            browser.receive({ id: command.id, sessionId: command.sessionId, result })
+          const send = (sessionId: string, method: string, params: object) =>
+            browser.receive({ sessionId, method, params })
+
+          yield* Effect.gen(function*() {
+            while (true) {
+              const command = yield* browser.next
+              if (command.sessionId === "S1" && command.method === "Runtime.callFunctionOn") {
+                yield* Queue.offer(calls, command)
+                continue
+              }
+              if (command.sessionId === "W1" && command.method === "Target.setAutoAttach") {
+                // Hold one of the worker gate's concurrent setup replies so the gate remains in flight
+                // after the worker has resumed and emitted its script response events.
+                yield* Deferred.succeed(workerAutoAttach, command)
+                continue
+              }
+              if (command.sessionId === "S1" && command.method === "Runtime.enable") {
+                yield* send("S1", "Runtime.executionContextCreated", {
+                  context: {
+                    id: 1,
+                    origin: "http://127.0.0.1",
+                    name: "",
+                    uniqueId: "main-1",
+                    auxData: { isDefault: true, type: "default", frameId: "T1" }
+                  }
+                })
+              }
+              const result = command.method === "Browser.getVersion"
+                ? {
+                  protocolVersion: "1.3",
+                  product: "Chrome/155.0.8059.79",
+                  revision: "test",
+                  userAgent: "HeadlessChrome",
+                  jsVersion: "test"
+                }
+                : command.method === "Target.getBrowserContexts"
+                ? { browserContextIds: [] }
+                : command.method === "Page.getFrameTree"
+                ? {
+                  frameTree: {
+                    frame: {
+                      id: "T1",
+                      loaderId: "TOP",
+                      url: pageUrl,
+                      securityOrigin: "http://127.0.0.1",
+                      mimeType: "text/html"
+                    }
+                  }
+                }
+                : {}
+              yield* reply(command, result)
+              if (command.sessionId === "W1" && command.method === "Runtime.runIfWaitingForDebugger") {
+                yield* Deferred.succeed(workerResumed, undefined)
+              }
+            }
+          }).pipe(Effect.forkScoped)
+
+          const services = yield* Layer.build(BrowserImpl.layer((sink) =>
+            CdpAdapter.connect(browser.transport, {
+              ownership: "attached",
+              sink: Effect.fnUntraced(function*(fact) {
+                facts.push(fact)
+                yield* sink(fact)
+                if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
+              })
+            })
+          ))
+
+          yield* browser.receive({
+            method: "Target.attachedToTarget",
+            params: {
+              sessionId: "S1",
+              targetInfo: {
+                targetId: "T1",
+                type: "page",
+                title: "",
+                url: pageUrl,
+                attached: true
+              },
+              waitingForDebugger: false
+            }
+          })
+          yield* Deferred.await(ready)
+          const service = Context.get(services, Browser.Browser)
+          const observed = (yield* service.pages.waitFor((pages) => pages.length > 0))[0]!
+          const page = yield* observed.control
+
+          // Page sends the dedicated worker's script request and ExtraInfo pairs (302 back to the same URL, then 200).
+          yield* send("S1", "Network.requestWillBeSent", {
+            requestId: "WREQ1",
+            loaderId: "",
+            documentURL: workerUrl,
+            request: {
+              url: workerUrl,
+              method: "GET",
+              headers: { "User-Agent": "HeadlessChrome/155.0.0.0" },
+              mixedContentType: "none",
+              initialPriority: "High",
+              referrerPolicy: "strict-origin-when-cross-origin",
+              isSameSite: true
+            },
+            timestamp: 100.1,
+            wallTime: 1795492800.1,
+            initiator: { type: "script" },
+            redirectHasExtraInfo: false,
+            type: "Script",
+            frameId: "T1",
+            hasUserGesture: false
+          })
+          yield* send("S1", "Network.requestWillBeSentExtraInfo", {
+            requestId: "WREQ1",
+            associatedCookies: [],
+            headers: { Host: "127.0.0.1", "User-Agent": "HeadlessChrome/155.0.0.0" },
+            connectTiming: { requestTime: 100.1 }
+          })
+          yield* send("S1", "Network.responseReceivedExtraInfo", {
+            requestId: "WREQ1",
+            blockedCookies: [],
+            headers: { location: "/redirect-worker-repeat.js", "set-cookie": "redirected=1" },
+            resourceIPAddressSpace: "Loopback",
+            statusCode: 302,
+            headersText:
+              "HTTP/1.1 302 Found\r\nlocation: /redirect-worker-repeat.js\r\nset-cookie: redirected=1\r\n\r\n",
+            cookiePartitionKeyOpaque: false,
+            exemptedCookies: []
+          })
+          yield* send("S1", "Network.requestWillBeSentExtraInfo", {
+            requestId: "WREQ1",
+            associatedCookies: [],
+            headers: { Host: "127.0.0.1", Cookie: "redirected=1", "User-Agent": "HeadlessChrome/155.0.0.0" },
+            connectTiming: { requestTime: 100.11 }
+          })
+          yield* send("S1", "Network.responseReceivedExtraInfo", {
+            requestId: "WREQ1",
+            blockedCookies: [],
+            headers: { "content-type": "application/javascript; charset=utf-8" },
+            resourceIPAddressSpace: "Loopback",
+            statusCode: 200,
+            headersText: "HTTP/1.1 200 OK\r\ncontent-type: application/javascript; charset=utf-8\r\n\r\n",
+            cookiePartitionKeyOpaque: false,
+            exemptedCookies: []
+          })
+          yield* send("S1", "Target.attachedToTarget", {
+            sessionId: "W1",
+            targetInfo: {
+              targetId: "WT1",
+              type: "worker",
+              title: workerUrl,
+              url: workerUrl,
+              attached: true
+            },
+            waitingForDebugger: true
+          })
+
+          const heldAutoAttach = yield* Deferred.await(workerAutoAttach)
+          yield* Deferred.await(workerResumed)
+          yield* drain
+
+          const evaluation = yield* page.evaluateInMainWorld(() => document.title).pipe(Effect.forkScoped)
+          const call = yield* Queue.take(calls)
+
+          // Post-resume worker events arrive on the wire before the page command reply while Target.setAutoAttach is still unanswered.
+          yield* send("W1", "Runtime.executionContextCreated", {
+            context: {
+              id: 1,
+              origin: "http://127.0.0.1",
+              name: "",
+              uniqueId: "worker-1"
+            }
+          })
+          yield* send("W1", "Network.responseReceived", {
+            requestId: "WREQ1",
+            loaderId: "",
+            timestamp: 100.12,
+            type: "Script",
+            response: {
+              url: workerUrl,
+              status: 200,
+              statusText: "OK",
+              headers: { "content-type": "application/javascript; charset=utf-8" },
+              mimeType: "application/javascript",
+              charset: "utf-8",
+              connectionReused: true,
+              connectionId: 1,
+              remoteIPAddress: "127.0.0.1",
+              remotePort: 80,
+              fromDiskCache: false,
+              fromServiceWorker: false,
+              fromPrefetchCache: false,
+              encodedDataLength: 60,
+              protocol: "http/1.1",
+              securityState: "insecure"
+            },
+            hasExtraInfo: true
+          })
+          yield* send("W1", "Network.loadingFinished", {
+            requestId: "WREQ1",
+            timestamp: 100.13,
+            encodedDataLength: 60
+          })
+          yield* reply(call, { result: { type: "string", value: "ready" } })
+
+          assert.strictEqual(yield* Fiber.join(evaluation), "ready")
+
+          const emittedStatuses = facts.flatMap((fact) =>
+            fact._tag === "ResponseReceived" && fact.response.url === workerUrl ? [fact.response.status] : []
+          )
+          const history = yield* NetworkResponse.history(page, { url: workerUrl })
+
+          yield* reply(heldAutoAttach)
+          yield* browser.lose("test complete")
+
+          assert.deepStrictEqual(emittedStatuses, [302, 200])
+          assert.deepStrictEqual(history.entries.map((response) => response.status), [302, 200])
+        }).pipe(Effect.scoped)
+      )
+  )
 })
 
 describe("CDP paused page initialization", () => {
