@@ -5,15 +5,25 @@
  * - **What is recorded.** Each request the target's channel delivers while the recording lives, with the
  *   response its hop got and how the hop ended; as the hop finishes, the body its request sent is read, and its
  *   response's unless `content` is `omit`. A recording keeps every entry: its subscription has no bound.
- * - **Pages.** One for each navigable a top-level document committed in while the recording lived, whether or
- *   not the browser reported a request for it (a `data:` document has none), whatever the URL filter, which
- *   chooses entries; and one for each frame or page an entry names (falling back to the hop's page where the
- *   browser names no frame, as on a Chromium or WebKit WebSocket handshake). A page starts at its first load or
- *   request.
- * - **Order.** A request, a load, a connection or a frame is recorded as the event is published, inside the fold
- *   (`Events.observe`), so entries, loads and frames are in the order they were published, and an event published
- *   before stopping or an export, such as a navigation's before `goto` returns, is in the HAR. Nothing published
- *   after stopping is. Reading a hop's bodies is left to a fiber, which stopping starts for every hop not yet taken.
+ * - **Pages.** With `pageRef: "document"` (HARs, the default) and `detail: "full"`, one page per top-level document
+ *   committed while the recording lived, keyed by `Target.DocumentId`, whether or not the browser reported a request
+ *   for it (a `data:` document has none) and whatever the URL filter, which chooses entries; plus fallback pages for
+ *   entries belonging to a pre-existing document or top-level navigable. An entry's `pageref` names its top-level
+ *   document (matching top-level document navigation requests by navigation id or response request prefix, then the
+ *   active top-level document captured when the request was published, then the latest load on its top-level
+ *   navigable), so iframe and dedicated-worker requests share their top-level document's `pageref` while keeping
+ *   their own `_frameref`; shared/service worker and unattributed context requests have neither. When `readTitles` is
+ *   true (`Har.record` at `detail: "full"`), the first top-level `Loaded` event of each recorded load queues one
+ *   detached, best-effort `Runtime.readTitle` read (ignoring later `document.open()`/`setContent` loads and iframes);
+ *   an empty `<title>` stays `""`, and failures or navigations away fall back to the document's redacted URL.
+ *   `pageTimings.onContentLoad` and `onLoad` are measured from the page's start when first reached. Traces pass
+ *   `readTitles: false` and `pageRef: "page"` so `trace.network` keeps the top-level `NavigableId` as `pageref`
+ *   (matching `pageId` in `trace.trace`, including for iframe requests) with zero title reads.
+ * - **Order.** A request, a load, a lifecycle timestamp, a connection or a frame is recorded as the event is
+ *   published, inside the fold (`Events.observe`), so entries, loads and frames are in the order they were published,
+ *   and an event published before stopping or an export, such as a navigation's before `goto` returns, is in the HAR.
+ *   Nothing published after stopping is. Reading a hop's bodies and a document's title is left to fibers, which
+ *   exporting drains and awaits under `Operation.budget`, and stopping drains when `inFlightAtStop: "wait"`.
  * - **Times.** An entry's `startedDateTime`, and a page's when it starts with a request, is when the browser started
  *   the hop, by the browser's wall clock (`NetworkRequest`'s `wallTime`), so a busy host doesn't date it late; a
  *   page that starts with a load uses wall time anchored as the recording starts (`Recordings.wallTime`). Timings
@@ -21,8 +31,8 @@
  *   to its response, and `receive` from the response to the hop's end. The phases no backend reports alike
  *   (`blocked`, `dns`, `connect`, `ssl`) are -1.
  * - **Redaction.** Cookie values, a nameless cookie's whole pair among them, `Authorization` and
- *   `Proxy-Authorization`, and a URL's credentials are `REDACTED` unless the export includes their class; a
- *   request's body is left out unless it includes `requestBodies`.
+ *   `Proxy-Authorization`, and a URL's credentials (including a page's URL fallback title) are `REDACTED` unless the
+ *   export includes their class; a request's body is left out unless it includes `requestBodies`.
  * - **Fields.** A `mimeType` is the `Content-Type` with its parameters; a body is text only where its type is
  *   textual and its bytes are valid UTF-8, and base64 otherwise. A request's `bodySize` is 0 where it sent no
  *   body and -1 where its body wasn't read. A `Set-Cookie`'s `Max-Age` gives its `expires`, ahead of `Expires`,
@@ -30,9 +40,9 @@
  *   without transfer framing, `_transferSize` the whole response as received, and each `headersSize` its
  *   header block as sent or received: the hop's end's counts, by
  *   `requestSizes.ts`'s rules, and -1 where the backend has none; `compression` follows from the body's. The creator's version is the package's, generated into `version.ts`.
- * - **Minimal detail** keeps what a timeline needs: it leaves out headers, cookies, `postData`, timings, pages,
- *   the server's address and TLS details, and sizes: both `bodySize`s are -1, and neither `_transferSize` nor
- *   `compression` is written. A body's `content.size` stays.
+ * - **Minimal detail** keeps what a timeline needs: it leaves out headers, cookies, `postData`, timings, `pages`
+ *   (and `pageref` on entries, making no title reads), the server's address and TLS details, and sizes: both
+ *   `bodySize`s are -1, and neither `_transferSize` nor `compression` is written. A body's `content.size` stays.
  * - **Files.** With `content: "attach"`, a body that isn't embedded, and a WebSocket's frames, one message a line
  *   of a `.jsonl` file, are files an entry names by `_file`: in the zip beside `har.har`, or in `resourcesDir`,
  *   named relative to the HAR's directory, `/`-separated.

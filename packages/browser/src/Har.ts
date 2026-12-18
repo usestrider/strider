@@ -97,9 +97,14 @@ export interface Options {
    *
    * **Details**
    *
-   * With `"minimal"`, entries leave out headers, cookies, `postData`, timings, pages, the server's address and TLS
-   * details, and sizes: request and response `bodySize` are -1, and `_transferSize` and `content.compression` are
-   * left out.
+   * With `"full"` (the default), the recording writes one page per top-level document load, records `pageTimings`
+   * (`onContentLoad` and `onLoad`), and reads each top-level document's `<title>` from the page once it finishes
+   * loading (one extra round trip into the page per load, best effort, falling back to the document's URL redacted
+   * unless `include` names `"credentials"`).
+   *
+   * With `"minimal"`, entries leave out headers, cookies, `postData`, timings, `pageref`, the server's address and
+   * TLS details, and sizes: request and response `bodySize` are -1, and `_transferSize` and `content.compression`
+   * are left out. `pages` is empty, and no title reads are made.
    *
    * @default "full"
    */
@@ -209,12 +214,22 @@ export interface Recording extends Declaration.Registration {
  *
  * - From now on, each redirect hop of each request the target makes is an entry, with its response and, unless
  *   `content` is `"omit"`, the response body, read as the hop finishes.
- * - Its `pages` have one page for each page of the target that loads a document while it records, even one the
- *   browser sends no request for, such as a `data:` URL, and whatever `url` filters out. A frame's request names its
- *   frame as its page, and a request whose frame is unknown names its page where the browser ties it to one (such as
- *   a Chromium or WebKit WebSocket handshake). An entry's `startedDateTime`, and a page's when it starts with a
- *   request, comes from `NetworkRequest`'s `wallTime`; a page starting with a load uses wall time anchored as the
- *   recording starts. With `detail: "minimal"`, `pages` is empty.
+ * - With `detail: "full"` (the default), `pages` has one page per top-level document committed while it records,
+ *   keyed by the document's id, even for a document the browser sends no request for, such as a `data:` URL, and
+ *   whatever `url` filters out. Once a top-level document reaches `complete`, the recording makes one best-effort
+ *   round trip into the page (apart from any operation; in the utility world on Chromium and Firefox, or through the
+ *   engine in the page's world on stock WebKit) to read its `<title>`. An empty `<title>` stays `""`; if the read
+ *   fails or the page has already navigated away, `title` falls back to the document's URL, with credentials redacted
+ *   unless `include` names `"credentials"`. `pageTimings` records `onContentLoad` and `onLoad` relative to the
+ *   page's start when each lifecycle event is reached.
+ * - Each full-detail entry's `pageref` names its top-level document: an iframe's or dedicated worker's requests share
+ *   their top-level document's `pageref` while keeping their own frame in `_frameref`; a request whose frame is
+ *   unknown (such as a Chromium or WebKit WebSocket handshake) names its page's document with no `_frameref`, and a
+ *   shared or service worker's request has neither. Requests from a document already open before the recording
+ *   started get a fallback page titled with that document's redacted URL. An entry's `startedDateTime`, and a page's
+ *   when it starts with a request, comes from `NetworkRequest`'s `wallTime`; a page starting with a load uses wall
+ *   time anchored as the recording starts.
+ * - With `detail: "minimal"`, `pages` is empty, entries omit `pageref`, and no title reads are made.
  * - Timings come from Strider's clock, so they mean the same on every backend: `send` is 0, `wait` runs from the
  *   request to its response, `receive` from the response to the end, and `blocked`, `dns`, `connect`, and `ssl`
  *   are -1.
