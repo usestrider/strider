@@ -1983,6 +1983,196 @@ export const insertText = (
   })
 
 /**
+ * Lightweight stray-document pointer guard arm script. Runs in the document's utility world (or main world where the
+ * backend makes no worlds) without installing the full query engine. State lives under
+ * `Symbol.for("@usestrider/browser/strayPointerGuard")` with `{ active, disarmed }` (bounded to 64 ids) so an
+ * out-of-order `disarm(id)` before `arm(id)` turns the late `arm(id)` into a no-op and never leaks listeners.
+ * Only trusted gesture-start events (`pointerdown`, `mousedown`, `touchstart`) trigger `blocked`, so a cross-frame
+ * `dragTo` drop (`pointerup`/`mouseup` in the destination document) is not blocked; once blocked, that event and
+ * every remaining guarded event are stopped.
+ */
+export const strayPointerGuardArm = `function(id) {
+  const key = Symbol.for("@usestrider/browser/strayPointerGuard");
+  let state = globalThis[key];
+  if (!state || !(state.active instanceof Map) || !(state.disarmed instanceof Set)) {
+    state = { active: new Map(), disarmed: new Set() };
+    globalThis[key] = state;
+  }
+  if (state.disarmed.delete(id)) return;
+  const previous = state.active.get(id);
+  if (previous) {
+    previous.remove();
+    state.active.delete(id);
+  }
+  const GUARDED = [
+    "pointerdown",
+    "mousedown",
+    "pointerup",
+    "mouseup",
+    "click",
+    "dblclick",
+    "auxclick",
+    "contextmenu",
+    "touchstart",
+    "touchend"
+  ];
+  const STARTS = new Set(["pointerdown", "mousedown", "touchstart"]);
+  const safe = (text) => String(text).replace(/[\\u0000-\\u001f\\u007f\\s]+/g, "").slice(0, 64);
+  const describe = (target) => {
+    if (!(target instanceof Element)) return "another document";
+    const tag = typeof target.localName === "string" ? safe(target.localName) : "";
+    let out = tag !== "" ? tag : "element";
+    const idAttr = typeof target.getAttribute === "function" ? target.getAttribute("id") : target.id;
+    if (typeof idAttr === "string") {
+      const elId = safe(idAttr);
+      if (elId !== "") out += "#" + elId;
+    }
+    const classes = target.classList;
+    if (classes && typeof classes.length === "number") {
+      const count = Math.min(classes.length, 2);
+      for (let i = 0; i < count; i++) {
+        const raw = typeof classes.item === "function" ? classes.item(i) : classes[i];
+        if (typeof raw === "string") {
+          const name = safe(raw);
+          if (name !== "") out += "." + name;
+        }
+      }
+    }
+    if (out.length > 180) out = out.slice(0, 180);
+    return out + " (in another document)";
+  };
+  const entry = {
+    blocked: null,
+    remove: () => {
+      for (const type of GUARDED) window.removeEventListener(type, handler, true);
+    }
+  };
+  const handler = (event) => {
+    if (!event.isTrusted) return;
+    if (entry.blocked === null) {
+      if (!STARTS.has(event.type)) return;
+      const target = typeof event.composedPath === "function" ? event.composedPath()[0] : event.target;
+      entry.blocked = describe(target);
+    }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  for (const type of GUARDED) window.addEventListener(type, handler, true);
+  state.active.set(id, entry);
+}`
+
+/**
+ * Lightweight stray-document pointer guard disarm script. Removes the capture listeners for `id` and returns the
+ * intercepted element description (or `null`); if `id` is not active yet, records it in the bounded `disarmed` set
+ * (max 64) so a late out-of-order `arm(id)` becomes a no-op.
+ */
+export const strayPointerGuardDisarm = `function(id) {
+  const key = Symbol.for("@usestrider/browser/strayPointerGuard");
+  let state = globalThis[key];
+  if (!state || !(state.active instanceof Map) || !(state.disarmed instanceof Set)) {
+    state = { active: new Map(), disarmed: new Set() };
+    globalThis[key] = state;
+  }
+  const entry = state.active.get(id);
+  if (!entry) {
+    state.disarmed.delete(id);
+    while (state.disarmed.size >= 64) {
+      const oldest = state.disarmed.values().next().value;
+      if (oldest === undefined) break;
+      state.disarmed.delete(oldest);
+    }
+    state.disarmed.add(id);
+    return null;
+  }
+  state.active.delete(id);
+  entry.remove();
+  return typeof entry.blocked === "string" ? entry.blocked : null;
+}`
+
+const strayBlockedPattern = /^(?:another document|\S{1,200} \(in another document\))$/
+
+const hasControlChar = (value: string): boolean => {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
+const validateStrayBlocked = (raw: string): Option.Option<string> =>
+  !hasControlChar(raw) && strayBlockedPattern.test(raw) ? Option.some(raw) : Option.none()
+
+const isPageWideGone = (error: Adapter.AdapterError | Deadline.Timeout): boolean =>
+  !Deadline.isTimeout(error) && error.reason._tag === "Gone" &&
+  (error.reason.target._tag === "Page" || error.reason.target._tag === "UserContext" ||
+    error.reason.target._tag === "Browser")
+
+const runStrayPointerGuard = (
+  runtime: Runtime,
+  document: Target.DocumentId,
+  functionDeclaration: string,
+  guardId: string,
+  id: Diagnostics.OperationId
+): Effect.Effect<Option.Option<Adapter.RemoteValue>, SendFailure> =>
+  Effect.suspend(() => {
+    const entry = runtime.model.document(document)
+    if (Option.isNone(entry)) return Effect.succeedNone
+    const run = Effect.gen(function*() {
+      const world = yield* ownWorld(runtime, utilityWorld)
+      const realm = yield* runtime.model.adapter.realm(document, world)
+      return yield* call(runtime, realm, functionDeclaration, [string(guardId)])
+    })
+    return Effect.raceFirst(
+      Effect.map(run, (result) => ({ _tag: "Result" as const, result })),
+      Effect.as(Deferred.await(entry.value.ended), { _tag: "Ended" as const })
+    ).pipe(
+      Effect.map((outcome): Option.Option<Adapter.RemoteValue> =>
+        outcome._tag === "Result" && outcome.result._tag === "Value"
+          ? Option.some(outcome.result.value)
+          : Option.none()
+      ),
+      // Per-document failures on unrelated frames (gone document/realm/frame, sandboxed without scripts,
+      // crashed OOP iframe, script exception) never fail a healthy frame's click; Deadline and page closure do.
+      Effect.catch((error: Adapter.AdapterError | Deadline.Timeout) => {
+        if (Deadline.isTimeout(error) || isPageWideGone(error)) {
+          return Effect.fail(fromAdapter(error, id, runtime.backend))
+        }
+        return Effect.succeedNone
+      })
+    )
+  })
+
+/**
+ * Arms a lightweight capture-phase pointer guard in an unrelated live document (`document`), running in
+ * `ownWorld(runtime, utilityWorld)` without installing the full query engine.
+ */
+export const armStrayPointerGuard = (
+  runtime: Runtime,
+  document: Target.DocumentId,
+  guardId: string,
+  id: Diagnostics.OperationId
+): Effect.Effect<void, SendFailure> =>
+  Effect.asVoid(runStrayPointerGuard(runtime, document, strayPointerGuardArm, guardId, id))
+
+/**
+ * Removes the lightweight stray-document pointer guard `guardId` from `document` and returns a validated
+ * description of the intercepted element if it stopped a trusted gesture start, or `None`.
+ */
+export const disarmStrayPointerGuard = (
+  runtime: Runtime,
+  document: Target.DocumentId,
+  guardId: string,
+  id: Diagnostics.OperationId
+): Effect.Effect<Option.Option<string>, SendFailure> =>
+  Effect.map(
+    runStrayPointerGuard(runtime, document, strayPointerGuardDisarm, guardId, id),
+    (value) =>
+      Option.isSome(value) && value.value.type === "string"
+        ? validateStrayBlocked(value.value.value)
+        : Option.none()
+  )
+
+/**
  * Idempotent engine cleanup in its original document, including while a dialog is open. Unlike a read, release
  * must remain queued until the document can execute it. Run apart in an owning scope; never wait for it in a
  * caller's uninterruptible finalizer. A gone document needs no release, and a document whose realm is destroyed

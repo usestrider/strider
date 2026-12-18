@@ -10,10 +10,13 @@
  *
  * An action checks in rounds in the page, at each frame, until its checks pass; then it takes the page's input
  * permit, checks once more and does its part in the page (focus, select, scroll), and sends its input, built from
- * the page's input state (`input.ts`). A pointer gesture is guarded while its receivesPointer check is on: if its first
- * trusted event lands outside the element that must receive the pointer (the element's nearest enclosing button or
- * link in the flat tree, or else the element, which a form field or editable element always is), the page never sees it, and the action checks again. With the check off,
- * nothing is armed, and the input lands on whatever is at the point.
+ * the page's input state (`input.ts`). A pointer gesture is guarded while its receivesPointer check is on: the target
+ * document's guard requires the first trusted event to land in the element that must receive the pointer (the
+ * element's nearest enclosing button or link in the flat tree, or else the element, which a form field or editable
+ * element always is), and every other live, non-navigating document on the page carries a lightweight stray-document
+ * guard that stops any trusted gesture-start event (`pointerdown`, `mousedown`, `touchstart`) landing there instead.
+ * If either guard stops the gesture before the target document accepts it, the page never sees it and the action
+ * checks again. With `receivesPointer` off, nothing is armed, and the input lands on whatever is at the point.
  */
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
@@ -2229,6 +2232,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             target = resolved.point
           }
           const events = gesture(state, ready.point!, target)
+          if (guard) {
+            const armed = yield* io.armOthers
+            if (armed !== "armed") {
+              return armed
+            }
+          }
           yield* io.send(events, target === undefined ? [] : [target.frame ?? this.owner.page.id])
           const last = events.findLast((event): event is Extract<Adapter.InputEvent, { _tag: "Mouse" }> =>
             event._tag === "Mouse"
@@ -2648,20 +2657,26 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   }
 
   /**
-   * Removes the guard an action armed in a document, the one `guard` names, and says what stopped the gesture: the
-   * element the guard reports, or `None`. `None` covers a guard that accepted the gesture, and also one that never
-   * decided, as when the document is gone or its listeners were removed before the gesture's first event.
+   * Removes the guard an action armed in the target document, the one `guard` names, and reports whether it stopped
+   * the gesture (`blocked`) and whether it observed a first trusted event (`decided`). A gone document or failed
+   * request reads as `{ blocked: null, decided: false }`.
    */
-  private disarm(document: Target.DocumentId, guard: string, id: Diagnostics.OperationId) {
+  private disarm(
+    document: Target.DocumentId,
+    guard: string,
+    id: Diagnostics.OperationId
+  ): Effect.Effect<{ readonly blocked: string | null; readonly decided: boolean }> {
     return Runtime.sendToDocument(this.owner.runtime, this.owner.page, document, { op: "disarm", guard }, id).pipe(
       Effect.option,
       // No guard reported a block: none in the document, a document that is gone, or a failed request all read as
-      // `None`, as a guard that accepted the gesture does
+      // undecided/unblocked, as a guard that never saw an event does
       Effect.map((response) =>
-        Option.isSome(response) && Option.isSome(response.value) && response.value.value._tag === "Guarded" &&
-          response.value.value.blocked !== null
-          ? Option.some(response.value.value.blocked)
-          : Option.none<string>()
+        Option.isSome(response) && Option.isSome(response.value) && response.value.value._tag === "Guarded"
+          ? {
+            blocked: response.value.value.blocked,
+            decided: response.value.value.decided === true || response.value.value.blocked !== null
+          }
+          : { blocked: null, decided: false }
       )
     )
   }
@@ -2682,35 +2697,127 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   }
 
   /**
-   * Removes the guard `guard` armed in a document, once its gesture is sent: the element that stopped the gesture,
-   * if one did, or `None`. Where the backend sends the guard's verdict as it decides (`Adapter.guardVerdicts`), the
-   * first of that verdict and the reply removing the guard answers: Chromium answers no call into a frame while a
-   * navigation to a new document waits for its response, so a link whose server is slow to answer would otherwise hold
-   * the gesture to its deadline. The removal runs apart from the action, until the browser answers it or the document
-   * ends, and removes only `guard`, so arriving late it leaves a later action's guard in place.
+   * Removes the guard `guard` armed in the target document and any lightweight stray-document guards armed in other
+   * documents of the page, once the gesture is sent: returns the element that stopped the gesture, if one did, or
+   * `None`. Target disarm (preserving Chromium's `GuardDecided` fast path) and stray disarms run in parallel; every
+   * non-navigating stray document's disarm settles before releasing `page.input`, while navigating ones finish
+   * detached in `model.scope`. Verdict precedence: if the target guard blocked, retry; else if the target guard
+   * decided (accepted the first trusted event, e.g. click 1 of `dblclick`), return `None`; else retry if any stray
+   * document reported a block (without waiting on the target's disarm if `sourceFrame` has or starts a pending
+   * navigation).
    */
   private disarmSent(
     document: Target.DocumentId,
+    sourceFrame: Target.NavigableId,
     guard: string,
     id: Diagnostics.OperationId,
     decided: Deferred.Deferred<string | null> | undefined,
-    onDisarmed?: () => void
-  ) {
-    if (decided === undefined) {
-      return this.disarm(document, guard, id).pipe(
-        Effect.tap(() => Effect.sync(() => onDisarmed?.()))
-      )
-    }
+    takeArmed: () => {
+      readonly doc: Target.DocumentId | undefined
+      readonly others: ReadonlyArray<{ readonly frame: Target.NavigableId; readonly document: Target.DocumentId }>
+    },
+    onTargetDisarmed?: () => void
+  ): Effect.Effect<Option.Option<string>> {
     return Effect.gen({ self: this }, function*() {
-      const removal = yield* this.disarm(document, guard, id).pipe(
-        Operation.detached,
-        Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true })
+      const started = yield* Effect.uninterruptible(
+        Effect.gen({ self: this }, function*() {
+          const { doc, others } = takeArmed()
+          const targetDoc = doc ?? document
+          if (decided === undefined && others.length === 0) {
+            return { _tag: "Direct" as const, targetDoc }
+          }
+          const targetRemoval = yield* this.disarm(targetDoc, guard, id).pipe(
+            Operation.detached,
+            Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true })
+          )
+          const strayRemovals = yield* Effect.forEach(
+            others,
+            (other) =>
+              Runtime.disarmStrayPointerGuard(this.owner.runtime, other.document, guard, id).pipe(
+                Operation.detached,
+                Effect.catch(() => Effect.succeedNone),
+                Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true }),
+                Effect.map((removal) => ({ other, removal }))
+              )
+          )
+          return { _tag: "Concurrent" as const, targetRemoval, strayRemovals }
+        })
       )
-      onDisarmed?.()
-      return yield* Effect.raceFirst(
-        Fiber.join(removal),
-        Effect.map(Deferred.await(decided), Option.fromNullishOr)
+      if (started._tag === "Direct") {
+        const target = yield* this.disarm(started.targetDoc, guard, id).pipe(
+          Effect.tap(() => Effect.sync(() => onTargetDisarmed?.()))
+        )
+        return Option.fromNullishOr(target.blocked)
+      }
+      const awaitTarget = decided === undefined
+        ? Fiber.join(started.targetRemoval)
+        : Effect.raceFirst(
+          Fiber.join(started.targetRemoval),
+          Effect.map(Deferred.await(decided), (blocked) => ({ blocked, decided: true }))
+        )
+      if (started.strayRemovals.length === 0) {
+        const target = yield* awaitTarget
+        return Option.fromNullishOr(target.blocked)
+      }
+      // Run target disarm wait and all stray disarms in parallel; await every non-navigating stray disarm
+      // (racing navigationPending and promptBlocked) before releasing page.input.
+      const targetFiber = yield* Effect.forkChild(awaitTarget, { startImmediately: true })
+      const strayResults = yield* Effect.raceFirst(
+        Effect.forEach(
+          started.strayRemovals,
+          ({ other, removal }) => {
+            if (
+              Runtime.pendingNavigation(this.owner.page.state.getUnsafe(), this.owner.page.id, other.frame) !==
+                undefined
+            ) {
+              return Effect.succeedNone
+            }
+            return Effect.raceFirst(
+              Fiber.join(removal),
+              Runtime.navigationPending(this.owner.page, other.frame).pipe(Effect.as(Option.none<string>()))
+            )
+          },
+          { concurrency: "unbounded" }
+        ),
+        Runtime.promptBlocked(this.owner.page).pipe(
+          Effect.catch(() => Effect.succeed([] as ReadonlyArray<Option.Option<string>>))
+        )
       )
+      let strayBlocked: string | undefined
+      for (const result of strayResults) {
+        if (Option.isSome(result)) {
+          strayBlocked = result.value
+          break
+        }
+      }
+      if (strayBlocked === undefined) {
+        const target = yield* Fiber.join(targetFiber)
+        return Option.fromNullishOr(target.blocked)
+      }
+      // A stray document stopped the gesture. Still check the target verdict when available (so dblclick after
+      // target accepted click 1 never retries), unless sourceFrame has or starts a pending navigation.
+      const polled = targetFiber.pollUnsafe()
+      let target: { readonly blocked: string | null; readonly decided: boolean } | undefined
+      if (polled !== undefined && Exit.isSuccess(polled)) {
+        target = polled.value
+      } else if (decided !== undefined && Deferred.isDoneUnsafe(decided)) {
+        target = { blocked: yield* Deferred.await(decided), decided: true }
+      } else if (
+        Runtime.pendingNavigation(this.owner.page.state.getUnsafe(), this.owner.page.id, sourceFrame) === undefined
+      ) {
+        const settled = yield* Effect.raceFirst(
+          Effect.map(Fiber.join(targetFiber), (verdict) => ({ _tag: "Target" as const, verdict })),
+          Effect.as(Runtime.navigationPending(this.owner.page, sourceFrame), { _tag: "Navigating" as const })
+        )
+        if (settled._tag === "Target") target = settled.verdict
+      }
+      if (target === undefined) {
+        yield* Fiber.interrupt(targetFiber)
+        return Option.some(strayBlocked)
+      }
+      if (target.blocked !== null) return Option.some(target.blocked)
+      if (target.decided) return Option.none()
+      return Option.some(strayBlocked)
     })
   }
 
@@ -2872,8 +2979,16 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         /** The frame holding the routed source element for this attempt. */
         readonly sourceFrame: Target.NavigableId
         /**
-         * Starts detached removal of the guard the round armed before releasing the input permit or switching paths,
-         * awaiting it only while the source frame is not navigating and no prompt blocks the page.
+         * Arms lightweight stray-document guards in every other live, non-navigating document on the page right before
+         * sending a guarded pointer gesture; no-op on single-document pages.
+         */
+        readonly armOthers: Effect.Effect<
+          "armed" | { readonly navigating: Target.NavigableId },
+          Locator.LocatorError | Target.TargetGone | Deadline.Timeout
+        >
+        /**
+         * Starts detached removal of the target and stray guards the round armed before releasing the input permit or
+         * switching paths, awaiting non-navigating documents while no prompt blocks the page.
          */
         readonly disarm: Effect.Effect<void>
         /** The attempt this input belongs to, which any further check of the action's shares. */
@@ -3243,30 +3358,138 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             const apply = options?.trial !== true
             const guardId = Option.isSome(verdict) ? verdict.value.request.token : `${owner.page.id}:${++guardTokens}`
             let armedDoc: Target.DocumentId | undefined
+            const armedOthers: Array<{ readonly frame: Target.NavigableId; readonly document: Target.DocumentId }> = []
             const disarmDetached = (document: Target.DocumentId) =>
               Runtime.releaseInDocument(owner.runtime, document, { op: "disarm", guard: guardId }, id).pipe(
                 Operation.detached,
                 Effect.ignore,
                 Effect.forkIn(owner.runtime.model.scope, { startImmediately: true })
               )
+            const disarmStrayDetached = (document: Target.DocumentId) =>
+              Runtime.disarmStrayPointerGuard(owner.runtime, document, guardId, id).pipe(
+                Operation.detached,
+                Effect.catch(() => Effect.succeedNone),
+                Effect.forkIn(owner.runtime.model.scope, { startImmediately: true })
+              )
             const sourceFrameOf = (routed: Runtime.Routed): Target.NavigableId =>
               routed.hops.at(-1)?.frame ?? owner.page.id
             const disarmBeforeRetry = (sourceFrame: Target.NavigableId): Effect.Effect<void> =>
               Effect.gen({ self: this }, function*() {
-                if (armedDoc === undefined) return
-                const doc = armedDoc
-                armedDoc = undefined
-                const removal = yield* disarmDetached(doc)
-                if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, sourceFrame) !== undefined) {
-                  return
-                }
-                yield* Effect.raceFirst(
-                  Fiber.join(removal).pipe(Effect.asVoid),
-                  Effect.raceFirst(
-                    Runtime.navigationPending(owner.page, sourceFrame).pipe(Effect.asVoid),
-                    Runtime.promptBlocked(owner.page).pipe(Effect.ignore)
+                const { docRemoval, otherRemovals } = yield* Effect.uninterruptible(
+                  Effect.gen(function*() {
+                    const doc = armedDoc
+                    armedDoc = undefined
+                    const others = armedOthers.splice(0)
+                    const docRemoval = doc === undefined ? undefined : yield* disarmDetached(doc)
+                    const otherRemovals = yield* Effect.forEach(
+                      others,
+                      (other) => Effect.map(disarmStrayDetached(other.document), (removal) => ({ other, removal }))
+                    )
+                    return { docRemoval, otherRemovals }
+                  })
+                )
+                const waits: Array<Effect.Effect<void>> = []
+                if (
+                  docRemoval !== undefined &&
+                  Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, sourceFrame) === undefined
+                ) {
+                  waits.push(
+                    Effect.raceFirst(
+                      Fiber.join(docRemoval).pipe(Effect.asVoid),
+                      Runtime.navigationPending(owner.page, sourceFrame).pipe(Effect.asVoid)
+                    )
                   )
+                }
+                for (const { other, removal } of otherRemovals) {
+                  if (
+                    Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, other.frame) === undefined
+                  ) {
+                    waits.push(
+                      Effect.raceFirst(
+                        Fiber.join(removal).pipe(Effect.asVoid),
+                        Runtime.navigationPending(owner.page, other.frame).pipe(Effect.asVoid)
+                      )
+                    )
+                  }
+                }
+                if (waits.length === 0) return
+                yield* Effect.raceFirst(
+                  Effect.all(waits, { concurrency: "unbounded", discard: true }),
+                  Runtime.promptBlocked(owner.page).pipe(Effect.ignore)
                 ).pipe(BrowserClock.until(record.budget.at), Effect.asVoid)
+              })
+            const armOthers = (
+              targetDoc: Target.DocumentId,
+              sourceFrame: Target.NavigableId
+            ): Effect.Effect<
+              "armed" | { readonly navigating: Target.NavigableId },
+              Locator.LocatorError | Target.TargetGone | Deadline.Timeout
+            > =>
+              Effect.gen({ self: this }, function*() {
+                const state = owner.page.state.getUnsafe()
+                if (Runtime.pendingNavigation(state, owner.page.id, sourceFrame) !== undefined) {
+                  yield* disarmBeforeRetry(sourceFrame)
+                  return { navigating: sourceFrame } as const
+                }
+                const others: Array<{ readonly frame: Target.NavigableId; readonly document: Target.DocumentId }> = []
+                const seen = new Set<Target.DocumentId>([targetDoc])
+                if (
+                  state.status._tag === "Open" &&
+                  !seen.has(state.status.document.id) &&
+                  Runtime.pendingNavigation(state, owner.page.id, owner.page.id) === undefined
+                ) {
+                  seen.add(state.status.document.id)
+                  others.push({ frame: owner.page.id, document: state.status.document.id })
+                }
+                for (const frame of state.frames) {
+                  if (
+                    Option.isSome(frame.document) &&
+                    !seen.has(frame.document.value) &&
+                    Runtime.pendingNavigation(state, owner.page.id, frame.id) === undefined
+                  ) {
+                    seen.add(frame.document.value)
+                    others.push({ frame: frame.id, document: frame.document.value })
+                  }
+                }
+                if (others.length === 0) return "armed" as const
+                const batch = Effect.forEach(
+                  others,
+                  (other) =>
+                    Effect.suspend(() => {
+                      if (
+                        Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, other.frame) !==
+                          undefined
+                      ) {
+                        return Effect.void
+                      }
+                      armedOthers.push(other)
+                      return Effect.raceFirst(
+                        Runtime.armStrayPointerGuard(owner.runtime, other.document, guardId, id),
+                        Runtime.navigationPending(owner.page, other.frame).pipe(Effect.asVoid)
+                      )
+                    }),
+                  { concurrency: "unbounded", discard: true }
+                ).pipe(Effect.as("armed" as const))
+                const outcome = yield* Effect.raceFirst(
+                  batch,
+                  Effect.raceFirst(
+                    Effect.as(Runtime.navigationPending(owner.page, sourceFrame), { navigating: sourceFrame } as const),
+                    Runtime.promptBlocked(owner.page)
+                  )
+                ).pipe(
+                  Effect.mapError((failure) =>
+                    failure._tag === "Deadline" ? timedOut(failure) : this.sendFailure(operation, failure, record)
+                  )
+                )
+                if (outcome !== "armed") {
+                  yield* disarmBeforeRetry(sourceFrame)
+                  return outcome
+                }
+                if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, sourceFrame) !== undefined) {
+                  yield* disarmBeforeRetry(sourceFrame)
+                  return { navigating: sourceFrame } as const
+                }
+                return "armed" as const
               })
             return yield* Effect.gen({ self: this }, function*() {
               const answer = yield* round(
@@ -3330,12 +3553,22 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               const done = yield* perform(again.value.response, {
                 send: send(again.value),
                 sourceFrame,
+                armOthers: armOthers(again.value.routed.document, sourceFrame),
                 disarm: disarmBeforeRetry(sourceFrame),
                 disarmSent: this.disarmSent(
-                  answer.routed.document,
+                  again.value.routed.document,
+                  sourceFrame,
                   guardId,
                   id,
                   Option.isSome(verdict) ? verdict.value.decided : undefined,
+                  () => {
+                    const doc = armedDoc
+                    const others = armedOthers.splice(0)
+                    // In the direct single-document non-verdict path, keep armedDoc set until disarm completes so an
+                    // interrupt mid-disarm still cleans up via underPermit's ensuring finalizer.
+                    if (Option.isSome(verdict) || others.length > 0) armedDoc = undefined
+                    return { doc, others }
+                  },
                   () => {
                     armedDoc = undefined
                   }
@@ -3370,10 +3603,14 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               return "again" as const
             }).pipe(
               Effect.ensuring(Effect.suspend(() => {
-                if (armedDoc === undefined) return Effect.void
                 const doc = armedDoc
                 armedDoc = undefined
-                return Effect.asVoid(disarmDetached(doc))
+                const others = armedOthers.splice(0)
+                if (doc === undefined && others.length === 0) return Effect.void
+                return Effect.gen(function*() {
+                  if (doc !== undefined) yield* disarmDetached(doc)
+                  for (const other of others) yield* disarmStrayDetached(other.document)
+                })
               }))
             )
           }).bind(this)
