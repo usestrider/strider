@@ -69,6 +69,14 @@ const routes: Record<string, Route> = {
     response.writeHead(200, { "content-type": "text/html; charset=utf-8", "referrer-policy": "no-referrer" })
     response.end(new URL(request.url ?? "/", "http://site").searchParams.get("html") ?? "")
   },
+  // Any page, as `/fixture`, under Cross-Origin-Opener-Policy: same-origin
+  "/coop": (request, response) => {
+    response.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "cross-origin-opener-policy": "same-origin"
+    })
+    response.end(new URL(request.url ?? "/", "http://site").searchParams.get("html") ?? "<title>coop</title>")
+  },
   // Any page, as `/fixture`, under a policy that forbids eval
   "/csp": (request, response) => {
     response.writeHead(200, {

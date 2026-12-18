@@ -254,6 +254,20 @@ export const slice = (
           }))
         }), timeout)
 
+      it.effect("commits a document served with Cross-Origin-Opener-Policy: same-origin", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const navigation = yield* page.goto(
+              `${served.origin}/coop?html=${encodeURIComponent("<title>coop</title><p>isolated</p>")}`
+            )
+            assert(navigation._tag === "Committed" && Option.isSome(navigation.response), String(navigation))
+            assert.strictEqual(navigation.response.value.status, 200)
+            assert.strictEqual(yield* page.title, "coop")
+          }))
+        }), timeout)
+
       it.effect("reloads past the cache when asked, for the document and what it loads, and only that once", () =>
         Effect.gen(function*() {
           const served = yield* site
