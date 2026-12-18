@@ -1,5 +1,5 @@
 ---
-"@usestrider/browser": patch
+"@usestrider/browser": minor
 ---
 
 Retiring a WebSocket-routed realm (for example during navigation or page closure) now marks the realm's state
