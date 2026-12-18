@@ -11,12 +11,13 @@ export const instrument = (source: string, id: string) => {
   const runtime = file.endsWith("/src/internal/runtime.ts")
   const operation = file.endsWith("/src/internal/operation.ts")
   const bidiInput = file.endsWith("/src/internal/bidiAdapter/input.ts")
+  const bidiEvaluation = file.endsWith("/src/internal/bidiAdapter/evaluation.ts")
   const navigated = file.endsWith("/src/internal/navigated.ts")
   const page = file.endsWith("/src/internal/page.ts")
   const fold = file.endsWith("/src/internal/fold.ts")
   if (
-    !transport && !inspector && !trace && !engine && !runtime && !operation && !bidiInput && !navigated && !page &&
-    !fold
+    !transport && !inspector && !trace && !engine && !runtime && !operation && !bidiInput && !bidiEvaluation &&
+    !navigated && !page && !fold
   ) return
   const replace = (from: string, to: string, count: number) => {
     if (source.split(from).length - 1 !== count) {
@@ -29,6 +30,12 @@ export const instrument = (source: string, id: string) => {
     runtime || bidiInput
       ? `import { watch as __pageCallWatch } from ${
         JSON.stringify(path.join(import.meta.dirname, "pageCallProbe.ts"))
+      };`
+      : ""
+  }${
+    bidiEvaluation
+      ? `import { watch as __firefoxScriptStallWatch } from ${
+        JSON.stringify(path.join(import.meta.dirname, "firefoxScriptStallProbe.ts"))
       };`
       : ""
   }${
@@ -197,6 +204,66 @@ export const instrument = (source: string, id: string) => {
         "  __stop(); const __reply = reply as any; const __items = __reply.type === \"success\" && __reply.result.type === \"array\" ? __reply.result.value : undefined;" +
         " const context = __items?.[0]?.type === \"window\" ? __items[0].value.context : undefined;" +
         " __trace(\"content-window-reply\", { ...__call, hostEpochMs: Date.now(), page: { clock: \"page-epoch-ms\", start: __items?.[1]?.value ?? null, end: __items?.[2]?.value ?? null }, window: context ?? null })"
+      ].join("\n"),
+      1
+    )
+  }
+  if (bidiEvaluation) {
+    replace(
+      [
+        "  const result = yield* Kit.protocol(state.send(Script.evaluate({",
+        "    expression: \"0\",",
+        "    target: { context: document.navigable.bidi, sandbox: WorldNames.wire(state.worlds, world.name) },",
+        "    awaitPromise: false",
+        "  })))"
+      ].join("\n"),
+      [
+        "  const result = yield* Effect.suspend(() => { const __sandbox = WorldNames.wire(state.worlds, world.name); const __stop = __firefoxScriptStallWatch({ method: \"script.evaluate\", document: id, context: document.navigable.bidi, sandbox: __sandbox, awaitPromise: false, expression: \"0\" }, () => __failureConnection(\"firefox-script-stall\")); return Kit.protocol(state.send(Script.evaluate({",
+        "    expression: \"0\",",
+        "    target: { context: document.navigable.bidi, sandbox: __sandbox },",
+        "    awaitPromise: false",
+        "  }))).pipe(Effect.onExit(() => Effect.sync(__stop))) })"
+      ].join("\n"),
+      1
+    )
+    replace(
+      [
+        "      sendInRealm(",
+        "        state,",
+        "        realm,",
+        "        Script.callFunction({",
+        "          functionDeclaration,",
+        "          awaitPromise: call.awaitPromise,",
+        "          target: { realm: realm.bidi },",
+        "          arguments: [...args],",
+        "          ...(receiver === undefined ? {} : { this: receiver }),",
+        "          resultOwnership: owned ? \"root\" : \"none\",",
+        "          serializationOptions: { maxObjectDepth: depth, maxDomDepth: 0 },",
+        "          userActivation: call.userActivation",
+        "        })",
+        "      ).pipe(",
+        "        Effect.map((reply) => ({ _tag: \"Reply\" as const, reply })),",
+        "        Effect.catch((error) => Effect.succeed({ _tag: \"ProtocolError\" as const, error }))",
+        "      ),"
+      ].join("\n"),
+      [
+        "      Effect.suspend(() => { const __stop = __firefoxScriptStallWatch({ method: \"script.callFunction\", realm: realm.bidi, context: realm.navigable?.bidi, sandbox: realm.world._tag === \"Isolated\" ? realm.world.name : undefined, awaitPromise: call.awaitPromise, functionDeclaration }, () => __failureConnection(\"firefox-script-stall\")); return sendInRealm(",
+        "        state,",
+        "        realm,",
+        "        Script.callFunction({",
+        "          functionDeclaration,",
+        "          awaitPromise: call.awaitPromise,",
+        "          target: { realm: realm.bidi },",
+        "          arguments: [...args],",
+        "          ...(receiver === undefined ? {} : { this: receiver }),",
+        "          resultOwnership: owned ? \"root\" : \"none\",",
+        "          serializationOptions: { maxObjectDepth: depth, maxDomDepth: 0 },",
+        "          userActivation: call.userActivation",
+        "        })",
+        "      ).pipe(",
+        "        Effect.onExit(() => Effect.sync(__stop)), Effect.map((reply) => ({ _tag: \"Reply\" as const, reply })),",
+        "        Effect.catch((error) => Effect.succeed({ _tag: \"ProtocolError\" as const, error }))",
+        "      ) }),"
       ].join("\n"),
       1
     )

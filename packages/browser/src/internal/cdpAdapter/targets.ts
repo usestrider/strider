@@ -11,9 +11,14 @@
  *   renderer replies before resume deadlocks a popup in a new browsing context group. For a paused out-of-process
  *   iframe it collects the setup and frame-tree snapshot while still paused, then resumes in `Synced.after` once
  *   the snapshot and held events have folded and the session is unheld, so post-resume events fold in wire order.
- *   Resume also runs on failure. The gate never waits on another target: a paused popup blocks its opener. A
- *   page's dialogs fold while its gate waits, since a dialog holds back the renderer's replies until it closes.
+ *   Worker gates take no snapshot: connect-time service and shared workers run their gate inside `control.sync` so
+ *   `connect` can wait for their initial realm (`state.connectWorkers`), while dedicated workers and post-connect
+ *   service and shared workers unhold immediately and run their gate in `Synced.after` so post-resume events fold
+ *   in wire order. Resume also runs on failure. The gate never waits on another target: a paused popup blocks its
+ *   opener. A page's dialogs fold while its gate waits, since a dialog holds back the renderer's replies until it
+ *   closes.
  */
+import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
@@ -53,7 +58,7 @@ import {
   credentialsScope,
   type DispatchContext,
   dispatchContext,
-  dropPending,
+  dropPendingWhere,
   dropUnroutedAuthPauses,
   endObligations,
   type Event,
@@ -221,17 +226,54 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       target.event.target = target
       // Made before the worker's main script can pause, which Chromium reports after the attach
       if (kind === "shared_worker") target.interceptsWritten = Deferred.makeUnsafe<void>()
+      // Chromium reports a dedicated worker's context as soon as its script's headers arrive, before the script has
+      // loaded. An evaluation sent in between can fail a check on the worker's thread and crash the renderer, or go
+      // unanswered, so evaluations in the worker wait until `Inspector.workerScriptLoaded` (recorded on
+      // Chromium 155). Allocated here before the session unholds so an early detach (`endTarget`) releases it and
+      // `workerGate` starting later in `Synced.after` can never re-arm it. For a worker that gets init scripts, that
+      // event can't be relied on (it may come only after resume, or not at all), so the hold also ends when the init
+      // scripts have run and the worker resumed, whichever comes first. The worker's end ends the hold too, and the
+      // evaluation then fails with the realm's end. There is no version check: Strider is tested on one Chromium,
+      // which sends the event, and a version that doesn't would hold evaluations until their deadline rather than
+      // crash. A worker attached already running has loaded its script and gets none.
+      if (kind === "worker" && params.waitingForDebugger) target.scriptLoaded = Deferred.makeUnsafe<void>()
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
-      // A worker is listed once its sync is done, so the connect waits for those of the workers it finds
-      if (state.attachedAtConnect && kind !== "worker") state.connectWorkers.push(session)
       const context = target.page?.context ?? (info.browserContextId === undefined
         ? undefined
         : state.contextsByCdp.get(info.browserContextId))
-      if (context !== undefined) {
-        state.workerContexts.set(target, context)
-        state.control.sync(session, context.workerGate(state, target, params.waitingForDebugger))
-      } else state.control.sync(session, workerGate(state, target, params.waitingForDebugger))
+      if (context !== undefined) state.workerContexts.set(target, context)
+      const gateEffect = context !== undefined
+        ? context.workerGate(state, target, params.waitingForDebugger)
+        : workerGate(state, target, params.waitingForDebugger)
+      if (state.attachedAtConnect && kind !== "worker") {
+        // A connect-time service or shared worker is listed once its sync is done, so `connect` waits for it
+        state.connectWorkers.push(session)
+        state.control.sync(session, gateEffect)
+      } else {
+        // Worker gates take no snapshot (`through: 0, apply: Effect.void`), so dedicated workers and post-connect
+        // service/shared workers unhold their session immediately and run the gate in `Synced.after`. Holding the
+        // session until every concurrent gate reply returns parks post-resume worker events in `ingest.held` while
+        // replies on other sessions advance past them.
+        const runGate = gateEffect.pipe(
+          Effect.flatMap((synced) => synced.after ?? Effect.void),
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.void
+              : Effect.sync(() => state.control.end(session, "modelUnavailable"))
+          )
+        )
+        state.control.sync(
+          session,
+          Effect.succeed(
+            {
+              through: 0,
+              apply: Effect.void,
+              after: runGate
+            } satisfies ProtocolClient.Synced
+          )
+        )
+      }
       return
     }
     case "other": {
@@ -251,7 +293,7 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
   }
 }
 
-/** Ends a dedicated worker's hold on evaluations in its realm (`workerGate`). */
+/** Ends a dedicated worker's hold on evaluations in its realm (allocated in `attached`). */
 const release = (target: TargetEntry): void => {
   if (target.scriptLoaded === undefined) return
   Deferred.doneUnsafe(target.scriptLoaded, Effect.void)
@@ -316,9 +358,7 @@ const dropTargetState = (
     frame.owner = frame.parent.owner
     handOver(state, frame)
   }
-  for (const [key, pending] of state.pendingAttribution) {
-    if (pending.target === target) dropPending(state, key, true)
-  }
+  dropPendingWhere(state, (pending) => pending.target === target, true)
   for (const [key, undecided] of state.undecidedPauses) {
     if (undecided.target === target) state.undecidedPauses.delete(key)
   }
@@ -911,23 +951,16 @@ const gate = Effect.fnUntraced(
 // A service worker waiting for the debugger hasn't started, and answers `Runtime.enable` only once it has
 // (recorded): the domains are enabled and the worker resumed in one go, in that order, before any reply. A service
 // worker started again on its session is re-armed and resumed by `Inspector.targetReloadedAfterCrash` (`register`),
-// without this gate, whose other setup the session keeps.
+// without this gate, whose other setup the session keeps. Connect-time service and shared workers run this gate inside
+// `control.sync` so `connect` can wait on `settled`; dedicated workers and post-connect service/shared workers run it
+// in `Synced.after` once the session is already unheld.
 const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry, waiting: boolean) {
   const on = Protocol.on(target.session)
   // A dedicated worker that gets init scripts pauses before its first script, where its global is whole: one
-  // waiting for the debugger has no timers yet (QUIRKS.md, Q187)
+  // waiting for the debugger has no timers yet (QUIRKS.md, Q187). `attached` already allocated `target.scriptLoaded`
+  // for paused dedicated workers; for scripted ones, `Debugger.paused` also releases it once the bundle runs.
   const scripted = target.kind === "worker" && target.page !== undefined && waiting &&
     Option.isSome(state.registry.workerBundle(placement(target.page)))
-  // Chromium reports a dedicated worker's context as soon as its script's headers arrive, before the script has
-  // loaded. An evaluation sent in between can fail a check on the worker's thread and crash the renderer, or go
-  // unanswered, so evaluations in the worker wait until `Inspector.workerScriptLoaded` (recorded on
-  // Chromium 155). For a worker that gets init scripts, that event can't be relied on: it may come only after the
-  // resume, or not at all. Such a worker pauses at the breakpoint below once its script is fetched and parsed, so
-  // the hold also ends when the init scripts have run and the worker resumed, whichever comes first. The
-  // worker's end ends the hold too, and the evaluation then fails with the realm's end. There is no version check:
-  // Strider is tested on one Chromium, which sends the event, and a version that doesn't would hold evaluations
-  // until their deadline rather than crash. A worker attached already running has loaded its script and gets none.
-  if (target.kind === "worker" && waiting) target.scriptLoaded = Deferred.makeUnsafe<void>()
   if (scripted) {
     yield* Effect.all([
       Debugger.enable({}).pipe(on),
@@ -957,11 +990,12 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     concurrency: "unbounded",
     discard: true
   }).pipe(Effect.ensuring(written), Effect.ignore)
-  // A worker already running when attached has run its script: the watch goes in from `Synced.after`, once the sync
-  // finishes and the session is unheld, so `FoldControl.settled` never waits on an evaluation (which deadlocks with
-  // held `Debugger.paused` on an idle worker and blocks on a busy one). The evaluation pauses at the breakpoint,
-  // where the watch goes in, unless the worker's script paused first. One whose global has no version yet hasn't
-  // started its script, and keeps the breakpoint until it does.
+  // A worker already running when attached has run its script: the watch goes in from `Synced.after` (for a
+  // connect-time worker, once `control.sync` finishes and unholds the session so `FoldControl.settled` never waits on
+  // an evaluation; for a post-connect worker, chained directly after this gate finishes on the already-unheld session),
+  // avoiding deadlocks with held `Debugger.paused` on an idle worker and blocking on a busy one. The evaluation pauses
+  // at the breakpoint, where the watch goes in, unless the worker's script paused first. One whose global has no
+  // version yet hasn't started its script, and keeps the breakpoint until it does.
   return {
     through: 0,
     apply: Effect.void,

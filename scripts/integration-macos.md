@@ -119,7 +119,7 @@ only the bounded copies are uploaded. Delayed reports and abrupt runner terminat
 
 The macOS artifact (`integration-macos-log`, followed by the job's name when there is a job per browser) retains the
 log, bounded failure traces, Firefox's crash reports for a failed test in
-the Firefox adapter files (`Firefox.adapter.test.ts`, `FirefoxSpecific.test.ts`, `FirefoxCrashReportsWritten.test.ts`)
+the opted-in Firefox suites (`Firefox.adapter.test.ts`, `FirefoxSpecific.test.ts`, `FirefoxCrashReportsWritten.test.ts`, `Firefox.slice.test.ts`)
 (`.data/integration-failures/*-firefox-crash/`: `.extra` annotations and minidumps up to 8 MiB each, as
 `packages/browser/test/integration/failureTrace.ts` says), `.data/macos-crash-reports/`, and investigation
 metadata when requested, for 14 days on success, failure or cancellation. Capture status includes pinned browser
@@ -169,6 +169,31 @@ whatever the interval. Each is written to `.data/macos-crash-reports/page-call-p
 256 files per run, and as a `page-call-probe` entry in the case's failure trace, with each command's first 2 KiB.
 It runs no `sample` and stops no process.
 The page-side timing that goes with it is recorded on every backend and platform (`failureTrace.ts`).
+
+A Firefox script-stall probe (`test/integration/firefoxScriptStallProbe.ts`) watches WebDriver BiDi `script.evaluate`
+and `script.callFunction` calls (`bidiAdapter/evaluation.ts` via `tracePlugin.ts`) while `STRIDER_MACOS_CRASH_DATABASE`
+is set. Fast calls that exit before 10 s disarm without allocating a trace connection. If a call stays unanswered for
+10 s (`thresholdMs`), at most once every 60 s (`intervalMs`) in each test process and one at a time (`busy`), it
+captures in parallel without blocking the call: `ps -axo pid,ppid,stat,%cpu,time,rss,etime,wchan,command`, `uptime`,
+and `vm_stat` (5 s timeout each, 4 MiB child `maxBuffer`, and at most 128 KiB UTF-8 bytes of retained output each,
+sliced on UTF-8 codepoint boundaries; failed commands record a short bounded failure summary capped at 512 UTF-8 bytes
+with exit code/signal metadata rather than duplicating stderr). Target selection inspects the `ps` output captured
+within the 4 MiB `maxBuffer` before applying the 128 KiB retained-output cap (rows beyond 128 KiB are inspected up to
+that 4 MiB buffer; a listing exceeding 4 MiB can still be partial): it selects live Firefox parent process(es) strictly
+descended from the worker and their live `plugin-container` `tab` children sorted by RSS descending (tie-broken by PID
+descending, excluding `socket`, `rdd`, `crashhelper`, zombies and `<defunct>`), and runs `/usr/bin/sample <pid> 1`
+(10 s timeout each) in parallel across up to 8 processes (parents first, then top-RSS tabs). The probe's own commands
+are excluded from process tracing. Each capture writes `.data/macos-crash-reports/firefox-script-stall-<node pid>-<n>.json`
+(at most 8 files per run, strictly within 1 MiB UTF-8 bytes each, shrinking samples and then command outputs evenly on
+UTF-8 codepoint boundaries and refusing to write via `artifactError` if the serialized file still exceeds 1 MiB) and
+emits `firefox-script-stall-start` and compact `firefox-script-stall` entries in the failure trace (call identifiers
+capped at 256 UTF-8 bytes each, `expression`/`functionDeclaration` previews at 120 characters, command heads at 2 KiB
+UTF-8 bytes, sample heads at 4 KiB UTF-8 bytes, command error summaries at 512 UTF-8 bytes, with `retainedInTrace`
+reporting UTF-8 bytes; retained on passes when `STRIDER_TRACE_RETAIN_PASSES=1`). `adapter/FirefoxScriptStallProbe.test.ts`
+(selected by `STRIDER_INTEGRATION_JOB=firefox`) verifies real parent and `tab` `"Call graph"` capture on a slow
+`page.evaluate`, zero captures or starts on a fast one, and removes its synthetic artifact on cleanup.
+`slice/Firefox.slice.test.ts` also opts into `FirefoxCrashReports` and sets `prefs: { "remote.log.level": "Warn" }` on
+its suite browser layer so Firefox's 10 s `MessageHandlerFrameParent` stall ping warnings appear in stderr traces.
 
 The worker test and deliberate-crash test, plus both files' shared contexts, retain their ordinary bounded
 protocol/process histories on passing runs too. These four scopes are independent of the optional 16 MiB

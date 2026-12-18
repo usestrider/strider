@@ -97,9 +97,15 @@ export interface Options {
    *
    * **Details**
    *
-   * With `"minimal"`, entries leave out headers, cookies, `postData`, timings, pages, the server's address and TLS
-   * details, and sizes: request and response `bodySize` are -1, and `_transferSize` and `content.compression` are
-   * left out.
+   * With `"full"` (the default), the recording writes one page per top-level document load, records `pageTimings`
+   * (`onContentLoad` and `onLoad`), and performs one best-effort `<title>` read per top-level load once the document
+   * finishes loading (falling back to the document's URL redacted unless `include` names `"credentials"`). On a cold
+   * document, that read may first pay one-time setup work: creating the isolated world or sandbox on Chromium and
+   * Firefox, or installing the query engine in the page's world on stock WebKit (reinstalling it if missing).
+   *
+   * With `"minimal"`, entries leave out headers, cookies, `postData`, timings, `pageref`, the server's address and
+   * TLS details, and sizes: request and response `bodySize` are -1, and `_transferSize` and `content.compression`
+   * are left out. `pages` is empty, and no title reads are made.
    *
    * @default "full"
    */
@@ -124,6 +130,13 @@ export interface Options {
   readonly webSocketFrames?: boolean | WebSocketObservation.Options | undefined
   /**
    * Whether stopping and exporting wait for requests still in flight, or mark them incomplete.
+   *
+   * **Details**
+   *
+   * `exportHar` awaits pending `<title>` reads (and the bodies of already-ended requests) present at the export
+   * cutoff under its budget in both modes. Stopping (`remove` or scope close) may interrupt in-flight title reads
+   * under `"markIncomplete"` (leaving affected pages to fall back to their URL, redacted unless `include` names
+   * `"credentials"`), and drains pending title reads under `"wait"`.
    *
    * @default "markIncomplete"
    */
@@ -209,12 +222,26 @@ export interface Recording extends Declaration.Registration {
  *
  * - From now on, each redirect hop of each request the target makes is an entry, with its response and, unless
  *   `content` is `"omit"`, the response body, read as the hop finishes.
- * - Its `pages` have one page for each page of the target that loads a document while it records, even one the
- *   browser sends no request for, such as a `data:` URL, and whatever `url` filters out. A frame's request names its
- *   frame as its page, and a request whose frame is unknown names its page where the browser ties it to one (such as
- *   a Chromium or WebKit WebSocket handshake). An entry's `startedDateTime`, and a page's when it starts with a
- *   request, comes from `NetworkRequest`'s `wallTime`; a page starting with a load uses wall time anchored as the
- *   recording starts. With `detail: "minimal"`, `pages` is empty.
+ * - With `detail: "full"` (the default), `pages` has one page per top-level document committed while it records,
+ *   keyed by the document's id, even for a document the browser sends no request for, such as a `data:` URL, and
+ *   whatever `url` filters out. Once a top-level document reaches `complete`, the recording performs one best-effort
+ *   `<title>` read per top-level load (apart from any operation; in the utility world on Chromium and Firefox, or
+ *   through the query engine in the page's world on stock WebKit). On a cold document, that read may first pay
+ *   one-time setup work: creating the isolated world or sandbox on Chromium and Firefox, or installing the query
+ *   engine in the page's world on stock WebKit (reinstalling it if missing). An empty `<title>` stays `""`; if the
+ *   read fails or the page has already navigated away, `title` falls back to the document's URL, with credentials
+ *   redacted unless `include` names `"credentials"`. `pageTimings` records `onContentLoad` and `onLoad` relative to
+ *   the page's start when each lifecycle event is reached. `exportHar` awaits pending title reads present at its
+ *   cutoff under its budget in both `inFlightAtStop` modes, while stopping (`remove` or scope close) may interrupt
+ *   in-flight title reads under `"markIncomplete"` and drains them under `"wait"`.
+ * - Each full-detail entry's `pageref` names its top-level document: an iframe's or dedicated worker's requests share
+ *   their top-level document's `pageref` while keeping their own frame in `_frameref`; a request whose frame is
+ *   unknown (such as a Chromium or WebKit WebSocket handshake) names its page's document with no `_frameref`, and a
+ *   shared or service worker's request has neither. Requests from a document already open before the recording
+ *   started get a fallback page titled with that document's redacted URL. An entry's `startedDateTime`, and a page's
+ *   when it starts with a request, comes from `NetworkRequest`'s `wallTime`; a page starting with a load uses wall
+ *   time anchored as the recording starts.
+ * - With `detail: "minimal"`, `pages` is empty, entries omit `pageref`, and no title reads are made.
  * - Timings come from Strider's clock, so they mean the same on every backend: `send` is 0, `wait` runs from the
  *   request to its response, `receive` from the response to the end, and `blocked`, `dns`, `connect`, and `ssl`
  *   are -1.
@@ -391,6 +418,7 @@ export const record = (
     const { recorder, stop } = yield* HarImpl.start(runtime, found.behind.entry, {
       content: options.content,
       requestBodies: true,
+      readTitles: (options.detail ?? "full") === "full",
       matches,
       webSocketFrames: webSocketFrames === true
         ? "browser"
@@ -411,7 +439,9 @@ export const record = (
       }),
       exportHar: (path, exportOptions) =>
         Effect.gen(function*() {
-          yield* (options.inFlightAtStop ?? "markIncomplete") === "wait" ? recorder.settle : recorder.flush
+          const snapshot = yield* (options.inFlightAtStop ?? "markIncomplete") === "wait"
+            ? recorder.settle
+            : recorder.flush
           const resolved = yield* Recordings.resolve(runtime, path)
           // Bodies in resourcesDir are named relative to the HAR's directory, which must hold them
           const resources = options.resourcesDir === undefined
@@ -433,8 +463,8 @@ export const record = (
             }
           }
           const { log, files } = HarImpl.logOf(
-            recorder.entries,
-            recorder.loads,
+            snapshot.entries,
+            snapshot.loads,
             recorder.clock,
             {
               detail: options.detail ?? "full",

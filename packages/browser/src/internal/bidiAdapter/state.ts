@@ -7,7 +7,7 @@
  * BiDi gives none), requests by BiDi's request id. Every event arrives on the connection's one session.
  */
 import * as Deferred from "effect/Deferred"
-import type * as Effect from "effect/Effect"
+import * as Effect from "effect/Effect"
 import type * as FileSystem from "effect/FileSystem"
 import type * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
@@ -834,3 +834,42 @@ export const releaseProxy = (state: State): void => {
     context.proxyAttempts?.clear()
   }
 }
+
+/**
+ * Whether `error` is Firefox 158's `#getWindowRealmInfos` crash on a `null` per-context broadcast result
+ * (`RootTransport._broadcastCommand` mapping any unrelated dying or privileged browsing context to `null`).
+ * `#getContextFromTarget` fails strictly before `_forwardToWindowGlobal`, so the target script never ran.
+ */
+export const isNullRealmLookup = (error: Protocol.ProtocolError): boolean =>
+  error.reason._tag === "Rejected" &&
+  error.reason.reason === "Unrecognized" &&
+  error.reason.code === "unknown error" &&
+  error.reason.description === `TypeError: can't access property "context", realm is null`
+
+/**
+ * Sends a `{ realm }`-addressed BiDi script command, retrying Firefox 158's transient `#getWindowRealmInfos`
+ * `realm is null` rejection paced by Firefox's round trips (at most 8 retries) while the target realm is still
+ * alive and `keepRetrying` (if given) still holds. Because `#getContextFromTarget` fails before forwarding to the
+ * window, retrying cannot duplicate script side effects, and the tight cap fails promptly on permanent triggers
+ * such as a privileged startup tab.
+ */
+export const sendInRealm = <M extends string, P, A>(
+  state: State,
+  realm: RealmEntry | Script.Realm,
+  command: Protocol.Command<M, P, A>,
+  keepRetrying?: () => boolean
+): Effect.Effect<A, Protocol.ProtocolError> =>
+  state.send(command).pipe(
+    Effect.retry({
+      while: (error) => {
+        if (!isNullRealmLookup(error)) return false
+        if (keepRetrying !== undefined && !keepRetrying()) return false
+        if (typeof realm === "string") {
+          const entry = state.realms.get(realm)
+          return entry !== undefined && !entry.ended
+        }
+        return !realm.ended
+      },
+      times: 8
+    })
+  )

@@ -2539,8 +2539,15 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             )
             const page = yield* SharedContext.newPage
             yield* page.goto(url)
+            // Chromium reports a dedicated worker's script response on its own CDP session, independent of the page
+            // session that answers `Expect.toHaveTitle`, so await the landed response before reading history.
+            const landed = yield* NetworkResponse.next(page, {
+              url: `${origin}/redirect-worker-repeat.js`,
+              status: 200
+            }).pipe(Deadline.within("5 seconds"))
             yield* page.getByText("Work").click()
             yield* page.pipe(Expect.toHaveTitle("ready"))
+            yield* landed
             const responses = yield* NetworkResponse.history(page, { url: `${origin}/redirect-worker-repeat.js` })
             assert.deepStrictEqual(responses.entries.map((response) => response.status), [302, 200])
           })),
@@ -2559,8 +2566,15 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             )
             const page = yield* SharedContext.newPage
             yield* page.goto(url)
+            // Chromium reports a dedicated worker's script response on its own CDP session, independent of the page
+            // session that answers `Expect.toHaveTitle`, so await the response before reading history.
+            const answered = yield* NetworkResponse.next(page, {
+              url: `${origin}/worker-choices.js`,
+              status: 300
+            }).pipe(Deadline.within("5 seconds"))
             yield* page.getByText("Work").click()
             yield* page.pipe(Expect.toHaveTitle("blocked"))
+            yield* answered
             const responses = yield* NetworkResponse.history(page, { url: `${origin}/worker-choices.js` })
             assert.deepStrictEqual(responses.entries.map((response) => response.status), [300])
             const requests = yield* NetworkRequest.history(page, { url: `${origin}/worker-choices.js` })

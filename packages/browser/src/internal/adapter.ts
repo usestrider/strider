@@ -366,10 +366,15 @@ export type Fact =
      * context's, as stock WebKit's download of a service worker's script: its events reach the context alone.
      */
     readonly context?: UserContext.Id | undefined
+    /**
+     * A provisional hop previously announced by `HopIssued` that this hop adopts, as when CDP pauses a redirect
+     * hop before `Network.requestWillBeSent` assigns the real hop id in the redirect chain.
+     */
+    readonly adopted?: NetworkRequest.HopId | undefined
   }
   /**
-   * A hop named before its request event, as when a Fetch pause comes before it: the hop's `RequestSent` follows,
-   * or its `HopWithdrawn` if the request event never comes.
+   * A hop named before its request event, as when a Fetch pause comes before it: the hop's `RequestSent` (or one
+   * that adopts it) follows, or its `HopWithdrawn` if the request event never comes.
    */
   | { readonly _tag: "HopIssued"; readonly hop: NetworkRequest.HopId }
   /** A hop `HopIssued` named whose request event won't come: `targetClosed` when its page or target ended. */

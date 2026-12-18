@@ -4,7 +4,7 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Geometry from "../geometry.ts"
 import * as Evaluation from "./evaluation.ts"
-import { realmOf, type State } from "./state.ts"
+import { realmOf, sendInRealm, type State } from "./state.ts"
 
 /** Native node serialization exposes closed shadow roots without changing page preferences or keeping handles. */
 export const read = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding, kind: Geometry.Kind) {
@@ -13,19 +13,23 @@ export const read = Effect.fnUntraced(function*(state: State, node: Adapter.Node
   const roots = new Set<Script.SharedId>()
   const functionDeclaration = Geometry.source()
   while (true) {
-    const reply = yield* state.send(Script.callFunction({
-      functionDeclaration,
-      target: { realm: realm.bidi },
-      awaitPromise: false,
-      resultOwnership: "none",
-      arguments: [
-        { sharedId: node.binding as Script.SharedId },
-        { type: "string", value: kind },
-        ...Array.from(roots, (sharedId) => ({ sharedId }))
-      ],
-      serializationOptions: { maxObjectDepth: 4, maxDomDepth: 0 },
-      userActivation: false
-    })).pipe(
+    const reply = yield* sendInRealm(
+      state,
+      realm,
+      Script.callFunction({
+        functionDeclaration,
+        target: { realm: realm.bidi },
+        awaitPromise: false,
+        resultOwnership: "none",
+        arguments: [
+          { sharedId: node.binding as Script.SharedId },
+          { type: "string", value: kind },
+          ...Array.from(roots, (sharedId) => ({ sharedId }))
+        ],
+        serializationOptions: { maxObjectDepth: 4, maxDomDepth: 0 },
+        userActivation: false
+      })
+    ).pipe(
       Effect.mapError(Kit.realmFailure(realm)),
       Effect.raceFirst(
         state.buffer.waitFor(() => realm.ended ? true : undefined).pipe(

@@ -21,6 +21,7 @@ it.effect("matches script connections to HTTP-filtered handshakes from their own
       const { recorder } = yield* Har.start(found.behind.runtime, target, {
         content: "omit",
         requestBodies: false,
+        readTitles: false,
         matches: (url) => url === "http://example.com/socket",
         webSocketFrames: "script",
         inFlightAtStop: "markIncomplete"
@@ -28,6 +29,7 @@ it.effect("matches script connections to HTTP-filtered handshakes from their own
       const { recorder: wsFiltered } = yield* Har.start(found.behind.runtime, target, {
         content: "omit",
         requestBodies: false,
+        readTitles: false,
         matches: (url) => url === "ws://example.com/ws-only",
         webSocketFrames: "script",
         inFlightAtStop: "markIncomplete"
@@ -156,6 +158,7 @@ it.effect("keeps same-URL iframe handshakes with no messages under script observ
         {
           content: "omit",
           requestBodies: false,
+          readTitles: false,
           matches: () => true,
           webSocketFrames: "script",
           inFlightAtStop: "markIncomplete"
@@ -243,6 +246,7 @@ it.effect("detaches script messages when a second same-URL handshake or connecti
         {
           content: "omit",
           requestBodies: false,
+          readTitles: false,
           matches: () => true,
           webSocketFrames: "script",
           inFlightAtStop: "markIncomplete"
@@ -368,6 +372,7 @@ it.effect("matches same-URL iframe handshakes when the handshake names its frame
         {
           content: "omit",
           requestBodies: false,
+          readTitles: false,
           matches: () => true,
           webSocketFrames: "script",
           inFlightAtStop: "markIncomplete"
@@ -380,6 +385,7 @@ it.effect("matches same-URL iframe handshakes when the handshake names its frame
         {
           content: "omit",
           requestBodies: false,
+          readTitles: false,
           matches: () => true,
           webSocketFrames: "browser",
           inFlightAtStop: "markIncomplete"
@@ -508,6 +514,7 @@ it.effect("attaches a large pending WebSocket frame backlog without overflowing 
         {
           content: "omit",
           requestBodies: false,
+          readTitles: false,
           matches: () => true,
           webSocketFrames: "browser",
           inFlightAtStop: "markIncomplete"
@@ -580,6 +587,7 @@ it.effect("keeps a large frame backlog when its handshake is reported later", ()
       const { recorder } = yield* Har.start(found.behind.runtime, target, {
         content: "omit",
         requestBodies: false,
+        readTitles: false,
         matches: () => true,
         webSocketFrames: "script",
         inFlightAtStop: "markIncomplete"
@@ -643,6 +651,7 @@ for (const boundary of ["stops", "exports"] as const) {
           const { recorder, stop } = yield* Har.start(found.behind.runtime, target, {
             content: "omit",
             requestBodies: false,
+            readTitles: false,
             matches: () => true,
             webSocketFrames: "script",
             inFlightAtStop: "markIncomplete"
