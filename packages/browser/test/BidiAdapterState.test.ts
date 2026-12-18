@@ -929,6 +929,39 @@ describe("BidiAdapter state", () => {
         assert.isFalse(state.realms.has("initial"))
       }))
 
+    it.effect("replays a console message from a realm already absent from the adoption lookup", () =>
+      Effect.gen(function*() {
+        const { event, facts, realms, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* event("script.realmCreated", windowRealm("initial"), 2)
+        yield* tree(["C1"], 3)
+        yield* event("browsingContext.contextCreated", info("P2"), 4)
+        yield* tree(["C1", "P1"], 5)
+        yield* tree(["P1"], 6)
+        yield* event("log.entryAdded", {
+          type: "console",
+          method: "log",
+          level: "info",
+          text: "before navigation",
+          args: [],
+          timestamp: 0,
+          source: { context: "P1", realm: "initial" }
+        }, 7)
+        const navigation = { context: "P1", navigation: "N1", timestamp: 0, url: "https://example.com/" }
+        yield* event("browsingContext.navigationStarted", navigation, 8)
+        yield* event("script.realmDestroyed", { realm: "initial" }, 9)
+        yield* event("browsingContext.navigationCommitted", navigation, 10)
+        const current = { ...windowRealm("current"), origin: "https://example.com" }
+        yield* event("script.realmCreated", current, 11)
+        yield* realms({ P1: [current] }, 12)
+        assert.isTrue(state.realms.has("current"))
+        assert.isFalse(state.realms.has("initial"))
+        assert.deepStrictEqual(
+          facts.flatMap((fact) => fact._tag === "ConsoleMessage" ? [fact.message.text] : []),
+          ["before navigation"]
+        )
+      }))
+
     it.effect("does not hold or settle a late contextCreated for an adapter blank tab", () =>
       Effect.gen(function*() {
         const { event, requests, state } = yield* preloads()
