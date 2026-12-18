@@ -42,6 +42,76 @@ import captured from "./fixtures/redirect-extra-info.ts"
 import { makeBrowser, type Sent } from "./utils/FakeBrowser.ts"
 import { onTestClock, withProtocolScheduler } from "./utils/ProtocolScheduler.ts"
 
+describe("CDP page resynchronization", () => {
+  it.effect("installs a fresh frame tree when an already-ready page loses event integrity", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const facts: Array<Adapter.Fact> = []
+        let loader = "initial"
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Page.getFrameTree"
+              ? {
+                frameTree: {
+                  frame: {
+                    id: "T1",
+                    loaderId: loader,
+                    url: `https://example.test/${loader}`,
+                    securityOrigin: "https://example.test",
+                    mimeType: "text/html"
+                  }
+                }
+              }
+              : {}
+            yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+          }
+        }).pipe(Effect.forkScoped)
+        yield* CdpAdapter.connect(browser.transport, {
+          ownership: "attached",
+          sink: (fact) =>
+            Effect.sync(() => {
+              facts.push(fact)
+            })
+        })
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: {
+              targetId: "T1",
+              type: "page",
+              title: "",
+              url: "https://example.test/initial",
+              attached: true
+            },
+            waitingForDebugger: false
+          }
+        })
+        yield* drain
+        assert.isTrue(facts.some((fact) => fact._tag === "PageReady"))
+        loader = "replacement"
+        // An undecodable frame event invalidates the fold; the fresh tree is the only evidence of the new document.
+        yield* browser.receive({ sessionId: "S1", method: "Page.frameNavigated", params: { frame: {} } })
+        yield* drain
+        const commits = facts.filter((fact) => fact._tag === "DocumentCommitted")
+        assert.lengthOf(commits, 2)
+        assert.strictEqual(commits[1]!.url, "https://example.test/replacement")
+      }).pipe(Effect.scoped)
+    ))
+})
+
 describe("CDP undecided pause recovery", () => {
   it.effect("publishes the worker route after integrity loss without another browser event", () =>
     withProtocolScheduler((drain) =>
