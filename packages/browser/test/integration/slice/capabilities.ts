@@ -58,6 +58,38 @@ export const beforeUnloadMessage: Readonly<Record<string, string>> = {
 }
 
 /**
+ * The name and message each backend reports for an uncaught Error whose name is `""` and whose message is
+ * `unnamed`: stock WebKit renders it as the bare message, which reads the same as a thrown string, so it reads as an
+ * Error whose message is that text.
+ */
+export const emptyErrorNameReads: Readonly<Record<"Chromium" | "Firefox" | "WebKit", readonly [string, string]>> = {
+  Chromium: ["", "unnamed"],
+  Firefox: ["", "unnamed"],
+  WebKit: ["Error", "unnamed"]
+}
+
+/**
+ * The name and message each backend reports for an uncaught `new TypeError()` whose message is `""`: stock WebKit
+ * renders an error with an empty message as its bare name, indistinguishable on the wire from a thrown string
+ * `"TypeError"`, so it reads as an `Error` whose message is `"TypeError"`.
+ */
+export const emptyErrorMessageReads: Readonly<Record<"Chromium" | "Firefox" | "WebKit", readonly [string, string]>> = {
+  Chromium: ["TypeError", ""],
+  Firefox: ["TypeError", ""],
+  WebKit: ["Error", "TypeError"]
+}
+
+/**
+ * The name each backend reports for an uncaught `ValidationError`, a subclass of `Error` that sets no `name` of its
+ * own: Chromium sends only its class's name for it, without reading the page.
+ */
+export const inheritedErrorNameReads: Readonly<Record<"Chromium" | "Firefox" | "WebKit", string>> = {
+  Chromium: "ValidationError",
+  Firefox: "Error",
+  WebKit: "Error"
+}
+
+/**
  * The stack of an Error made in a thenable an evaluation on a blank page returned, with its caller's frames.
  */
 export const thenableRejectionStack: Readonly<Record<"Chromium" | "Firefox" | "WebKit", Option.Option<string>>> = {
