@@ -13648,3 +13648,80 @@ describe("BiDi null realm lookup retry", () => {
       assert.isUndefined(closingRegainError.unsent)
     }))
 })
+
+describe("BiDi sandbox realms across cross-process and aborted navigations", () => {
+  const setupDocumentB = Effect.fnUntraced(function*() {
+    const world = yield* withPage({
+      "script.evaluate": { type: "success", realm: "util-b", result: { type: "number", value: 0 } }
+    })
+    const { page, state } = world
+    const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+    const utilitySandbox = WorldNames.wire(state.worlds, "__strider_utility__")
+    const createRealm = (realm: string, origin: string, sandbox?: string) =>
+      handlers.apply("script.realmCreated", {
+        realm,
+        context: page.bidi,
+        type: "window",
+        origin,
+        sandbox
+      }, { state })
+    const destroyRealm = (realm: string) => handlers.apply("script.realmDestroyed", { realm }, { state })
+    const navB = { context: page.bidi, navigation: "nav-b", url: "https://origin-b.test/", timestamp: 1 }
+    handlers.apply("browsingContext.navigationStarted", navB, { state })
+    createRealm("main-b", "https://origin-b.test")
+    handlers.apply("browsingContext.navigationCommitted", navB, { state })
+    destroyRealm(world.realm.bidi)
+    yield* state.buffer.flush
+    return { ...world, handlers, utilitySandbox, createRealm, destroyRealm, docB: page.document! }
+  })
+
+  it.effect("does not attach a late cross-origin sandbox to the committed document or strand its utility sandbox", () =>
+    Effect.gen(function*() {
+      const { createRealm, destroyRealm, docB, page, state, utilitySandbox } = yield* setupDocumentB()
+      createRealm("util-old", "https://origin-a.test", utilitySandbox)
+      const utilOldAttached = [...docB.realms].some((realm) => realm.bidi === "util-old")
+      createRealm("util-b", "https://origin-b.test", utilitySandbox)
+      destroyRealm("util-old")
+      yield* state.buffer.flush
+      const utilB = state.realms.get("util-b")!
+      assert.strictEqual(
+        yield* Evaluation.realm(state, docB.id, { _tag: "Isolated", name: "__strider_utility__" }),
+        utilB.id
+      )
+      assert.isEmpty(page.pendingRealms)
+      assert.isFalse(utilOldAttached)
+    }))
+
+  it.effect("reclaims a current-document utility sandbox after a late cross-origin main realm is destroyed", () =>
+    Effect.gen(function*() {
+      const { createRealm, destroyRealm, docB, page, state, utilitySandbox } = yield* setupDocumentB()
+      createRealm("main-old", "https://origin-a.test")
+      createRealm("util-b", "https://origin-b.test", utilitySandbox)
+      destroyRealm("main-old")
+      yield* state.buffer.flush
+      const utilB = state.realms.get("util-b")!
+      assert.strictEqual(
+        yield* Evaluation.realm(state, docB.id, { _tag: "Isolated", name: "__strider_utility__" }),
+        utilB.id
+      )
+      assert.isEmpty(page.pendingRealms)
+    }))
+
+  it.effect("reclaims a current-document utility sandbox after a same-origin prospective navigation aborts", () =>
+    Effect.gen(function*() {
+      const { createRealm, destroyRealm, docB, handlers, page, state, utilitySandbox } = yield* setupDocumentB()
+      const aborted = { context: page.bidi, navigation: "nav-abort", url: "https://origin-b.test/next", timestamp: 2 }
+      handlers.apply("browsingContext.navigationStarted", aborted, { state })
+      createRealm("main-next", "https://origin-b.test")
+      createRealm("util-b", "https://origin-b.test", utilitySandbox)
+      destroyRealm("main-next")
+      handlers.apply("browsingContext.navigationAborted", aborted, { state })
+      yield* state.buffer.flush
+      const utilB = state.realms.get("util-b")!
+      assert.strictEqual(
+        yield* Evaluation.realm(state, docB.id, { _tag: "Isolated", name: "__strider_utility__" }),
+        utilB.id
+      )
+      assert.isEmpty(page.pendingRealms)
+    }))
+})
