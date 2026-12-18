@@ -1962,6 +1962,117 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         }), timeout)
 
       it.effect(
+        "reports static and dynamic same-site and cross-site iframe initial document loads",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const staticSame = `${served.origin}/child?kind=static-same`
+            const staticCross = `${served.crossSite}/child?kind=static-cross`
+            const dynamicSame = `${served.origin}/child?kind=dynamic-same`
+            const dynamicCross = `${served.crossSite}/child?kind=dynamic-cross`
+            const parentUrl = fixtureUrl(
+              served.origin,
+              `<iframe src="${staticSame}"></iframe><iframe src="${staticCross}"></iframe>`
+            )
+            const expected = [
+              { label: "static same-site", url: staticSame, host: new URL(served.origin).host },
+              { label: "static cross-site", url: staticCross, host: new URL(served.crossSite).host },
+              { label: "dynamic same-site", url: dynamicSame, host: new URL(served.origin).host },
+              { label: "dynamic cross-site", url: dynamicCross, host: new URL(served.crossSite).host }
+            ] as const
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const routed = new Map<string, NetworkRequest.NetworkRequest>()
+              yield* page.route("**/child*", ({ request }) => {
+                routed.set(request.url, request)
+                return Route.continue
+              })
+              const subscribe = (targetUrl: string) =>
+                Effect.all({
+                  request: NetworkRequest.next(page, { url: targetUrl }).pipe(Deadline.within("5 seconds")),
+                  response: NetworkResponse.next(page, { url: targetUrl }).pipe(Deadline.within("5 seconds")),
+                  withBody: NetworkResponse.next(page, {
+                    url: targetUrl,
+                    body: (message) => message.text
+                  }).pipe(Deadline.within("5 seconds"))
+                })
+              const staticWaiters = [
+                [staticSame, yield* subscribe(staticSame)],
+                [staticCross, yield* subscribe(staticCross)]
+              ] as const
+              yield* page.goto(parentUrl, { waitUntil: "load" })
+              const dynamicWaiters = [
+                [dynamicSame, yield* subscribe(dynamicSame)],
+                [dynamicCross, yield* subscribe(dynamicCross)]
+              ] as const
+              yield* page.evaluateInMainWorld(
+                (urls: ReadonlyArray<string>) =>
+                  Promise.all(
+                    urls.map(
+                      (src) =>
+                        new Promise<void>((resolve) => {
+                          const iframe = document.createElement("iframe")
+                          iframe.onload = () => resolve()
+                          iframe.src = src
+                          document.body.append(iframe)
+                        })
+                    )
+                  ),
+                [dynamicSame, dynamicCross]
+              )
+              const waiters = new Map([...staticWaiters, ...dynamicWaiters])
+              const tree = yield* page.frames
+              const history = (yield* NetworkRequest.history(page)).entries
+              const navigations = (yield* PageNavigation.history(page, { frames: "all" })).entries
+              for (const { host, label, url: childUrl } of expected) {
+                const child = tree.children.find((frame) => frame.url === childUrl)
+                assert.isDefined(child, `${label}: child frame in page.frames`)
+                assert.notStrictEqual(child.id, page.id, `${label}: child frame id differs from page id`)
+
+                const fromHistory = history.find((request) => request.url === childUrl)
+                assert.isDefined(fromHistory, `${label}: present in NetworkRequest.history(page)`)
+                assert(
+                  fromHistory.initiator._tag === "Document",
+                  `${label}: history initiator is Document, got ${fromHistory.initiator._tag}`
+                )
+                assert.strictEqual(fromHistory.initiator.navigable, child.id, `${label}: history frame id`)
+                assert.isTrue(Option.isSome(fromHistory.initiator.navigation), `${label}: history navigation`)
+
+                const fromRoute = routed.get(childUrl)
+                assert.isDefined(fromRoute, `${label}: seen by page.route`)
+                assert(
+                  fromRoute.initiator._tag === "Document",
+                  `${label}: route initiator is Document, got ${fromRoute.initiator._tag}`
+                )
+                assert.strictEqual(fromRoute.initiator.navigable, child.id, `${label}: route frame id`)
+                assert.isTrue(Option.isSome(fromRoute.initiator.navigation), `${label}: route navigation`)
+
+                const nav = navigations.find((entry) => entry.frame === child.id && entry.url === childUrl)
+                assert.isDefined(nav, `${label}: present in PageNavigation.history(page, { frames: "all" })`)
+                assert(nav._tag === "Committed", `${label}: navigation committed, got ${nav._tag}`)
+                assert.isTrue(Option.isSome(nav.response), `${label}: initial child navigation has response`)
+
+                const waiter = waiters.get(childUrl)!
+                const nextRequest = yield* waiter.request
+                assert(
+                  nextRequest.initiator._tag === "Document",
+                  `${label}: next request initiator is Document, got ${nextRequest.initiator._tag}`
+                )
+                assert.strictEqual(nextRequest.initiator.navigable, child.id, `${label}: next request frame id`)
+                assert.isTrue(Option.isSome(nextRequest.initiator.navigation), `${label}: next request navigation`)
+
+                const nextResponse = yield* waiter.response
+                assert.strictEqual(nextResponse.status, 200, `${label}: next response status`)
+                const nextWithBody = yield* waiter.withBody
+                assert.strictEqual(nextWithBody.status, 200, `${label}: next response with body status`)
+                assert.include(nextWithBody.body, `child of ${host}`, `${label}: next response body`)
+              }
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
         "reports a navigation's request and response without the fragment, which is never sent",
         () =>
           Effect.gen(function*() {
