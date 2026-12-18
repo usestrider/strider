@@ -7043,6 +7043,7 @@ describe("CDP WebSocket bridge", () => {
           const bridgeScope = yield* Scope.make()
           yield* Effect.addFinalizer(() => Scope.close(bridgeScope, Exit.void))
           const calls: Array<string> = []
+          const consoleMessages: Array<string> = []
           const released: Array<string> = []
           const bridge: Adapter.HostBridge = {
             name: "__striderWebSocketDiscardTest",
@@ -7104,10 +7105,12 @@ describe("CDP WebSocket bridge", () => {
           }).pipe(Effect.forkScoped)
           const adapter = yield* CdpAdapter.connect(browser.transport, {
             ownership: "launched",
-            sink: (fact) =>
-              fact._tag === "PageReady" || fact._tag === "PageInitializationFailed"
+            sink: (fact) => {
+              if (fact._tag === "ConsoleMessage") consoleMessages.push(fact.message.text)
+              return fact._tag === "PageReady" || fact._tag === "PageInitializationFailed"
                 ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid)
                 : Effect.void
+            }
           })
           yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
             _tag: "InitScript",
@@ -7203,15 +7206,17 @@ describe("CDP WebSocket bridge", () => {
               auxData: { frameId: "T1", isDefault: true, type: "default" }
             }
           })
-          yield* send("Runtime.consoleAPICalled", {
-            type: "debug",
-            args: [
-              { type: "string", value: "__striderWebSocketCapture:token" },
-              { type: "object", objectId: "holder-discard" }
-            ],
-            executionContextId: 3,
-            timestamp: 100.12
-          })
+          const capture = (objectId: string) =>
+            send("Runtime.consoleAPICalled", {
+              type: "debug",
+              args: [
+                { type: "string", value: "__striderWebSocketCapture:token" },
+                { type: "object", objectId }
+              ],
+              executionContextId: 3,
+              timestamp: 100.12
+            })
+          yield* capture("holder-discard")
           yield* send("Runtime.bindingCalled", { name: bridge.name, payload: "one", executionContextId: 3 })
           yield* send("Runtime.bindingCalled", { name: bridge.name, payload: "two", executionContextId: 3 })
           yield* browser.delivered
@@ -7227,6 +7232,13 @@ describe("CDP WebSocket bridge", () => {
           } else {
             yield* Scope.close(bridgeScope, Exit.void).pipe(Effect.forkChild)
             yield* Deferred.await(removing)
+            yield* capture("holder-in-flight")
+            yield* send("Runtime.consoleAPICalled", {
+              type: "debug",
+              args: [{ type: "string", value: "ordinary message" }],
+              executionContextId: 3,
+              timestamp: 100.13
+            })
           }
           yield* send("Network.responseReceivedExtraInfo", {
             requestId: "L2",
@@ -7243,7 +7255,11 @@ describe("CDP WebSocket bridge", () => {
           yield* Deferred.succeed(reply, undefined)
           yield* drain
           assert.deepStrictEqual(calls, [])
-          assert.deepStrictEqual(released, ["holder-discard"])
+          assert.deepStrictEqual(
+            released.sort(),
+            closing === "realm" ? ["holder-discard"] : ["holder-discard", "holder-in-flight"]
+          )
+          assert.deepStrictEqual(consoleMessages, closing === "realm" ? [] : ["ordinary message"])
           yield* browser.lose("test complete")
         }).pipe(Effect.scoped)
       ))
