@@ -29,6 +29,16 @@ const pages = Effect.fnUntraced(function*(count: number) {
 })
 
 describe("slice browser recycling", () => {
+  it.effect("exposes a browser recognized by Browser.isBrowser across recycling", () =>
+    Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const recycler = yield* Recycler
+      assert.isTrue(Browser.isBrowser(browser))
+      yield* pages(1)
+      assert.isTrue(yield* recycler.run)
+      assert.isTrue(Browser.isBrowser(browser))
+    }).pipe(Effect.provide(recycling(Browser.layerTest(""), 1))))
+
   it.effect("a popup alone blocks recycling until it closes", () => {
     let original!: Browser.Browser
     const captured = Layer.effect(
