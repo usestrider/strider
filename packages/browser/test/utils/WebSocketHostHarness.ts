@@ -10,15 +10,18 @@ import * as Fake from "../../src/internal/fake.ts"
 export const harness = Effect.fnUntraced(
   function*(
     test: (
-      bridge: () => Adapter.HostBridge
+      bridge: () => Adapter.HostBridge,
+      emit: Adapter.Sink
     ) => Effect.Effect<void, unknown, Browser.Browser | Scope.Scope>,
     evaluate?: Adapter.AdapterConnection["evaluate"],
     options?: { readonly capture?: boolean; readonly releaseHandles?: Adapter.AdapterConnection["releaseHandles"] }
   ) {
     let bridge!: Adapter.HostBridge
+    let emit!: Adapter.Sink
     const clock = yield* Clock.clockWith(Effect.succeed)
-    const backend = BrowserImpl.layer((sink) =>
-      Fake.connect([], {
+    const backend = BrowserImpl.layer((sink) => {
+      emit = sink
+      return Fake.connect([], {
         info: new Browser.Info(Fake.info),
         capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
       })(sink).pipe(Effect.map((fake) => ({
@@ -42,8 +45,8 @@ export const harness = Effect.fnUntraced(
             })
           ))
       })))
-    )
-    yield* test(() => bridge).pipe(
+    })
+    yield* test(() => bridge, (fact) => emit(fact)).pipe(
       Effect.provide(backend),
       Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(clock))
     )

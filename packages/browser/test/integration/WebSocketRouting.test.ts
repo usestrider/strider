@@ -2,7 +2,16 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Condition, ConsoleMessage, Expect, Popup, Route, type WebSocketRoute } from "@usestrider/browser"
+import {
+  Browser,
+  Condition,
+  ConsoleMessage,
+  Expect,
+  Popup,
+  Route,
+  Target,
+  type WebSocketRoute
+} from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import { Firefox } from "@usestrider/browser/firefox"
 import { WebKit } from "@usestrider/browser/webkit"
@@ -85,6 +94,36 @@ const closeRecorder = Effect.acquireRelease(
 for (const [name, backend] of backends) {
   describe(`${name} context WebSocket routing`, () => {
     layer(backend, { excludeTestServices: true, timeout: 60_000 })((it) => {
+      it.effect(
+        "keeps the page close reason on a retained socket after its context closes",
+        () =>
+          Effect.gen(function*() {
+            const { reason, socket } = yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              const opened = yield* Deferred.make<WebSocketRoute.Connection>()
+              const registration = yield* page.routeWebSocket(
+                "**/socket",
+                (socket) => socket.open({}).pipe(Effect.tap(() => Deferred.succeed(opened, socket))),
+                { implementation: "script" }
+              )
+              yield* page.evaluateInMainWorld(() =>
+                new Promise<void>((resolve) => {
+                  const socket = new WebSocket("ws://example.invalid/socket")
+                  socket.onopen = () => resolve()
+                })
+              )
+              const socket = yield* Deferred.await(opened)
+              yield* registration.remove
+              yield* socket.page.close()
+              yield* page.close({ reason: "finished routing" })
+              return { reason: yield* page.closed, socket }
+            }))
+            const error = yield* socket.page.close().pipe(Effect.flip)
+            assert.isTrue(Target.isTargetGone(error))
+            if (Target.isTargetGone(error)) assert.deepStrictEqual(error.reason, reason)
+          }),
+        60_000
+      )
       it.effect(
         "routes sockets without calling a routing holder defined by the page before registration",
         () =>
