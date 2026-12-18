@@ -3199,12 +3199,21 @@ export const declarations = (
               const outcome = yield* Effect.flip(page.goto(`${origin}/auth`).pipe(Deadline.within("2 seconds")))
               if (Deadline.isTimeout(outcome)) {
                 assert.include(outcome.message, `navigating to "${origin}/auth"`)
+                assert.strictEqual(
+                  Option.getOrUndefined(outcome.hint),
+                  "The navigation had no outcome before the deadline"
+                )
               } else {
                 assert(Page.isPageError(outcome) && outcome.reason._tag === "NavigationFailed", String(outcome))
                 assert.include(outcome.reason.netError, "Load request cancelled")
               }
               assert.notStrictEqual(yield* page.url, `${origin}/auth`)
-              assert.strictEqual(yield* page.getByText("who are you?").count, 0)
+              // On timeout the challenged navigation stays pending in PageState.navigating, so a locator read would
+              // wait on it until its own deadline (`page.url` reads the committed URL without waiting). On cancellation
+              // NavigationEnded has cleared the pending navigation.
+              if (!Deadline.isTimeout(outcome)) {
+                assert.strictEqual(yield* page.getByText("who are you?").count, 0)
+              }
               return
             }
             let target = page
