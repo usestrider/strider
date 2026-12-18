@@ -33,7 +33,6 @@ import {
   type FrameEntry,
   frameOf,
   type NavigationEntry,
-  pendingAttributionOf,
   placementOf,
   type RequestEntry,
   requestHolders,
@@ -43,8 +42,8 @@ import {
   resumeUndecided,
   type State,
   streamOwner,
-  type TargetEntry,
-  withdrawHop
+  takePendingAttribution,
+  type TargetEntry
 } from "./state.ts"
 import { endNavigation } from "./tree.ts"
 
@@ -298,11 +297,14 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
   // A pause still waiting for this request's event won't get it
   resumeUndecided(state, target, requestId)
   dropCarried(state, requestId)
+  const request = state.requests.get(key)
+  if (request !== undefined && !Deferred.isDoneUnsafe(request.finished) && request.workerScript) {
+    unannouncedRedirects(state, request, undefined)
+  }
   dropPending(state, key)
   dropAttempted(state, target, requestId)
   state.unreported.delete(key)
   const routed = state.routeFailed.delete(key)
-  const request = state.requests.get(key)
   dropProxyAuth(target, request, requestId)
   dropUnroutedAuthPauses(state, target, request, requestId)
   if (!routed) endAuthObligations(state, target, request, requestId, "cdp:Network.loadingFailed")
@@ -317,7 +319,6 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
     return
   }
   if (Deferred.isDoneUnsafe(request.finished)) return
-  if (request.workerScript) unannouncedRedirects(state, request, undefined)
   request.frame?.page.context.requestTiming?.delete(request.hop)
   request.frame?.page.context.requestSizes?.delete(request.hop)
   // Keep the failed hop eligible for late sent headers. Earlier redirect obligations
@@ -444,8 +445,10 @@ const redirect = (
   state.buffer.emit({ _tag: "RequestFinished", hop: request.hop, ...Sizes.unknown, at: Adapter.now() })
   // The earlier hop's id stays, so a body read for it says it was a redirect (QUIRKS.md, Q39)
   request.attribution = next.attribution
-  // A pause that came first named a first hop, which a redirect's hop isn't
-  withdrawHop(state, request.attribution)
+  // A pause that came first named a provisional hop, which this hop adopts onto its real id
+  const issued = request.attribution.hop
+  request.attribution.hop = undefined
+  request.attribution.request = undefined
   request.servedFromCache = false
   request.received = undefined
   request.receivedStatus = undefined
@@ -460,6 +463,7 @@ const redirect = (
   request.url = next.url
   request.sentBodies[request.redirects] = next.body
   state.hops.set(request.hop, request)
+  return issued !== undefined && issued !== request.hop ? issued : undefined
 }
 
 /**
@@ -475,6 +479,7 @@ const sent = (
     readonly url: string
     readonly headers: Network.Headers
     readonly clock: { readonly timestamp: number; readonly wallTime: number } | undefined
+    readonly adopted?: NetworkRequest.HopId | undefined
   }
 ) => {
   if (
@@ -498,6 +503,7 @@ const sent = (
   }
   state.buffer.emit({
     _tag: "RequestSent",
+    ...(hop.adopted === undefined ? {} : { adopted: hop.adopted }),
     request: new NetworkRequest.NetworkRequest({
       hop: request.hop,
       method: Kit.methodOf(hop.method),
@@ -533,7 +539,13 @@ const unannouncedRedirects = (state: State, request: RequestEntry, landed: Netwo
     const location = Object.entries(extra.headers).find(([name]) => name.toLowerCase() === "location")?.[1]
     if (typeof location !== "string" || !URL.canParse(location, request.url)) return
     const headers = request.requestHeaders
-    redirect(state, request, {
+    const nextUrl = new URL(location, request.url).href
+    const pending = takePendingAttribution(state, request.target, request.requestId, {
+      url: nextUrl,
+      redirect: true,
+      previousFetchId: request.attribution.fetchId
+    })
+    const adopted = redirect(state, request, {
       response: {
         url: request.url,
         status: extra.statusCode,
@@ -549,15 +561,15 @@ const unannouncedRedirects = (state: State, request: RequestEntry, landed: Netwo
       hasExtraInfo: true,
       timestamp: undefined
     }, {
-      url: new URL(location, request.url).href,
+      url: nextUrl,
       headers,
       body: { hasBody: false, carried: Option.none() },
-      attribution: { target: request.target, fulfilled: false },
+      attribution: pending ?? { target: request.target, fulfilled: false },
       // Chromium emits no request event or browser wall time for dedicated-worker script redirect hops
       wallTime: Date.now()
     })
     // A worker's script is fetched with GET, which every redirect keeps
-    sent(state, request.target, request, { method: "GET", url: request.url, headers, clock: undefined })
+    sent(state, request.target, request, { method: "GET", url: request.url, headers, clock: undefined, adopted })
   }
 }
 
@@ -596,8 +608,6 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       if (awaited(Network.requestWillBeSent.method, params.requestId, params, event)) return
       const key = requestKey(target, params.requestId)
       let request = state.requests.get(key)
-      // A pause of this hop that came first, on this session or, for a dedicated worker, on its page's
-      const pending = pendingAttributionOf(state, target, params.requestId)
       if (
         request === undefined &&
         (state.unreported.has(key) || Urls.answeredLocally(params.request.url) ||
@@ -606,7 +616,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       ) {
         // The browser answers it itself, or asks for the site's icon on its own, or redirects either: no request, so
         // the events that follow for its id find none
-        dropPending(state, pending?.key ?? key)
+        dropPending(state, key)
         state.earlyHeaders.delete(key)
         if (!state.unreported.has(key)) state.unreported.set(key, new Set())
         if (state.unreported.size > 500) state.unreported.delete(state.unreported.keys().next().value!)
@@ -614,8 +624,14 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         resumeUndecided(state, target, params.requestId)
         return
       }
+      let adopted: NetworkRequest.HopId | undefined
       if (request !== undefined && params.redirectResponse !== undefined) {
-        redirect(state, request, {
+        const pending = takePendingAttribution(state, target, params.requestId, {
+          url: params.request.url,
+          redirect: true,
+          previousFetchId: request.attribution.fetchId
+        })
+        adopted = redirect(state, request, {
           response: params.redirectResponse,
           hasExtraInfo: params.redirectHasExtraInfo === true,
           timestamp: params.timestamp
@@ -623,7 +639,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
           url: params.request.url,
           headers: params.request.headers,
           body: sentBody(state, target, params.request),
-          attribution: pending?.attribution ?? { target, fulfilled: false },
+          attribution: pending ?? { target, fulfilled: false },
           wallTime: Kit.wallTime(params.wallTime * 1000)
         })
       } else {
@@ -645,6 +661,10 @@ export const register = (handlers: Kit.Handlers<Event>) => {
           })
           return
         }
+        const pending = takePendingAttribution(state, target, params.requestId, {
+          url: params.request.url,
+          redirect: false
+        })
         const frame = params.frameId !== undefined ? frameOf(state, params.frameId) : precedes?.frame
         const worker = precedes === undefined
           ? undefined
@@ -652,13 +672,20 @@ export const register = (handlers: Kit.Handlers<Event>) => {
             (precedes.target !== target && precedes.target.kind === "worker" ? precedes.target : undefined)
         const navigation = params.type === "Document" ? state.navigations.get(params.loaderId) : undefined
         if (navigation !== undefined && params.requestId === navigation.loaderId) navigation.announced = true
-        const id = pending?.attribution.request ?? state.ids.request()
+        const id = pending?.request ?? state.ids.request()
+        const hop = state.ids.hop(id, 0)
+        const attribution = pending ?? { target, fulfilled: false }
+        if (attribution.hop !== undefined) {
+          if (attribution.hop !== hop) adopted = attribution.hop
+          attribution.hop = undefined
+          attribution.request = undefined
+        }
         request = {
           id,
           target,
           requestId: params.requestId,
           redirects: 0,
-          hop: state.ids.hop(id, 0),
+          hop,
           wallTime: Kit.wallTime(params.wallTime * 1000),
           url: params.request.url,
           frame,
@@ -667,7 +694,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
           finished: Deferred.makeUnsafe(),
           servedFromCache: false,
           network: false,
-          attribution: pending?.attribution ?? { target, fulfilled: false },
+          attribution,
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
           // A dedicated worker's script is its own document, and no loader's
           workerScript: params.type === "Script" && params.loaderId === "" &&
@@ -684,8 +711,6 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         state.requests.set(key, request)
         state.hops.set(request.hop, request)
       }
-      state.pendingAttribution.delete(key)
-      if (pending !== undefined) state.pendingAttribution.delete(pending.key)
       if (request.navigation !== undefined && (params.requestId as string) === (params.loaderId as string)) {
         request.navigation.documentHop = request.hop
       }
@@ -694,7 +719,8 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         method: params.request.method,
         url: params.request.url,
         headers: params.request.headers,
-        clock: { timestamp: params.timestamp, wallTime: params.wallTime }
+        clock: { timestamp: params.timestamp, wallTime: params.wallTime },
+        adopted
       })
       const early = state.earlyHeaders.get(key)
       if (early !== undefined) {

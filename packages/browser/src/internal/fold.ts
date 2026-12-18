@@ -277,24 +277,41 @@ export const make = Effect.fnUntraced(function*(options: {
     if (Option.isSome(hop.context)) hop.context.value.sizes?.delete(hop.request.hop)
     Deferred.doneUnsafe(hop.sentKnown, Effect.void)
   })
+  // Provisional hops adopted onto a real hop by `RequestSent.adopted`, bounded as the hops are, keeping aliases whose
+  // target hop is still retained
+  const adoptedHops = new Map<NetworkRequest.HopId, NetworkRequest.HopId>()
+  const canonicalHop = (hop: NetworkRequest.HopId): NetworkRequest.HopId => adoptedHops.get(hop) ?? hop
+  const evictAdopted = () => {
+    let fallback: NetworkRequest.HopId | undefined = undefined
+    for (const [alias, target] of adoptedHops) {
+      if (Option.isSome(hops.get(target))) continue
+      if (!responses.has(target)) {
+        adoptedHops.delete(alias)
+        return
+      }
+      fallback ??= alias
+    }
+    adoptedHops.delete(fallback ?? adoptedHops.keys().next().value!)
+  }
   // The requests routes changed before their request event came, which the event's hop takes, bounded as the hops are
   const continuedEarly = new Map<NetworkRequest.HopId, Model.ContinuedRequest>()
-  // Hops the adapter named before their request event, until the event comes or the adapter withdraws them
-  const issued = new Map<NetworkRequest.HopId, Deferred.Deferred<Model.IssuedHop>>()
-  const settleIssued = (hop: NetworkRequest.HopId, settled: Model.IssuedHop) => {
-    // Its request event has made its hop, which took any early record, or won't come
-    continuedEarly.delete(hop)
-    const waiting = issued.get(hop)
-    if (waiting === undefined) return
-    issued.delete(hop)
-    Deferred.doneUnsafe(waiting, Effect.succeed(settled))
-  }
   // Bodies routes fulfilled hops with before the hops' request events, bounded as the hops are
   const fulfilledEarly = new Map<NetworkRequest.HopId, Uint8Array>()
   const takeFulfilled = (hop: NetworkRequest.HopId) => {
     const body = fulfilledEarly.get(hop)
     fulfilledEarly.delete(hop)
     return Option.fromUndefinedOr(body)
+  }
+  // Hops the adapter named before their request event, until the event comes or the adapter withdraws them
+  const issued = new Map<NetworkRequest.HopId, Deferred.Deferred<Model.IssuedHop>>()
+  const settleIssued = (hop: NetworkRequest.HopId, settled: Model.IssuedHop) => {
+    // Its request event has made its hop, which took any early record, or won't come
+    continuedEarly.delete(hop)
+    fulfilledEarly.delete(hop)
+    const waiting = issued.get(hop)
+    if (waiting === undefined) return
+    issued.delete(hop)
+    Deferred.doneUnsafe(waiting, Effect.succeed(settled))
   }
   const realmDocuments = new Map<Target.RealmId, Target.DocumentId>()
   /** Each window realm's frame, which a page script's connection reports came from. */
@@ -1207,30 +1224,53 @@ export const make = Effect.fnUntraced(function*(options: {
               if (url !== null) listener.observe([url.origin], true, Option.getOrUndefined(owner.page))
             }
           }
+          const adopted = fact.adopted !== undefined && fact.adopted !== fact.request.hop ? fact.adopted : undefined
+          const continued = continuedEarly.get(fact.request.hop) ??
+            (adopted === undefined ? undefined : continuedEarly.get(adopted))
+          continuedEarly.delete(fact.request.hop)
+          if (adopted !== undefined) continuedEarly.delete(adopted)
+          // Allocate the state cell before reading `fulfilledEarly`, so `takeFulfilled` -> `hops.keep` ->
+          // `adoptedHops.set` -> `settleIssued` run synchronously with zero yield points against `fold.fulfilled`.
+          const state = yield* cell<Model.HopState>({
+            response: Option.none(),
+            sent: Option.none(),
+            received: Option.none(),
+            continued: Option.fromUndefinedOr(continued)
+          })
+          const fulfilled = Option.orElse(
+            takeFulfilled(fact.request.hop),
+            () => adopted === undefined ? Option.none() : takeFulfilled(adopted)
+          )
           hops.keep(fact.request.hop, {
             request: fact.request,
-            state: yield* cell<Model.HopState>({
-              response: Option.none(),
-              sent: Option.none(),
-              received: Option.none(),
-              continued: Option.fromUndefinedOr(continuedEarly.get(fact.request.hop))
-            }),
+            state,
             sentKnown: Deferred.makeUnsafe<void>(),
             end: Deferred.makeUnsafe<Model.HopEnd>(),
             // A route can fulfill a request before its request event comes
-            fulfilled: takeFulfilled(fact.request.hop),
+            fulfilled,
             page: owner.page,
             context: owner.context
           })
-          continuedEarly.delete(fact.request.hop)
+          if (adopted !== undefined) {
+            adoptedHops.delete(adopted)
+            adoptedHops.set(adopted, fact.request.hop)
+            if (adoptedHops.size > maxHops) evictAdopted()
+          }
           publish(owner, fact.request, (events) => events.request, (events) => events.request)
           const kept = hops.get(fact.request.hop)
-          if (Option.isSome(kept)) settleIssued(fact.request.hop, { _tag: "Reported", hop: kept.value })
+          if (Option.isSome(kept)) {
+            const reported: Model.IssuedHop = { _tag: "Reported", hop: kept.value }
+            settleIssued(fact.request.hop, reported)
+            if (adopted !== undefined) settleIssued(adopted, reported)
+          }
           return
         }
         case "HopIssued": {
-          if (Option.isSome(hops.get(fact.hop)) || issued.has(fact.hop) || Deferred.isDoneUnsafe(lost)) return
-          issued.set(fact.hop, Deferred.makeUnsafe<Model.IssuedHop>())
+          const hop = canonicalHop(fact.hop)
+          if (
+            adoptedHops.has(fact.hop) || Option.isSome(hops.get(hop)) || issued.has(hop) || Deferred.isDoneUnsafe(lost)
+          ) return
+          issued.set(hop, Deferred.makeUnsafe<Model.IssuedHop>())
           // Bounded as the hops are: past it, the oldest is given up, and its lookups find it gone
           if (issued.size > maxHops) {
             settleIssued(issued.keys().next().value!, { _tag: "Withdrawn", targetClosed: false })
@@ -1239,7 +1279,6 @@ export const make = Effect.fnUntraced(function*(options: {
         }
         case "HopWithdrawn": {
           // Its request event won't come, so neither will a read of the body a route fulfilled it with
-          fulfilledEarly.delete(fact.hop)
           settleIssued(fact.hop, { _tag: "Withdrawn", targetClosed: fact.targetClosed })
           return
         }
@@ -1510,6 +1549,8 @@ export const make = Effect.fnUntraced(function*(options: {
     if (Deferred.isDoneUnsafe(lost)) return
     for (const hop of Array.from(issued.keys())) settleIssued(hop, { _tag: "Withdrawn", targetClosed: true })
     fulfilledEarly.clear()
+    continuedEarly.clear()
+    adoptedHops.clear()
     for (const page of Array.from(pages.values())) yield* endPage(page, reason)
     for (const document of Array.from(documents.keys())) yield* endDocument(document, reason)
     for (const worker of Array.from(workers.values())) yield* endWorker(worker, reason)
@@ -1585,20 +1626,21 @@ export const make = Effect.fnUntraced(function*(options: {
     page: (id) => Option.fromNullishOr(pages.get(id)),
     document: (id) => Option.fromNullishOr(documents.get(id)),
     documentOf,
-    response: (hop) => responses.get(hop),
-    hop: (hop) => hops.get(hop),
+    response: (hop) => responses.get(canonicalHop(hop)),
+    hop: (hop) => hops.get(canonicalHop(hop)),
     issuedHop: (hop) => Option.fromUndefinedOr(issued.get(hop)),
     fulfilled: (id, body) => {
-      const hop = hops.get(id)
+      const target = canonicalHop(id)
+      const hop = hops.get(target)
       if (Option.isSome(hop)) {
         hop.value.fulfilled = body
         return
       }
-      if (Option.isNone(body) || Deferred.isDoneUnsafe(lost)) {
-        fulfilledEarly.delete(id)
+      if (Option.isNone(body) || Deferred.isDoneUnsafe(lost) || !issued.has(target)) {
+        fulfilledEarly.delete(target)
         return
       }
-      fulfilledEarly.set(id, body.value)
+      fulfilledEarly.set(target, body.value)
       if (fulfilledEarly.size > maxHops) fulfilledEarly.delete(fulfilledEarly.keys().next().value!)
     },
     lost,
@@ -1639,12 +1681,13 @@ export const make = Effect.fnUntraced(function*(options: {
           : open)),
     continued: (hop, request) =>
       apply(Effect.gen(function*() {
-        const found = hops.get(hop)
+        const target = canonicalHop(hop)
+        const found = hops.get(target)
         if (Option.isSome(found)) {
           return yield* update(found.value.state, (state) => ({ ...state, continued: Option.some(request) }))
         }
-        if (!issued.has(hop)) return
-        continuedEarly.set(hop, request)
+        if (!issued.has(target)) return
+        continuedEarly.set(target, request)
         if (continuedEarly.size > maxHops) continuedEarly.delete(continuedEarly.keys().next().value!)
       })),
     autoResolved: (owner, event) =>

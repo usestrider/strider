@@ -58,7 +58,7 @@ import {
   credentialsScope,
   type DispatchContext,
   dispatchContext,
-  dropPending,
+  dropPendingWhere,
   dropUnroutedAuthPauses,
   endObligations,
   type Event,
@@ -358,9 +358,7 @@ const dropTargetState = (
     frame.owner = frame.parent.owner
     handOver(state, frame)
   }
-  for (const [key, pending] of state.pendingAttribution) {
-    if (pending.target === target) dropPending(state, key, true)
-  }
+  dropPendingWhere(state, (pending) => pending.target === target, true)
   for (const [key, undecided] of state.undecidedPauses) {
     if (undecided.target === target) state.undecidedPauses.delete(key)
   }

@@ -17,7 +17,7 @@ import {
   ContextEntry,
   contextKey,
   type DocumentEntry,
-  dropPending,
+  dropPendingWhere,
   endObligations,
   type FrameEntry,
   keepEndedFramesIfDeclared,
@@ -146,9 +146,7 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   releaseHeld(state, (_, held) => held?.page === page)
   const main = state.frames.get(page.targetId)
   if (main !== undefined) removeFrame(state, main, reason, evidence)
-  for (const [key, pending] of state.pendingAttribution) {
-    if (pending.target.page === page || pending.target === page.target) dropPending(state, key, true)
-  }
+  dropPendingWhere(state, (pending) => pending.target.page === page || pending.target === page.target, true)
   for (const [key, undecided] of state.undecidedPauses) {
     if (undecided.target.page === page || undecided.target === page.target) state.undecidedPauses.delete(key)
   }

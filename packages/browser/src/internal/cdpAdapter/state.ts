@@ -380,35 +380,95 @@ export interface Attribution {
   /** What a route fulfilled the response with, or changed of it, which its response event reports. */
   answered?: Answer | undefined
   fetchId?: string | undefined
+  /** The `Fetch` request id of the hop that redirected to this one, when `Fetch.requestPaused` named it. */
+  redirectedFrom?: string | undefined
+  /** The URL `Fetch.requestPaused` first saw for this hop, used to match pending pauses to `Network` events. */
+  url?: string | undefined
+  /** The URL a route's `Continue` override changed this hop to, while the override is in flight or applied. */
+  continuedUrl?: string | undefined
   /** The target whose session received the pause with `fetchId`: a dedicated worker's, or its page's. */
   pausedOn?: TargetEntry | undefined
   /**
-   * The request id a pause gave the request before its Network event came, which that event's first hop takes,
-   * so the pause's request and the model's are one hop.
+   * The request id a non-provisional initial pause reserved before its Network event came, which that event's first
+   * hop takes so the pause's request and the model's share one request id.
    */
   request?: NetworkRequest.Id | undefined
+  /**
+   * The hop id a pause announced via `HopIssued` before its Network event came: either the initial hop (`request.0`)
+   * or a provisional hop that a redirect's `RequestSent` adopts onto the real hop id.
+   */
+  hop?: NetworkRequest.HopId | undefined
 }
 
-/** The first hop a pause named for a request whose Network event hadn't come, which the model is told of. */
-export const pendingHop = (state: State, attribution: Attribution): NetworkRequest.HopId => {
-  if (attribution.request === undefined) {
-    attribution.request = state.ids.request()
-    state.buffer.emit({ _tag: "HopIssued", hop: state.ids.hop(attribution.request, 0) })
+/**
+ * The hop a pause named for a request whose Network event hadn't come, which the model is told of. An unredirected
+ * initial hop reserves its request id (`request.0`); a provisional hop (for an early-paused redirect) takes its own
+ * hop id without reserving `attribution.request`, to be adopted onto the real hop when `Network.requestWillBeSent`
+ * arrives or when an unannounced dedicated-worker script redirect is reconstructed.
+ */
+export const pendingHop = (
+  state: State,
+  attribution: Attribution,
+  provisional = false
+): NetworkRequest.HopId => {
+  if (attribution.hop === undefined) {
+    const id = state.ids.request()
+    if (!provisional) attribution.request = id
+    attribution.hop = state.ids.hop(id, 0)
+    state.buffer.emit({ _tag: "HopIssued", hop: attribution.hop })
   }
-  return state.ids.hop(attribution.request, 0)
+  return attribution.hop
 }
 
 /** Withdraws the hop a pause named, when its request event won't come for it: closed, when its target ended. */
 export const withdrawHop = (state: State, attribution: Attribution | undefined, targetClosed = false) => {
-  if (attribution?.request === undefined) return
-  state.buffer.emit({ _tag: "HopWithdrawn", hop: state.ids.hop(attribution.request, 0), targetClosed })
+  if (attribution?.hop === undefined) return
+  state.buffer.emit({ _tag: "HopWithdrawn", hop: attribution.hop, targetClosed })
+  attribution.hop = undefined
   attribution.request = undefined
 }
 
-/** Forgets a pause's attribution its request event never took, withdrawing the hop it named. */
+/** Forgets every pending pause attribution under `key`, withdrawing each hop it named. */
 export const dropPending = (state: State, key: string, targetClosed = false) => {
-  withdrawHop(state, state.pendingAttribution.get(key), targetClosed)
+  const queue = state.pendingAttribution.get(key)
+  if (queue === undefined) return
   state.pendingAttribution.delete(key)
+  for (const attribution of queue) withdrawHop(state, attribution, targetClosed)
+}
+
+/** Forgets a single pending pause attribution under `key`, withdrawing its hop and deleting the key if empty. */
+export const dropPendingEntry = (
+  state: State,
+  key: string,
+  attribution: Attribution | undefined,
+  targetClosed = false
+) => {
+  if (attribution === undefined) return
+  const queue = state.pendingAttribution.get(key)
+  if (queue === undefined) return
+  const index = queue.indexOf(attribution)
+  if (index === -1) return
+  queue.splice(index, 1)
+  if (queue.length === 0) state.pendingAttribution.delete(key)
+  withdrawHop(state, attribution, targetClosed)
+}
+
+/** Forgets every pending pause attribution matching `predicate`, withdrawing each hop it named. */
+export const dropPendingWhere = (
+  state: State,
+  predicate: (attribution: Attribution) => boolean,
+  targetClosed = false
+) => {
+  for (const [key, queue] of state.pendingAttribution) {
+    let write = 0
+    for (let read = 0; read < queue.length; read++) {
+      const attribution = queue[read]!
+      if (predicate(attribution)) withdrawHop(state, attribution, targetClosed)
+      else queue[write++] = attribution
+    }
+    if (write === 0) state.pendingAttribution.delete(key)
+    else queue.length = write
+  }
 }
 
 /** A CORS preflight waiting for the request it precedes (`State.awaitingInitiator`). */
@@ -680,8 +740,8 @@ export interface State extends Kit.Ending {
   readonly held: Set<RequestEntry>
   /** Retires a finished request by its key: finished requests stay answerable while there is room (Q177). */
   readonly retire: (key: string) => void
-  /** A Fetch pause preceding its Network request shares this hop record until the request arrives or ends. */
-  readonly pendingAttribution: Map<string, Attribution>
+  /** Fetch pauses preceding their Network hops, queued per request key until their hop arrives or ends. */
+  readonly pendingAttribution: Map<string, Array<Attribution>>
   /**
    * CORS preflights whose request event came before that of the request they precede, by the preflight's request
    * key, each until that request comes or the preflight's target ends.
@@ -1146,17 +1206,43 @@ export const settleUndecided = (state: State, session: ProtocolClient.Session) =
 }
 
 /**
- * The pause attribution waiting for a request `target` sends with `Network` id `networkId`, which for a dedicated
- * worker's request may have paused on the session it was attached through, under the same key (`requestKey`).
+ * Removes and returns the queued pause attribution waiting for a hop of `networkId` on `target` (or, for a
+ * dedicated worker, on the session it was attached through, under the same `requestKey`), matching by URL (or a
+ * route's continued URL override) and redirect linkage without letting an intermediate hop steal a queued successor.
  */
-export const pendingAttributionOf = (
+export const takePendingAttribution = (
   state: State,
   target: TargetEntry,
-  networkId: string
-): { readonly key: string; readonly attribution: Attribution } | undefined => {
+  networkId: string,
+  options: {
+    readonly url: string
+    readonly redirect: boolean
+    readonly previousFetchId?: string | undefined
+  }
+): Attribution | undefined => {
   const key = requestKey(target, networkId)
-  const attribution = state.pendingAttribution.get(key)
-  return attribution === undefined ? undefined : { key, attribution }
+  const queue = state.pendingAttribution.get(key)
+  if (queue === undefined) return undefined
+  const matchesUrl = (entry: Attribution) => entry.url === options.url || entry.continuedUrl === options.url
+  let index = -1
+  if (!options.redirect) {
+    index = queue.findIndex((entry) => entry.redirectedFrom === undefined && matchesUrl(entry))
+  } else {
+    if (options.previousFetchId !== undefined) {
+      index = queue.findIndex((entry) => entry.redirectedFrom === options.previousFetchId && matchesUrl(entry))
+    }
+    if (index === -1) {
+      index = queue.findIndex((entry) =>
+        matchesUrl(entry) &&
+        (entry.redirectedFrom === undefined ||
+          !queue.some((other) => other !== entry && other.fetchId === entry.redirectedFrom))
+      )
+    }
+  }
+  if (index === -1) return undefined
+  const [attribution] = queue.splice(index, 1)
+  if (queue.length === 0) state.pendingAttribution.delete(key)
+  return attribution
 }
 
 /** Where a page sits, for the declarations registry. */
