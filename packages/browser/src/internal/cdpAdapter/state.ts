@@ -115,6 +115,30 @@ export interface TargetEntry {
    */
   readonly attachedBy?: TargetEntry | undefined
   /**
+   * For a page or frame target: done with the crash event's receive sequence once the browser reports its renderer
+   * gone, as by a crash. Made on first use, and cleared when a crashed frame reloads (`reloaded` in targets.ts). A
+   * sync waiting on the renderer's replies stops then (`snapshot` in targets.ts).
+   */
+  gone?: Deferred.Deferred<number> | undefined
+  /**
+   * For a frame target: done once the browser has said whether its renderer is live (and any crash it reported has
+   * run `rendererEnded`), or the target has ended. Made on first use. A declaration writes to the frame only after it,
+   * unless the renderer is already known gone.
+   */
+  rendererChecked?: Deferred.Deferred<void> | undefined
+  /** Whether `configureTarget` has completed for this target. */
+  configured?: boolean | undefined
+  /** Whether `folderWatchScript` has been installed on this target's session. */
+  folderWatchInstalled?: boolean | undefined
+  /** Override kinds added, updated, or released while this target's renderer was gone. */
+  missedOverrides?: Set<Adapter.Override["_tag"]> | undefined
+  /** Whether init scripts were added or released while this target's renderer was gone. */
+  missedScripts?: boolean | undefined
+  /** Whether file chooser interception was added or released while this target's renderer was gone. */
+  missedFileChooser?: boolean | undefined
+  /** Whether body collection was added or released while this target's renderer was gone. */
+  missedBodyCollection?: boolean | undefined
+  /**
    * For a dedicated worker attached waiting for the debugger: done once its script has loaded, or it has ended.
    * Evaluations in its realm wait on it (`Evaluation.evaluate`).
    */
@@ -188,9 +212,20 @@ export interface TargetEntry {
   viewport?: { readonly width: number; readonly height: number } | null | undefined
   /** For a page: the browser window that holds it, once read. */
   windowId?: number | undefined
+  /**
+   * For a popup: the size its opener's `window.open` asked for, as its window confirmed it at its gate, which its
+   * context's viewport doesn't change.
+   */
+  windowSize?: WindowSize | undefined
   overrideLock?: Semaphore.Semaphore | undefined
   viewportLock?: Semaphore.Semaphore | undefined
   scriptLock?: Semaphore.Semaphore | undefined
+}
+
+/** A width and height `window.open` asked for. */
+export interface WindowSize {
+  readonly width: number
+  readonly height: number
 }
 
 /** A session pointer input goes on, and the origin of its viewport in the page's coordinates. */
@@ -213,6 +248,11 @@ export interface PageEntry {
    * discarded, so a declaration may write to the page from then on. The page's end also completes it.
    */
   readonly treeRead: Deferred.Deferred<void>
+  /**
+   * Done once the browser has said whether the page has a live renderer, and a crash it reported has ended the page:
+   * a connection lists the pages it adopts only after this. The page's end also completes it.
+   */
+  readonly rendererChecked: Deferred.Deferred<void>
   closing: L1Target.CloseReason | undefined
   /**
    * A close that runs `beforeunload` was sent and its prompt, if any, hasn't refused it: the page's end is the
@@ -226,6 +266,13 @@ export interface PageEntry {
    * layout metrics, and once sent, held until the capture settles or the page's main document is replaced.
    */
   captureLock?: Semaphore.Semaphore | undefined
+  /**
+   * The width and height each `window.open` called from the page or any of its frames asked for with both given,
+   * oldest first. `Page.windowOpen` arrives on the page's session or on an out-of-process iframe's session, names no
+   * popup, and arrives for a call the browser blocks too, so the owning `PageEntry` holds the queue for the page and
+   * all of its frames, and a popup takes the oldest its window's size confirms, dropping those before it.
+   */
+  windowOpens?: Array<WindowSize> | undefined
 }
 
 export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
@@ -553,14 +600,33 @@ export interface HandleEntry {
   readonly group: string | undefined
 }
 
-/** An HTML drag Chromium started and the adapter intercepted, until it is dropped. */
+/**
+ * An HTML drag Chromium started and the adapter intercepted, until it is dropped, canceled, or its source renderer
+ * ends.
+ */
 export interface DragEntry {
   readonly data: Input.DragData
+  /** The target whose document started the drag, once known. */
+  source?: TargetEntry | undefined
   entered: boolean
   /** Where its last drag event went, on the session it went on, in that session's coordinates. */
   at: { readonly target: TargetEntry; readonly x: number; readonly y: number } | undefined
   /** Announced after the gesture that started it was released (QUIRKS.md, Q88). */
   readonly stale: boolean
+}
+
+/**
+ * A held move's drag outcome while a late `Input.dragIntercepted` may still arrive: `dead: false` records a live
+ * closed-shadow source that did not wait for the announcement, and `dead: true` records a crashed or ended source
+ * whose late announcement must be dropped. It stays armed across subsequent held moves that start no drag, holds
+ * announcements arriving while a held move checks `mouseCommand` through `dragStarted`, and clears on a fresh press
+ * or when a subsequent held move starts a new drag.
+ */
+export interface PendingDrag {
+  readonly source: TargetEntry
+  dead: boolean
+  /** Announcements buffered while a later held move checks `mouseCommand` through `dragStarted`. */
+  holding?: Array<DragEntry> | undefined
 }
 
 // ── The state ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -669,7 +735,7 @@ export interface State extends Kit.Ending {
   readonly routeFailed: Set<string>
   /**
    * The header change a route's continue made to a request, by its Network id, with the target its hops pause on:
-   * each later hop of its redirect chain carries it, until the request finishes or fails.
+   * each later hop of its redirect chain carries it, until the request finishes, fails, or its target's renderer ends.
    */
   readonly carried: Map<string, { readonly target: TargetEntry; readonly change: Kit.HeaderChange }>
   readonly obligations: Map<Adapter.ObligationId, ObligationEntry>
@@ -684,32 +750,47 @@ export interface State extends Kit.Ending {
   readonly handles: Map<Adapter.HandleId, HandleEntry>
   readonly groups: Groups.Groups
   readonly connections: Map<string, NetworkConnection.Id>
-  /** HTML drags Chromium started and the adapter intercepted, by page, until they are dropped or the page ends. */
+  /**
+   * HTML drags Chromium started and the adapter intercepted, by page, until they are dropped, canceled, their source
+   * renderer ends, or the page ends.
+   */
   readonly drags: Map<L1Target.NavigableId, DragEntry>
+  /**
+   * A held move's drag outcome while a late `Input.dragIntercepted` may still arrive, by page. Stays armed across
+   * subsequent held moves that start no drag, holds announcements arriving while a held move checks `mouseCommand`
+   * through `dragStarted`, and clears on a fresh press or when a subsequent held move starts a new drag.
+   */
+  readonly pendingDrag: Map<L1Target.NavigableId, PendingDrag>
   readonly interceptingDrags: Set<L1Target.NavigableId>
   /** The buttons each page's last mouse event left held, until the page ends. */
   readonly heldButtons: Map<L1Target.NavigableId, number>
   /**
    * The session, and its origin in the page's coordinates, that a page's touch input naming no frame went on when
-   * the touch started, until it ends or is canceled; the touch input between goes there too, while it lasts.
+   * the touch started, until it ends, is canceled, or that session ends or its renderer crashes; the touch input
+   * between goes there too, while it lasts.
    */
   readonly touchCapture: Map<L1Target.NavigableId, PointerTarget>
   /**
    * The session each page's held press went to, with the origin of its viewport in the page's, until every button
-   * is released or that frame detaches: the frame the press reached keeps the mouse, as a real mouse's frame does.
+   * is released, that session ends or its renderer crashes, or that frame detaches: the frame the press reached keeps
+   * the mouse, as a real mouse's frame does.
    */
   readonly pressedOn: Map<
     L1Target.NavigableId,
     PointerTarget
   >
   /**
-   * The session each page's last mouse event went on, until the page ends. The next one that goes on another first
-   * tells each out-of-process session the pointer leaves that it has left (`leaveSessions`).
+   * The session each page's last mouse event went on, until that session ends, its renderer crashes, or the page
+   * ends. The next one that goes on another first tells each out-of-process session the pointer leaves that it has
+   * left (`leaveSessions`).
    */
   readonly pointerOn: Map<L1Target.NavigableId, TargetEntry>
   /** Pages whose held Escape canceled an intercepted drag: its release is the drag's too, and isn't sent. */
   readonly escapeCanceled: Set<L1Target.NavigableId>
-  /** The frames each page's held press landed in, where its gesture named them, until every button is released or the frame detaches. */
+  /**
+   * The frames each page's held press landed in, where its gesture named them, until every button is released,
+   * its owner ends or crashes, or the frame detaches.
+   */
   readonly pressedIn: Map<L1Target.NavigableId, ReadonlyArray<FrameEntry>>
   /** A worker no page owns belongs to the context its target names. */
   readonly workerContexts: Map<TargetEntry, ContextEntry>
@@ -723,6 +804,11 @@ export interface State extends Kit.Ending {
   readonly connectWorkers: Array<ProtocolClient.Session>
   /** Whether a launch gave the whole browser a proxy, which a context created without one must not take. */
   launchProxy: boolean
+  /**
+   * The measured popup window frame height for the connected headless Chromium build, or undefined when the build is
+   * headed or its platform is unmeasured.
+   */
+  popupWindowFrame: number | undefined
 }
 
 /** A connection's empty state, with the release that retiring a request needs (`responses.ts`). */
@@ -796,6 +882,7 @@ export const make = (options: {
     groups: Groups.make(),
     connections: new Map(),
     drags: new Map(),
+    pendingDrag: new Map(),
     interceptingDrags: new Set(),
     heldButtons: new Map(),
     touchCapture: new Map(),
@@ -808,7 +895,8 @@ export const make = (options: {
     redundantBinding: `__strider:service-worker-redundant:${crypto.randomUUID()}`,
     attachedAtConnect: true,
     connectWorkers: [],
-    launchProxy: false
+    launchProxy: false,
+    popupWindowFrame: undefined
   }
   return state
 }
@@ -1198,3 +1286,7 @@ export const realmOf = (state: State, id: L1Target.RealmId): Effect.Effect<Realm
     () => Kit.gone({ _tag: "Realm", id }, new L1Target.RealmDestroyed({})),
     (realm) => !realm.ended
   )
+
+/** Whether the browser has reported a page or frame target's renderer gone, and not yet back. */
+export const rendererGone = (target: TargetEntry): boolean =>
+  target.gone !== undefined && Deferred.isDoneUnsafe(target.gone)

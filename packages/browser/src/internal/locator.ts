@@ -1305,7 +1305,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             ))
             return "done" as const
           }
-          yield* FileInputImpl.validateCount(owner.runtime, found.node, given.files.length, {
+          yield* FileInputImpl.checkSelection(owner.runtime, found.node, given.kinds, {
             page: Option.some(owner.page),
             at: budget.at,
             id

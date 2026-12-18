@@ -207,10 +207,8 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
               const page = yield* SharedContext.newPage
               yield* page.goto(url, { waitUntil: "load" })
               const out = page.locator("#out")
-              const decide = Effect.fnUntraced(function*(
-                handler: (
-                  chooser: FileChooser.Pending
-                ) => Effect.Effect<FileChooser.Decision, FileChooser.FileChooserError>
+              const decide = Effect.fnUntraced(function*<E>(
+                handler: (chooser: FileChooser.Pending) => Effect.Effect<FileChooser.Decision, E>
               ) {
                 const registration = yield* FileChooser.handle(page, handler)
                 yield* page.getByRole("button", { name: "Choose" }).click()

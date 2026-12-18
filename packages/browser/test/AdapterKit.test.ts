@@ -37,6 +37,7 @@ const control = (before: () => void = () => {}): ProtocolClient.FoldControl => (
   session: () => undefined,
   received: () => undefined,
   end: () => {},
+  failPending: () => {},
   run: (effect) =>
     Effect.suspend(() => {
       before()

@@ -140,7 +140,8 @@ const SharedChrome = Layer.unwrap(Effect.gen(function*() {
 - That lookup follows the environment's proxy: `HTTP_PROXY` for an `http:` endpoint, `HTTPS_PROXY` for an `https:`
   one through a `CONNECT` tunnel, and the lower-case names first. Hosts `NO_PROXY` lists are asked directly. The
   WebSocket itself is connected to directly.
-- Existing tabs are observed; [`inspect` or `control`](/docs/pages/attaching#access-levels) gives access for a
+- Existing tabs are observed (tabs whose page had already crashed before connecting aren't listed);
+  [`inspect` or `control`](/docs/pages/attaching#access-levels) gives access for a
   scope. The browser and its tabs stay as
   they were after the program; contexts Strider created close with the connection.
 - Several clients can attach at once.
@@ -293,6 +294,12 @@ replacing the event methods, or stopping `statechange` propagation keeps the wor
 [`method`](/docs/events/console) is `log`. `countReset`, `timeLog`, and `timeEnd` of a counter or timer that doesn't
 exist come as a warning, so they read as `warn`, and `countReset` of one that exists sends nothing. The capability
 `console.method` is `partial` here.
+
+**A crashed cross-site frame applies route changes on recovery, while overrides and init scripts reconcile on reload.**
+Routes and HTTP authentication challenge handling added or removed while an out-of-process frame is crashed apply to
+its first recovery navigation. Overrides (such as extra headers, emulation, and cache settings) and init scripts
+changed while crashed are reconciled when the frame reloads and apply to subsequent requests and documents; pre-crash
+settings and init scripts stay in force on the first recovery document.
 
 ## The raw protocol
 

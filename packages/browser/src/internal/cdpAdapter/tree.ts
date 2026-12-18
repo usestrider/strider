@@ -170,10 +170,13 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   state.pointerOn.delete(page.id)
   state.escapeCanceled.delete(page.id)
   state.drags.delete(page.id)
+  state.pendingDrag.delete(page.id)
   state.interceptingDrags.delete(page.id)
   endObligations(state, (obligation) => obligation.target.page === page, evidence)
   Deferred.doneUnsafe(page.ready, Effect.fail(Kit.gone({ _tag: "Page", id: page.id }, reason)))
   Deferred.doneUnsafe(page.treeRead, Effect.void)
+  // After delivery, so a connection that waits on it lists pages without this one even while facts are held
+  state.buffer.afterDelivery(Effect.sync(() => Deferred.doneUnsafe(page.rendererChecked, Effect.void)))
 }
 
 // ── Documents and navigations ─────────────────────────────────────────────────────────────────────────────

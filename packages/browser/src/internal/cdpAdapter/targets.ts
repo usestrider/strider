@@ -33,7 +33,14 @@ import * as Kit from "../adapterKit.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
-import { carryIntercepts, configureDedicatedWorker, configureTarget, configureWorker, type Setup } from "./declare.ts"
+import {
+  carryIntercepts,
+  configureDedicatedWorker,
+  configureTarget,
+  configureWorker,
+  reconcileTarget,
+  type Setup
+} from "./declare.ts"
 import * as HostBridge from "./hostBridge.ts"
 import * as Input from "./input.ts"
 import { frameUrl, targetKind } from "./mapping.ts"
@@ -54,10 +61,12 @@ import {
   type PageEntry,
   pageless,
   placement,
+  rendererGone,
   requestScope,
   settleUndecided,
   type State,
   type TargetEntry,
+  type WindowSize,
   type WorkerGate
 } from "./state.ts"
 import { addFrame, commit, contextFor, endNavigation, endPage, newFrame, removeRealm } from "./tree.ts"
@@ -76,6 +85,12 @@ const dialogs = (method: string) =>
 const initialProgress = (method: string) =>
   method.startsWith("Network.") || method === Page.frameStartedNavigating.method ||
   method === Fetch.requestPaused.method || method === Fetch.authRequired.method || dialogs(method)
+
+// A page's crash ends it while its sync waits, since the replies the sync waits on don't come from a renderer that
+// is gone (`snapshot`)
+const crash = (method: string) => method === Inspector.targetCrashed.method
+const dialogsOrCrash = (method: string) => crash(method) || dialogs(method)
+const initialProgressOrCrash = (method: string) => crash(method) || initialProgress(method)
 
 const newTarget = (
   state: State,
@@ -142,17 +157,17 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
         openerId: info.openerId,
         ready: Deferred.makeUnsafe(),
         treeRead: Deferred.makeUnsafe(),
+        rendererChecked: Deferred.makeUnsafe(),
         closing: undefined,
         closeRequested: undefined,
         ended: false
       }
-      const entry = { ...target, page }
-      entry.event.target = entry
-      state.targets.set(session, entry)
-      state.targetsById.set(info.targetId, entry)
+      Object.assign(target, { page })
+      state.targets.set(session, target)
+      state.targetsById.set(info.targetId, target)
       state.pages.set(page.id, page)
       // The main frame's id is the target's
-      const main = newFrame({ frameId: info.targetId, id: page.id, page, parent: undefined, owner: entry })
+      const main = newFrame({ frameId: info.targetId, id: page.id, page, parent: undefined, owner: target })
       state.frames.set(info.targetId, main)
       state.navigables.set(page.id, main)
       state.buffer.emit({
@@ -169,8 +184,8 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       })
       state.control.sync(
         session,
-        context.gate(state, entry, page, params.waitingForDebugger, state.attachedAtConnect),
-        params.waitingForDebugger ? initialProgress : dialogs
+        context.gate(state, target, page, params.waitingForDebugger, state.attachedAtConnect),
+        params.waitingForDebugger ? initialProgressOrCrash : dialogsOrCrash
       )
       return
     }
@@ -192,7 +207,7 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
         frame.owner = target
         handOver(state, frame)
       }
-      state.control.sync(session, gate(state, target, target.page, params.waitingForDebugger, false))
+      state.control.sync(session, gate(state, target, target.page, params.waitingForDebugger, false), crash)
       return
     }
     case "worker":
@@ -248,30 +263,56 @@ const interceptsWritten = (target: TargetEntry): void => {
   if (target.interceptsWritten !== undefined) Deferred.doneUnsafe(target.interceptsWritten, Effect.void)
 }
 
-/** A session ended: its target's realms end, and a page's session takes the page with it. */
-export const ended = (state: State, session: ProtocolClient.Session, reason: Protocol.SessionEnded) => {
-  const target = state.targets.get(session)
-  if (target === undefined) {
-    // The browser's session ended: so did every service worker Strider let go of
-    if (session.key === undefined) {
-      for (const worker of Array.from(state.releasedWorkers.values())) workerDestroyed(state, worker, Kit.closed(state))
-    }
-    return
-  }
-  if (target.ended) return
-  target.ended = true
+/**
+ * Drops per-target network, pause, auth, carried-header, drag, and input capture/pointer state, ends non-page
+ * obligations for `target`, and returns an out-of-process frame to its parent. Returns whether any carried
+ * redirect-header or credential-attempt hold on `target` was dropped, together with any other live targets whose
+ * credential-attempt holds were dropped and need their interception reconciled.
+ */
+const dropTargetState = (
+  state: State,
+  target: TargetEntry,
+  evidence: string
+): { readonly droppedOwnHold: boolean; readonly surviving: ReadonlySet<TargetEntry> } => {
   // Its requests' `ExtraInfo` and ends can't come now: their held responses go with the headers they have
   releaseHeld(
     state,
     (request) => request.target === target || request.responder === target || requestScope(request.target) === target
   )
-  release(target)
-  interceptsWritten(target)
   target.proxyAuth?.clear()
   target.unroutedAuthPauses?.clear()
-  // An out-of-process frame that ended moved back into its parent's process, which now owns it and its document
+  // Drop input capture, drag, and hover state before returning frame ownership to the parent so `each.owner === target` matches
+  if (target.page !== undefined) {
+    const pageId = target.page.id
+    if (state.pressedOn.get(pageId)?.target === target) state.pressedOn.delete(pageId)
+    if (state.touchCapture.get(pageId)?.target === target) state.touchCapture.delete(pageId)
+    if (state.pointerOn.get(pageId) === target) state.pointerOn.delete(pageId)
+    const pressed = state.pressedIn.get(pageId)
+    if (pressed?.some((each) => each.owner === target)) {
+      state.pressedIn.set(pageId, pressed.filter((each) => each.owner !== target))
+    }
+    const drag = state.drags.get(pageId)
+    if (drag !== undefined) {
+      if (drag.source === target) {
+        state.drags.delete(pageId)
+      } else if (drag.at?.target === target) {
+        drag.at = undefined
+        drag.entered = false
+      }
+    }
+    const pendingDrag = state.pendingDrag.get(pageId)
+    if (pendingDrag?.source === target) pendingDrag.dead = true
+  }
+  let droppedCarried = false
+  for (const [key, carried] of state.carried) {
+    if (carried.target === target) {
+      state.carried.delete(key)
+      droppedCarried = true
+    }
+  }
+  // An out-of-process frame whose renderer crashed or detached moves back under its parent until it reloads
   const frame = target.kind === "iframe" ? target.frame : undefined
-  if (frame !== undefined && !frame.removed && frame.parent !== undefined) {
+  if (frame !== undefined && !frame.removed && frame.parent !== undefined && frame.owner === target) {
     frame.owner = frame.parent.owner
     handOver(state, frame)
   }
@@ -287,27 +328,35 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
     state.awaitingInitiator.delete(key)
     state.earlyHeaders.delete(key)
   }
+  let droppedAttemptHold = false
+  const surviving = new Set<TargetEntry>()
   if (target.page === undefined) {
-    state.credentialsAttempted.delete(credentialsScope(target))
+    const scope = credentialsScope(target)
+    const own = state.credentialsAttempted.get(scope)
+    if (own !== undefined) {
+      for (const held of own.values()) {
+        if (held === target) droppedAttemptHold = true
+        else if (held !== undefined && !held.ended) surviving.add(held)
+      }
+      state.credentialsAttempted.delete(scope)
+    }
     if (target.kind === "shared_worker") {
       // A shared worker's main script pauses on its creating page or frame under `target.targetId`, while its
       // lifecycle ends here on the worker target.
       dropUnroutedAuthPauses(state, target, undefined, target.targetId)
-      const surviving = new Set<TargetEntry>()
       for (const attempted of state.credentialsAttempted.values()) {
         if (!attempted.has(target.targetId)) continue
         const held = attempted.get(target.targetId)
         attempted.delete(target.targetId)
-        if (held !== undefined && held !== target && !held.ended) surviving.add(held)
+        if (held === target) droppedAttemptHold = true
+        else if (held !== undefined && !held.ended) surviving.add(held)
       }
-      for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
     }
   } else {
     // A worker or frame target ending inside a live page can no longer finish its requests, so their chains'
     // attempts go with it; the page's other chains keep theirs, and any surviving target that held interception for
     // those chains is reconciled.
     const attempted = state.credentialsAttempted.get(credentialsScope(target))
-    const surviving = new Set<TargetEntry>()
     const endedRequests = target.kind === "page" ? undefined : new Map<string, Set<TargetEntry>>()
     for (const request of state.requests.values()) {
       if (request.target !== target && request.responder !== target) continue
@@ -324,7 +373,8 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
       if (attempted !== undefined) {
         const held = attempted.get(request.requestId)
         attempted.delete(request.requestId)
-        if (held !== undefined && held !== target && !held.ended) surviving.add(held)
+        if (held === target) droppedAttemptHold = true
+        else if (held !== undefined && !held.ended) surviving.add(held)
       }
     }
     if (endedRequests !== undefined && endedRequests.size > 0) {
@@ -334,14 +384,16 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
           obligation._tag === "PausedRequest" &&
           obligation.networkId !== undefined &&
           (endedRequests.get(obligation.networkId)?.has(obligation.target) ?? false),
-        `cdp: the ${target.kind}'s session ended (${reason.why})`
+        evidence
       )
     }
     if (attempted !== undefined) {
       for (const [networkId, held] of attempted) {
-        if (held === target) attempted.set(networkId, undefined)
+        if (held === target) {
+          attempted.set(networkId, undefined)
+          droppedAttemptHold = true
+        }
       }
-      for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
     }
   }
   // Its sockets' handshakes can no longer be sent
@@ -356,9 +408,102 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
         (target.kind === "shared_worker" &&
           obligation._tag === "PausedRequest" &&
           obligation.networkId === target.targetId),
-      `cdp: the ${target.kind}'s session ended (${reason.why})`
+      evidence
     )
   }
+  return { droppedOwnHold: droppedCarried || droppedAttemptHold, surviving }
+}
+
+/**
+ * A target's renderer is gone. A page ends as crashed first, and its session ends once that end is delivered
+ * (`afterDelivery`), failing pending commands and any sent after. An out-of-process frame's target and session stay
+ * open until detach, since Chromium reuses the same session when the frame reloads: only renderer state and held
+ * responses drop, pending commands fail through `FoldControl.failPending`, its frame returns to its parent until
+ * reload (`reloaded`), and renderer-side declarations skip it while recording missed changes (browser-process
+ * `Fetch` writes still apply immediately). Any other target's session is left alone (a service worker sends
+ * `Inspector.targetCrashed` when it stops and restarts on the same session).
+ */
+const crashed = (state: State, target: TargetEntry, evidence: string, received: number) => {
+  if (target.kind !== "page" && target.kind !== "iframe") return
+  if (rendererGone(target)) return
+  Deferred.doneUnsafe(target.gone ??= Deferred.makeUnsafe<number>(), Effect.succeed(received))
+  if (target.kind === "page") {
+    const session = target.session
+    const end = Effect.sync(() => state.control.end(session, "crashed"))
+    if (target.page !== undefined) {
+      endPage(state, target.page, new L1Target.PageCrashed({}), evidence)
+      state.buffer.afterDelivery(end)
+    } else state.buffer.later(end)
+  } else if (target.kind === "iframe") {
+    rendererEnded(state, target)
+  }
+}
+
+const rendererEnded = (state: State, target: TargetEntry) => {
+  Deferred.doneUnsafe(target.rendererChecked ??= Deferred.makeUnsafe(), Effect.void)
+  const { droppedOwnHold, surviving } = dropTargetState(state, target, "cdp: the iframe's renderer crashed")
+  const pageEnd = target.page === undefined ? undefined : state.endedPages.get(target.page.id)
+  for (const realm of Array.from(state.realms.values())) {
+    if (realm.target === target) {
+      removeRealm(state, realm, pageEnd ?? state.browserEnd ?? new L1Target.RealmDestroyed({}))
+    }
+  }
+  for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
+  const session = target.session
+  state.buffer.later(
+    Effect.sync(() => state.control.failPending(session, "crashed")).pipe(
+      Effect.andThen(() =>
+        droppedOwnHold && !target.ended ? carryIntercepts(state, target).pipe(Effect.ignore) : Effect.void
+      )
+    )
+  )
+}
+
+/**
+ * A crashed frame target has a renderer again, after its frame was navigated: its frame returns to it immediately,
+ * then its model is rebuilt from a fresh frame tree and its declarations are reconciled (`reconcileTarget`).
+ * Chromium keeps the session attached across crash and reload: `Runtime` is disabled and enabled again after
+ * `Page.getFrameTree` so contexts are replayed behind the snapshot, while `Page.setLifecycleEventsEnabled({ enabled: true })`
+ * replays readiness on Chromium 155 without needing to be disabled first.
+ */
+const reloaded = (state: State, target: TargetEntry) => {
+  if (target.kind !== "iframe" || target.ended || target.page === undefined || !rendererGone(target)) return
+  target.gone = undefined
+  target.rendererChecked = undefined
+  const frame = target.frame
+  if (frame !== undefined && !frame.removed && frame.owner !== target) {
+    frame.owner = target
+    handOver(state, frame)
+  }
+  state.control.sync(
+    target.session,
+    snapshot(state, target, target.page, false, false, false, Effect.void, false, true).pipe(Effect.scoped),
+    initialProgressOrCrash
+  )
+}
+
+/** A session ended: its target's realms end, and a page's session takes the page with it. */
+export const ended = (state: State, session: ProtocolClient.Session, reason: Protocol.SessionEnded) => {
+  const target = state.targets.get(session)
+  if (target === undefined) {
+    // The browser's session ended: so did every service worker Strider let go of
+    if (session.key === undefined) {
+      for (const worker of Array.from(state.releasedWorkers.values())) workerDestroyed(state, worker, Kit.closed(state))
+    }
+    return
+  }
+  endTarget(state, target, reason)
+}
+
+const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEnded) => {
+  const session = target.session
+  if (target.ended) return
+  target.ended = true
+  Deferred.doneUnsafe(target.rendererChecked ??= Deferred.makeUnsafe(), Effect.void)
+  release(target)
+  interceptsWritten(target)
+  const { surviving } = dropTargetState(state, target, `cdp: the ${target.kind}'s session ended (${reason.why})`)
+  for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
   state.targets.delete(session)
   if (state.targetsById.get(target.targetId) === target) state.targetsById.delete(target.targetId)
   // A service worker Strider let go of runs until Chromium ends it, which `Target.targetDestroyed` reports
@@ -432,7 +577,7 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
   }
   const target = state.targets.get(session)
   if (target?.kind === "page" && target.page !== undefined) {
-    state.control.sync(session, snapshot(state, target, target.page, false, false).pipe(Effect.scoped))
+    state.control.sync(session, snapshot(state, target, target.page, false, false).pipe(Effect.scoped), crash)
   } else {
     state.control.sync(session, Effect.succeed({ through: 0, apply: Effect.void }))
   }
@@ -488,7 +633,8 @@ const installTree = (state: State, target: TargetEntry, tree: Page.FrameTree, ad
 }
 
 interface InitialSnapshot {
-  readonly result: Page.GetFrameTreeResult
+  /** The frame tree, or none for a page that ended first, as by a crash. */
+  readonly result: Page.GetFrameTreeResult | undefined
   readonly received: number
   readonly failure: Option.Option<Protocol.ProtocolError>
 }
@@ -513,14 +659,16 @@ const snapshot = Effect.fnUntraced(function*(
   configure: boolean,
   waiting = false,
   release = Effect.void,
-  paused = waiting
+  paused = waiting,
+  replay = false
 ): Effect.fn.Return<ProtocolClient.Synced, Protocol.ProtocolError, Scope.Scope> {
   const on = Protocol.on(target.session)
   // The folder watch goes in every document a page or frame target creates, before the page's scripts, and in the
   // ones a running target already has (`folderWatchScript` in input.ts). A target paused before its first document
   // has none, and a frame target paused there would answer an evaluation only once it resumes. A target that
   // refuses the script still sets folders: the wait installs the watch as it's armed, behind the page's listeners.
-  const watch = configure && page !== undefined && (target.kind === "page" || target.kind === "iframe")
+  const watch = (configure || replay) && !target.folderWatchInstalled && page !== undefined &&
+      (target.kind === "page" || target.kind === "iframe")
     ? Option.some(Page.addScriptToEvaluateOnNewDocument({
       source: Input.folderWatchScript,
       worldName: WorldNames.wire(state.worlds, Input.utilityWorld.name),
@@ -530,9 +678,46 @@ const snapshot = Effect.fnUntraced(function*(
   const read = Effect.sync(() => {
     if (page !== undefined && target.kind === "page") Deferred.doneUnsafe(page.treeRead, Effect.void)
   })
-  const initialized = waiting
-    ? Effect.gen(function*(): Effect.fn.Return<InitialSnapshot, Protocol.ProtocolError, Scope.Scope> {
-      const scope = yield* Effect.scope
+  // A page or frame target whose renderer is gone, as one that crashed before this connection attached, answers
+  // none of the commands below until it has a renderer again. The browser answers `Inspector.enable` itself, and for
+  // such a target reports `Inspector.targetCrashed` before the reply (recorded on Chromium 155, for a page and for
+  // an out-of-process frame). So it goes first, the crash is folded during the sync, and the snapshot then stops
+  // waiting, with no tree. A resync and a reload run the same way.
+  const crashable = target.kind === "page" || target.kind === "iframe"
+  const gone = crashable ? (target.gone ??= Deferred.makeUnsafe<number>()) : undefined
+  const inspect = Effect.fnUntraced(function*(scope: Scope.Scope) {
+    if (!crashable) return undefined
+    // Allocate before sending `Inspector.enable`, so a crash folding during the write completes the same deferred.
+    // Once what came before the reply is folded, any crash it reported has been folded too: for a crashed page or
+    // frame, `endPage`'s `afterDelivery` or `rendererEnded` completes `done` instead, so `connect` sees a crashed
+    // page removed before listing pages.
+    const done = target.kind === "page" ? page?.rendererChecked : (target.rendererChecked ??= Deferred.makeUnsafe())
+    const reply = yield* target.session.start(Inspector.enable(), scope)
+    const checked = done === undefined ? Effect.void : reply.pipe(
+      Effect.exit,
+      Effect.andThen(state.control.run(Effect.sync(() => {
+        if (!(target.kind === "page" && page?.ended) && !rendererGone(target)) {
+          Deferred.doneUnsafe(done, Effect.void)
+        }
+      })))
+    )
+    return { reply, checked }
+  })
+  const untilEnded = (
+    inspector: Effect.Success<ReturnType<typeof inspect>>,
+    waiting: Effect.Effect<InitialSnapshot, Protocol.ProtocolError, Scope.Scope>
+  ): Effect.Effect<InitialSnapshot, Protocol.ProtocolError, Scope.Scope> =>
+    gone === undefined || inspector === undefined ? waiting : Effect.raceFirst(
+      Effect.all([inspector.checked, waiting], { concurrency: "unbounded" }).pipe(
+        Effect.map(([, snapshot]) => snapshot)
+      ),
+      Deferred.await(gone).pipe(
+        Effect.map((received): InitialSnapshot => ({ result: undefined, received, failure: Option.none() }))
+      )
+    )
+  // A target waiting for the debugger has its setup queued and sent with its resume, and then awaited
+  const staged = Effect.fnUntraced(
+    function*(scope: Scope.Scope): Effect.fn.Return<InitialSnapshot, Protocol.ProtocolError, Scope.Scope> {
       const replies: Array<Effect.Effect<void, Protocol.ProtocolError>> = []
       const declarations: Array<Effect.Effect<void, Protocol.ProtocolError>> = []
       const setup: Setup = {
@@ -563,7 +748,16 @@ const snapshot = Effect.fnUntraced(function*(
       replies.push((yield* target.session.start(Runtime.enable(), scope)).pipe(Effect.asVoid))
       // What the browser writes to the console itself comes only through the Log domain
       yield* enable(Log.enable())
-      if (Option.isSome(watch)) replies.push((yield* target.session.start(watch.value, scope)).pipe(Effect.ignore))
+      if (Option.isSome(watch)) {
+        replies.push((yield* target.session.start(watch.value, scope)).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              target.folderWatchInstalled = true
+            })
+          ),
+          Effect.ignore
+        ))
+      }
       // Browser-owned workers must not wait on a second session here.
       replies.push((yield* target.session.start(autoAttach, scope)).pipe(Effect.asVoid))
       const written = page === undefined ? Effect.void : configureTarget(state, target, page, setup)
@@ -577,35 +771,79 @@ const snapshot = Effect.fnUntraced(function*(
             Effect.map((failures) => failures.find(Option.isSome) ?? Option.none())
           )
       ], { concurrency: "unbounded" })
-      return { ...snapshot, failure: Option.orElse(writeFailure, () => declarationFailure) }
-    })
-    : Effect.gen(function*(): Effect.fn.Return<InitialSnapshot, Protocol.ProtocolError, Scope.Scope> {
-      yield* Effect.all([
-        Page.enable().pipe(on),
-        Network.enable({}).pipe(on),
-        page?.context.ignoreCertificateErrors
-          ? Security.setIgnoreCertificateErrors({ ignore: true }).pipe(on)
-          : Effect.void,
-        Option.isSome(watch) ? watch.value.pipe(on, Effect.ignore) : Effect.void
-      ], { concurrency: "unbounded", discard: true })
-      const tree = yield* target.session.sendSequenced(Page.getFrameTree())
-      yield* read
-      // Enabled after the tree, as the gate does, so the lifecycle events Chromium replays for its documents are
-      // folded on top of it
-      yield* Effect.all([
-        Page.setLifecycleEventsEnabled({ enabled: true }).pipe(on),
-        Runtime.enable().pipe(on),
-        Log.enable().pipe(on)
-      ], { concurrency: "unbounded", discard: true })
-      yield* autoAttach.pipe(on)
-      const failure = yield* (configure && page !== undefined ? configureTarget(state, target, page) : Effect.void)
-        .pipe(Effect.flip, Effect.option)
-      return { ...tree, failure }
-    })
+      const failure = Option.orElse(writeFailure, () => declarationFailure)
+      if (configure && page !== undefined && Option.isNone(failure)) target.configured = true
+      return { ...snapshot, failure }
+    }
+  )
+  const unstaged = Effect.gen(function*(): Effect.fn.Return<InitialSnapshot, Protocol.ProtocolError, Scope.Scope> {
+    yield* Effect.all([
+      Page.enable().pipe(on),
+      Network.enable({}).pipe(on),
+      page?.context.ignoreCertificateErrors
+        ? Security.setIgnoreCertificateErrors({ ignore: true }).pipe(on)
+        : Effect.void,
+      Option.isSome(watch)
+        ? watch.value.pipe(
+          on,
+          Effect.tap(() =>
+            Effect.sync(() => {
+              target.folderWatchInstalled = true
+            })
+          ),
+          Effect.ignore
+        )
+        : Effect.void
+    ], { concurrency: "unbounded", discard: true })
+    const tree = yield* target.session.sendSequenced(Page.getFrameTree())
+    yield* read
+    // An enabled Runtime reports existing contexts only when disabled and enabled again; Chromium 155 replays
+    // lifecycle events on `setLifecycleEventsEnabled({ enabled: true })` without needing `{ enabled: false }` first.
+    if (replay) yield* Runtime.disable().pipe(on)
+    // Enabled after the tree, as the gate does, so the lifecycle events Chromium replays for its documents are
+    // folded on top of it
+    yield* Effect.all([
+      Page.setLifecycleEventsEnabled({ enabled: true }).pipe(on),
+      Runtime.enable().pipe(on),
+      Log.enable().pipe(on)
+    ], { concurrency: "unbounded", discard: true })
+    yield* autoAttach.pipe(on)
+    const failure = yield* (
+      page === undefined
+        ? Effect.void
+        : configure
+        ? configureTarget(state, target, page)
+        : replay
+        ? reconcileTarget(state, target, page)
+        : Effect.void
+    ).pipe(Effect.flip, Effect.option)
+    return { ...tree, failure }
+  })
+  const initialized = Effect.gen(function*() {
+    const scope = yield* Effect.scope
+    const inspector = yield* inspect(scope)
+    return yield* untilEnded(inspector, waiting ? staged(scope) : unstaged)
+  }).pipe(
+    // `failPending` can settle an in-flight snapshot command before `Deferred.await(gone)` wins `raceFirst`;
+    // treat that crash as a clean empty snapshot rather than `SyncFailed` / `modelUnavailable`.
+    Effect.catch((error) =>
+      gone !== undefined && Deferred.isDoneUnsafe(gone)
+        ? Deferred.await(gone).pipe(
+          Effect.map((received): InitialSnapshot => ({ result: undefined, received, failure: Option.none() }))
+        )
+        : Effect.fail(error)
+    )
+  )
   const { result, received, failure } = yield* initialized
   return {
     through: received,
     apply: Effect.suspend(() => {
+      // A target whose renderer went during the sync, or after it but before this is installed, has nothing to
+      // install: its crash ended the page, or dropped what the frame's renderer held
+      if (
+        result === undefined || target.ended || (gone !== undefined && Deferred.isDoneUnsafe(gone)) ||
+        (target.kind === "page" && page?.ended)
+      ) return state.buffer.flush
       installTree(state, target, result.frameTree, adopted)
       if (page !== undefined && target.kind === "page") {
         if (failure._tag === "Some") {
@@ -627,11 +865,15 @@ const snapshot = Effect.fnUntraced(function*(
 const gate = Effect.fnUntraced(
   function*(state: State, target: TargetEntry, page: PageEntry | undefined, waiting: boolean, adopted: boolean) {
     let resumed = false
-    const release = resume(target.session, waiting).pipe(Effect.tap(() =>
-      Effect.sync(() => {
-        resumed = true
-      })
-    ))
+    const release = Effect.suspend(() =>
+      rendererGone(target)
+        ? Effect.void
+        : resume(target.session, waiting).pipe(Effect.tap(() =>
+          Effect.sync(() => {
+            resumed = true
+          })
+        ))
+    )
     // Only a page's setup is staged: queued and sent together with the resume. An iframe that is waiting for the
     // debugger finishes its setup while still paused, then resumes in `Synced.after` once its snapshot and held
     // events have folded and its session is unheld, so post-resume events fold in wire order rather than parking
@@ -895,33 +1137,41 @@ export const installHostBridgeGates = Effect.fnUntraced(
   }
 )
 
-/**
- * A page's or an out-of-process frame's renderer crashed. Chromium keeps its session attached but answers nothing
- * sent on it, so the session ends, with the sessions under it (a page's workers and out-of-process frames): the
- * commands waiting on them fail at once, and so does any sent after, rather than each waiting out its deadline. A
- * page ends as crashed first, and its session once that end is delivered, which another page's held response can
- * delay, so what waits on the page sees `PageCrashed`. A crashed out-of-process frame leaves its page open; its realms
- * go as when its session detaches. Its session ends without waiting for delivery: no end of the frame's own comes
- * first, and a document response it holds is released only by that session's end (`ended`).
- *
- * Any other target's session is left alone: for a service worker the event means that it stopped, and the same
- * session carries its restart (`Inspector.targetReloadedAfterCrash`).
- */
-const crashed = (state: State, target: TargetEntry, evidence: string) => {
-  if (target.kind !== "page" && target.kind !== "iframe") return
-  const session = target.session
-  const end = Effect.sync(() => state.control.end(session, "crashed"))
-  if (target.kind === "page" && target.page !== undefined) {
-    endPage(state, target.page, new L1Target.PageCrashed({}), evidence)
-    state.buffer.afterDelivery(end)
-  } else state.buffer.later(end)
-}
-
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * The width and height a `window.open` call's features ask for, as `width` or `innerWidth` and `height` or
+ * `innerHeight`, or undefined unless they give both as positive numbers: a window asked for one side only is
+ * left at its default size.
+ */
+const askedSize = (features: ReadonlyArray<string>): WindowSize | undefined => {
+  let width = 0
+  let height = 0
+  for (const feature of features) {
+    const match = /^(?:inner)?(width|height)=(\d+)/i.exec(feature.trim())
+    if (match === null) continue
+    const value = Number(match[2])
+    if (match[1]!.toLowerCase() === "width") width = value
+    else height = value
+  }
+  return width > 0 && height > 0 ? { width, height } : undefined
+}
 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Target.attachedToTarget, (params, { state, target }) => attached(state, target, params))
+    // Arrives on the opener's page or out-of-process frame session before its popup attaches, and for a call the
+    // browser blocks, which opens nothing
+    .on(Page.windowOpen, (params, { state, target }) => {
+      if (
+        state.popupWindowFrame === undefined ||
+        (target?.kind !== "page" && target?.kind !== "iframe") ||
+        target.page === undefined ||
+        target.page.ended
+      ) return
+      const size = askedSize(params.windowFeatures)
+      if (size !== undefined) (target.page.windowOpens ??= []).push(size)
+    })
     // The session's own end, delivered by `ended`, carries everything
     .on(Target.detachedFromTarget, () => {})
     // Discovery reports only service workers: one Strider let go of has ended. One destroyed before its detach
@@ -977,14 +1227,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Inspector.workerScriptLoaded, (_params, { target }) => {
       if (target !== undefined) release(target)
     })
-    // Both crash events end only a page's or an out-of-process frame's session: a service worker that merely stops
-    // sends `Inspector.targetCrashed` too, and needs its session to start again
-    .on(Target.targetCrashed, (params, { state }) => {
+    // Both crash events end a page's session and drop a frame's renderer state without ending its session: a service
+    // worker that merely stops sends `Inspector.targetCrashed` too, and needs its session to start again
+    .on(Target.targetCrashed, (params, { state, received }) => {
       const target = state.targetsById.get(params.targetId)
-      if (target !== undefined) crashed(state, target, "cdp:Target.targetCrashed")
+      if (target !== undefined) crashed(state, target, "cdp:Target.targetCrashed", received)
     })
-    .on(Inspector.targetCrashed, (_params, { state, target }) => {
-      if (target !== undefined) crashed(state, target, "cdp:Inspector.targetCrashed")
+    .on(Inspector.targetCrashed, (_params, { state, target, received }) => {
+      if (target !== undefined) crashed(state, target, "cdp:Inspector.targetCrashed", received)
     })
     // A service worker that stopped, as `ServiceWorker.stopWorker` stops one, starts again on the session that
     // holds it, with no new attach: `Inspector.targetCrashed`, then this event, then its old realm cleared and a new
@@ -992,14 +1242,19 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     // worker resumed after the flush without holding the already-live session (the `Debugger` domain was disabled
     // after its first start). The rest of its gate's setup holds across the restart: the session's domains and
     // bindings stay enabled, its interception and overrides stay written (recorded on Chromium 155). A shared worker
-    // that ends detaches, and one started again is a new target
+    // that ends detaches, and one started again is a new target. A crashed out-of-process frame reloads on its
+    // session too, rebuilding its model and reconciling its declarations.
     .on(Inspector.targetReloadedAfterCrash, (_params, { state, target }) => {
-      if (target?.kind !== "service_worker") return
-      target.watched = undefined
-      state.buffer.later(
-        Effect.all([
-          ...armRedundancyWatch(state, target),
-          resume(target.session, true)
-        ], { concurrency: "unbounded", discard: true })
-      )
+      if (target === undefined) return
+      if (target.kind === "service_worker") {
+        target.watched = undefined
+        state.buffer.later(
+          Effect.all([
+            ...armRedundancyWatch(state, target),
+            resume(target.session, true)
+          ], { concurrency: "unbounded", discard: true })
+        )
+      } else if (target.kind === "iframe") {
+        reloaded(state, target)
+      }
     })
