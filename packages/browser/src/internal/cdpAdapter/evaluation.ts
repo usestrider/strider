@@ -628,7 +628,9 @@ const matchesCallFrame = (line: string, frame: Runtime.CallFrame): boolean => {
  * Offset in `description` where the real V8 stack frames matching `details.stackTrace.callFrames` begin. Walks
  * backward over trailing contiguous `"\n    at "` lines, skipping native frames omitted from `callFrames` after the
  * top frame matches. Prefers the earliest trailing offset matching every frame in `callFrames`; falls back to
- * `firstFrame` when `description`'s frames are a prefix of `callFrames` (e.g. `Error.stackTraceLimit` truncation).
+ * `firstFrame` when `description`'s complete frame list starts at `firstFrame` and matches either a prefix of
+ * `callFrames` (e.g. `Error.stackTraceLimit` truncation) or a trailing suffix of `callFrames` (e.g. a stack captured
+ * with `Error.captureStackTrace(tmp, leaf)` that omits leading throw-site frames).
  */
 const realFramesStart = (
   description: string,
@@ -649,23 +651,28 @@ const realFramesStart = (
   if (offsets.length === 0) return undefined
   offsets.reverse()
   lines.reverse()
-  const matchFrom = (start: number): number | undefined => {
-    let frameIndex = 0
+  const matchFrom = (start: number, frameOffset = 0): number | undefined => {
+    let frameIndex = frameOffset
     for (let i = start; i < lines.length; i++) {
       const line = lines[i]!
       if (frameIndex < callFrames.length && matchesCallFrame(line, callFrames[frameIndex]!)) {
         frameIndex++
         continue
       }
-      if (frameIndex > 0 && isNativeFrameLine(line)) continue
+      if (frameIndex > frameOffset && isNativeFrameLine(line)) continue
       return undefined
     }
-    return frameIndex > 0 ? frameIndex : undefined
+    return frameIndex > frameOffset ? frameIndex : undefined
   }
   for (let start = 0; start < lines.length; start++) {
     if (matchFrom(start) === callFrames.length) return offsets[start]
   }
-  if (offsets[0] === firstFrame && matchFrom(0) !== undefined) return offsets[0]
+  if (offsets[0] === firstFrame) {
+    if (matchFrom(0) !== undefined) return offsets[0]
+    for (let frameOffset = 1; frameOffset < callFrames.length; frameOffset++) {
+      if (matchFrom(0, frameOffset) === callFrames.length) return offsets[0]
+    }
+  }
   return undefined
 }
 
@@ -677,7 +684,10 @@ const allV8Frames = (tail: string): boolean =>
  * Where V8's appended stack frames start in `description` when `message` wasn't matched from the preview (`0` to
  * `description.length`, where `description.length` means no frames were appended). Uses `stackHint`, `callFrames`,
  * and `canRepeatTail` so repeated recursive frames are not absorbed into `message`, while genuine V8 repeated-tail
- * messages still split at the boundary between the message and its echoed tail.
+ * messages split at the boundary between the message and its echoed tail: when `realFramesStart` cannot locate the
+ * real frames, a repeated tail of V8 location-frame lines is still preserved if `ownStack`'s header confirmed the
+ * message (`Prefix` or `Unknown` with `headerPrefix`), and rejected by `allV8Frames` only when both `ownStack` and
+ * `callFrames` are absent or unmatched.
  */
 const stackStart = (
   description: string,
@@ -715,6 +725,7 @@ const stackStart = (
     if (matchesHint(realStart)) return realStart
   }
   if (repeatable) {
+    const headerMatched = hint._tag === "Prefix" || hint.headerPrefix !== undefined
     // V8 builds an Error's description as `name: message` plus `stack` from its first `\n    at `; when `message`
     // itself contains `\n    at `, the tail from that line repeats verbatim right after the message.
     for (
@@ -725,7 +736,7 @@ const stackStart = (
       const tail = description.slice(firstFrame, end)
       const after = end + tail.length
       if (
-        !allV8Frames(tail) &&
+        (headerMatched || !allV8Frames(tail)) &&
         description.startsWith(tail, end) &&
         (after === description.length || description.startsWith(frameLine, after)) &&
         !description.startsWith(tail, after)
