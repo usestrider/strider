@@ -34,6 +34,7 @@ import * as CaptureGuard from "../src/internal/bidiAdapter/captureGuard.ts"
 import * as Contexts from "../src/internal/bidiAdapter/contexts.ts"
 import * as Declare from "../src/internal/bidiAdapter/declare.ts"
 import * as Evaluation from "../src/internal/bidiAdapter/evaluation.ts"
+import * as Geometry from "../src/internal/bidiAdapter/geometry.ts"
 import * as HostBridge from "../src/internal/bidiAdapter/hostBridge.ts"
 import * as Navigation from "../src/internal/bidiAdapter/navigation.ts"
 import * as Network from "../src/internal/bidiAdapter/network.ts"
@@ -13034,5 +13035,616 @@ describe("BiDi uncaught exception stack", () => {
       for (const [index, entry] of cases.entries()) {
         assert.deepStrictEqual(exceptions[index]!.exception.stack, entry.expected, entry.text)
       }
+    }))
+})
+
+describe("BiDi null realm lookup retry", () => {
+  const nullRealmError = (method: string) =>
+    new Protocol.ProtocolError({
+      reason: new Protocol.Rejected({
+        method,
+        reason: "Unrecognized",
+        code: "unknown error",
+        description: `TypeError: can't access property "context", realm is null`
+      })
+    })
+
+  it.effect("retries evaluate initial call and settle on exact null realm lookup and stops at 8 retries", () =>
+    Effect.gen(function*() {
+      // Initial call succeeds on retry 2; settle succeeds on retry 1
+      let initialAttempts = 0
+      let settleAttempts = 0
+      const world = yield* withPage({
+        "script.callFunction": Effect.suspend<unknown, Protocol.ProtocolError, never>(() => {
+          if (initialAttempts < 3) {
+            initialAttempts++
+            if (initialAttempts < 3) return Effect.fail(nullRealmError("script.callFunction"))
+            return Effect.succeed({
+              type: "success",
+              realm: "R1",
+              result: { type: "object", handle: "H1" }
+            })
+          }
+          settleAttempts++
+          if (settleAttempts === 1) return Effect.fail(nullRealmError("script.callFunction"))
+          return Effect.succeed({
+            type: "success",
+            realm: "R1",
+            result: { type: "string", value: "settled" }
+          })
+        }),
+        "script.disown": {}
+      })
+      const result = yield* Evaluation.evaluate(world.state, world.realm.id, {
+        functionDeclaration: "() => ({ then: (resolve) => resolve('settled') })",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      })
+      assert.strictEqual(initialAttempts, 3)
+      assert.strictEqual(settleAttempts, 2)
+      assert.deepStrictEqual(result, { _tag: "Value", value: { type: "string", value: "settled" } })
+
+      // Persistent null realm lookup stops after 1 initial attempt + 8 retries (9 sends) and fails with ProtocolError
+      let persistentAttempts = 0
+      const persistent = yield* withPage({
+        "script.callFunction": Effect.suspend(() => {
+          persistentAttempts++
+          return Effect.fail(nullRealmError("script.callFunction"))
+        })
+      })
+      const persistentError = yield* Evaluation.evaluate(persistent.state, persistent.realm.id, {
+        functionDeclaration: "() => 1",
+        arguments: [],
+        awaitPromise: false,
+        result: "value",
+        userActivation: false
+      }).pipe(Effect.flip)
+      assert.strictEqual(persistentAttempts, 9)
+      assert.strictEqual(persistentError.reason._tag, "Protocol")
+      assert.isUndefined(persistentError.unsent)
+    }))
+
+  it.effect("does not retry non-matching rejections on realm-addressed calls", () =>
+    Effect.gen(function*() {
+      const nonMatching: ReadonlyArray<Protocol.ProtocolError> = [
+        new Protocol.ProtocolError({
+          reason: new Protocol.Rejected({
+            method: "script.callFunction",
+            reason: "Unrecognized",
+            code: "javascript error",
+            description: `TypeError: can't access property "context", realm is null`
+          })
+        }),
+        new Protocol.ProtocolError({
+          reason: new Protocol.Rejected({
+            method: "script.callFunction",
+            reason: "Unrecognized",
+            code: "unknown error",
+            description: `TypeError: can't access property "context", other is null`
+          })
+        }),
+        new Protocol.ProtocolError({
+          reason: new Protocol.Rejected({
+            method: "script.callFunction",
+            reason: "InvalidArgument",
+            code: "unknown error",
+            description: `TypeError: can't access property "context", realm is null`
+          })
+        }),
+        new Protocol.ProtocolError({
+          reason: new Protocol.NoReply({
+            method: "script.callFunction",
+            timeout: Duration.seconds(1)
+          })
+        })
+      ]
+      for (const failure of nonMatching) {
+        let attempts = 0
+        const { realm, state } = yield* withPage({
+          "script.callFunction": Effect.suspend(() => {
+            attempts++
+            return Effect.fail(failure)
+          })
+        })
+        const exit = yield* Effect.exit(
+          Evaluation.evaluate(state, realm.id, {
+            functionDeclaration: "() => 1",
+            arguments: [],
+            awaitPromise: false,
+            result: "value",
+            userActivation: false
+          })
+        )
+        assert.isTrue(Exit.isFailure(exit))
+        assert.strictEqual(attempts, 1)
+      }
+    }))
+
+  it.effect("retries evaluate disown, stackOf, releaseHandles, geometry.read, hostBridge.prepare, and navigation.traverse", () =>
+    Effect.gen(function*() {
+      // 1. evaluation.ts stackOf + disown (detached cleanup on thrown error with handle)
+      let stackAttempts = 0
+      let disownAttempts = 0
+      const disownDone = yield* Deferred.make<void>()
+      const evalWorld = yield* withPage({
+        "script.callFunction": Effect.suspend<unknown, Protocol.ProtocolError, never>(() => {
+          // First call is evaluate returning an Error exception with a handle; subsequent calls are stackOf
+          if (stackAttempts === 0) {
+            stackAttempts = 1
+            return Effect.succeed({
+              type: "exception",
+              realm: "R1",
+              exceptionDetails: {
+                columnNumber: 0,
+                lineNumber: 0,
+                text: "Error: boom",
+                stackTrace: { callFrames: [] },
+                exception: { type: "error", handle: "E1" }
+              }
+            })
+          }
+          stackAttempts++
+          if (stackAttempts === 2) return Effect.fail(nullRealmError("script.callFunction"))
+          return Effect.succeed({
+            type: "success",
+            realm: "R1",
+            result: { type: "string", value: "boom@https://example.test/app.js:3:5" }
+          })
+        }),
+        "script.disown": Effect.suspend(() => {
+          disownAttempts++
+          if (disownAttempts === 1) return Effect.fail(nullRealmError("script.disown"))
+          return Deferred.succeed(disownDone, undefined).pipe(Effect.as({}))
+        })
+      })
+      const evalResult = yield* Evaluation.evaluate(evalWorld.state, evalWorld.realm.id, {
+        functionDeclaration: "() => { throw new Error('boom') }",
+        arguments: [],
+        awaitPromise: false,
+        result: "handle",
+        userActivation: false
+      })
+      assert.strictEqual(stackAttempts, 3)
+      yield* Deferred.await(disownDone)
+      assert.strictEqual(disownAttempts, 2)
+      assert.strictEqual(evalResult._tag, "Exception")
+      if (evalResult._tag === "Exception") {
+        assert.isTrue(Option.isSome(evalResult.stack))
+      }
+
+      // 2. evaluation.ts releaseHandles
+      let releaseAttempts = 0
+      const releaseWorld = yield* withPage({
+        "script.disown": Effect.suspend(() => {
+          releaseAttempts++
+          return releaseAttempts < 3 ? Effect.fail(nullRealmError("script.disown")) : Effect.succeed({})
+        })
+      })
+      const handleId = releaseWorld.state.ids.handle()
+      releaseWorld.state.handles.set(handleId, {
+        handle: "H1" as Script.Handle,
+        realm: releaseWorld.realm.bidi
+      })
+      yield* Evaluation.releaseHandles(releaseWorld.state, [handleId])
+      assert.strictEqual(releaseAttempts, 3)
+
+      // 3. geometry.ts read
+      let geometryAttempts = 0
+      const geometryWorld = yield* withPage({
+        "script.callFunction": Effect.suspend(() => {
+          geometryAttempts++
+          if (geometryAttempts < 3) return Effect.fail(nullRealmError("script.callFunction"))
+          return Effect.succeed({
+            type: "success",
+            realm: "U1",
+            result: {
+              type: "object",
+              value: [
+                ["data", {
+                  type: "string",
+                  value: JSON.stringify({
+                    quads: [],
+                    matrix: null,
+                    width: 10,
+                    height: 20,
+                    contentX: 0,
+                    contentY: 0,
+                    pixelRatio: 1,
+                    hint: null
+                  })
+                }],
+                ["ancestors", { type: "array", value: [] }]
+              ]
+            }
+          })
+        })
+      })
+      const utility: State.RealmEntry = {
+        id: geometryWorld.state.ids.realm(),
+        bidi: "U1" as Script.Realm,
+        aliases: new Set(),
+        aliasIds: new Set(),
+        navigable: geometryWorld.page,
+        world: { _tag: "Isolated", name: "__strider_utility__" },
+        origin: "null",
+        ended: false,
+        pending: false,
+        held: [],
+        workers: new Set(),
+        heldRegain: new Map(),
+        regainedLogDedupe: new Map()
+      }
+      geometryWorld.state.realms.set(utility.bidi, utility)
+      geometryWorld.state.realmsById.set(utility.id, utility)
+      Tree.addWindowRealm(geometryWorld.state, utility, geometryWorld.document)
+      const measured = yield* Geometry.read(
+        geometryWorld.state,
+        { document: geometryWorld.document.id, binding: "N1" },
+        "bounds"
+      )
+      assert.strictEqual(geometryAttempts, 3)
+      assert.strictEqual(measured.data.width, 10)
+      assert.strictEqual(measured.data.height, 20)
+
+      // 4. hostBridge.ts prepare
+      let bridgeAttempts = 0
+      const bridgeRoot = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          if (command.method !== "script.callFunction") return Effect.succeed({})
+          bridgeAttempts++
+          if (bridgeAttempts < 3) return Effect.fail(nullRealmError("script.callFunction"))
+          return Effect.succeed({ type: "success", realm: "R1", result: { type: "undefined" } })
+        },
+        subscribe: () => Effect.succeed(Stream.empty),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const bridgeWorld = yield* withPage({}, {}, bridgeRoot)
+      yield* HostBridge.prepare(bridgeWorld.state, { _tag: "Browser" }, {
+        name: "retry-bridge",
+        token: "token",
+        scope: yield* Effect.scope,
+        captured: () => Effect.void,
+        receive: () => true,
+        ended: () => {},
+        failed: () => {}
+      })
+      assert.strictEqual(bridgeAttempts, 3)
+
+      // 5. navigation.ts traverse complete
+      let traverseHrefAttempts = 0
+      const navWorld = yield* withPage({
+        "browsingContext.traverseHistory": Effect.sync(() => {
+          navHandlers.apply("script.realmCreated", {
+            realm: "R-restored",
+            context: navWorld.page.bidi,
+            type: "window",
+            origin: "https://example.test"
+          }, { state: navWorld.state })
+          return {}
+        }),
+        "script.evaluate": Effect.suspend(() => {
+          traverseHrefAttempts++
+          if (traverseHrefAttempts < 3) return Effect.fail(nullRealmError("script.evaluate"))
+          return Effect.succeed({
+            type: "success",
+            realm: "R-restored",
+            result: { type: "string", value: "https://example.test/back" }
+          })
+        })
+      })
+      const navHandlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      const navId = yield* Navigation.traverse(navWorld.state, navWorld.page.id, -1)
+      yield* navWorld.state.buffer.flush
+      assert.isTrue(Option.isSome(navId))
+      assert.strictEqual(traverseHrefAttempts, 3)
+      assert.strictEqual(navWorld.page.document?.url, "https://example.test/back")
+    }))
+
+  it.effect("stops retrying immediately when target realm ends (RealmEntry and Script.Realm), bridge closes, or restoration becomes invalid", () =>
+    Effect.gen(function*() {
+      // (a) Script.Realm ended in state.realms
+      let endedScriptRealmAttempts = 0
+      const endedWorld = yield* withPage({
+        "script.disown": Effect.suspend(() => {
+          endedScriptRealmAttempts++
+          endedWorld.realm.ended = true
+          return Effect.fail(nullRealmError("script.disown"))
+        })
+      })
+      const h1 = endedWorld.state.ids.handle()
+      endedWorld.state.handles.set(h1, { handle: "H1" as Script.Handle, realm: endedWorld.realm.bidi })
+      yield* Evaluation.releaseHandles(endedWorld.state, [h1])
+      assert.strictEqual(endedScriptRealmAttempts, 1)
+
+      // (b) Script.Realm missing from state.realms
+      let missingScriptRealmAttempts = 0
+      const missingWorld = yield* withPage({
+        "script.disown": Effect.suspend(() => {
+          missingScriptRealmAttempts++
+          missingWorld.state.realms.delete(missingWorld.realm.bidi)
+          return Effect.fail(nullRealmError("script.disown"))
+        })
+      })
+      const h2 = missingWorld.state.ids.handle()
+      missingWorld.state.handles.set(h2, { handle: "H2" as Script.Handle, realm: missingWorld.realm.bidi })
+      yield* Evaluation.releaseHandles(missingWorld.state, [h2])
+      assert.strictEqual(missingScriptRealmAttempts, 1)
+
+      // (c) RealmEntry ended during hostBridge.prepare
+      let bridgeAttempts = 0
+      const bridgeRoot = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          if (command.method !== "script.callFunction") return Effect.succeed({})
+          bridgeAttempts++
+          bridgeWorld.realm.ended = true
+          return Effect.fail(nullRealmError("script.callFunction"))
+        },
+        subscribe: () => Effect.succeed(Stream.empty),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const bridgeWorld = yield* withPage({}, {}, bridgeRoot)
+      const bridgeExit = yield* Effect.exit(
+        HostBridge.prepare(bridgeWorld.state, { _tag: "Browser" }, {
+          name: "stop-bridge",
+          token: "token",
+          scope: yield* Effect.scope,
+          captured: () => Effect.void,
+          receive: () => true,
+          ended: () => {},
+          failed: () => {}
+        })
+      )
+      assert.isTrue(Exit.isFailure(bridgeExit))
+      assert.strictEqual(bridgeAttempts, 1)
+
+      // (d) bridge.scope closes during hostBridge.prepare while the target realm is still alive
+      let closedBridgeAttempts = 0
+      const bridgeScope = yield* Scope.make()
+      const closedBridgeRoot = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          if (command.method !== "script.callFunction") return Effect.succeed({})
+          return Effect.gen(function*() {
+            closedBridgeAttempts++
+            yield* Scope.close(bridgeScope, Exit.void)
+            return yield* Effect.fail(nullRealmError("script.callFunction"))
+          })
+        },
+        subscribe: () => Effect.succeed(Stream.empty),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const closedBridgeWorld = yield* withPage({}, {}, closedBridgeRoot)
+      const closedBridgeExit = yield* Effect.exit(
+        HostBridge.prepare(closedBridgeWorld.state, { _tag: "Browser" }, {
+          name: "closed-bridge",
+          token: "token",
+          scope: bridgeScope,
+          captured: () => Effect.void,
+          receive: () => true,
+          ended: () => {},
+          failed: () => {}
+        })
+      )
+      assert.isTrue(Exit.isFailure(closedBridgeExit))
+      assert.strictEqual(closedBridgeAttempts, 1)
+      assert.isFalse(closedBridgeWorld.realm.ended)
+
+      // (e) !valid(realm) in navigation.ts traverse complete while realm itself is still alive
+      let navAttempts = 0
+      const navWorld = yield* withPage({
+        "browsingContext.traverseHistory": Effect.sync(() => {
+          navHandlers.apply("script.realmCreated", {
+            realm: "R-restored",
+            context: navWorld.page.bidi,
+            type: "window",
+            origin: "https://example.test"
+          }, { state: navWorld.state })
+          return {}
+        }),
+        "script.evaluate": Effect.suspend(() => {
+          navAttempts++
+          // Invalidate restoration while the pending realm itself has not ended
+          navWorld.page.restoring = undefined
+          return Effect.fail(nullRealmError("script.evaluate"))
+        })
+      })
+      const navHandlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      yield* Navigation.traverse(navWorld.state, navWorld.page.id, -1)
+      yield* navWorld.state.buffer.flush
+      assert.strictEqual(navAttempts, 1)
+      assert.isFalse(navWorld.state.realms.get("R-restored")!.ended)
+    }))
+
+  it.effect("maps null realm lookup after realm.ended for regainWindow (initial value and handle), settle, and PageClosed", () =>
+    Effect.gen(function*() {
+      const triggerRegain = (
+        handlers: Kit.Handlers<State.Event>,
+        state: State.State,
+        page: State.NavigableEntry,
+        navId: string
+      ) => {
+        const dl = { context: page.bidi, navigation: navId, url: "http://example.test/file", timestamp: 1 }
+        handlers.apply("browsingContext.navigationStarted", dl, { state })
+        handlers.apply("browsingContext.downloadWillBegin", {
+          ...dl,
+          download: `D-${navId}`,
+          suggestedFilename: "file.txt"
+        }, { state })
+        handlers.apply("script.realmCreated", {
+          realm: `R2-${navId}`,
+          context: page.bidi,
+          type: "window",
+          origin: "null"
+        }, { state })
+      }
+
+      // (a) Initial by-value call: regainWindow retires R1 -> R2 while call is in flight, then null realm lookup arrives
+      const sentValue = yield* Deferred.make<void>()
+      const replyValue = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+      let valueAttempts = 0
+      const valueWorld = yield* withPage({
+        "script.callFunction": Effect.suspend(() => {
+          valueAttempts++
+          return Deferred.succeed(sentValue, undefined).pipe(Effect.andThen(Deferred.await(replyValue)))
+        })
+      })
+      const valueHandlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const valueFiber = yield* Effect.forkChild(
+        Evaluation.evaluate(valueWorld.state, valueWorld.realm.id, {
+          functionDeclaration: "() => 1",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }),
+        { startImmediately: true }
+      )
+      yield* Deferred.await(sentValue)
+      triggerRegain(valueHandlers, valueWorld.state, valueWorld.page, "v1")
+      yield* valueWorld.state.buffer.flush
+      assert.isTrue(valueWorld.realm.ended)
+      assert.isUndefined(valueFiber.pollUnsafe(), "by-value call stays alive across regainWindow")
+      yield* Deferred.fail(replyValue, nullRealmError("script.callFunction"))
+      const valueError = yield* Fiber.join(valueFiber).pipe(Effect.flip)
+      assert.strictEqual(valueAttempts, 1, "must not retry once realm ended")
+      assert.strictEqual(valueError.reason._tag, "Gone")
+      if (valueError.reason._tag === "Gone") {
+        assert.deepStrictEqual(valueError.reason.target, { _tag: "Realm", id: valueWorld.realm.id })
+        assert.strictEqual(valueError.reason.reason._tag, "RealmDestroyed")
+      }
+      assert.strictEqual(valueError.unsent, true)
+
+      // (b) Initial handle call: regainWindow retires R1 -> R2 before waitFor flushes, then null realm lookup arrives
+      let handleAttempts = 0
+      const handleWorld = yield* withPage({
+        "script.callFunction": Effect.suspend(() => {
+          handleAttempts++
+          triggerRegain(handleHandlers, handleWorld.state, handleWorld.page, "h1")
+          return Effect.fail(nullRealmError("script.callFunction"))
+        })
+      })
+      const handleHandlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const handleError = yield* Evaluation.evaluate(handleWorld.state, handleWorld.realm.id, {
+        functionDeclaration: "() => ({ a: 1 })",
+        arguments: [],
+        awaitPromise: true,
+        result: "handle",
+        userActivation: false
+      }).pipe(Effect.flip)
+      assert.strictEqual(handleAttempts, 1)
+      assert.strictEqual(handleError.reason._tag, "Gone")
+      if (handleError.reason._tag === "Gone") {
+        assert.deepStrictEqual(handleError.reason.target, { _tag: "Realm", id: handleWorld.realm.id })
+        assert.strictEqual(handleError.reason.reason._tag, "RealmDestroyed")
+      }
+      assert.strictEqual(handleError.unsent, true)
+
+      // (c) settle (!initial): regainWindow retires R1 -> R2 before waitFor flushes -> plain Gone (never unsent)
+      let settleCalls = 0
+      const settleWorld = yield* withPage({
+        "script.callFunction": Effect.suspend(() => {
+          settleCalls++
+          if (settleCalls === 1) {
+            return Effect.succeed({
+              type: "success",
+              realm: "R1",
+              result: { type: "object", handle: "H1" }
+            })
+          }
+          triggerRegain(settleHandlers, settleWorld.state, settleWorld.page, "s1")
+          return Effect.fail(nullRealmError("script.callFunction"))
+        }),
+        "script.disown": {}
+      })
+      const settleHandlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const settleError = yield* Evaluation.evaluate(settleWorld.state, settleWorld.realm.id, {
+        functionDeclaration: "() => ({ a: 1 })",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }).pipe(Effect.flip)
+      assert.strictEqual(settleCalls, 2)
+      assert.strictEqual(settleError.reason._tag, "Gone")
+      assert.isUndefined(settleError.unsent, "settle failure must never be marked unsent")
+
+      // (d) PageClosed during in-flight by-value call (waitFor holds open for late reply) -> plain Gone(PageClosed)
+      const sentClosed = yield* Deferred.make<void>()
+      const replyClosed = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+      let closedAttempts = 0
+      const closedWorld = yield* withPage({
+        "script.callFunction": Effect.suspend(() => {
+          closedAttempts++
+          return Deferred.succeed(sentClosed, undefined).pipe(Effect.andThen(Deferred.await(replyClosed)))
+        })
+      })
+      const closedHandlers = Contexts.register(Evaluation.register(Kit.handlers<State.Event>()))
+      const closedFiber = yield* Effect.forkChild(
+        Evaluation.evaluate(closedWorld.state, closedWorld.realm.id, {
+          functionDeclaration: "() => 1",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }),
+        { startImmediately: true }
+      )
+      yield* Deferred.await(sentClosed)
+      closedWorld.page.closing = new Target.PageClosed({ by: "command" })
+      closedHandlers.apply("script.realmDestroyed", { realm: closedWorld.realm.bidi }, { state: closedWorld.state })
+      yield* closedWorld.state.buffer.flush
+      assert.isUndefined(closedFiber.pollUnsafe(), "by-value call waits for late answer after PageClosed")
+      yield* Deferred.fail(replyClosed, nullRealmError("script.callFunction"))
+      const closedError = yield* Fiber.join(closedFiber).pipe(Effect.flip)
+      assert.strictEqual(closedAttempts, 1)
+      assert.strictEqual(closedError.reason._tag, "Gone")
+      if (closedError.reason._tag === "Gone") {
+        assert.deepStrictEqual(closedError.reason.target, { _tag: "Realm", id: closedWorld.realm.id })
+        assert.strictEqual(closedError.reason.reason._tag, "PageClosed")
+      }
+      assert.isUndefined(closedError.unsent)
+
+      // (e) Initial by-value call after regainWindow when recovered R2's page is closing -> plain Gone(PageClosed)
+      const sentClosingRegain = yield* Deferred.make<void>()
+      const replyClosingRegain = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+      let closingRegainAttempts = 0
+      const closingRegainWorld = yield* withPage({
+        "script.callFunction": Effect.suspend(() => {
+          closingRegainAttempts++
+          return Deferred.succeed(sentClosingRegain, undefined).pipe(
+            Effect.andThen(Deferred.await(replyClosingRegain))
+          )
+        })
+      })
+      const closingRegainHandlers = Contexts.register(
+        Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      )
+      const closingRegainFiber = yield* Effect.forkChild(
+        Evaluation.evaluate(closingRegainWorld.state, closingRegainWorld.realm.id, {
+          functionDeclaration: "() => 1",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }),
+        { startImmediately: true }
+      )
+      yield* Deferred.await(sentClosingRegain)
+      triggerRegain(closingRegainHandlers, closingRegainWorld.state, closingRegainWorld.page, "c1")
+      yield* closingRegainWorld.state.buffer.flush
+      closingRegainWorld.page.closing = new Target.PageClosed({ by: "command" })
+      yield* Deferred.fail(replyClosingRegain, nullRealmError("script.callFunction"))
+      const closingRegainError = yield* Fiber.join(closingRegainFiber).pipe(Effect.flip)
+      assert.strictEqual(closingRegainAttempts, 1)
+      assert.strictEqual(closingRegainError.reason._tag, "Gone")
+      if (closingRegainError.reason._tag === "Gone") {
+        assert.deepStrictEqual(closingRegainError.reason.target, { _tag: "Realm", id: closingRegainWorld.realm.id })
+        assert.strictEqual(closingRegainError.reason.reason._tag, "PageClosed")
+      }
+      assert.isUndefined(closingRegainError.unsent)
     }))
 })
