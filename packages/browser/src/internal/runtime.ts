@@ -701,10 +701,11 @@ const descendants = (
   page: Model.PageEntry,
   document: Target.DocumentId,
   id: Diagnostics.OperationId,
-  hops: ReadonlyArray<Hop> = []
+  hops: ReadonlyArray<Hop> = [],
+  rootDepth = hops.length
 ): Effect.Effect<Array<{ readonly document: Target.DocumentId; readonly hops: ReadonlyArray<Hop> }>, SendFailure> =>
   Effect.gen(function*() {
-    const currentFrame = hops.at(-1)?.frame
+    const currentFrame = hops.length > rootDepth ? hops.at(-1)?.frame : undefined
     const rawCounted = askIn(runtime, document, { op: "count", steps: frameElements, ...frameShown(hops) }, id)
     const counted = currentFrame === undefined
       ? yield* rawCounted
@@ -739,7 +740,7 @@ const descendants = (
       if (Option.isNone(child)) continue
       const path = [...hops, { document, steps, frame: frame.value.value, identity, shown }]
       const nested = yield* Effect.raceFirst(
-        Effect.map(descendants(runtime, page, child.value, id, path), Option.some),
+        Effect.map(descendants(runtime, page, child.value, id, path, rootDepth), Option.some),
         navigationPending(page, frame.value.value)
       )
       if (Option.isNone(nested)) continue
