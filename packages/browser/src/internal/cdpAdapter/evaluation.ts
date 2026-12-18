@@ -818,9 +818,6 @@ const messageAt = (
     const firstFrame = description.indexOf(frameLine, start)
     if (firstFrame >= 0) {
       const firstFrameFits = fitsMessage(firstFrame) && fitsBoundary(firstFrame)
-      if (hint._tag === "Prefix" && firstFrameFits) {
-        return { start, end: firstFrame }
-      }
       const repeatable = canRepeatTail(description, hint, firstFrame, start)
       const realStart = realFramesStart(description, firstFrame, callFrames)
       if (realStart !== undefined) {
