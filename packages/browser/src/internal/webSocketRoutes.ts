@@ -304,7 +304,25 @@ export const register = <E, R>(
             awaitPromise: true,
             result: "value",
             userActivation: false
-          }).pipe(Effect.mapError(mapped))
+          }).pipe(
+            Effect.mapError((error) => {
+              const failure = mapped(error)
+              if (Target.isTargetGone(failure) && failure.target._tag === "Realm" && failure.target.id === realm) {
+                const latest = current ?? realmStates.get(realm)
+                if (
+                  latest?.retired && latest.reason !== undefined &&
+                  (latest.reason._tag !== "RealmDestroyed" || failure.reason._tag === "RealmDestroyed")
+                ) {
+                  return new Target.TargetGone({
+                    target: failure.target,
+                    reason: latest.reason,
+                    diagnostics: failure.diagnostics
+                  })
+                }
+              }
+              return failure
+            })
+          )
       }).pipe(
         Effect.flatMap((result) =>
           result._tag === "Exception"
@@ -454,6 +472,9 @@ export const register = <E, R>(
                 })
               )
             )
+          }
+          if (connection.realmState.retired || destroying.has(connection.realm)) {
+            return yield* Effect.fail(realmGone(connection.realm, connection.realmState.reason))
           }
           if (SubscriptionRef.getUnsafe(connection.status) === "closed") return
           yield* command(connection, { type: "close", direction, code, reason })
@@ -959,61 +980,106 @@ export const register = <E, R>(
       Effect.provideContext(environment),
       Effect.forkIn(scope)
     )
+    const teardown = Scope.close(bridgeScope, Exit.void).pipe(
+      Effect.catchCause((cause) => Handlers.report("WebSocket bridge teardown failed", cause)),
+      // Stop handler, incoming, and fault fibers before releasing shared installation handles.
+      Effect.ensuring(
+        Scope.close(scope, Exit.void).pipe(
+          Effect.catchCause((cause) => Handlers.report("WebSocket consumer teardown failed", cause)),
+          Effect.ensuring(Effect.sync(() => {
+            realmStates.clear()
+            realms.clear()
+          }))
+        )
+      ),
+      Effect.ensuring(Effect.suspend(() => Effect.forEach([...captured.keys()], release, { discard: true }))),
+      // Intake bounds this set; start every discard even if another release stalls.
+      Effect.ensuring(Effect.suspend(() =>
+        Effect.forEach(
+          [...owned],
+          (item) => item.release,
+          { concurrency: "unbounded", discard: true }
+        )
+      ))
+    )
     const cleanup = Effect.gen(function*() {
       if (!live) return
       live = false
       const acknowledged = new Set<Target.RealmId>()
+      const goneRealms = new Map<Target.RealmId, Target.CloseReason>()
       for (const realm of realms) {
         const state = realmStates.get(realm)
         const result = yield* evaluate(realm, Shim.command(token, { type: "remove" }), state).pipe(Effect.exit)
         if (Exit.isSuccess(result)) acknowledged.add(realm)
         else {
           const error = Option.getOrUndefined(Exit.findErrorOption(result))
-          if (error?._tag === "TargetGone") acknowledged.add(realm)
-          else yield* Handlers.report("WebSocket routing cleanup could not confirm draining", result.cause)
+          if (Target.isTargetGone(error)) {
+            if (error.target._tag === "Realm" && error.target.id === realm) {
+              goneRealms.set(realm, error.reason)
+              if (state !== undefined) {
+                state.retired = true
+                state.reason ??= error.reason
+              }
+            }
+          } else yield* Handlers.report("WebSocket routing cleanup could not confirm draining", result.cause)
         }
       }
       for (const connection of connections.values()) {
-        if (connection.realmState.retired || destroying.has(connection.realm)) {
-          yield* forget(connection, true, false, connection.realmState.reason)
+        const gone = goneRealms.get(connection.realm)
+        if (connection.realmState.retired || destroying.has(connection.realm) || gone !== undefined) {
+          yield* forget(connection, true, false, connection.realmState.reason ?? gone)
         } else if (acknowledged.has(connection.realm)) yield* forget(connection, false)
         else yield* forget(connection, false, true)
       }
       yield* Queue.clear(incoming)
     }).pipe(
-      Effect.ensuring(
-        Scope.close(bridgeScope, Exit.void).pipe(
-          Effect.catchCause((cause) => Handlers.report("WebSocket bridge teardown failed", cause)),
-          // Stop handler, incoming, and fault fibers before releasing shared installation handles.
-          Effect.ensuring(
-            Scope.close(scope, Exit.void).pipe(
-              Effect.catchCause((cause) => Handlers.report("WebSocket consumer teardown failed", cause))
-            )
-          ),
-          Effect.ensuring(Effect.suspend(() => Effect.forEach([...captured.keys()], release, { discard: true }))),
-          // Intake bounds this set; start every discard even if another release stalls.
-          Effect.ensuring(Effect.suspend(() =>
-            Effect.forEach(
-              [...owned],
-              (item) => item.release,
-              { concurrency: "unbounded", discard: true }
-            )
-          ))
-        )
-      ),
+      Effect.ensuring(teardown),
       Operation.detached
     )
     let removing: Fiber.Fiber<void, never> | undefined
+    let tornDown: Deferred.Deferred<void> | undefined
+    // If the model scope already closed before removal could run inside it, finish local teardown without
+    // propagating a model-shutdown interrupt out of the registration's finalizer.
+    const finishTeardown = Effect.suspend(() => {
+      if (tornDown !== undefined) return Deferred.await(tornDown)
+      const done = Deferred.makeUnsafe<void>()
+      tornDown = done
+      if (!live) {
+        Deferred.doneUnsafe(done, Effect.void)
+        return Effect.void
+      }
+      live = false
+      return Effect.gen(function*() {
+        for (const connection of connections.values()) {
+          yield* forget(connection, true, false, connection.realmState.reason)
+        }
+        yield* Queue.clear(incoming)
+      }).pipe(
+        Effect.ensuring(teardown),
+        Effect.ensuring(Effect.sync(() => Deferred.doneUnsafe(done, Effect.void))),
+        Operation.detached
+      )
+    })
+    const joinRemoval = (fiber: Fiber.Fiber<void, never>) =>
+      Fiber.await(fiber).pipe(
+        Effect.flatMap((exit) =>
+          Exit.isSuccess(exit)
+            ? Effect.void
+            : Cause.hasInterruptsOnly(exit.cause)
+            ? finishTeardown
+            : Effect.failCause(exit.cause)
+        )
+      )
     const remove: Effect.Effect<void> = Effect.suspend(() =>
       removing === undefined
         ? cleanup.pipe(
           Effect.forkIn(runtime.model.scope),
           Effect.flatMap((fiber) => {
             removing = fiber
-            return Fiber.join(fiber)
+            return joinRemoval(fiber)
           })
         )
-        : Fiber.join(removing)
+        : joinRemoval(removing)
     )
     yield* Effect.addFinalizer(() => remove)
     yield* Effect.gen(function*() {
