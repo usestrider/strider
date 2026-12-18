@@ -716,7 +716,11 @@ const decide = (
           }
           if (map.get(networkId) !== obligation.target) {
             return state.buffer.run(() => {
-              endObligations(state, (entry) => entry.id === obligation.id, "cdp:Network.ended")
+              endObligations(
+                state,
+                (entry) => entry.id === obligation.id,
+                obligation.endedEvidence ?? "cdp:Network.ended"
+              )
               rollback()
             })
           }
@@ -755,13 +759,19 @@ export const resolve = Effect.fnUntraced(
       case "PausedRequest": {
         obligation.resolving = true
         yield* Kit.protocol(decide(state, obligation, decision)).pipe(
-          Effect.onExit((exit) =>
-            Effect.sync(() => {
-              if (!Exit.isSuccess(exit) && state.obligations.get(id) === obligation) {
-                obligation.resolving = false
-              }
-            })
-          )
+          Effect.onExit((exit) => {
+            if (Exit.isSuccess(exit) || state.obligations.get(id) !== obligation) return Effect.void
+            if (obligation.endedEvidence !== undefined) {
+              const evidence = obligation.endedEvidence
+              return state.buffer.run(() => {
+                if (state.obligations.delete(id)) {
+                  state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
+                }
+              })
+            }
+            obligation.resolving = false
+            return Effect.void
+          })
         )
         if (decision._tag === "Fail" && obligation.networkId !== undefined) {
           dropPending(state, requestKey(obligation.target, obligation.networkId))

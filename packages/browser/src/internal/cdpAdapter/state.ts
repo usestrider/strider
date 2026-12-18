@@ -482,6 +482,11 @@ export type ObligationEntry =
     readonly phase: "request" | "response" | "auth"
     /** Whether a `resolve` decision is currently in flight for this obligation. */
     resolving?: boolean | undefined
+    /**
+     * Terminal network event evidence recorded while `resolving` was in flight, so a failed or interrupted answer
+     * ends the obligation as `targetGone` instead of leaving it open.
+     */
+    endedEvidence?: string | undefined
     /** The hop's attribution, shared with Network even if its request has not arrived yet. */
     readonly attribution: Attribution | undefined
     /** The request's body, as `Fetch.requestPaused` carried it. */

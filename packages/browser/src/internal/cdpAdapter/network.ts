@@ -28,7 +28,6 @@ import {
   credentialsScope,
   dropPending,
   dropUnroutedAuthPauses,
-  endObligations,
   type Event,
   type ExtraInfo,
   type FrameEntry,
@@ -252,7 +251,10 @@ const dropProxyAuth = (target: TargetEntry, request: RequestEntry | undefined, r
   }
 }
 
-/** Ends open, non-resolving auth obligations for a request that has failed or finished. */
+/**
+ * Ends open auth obligations for a request that has failed or finished, or preserves the terminal evidence on an
+ * in-flight resolving obligation so it ends if its answer fails or is interrupted.
+ */
 const endAuthObligations = (
   state: State,
   target: TargetEntry,
@@ -261,16 +263,20 @@ const endAuthObligations = (
   evidence: string
 ) => {
   const holders = requestHolders(state, target, request, networkId)
-  endObligations(
-    state,
-    (obligation) =>
-      obligation._tag === "PausedRequest" &&
-      obligation.phase === "auth" &&
-      obligation.resolving !== true &&
-      obligation.networkId === networkId &&
-      holders.has(obligation.target),
-    evidence
-  )
+  for (const [id, obligation] of state.obligations) {
+    if (
+      obligation._tag !== "PausedRequest" ||
+      obligation.phase !== "auth" ||
+      obligation.networkId !== networkId ||
+      !holders.has(obligation.target)
+    ) continue
+    if (obligation.resolving === true) {
+      obligation.endedEvidence ??= evidence
+      continue
+    }
+    state.obligations.delete(id)
+    state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
+  }
 }
 
 /** A finished request's document no longer waits to commit: its body streams read it whole (`settled`). */
