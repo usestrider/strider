@@ -1226,7 +1226,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         : state.registry.workerBundle(placement(target.page))
       state.buffer.later(
         Effect.all([
-          Option.isNone(bundle) ? Effect.void : Runtime.evaluate({ expression: bundle.value }).pipe(on),
+          Option.isNone(bundle) ? Effect.void : Runtime.evaluate({ expression: bundle.value }).pipe(on, Effect.ignore),
           // `Debugger.disable` clears the breakpoint and resumes execution in one command, avoiding a Chromium 155
           // SIGILL crash when `Debugger.resume` is followed by `Debugger.disable` on worker scripts with no
           // executable top-level statements.
