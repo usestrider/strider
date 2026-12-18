@@ -13766,6 +13766,27 @@ describe("BiDi sandbox realms across cross-process and aborted navigations", () 
       }))
   }
 
+  it.effect("keeps a destination sandbox pending when its predecessor ends after navigate is interrupted", () =>
+    Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const { createRealm, destroyRealm, docB, page, state, utilitySandbox } = yield* setupDocumentB({
+        "browsingContext.navigate": Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
+      })
+      createRealm("old-sandbox", "https://origin-b.test", utilitySandbox)
+      const waiting = yield* Navigation.navigate(state, page.id, "https://origin-b.test/next", {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(sent)
+      createRealm("destination-sandbox", "https://origin-b.test", utilitySandbox)
+      const destination = state.realms.get("destination-sandbox")!
+      assert.isTrue(destination.pending)
+      yield* Fiber.interrupt(waiting)
+      assert.isTrue(destination.pending)
+      destroyRealm("old-sandbox")
+      assert.isFalse(docB.realms.has(destination), "realm destruction does not settle the unanswered navigate")
+    }))
+
   it.effect("delivers a cached console message once when a waiting sandbox rejoins the same document", () =>
     Effect.gen(function*() {
       const { createRealm, destroyRealm, facts, handlers, page, state, utilitySandbox } = yield* setupDocumentB()
