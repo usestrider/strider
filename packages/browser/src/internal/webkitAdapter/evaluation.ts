@@ -97,13 +97,14 @@ const primitive = (object: Runtime.RemoteObject): Adapter.RemoteValue => {
     case "boolean":
       return { type: "boolean", value: Boolean(object.value) }
     case "number": {
-      const description = object.description ?? String(object.value)
+      const description = object.description ?? (Object.is(object.value, -0) ? "-0" : String(object.value))
       return {
         type: "number",
-        value: typeof object.value === "number" && !Object.is(object.value, -0)
-          ? object.value
-          : description === "-0" || description === "NaN" || description === "Infinity" || description === "-Infinity"
+        value: description === "-0" || description === "NaN" || description === "Infinity" ||
+            description === "-Infinity"
           ? description
+          : typeof object.value === "number"
+          ? object.value
           : Number(description)
       }
     }
