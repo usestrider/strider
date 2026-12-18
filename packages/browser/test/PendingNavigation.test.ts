@@ -3579,6 +3579,275 @@ describe("PendingNavigation", () => {
     () => childFrame204Cleanup("missing")
   )
 
+  const childFillDuringMainNavigation = Effect.fnUntraced(function*(outcome: "no-content" | "commit") {
+    const child = Target.NavigableId.make("child")
+    const childDoc = Target.DocumentId.make("child-doc")
+    const nextMainDoc = Target.DocumentId.make("next-main-doc")
+    const installing = yield* Deferred.make<void>()
+    const removingChild = yield* Deferred.make<void>()
+    const finishChildDisarm = yield* Deferred.make<void>()
+    const warnings: Array<string> = []
+    const logger = Logger.make((options) => {
+      const message = (options.message as ReadonlyArray<string>).join(" ")
+      if (options.logLevel === "Warn") warnings.push(message)
+    })
+    let inputs = 0
+    const h = yield* makeHarness({
+      contentFrame: () => Effect.succeedSome(child),
+      onEvaluate: (document, _realm, call) => {
+        const arg = call.arguments[0]
+        if (arg?._tag !== "Value" || arg.value.type !== "string") return undefined
+        if (call.functionDeclaration === Engine.element && JSON.parse(arg.value.value).frame === true) {
+          return frameElement(document)
+        }
+        if (call.functionDeclaration !== Engine.run) return undefined
+        const request = JSON.parse(arg.value.value) as Engine.Request
+        if (request.op === "fillWatch") return Effect.never
+        if (request.op === "fillGuard" && document === childDoc) {
+          return Deferred.succeed(installing, undefined).pipe(Effect.andThen(Effect.never))
+        }
+        if (request.op === "fillDisarm" && document === childDoc) {
+          return Deferred.succeed(removingChild, undefined).pipe(
+            Effect.andThen(Deferred.await(finishChildDisarm)),
+            Effect.as({
+              _tag: "Value" as const,
+              value: {
+                type: "string" as const,
+                value: JSON.stringify({ _tag: "FillGuard", blocked: null, unsafe: false, accepted: false })
+              }
+            })
+          )
+        }
+        return undefined
+      },
+      onEngine: (_document, request) => {
+        if (request.op === "frame") return frameGeometry
+        if (request.op === "frameFocus") return { _tag: "FrameFocus", held: true, active: null }
+        if (request.op === "fillGuard" || request.op === "fillDisarm") {
+          return { _tag: "FillGuard", held: true, blocked: null, unsafe: false, accepted: false }
+        }
+        if (request.op === "act" && request.action._tag === "Fill") {
+          return {
+            _tag: "Ready",
+            element: "<p>",
+            scrolled: false,
+            point: null,
+            draggable: false,
+            checked: null,
+            fill: request.apply ? "guarded" : null,
+            selected: null
+          }
+        }
+        return undefined
+      },
+      onInput: () =>
+        Effect.sync(() => {
+          inputs++
+        })
+    })
+    yield* Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const initialStatus = Handles.page(page).entry.state.getUnsafe().status
+      assert(initialStatus._tag === "Open")
+      const outgoingMainDoc = initialStatus.document.id
+      yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+      yield* h.commitNavigation(child, "loaded", childDoc, "https://example.com/child")
+      const fill = yield* page.frame(page.locator("iframe")).locator("p").fill("text").pipe(Effect.forkScoped)
+      yield* Deferred.await(installing)
+      yield* h.startNavigation(page.id, "main-nav", "https://example.com/next")
+      yield* Deferred.await(removingChild)
+      yield* Fiber.interrupt(fill)
+
+      const key = yield* page.keyboard.press("a").pipe(
+        Deadline.within("300 millis"),
+        Effect.result,
+        Effect.forkScoped
+      )
+      yield* TestClock.adjust("50 millis")
+      assert.isUndefined(
+        key.pollUnsafe(),
+        "keyboard input must stay blocked during a main-frame navigation while child fillDisarm runs"
+      )
+      assert.strictEqual(inputs, 0)
+
+      if (outcome === "no-content") {
+        yield* h.endNavigation("main-nav", { _tag: "NoContent", status: 204, response: Option.none() })
+        yield* TestClock.adjust("50 millis")
+        assert.isUndefined(
+          key.pollUnsafe(),
+          "keyboard input must stay blocked after a main-frame 204 until child fillDisarm confirms"
+        )
+        assert.strictEqual(inputs, 0)
+        yield* Deferred.succeed(finishChildDisarm, undefined)
+      } else {
+        yield* h.emit({
+          _tag: "NavigableRemoved",
+          navigable: child,
+          reason: new Target.FrameDetached({}),
+          evidence: "test"
+        })
+        yield* h.commitNavigation(
+          page.id,
+          "main-nav",
+          nextMainDoc,
+          "https://example.com/next",
+          Option.some(outgoingMainDoc)
+        )
+      }
+      yield* TestClock.adjust("100 millis")
+      const result = yield* Fiber.join(key)
+      assert.strictEqual(result._tag, "Success", String(result))
+      assert.strictEqual(inputs, 1)
+      assert.strictEqual(warnings.length, 0)
+    })).pipe(
+      Effect.provide(h.layer),
+      Effect.provideService(BrowserClock.CurrentClock, h.clock),
+      Effect.provideService(Logger.CurrentLoggers, new Set([logger]))
+    )
+  })
+
+  it.effect(
+    "holds page input during a main-frame navigation and after a 204 until child fillDisarm confirms",
+    () => childFillDuringMainNavigation("no-content")
+  )
+
+  it.effect(
+    "holds page input during a main-frame navigation and reopens when child detach confirms child fillDisarm",
+    () => childFillDuringMainNavigation("commit")
+  )
+
+  it.effect(
+    "re-holds page input synchronously when a main-frame navigation starts during a child-frame navigation",
+    () =>
+      Effect.gen(function*() {
+        const child = Target.NavigableId.make("child")
+        const childDoc = Target.DocumentId.make("child-doc")
+        const installing = yield* Deferred.make<void>()
+        const removingChild = yield* Deferred.make<void>()
+        const finishChildDisarm = yield* Deferred.make<void>()
+        const warnings: Array<string> = []
+        const logger = Logger.make((options) => {
+          const message = (options.message as ReadonlyArray<string>).join(" ")
+          if (options.logLevel === "Warn") warnings.push(message)
+        })
+        let inputs = 0
+        const h = yield* makeHarness({
+          contentFrame: () => Effect.succeedSome(child),
+          onEvaluate: (document, _realm, call) => {
+            const arg = call.arguments[0]
+            if (arg?._tag !== "Value" || arg.value.type !== "string") return undefined
+            if (call.functionDeclaration === Engine.element && JSON.parse(arg.value.value).frame === true) {
+              return frameElement(document)
+            }
+            if (call.functionDeclaration !== Engine.run) return undefined
+            const request = JSON.parse(arg.value.value) as Engine.Request
+            if (request.op === "fillWatch") return Effect.never
+            if (request.op === "fillGuard" && document === childDoc) {
+              return Deferred.succeed(installing, undefined).pipe(Effect.andThen(Effect.never))
+            }
+            if (request.op === "fillDisarm" && document === childDoc) {
+              return Deferred.succeed(removingChild, undefined).pipe(
+                Effect.andThen(Deferred.await(finishChildDisarm)),
+                Effect.as({
+                  _tag: "Value" as const,
+                  value: {
+                    type: "string" as const,
+                    value: JSON.stringify({ _tag: "FillGuard", blocked: null, unsafe: false, accepted: false })
+                  }
+                })
+              )
+            }
+            return undefined
+          },
+          onEngine: (_document, request) => {
+            if (request.op === "frame") return frameGeometry
+            if (request.op === "frameFocus") return { _tag: "FrameFocus", held: true, active: null }
+            if (request.op === "fillGuard" || request.op === "fillDisarm") {
+              return { _tag: "FillGuard", held: true, blocked: null, unsafe: false, accepted: false }
+            }
+            if (request.op === "act" && request.action._tag === "Fill") {
+              return {
+                _tag: "Ready",
+                element: "<p>",
+                scrolled: false,
+                point: null,
+                draggable: false,
+                checked: null,
+                fill: request.apply ? "guarded" : null,
+                selected: null
+              }
+            }
+            return undefined
+          },
+          onInput: () =>
+            Effect.sync(() => {
+              inputs++
+            })
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+          yield* h.commitNavigation(child, "loaded", childDoc, "https://example.com/child")
+          const fill = yield* page.frame(page.locator("iframe")).locator("p").fill("text").pipe(Effect.forkScoped)
+          yield* Deferred.await(installing)
+          yield* h.startNavigation(child, "child-nav", "https://example.com/child-204")
+          yield* Deferred.await(removingChild)
+          yield* Fiber.interrupt(fill)
+
+          // While only the child navigates, main-frame input succeeds.
+          const duringChild = yield* page.keyboard.press("a").pipe(Deadline.within("200 millis"), Effect.result)
+          assert.strictEqual(duringChild._tag, "Success", String(duringChild))
+          assert.strictEqual(inputs, 1)
+
+          // When the main frame starts navigating, page input is held synchronously.
+          yield* h.startNavigation(page.id, "main-nav", "https://example.com/main-204")
+          const duringMain = yield* page.keyboard.press("a").pipe(
+            Deadline.within("200 millis"),
+            Effect.result,
+            Effect.forkScoped
+          )
+          yield* TestClock.adjust("50 millis")
+          assert.isUndefined(
+            duringMain.pollUnsafe(),
+            "keyboard input must be held synchronously while a main-frame navigation is pending"
+          )
+          assert.strictEqual(inputs, 1)
+
+          // Ending the main-frame navigation with 204 while the child still navigates reopens page input.
+          yield* h.endNavigation("main-nav", { _tag: "NoContent", status: 204, response: Option.none() })
+          yield* TestClock.adjust("50 millis")
+          const afterMain204 = yield* Fiber.join(duringMain)
+          assert.strictEqual(afterMain204._tag, "Success", String(afterMain204))
+          assert.strictEqual(inputs, 2)
+
+          // Ending the child navigation with 204 re-holds page input until child fillDisarm confirms.
+          yield* h.endNavigation("child-nav", { _tag: "NoContent", status: 204, response: Option.none() })
+          const afterChild204 = yield* page.keyboard.press("a").pipe(
+            Deadline.within("200 millis"),
+            Effect.result,
+            Effect.forkScoped
+          )
+          yield* TestClock.adjust("50 millis")
+          assert.isUndefined(
+            afterChild204.pollUnsafe(),
+            "keyboard input must wait after child 204 while child fillDisarm runs"
+          )
+          assert.strictEqual(inputs, 2)
+
+          yield* Deferred.succeed(finishChildDisarm, undefined)
+          yield* TestClock.adjust("200 millis")
+          const finalResult = yield* Fiber.join(afterChild204)
+          assert.strictEqual(finalResult._tag, "Success", String(finalResult))
+          assert.strictEqual(inputs, 3)
+          assert.strictEqual(warnings.length, 0)
+        })).pipe(
+          Effect.provide(h.layer),
+          Effect.provideService(BrowserClock.CurrentClock, h.clock),
+          Effect.provideService(Logger.CurrentLoggers, new Set([logger]))
+        )
+      })
+  )
+
   it.effect(
     "does not let a later successful fill guard cleanup reopen page input after an earlier cleanup failed",
     () =>
