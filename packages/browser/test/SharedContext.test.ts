@@ -1,11 +1,13 @@
 /** Shared-context isolation across interrupted cases and bounded storage reads. */
 import { assert, describe, it, type Vitest } from "@effect/vitest"
-import { Browser, type Target, type UserContext } from "@usestrider/browser"
+import { Browser, Deadline, type Page, type Target, type UserContext } from "@usestrider/browser"
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
 import { TestClock } from "effect/testing"
@@ -14,6 +16,7 @@ import type * as Adapter from "../src/internal/adapter.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as Handles from "../src/internal/handles.ts"
 import * as Operation from "../src/internal/operation.ts"
+import { Recycler, recycling } from "./integration/slice/recycledBrowser.ts"
 import * as SharedContext from "./integration/slice/sharedContext.ts"
 
 const guarded = <A, E>(
@@ -138,5 +141,347 @@ describe("SharedContext", () => {
       if (atFiveSeconds === undefined) yield* Fiber.interrupt(reading)
       assert.isDefined(atFiveSeconds, "shared.read(page) stayed pending past its 5-second deadline")
       assert.isTrue(Exit.isSuccess(atFiveSeconds))
+    }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(Browser.layerTest("")))))
+
+  it.effect("skips storage reads and replaces the shared context when interrupted during the test body on a stalled page", () =>
+    Effect.gen(function*() {
+      const shared = yield* SharedContext.Shared
+      const firstContext = yield* shared.current
+      const { adapter } = modelOf(firstContext)
+      const originalRealm = adapter.realm
+      const originalEvaluate = adapter.evaluate
+      const originalNavigate = adapter.navigate
+
+      let stall = false
+      let realmCalls = 0
+      let evaluateCalls = 0
+      const case2Navigations: Array<string> = []
+      const ready = yield* Deferred.make<void>()
+
+      const bounded = BoundedAdapter.make({
+        ...adapter,
+        realm: (document: Target.DocumentId, world: Adapter.World) => {
+          if (!stall) return originalRealm(document, world)
+          realmCalls++
+          return Effect.never
+        },
+        evaluate: (realm: Target.RealmId, call: Adapter.EvaluationCall) => {
+          if (!stall) return originalEvaluate(realm, call)
+          evaluateCalls++
+          return Effect.never
+        }
+      } as unknown as Adapter.AdapterConnection)
+      ;(adapter as { realm: typeof bounded.realm; evaluate: typeof bounded.evaluate }).realm = bounded.realm
+      ;(adapter as { realm: typeof bounded.realm; evaluate: typeof bounded.evaluate }).evaluate = bounded.evaluate
+      ;(adapter as { navigate: typeof originalNavigate }).navigate = (navigable, url, options) => {
+        if (!stall) case2Navigations.push(url)
+        return originalNavigate(navigable, url, options)
+      }
+
+      const first = yield* Effect.forkChild(
+        guarded("interrupted during body", () =>
+          Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto("https://example.test/")
+            stall = true
+            yield* Deferred.succeed(ready, undefined)
+            return yield* Effect.never
+          }))
+      )
+
+      yield* Deferred.await(ready)
+      // Completes without advancing TestClock because the interrupted newPage finalizer skips readStorage/readPage
+      const firstExit = yield* Fiber.interrupt(first).pipe(Effect.andThen(Fiber.await(first)))
+      assert.isTrue(Exit.isFailure(firstExit) && Cause.hasInterrupts(firstExit.cause))
+      assert.strictEqual(realmCalls, 0)
+      assert.strictEqual(evaluateCalls, 0)
+
+      stall = false
+      case2Navigations.length = 0
+
+      let secondContext: UserContext.UserContext | undefined
+      yield* guarded("next passing case", () =>
+        Effect.gen(function*() {
+          secondContext = yield* SharedContext.current
+          yield* SharedContext.newPage
+        }))
+
+      assert.notStrictEqual(secondContext, firstContext)
+      assert.deepStrictEqual(case2Navigations, [])
+    }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(Browser.layerTest("")))))
+
+  it.effect("preserves a failing case's original error when reset fails and recovers on the next case", () => {
+    let opens = 0
+    const flakyBrowser = Layer.effect(
+      Browser.Browser,
+      Effect.map(Browser.Browser, (browser) =>
+        new Proxy(browser, {
+          get: (target, key) => {
+            if (key !== "newContext") return Reflect.get(target, key)
+            return (...args: Parameters<Browser.Browser["newContext"]>) =>
+              Effect.gen(function*() {
+                const attempt = ++opens
+                if (attempt === 2) return yield* Effect.fail("replacement context failed")
+                const context = yield* target.newContext(...args)
+                if (attempt === 1) {
+                  // A close failure on the old scope must not abort replacement
+                  yield* Effect.addFinalizer(() => Effect.die(new Error("old context close failed")))
+                }
+                return context
+              })
+          }
+        }))
+    ).pipe(Layer.provide(Browser.layerTest("")))
+
+    return Effect.gen(function*() {
+      const shared = yield* SharedContext.Shared
+      const firstContext = yield* shared.current
+      let page!: Page.Page
+
+      const firstExit = yield* Effect.exit(
+        guarded("normal failure with failing reset", () =>
+          Effect.gen(function*() {
+            page = yield* SharedContext.newPage
+            yield* shared.note(["stale note from failed case"])
+            return yield* Effect.fail("original-case-error")
+          }))
+      )
+
+      assert.deepStrictEqual(Exit.findErrorOption(firstExit), Option.some("original-case-error"))
+      // Attempt 1 opened initial context; attempt 2 ran after close failed and failed to reopen
+      assert.strictEqual(opens, 2)
+      // With held cleared, shared.read no-ops cleanly
+      yield* shared.read(page)
+
+      let secondContext: UserContext.UserContext | undefined
+      yield* guarded("next case recovers", () =>
+        Effect.gen(function*() {
+          secondContext = yield* SharedContext.current
+          yield* SharedContext.newPage
+        }))
+
+      assert.strictEqual(opens, 3)
+      assert.notStrictEqual(secondContext, firstContext)
+    }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(flakyBrowser)))
+  })
+
+  it.effect("completes settle uninterruptibly without leaving held pointing at a closed context", () => {
+    let opens = 0
+    return Effect.gen(function*() {
+      const openStarted = yield* Deferred.make<void>()
+      const releaseOpen = yield* Deferred.make<void>()
+
+      const delayedBrowser = Layer.effect(
+        Browser.Browser,
+        Effect.map(Browser.Browser, (browser) =>
+          new Proxy(browser, {
+            get: (target, key) => {
+              if (key !== "newContext") return Reflect.get(target, key)
+              return (...args: Parameters<Browser.Browser["newContext"]>) =>
+                Effect.gen(function*() {
+                  const attempt = ++opens
+                  if (attempt === 2) {
+                    yield* Deferred.succeed(openStarted, undefined)
+                    yield* Deferred.await(releaseOpen)
+                  }
+                  return yield* target.newContext(...args)
+                })
+            }
+          }))
+      ).pipe(Layer.provide(Browser.layerTest("")))
+
+      yield* Effect.gen(function*() {
+        const shared = yield* SharedContext.Shared
+        const firstContext = yield* shared.current
+        yield* shared.note(["leftover forcing replacement"])
+
+        const settling = yield* Effect.forkChild(shared.settle)
+        yield* Deferred.await(openStarted)
+
+        const interrupting = yield* Effect.forkChild(Fiber.interrupt(settling), { startImmediately: true })
+        yield* Effect.yieldNow
+        assert.isUndefined(settling.pollUnsafe())
+
+        yield* Deferred.succeed(releaseOpen, undefined)
+        yield* Fiber.join(interrupting)
+        yield* Fiber.await(settling)
+
+        const after = yield* shared.current
+        assert.notStrictEqual(after, firstContext)
+        assert.strictEqual(opens, 2)
+        // Next case runs cleanly on the replacement context
+        yield* guarded("case after interrupted settle", () =>
+          Effect.gen(function*() {
+            yield* SharedContext.newPage
+          }))
+      }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(delayedBrowser)))
+    })
+  })
+
+  it.effect("replaces the shared context before re-raising when cookies.list fails in settle", () =>
+    Effect.gen(function*() {
+      const shared = yield* SharedContext.Shared
+      const firstContext = yield* shared.current
+      const { adapter } = modelOf(firstContext)
+      const originalCookies = adapter.cookies
+      const entered = yield* Deferred.make<void>()
+
+      const bounded = BoundedAdapter.make({
+        ...adapter,
+        cookies: (contextId: UserContext.Id) =>
+          Effect.flatMap(
+            Operation.current,
+            (current) =>
+              contextId === firstContext.id && Option.isSome(current) && current.value.name === "CookieJar.list"
+                ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never))
+                : originalCookies(contextId)
+          )
+      } as unknown as Adapter.AdapterConnection)
+      ;(adapter as { cookies: typeof bounded.cookies }).cookies = bounded.cookies
+
+      const running = yield* Effect.forkChild(
+        guarded("stalled cookies.list", () =>
+          Effect.gen(function*() {
+            yield* SharedContext.newPage
+          }))
+      )
+
+      yield* Deferred.await(entered)
+      yield* TestClock.adjust("5 seconds")
+      const exit = yield* Fiber.await(running)
+
+      if (!Exit.isFailure(exit)) assert.fail("expected cookies.list failure")
+      const failure = Cause.squash(exit.cause)
+      assert.isTrue(Deadline.isTimeout(failure))
+      assert.strictEqual((failure as Deadline.Timeout).operation, "CookieJar.list")
+
+      const secondContext = yield* shared.current
+      assert.notStrictEqual(secondContext, firstContext)
+
+      yield* guarded("next case after cookies failure", () =>
+        Effect.gen(function*() {
+          yield* SharedContext.newPage
+        }))
+    }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(Browser.layerTest("")))))
+
+  it.effect("recycles the browser during reset when at the page limit", () => {
+    const backend = recycling(Browser.layerTest(""), 2)
+    return Effect.gen(function*() {
+      const shared = yield* SharedContext.Shared
+      const recycler = yield* Recycler
+      const firstContext = yield* shared.current
+
+      const exit = yield* Effect.exit(
+        guarded("fails at page limit", () =>
+          Effect.gen(function*() {
+            yield* SharedContext.newPage
+            yield* SharedContext.newPage
+            return yield* Effect.fail("boom")
+          }))
+      )
+
+      assert.deepStrictEqual(Exit.findErrorOption(exit), Option.some("boom"))
+      assert.strictEqual((yield* recycler.stats).launches, 2)
+      assert.notStrictEqual(yield* shared.current, firstContext)
+
+      yield* guarded("next case after recycled reset", () =>
+        Effect.gen(function*() {
+          yield* SharedContext.newPage
+        }))
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(SharedContext.layer(backend), backend)))
+  })
+
+  it.effect("gives readPage a fresh 5-second budget under an already-expired enclosing deadline", () =>
+    Effect.gen(function*() {
+      const shared = yield* SharedContext.Shared
+      const context = yield* shared.current
+      const page = yield* context.newPage
+      yield* page.goto("https://example.test/")
+
+      const { adapter } = modelOf(context)
+      const entered = yield* Deferred.make<void>()
+      const bounded = BoundedAdapter.make({
+        ...adapter,
+        realm: () => Effect.succeed("realm-1" as Target.RealmId),
+        evaluate: () =>
+          Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Effect.sleep("2 seconds")),
+            Effect.as({
+              _tag: "Value" as const,
+              value: {
+                type: "string" as const,
+                value: JSON.stringify({
+                  origin: "https://example.test",
+                  localStorage: 1,
+                  databases: 0,
+                  registrations: 0
+                })
+              }
+            })
+          )
+      } as unknown as Adapter.AdapterConnection)
+      ;(adapter as { realm: typeof bounded.realm; evaluate: typeof bounded.evaluate }).realm = bounded.realm
+      ;(adapter as { realm: typeof bounded.realm; evaluate: typeof bounded.evaluate }).evaluate = bounded.evaluate
+
+      const reading = yield* Effect.gen(function*() {
+        yield* TestClock.adjust("200 millis")
+        assert.deepStrictEqual(yield* Deadline.remaining, Option.some(Duration.zero))
+        return yield* Effect.forkChild(shared.read(page))
+      }).pipe(Deadline.within("100 millis"))
+
+      yield* Deferred.await(entered)
+      yield* TestClock.adjust("2 seconds")
+      yield* Fiber.join(reading)
+
+      const leftovers = yield* shared.settle
+      assert.include(leftovers, "1 localStorage item(s) on https://example.test")
+    }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(Browser.layerTest("")))))
+
+  it.effect("does not call navigateBack after readPage's 5-second budget expires and leaves committed origins pending for settle", () =>
+    Effect.gen(function*() {
+      const shared = yield* SharedContext.Shared
+      const firstContext = yield* shared.current
+      const { adapter } = modelOf(firstContext)
+      const originalNavigate = adapter.navigate
+
+      const navigations: Array<string> = []
+      const entered = yield* Deferred.make<void>()
+      let stallEvaluate = false
+
+      const bounded = BoundedAdapter.make({
+        ...adapter,
+        realm: () => Effect.succeed("realm-1" as Target.RealmId),
+        evaluate: () =>
+          stallEvaluate
+            ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never))
+            : Effect.succeed({ _tag: "Value" as const, value: { type: "undefined" as const } })
+      } as unknown as Adapter.AdapterConnection)
+      ;(adapter as { realm: typeof bounded.realm; evaluate: typeof bounded.evaluate }).realm = bounded.realm
+      ;(adapter as { realm: typeof bounded.realm; evaluate: typeof bounded.evaluate }).evaluate = bounded.evaluate
+
+      const pageScope = yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* firstContext.newPage
+        yield* page.goto("https://example.test/")
+        ;(adapter as { navigate: typeof originalNavigate }).navigate = (navigable, url, options) => {
+          navigations.push(url)
+          return originalNavigate(navigable, url, options)
+        }
+        stallEvaluate = true
+        const reading = yield* Effect.forkChild(shared.read(page))
+        yield* Deferred.await(entered)
+        yield* TestClock.adjust("5 seconds")
+        yield* Fiber.join(reading)
+        return true
+      }))
+
+      assert.isTrue(pageScope)
+      assert.deepStrictEqual(navigations, [])
+
+      // Stop stalling evaluate (it still returns unreadable undefined); settle must see the pending origin and replace the context
+      stallEvaluate = false
+      const leftovers = yield* shared.settle
+      assert.deepStrictEqual(leftovers, [])
+      assert.include(navigations, "https://example.test/")
+      assert.notStrictEqual(yield* shared.current, firstContext)
     }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(Browser.layerTest("")))))
 })
