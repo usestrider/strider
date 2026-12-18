@@ -43,8 +43,6 @@ export const stock: LaunchProfile = new LaunchProfile({
  *
  * **Details**
  *
- * - Chromium enables CDPScreenshotNewSurface to request a repaint on a new surface for captures. Capturing can
- *   drive rendering and is not guaranteed to be unobservable to the page.
  * - Chromium hides infobars. Chrome for Testing otherwise adds one to each new window shortly after it opens, which
  *   shrinks the page area.
  * - Firefox's new-tab preloading is off, preventing hidden new-tab browsers from being loaded and announced as pages.

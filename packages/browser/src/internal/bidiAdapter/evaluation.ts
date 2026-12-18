@@ -27,12 +27,14 @@ import {
   documentOf,
   type EmittedLogKind,
   type Event,
+  isNullRealmLookup,
   navigableById,
   navigableOf,
   placement,
   type RealmEntry,
   realmOf,
   recordEmittedLog,
+  sendInRealm,
   type State
 } from "./state.ts"
 import { addWindowRealm, displaceRealm, endDisplaced, regainWindow, removeRealm } from "./tree.ts"
@@ -605,7 +607,9 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       node: (node) => ({ sharedId: node.binding as Script.SharedId })
     }))
   const disown = (handles: Array<Script.Handle>, target: Script.Realm) =>
-    state.buffer.start(Operation.detached(state.send(Script.disown({ handles, target: { realm: target } }))))
+    state.buffer.start(
+      Operation.detached(sendInRealm(state, target, Script.disown({ handles, target: { realm: target } })))
+    )
   // Firefox may never answer an awaited promise in a realm that a navigation destroyed: the realm's end ends the
   // call, and interrupting send preserves protocol late-reply cleanup. A page that closes is different: Firefox
   // reports the realm's end first, then answers every call it was sent, with the result of one that ran, as when the
@@ -628,16 +632,20 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
     initial: boolean
   ) =>
     Effect.raceFirst(
-      state.send(Script.callFunction({
-        functionDeclaration,
-        awaitPromise: call.awaitPromise,
-        target: { realm: realm.bidi },
-        arguments: [...args],
-        ...(receiver === undefined ? {} : { this: receiver }),
-        resultOwnership: owned ? "root" : "none",
-        serializationOptions: { maxObjectDepth: depth, maxDomDepth: 0 },
-        userActivation: call.userActivation
-      })).pipe(
+      sendInRealm(
+        state,
+        realm,
+        Script.callFunction({
+          functionDeclaration,
+          awaitPromise: call.awaitPromise,
+          target: { realm: realm.bidi },
+          arguments: [...args],
+          ...(receiver === undefined ? {} : { this: receiver }),
+          resultOwnership: owned ? "root" : "none",
+          serializationOptions: { maxObjectDepth: depth, maxDomDepth: 0 },
+          userActivation: call.userActivation
+        })
+      ).pipe(
         Effect.map((reply) => ({ _tag: "Reply" as const, reply })),
         Effect.catch((error) => Effect.succeed({ _tag: "ProtocolError" as const, error }))
       ),
@@ -666,6 +674,7 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
         // If a same-origin main realm is still held pending for an in-flight navigation, retiring this realm displaces
         // it rather than ending its workers yet, so a navigation that keeps the document can still hand them over.
         const missing = error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame"
+        const lookupEnded = isNullRealmLookup(error) && realm.ended
         return (missing
           ? Effect.andThen(
             state.root().drainObserved,
@@ -680,7 +689,7 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
               const live = initial && !keep ? currentRegained(realm) : realm
               const closing = closingOf(state, live)()
               const failure = error.reason._tag !== "NoReply" && (
-                  live.ended || missing || error.reason._tag === "SessionEnded" ||
+                  live.ended || missing || lookupEnded || error.reason._tag === "SessionEnded" ||
                   (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchObject")
                 )
                 ? Kit.gone(
@@ -691,9 +700,12 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
               const recovered = initial ? currentRegained(realm) : realm
               const recoveredClosing = closingOf(state, recovered)()
               const unexecuted = initial &&
-                error.reason._tag === "Rejected" &&
-                error.reason.reason === "NoSuchFrame" &&
-                !error.reason.description.includes("DiscardedBrowsingContext") &&
+                (
+                  (error.reason._tag === "Rejected" &&
+                    error.reason.reason === "NoSuchFrame" &&
+                    !error.reason.description.includes("DiscardedBrowsingContext")) ||
+                  lookupEnded
+                ) &&
                 state.regainedIds.get(realm.id) === recovered &&
                 !recovered.ended &&
                 recoveredClosing === undefined
@@ -735,14 +747,18 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
     if (reply.type !== "exception") return Option.none<string>()
     const { exception, stackTrace, text } = reply.exceptionDetails
     if (exception.type !== "error" || exception.handle === undefined) return Option.none<string>()
-    const read = yield* state.send(Script.callFunction({
-      functionDeclaration: "function() { return this.stack }",
-      awaitPromise: false,
-      target: { realm: realm.bidi },
-      this: { handle: exception.handle },
-      resultOwnership: "none",
-      serializationOptions: { maxObjectDepth: 0, maxDomDepth: 0 }
-    })).pipe(
+    const read = yield* sendInRealm(
+      state,
+      realm,
+      Script.callFunction({
+        functionDeclaration: "function() { return this.stack }",
+        awaitPromise: false,
+        target: { realm: realm.bidi },
+        this: { handle: exception.handle },
+        resultOwnership: "none",
+        serializationOptions: { maxObjectDepth: 0, maxDomDepth: 0 }
+      })
+    ).pipe(
       Effect.mapError(Kit.realmFailure(realm, closingOf(state, realm))),
       Effect.catchIf(
         (error) => !(error.reason._tag === "Protocol" && error.reason.error.reason._tag === "NoReply"),
@@ -903,7 +919,8 @@ export const releaseHandles = (state: State, list: ReadonlyArray<Adapter.HandleI
     }
     return Effect.forEach(
       byRealm,
-      ([realm, owned]) => state.send(Script.disown({ handles: owned, target: { realm } })).pipe(Effect.ignore),
+      ([realm, owned]) =>
+        sendInRealm(state, realm, Script.disown({ handles: owned, target: { realm } })).pipe(Effect.ignore),
       { concurrency: "unbounded", discard: true }
     )
   })

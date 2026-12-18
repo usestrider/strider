@@ -43,6 +43,7 @@ import * as Input from "./bidiAdapter/input.ts"
 import * as Navigation from "./bidiAdapter/navigation.ts"
 import * as Network from "./bidiAdapter/network.ts"
 import * as Obligations from "./bidiAdapter/obligations.ts"
+import * as Preloads from "./bidiAdapter/preloads.ts"
 import * as State from "./bidiAdapter/state.ts"
 import * as Storage from "./bidiAdapter/storage.ts"
 import * as SystemAccess from "./bidiAdapter/systemAccess.ts"
@@ -449,6 +450,7 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
     }),
   ended: (_session, reason) =>
     Effect.suspend(() => {
+      Preloads.clear(state)
       if (reason.why === "connectionLost") {
         State.releaseProxy(state)
         Capture.screencastsLost(state)

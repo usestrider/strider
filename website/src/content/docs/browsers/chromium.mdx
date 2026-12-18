@@ -48,10 +48,10 @@ const LikeAUser = Chromium.layer({
   [`InvalidInput`](/docs/errors#three-kinds-of-failure) before Chromium starts, saying to set `startupWindow: true`.
 - Strider manages the profile, so a `--user-data-dir` in your `args` or a launch profile's fails with
   [`InvalidInput`](/docs/errors#three-kinds-of-failure) before Chromium starts. Pass `userDataDir` instead.
-- `LaunchProfile.automation`, the default, turns off first-run pages, sync, updates, and background networking,
-  and enables `CDPScreenshotNewSurface` to request repaint on a new surface for captures. Capture can drive
-  rendering and is not guaranteed to be unobservable to the page. It also hides infobars: Chrome for Testing adds an
-  "automated testing only" one to each new window, which shrinks the page area after the window opens.
+- `LaunchProfile.automation`, the default, turns off first-run pages, sync, updates, and background networking, and
+  hides infobars: Chrome for Testing adds an "automated testing only" one to each new window, which shrinks the page
+  area after the window opens. It leaves `CDPScreenshotNewSurface` off so Chromium uses its default screenshot path;
+  captures can still drive rendering and are not guaranteed to be unobservable to the page.
   [`LaunchProfile.concurrent`](/docs/tools/testing#concurrent-pages) includes those settings and also stops throttling
   background pages, which pages can tell. `LaunchProfile.stock` adds nothing, to run Chromium as a person does,
   first-run pages, sync, and updates included.
@@ -66,20 +66,19 @@ Closing `Chromium.layer` closes the browser it launched cleanly to preserve rece
 On Linux, Chromium's crash handler can keep some of the browser's processes from ending after the browser has exited.
 Strider then ends that handler, and a crash dump it was still writing is lost.
 
-On the tested Chromium build, capturing a minimized window temporarily produced visible/hidden visibility events
-and animation-frame callbacks while the native window stayed minimized. Both the old and new capture paths did
-this; the new path changed the duration and callback counts in this probe.
+On the tested Chromium build (155.0.8059.79), capturing a minimized window temporarily produced visible/hidden
+visibility events and animation-frame callbacks while the native window stayed minimized. Both Chromium's default
+capture path and the opt-in `CDPScreenshotNewSurface` path did this; the opt-in path changed the duration and
+callback counts in that probe. Other Chrome and Edge builds remain unverified.
 
-Your `args` are appended verbatim after the profile's switches. Chromium uses the last `--enable-features` list:
-supplying `--enable-features=X` replaces the preset's list, omits `CDPScreenshotNewSurface`, and selects the older
-capture path. To retain it, include both names in one list, such as
-`--enable-features=CDPScreenshotNewSurface,X`, where `X` is your feature. Chromium also replaces repeated
-`--disable-features` lists; a feature in the effective disabled list stays disabled even if enabled. Strider does
-not merge these lists. A custom profile's own arguments replace the named preset's arguments; attached browsers
-are unchanged.
-
-This capture setting has been validated on Chromium 155.0.8059.79. Other Chrome and Edge builds remain unverified.
-Recheck capture, navigation, and minimized-window behavior when changing the browser version.
+Your `args` are appended verbatim after the profile's switches; Strider does not merge feature lists. Callers who
+want Chromium's opt-in new-surface screenshot path can pass `--enable-features=CDPScreenshotNewSurface` in `args`
+(note [upstream Chromium issue 590196353](https://issues.chromium.org/issues/590196353), where that path can return
+an empty screenshot before the compositor frame sink or first frame is ready). Chromium replaces repeated
+`--enable-features` and `--disable-features` lists with the last occurrence—for example, passing
+`--disable-features=X` replaces the preset's disabled-feature list unless you include the preset's features in the
+same comma-separated list, and a feature in the effective disabled list stays disabled even if enabled. A custom
+profile's own arguments replace the named preset's arguments; attached browsers are unchanged.
 
 ## Pages as tabs
 

@@ -173,7 +173,7 @@ const elementBox = (
       let y = rect.y
       let scroll = measured.scroll
       let navigating = false
-      for (const hop of [...answer.routed.hops].reverse()) {
+      for (const [index, hop] of [...answer.routed.hops.entries()].reverse()) {
         if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
           navigating = true
           break
@@ -184,7 +184,8 @@ const elementBox = (
               op: "frame",
               steps: hop.steps,
               scroll: false,
-              point: null
+              point: null,
+              ...Runtime.shownAt(answer.routed.hops, index)
             }, id),
             (value) => ({ _tag: "Answer" as const, value })
           ),

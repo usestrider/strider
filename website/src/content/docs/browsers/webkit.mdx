@@ -242,8 +242,9 @@ the request or response phase: fulfilling a preflighted cross-origin request sen
 sends `OPTIONS` straight to the server unrouted.
 
 **No HTTP authentication.** There's no [`auth` route](/docs/events/routes#http-authentication), and a navigation to
-a page that asks for credentials never commits, so it times out, where Firefox gives the page the server's `401`
-page, and Chromium fails the navigation unless the context sets `cancelChallenges: true`.
+a page that asks for credentials never commits: it either waits until its deadline or fails as cancelled
+(`NavigationFailed`), where Firefox gives the page the server's `401` page, and Chromium fails the navigation unless
+the context sets `cancelChallenges: true`.
 
 **Storage is keyed by origin.** A cross-site frame's storage is keyed by its page's origin, port included, so a
 [saved storage state](/docs/pages/contexts#logging-in-once) restored at another port isn't found.

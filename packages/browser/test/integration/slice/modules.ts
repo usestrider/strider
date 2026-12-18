@@ -2042,9 +2042,15 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
 
       it.effect("names the frame that started a dedicated worker as its fetch's frame", () =>
         Effect.gen(function*() {
-          const { origin, url } = yield* fixture((origin) =>
-            `<iframe src="${fixtureUrl(origin, `<script>new Worker("/fetching-worker.js")</script>`)}"></iframe>`
-          )
+          const { origin, url } = yield* fixture((origin) => {
+            // Move the same-origin iframe past its initial empty about:blank document before
+            // starting the worker: on first navigation out of about:blank, Chromium 155 reuses
+            // the unassociated BrowserInterfaceBroker pipe while DidCommitNavigation still resets
+            // DocumentAssociatedData, racing inline new Worker(...) ahead of commit.
+            const workerFrame = fixtureUrl(origin, `<script>new Worker("/fetching-worker.js")</script>`)
+            const stepFrame = fixtureUrl(origin, `<script>location.replace(${JSON.stringify(workerFrame)})</script>`)
+            return `<iframe src="${stepFrame}"></iframe>`
+          })
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             const routed = yield* Deferred.make<NetworkRequest.NetworkRequest>()
@@ -2533,8 +2539,15 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             )
             const page = yield* SharedContext.newPage
             yield* page.goto(url)
+            // Chromium reports a dedicated worker's script response on its own CDP session, independent of the page
+            // session that answers `Expect.toHaveTitle`, so await the landed response before reading history.
+            const landed = yield* NetworkResponse.next(page, {
+              url: `${origin}/redirect-worker-repeat.js`,
+              status: 200
+            }).pipe(Deadline.within("5 seconds"))
             yield* page.getByText("Work").click()
             yield* page.pipe(Expect.toHaveTitle("ready"))
+            yield* landed
             const responses = yield* NetworkResponse.history(page, { url: `${origin}/redirect-worker-repeat.js` })
             assert.deepStrictEqual(responses.entries.map((response) => response.status), [302, 200])
           })),
@@ -2553,8 +2566,15 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             )
             const page = yield* SharedContext.newPage
             yield* page.goto(url)
+            // Chromium reports a dedicated worker's script response on its own CDP session, independent of the page
+            // session that answers `Expect.toHaveTitle`, so await the response before reading history.
+            const answered = yield* NetworkResponse.next(page, {
+              url: `${origin}/worker-choices.js`,
+              status: 300
+            }).pipe(Deadline.within("5 seconds"))
             yield* page.getByText("Work").click()
             yield* page.pipe(Expect.toHaveTitle("blocked"))
+            yield* answered
             const responses = yield* NetworkResponse.history(page, { url: `${origin}/worker-choices.js` })
             assert.deepStrictEqual(responses.entries.map((response) => response.status), [300])
             const requests = yield* NetworkRequest.history(page, { url: `${origin}/worker-choices.js` })

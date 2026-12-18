@@ -19,6 +19,7 @@ import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache } from "./declare.ts"
+import * as Preloads from "./preloads.ts"
 import {
   type CacheHold,
   type ContextEntry,
@@ -806,9 +807,15 @@ const askReadiness = (state: State, document: DocumentEntry) => {
 }
 
 /** Adds a context and the frames in it, as a rebuild from the tree finds them, returning the context's navigable. */
-export const addTree = (state: State, info: BrowsingContext.Info, adopted: boolean): NavigableEntry | undefined => {
-  const navigable = addNavigable(state, info, adopted)
-  for (const child of info.children ?? []) addTree(state, child, adopted)
+export const addTree = (
+  state: State,
+  info: BrowsingContext.Info,
+  adopted: boolean,
+  parent: BrowsingContext.BrowsingContext | null = null
+): NavigableEntry | undefined => {
+  const withParent: BrowsingContext.Info = { ...info, parent: info.parent ?? parent ?? null }
+  const navigable = addNavigable(state, withParent, adopted)
+  for (const child of withParent.children ?? []) addTree(state, child, adopted, withParent.context)
   return navigable
 }
 
@@ -823,12 +830,32 @@ export const reconcile = (
   blanks: ReadonlySet<string> = Windows.of(state).blanks
 ) => {
   const seen = new Set<string>()
-  const visit = (info: BrowsingContext.Info) => {
-    seen.add(info.context)
+  const added: Array<string> = []
+  const fallback = new Map<string, Array<Script.RealmInfo>>()
+  const visit = (
+    info: BrowsingContext.Info,
+    parent: BrowsingContext.BrowsingContext | null = null
+  ) => {
+    const withParent: BrowsingContext.Info = { ...info, parent: info.parent ?? parent ?? null }
+    seen.add(withParent.context)
     // A possible blank tab whose creation hasn't answered is held back, with its frames, as its creation event would be
-    if (Windows.hold(state, info, true)) return
-    addNavigable(state, info, true)
-    for (const child of info.children ?? []) visit(child)
+    if (Windows.hold(state, withParent, true, true)) {
+      Preloads.holdParked(state, withParent, 0, true)
+      return
+    }
+    // A context held as a possible new-tab preload that the tree lists is a tab, added from this tree, keeping its
+    // live window realms as Unsupported fallback if Firefox refuses script.getRealms for privileged scope
+    const taken = Preloads.take(state, withParent.context)
+    if (taken !== undefined) {
+      for (const [ctx, realms] of taken) {
+        const existing = fallback.get(ctx)
+        if (existing === undefined) fallback.set(ctx, [...realms])
+        else existing.push(...realms)
+      }
+    }
+    if (!state.navigables.has(withParent.context)) added.push(withParent.context)
+    addNavigable(state, withParent, true)
+    for (const child of withParent.children ?? []) visit(child, withParent.context)
   }
   // The tree each context is in, so a popup listed before the page or frame that opened it is added after that
   // page's tree, and names its page
@@ -847,6 +874,8 @@ export const reconcile = (
     visit(top)
   }
   for (const info of tree.contexts) visitTree(info)
+  // No event announces the realms of a context the tree adds: each is asked for its own
+  if (added.length > 0) state.buffer.later(Preloads.realmsOf(state, added, fallback))
   // Before the pages that are gone end, so none of their windows is kept idle by a blank tab that closed with it
   for (const blank of Array.from(blanks)) {
     if (!seen.has(blank)) Windows.ended(state, blank)
