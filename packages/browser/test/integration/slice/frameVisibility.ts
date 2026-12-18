@@ -5,6 +5,7 @@
 import { assert } from "@effect/vitest"
 import { Deadline, Expect } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
+import * as Option from "effect/Option"
 import { site } from "../adapter/harness.ts"
 import type * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
@@ -85,6 +86,34 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
       assert(
         error.history.some((entry) => (entry.value as { _tag: string })._tag === "NotVisible"),
         JSON.stringify(error.history)
+      )
+      assert.strictEqual(yield* frame.locator("#count").readText, "0")
+    }).pipe(Effect.scoped))
+
+  it.effect("reports NotVisible when clicking inside a display:none iframe with the visible check off", () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      yield* page.goto(
+        fixtureUrl(
+          origin,
+          `<iframe id="none" style="display:none" src="${fixtureUrl(origin, counter("Hidden"))}"></iframe>`
+        ),
+        { waitUntil: "load" }
+      )
+      const frame = page.frame(page.locator("#none"))
+      const error = yield* frame.locator("button").click({ checks: { visible: false } }).pipe(
+        Deadline.within("1 second"),
+        Effect.flip
+      )
+      assert(Deadline.isTimeout(error), String(error))
+      assert.strictEqual(
+        Option.match(error.last, {
+          onNone: () => undefined,
+          onSome: ({ value }) => (value as { _tag?: string })._tag
+        }),
+        "NotVisible",
+        `${JSON.stringify(error.history)} (${error.message})`
       )
       assert.strictEqual(yield* frame.locator("#count").readText, "0")
     }).pipe(Effect.scoped))
