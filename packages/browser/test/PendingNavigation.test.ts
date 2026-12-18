@@ -3272,96 +3272,95 @@ describe("PendingNavigation", () => {
       })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
     }))
 
-  const mainFrame204Cleanup = (outcome: "confirmed" | "missing") =>
-    Effect.gen(function*() {
-      const installing = yield* Deferred.make<void>()
-      const removing = yield* Deferred.make<void>()
-      const finishDisarm = yield* Deferred.make<void>()
-      const warnings: Array<string> = []
-      const logger = Logger.make((options) => {
-        const message = (options.message as ReadonlyArray<string>).join(" ")
-        if (options.logLevel === "Warn") warnings.push(message)
-      })
-      let inputs = 0
-      const h = yield* makeHarness({
-        onEvaluate: (_document, _realm, call) => {
-          const arg = call.arguments[0]
-          if (call.functionDeclaration !== Engine.run || arg?._tag !== "Value" || arg.value.type !== "string") {
-            return undefined
-          }
-          const request = JSON.parse(arg.value.value) as Engine.Request
-          if (request.op === "fillWatch") return Effect.never
-          if (request.op === "fillGuard") {
-            return Deferred.succeed(installing, undefined).pipe(Effect.andThen(Effect.never))
-          }
-          if (request.op === "fillDisarm") {
-            return Deferred.succeed(removing, undefined).pipe(
-              Effect.andThen(Deferred.await(finishDisarm)),
-              Effect.as({
-                _tag: "Value" as const,
-                value: {
-                  type: "string" as const,
-                  value: outcome === "confirmed"
-                    ? JSON.stringify({ _tag: "FillGuard", blocked: null, unsafe: false, accepted: false })
-                    : Engine.missing
-                }
-              })
-            )
-          }
-          return undefined
-        },
-        onEngine: (_document, request) => {
-          if (request.op !== "act" || request.action._tag !== "Fill") return undefined
-          return {
-            _tag: "Ready",
-            element: "<p>",
-            scrolled: false,
-            point: null,
-            draggable: false,
-            checked: null,
-            fill: request.apply ? "guarded" : null,
-            selected: null
-          }
-        },
-        onInput: () =>
-          Effect.sync(() => {
-            inputs++
-          })
-      })
-      yield* Effect.scoped(Effect.gen(function*() {
-        const page = yield* Browser.newPage()
-        const fill = yield* page.locator("p").fill("text").pipe(Effect.forkScoped)
-        yield* Deferred.await(installing)
-        yield* h.startNavigation(page.id, "pending", "https://example.com/no-content")
-        yield* Deferred.await(removing)
-        yield* Fiber.interrupt(fill)
-        yield* h.endNavigation("pending", { _tag: "NoContent", status: 204, response: Option.none() })
-        const key = yield* page.keyboard.press("a").pipe(
-          Deadline.within("200 millis"),
-          Effect.result,
-          Effect.forkScoped
-        )
-        yield* TestClock.adjust("50 millis")
-        assert.isUndefined(key.pollUnsafe(), "keyboard input must wait while main-frame fillDisarm is still pending")
-        assert.strictEqual(inputs, 0)
-        yield* Deferred.succeed(finishDisarm, undefined)
-        yield* TestClock.adjust("200 millis")
-        const result = yield* Fiber.join(key)
-        if (outcome === "confirmed") {
-          assert.strictEqual(result._tag, "Success", String(result))
-          assert.strictEqual(inputs, 1)
-          assert.strictEqual(warnings.length, 0)
-        } else {
-          assert.strictEqual(result._tag, "Failure")
-          assert.strictEqual(inputs, 0)
-          assert.strictEqual(warnings.length, 1)
-        }
-      })).pipe(
-        Effect.provide(h.layer),
-        Effect.provideService(BrowserClock.CurrentClock, h.clock),
-        Effect.provideService(Logger.CurrentLoggers, new Set([logger]))
-      )
+  const mainFrame204Cleanup = Effect.fnUntraced(function*(outcome: "confirmed" | "missing") {
+    const installing = yield* Deferred.make<void>()
+    const removing = yield* Deferred.make<void>()
+    const finishDisarm = yield* Deferred.make<void>()
+    const warnings: Array<string> = []
+    const logger = Logger.make((options) => {
+      const message = (options.message as ReadonlyArray<string>).join(" ")
+      if (options.logLevel === "Warn") warnings.push(message)
     })
+    let inputs = 0
+    const h = yield* makeHarness({
+      onEvaluate: (_document, _realm, call) => {
+        const arg = call.arguments[0]
+        if (call.functionDeclaration !== Engine.run || arg?._tag !== "Value" || arg.value.type !== "string") {
+          return undefined
+        }
+        const request = JSON.parse(arg.value.value) as Engine.Request
+        if (request.op === "fillWatch") return Effect.never
+        if (request.op === "fillGuard") {
+          return Deferred.succeed(installing, undefined).pipe(Effect.andThen(Effect.never))
+        }
+        if (request.op === "fillDisarm") {
+          return Deferred.succeed(removing, undefined).pipe(
+            Effect.andThen(Deferred.await(finishDisarm)),
+            Effect.as({
+              _tag: "Value" as const,
+              value: {
+                type: "string" as const,
+                value: outcome === "confirmed"
+                  ? JSON.stringify({ _tag: "FillGuard", blocked: null, unsafe: false, accepted: false })
+                  : Engine.missing
+              }
+            })
+          )
+        }
+        return undefined
+      },
+      onEngine: (_document, request) => {
+        if (request.op !== "act" || request.action._tag !== "Fill") return undefined
+        return {
+          _tag: "Ready",
+          element: "<p>",
+          scrolled: false,
+          point: null,
+          draggable: false,
+          checked: null,
+          fill: request.apply ? "guarded" : null,
+          selected: null
+        }
+      },
+      onInput: () =>
+        Effect.sync(() => {
+          inputs++
+        })
+    })
+    yield* Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const fill = yield* page.locator("p").fill("text").pipe(Effect.forkScoped)
+      yield* Deferred.await(installing)
+      yield* h.startNavigation(page.id, "pending", "https://example.com/no-content")
+      yield* Deferred.await(removing)
+      yield* Fiber.interrupt(fill)
+      yield* h.endNavigation("pending", { _tag: "NoContent", status: 204, response: Option.none() })
+      const key = yield* page.keyboard.press("a").pipe(
+        Deadline.within("200 millis"),
+        Effect.result,
+        Effect.forkScoped
+      )
+      yield* TestClock.adjust("50 millis")
+      assert.isUndefined(key.pollUnsafe(), "keyboard input must wait while main-frame fillDisarm is still pending")
+      assert.strictEqual(inputs, 0)
+      yield* Deferred.succeed(finishDisarm, undefined)
+      yield* TestClock.adjust("200 millis")
+      const result = yield* Fiber.join(key)
+      if (outcome === "confirmed") {
+        assert.strictEqual(result._tag, "Success", String(result))
+        assert.strictEqual(inputs, 1)
+        assert.strictEqual(warnings.length, 0)
+      } else {
+        assert.strictEqual(result._tag, "Failure")
+        assert.strictEqual(inputs, 0)
+        assert.strictEqual(warnings.length, 1)
+      }
+    })).pipe(
+      Effect.provide(h.layer),
+      Effect.provideService(BrowserClock.CurrentClock, h.clock),
+      Effect.provideService(Logger.CurrentLoggers, new Set([logger]))
+    )
+  })
 
   it.effect("waits after a main-frame 204 until delayed fillDisarm confirms, then allows keyboard input", () =>
     mainFrame204Cleanup("confirmed"))
@@ -3427,7 +3426,7 @@ describe("PendingNavigation", () => {
         yield* Effect.scoped(Effect.gen(function*() {
           const page = yield* Browser.newPage()
           const initialStatus = Handles.page(page).entry.state.getUnsafe().status
-          assert.strictEqual(initialStatus._tag, "Open")
+          assert(initialStatus._tag === "Open")
           const outgoingDoc = initialStatus.document.id
           const fill = yield* page.locator("p").fill("text").pipe(
             Deadline.within("500 millis"),
@@ -3455,121 +3454,120 @@ describe("PendingNavigation", () => {
       })
   )
 
-  const childFrame204Cleanup = (outcome: "confirmed" | "missing") =>
-    Effect.gen(function*() {
-      const child = Target.NavigableId.make("child")
-      const childDoc = Target.DocumentId.make("child-doc")
-      const installing = yield* Deferred.make<void>()
-      const removingChild = yield* Deferred.make<void>()
-      const finishChildDisarm = yield* Deferred.make<void>()
-      const warnings: Array<string> = []
-      const logger = Logger.make((options) => {
-        const message = (options.message as ReadonlyArray<string>).join(" ")
-        if (options.logLevel === "Warn") warnings.push(message)
-      })
-      let inputs = 0
-      const h = yield* makeHarness({
-        contentFrame: () => Effect.succeedSome(child),
-        onEvaluate: (document, _realm, call) => {
-          const arg = call.arguments[0]
-          if (arg?._tag !== "Value" || arg.value.type !== "string") return undefined
-          if (call.functionDeclaration === Engine.element && JSON.parse(arg.value.value).frame === true) {
-            return frameElement(document)
-          }
-          if (call.functionDeclaration !== Engine.run) return undefined
-          const request = JSON.parse(arg.value.value) as Engine.Request
-          if (request.op === "fillWatch") return Effect.never
-          if (request.op === "fillGuard" && document === childDoc) {
-            return Deferred.succeed(installing, undefined).pipe(Effect.andThen(Effect.never))
-          }
-          if (request.op === "fillDisarm" && document === childDoc) {
-            return Deferred.succeed(removingChild, undefined).pipe(
-              Effect.andThen(Deferred.await(finishChildDisarm)),
-              Effect.as({
-                _tag: "Value" as const,
-                value: {
-                  type: "string" as const,
-                  value: outcome === "confirmed"
-                    ? JSON.stringify({ _tag: "FillGuard", blocked: null, unsafe: false, accepted: false })
-                    : Engine.missing
-                }
-              })
-            )
-          }
-          return undefined
-        },
-        onEngine: (_document, request) => {
-          if (request.op === "frame") return frameGeometry
-          if (request.op === "frameFocus") return { _tag: "FrameFocus", held: true, active: null }
-          if (request.op === "fillGuard" || request.op === "fillDisarm") {
-            return { _tag: "FillGuard", held: true, blocked: null, unsafe: false, accepted: false }
-          }
-          if (request.op === "act" && request.action._tag === "Fill") {
-            return {
-              _tag: "Ready",
-              element: "<p>",
-              scrolled: false,
-              point: null,
-              draggable: false,
-              checked: null,
-              fill: request.apply ? "guarded" : null,
-              selected: null
-            }
-          }
-          return undefined
-        },
-        onInput: () =>
-          Effect.sync(() => {
-            inputs++
-          })
-      })
-      yield* Effect.scoped(Effect.gen(function*() {
-        const page = yield* Browser.newPage()
-        yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
-        yield* h.commitNavigation(child, "loaded", childDoc, "https://example.com/child")
-        const fill = yield* page.frame(page.locator("iframe")).locator("p").fill("text").pipe(Effect.forkScoped)
-        yield* Deferred.await(installing)
-        yield* h.startNavigation(child, "pending", "https://example.com/child-204")
-        yield* Deferred.await(removingChild)
-        yield* Fiber.interrupt(fill)
-
-        // While the child navigates (after ancestor disarm confirmed), main-frame input succeeds.
-        const during = yield* page.keyboard.press("a").pipe(Deadline.within("200 millis"), Effect.result)
-        assert.strictEqual(during._tag, "Success", String(during))
-        assert.strictEqual(inputs, 1)
-
-        // End child navigation with 204 leaving childDoc alive; page input must be held synchronously.
-        yield* h.endNavigation("pending", { _tag: "NoContent", status: 204, response: Option.none() })
-        const after204 = yield* page.keyboard.press("a").pipe(
-          Deadline.within("200 millis"),
-          Effect.result,
-          Effect.forkScoped
-        )
-        yield* TestClock.adjust("50 millis")
-        assert.isUndefined(
-          after204.pollUnsafe(),
-          "keyboard input must wait after child 204 while child fillDisarm runs"
-        )
-        assert.strictEqual(inputs, 1)
-
-        yield* Deferred.succeed(finishChildDisarm, undefined)
-        yield* TestClock.adjust("200 millis")
-        const result = yield* Fiber.join(after204)
-        if (outcome === "confirmed") {
-          assert.strictEqual(result._tag, "Success", String(result))
-          assert.strictEqual(inputs, 2)
-          assert.strictEqual(warnings.length, 0)
-        } else {
-          assert.strictEqual(result._tag, "Failure")
-          assert.strictEqual(inputs, 1)
-          assert.strictEqual(warnings.length, 1)
-        }
-      })).pipe(
-        Effect.provide(h.layer),
-        Effect.provideService(BrowserClock.CurrentClock, h.clock),
-        Effect.provideService(Logger.CurrentLoggers, new Set([logger]))
-      )
+  const childFrame204Cleanup = Effect.fnUntraced(function*(outcome: "confirmed" | "missing") {
+    const child = Target.NavigableId.make("child")
+    const childDoc = Target.DocumentId.make("child-doc")
+    const installing = yield* Deferred.make<void>()
+    const removingChild = yield* Deferred.make<void>()
+    const finishChildDisarm = yield* Deferred.make<void>()
+    const warnings: Array<string> = []
+    const logger = Logger.make((options) => {
+      const message = (options.message as ReadonlyArray<string>).join(" ")
+      if (options.logLevel === "Warn") warnings.push(message)
     })
+    let inputs = 0
+    const h = yield* makeHarness({
+      contentFrame: () => Effect.succeedSome(child),
+      onEvaluate: (document, _realm, call) => {
+        const arg = call.arguments[0]
+        if (arg?._tag !== "Value" || arg.value.type !== "string") return undefined
+        if (call.functionDeclaration === Engine.element && JSON.parse(arg.value.value).frame === true) {
+          return frameElement(document)
+        }
+        if (call.functionDeclaration !== Engine.run) return undefined
+        const request = JSON.parse(arg.value.value) as Engine.Request
+        if (request.op === "fillWatch") return Effect.never
+        if (request.op === "fillGuard" && document === childDoc) {
+          return Deferred.succeed(installing, undefined).pipe(Effect.andThen(Effect.never))
+        }
+        if (request.op === "fillDisarm" && document === childDoc) {
+          return Deferred.succeed(removingChild, undefined).pipe(
+            Effect.andThen(Deferred.await(finishChildDisarm)),
+            Effect.as({
+              _tag: "Value" as const,
+              value: {
+                type: "string" as const,
+                value: outcome === "confirmed"
+                  ? JSON.stringify({ _tag: "FillGuard", blocked: null, unsafe: false, accepted: false })
+                  : Engine.missing
+              }
+            })
+          )
+        }
+        return undefined
+      },
+      onEngine: (_document, request) => {
+        if (request.op === "frame") return frameGeometry
+        if (request.op === "frameFocus") return { _tag: "FrameFocus", held: true, active: null }
+        if (request.op === "fillGuard" || request.op === "fillDisarm") {
+          return { _tag: "FillGuard", held: true, blocked: null, unsafe: false, accepted: false }
+        }
+        if (request.op === "act" && request.action._tag === "Fill") {
+          return {
+            _tag: "Ready",
+            element: "<p>",
+            scrolled: false,
+            point: null,
+            draggable: false,
+            checked: null,
+            fill: request.apply ? "guarded" : null,
+            selected: null
+          }
+        }
+        return undefined
+      },
+      onInput: () =>
+        Effect.sync(() => {
+          inputs++
+        })
+    })
+    yield* Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* h.emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+      yield* h.commitNavigation(child, "loaded", childDoc, "https://example.com/child")
+      const fill = yield* page.frame(page.locator("iframe")).locator("p").fill("text").pipe(Effect.forkScoped)
+      yield* Deferred.await(installing)
+      yield* h.startNavigation(child, "pending", "https://example.com/child-204")
+      yield* Deferred.await(removingChild)
+      yield* Fiber.interrupt(fill)
+
+      // While the child navigates (after ancestor disarm confirmed), main-frame input succeeds.
+      const during = yield* page.keyboard.press("a").pipe(Deadline.within("200 millis"), Effect.result)
+      assert.strictEqual(during._tag, "Success", String(during))
+      assert.strictEqual(inputs, 1)
+
+      // End child navigation with 204 leaving childDoc alive; page input must be held synchronously.
+      yield* h.endNavigation("pending", { _tag: "NoContent", status: 204, response: Option.none() })
+      const after204 = yield* page.keyboard.press("a").pipe(
+        Deadline.within("200 millis"),
+        Effect.result,
+        Effect.forkScoped
+      )
+      yield* TestClock.adjust("50 millis")
+      assert.isUndefined(
+        after204.pollUnsafe(),
+        "keyboard input must wait after child 204 while child fillDisarm runs"
+      )
+      assert.strictEqual(inputs, 1)
+
+      yield* Deferred.succeed(finishChildDisarm, undefined)
+      yield* TestClock.adjust("200 millis")
+      const result = yield* Fiber.join(after204)
+      if (outcome === "confirmed") {
+        assert.strictEqual(result._tag, "Success", String(result))
+        assert.strictEqual(inputs, 2)
+        assert.strictEqual(warnings.length, 0)
+      } else {
+        assert.strictEqual(result._tag, "Failure")
+        assert.strictEqual(inputs, 1)
+        assert.strictEqual(warnings.length, 1)
+      }
+    })).pipe(
+      Effect.provide(h.layer),
+      Effect.provideService(BrowserClock.CurrentClock, h.clock),
+      Effect.provideService(Logger.CurrentLoggers, new Set([logger]))
+    )
+  })
 
   it.effect(
     "allows main-frame input during child navigation, re-holds after a child 204, and reopens once child fillDisarm confirms",
