@@ -169,6 +169,41 @@ export interface Arguments {
 
 const asciiWhitespace = /^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g
 
+const sameSwitch = (commandLine: CommandLine, a: string, b: string) =>
+  commandLine.ignoreCase ? a.toLowerCase() === b.toLowerCase() : a === b
+
+/**
+ * Each argument before any terminator, in order, with the switch name the browser reads from it (ASCII whitespace
+ * trimmed when `commandLine.trims`, and everything before the first `=`).
+ */
+function* switchesOf(
+  inputs: ReadonlyArray<Arguments>,
+  commandLine: CommandLine
+): Iterable<{ readonly input: string; readonly raw: string; readonly name: string }> {
+  for (const { args, input } of inputs) {
+    for (const raw of args ?? []) {
+      const arg = commandLine.trims ? raw.replace(asciiWhitespace, "") : raw
+      if (commandLine.terminator && arg === "--") return
+      yield { input, raw, name: arg.split("=", 1)[0]! }
+    }
+  }
+}
+
+/**
+ * The first argument in `inputs` that matches one of `switches` under `commandLine`'s rules, or `undefined` if none
+ * does. Stops at `--` when `commandLine.terminator` is true.
+ */
+export const findSwitch = (
+  inputs: ReadonlyArray<Arguments>,
+  commandLine: CommandLine,
+  switches: ReadonlyArray<string>
+): { readonly input: string; readonly raw: string } | undefined => {
+  for (const { input, name, raw } of switchesOf(inputs, commandLine)) {
+    if (switches.some((target) => sameSwitch(commandLine, target, name))) return { input, raw }
+  }
+  return undefined
+}
+
 /**
  * Checks the arguments a launch takes from its caller before anything starts, in the order the launch passes them,
  * refusing a switch the launch manages itself, whether alone, with its value as the next argument, or as
@@ -178,20 +213,14 @@ const asciiWhitespace = /^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g
  * which the browser reads as one argument. Every argument after a terminator is an operand and not checked.
  */
 export const checkArgs = (inputs: ReadonlyArray<Arguments>, commandLine: CommandLine) => {
-  const same = (a: string, b: string) => commandLine.ignoreCase ? a.toLowerCase() === b.toLowerCase() : a === b
-  for (const { args, input } of inputs) {
-    for (const raw of args ?? []) {
-      const arg = commandLine.trims ? raw.replace(asciiWhitespace, "") : raw
-      if (commandLine.terminator && arg === "--") return Effect.void
-      const name = arg.split("=", 1)[0]!
-      for (const { option, sets, switches } of commandLine.owned) {
-        if (switches.some((owned) => same(owned, name))) {
-          return invalidInput({
-            input,
-            expected: `no ${switches.join(" or ")} switch: the launch manages ${sets}`,
-            hint: `${JSON.stringify(raw)} names ${sets}, which the launch manages; use the ${option} option instead`
-          }, "check the arguments")
-        }
+  for (const { input, name, raw } of switchesOf(inputs, commandLine)) {
+    for (const { option, sets, switches } of commandLine.owned) {
+      if (switches.some((owned) => sameSwitch(commandLine, owned, name))) {
+        return invalidInput({
+          input,
+          expected: `no ${switches.join(" or ")} switch: the launch manages ${sets}`,
+          hint: `${JSON.stringify(raw)} names ${sets}, which the launch manages; use the ${option} option instead`
+        }, "check the arguments")
       }
     }
   }

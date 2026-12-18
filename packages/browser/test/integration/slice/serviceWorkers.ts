@@ -9,6 +9,7 @@ import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
 import {
   Browser,
+  BrowserWorker,
   ConsoleMessage,
   NetworkRequest,
   NetworkResponse,
@@ -91,7 +92,42 @@ const handler: http.RequestListener = (request, response) => {
     response.end(body)
   }
   if (request.url === "/sw.js") send("text/javascript", serviceWorker)
-  else if (request.url === "/imported.js") send("text/javascript", "self.imported = true;")
+  // A service worker that controls no page, so nothing keeps it running once it is unregistered
+  else if (request.url === "/idle-sw.js") send("text/javascript", "")
+  else if (request.url === "/lexical-sw.js") send("text/javascript", "const { ServiceWorker } = globalThis;")
+  else if (request.url === "/own-binding-sw.js") {
+    send("text/javascript", "function __striderServiceWorkerRedundant() {}")
+  } else if (request.url === "/strict-lexical-sw.js") {
+    send(
+      "text/javascript",
+      "\"use strict\"; const { ServiceWorker } = globalThis; const self = 1, Object = 2, Reflect = 3, Function = 4, EventTarget = 5, serviceWorker = 6, __striderServiceWorkerRedundant = 7;"
+    )
+  } else if (request.url === "/hoisted-sw.js") {
+    send(
+      "text/javascript",
+      "var serviceWorker; function ServiceWorker() {} function Object() {} function Reflect() {} function Function() {} function EventTarget() {} function self() {} function globalThis() {}"
+    )
+  } else if (request.url === "/module-sw.js") {
+    send("text/javascript", "const { ServiceWorker } = globalThis;")
+  } else if (request.url === "/listening-sw.js") {
+    send(
+      "text/javascript",
+      "self.serviceWorker.addEventListener('statechange', event => event.stopImmediatePropagation());"
+    )
+  } else if (request.url === "/wrapped-events-sw.js") {
+    send(
+      "text/javascript",
+      "self.serviceWorker.addEventListener('statechange', event => event.stopImmediatePropagation(), true);" +
+        "self.serviceWorker.addEventListener('statechange', event => event.stopImmediatePropagation());" +
+        "Function.prototype.call = () => { throw new Error('call is disabled'); };" +
+        "Function.prototype.apply = () => { throw new Error('apply is disabled'); };" +
+        "Function.prototype.bind = () => { throw new Error('bind is disabled'); };" +
+        "Reflect.apply = () => { throw new Error('Reflect.apply is disabled'); };" +
+        "Object.defineProperty(ServiceWorker.prototype, 'state', { configurable: true, get() { throw new Error('state is disabled'); } });" +
+        "EventTarget.prototype.removeEventListener = () => { throw new Error('removeEventListener is disabled'); };" +
+        "self.serviceWorker.removeEventListener = () => { throw new Error('event removal is disabled'); };"
+    )
+  } else if (request.url === "/imported.js") send("text/javascript", "self.imported = true;")
   else if (request.url === "/shared.js") send("text/javascript", sharedWorker)
   else if (request.url === "/probe.js") send("text/javascript", probe)
   else if (request.url === "/dedicated.js") send("text/javascript", dedicatedWorker)
@@ -496,6 +532,183 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
           assert.strictEqual(yield* Fiber.join(reply), "ok:firstlast")
         }), timeout)
 
+      for (
+        const [title, path] of [
+          ["ends a service worker its page unregisters", "/idle-sw.js"],
+          ["ends an unregistered service worker with a top-level ServiceWorker binding", "/lexical-sw.js"],
+          ["ends an unregistered service worker that declares a function with the binding name", "/own-binding-sw.js"]
+        ] as const
+      ) {
+        it.effect(title, () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("workers.service"))) return
+            const { context, origin, page } = yield* open()
+            yield* page.goto(`${origin}/`, { waitUntil: "load" })
+            const started = yield* BrowserWorker.next(context, { kind: "service" })
+            const unregistered = yield* page.evaluateInMainWorld(async (path) => {
+              const registration = await navigator.serviceWorker.register(path)
+              await navigator.serviceWorker.ready
+              return await registration.unregister()
+            }, path)
+            assert.isTrue(unregistered)
+            const worker = yield* started
+            const ended = yield* worker.closed.pipe(Effect.timeoutOption("5 seconds"))
+            assert(Option.isSome(ended), "the unregistered service worker is still running")
+          }), timeout)
+      }
+
+      it.effect(
+        "ends unregistered service workers that shadow globals or run as modules",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("workers.service"))) return
+            const { context, origin, page } = yield* open()
+            yield* page.goto(`${origin}/`, { waitUntil: "load" })
+            for (
+              const [path, type] of [
+                ["/strict-lexical-sw.js", "classic"],
+                ["/hoisted-sw.js", "classic"],
+                ["/module-sw.js", "module"]
+              ] as const
+            ) {
+              const started = yield* BrowserWorker.next(context, { kind: "service" })
+              const unregistered = yield* page.evaluateInMainWorld(async (input) => {
+                const registration = await navigator.serviceWorker.register(input.path, { type: input.type })
+                await navigator.serviceWorker.ready
+                return await registration.unregister()
+              }, { path, type })
+              assert.isTrue(unregistered, path)
+              const worker = yield* started
+              const ended = yield* worker.closed.pipe(Effect.timeoutOption("5 seconds"))
+              assert(Option.isSome(ended), `the unregistered service worker ${path} is still running`)
+            }
+          }),
+        timeout
+      )
+
+      it.effect("ends an unregistered service worker with its own statechange listener", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("workers.service"))) return
+          const { context, origin, page } = yield* open()
+          yield* page.goto(`${origin}/`, { waitUntil: "load" })
+          const started = yield* BrowserWorker.next(context, { kind: "service" })
+          yield* page.evaluateInMainWorld(async () => {
+            const registration = await navigator.serviceWorker.register("/listening-sw.js")
+            await navigator.serviceWorker.ready
+            await registration.unregister()
+          })
+          const worker = yield* started
+          const ended = yield* worker.closed.pipe(Effect.timeoutOption("5 seconds"))
+          assert(Option.isSome(ended), "the unregistered service worker is still running")
+        }), timeout)
+
+      it.effect(
+        "ends an unregistered service worker after its script replaces event removal",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("workers.service"))) return
+            const { context, origin, page } = yield* open()
+            yield* page.goto(`${origin}/`, { waitUntil: "load" })
+            const started = yield* BrowserWorker.next(context, { kind: "service" })
+            yield* page.evaluateInMainWorld(async () => {
+              const registration = await navigator.serviceWorker.register("/wrapped-events-sw.js")
+              await navigator.serviceWorker.ready
+              await registration.unregister()
+            })
+            const worker = yield* started
+            const ended = yield* worker.closed.pipe(Effect.timeoutOption("5 seconds"))
+            assert(Option.isSome(ended), "the unregistered service worker is still running")
+          }),
+        timeout
+      )
+
+      it.effect("ends a service worker unregistered after the protocol command timeout", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("workers.service"))) return
+          const { context, origin, page } = yield* open()
+          yield* page.goto(`${origin}/`, { waitUntil: "load" })
+          const started = yield* BrowserWorker.next(context, { kind: "service" })
+          yield* page.evaluateInMainWorld(async () => {
+            await navigator.serviceWorker.register("/idle-sw.js")
+            await navigator.serviceWorker.ready
+          })
+          const worker = yield* started
+          // On a connection of its own, the worker outlives the protocol command timeout before it is unregistered
+          yield* Effect.sleep("3 seconds")
+          yield* page.evaluateInMainWorld(async () => {
+            const registration = await navigator.serviceWorker.getRegistration()
+            await registration!.unregister()
+          })
+          assert(
+            Option.isSome(yield* worker.closed.pipe(Effect.timeoutOption("5 seconds"))),
+            "the older unregistered service worker is still running"
+          )
+        }).pipe(Effect.provide(Layer.fresh(backend)), Protocol.withCommandTimeout("2 seconds")), timeout)
+
+      it.effect("keeps an unregistered controlling worker until its page leaves", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("workers.service"))) return
+          const { context, origin, page } = yield* open()
+          yield* page.goto(`${origin}/`, { waitUntil: "load" })
+          const started = yield* BrowserWorker.next(context, { kind: "service" })
+          yield* register(page)
+          yield* page.evaluateInMainWorld(async () => {
+            if (!navigator.serviceWorker.controller) {
+              await new Promise<void>((resolve) =>
+                navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), { once: true })
+              )
+            }
+            await (await navigator.serviceWorker.ready).unregister()
+          })
+          const worker = yield* started
+          assert.strictEqual(yield* worker.evaluate(() => 42), 42)
+          yield* page.goto("about:blank")
+          assert(
+            Option.isSome(yield* worker.closed.pipe(Effect.timeoutOption("5 seconds"))),
+            "the service worker survived its last controlled page"
+          )
+        }), timeout)
+
+      it.effect("ends the old service worker when a newer version replaces it", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("workers.service"))) return
+          const { context, origin, page } = yield* open()
+          yield* page.goto(`${origin}/`, { waitUntil: "load" })
+          const started = yield* BrowserWorker.next(context, { kind: "service" })
+          yield* page.evaluateInMainWorld(async () => {
+            await navigator.serviceWorker.register("/idle-sw.js")
+            await navigator.serviceWorker.ready
+          })
+          const worker = yield* started
+          yield* register(page)
+          assert(
+            Option.isSome(yield* worker.closed.pipe(Effect.timeoutOption("5 seconds"))),
+            "the replaced service worker is still running"
+          )
+        }), timeout)
+
+      it.effect("ends a shared worker after its last page closes", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("workers.shared"))) return
+          const { context, origin, page } = yield* open()
+          yield* page.goto(`${origin}/`, { waitUntil: "load" })
+          const started = yield* BrowserWorker.next(context, { kind: "shared" })
+          yield* page.evaluateInMainWorld(() =>
+            new Promise<void>((resolve) => {
+              const worker = new SharedWorker("/shared.js")
+              Reflect.set(window, "worker", worker)
+              worker.port.onmessage = () => resolve()
+              worker.port.postMessage("/data")
+            })
+          )
+          const worker = yield* started
+          yield* page.close()
+          assert(
+            Option.isSome(yield* worker.closed.pipe(Effect.timeoutOption("5 seconds"))),
+            "the shared worker survived its last page"
+          )
+        }), timeout)
+
       it.effect("fulfills a shared worker's fetch by its context's route", () =>
         Effect.gen(function*() {
           const { context, origin, page } = yield* open()
@@ -593,6 +806,16 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
                 const workers = yield* page.context.workers
                 assert.strictEqual(workers.length, 1)
                 assert.isTrue(yield* workers[0]!.evaluate(() => (self as unknown as { imported: boolean }).imported))
+                // The restarted worker still ends once unregistered and no longer controlling a page
+                yield* page.evaluateInMainWorld(async () => {
+                  const registration = await navigator.serviceWorker.getRegistration()
+                  await registration!.unregister()
+                })
+                yield* page.goto("about:blank")
+                assert(
+                  Option.isSome(yield* workers[0]!.closed.pipe(Effect.timeoutOption("5 seconds"))),
+                  "the restarted unregistered service worker is still running"
+                )
               }).pipe(
                 Effect.provide(
                   Chromium.layer({

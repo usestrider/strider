@@ -302,6 +302,13 @@ export interface FactBuffer {
    * value.
    */
   readonly waitFor: <A>(check: () => A | undefined) => Effect.Effect<A>
+  /** Whether any emitted fact is still held or being delivered to the sink. */
+  readonly hasPending: () => boolean
+  /**
+   * Waits until every fact emitted so far has been delivered to the sink, returning at once when nothing is held or
+   * in flight.
+   */
+  readonly delivered: Effect.Effect<void>
   /**
    * Delivers the facts so far, wakes what they satisfy, and starts what `later` queued. Flushes deliver one at a
    * time: one that overlaps another waits for it, so it returns once the facts the other took are delivered too.
@@ -325,45 +332,71 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
     interface Mark {
       readonly start: Effect.Effect<unknown, unknown>
     }
-    type Entry = Adapter.Fact | Place | Mark
+    // A caller waiting for every fact emitted so far to be delivered
+    interface DeliveryWaiter {
+      readonly resume: () => void
+    }
+    type Entry = Adapter.Fact | Place | Mark | DeliveryWaiter
     const out: Array<Entry> = []
     // Where facts go: `out`, or a place being filled
     let into = out
+    let inFlight = false
     let queued: Array<Effect.Effect<unknown, unknown>> = []
     const waiters = new Set<() => void>()
     let control: ProtocolClient.FoldControl | undefined
     const emit = (fact: Adapter.Fact): void => void into.push(fact)
-    // The facts ready to deliver, in order, and the work marked among them, up to the first place not filled yet,
-    // which stays with what follows it
+    // The facts ready to deliver, in order, with each delivery waiter kept right after the last fact emitted before
+    // it, and the work marked among them, up to the first place not filled yet, which stays with what follows it
     const ready = () => {
       const starts: Array<Effect.Effect<unknown, unknown>> = []
+      let facts = false
       let index = 0
       while (index < out.length) {
         const entry = out[index]!
-        if ("_tag" in entry) index++
-        else if ("start" in entry) {
+        if ("_tag" in entry) {
+          facts = true
+          index++
+        } else if ("start" in entry) {
           starts.push(entry.start)
           out.splice(index, 1)
+        } else if ("resume" in entry) {
+          index++
         } else if (entry.facts === undefined) break
         else out.splice(index, 1, ...entry.facts)
       }
-      return { facts: out.splice(0, index) as Array<Adapter.Fact>, starts }
+      return { facts, items: out.splice(0, index) as Array<Adapter.Fact | DeliveryWaiter>, starts }
     }
     // One flush delivers at a time, so a flush that overlaps another, as one an operation runs beside the worker's
     // does, takes nothing and starts nothing until the facts before it are applied. What a flush wakes can flush in
     // turn, so it wakes it once the next may deliver.
     const delivering = Semaphore.makeUnsafe(1)
     const deliver = Effect.suspend(() => {
-      const { facts, starts } = ready()
-      return Effect.as(Effect.forEach(facts, sink, { discard: true }), starts)
+      const { facts, items, starts } = ready()
+      if (!facts) {
+        for (const item of items) {
+          if ("resume" in item) item.resume()
+        }
+        return Effect.succeed({ starts })
+      }
+      inFlight = true
+      return Effect.forEach(items, (item) => ("_tag" in item ? sink(item) : Effect.sync(item.resume)), {
+        discard: true
+      }).pipe(
+        Effect.ensuring(Effect.sync(() => {
+          inFlight = false
+        })),
+        Effect.as({ starts })
+      )
     })
     // A flush waiting its turn has taken nothing, so its caller can still interrupt it. `withPermit` takes the turn and
     // registers its release in one step, so no interruption keeps the turn. Facts a flush took are in no other, so it
     // delivers them all, and once its turn is over starts what waits on them, even if its caller is interrupted.
     const flush = Effect.suspend(() => {
-      let delivered: ReadonlyArray<Effect.Effect<unknown, unknown>> | undefined
+      let delivered: {
+        readonly starts: ReadonlyArray<Effect.Effect<unknown, unknown>>
+      } | undefined
       return deliver.pipe(
-        Effect.map((starts) => void (delivered = starts)),
+        Effect.map((result) => void (delivered = result)),
         Effect.uninterruptible,
         delivering.withPermit,
         Effect.ensuring(Effect.sync(() => {
@@ -372,9 +405,25 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
           const list = queued
           queued = []
           for (const effect of list) fork(Effect.ignore(effect))
-          for (const effect of delivered) fork(Effect.ignore(effect))
+          for (const effect of delivered.starts) fork(Effect.ignore(effect))
         }))
       )
+    })
+    const hasPending = () => out.length > 0 || inFlight
+    const delivered: Effect.Effect<void> = Effect.suspend(() => {
+      if (out.length === 0) return inFlight ? delivering.withPermit(Effect.void) : Effect.void
+      return Effect.callback<void>((resume) => {
+        if (out.length === 0) {
+          resume(inFlight ? delivering.withPermit(Effect.void) : Effect.void)
+          return
+        }
+        const entry: DeliveryWaiter = { resume: () => resume(Effect.void) }
+        out.push(entry)
+        return Effect.sync(() => {
+          const index = out.indexOf(entry)
+          if (index >= 0) out.splice(index, 1)
+        })
+      })
     })
     return {
       emit,
@@ -419,6 +468,8 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
           waiters.add(waiter)
           return Effect.sync(() => void waiters.delete(waiter))
         }),
+      hasPending,
+      delivered,
       flush,
       run: (facts) =>
         Effect.suspend(() => {
@@ -561,6 +612,25 @@ export const take = (expectations: Expectations, url: string): Expected | undefi
   let index = expectations.list.findIndex((expected) => normalize(expected.url) === normalized)
   if (index < 0) index = expectations.list.findIndex((expected) => expected.url === "" || url === "")
   return index >= 0 ? expectations.list.splice(index, 1)[0] : undefined
+}
+
+/**
+ * The navigation that replaced one the browser cancelled before announcing the replacement's start: the earliest
+ * sent of the navigable's navigate commands still waiting for their navigation to start, replied or not, when the
+ * adapter processes the cancel (`waiting`, in the order they were sent), other than the cancelled navigation's own.
+ * Navigating a frame aborts the navigation in progress there, and Firefox and stock WebKit report that abort before
+ * the new navigation starts. The caller reads `waiting` as it processes the cancel and, for a failure it resolves
+ * later, keeps that list. The replacement's later start takes the command's expectation, so it reports under the same
+ * id.
+ */
+export const replacement = (
+  waiting: Iterable<PageNavigation.Id>,
+  navigation: PageNavigation.Id
+): PageNavigation.Id | undefined => {
+  for (const id of waiting) {
+    if (id !== navigation) return id
+  }
+  return undefined
 }
 
 /**
@@ -729,6 +799,13 @@ export const headersOf = (headers: unknown): Headers.Headers => {
 
 const methods = new Set(NetworkRequest.Method.literals as ReadonlyArray<string>)
 
+/**
+ * A request's start, from the browser's wall time in milliseconds since the epoch, or the host's wall clock where
+ * that isn't a time a `Date` can hold: a finite number within ±8.64e15, which `NetworkRequest`'s schema requires.
+ */
+export const wallTime = (millis: number): number =>
+  Number.isFinite(millis) && Math.abs(millis) <= 8.64e15 ? millis : Date.now()
+
 /** A request's method, as the model knows them; another is `GET`. */
 export const methodOf = (method: string): NetworkRequest.NetworkRequest["method"] =>
   (methods.has(method) ? method : "GET") as NetworkRequest.NetworkRequest["method"]
@@ -768,6 +845,30 @@ export interface V8Frame {
 }
 
 /**
+ * A wire's stack frames as `V8Frame`s, innermost first, with 1-based lines and columns: CDP's and BiDi's are 0-based
+ * (`base` 0), WebKit's 1-based. Non-empty URLs stay as sent so a relative `sourceURL` name (such as `myscript.js`) is
+ * preserved even where `stackFrames` leaves `url` empty; native or positionless frames (such as WebKit's
+ * `[native code]` at `0:0`) omit `line` and `column` so `v8Stack` writes only their name.
+ */
+export const v8Frames = (
+  frames: ReadonlyArray<WireFrame> | undefined,
+  base: 0 | 1
+): Array<V8Frame> =>
+  (frames ?? []).map((frame) => {
+    const line = frame.lineNumber + 1 - base
+    const column = frame.columnNumber + 1 - base
+    if (frame.url === "[native code]" || frame.url === "[wasm code]" || (line <= 0 && column <= 0)) {
+      return { functionName: frame.functionName, url: Option.none() }
+    }
+    return {
+      functionName: frame.functionName,
+      url: frame.url === "" ? Option.none() : Option.some(frame.url),
+      line,
+      column
+    }
+  })
+
+/**
  * A stack as V8 writes `error.stack`: the error's `header` (`Error: boom`), then a line a frame, innermost first:
  * `    at fn (url:line:column)`, or `    at url:line:column` for an unnamed function, with `<anonymous>` for a script
  * with no URL. A frame with no position writes only its name, `    at fn`, or `    at <anonymous>` when unnamed.
@@ -803,7 +904,6 @@ export const frameParts = (line: string): { readonly functionName: string; reado
     ? { functionName: line, place: "" }
     : { functionName: line.slice(0, at), place: line.slice(at + 1) }
 }
-
 /** An initiator as every wire sends one: its type, a parser's place in the document, and a script's stack. */
 export interface WireInitiator {
   readonly type?: string | undefined
@@ -898,12 +998,16 @@ export const consoleMethod = (type: string | undefined, level: string = type ?? 
 /** A console argument as CDP and WebKit describe one: a `Runtime.RemoteObject`. */
 export type RemoteObject = ConsolePreview.Remote
 
-/** A remote object's text, as the console prints it: an object as a preview of its value. */
-export const textOf = (value: RemoteObject): string => ConsolePreview.remote(value)
+/**
+ * A remote object's text, as the console prints it: an object as a preview of its value, read as the engine that
+ * described it (V8's for CDP, WebKit's).
+ */
+export const textOf = (value: RemoteObject, engine: ConsolePreview.Engine): string =>
+  ConsolePreview.remote(value, engine)
 
 /** A console argument, for the Console Standard's formatter (QUIRKS.md, Q33). */
-export const argumentOf = (value: RemoteObject): ConsoleFormat.Argument => ({
-  text: textOf(value),
+export const argumentOf = (engine: ConsolePreview.Engine) => (value: RemoteObject): ConsoleFormat.Argument => ({
+  text: textOf(value, engine),
   value: value.type === "string" || value.type === "number"
     ? (typeof value.value === "string" || typeof value.value === "number" ? value.value : undefined) ??
       (value.unserializableValue === undefined ? undefined : Number(value.unserializableValue))

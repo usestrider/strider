@@ -433,7 +433,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // BiDi's frames name no script. Firefox names code run by `eval` or `Function` by the script that ran it
       // (`https://example.com/ line 1 > eval`), which is not the code's own URL, and an evaluation's code by the
       // page's address
-      const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames.map(ownUrl), 0)
+      const wireFrames = params.stackTrace?.callFrames.map(ownUrl)
+      const stackTrace = Kit.stackFrames(wireFrames, 0)
       const location = Kit.topLocation(stackTrace)
       const origin: L1Target.EventOrigin = navigable !== undefined
         ? { _tag: "Page", page: navigable.page.id }
@@ -487,10 +488,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         }
         // A thrown value that isn't an Error, such as a string, reads as an Error whose message is the value
         const primitive = text.startsWith(uncaughtValue)
+        // Firefox renders an Error as `name: message`, and one whose name is empty as `: message`
         const colon = primitive ? -1 : text.indexOf(": ")
-        const name = colon > 0 ? text.slice(0, colon) : "Error"
-        const message = primitive ? text.slice(uncaughtValue.length) : colon > 0 ? text.slice(colon + 2) : text
-        const frames = (params.stackTrace?.callFrames ?? []).map(ownUrl)
+        const name = colon >= 0 ? text.slice(0, colon) : "Error"
+        const message = primitive ? text.slice(uncaughtValue.length) : colon >= 0 ? text.slice(colon + 2) : text
+        const split = text.indexOf(": ")
+        const header = split >= 0 && split === text.length - 2 ? text.slice(0, split) : text
         const fact: Adapter.Fact = {
           _tag: "UncaughtException",
           realm: Option.fromUndefinedOr(realm?.id),
@@ -499,16 +502,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             kind: "unknown",
             name,
             message,
-            stack: frames.length === 0 ? Option.none() : Option.some(
-              [
-                `${name}: ${message}`,
-                ...frames.map((frame) =>
-                  `    at ${frame.functionName === "" ? "<anonymous>" : frame.functionName} (${
-                    frame.url === "" ? "<anonymous>" : frame.url
-                  }:${frame.lineNumber + 1}:${frame.columnNumber + 1})`
-                )
-              ].join("\n")
-            ),
+            // WebDriver BiDi sends only the exception's text and frames, not the thrown value, so any exception with
+            // frames keeps a stack written under the wire text (without Firefox's trailing `": "` on an empty-message
+            // Error)
+            stack: stackTrace.length === 0
+              ? Option.none()
+              : Option.some(Kit.v8Stack(header, Kit.v8Frames(wireFrames, 0))),
             stackTrace,
             location,
             origin,

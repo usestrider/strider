@@ -14,6 +14,7 @@
 import type * as DateTime from "effect/DateTime"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import type * as Exit from "effect/Exit"
 import type * as Fiber from "effect/Fiber"
 import type * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as Option from "effect/Option"
@@ -280,6 +281,11 @@ export interface HopEntry {
    */
   readonly sentKnown: Deferred.Deferred<void>
   readonly end: Deferred.Deferred<HopEnd>
+  /**
+   * The body a route fulfilled the hop with, set as the decision is sent: its body reads answer from it, since the
+   * browser doesn't always keep a body it was handed, nor read one the page canceled.
+   */
+  fulfilled: Option.Option<Uint8Array>
   /** Fixed: a request is its initiator's from its first fact. */
   readonly page: Option.Option<PageEntry>
   readonly context: Option.Option<ContextEntry>
@@ -348,6 +354,8 @@ export interface ConnectionEntry {
   readonly page: PageEntry
   /** The frame whose document opened it, where its reporter says: a page script's window does. */
   readonly frame?: Target.NavigableId | undefined
+  /** The hop of a WebSocket's handshake, where its reporter knows it: the browser's protocol does. */
+  readonly handshake?: NetworkRequest.HopId | undefined
   /** Who reported it: the browser's protocol, or a page script that watches the page's sockets. */
   readonly observedBy: "browser" | "script"
   readonly frames: Events.Channel<NetworkConnection.Frame>
@@ -423,6 +431,39 @@ export interface FrameEntry {
   readonly name: Option.Option<string>
 }
 
+/** A cross-document navigation currently under way in a frame. */
+export interface PendingNavigation {
+  readonly navigation: PageNavigation.Id
+  readonly frame: Target.NavigableId
+  readonly url: Url.Url
+}
+
+/**
+ * The latest cross-document navigation currently under way in `frame` or any of its ancestors up to `page` (always
+ * including `page`), or `undefined` when none is pending. A child frame's navigation does not block its parent or
+ * sibling frames; an ancestor's or the main frame's blocks every descendant frame.
+ */
+export { childPendingNavigation, pendingNavigation } from "./navigated.ts"
+
+/** An unconfirmed fill-guard removal tracked across pending navigations on its page. */
+export interface PendingFillGuard {
+  readonly document: Target.DocumentId
+  readonly frame: Target.NavigableId
+  readonly removal: Fiber.Fiber<Exit.Exit<void, unknown>>
+  holding: boolean
+  done: boolean
+}
+
+/**
+ * Page-level native insertion guard cleanup state: active holds keeping `input` closed, whether an unconfirmed
+ * cleanup failure permanently closed `input`, and removals still in flight across pending navigations.
+ */
+export interface InputGuardState {
+  holds: number
+  broken: boolean
+  readonly pending: Set<PendingFillGuard>
+}
+
 /** Everything about a page that changes: what the browser says of it, and the caller's settings for it. */
 export interface PageState {
   /** Active dialog details, independent of the bounded event history. */
@@ -436,7 +477,7 @@ export interface PageState {
    * The navigations to a new document under way in the page's frames, its main frame's included, from their start
    * to their end. A browser may answer nothing evaluated in a frame's document until such a navigation commits.
    */
-  readonly navigating: ReadonlyArray<{ readonly navigation: PageNavigation.Id; readonly frame: Target.NavigableId }>
+  readonly navigating: ReadonlyArray<PendingNavigation>
   /**
    * The scope that releases the page, when the library owns it (CONCEPTS.md §3): its creator's, or for a popup,
    * its opener's; a transfer moves it.
@@ -465,17 +506,13 @@ export interface PageEntry {
   readonly closed: Deferred.Deferred<Target.CloseReason>
   /** Input to one page is serialized (CONCEPTS.md §5). */
   readonly input: Semaphore.Semaphore
+  /** Fill-guard cleanup holds and failure state guarding `input` across pending navigations. */
+  readonly inputGuard: InputGuardState
   /**
    * The keys and buttons held and the pointer's position, which every gesture is built from: written only by the
    * gesture holding `input`, the one state the fold doesn't write (CONCEPTS.md §5).
    */
   readonly inputState: Input.State
-  /**
-   * How many navigations to a new document the page and its frames have started, ended ones included: a gesture waits
-   * for its guard's removal only until one starts after its input. One within the document, such as a `pushState` or
-   * a link to a fragment, isn't counted, since the browser still answers the removal during it.
-   */
-  readonly documentStarts: Readable<number>
   /** The numbers its snapshots prefix a frame document's refs with (`FrameRefs`). */
   readonly frameRefs: FrameRefs
   /** Where its main frame last committed a new document, among the events the fold publishes. */
@@ -682,6 +719,10 @@ export interface Model {
   readonly navigation: (id: PageNavigation.Id) => Effect.Effect<NavigationEntry>
   /** Forgets a navigation once its caller has its outcome. */
   readonly forget: (id: PageNavigation.Id) => Effect.Effect<void>
+  /** Where a pointer guard's verdict arrives, by the token the action armed it with (`Adapter.guardVerdicts`). */
+  readonly guardVerdict: (token: string) => Effect.Effect<Deferred.Deferred<string | null>>
+  /** Forgets a guard's verdict once its action no longer waits for it. */
+  readonly forgetGuard: (token: string) => Effect.Effect<void>
   /** Adds a `Dialog.handle` registration to a page for the scope: the latest decides. */
   readonly handlePrompts: (page: PageEntry, handler: Handler<PromptEvent>) => Effect.Effect<void, never, Scope.Scope>
   /** Adds a `FileChooser.handle` registration to a page for the scope: the latest decides. */
@@ -817,6 +858,8 @@ export const make = Effect.fnUntraced(function*() {
         observeStorageSources: fold.observeStorageSources,
         navigation: fold.navigation,
         forget: fold.forget,
+        guardVerdict: fold.guardVerdict,
+        forgetGuard: fold.forgetGuard,
         handlePrompts: (page, handler) => fold.register(page, "promptHandlers", handler),
         handleChoosers: (page, handler) => fold.register(page, "chooserHandlers", handler),
         route: fold.route,

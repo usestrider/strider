@@ -105,6 +105,9 @@ rendering, and actions on it time out with a hint saying so: call
 names no opener, so `Popup.next` fails there with `Unsupported`:
 [wait for the context's new page](/docs/browsers/webkit#differences) instead.
 
+A popup's size follows its context's viewport, or on Chromium the width and height its opener asked for:
+[Settings for a context's life](/docs/pages/contexts#settings-for-a-contexts-life) says when.
+
 `Popup.opener` goes the other way, from a page to the page that opened it. It gives `Option.none()` for a page no
 page opened, and once the opener closed:
 
@@ -211,7 +214,9 @@ const uploadPhoto = Effect.fn("uploadPhoto")(function*(page: Page.Page) {
 })
 ```
 
-A chooser no handler answers is canceled, and reported as an `AutoResolution` too. On WebKit that Strider launches,
+A chooser no handler answers is canceled, and reported as an `AutoResolution` too. A
+[`FileChooser`](/docs/api/browser/FileChooser) handler's decision that fails, such as choosing an unreadable or
+missing local path, is reported and cancels the chooser as an `AutoResolution`. On WebKit that Strider launches,
 the browser cancels each chooser as it opens, so the input gets a `cancel` event before the handler's files arrive,
 and files for a chooser whose input is inside a closed shadow root are refused
 ([WebKit's differences](/docs/browsers/webkit#differences)). On WebKit that Strider attaches to,

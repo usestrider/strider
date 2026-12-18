@@ -11,7 +11,8 @@ causes to check what the server said, and decode its body with a Schema to get t
 
 `NetworkRequest` and `NetworkResponse` are event modules, with `next`, `stream`, and `history`.
 
-- Each redirect hop has its own request and response.
+- Each redirect hop has its own request and response. On Chromium, a dedicated worker's script reports its redirect
+  hops' responses together with the response it lands on, or as it fails, since Chromium doesn't announce them sooner.
 - Both are Schemas, with Effect's `Headers` and `HttpMethod`.
 - [`NetworkRequest.failure`](/docs/events/request-failures) reads why a request's transfer failed.
 - [`NetworkRequestEnd`](/docs/events/request-ends) reports when a request finishes or fails, and waits for one
@@ -70,12 +71,16 @@ const addToCart = Effect.fn("addToCart")(function*(page: Page.Page) {
 })
 ```
 
-- The body is copied out of the browser, so it outlives the page.
-- On Firefox and WebKit, a textual response's body, such as JavaScript or HTML, is the text the browser decoded, so
-  bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body that isn't valid UTF-8
-  as Latin-1 text, and can drop a body's final bytes when they look like an unfinished UTF-8 character, and WebKit
-  replaces invalid bytes and drops a byte-order mark. Chromium returns the bytes as sent.
-  [`capabilities.has("network.responseBody.textBytes")`](/docs/browsers/choosing#checking-capabilities) says which.
+- The body is copied out of the browser, so it outlives the page. A response a [route](/docs/events/routes) fulfilled
+  is read from the bytes the route sent, which Strider keeps, so it's readable even when the browser kept no copy or
+  the page canceled the load.
+- On Firefox and WebKit, a textual response's body read from the browser, such as JavaScript or HTML, is the text the
+  browser decoded, so bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body that
+  isn't valid UTF-8 as Latin-1 text, and can drop a body's final bytes when they look like an unfinished UTF-8
+  character, and WebKit replaces invalid bytes and drops a byte-order mark. Chromium returns the bytes as sent, and a
+  response a route fulfilled gives a subscription the exact bytes the route sent on every browser.
+  [`capabilities.has("network.responseBody.textBytes")`](/docs/browsers/choosing#checking-capabilities) says which
+  browsers return exact bytes when reading from the browser.
 - Collection ends with the subscription's scope or when borrowed inspect access is released; a subscription started with an expired grant fails with `TargetGone`.
 - A body that can't be read fails the wait with a `ResponseError`, whose reason is one of:
   - `BodyUnavailable`: there's no body to read. Its `why` says which: a redirect, over the limit, released by the
@@ -86,7 +91,8 @@ const addToCart = Effect.fn("addToCart")(function*(page: Page.Page) {
   - `Unsupported`: the browser cannot supply this body's bytes. On Firefox, a terminal response with status 301,
     302, 303, 307, or 308 without a `Location` header fails immediately with capability
     `"network.responseBody.terminalRedirect"`, because Firefox does not answer `network.getData` for it. Other
-    statuses remain readable, and Chromium and WebKit return these bodies normally. Followed redirect hops
+    statuses remain readable, and Chromium and WebKit return these bodies normally. A response a route fulfilled
+    is read from the bytes the route sent, so it isn't refused. Followed redirect hops
     still fail with `BodyUnavailable`, `why: "redirect"`; their final response's body can be collected.
 - Reading a body needs [read access](/docs/pages/attaching#access-levels) to the page.
 
@@ -146,7 +152,14 @@ const feedText = Effect.fn("feedText")(function*(page: Page.Page) {
   bodies: there the body comes whole once it has loaded. Firefox and WebKit always give it whole, as one chunk.
   `Browser.capabilities` says which (`network.bodyChunks`).
 - A streamed body isn't kept past a navigation on Chromium or WebKit: read after the page navigates away, it fails
-  with `why: "evicted"`. Firefox still has it.
+  with `why: "evicted"`. Firefox still has it, and a response a route fulfilled reads the route's bytes, as one
+  chunk, on every browser.
+- On Chromium, a dedicated worker's script body read from the browser goes with the worker: read after the worker
+  ends, it fails with `why: "evicted"`. Firefox and WebKit still have it, and a script a route fulfilled is still
+  read from the route's bytes after the worker ends.
+- On WebKit, a 401 response waits for its body before arriving. On Firefox, a challenged 401 or 407 that Firefox
+  declines without prompting (such as `fetch` with `credentials: "omit"`) is likewise delivered once its body ends,
+  the request fails, or its page closes.
 
 ## Streams and history
 
@@ -287,7 +300,9 @@ network additions such as `Cookie`.
 Inside a request-phase [route handler](/docs/events/routes), awaiting sent headers before continuing the request
 prevents it from being sent. Continue the route first and inspect sent headers outside the handler, as in the
 event subscription example above. On Chromium, the same trap applies while holding the response: attribution
-can need the response or redirect information. Read `request.headers` for an immediate snapshot inside a handler.
+can need the response or redirect information. On Firefox, it applies while a response-phase route holds a challenged
+401 or 407, whose sent headers stay held until the challenge settles or its credentials retry responds. Read
+`request.headers` for an immediate snapshot inside a handler.
 
 Credential headers, such as cookies and authorization, are redacted in logs, errors, and spans.
 

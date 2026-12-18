@@ -17,7 +17,8 @@ google-chrome --remote-debugging-port=9222 --user-data-dir=/tmp/chrome-debug
 ```
 
 `browser.pages` is the browser's open tabs, a [`Watchable`](/docs/pages/expectations#watchables) read as
-`page.url` is. You didn't open them, so they're observed, and [`inspect`](#access-levels) takes read access:
+`page.url` is, without a tab whose page had crashed before you connected. You didn't open them, so they're observed,
+and [`inspect`](#access-levels) takes read access:
 
 ```ts
 import { NodeSocket } from "@effect/platform-node"

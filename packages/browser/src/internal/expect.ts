@@ -161,7 +161,10 @@ const explainBudget = 1000
  */
 const explain = (subject: InPage, id: Diagnostics.OperationId): Effect.Effect<Explained> => {
   const none: Explained = { nearest: Option.none(), suggestions: [] }
-  if (subject.steps.length === 0) return Effect.succeed(none)
+  if (
+    subject.steps.length === 0 ||
+    Runtime.pendingNavigation(subject.page.state.getUnsafe(), subject.page.id, subject.page.id) !== undefined
+  ) return Effect.succeed(none)
   // After the expectation's deadline, under a budget of its own
   return Effect.flatMap(
     Operation.record,
@@ -257,10 +260,10 @@ const expectUsing = (
     let provisional = false
     // The locator handler trigger whose wait to be hidden the deadline ended, if one's did, kept on the operation
     const handlerTrigger = () => record.handlerWait
-    const failed = (handlerFailure?: Reason.LocatorHandlerFailed) =>
+    const failed = (handlerFailure?: Reason.LocatorHandlerFailed, skipExplain = false) =>
       Effect.flatMap(
         // A count or absence is about matching nothing, and a title has no locator: nothing to explain
-        handlerFailure !== undefined || expectation._tag === "Count" || expectation._tag === "Hidden" ||
+        skipExplain || handlerFailure !== undefined || expectation._tag === "Count" || expectation._tag === "Hidden" ||
           expectation._tag === "Detached" || expectation._tag === "Title" || expectation._tag === "URL"
           ? Effect.succeed<Explained>({ nearest: Option.none(), suggestions: [] })
           : explain(subject, id),
@@ -286,31 +289,40 @@ const expectUsing = (
       const left = record.left()
       if (left <= 0 && checks > 0) return yield* failed()
       checks++
-      const response: Engine.Response | { readonly error: string; readonly final: boolean } | null = yield* execute(
-        checks === 1 ? 0 : Runtime.roundCap(left),
-        record,
-        provisional
-      ).pipe(
-        Effect.map((response): Engine.Response | { readonly error: string; readonly final: boolean } => response),
-        Effect.catch((
-          failure
-        ): Effect.Effect<
-          { readonly error: string; readonly final: boolean } | null,
-          Target.TargetGone | Deadline.Timeout | Expect.ExpectationFailed
-        > =>
-          failure._tag === "Timeout" || failure._tag === "TargetGone" ?
-            Effect.fail(failure)
-            : failure._tag === "Reason" && failure.reason._tag === "LocatorHandlerFailed" ?
-            failed(failure.reason)
-            : failure._tag === "Gone"
-            ? Effect.fail(failure.error)
-            : failure._tag === "Deadline"
-            ? Effect.succeed(null)
-            // A dialog nothing will decide holds the page until someone else decides it
-            : Effect.succeed({ error: failure.reason.message, final: failure.reason._tag === "PromptBlocking" })
+      const response:
+        | Engine.Response
+        | { readonly error: string; readonly final: boolean }
+        | { readonly deadline: boolean; readonly pendingNavigation: boolean } = yield* execute(
+          checks === 1 ? 0 : Runtime.roundCap(left),
+          record,
+          provisional
+        ).pipe(
+          Effect.map((response): Engine.Response | { readonly error: string; readonly final: boolean } => response),
+          Effect.catch((
+            failure
+          ): Effect.Effect<
+            | { readonly error: string; readonly final: boolean }
+            | { readonly deadline: boolean; readonly pendingNavigation: boolean },
+            Target.TargetGone | Deadline.Timeout | Expect.ExpectationFailed
+          > =>
+            failure._tag === "Timeout" || failure._tag === "TargetGone" ?
+              Effect.fail(failure)
+              : failure._tag === "Reason" && failure.reason._tag === "LocatorHandlerFailed" ?
+              failed(failure.reason)
+              : failure._tag === "Gone"
+              ? Effect.fail(failure.error)
+              : failure._tag === "Deadline"
+              ? Effect.sync(() => {
+                if (failure.pendingNavigation === true && failure.hint !== undefined) {
+                  Operation.appendObservation(history, { error: failure.hint })
+                }
+                return { deadline: true, pendingNavigation: failure.pendingNavigation === true }
+              })
+              // A dialog nothing will decide holds the page until someone else decides it
+              : Effect.succeed({ error: failure.reason.message, final: failure.reason._tag === "PromptBlocking" })
+          )
         )
-      )
-      if (response === null) return yield* failed()
+      if ("deadline" in response) return yield* failed(undefined, response.pendingNavigation)
       provisional = !("error" in response) && response._tag === "Expected" && response.provisional === true
       if ("error" in response) {
         Operation.appendObservation(history, { error: response.error })
@@ -425,7 +437,11 @@ interface Rechecks {
   readonly release: Effect.Effect<void>
 }
 
-const rechecks = (checks: Expect.Checks, record: Operation.Record): Rechecks => {
+const rechecks = (
+  checks: Expect.Checks,
+  record: Operation.Record,
+  onDeadline?: (hint: string) => void
+): Rechecks => {
   if (checks._tag === "Interval") {
     const interval = intervalMillis(checks.interval)
     if (interval === undefined) {
@@ -452,7 +468,10 @@ const rechecks = (checks: Expect.Checks, record: Operation.Record): Rechecks => 
         Target.isTargetGone(failure)
           ? Effect.fail(failure)
           : failure._tag === "Deadline"
-          ? Effect.succeed(false)
+          ? Effect.sync(() => {
+            if (failure.pendingNavigation === true && failure.hint !== undefined) onDeadline?.(failure.hint)
+            return false
+          })
           : failure._tag === "Gone"
           ? Effect.fail(failure.error)
           : Effect.fail(failure.reason)
@@ -1017,13 +1036,14 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
       // Where no world of Strider's own can run the function, no check could pass
       yield* impl.requires(operation, "isolatedWorlds", id)
       let checks = 0
+      let pendingNavigationExpired = false
       // The locator handler trigger whose wait to be hidden the deadline ended, if one's did, kept on the operation
       const handlerTrigger = () => record.handlerWait
-      const failed = (handlerFailure?: Reason.LocatorHandlerFailed) =>
+      const failed = (handlerFailure?: Reason.LocatorHandlerFailed, skipExplain = false) =>
         Effect.flatMap(
-          handlerFailure === undefined
-            ? explain(subject, id)
-            : Effect.succeed<Explained>({ nearest: Option.none(), suggestions: [] }),
+          skipExplain || handlerFailure !== undefined
+            ? Effect.succeed<Explained>({ nearest: Option.none(), suggestions: [] })
+            : explain(subject, id),
           (explained) =>
             Effect.fail(
               failure(
@@ -1048,7 +1068,15 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
           Effect.map(Option.some),
           Effect.catchIf(
             (error: E) => Deadline.isTimeout(error) && record.left() <= 0,
-            () => Effect.succeedNone
+            (error) => {
+              if (Deadline.isTimeout(error) && Operation.isPendingNavigationTimeout(error)) {
+                pendingNavigationExpired = true
+                if (Option.isSome(error.hint)) {
+                  Operation.appendObservation(history, { error: error.hint.value })
+                }
+              }
+              return Effect.succeedNone
+            }
           )
         )
       const dispatch = subject.page.execution
@@ -1073,7 +1101,15 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
             ),
             Effect.catch((failure) =>
               failure._tag === "Deadline"
-                ? Effect.succeed<Waited>({ _tag: "Waited", changed: false })
+                ? Effect.sync(() => {
+                  if (failure.pendingNavigation === true) {
+                    pendingNavigationExpired = true
+                    if (failure.hint !== undefined) {
+                      Operation.appendObservation(history, { error: failure.hint })
+                    }
+                  }
+                  return { _tag: "Waited", changed: false } as Waited
+                })
                 : Effect.fail(impl.sendFailure(operation, failure, record))
             )
           )
@@ -1091,7 +1127,15 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
           failure._tag === "Reason" && failure.reason._tag === "LocatorHandlerFailed"
             ? Effect.succeed<Handled>({ _tag: "HandlerFailed", reason: failure.reason as Reason.LocatorHandlerFailed })
             : failure._tag === "Deadline"
-            ? Effect.succeed<Handled>({ _tag: "Expired" })
+            ? Effect.sync(() => {
+              if (failure.pendingNavigation === true) {
+                pendingNavigationExpired = true
+                if (failure.hint !== undefined) {
+                  Operation.appendObservation(history, { error: failure.hint })
+                }
+              }
+              return { _tag: "Expired" } as Handled
+            })
             : Effect.fail(impl.sendFailure(operation, failure, record))
         )
       )
@@ -1125,7 +1169,7 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
         if (history.length === 0) {
           Operation.appendObservation(history, { error: "a check was still running at the deadline" })
         }
-        return failed()
+        return failed(undefined, pendingNavigationExpired)
       }
       /**
        * One check, with the page's handlers run on each change signal while the function is pending, as an
@@ -1188,6 +1232,7 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
         yield* checking(0)
         while (true) {
           checks++
+          if (pendingNavigationExpired && record.left() <= 0) return yield* failed(undefined, true)
           // Registered locator handlers run before each check, as they do in the other locator expectations' rounds
           const before = yield* handle
           if (before._tag === "HandlerFailed") return yield* failed(before.reason)
@@ -1204,13 +1249,13 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
           } else if (!observe(outcome.response)) return yield* failed()
           if (expired) return yield* cutOff()
           const left = record.left()
-          if (left <= 0) return yield* failed()
+          if (left <= 0) return yield* failed(undefined, pendingNavigationExpired)
           // Answers at once when anything changed since the watch was armed, before this check
           const waited = yield* checking(Runtime.roundCap(left))
           if (waited._tag === "Routed") {
             if (!observe(waited.response)) return yield* failed()
           } else if (waited.changed) triggers.add("change")
-          if (record.left() <= 0) return yield* failed()
+          if (record.left() <= 0) return yield* failed(undefined, pendingNavigationExpired)
         }
       }).pipe(Effect.ensuring(releaseAll))
     }).pipe(Operation.named(operation, {
@@ -1240,10 +1285,10 @@ export const toHaveJSProperty = (
       const record = yield* Operation.record
       const id = record.id
       const cadence = yield* Effect.service(CheckCadence)
-      const waits = rechecks(cadence, record)
+      const history: Array<Diagnostics.ObservedValue> = []
+      const waits = rechecks(cadence, record, (hint) => Operation.appendObservation(history, { error: hint }))
       const trigger = cadence._tag === "Interval" ? "interval" : "change"
       const started = now()
-      const history: Array<Diagnostics.ObservedValue> = []
       const triggers = new Set<"initial" | "change" | "interval">(["initial"])
       let checks = 0
       // The locator handler trigger whose wait to be hidden the deadline ended, if one's did, kept on the operation
@@ -1286,7 +1331,12 @@ export const toHaveJSProperty = (
             if (serviced._tag === "Reason" && serviced.reason._tag === "LocatorHandlerFailed") {
               return yield* Effect.fail(failed(serviced.reason))
             }
-            if (serviced._tag === "Deadline") return yield* Effect.fail(failed())
+            if (serviced._tag === "Deadline") {
+              if (serviced.pendingNavigation === true && serviced.hint !== undefined) {
+                Operation.appendObservation(history, { error: serviced.hint })
+              }
+              return yield* Effect.fail(failed())
+            }
             Operation.appendObservation(history, { error: serviced.reason.message })
             // A dialog nothing will decide holds the page until someone else decides it
             if (serviced.reason._tag === "PromptBlocking") return yield* Effect.fail(failed())
@@ -1306,7 +1356,14 @@ export const toHaveJSProperty = (
             Effect.catchIf(
               (error) =>
                 Deadline.isTimeout(error) && record.left() <= 0,
-              () => Effect.succeedNone
+              (error) => {
+                if (
+                  Deadline.isTimeout(error) && Operation.isPendingNavigationTimeout(error) && Option.isSome(error.hint)
+                ) {
+                  Operation.appendObservation(history, { error: error.hint.value })
+                }
+                return Effect.succeedNone
+              }
             )
           )
           if (Option.isNone(checked)) {

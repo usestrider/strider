@@ -265,6 +265,33 @@ export const conformance = (backend: Backend) =>
             yield* Effect.promise(() => fetch(`${world.site.origin}/end${query}`))
           }), timeout)
 
+        it.effect("ends a navigation another command replaces before its response as superseded by that one", () =>
+          Effect.gen(function*() {
+            const world = yield* setup(backend)
+            const { page } = yield* newPage(world)
+            const query = `?${crypto.randomUUID()}`
+            // The server answers the first document nothing until the case ends
+            yield* Effect.addFinalizer(() =>
+              Effect.promise(() =>
+                fetch(`${world.site.origin}/end${query}`)
+              )
+            )
+            // Chromium answers a navigate command only once the document's response starts
+            yield* world.adapter.navigate(page, `${world.site.origin}/stalled${query}`, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            }).pipe(Effect.ignore, Effect.forkScoped)
+            const first = yield* world.facts.when(
+              "NavigationStarted",
+              (fact) => fact.navigable === page && fact.url.endsWith(`/stalled${query}`)
+            )
+            yield* world.facts.when("RequestSent", (fact) => fact.request.url.endsWith(`/stalled${query}`))
+            const next = yield* goto(world, page, `${world.site.origin}/hello`)
+            assert.strictEqual(next.outcome._tag, "Committed")
+            const ended = yield* world.facts.when("NavigationEnded", (fact) => fact.navigation === first.navigation)
+            assert.deepStrictEqual(ended.outcome, { _tag: "Superseded", by: next.navigation })
+          }), timeout)
+
         it.effect("reports same-document navigations with the document they changed", () =>
           Effect.gen(function*() {
             const world = yield* setup(backend)
@@ -544,6 +571,13 @@ export const conformance = (backend: Backend) =>
               (fact) => fact.response.hop === hop.replace(/\.1$/, ".0")
             )
             assert.strictEqual(first.response.status, 302)
+            // Each hop is dated by its own request event, on the browser's wall clock
+            const [started, redirected] = yield* Effect.all([
+              world.facts.when("RequestSent", (fact) => fact.request.hop === first.response.hop),
+              world.facts.when("RequestSent", (fact) => fact.request.hop === hop)
+            ])
+            assert.isAtLeast(redirected.request.wallTime, started.request.wallTime)
+            assert.isBelow(Math.abs(Date.now() - started.request.wallTime), 60_000)
             // The first hop's id is still the adapter's: asked for its body, it says it was a redirect (Q39)
             const refused = yield* world.adapter.responseBody(first.response.hop).pipe(Effect.flip)
             assert.deepInclude(refused.reason, { _tag: "Unsupported", capability: "body.redirect" })
@@ -2017,8 +2051,8 @@ export const conformance = (backend: Backend) =>
             )
             assert.strictEqual(all[3], "[Array(2), Object] Map(1) {'k' => 1} Set(1) {1} null undefined -0 1n str")
             assert.strictEqual(all[4], "div#d #document")
-            // An Error reads as its browser describes it, which may include its stack
-            assert.match(all[5]!, /^an error Error: boom/)
+            // An Error reads as its name and its whole message, without its stack
+            assert.strictEqual(all[5], "an error Error: boom\nsecond line")
             // A format takes the arguments it names, and the rest follow it. Firefox applies the format itself and
             // sends the text around an object `%o` took as arguments of their own, which join with a space
             assert.deepStrictEqual(all.slice(6, 8), [
@@ -2026,6 +2060,36 @@ export const conformance = (backend: Backend) =>
               "styled {a: 1}"
             ])
             assert.strictEqual(texts, "worker {a: 1}")
+          }), timeout)
+
+        it.effect("keeps console Error message lines and removes frames with parenthesized source URLs", () =>
+          Effect.gen(function*() {
+            const world = yield* setup(backend)
+            const { page } = yield* newPage(world)
+            yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
+            yield* evaluate(
+              world,
+              page,
+              `() => {
+                console.log(new Error("boom\\n    at message text"))
+                console.log(new Error("boom\\n    at see native"))
+                console.log([new Error("boom\\n…")])
+                console.log(new Function('return new Error("boom")\\n//# sourceURL=https://example.test/a(b).js')())
+              }`
+            )
+            yield* world.facts.when("ConsoleMessage", () =>
+              world.facts.all("ConsoleMessage").length >= 4)
+            assert.deepStrictEqual(
+              world.facts.all("ConsoleMessage").map((fact) =>
+                fact.message.text
+              ),
+              [
+                "Error: boom\n    at message text",
+                "Error: boom\n    at see native",
+                world.adapter.info.protocol === "bidi" ? "[Error]" : "[Error: boom\n…]",
+                "Error: boom"
+              ]
+            )
           }), timeout)
 
         it.effect("captures overridden viewports and full pages beyond the native view", () =>
@@ -2116,7 +2180,9 @@ export const conformance = (backend: Backend) =>
                 const frames = yield* world.adapter.screencast(page)
                 yield* frames.pipe(
                   Stream.take(6),
-                  Stream.runForEach((frame) => Effect.sync(() => seen[key]!.push([frame.width, frame.height]))),
+                  Stream.runForEach((frame) =>
+                    Effect.sync(() => seen[key]!.push([frame.width, frame.height]))
+                  ),
                   Effect.timeout("3 seconds"),
                   Effect.ignore
                 )
@@ -2341,15 +2407,36 @@ export const conformance = (backend: Backend) =>
               yield* evaluate(world, page, "() => document.querySelector('#f').files[0].name"),
               "conformance.ts"
             )
+            // A path with no file: Firefox refuses it, naming it; Chromium and stock WebKit put it on the input
+            // The existing path is a prefix of the missing one; the refusal must name the missing file.
+            const missing = `${import.meta.filename}.missing.txt`
+            yield* evaluate(world, page, "() => document.querySelector('#f').click()", true)
+            const again = yield* world.facts.when("ObligationOpened", (fact) =>
+              fact.subject._tag === "FileChooser" && fact.obligation !== opened.obligation)
+            const set = yield* Effect.exit(
+              world.adapter.resolve(again.obligation, { _tag: "SetFiles", files: [import.meta.filename, missing] })
+            )
+            if (Exit.isFailure(set)) {
+              const error = Cause.squash(set.cause) as { readonly reason?: unknown }
+              assert.deepInclude(error.reason, { _tag: "FileUnreadable", path: missing })
+              yield* world.adapter.resolve(again.obligation, { _tag: "Cancel" })
+              const ended = yield* world.facts.when("ObligationEnded", (fact) =>
+                fact.obligation === again.obligation)
+              assert.strictEqual(ended.reason, "resolved")
+            } else {
+              // Stock WebKit appends to a multiple input's files rather than replacing them
+              assert.strictEqual(
+                yield* evaluate(world, page, "() => [...document.querySelector('#f').files].at(-1).name"),
+                "conformance.ts.missing.txt"
+              )
+            }
           }), timeout)
 
         it.effect("allows downloads to a directory and reports them", () =>
           Effect.gen(function*() {
             const world = yield* setup(backend)
             const { context, page } = yield* newPage(world)
-            const directory = (yield* Effect.promise(() =>
-              import("node:os")
-            )).tmpdir() +
+            const directory = (yield* Effect.promise(() => import("node:os"))).tmpdir() +
               `/strider-downloads-${process.pid}`
             const declared = world.adapter.declare({ _tag: "UserContext", context }, {
               _tag: "Downloads",
@@ -2467,7 +2554,8 @@ export const conformance = (backend: Backend) =>
               fact.subject._tag === "Prompt")
             assert.deepInclude(opened.subject, { kind: "beforeunload" })
             yield* world.adapter.resolve(opened.obligation, { _tag: "Accept", promptText: Option.none() })
-            const removed = yield* world.facts.when("NavigableRemoved", (fact) => fact.navigable === page)
+            const removed = yield* world.facts.when("NavigableRemoved", (fact) =>
+              fact.navigable === page)
             assert.deepStrictEqual(removed.reason, new Target.PageClosed({ by: "command" }))
           }), timeout)
 

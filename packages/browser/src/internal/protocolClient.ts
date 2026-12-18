@@ -143,6 +143,15 @@ export const CommandDeadline: Context.Reference<Option.Option<MonotonicInstant.M
   { defaultValue: () => Option.none() }
 )
 
+/**
+ * Signaled by `boundedAdapter.ts` when an operation stops waiting on a creation (by deadline or interruption),
+ * so a creation that has already acquired its browser resource can stop waiting on held facts and dispose it at once.
+ */
+export const CreationAbandoned: Context.Reference<Option.Option<Deferred.Deferred<void>>> = Context.Reference(
+  "@usestrider/browser/internal/ProtocolClient/CreationAbandoned",
+  { defaultValue: () => Option.none() }
+)
+
 /** Why a session's model can't be trusted any more. */
 export type IntegrityFailure =
   | { readonly _tag: "Undecodable"; readonly method: string; readonly issue: string }
@@ -234,6 +243,13 @@ export interface FoldControl {
    * every event received so far.
    */
   readonly end: (session: Session, why: Protocol.SessionEnded["why"]) => void
+  /**
+   * Fails every command currently pending on a session with `SessionEnded`, without ending the session or its
+   * children: for a target whose renderer crashed while the browser keeps its session attached and reuses it on
+   * reload (such as a Chromium out-of-process frame). Commands whose `createsResource` trait registered a late-reply
+   * handler keep their pending entry so a late browser-process reply still reaches it.
+   */
+  readonly failPending: (session: Session, why: Protocol.SessionEnded["why"]) => void
 }
 
 /**
@@ -453,6 +469,8 @@ interface Pending {
   raw: unknown
   /** Set once the caller stopped waiting on a command that creates a resource. */
   late: ((reply: Protocol.LateReply) => Effect.Effect<void>) | undefined
+  /** Handler for a late reply to a resource-creating command, kept so `failPending` can arm `late`. */
+  onLate?: ((reply: Protocol.LateReply) => Effect.Effect<void>) | undefined
 }
 
 /** A reply and a failing transport write can race; an owner observes only the first terminal outcome. */
@@ -534,6 +552,10 @@ export const make: (
       const state = states.get(session)
       if (state !== undefined) end(state, why)
     },
+    failPending: (session, why) => {
+      const state = states.get(session)
+      if (state !== undefined) failPending(state, why)
+    },
     lost: () => lost
   })
 
@@ -555,6 +577,20 @@ export const make: (
     }
     state.pending.clear()
     ingestion.end(state.ingest, reason, received)
+  }
+
+  const failPending = (state: SessionState, why: Protocol.SessionEnded["why"]): void => {
+    if (state.endedWith !== undefined) return
+    const reason = new Protocol.SessionEnded(
+      why === "connectionLost" && lost !== undefined ? { why, description: lost.description } : { why }
+    )
+    for (const entry of Array.from(state.pending)) {
+      if (entry.late !== undefined) continue
+      settle(entry, "sessionEnded")
+      Deferred.doneUnsafe(entry.reply, Effect.fail(failure(reason)))
+      if (entry.onLate !== undefined) entry.late = entry.onLate
+      else unregister(entry)
+    }
   }
 
   // A send the transport refused: the connection is lost, by the reason the reader recorded if it has, else by the
@@ -672,6 +708,7 @@ export const make: (
       : decoder(definition.Result, method, yield* Protocol.CurrentValidation)
     const onOutcome = yield* ReplyOutcome
     const entry = register(state, method, encoded, definition.traits.release ?? [])
+    entry.onLate = onLate
     entry.onOutcome = onOutcome
     entry.onReceipt = yield* ReplyReceived
     let consumed = false
@@ -685,7 +722,7 @@ export const make: (
       if (pending.get(entry.id) === entry) {
         if (onLate === undefined) unregister(entry)
         else entry.late = onLate
-      } else if (onLate !== undefined && entry.replied) {
+      } else if (onLate !== undefined && entry.replied && entry.late === undefined) {
         runLate(entry, onLate)
       }
     })

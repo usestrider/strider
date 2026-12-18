@@ -13,12 +13,14 @@
  *   the first same-origin document, children of a replaced document end without a CDP event, and navigation
  *   outcomes are reported only on affirmative evidence.
  */
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Browser from "../Browser.ts"
 import * as BrowserCdp from "../cdp/Browser.ts"
+import * as Runtime from "../cdp/Runtime.ts"
 import * as Target from "../cdp/Target.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import type * as Transport from "../protocol/Transport.ts"
@@ -222,6 +224,11 @@ export const capabilities = (
       entry("workers.evaluate", "supported"),
       entry("exceptions.kind", "supported"),
       entry("exceptions.location", "supported"),
+      entry("exceptions.thrownValue", "partial", [
+        "a script from another origin served without CORS, and a timer started by code that page.evaluate or " +
+        "page.evaluateInMainWorld ran, have their exceptions sent without the thrown value, so a thrown value that " +
+        "isn't an Error, such as a string, has a stack written from its frames"
+      ]),
       entry("network.servedBy", "supported", [
         "a script or stylesheet reused from the memory cache within one document produces no request"
       ]),
@@ -308,6 +315,10 @@ Network.register(handlers)
 Obligations.register(handlers)
 Input.register(handlers)
 Contexts.register(handlers)
+handlers.on(Runtime.bindingCalled, (params, event) => {
+  Targets.bindingCalled(params, event)
+  Input.bindingCalled(params, event)
+})
 
 const fold = (state: State.State): ProtocolClient.Fold => ({
   events: handlers.events,
@@ -324,12 +335,19 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
       }
       return state.buffer.flush
     }),
-  lost: (session) => Effect.sync(() => Targets.lost(state, session)),
+  lost: (session) =>
+    Effect.suspend(() => {
+      Targets.lost(state, session)
+      return state.buffer.flush
+    }),
   ended: (session, reason) =>
     Effect.suspend(() => {
       if (session.key === undefined) {
         for (const context of state.contexts.values()) context.proxy = undefined
-        for (const target of state.targets.values()) target.proxyAuth?.clear()
+        for (const target of state.targets.values()) {
+          target.proxyAuth?.clear()
+          target.unroutedAuthPauses?.clear()
+        }
       }
       Targets.ended(state, session, reason)
       return state.buffer.flush
@@ -384,13 +402,17 @@ export const connect: (
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         for (const context of state.contexts.values()) context.proxy = undefined
-        for (const target of state.targets.values()) target.proxyAuth?.clear()
+        for (const target of state.targets.values()) {
+          target.proxyAuth?.clear()
+          target.unroutedAuthPauses?.clear()
+        }
       })
     )
     const version = yield* BrowserCdp.getVersion().pipe(
       Protocol.on(root),
       Effect.catch((error) => Launch.handshakeFailed(error))
     )
+    state.popupWindowFrame = Declare.popupWindowFrameFor(version.userAgent)
     const info = new Browser.Info({
       product: version.product,
       version: version.product.split("/")[1] ?? version.product,
@@ -422,6 +444,11 @@ export const connect: (
       }
     })
     yield* Declare.applyDownloads(state, defaultEntry).pipe(Effect.ignore)
+    // Reports when Chromium ends a service worker Strider has let go of (`Targets.ended`); no other target
+    yield* Target.setDiscoverTargets({ discover: true, filter: [{ type: "service_worker" }, { exclude: true }] }).pipe(
+      Protocol.on(root),
+      Effect.catch((error) => Launch.handshakeFailed(error))
+    )
     yield* Target.setAutoAttach({
       autoAttach: true,
       waitForDebuggerOnStart: options.ownership === "launched",
@@ -435,6 +462,9 @@ export const connect: (
     }).pipe(Protocol.on(root), Effect.catch((error) => Launch.handshakeFailed(error)))
     // Targets that existed before are attached by now; from here on, new pages were created
     yield* root.drainObserved
+    // A page whose renderer is gone, as one that crashed before, ends as soon as the browser says so, and isn't
+    // listed (`snapshot` in cdpAdapter/targets.ts)
+    yield* Effect.forEach(state.pages.values(), (page) => Deferred.await(page.rendererChecked), { discard: true })
     state.attachedAtConnect = false
     // A worker is listed once its first sync is done; a connection lists the workers the browser already has.
     // Each sync ends with its replies, or with the worker's end; a failed one ends the worker.
@@ -486,6 +516,7 @@ export const connect: (
       evaluate: (realm, call) => Evaluation.evaluate(state, realm, call),
       releaseHandles: (list) => Evaluation.releaseHandles(state, list),
       textInsertion: "native",
+      guardVerdicts: Input.guardBinding,
       dispatchInput: (page, events, frame, lands) => Input.dispatchInput(state, page, events, frame, lands),
       contentFrame: (node) => Input.contentFrame(state, node),
       releaseNodes: () => Effect.void,

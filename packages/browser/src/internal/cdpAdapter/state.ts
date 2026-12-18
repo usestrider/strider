@@ -115,6 +115,30 @@ export interface TargetEntry {
    */
   readonly attachedBy?: TargetEntry | undefined
   /**
+   * For a page or frame target: done with the crash event's receive sequence once the browser reports its renderer
+   * gone, as by a crash. Made on first use, and cleared when a crashed frame reloads (`reloaded` in targets.ts). A
+   * sync waiting on the renderer's replies stops then (`snapshot` in targets.ts).
+   */
+  gone?: Deferred.Deferred<number> | undefined
+  /**
+   * For a frame target: done once the browser has said whether its renderer is live (and any crash it reported has
+   * run `rendererEnded`), or the target has ended. Made on first use. A declaration writes to the frame only after it,
+   * unless the renderer is already known gone.
+   */
+  rendererChecked?: Deferred.Deferred<void> | undefined
+  /** Whether `configureTarget` has completed for this target. */
+  configured?: boolean | undefined
+  /** Whether `folderWatchScript` has been installed on this target's session. */
+  folderWatchInstalled?: boolean | undefined
+  /** Override kinds added, updated, or released while this target's renderer was gone. */
+  missedOverrides?: Set<Adapter.Override["_tag"]> | undefined
+  /** Whether init scripts were added or released while this target's renderer was gone. */
+  missedScripts?: boolean | undefined
+  /** Whether file chooser interception was added or released while this target's renderer was gone. */
+  missedFileChooser?: boolean | undefined
+  /** Whether body collection was added or released while this target's renderer was gone. */
+  missedBodyCollection?: boolean | undefined
+  /**
    * For a dedicated worker attached waiting for the debugger: done once its script has loaded, or it has ended.
    * Evaluations in its realm wait on it (`Evaluation.evaluate`).
    */
@@ -124,6 +148,13 @@ export interface TargetEntry {
    * for its main script, paused on the session of the frame that made it, waits on it (`Obligations`).
    */
   interceptsWritten?: Deferred.Deferred<void> | undefined
+  /**
+   * For a service worker: set once its version turned redundant and Strider detached from it, so Chromium can end
+   * it. Its realm then ends when Chromium destroys its target, not when its session ends (`releasedWorkers`).
+   */
+  released?: boolean | undefined
+  /** For a service worker: set once its redundancy watch is installed (`watchRedundant`). */
+  watched?: boolean | undefined
   /** The intercept patterns last applied, so a change is applied once. */
   intercepts: string
   /**
@@ -132,16 +163,31 @@ export interface TargetEntry {
    */
   holdsWorkerScripts?: boolean | undefined
   /**
-   * For a frame's session: the `Fetch.enable` writes that decide `holdsWorkerScripts`. Chromium applies a
-   * session's writes in the order they are sent, so the pattern may be in effect while the last write it
+   * Whether this target's patterns pause every request as it starts, so a catch-all `Fetch.enable` may be in effect
+   * while the last write Chromium acknowledged, or any write still in flight, includes it.
+   */
+  catchesAllRequests?: boolean | undefined
+  /**
+   * The `Fetch.enable` / `Fetch.disable` writes that decide `holdsWorkerScripts` and `catchesAllRequests`. Chromium
+   * applies a session's writes in the order they are sent, so either pattern may be in effect while the last write it
    * acknowledged, or any write still in flight, includes it; a write that fails changes nothing.
    */
-  workerScriptWrites?: {
+  interceptWrites?: {
     sent: number
     acknowledged: number
     acknowledgedHolds: boolean
-    readonly inFlight: Set<number>
+    acknowledgedAll: boolean
+    readonly inFlightHolds: Set<number>
+    readonly inFlightAll: Set<number>
   } | undefined
+  /**
+   * Requests paused at the request stage on this target only because of a catch-all pattern (`catchesAllRequests`,
+   * `holdsWorkerScripts`, proxy credentials, carried header changes, or an active credential hold), keyed by `Fetch`
+   * request id to their `Network` id. Kept until the request gets final response headers, pauses at the response
+   * stage, finishes, fails, or its target ends, so a late `Fetch.authRequired` after interception narrows still
+   * checks website-challenge coverage and preserves `Default` when uncovered.
+   */
+  unroutedAuthPauses?: Map<string, string | undefined> | undefined
   /**
    * Whether the HTTP cache was last set off, so a change is sent once; Chromium's default is on, and `"unknown"`
    * after a reply that failed or never came.
@@ -166,9 +212,20 @@ export interface TargetEntry {
   viewport?: { readonly width: number; readonly height: number } | null | undefined
   /** For a page: the browser window that holds it, once read. */
   windowId?: number | undefined
+  /**
+   * For a popup: the size its opener's `window.open` asked for, as its window confirmed it at its gate, which its
+   * context's viewport doesn't change.
+   */
+  windowSize?: WindowSize | undefined
   overrideLock?: Semaphore.Semaphore | undefined
   viewportLock?: Semaphore.Semaphore | undefined
   scriptLock?: Semaphore.Semaphore | undefined
+}
+
+/** A width and height `window.open` asked for. */
+export interface WindowSize {
+  readonly width: number
+  readonly height: number
 }
 
 /** A session pointer input goes on, and the origin of its viewport in the page's coordinates. */
@@ -191,6 +248,11 @@ export interface PageEntry {
    * discarded, so a declaration may write to the page from then on. The page's end also completes it.
    */
   readonly treeRead: Deferred.Deferred<void>
+  /**
+   * Done once the browser has said whether the page has a live renderer, and a crash it reported has ended the page:
+   * a connection lists the pages it adopts only after this. The page's end also completes it.
+   */
+  readonly rendererChecked: Deferred.Deferred<void>
   closing: L1Target.CloseReason | undefined
   /**
    * A close that runs `beforeunload` was sent and its prompt, if any, hasn't refused it: the page's end is the
@@ -204,6 +266,13 @@ export interface PageEntry {
    * layout metrics, and once sent, held until the capture settles or the page's main document is replaced.
    */
   captureLock?: Semaphore.Semaphore | undefined
+  /**
+   * The width and height each `window.open` called from the page or any of its frames asked for with both given,
+   * oldest first. `Page.windowOpen` arrives on the page's session or on an out-of-process iframe's session, names no
+   * popup, and arrives for a call the browser blocks too, so the owning `PageEntry` holds the queue for the page and
+   * all of its frames, and a popup takes the oldest its window's size confirms, dropping those before it.
+   */
+  windowOpens?: Array<WindowSize> | undefined
 }
 
 export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
@@ -360,9 +429,16 @@ export interface RequestEntry {
    * find it until it ends (`RequestTable`).
    */
   target: TargetEntry
+  /**
+   * The target whose session its response came on, which keeps its body, where that isn't `target`: a dedicated
+   * worker's, for its script (`requestKey`).
+   */
+  responder?: TargetEntry | undefined
   readonly requestId: string
   redirects: number
   hop: NetworkRequest.HopId
+  /** When the browser started the current hop, by its wall clock, in milliseconds since the epoch. */
+  wallTime: number
   url: string
   readonly frame: FrameEntry | undefined
   readonly navigation: NavigationEntry | undefined
@@ -395,6 +471,11 @@ export interface RequestEntry {
   attribution: Attribution
   /** What the `Network` domain calls it: `Fetch` calls a `fetch()` an `XHR`. */
   readonly resourceType: NetworkRequest.ResourceType
+  /**
+   * The script a dedicated worker runs, whose redirects Chromium doesn't announce: each shows only in the `ExtraInfo`
+   * of the hop it ends (`unannouncedRedirects`).
+   */
+  readonly workerScript: boolean
   /** The current hop's headers as received, from `responseReceivedExtraInfo` (QUIRKS.md, Q158). */
   received: ReadonlyArray<NetworkRequest.HeaderField> | undefined
   /**
@@ -446,6 +527,13 @@ export type ObligationEntry =
     readonly target: TargetEntry
     readonly requestId: string
     readonly phase: "request" | "response" | "auth"
+    /** Whether a `resolve` decision is currently in flight for this obligation. */
+    resolving?: boolean | undefined
+    /**
+     * Terminal network event evidence recorded while `resolving` was in flight, so a failed or interrupted answer
+     * ends the obligation as `targetGone` instead of leaving it open.
+     */
+    endedEvidence?: string | undefined
     /** The hop's attribution, shared with Network even if its request has not arrived yet. */
     readonly attribution: Attribution | undefined
     /** The request's body, as `Fetch.requestPaused` carried it. */
@@ -512,14 +600,33 @@ export interface HandleEntry {
   readonly group: string | undefined
 }
 
-/** An HTML drag Chromium started and the adapter intercepted, until it is dropped. */
+/**
+ * An HTML drag Chromium started and the adapter intercepted, until it is dropped, canceled, or its source renderer
+ * ends.
+ */
 export interface DragEntry {
   readonly data: Input.DragData
+  /** The target whose document started the drag, once known. */
+  source?: TargetEntry | undefined
   entered: boolean
   /** Where its last drag event went, on the session it went on, in that session's coordinates. */
   at: { readonly target: TargetEntry; readonly x: number; readonly y: number } | undefined
   /** Announced after the gesture that started it was released (QUIRKS.md, Q88). */
   readonly stale: boolean
+}
+
+/**
+ * A held move's drag outcome while a late `Input.dragIntercepted` may still arrive: `dead: false` records a live
+ * closed-shadow source that did not wait for the announcement, and `dead: true` records a crashed or ended source
+ * whose late announcement must be dropped. It stays armed across subsequent held moves that start no drag, holds
+ * announcements arriving while a held move checks `mouseCommand` through `dragStarted`, and clears on a fresh press
+ * or when a subsequent held move starts a new drag.
+ */
+export interface PendingDrag {
+  readonly source: TargetEntry
+  dead: boolean
+  /** Announcements buffered while a later held move checks `mouseCommand` through `dragStarted`. */
+  holding?: Array<DragEntry> | undefined
 }
 
 // ── The state ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -590,19 +697,45 @@ export interface State extends Kit.Ending {
    */
   readonly bodyStreams: Set<PageEntry | ContextEntry>
   /**
-   * The `Network` ids of request chains a context's credentials were sent for, by `credentialsScope`. A Fetch
-   * pause names its chain before Network reports it, so the one attempt is counted from the first pause.
+   * The `Network` ids of request chains credentials were sent for, by `credentialsScope`, each mapped to the target
+   * holding interception while the chain can still challenge or redirect, or `undefined` once its response headers
+   * have arrived and the hold has been released while attempt bookkeeping stays until completion. A Fetch pause names
+   * its chain before Network reports it, so the one attempt is counted from the first pause.
    */
-  readonly credentialsAttempted: Map<string, Set<string>>
+  readonly credentialsAttempted: Map<string, Map<string, TargetEntry | undefined>>
   /** ExtraInfo that came before its request, by request key; a few hundred at most. */
   readonly earlyHeaders: Map<string, Array<ExtraInfo>>
-  /** Requests the browser answers itself (`data:`, `blob:`), by request key, until they end: their ExtraInfo is dropped; a few hundred at most. */
-  readonly answeredLocally: Set<string>
+  /**
+   * The URLs of WebSockets created whose handshake hasn't been sent, by request key: `webSocketCreated` names it,
+   * the handshake's request event doesn't. With each, the request id its handshake will have, which the socket's
+   * connection names when it opens. Each stays until its handshake is sent, its socket closes or fails, or its
+   * target ends.
+   */
+  readonly webSocketUrls: Map<
+    string,
+    { readonly url: string; readonly request: NetworkRequest.Id; readonly target: TargetEntry }
+  >
+  /**
+   * Requests the model doesn't report, by request key, until they end: those the browser answers itself (`data:`,
+   * `blob:`) and its own asks for a site's icon (`Urls.siteIcon`). Their ExtraInfo, redirects and pauses are dropped
+   * too. Each has the keys of the Fetch pauses continued for it, by `Fetch` id, which an authentication challenge for
+   * it names; a few hundred at most.
+   */
+  readonly unreported: Map<string, Set<string>>
+  /**
+   * Pauses that came before their request's `Network` event, for a URL the browser may be asking for on its own
+   * (`Urls.iconPath`), by the request key that event will have. A pause doesn't say whose request it is, so each waits
+   * for that event (`resumeUndecided`), and goes on as it says. When events on the session that would carry it are
+   * lost (`settleUndecided`), each pause waiting on that session, or held under the key of the target a dedicated
+   * worker was attached through, leaves the wait once and goes on as a pause whose request event is missing does: as
+   * the page's request, routed if an intercept matches or continued otherwise, since only the event's mark hides one.
+   */
+  readonly undecidedPauses: Map<string, { readonly target: TargetEntry; readonly resume: () => void }>
   /** Requests a route failed, by their `Network` key: an abort a route made has nothing after it to end it. */
   readonly routeFailed: Set<string>
   /**
    * The header change a route's continue made to a request, by its Network id, with the target its hops pause on:
-   * each later hop of its redirect chain carries it, until the request finishes or fails.
+   * each later hop of its redirect chain carries it, until the request finishes, fails, or its target's renderer ends.
    */
   readonly carried: Map<string, { readonly target: TargetEntry; readonly change: Kit.HeaderChange }>
   readonly obligations: Map<Adapter.ObligationId, ObligationEntry>
@@ -617,41 +750,65 @@ export interface State extends Kit.Ending {
   readonly handles: Map<Adapter.HandleId, HandleEntry>
   readonly groups: Groups.Groups
   readonly connections: Map<string, NetworkConnection.Id>
-  /** HTML drags Chromium started and the adapter intercepted, by page, until they are dropped or the page ends. */
+  /**
+   * HTML drags Chromium started and the adapter intercepted, by page, until they are dropped, canceled, their source
+   * renderer ends, or the page ends.
+   */
   readonly drags: Map<L1Target.NavigableId, DragEntry>
+  /**
+   * A held move's drag outcome while a late `Input.dragIntercepted` may still arrive, by page. Stays armed across
+   * subsequent held moves that start no drag, holds announcements arriving while a held move checks `mouseCommand`
+   * through `dragStarted`, and clears on a fresh press or when a subsequent held move starts a new drag.
+   */
+  readonly pendingDrag: Map<L1Target.NavigableId, PendingDrag>
   readonly interceptingDrags: Set<L1Target.NavigableId>
   /** The buttons each page's last mouse event left held, until the page ends. */
   readonly heldButtons: Map<L1Target.NavigableId, number>
   /**
    * The session, and its origin in the page's coordinates, that a page's touch input naming no frame went on when
-   * the touch started, until it ends or is canceled; the touch input between goes there too, while it lasts.
+   * the touch started, until it ends, is canceled, or that session ends or its renderer crashes; the touch input
+   * between goes there too, while it lasts.
    */
   readonly touchCapture: Map<L1Target.NavigableId, PointerTarget>
   /**
    * The session each page's held press went to, with the origin of its viewport in the page's, until every button
-   * is released or that frame detaches: the frame the press reached keeps the mouse, as a real mouse's frame does.
+   * is released, that session ends or its renderer crashes, or that frame detaches: the frame the press reached keeps
+   * the mouse, as a real mouse's frame does.
    */
   readonly pressedOn: Map<
     L1Target.NavigableId,
     PointerTarget
   >
   /**
-   * The session each page's last mouse event went on, until the page ends. The next one that goes on another first
-   * tells each out-of-process session the pointer leaves that it has left (`leaveSessions`).
+   * The session each page's last mouse event went on, until that session ends, its renderer crashes, or the page
+   * ends. The next one that goes on another first tells each out-of-process session the pointer leaves that it has
+   * left (`leaveSessions`).
    */
   readonly pointerOn: Map<L1Target.NavigableId, TargetEntry>
   /** Pages whose held Escape canceled an intercepted drag: its release is the drag's too, and isn't sent. */
   readonly escapeCanceled: Set<L1Target.NavigableId>
-  /** The frames each page's held press landed in, where its gesture named them, until every button is released or the frame detaches. */
+  /**
+   * The frames each page's held press landed in, where its gesture named them, until every button is released,
+   * its owner ends or crashes, or the frame detaches.
+   */
   readonly pressedIn: Map<L1Target.NavigableId, ReadonlyArray<FrameEntry>>
   /** A worker no page owns belongs to the context its target names. */
   readonly workerContexts: Map<TargetEntry, ContextEntry>
+  /** Service workers Strider detached from once redundant, by target id, until Chromium destroys them. */
+  readonly releasedWorkers: Map<string, TargetEntry>
+  /** The per-connection non-identifier binding name a service worker calls once redundant. */
+  readonly redundantBinding: string
   /** Targets attached now existed before the connection: they are adopted. */
   attachedAtConnect: boolean
   /** The service and shared workers attached at connect, whose first syncs the connect waits for. */
   readonly connectWorkers: Array<ProtocolClient.Session>
   /** Whether a launch gave the whole browser a proxy, which a context created without one must not take. */
   launchProxy: boolean
+  /**
+   * The measured popup window frame height for the connected headless Chromium build, or undefined when the build is
+   * headed or its platform is unmeasured.
+   */
+  popupWindowFrame: number | undefined
 }
 
 /** A connection's empty state, with the release that retiring a request needs (`responses.ts`). */
@@ -712,7 +869,9 @@ export const make = (options: {
     bodyStreams: new Set(),
     credentialsAttempted: new Map(),
     earlyHeaders: new Map(),
-    answeredLocally: new Set(),
+    webSocketUrls: new Map(),
+    unreported: new Map(),
+    undecidedPauses: new Map(),
     routeFailed: new Set(),
     carried: new Map(),
     obligations: new Map(),
@@ -723,6 +882,7 @@ export const make = (options: {
     groups: Groups.make(),
     connections: new Map(),
     drags: new Map(),
+    pendingDrag: new Map(),
     interceptingDrags: new Set(),
     heldButtons: new Map(),
     touchCapture: new Map(),
@@ -731,9 +891,12 @@ export const make = (options: {
     pointerOn: new Map(),
     escapeCanceled: new Set(),
     workerContexts: new Map(),
+    releasedWorkers: new Map(),
+    redundantBinding: `__strider:service-worker-redundant:${crypto.randomUUID()}`,
     attachedAtConnect: true,
     connectWorkers: [],
-    launchProxy: false
+    launchProxy: false,
+    popupWindowFrame: undefined
   }
   return state
 }
@@ -763,7 +926,27 @@ export const dispatchContext = (state: State, target: TargetEntry | undefined): 
 
 export const contextKey = (target: TargetEntry, contextId: number) => `${target.session.key ?? ""}|${contextId}`
 
-export const requestKey = (target: TargetEntry, requestId: string) => `${target.session.key ?? ""}|${requestId}`
+/**
+ * The target whose session a request `target` sends is keyed by: the target itself; or, for a dedicated worker, the
+ * target it was attached through, its page's or an out-of-process frame's (its page's when that is unknown), in
+ * turn. A page or frame and its dedicated workers share one space of `Network` ids, and Chromium splits a request's
+ * events between their sessions: a dedicated worker's script is sent, with its `ExtraInfo`, on the session it was
+ * attached through, and its response, data and end come on the worker's; a request the worker sends itself has its
+ * `ExtraInfo` on that other session; and Chromium pauses the worker's requests there too (recorded, Chromium 155).
+ */
+export const requestScope = (target: TargetEntry): TargetEntry => {
+  let scope = target
+  while (scope.kind === "worker") {
+    const opener = scope.attachedBy ?? scope.page?.target
+    if (opener === undefined || opener === scope) break
+    scope = opener
+  }
+  return scope
+}
+
+/** A request's key: its `Network` id, in the space of ids its target shares (`requestScope`). */
+export const requestKey = (target: TargetEntry, requestId: string) =>
+  `${requestScope(target).session.key ?? ""}|${requestId}`
 
 /**
  * The adapter's requests by key (`requestKey`). A request moved to another session (`move`) keeps the keys it had
@@ -864,20 +1047,14 @@ export const requestInitiator = (
 
 /**
  * The request a pause on `target` names by its `Network` id: the target's own; or, for a pause on a page's or
- * frame's session, one of its page's dedicated workers'. Chromium pauses a dedicated worker's request on its
- * page's session, under the worker's `Network` id, and reports a worker's CORS preflight there too, naming the
- * worker's request it precedes. A pause on a worker resolves only on that worker. The first worker found to have
- * the id answers.
+ * frame's session, one of its dedicated workers' too, as Chromium pauses a worker's request on the session it was
+ * attached through, under the worker's `Network` id, which `requestKey` keys alike, and reports a worker's CORS
+ * preflight there too, naming the worker's request it precedes. A pause on a worker resolves only on that worker,
+ * never on a sibling's request.
  */
 export const requestOfPause = (state: State, target: TargetEntry, networkId: string): RequestEntry | undefined => {
-  const own = state.requests.get(requestKey(target, networkId))
-  if (own !== undefined || target.kind === "worker" || target.page === undefined) return own
-  for (const worker of state.targets.values()) {
-    if (worker.kind !== "worker" || worker.page !== target.page) continue
-    const request = state.requests.get(requestKey(worker, networkId))
-    if (request !== undefined) return request
-  }
-  return undefined
+  const request = state.requests.get(requestKey(target, networkId))
+  return target.kind === "worker" && request?.target !== target ? undefined : request
 }
 
 /** The request whose current hop a pause with `Fetch` id `fetchId` on `target` was of. */
@@ -889,9 +1066,88 @@ export const requestPausedAs = (state: State, target: TargetEntry, fetchId: stri
 }
 
 /**
- * The pause attribution waiting for a request `target` sends with `Network` id `networkId`: under its own key, or,
- * for a dedicated worker, under the key of the target it was attached through, its page's or an out-of-process
- * frame's, where Chromium pauses its requests before the worker's Network event; its page's when that is unknown.
+ * The targets that can hold pause or auth-obligation state for a request: the target reporting the event, its
+ * request scope (for dedicated workers paused on their parent), any target the hop's attribution names, and live
+ * page/iframe targets when a shared worker's main script completes, fails, or ends on the worker after pausing on
+ * its creating page or frame.
+ */
+export const requestHolders = (
+  state: State,
+  target: TargetEntry,
+  request: RequestEntry | undefined,
+  networkId: string
+): ReadonlySet<TargetEntry> => {
+  const holders = new Set<TargetEntry>([target, requestScope(target)])
+  if (request?.attribution.target !== undefined) holders.add(request.attribution.target)
+  if (request?.attribution.pausedOn !== undefined) holders.add(request.attribution.pausedOn)
+  if (target.kind === "shared_worker" && networkId === target.targetId) {
+    for (const candidate of state.targets.values()) {
+      if (!candidate.ended && (candidate.kind === "page" || candidate.kind === "iframe")) holders.add(candidate)
+    }
+  }
+  return holders
+}
+
+/** Ends every open obligation matching `predicate`, reporting each as gone with `evidence`. */
+export const endObligations = (
+  state: State,
+  predicate: (obligation: ObligationEntry) => boolean,
+  evidence: string
+) => {
+  for (const [id, obligation] of state.obligations) {
+    if (!predicate(obligation)) continue
+    state.obligations.delete(id)
+    state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
+  }
+}
+
+/**
+ * Drops unrouted catch-all pause records for a request once it can no longer emit a server challenge.
+ */
+export const dropUnroutedAuthPauses = (
+  state: State,
+  target: TargetEntry,
+  request: RequestEntry | undefined,
+  networkId: string
+) => {
+  for (const holder of requestHolders(state, target, request, networkId)) {
+    for (const [id, pausedNetworkId] of holder.unroutedAuthPauses ?? []) {
+      if (pausedNetworkId === networkId) holder.unroutedAuthPauses!.delete(id)
+    }
+  }
+}
+
+/**
+ * Resumes a pause that waited for the `Network` event of the request `target` sends with `Network` id `networkId`,
+ * now that the event, or the request's end, has come, which for a dedicated worker's request may have paused on the
+ * session it was attached through, under the same key (`requestKey`).
+ */
+export const resumeUndecided = (state: State, target: TargetEntry, networkId: string) => {
+  const key = requestKey(target, networkId)
+  const undecided = state.undecidedPauses.get(key)
+  if (undecided === undefined) return
+  state.undecidedPauses.delete(key)
+  undecided.resume()
+}
+
+/**
+ * Resumes, as undecided, every pause waiting for a `Network` event that events lost on `session` may have carried:
+ * those paused on it, and, when it is a dedicated worker's, those held under the key of the target it was attached
+ * through (`requestScope`). Each goes on as the page's request, since no event says otherwise.
+ */
+export const settleUndecided = (state: State, session: ProtocolClient.Session) => {
+  const lost = state.targets.get(session)
+  const pausedOn = lost?.kind === "worker" ? requestScope(lost) : undefined
+  for (const [key, undecided] of state.undecidedPauses) {
+    if (undecided.target.session !== session && (pausedOn === undefined || undecided.target !== pausedOn)) continue
+    state.undecidedPauses.delete(key)
+    undecided.resume()
+  }
+}
+
+/**
+ * The pause attribution waiting for a request `target` sends with `Network` id `networkId`, which for a dedicated
+ * worker's request may have paused on the session it was attached through, under the same key (`requestKey`).
  */
 export const pendingAttributionOf = (
   state: State,
@@ -899,13 +1155,8 @@ export const pendingAttributionOf = (
   networkId: string
 ): { readonly key: string; readonly attribution: Attribution } | undefined => {
   const key = requestKey(target, networkId)
-  const own = state.pendingAttribution.get(key)
-  if (own !== undefined) return { key, attribution: own }
-  const pausedOn = target.kind === "worker" ? target.attachedBy ?? target.page?.target : undefined
-  if (pausedOn === undefined) return undefined
-  const pausedKey = requestKey(pausedOn, networkId)
-  const paused = state.pendingAttribution.get(pausedKey)
-  return paused === undefined ? undefined : { key: pausedKey, attribution: paused }
+  const attribution = state.pendingAttribution.get(key)
+  return attribution === undefined ? undefined : { key, attribution }
 }
 
 /** Where a page sits, for the declarations registry. */
@@ -1035,3 +1286,7 @@ export const realmOf = (state: State, id: L1Target.RealmId): Effect.Effect<Realm
     () => Kit.gone({ _tag: "Realm", id }, new L1Target.RealmDestroyed({})),
     (realm) => !realm.ended
   )
+
+/** Whether the browser has reported a page or frame target's renderer gone, and not yet back. */
+export const rendererGone = (target: TargetEntry): boolean =>
+  target.gone !== undefined && Deferred.isDoneUnsafe(target.gone)

@@ -18,6 +18,7 @@ import {
   contextKey,
   type DocumentEntry,
   dropPending,
+  endObligations,
   type FrameEntry,
   keepEndedFramesIfDeclared,
   type NavigationEntry,
@@ -148,6 +149,9 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   for (const [key, pending] of state.pendingAttribution) {
     if (pending.target.page === page || pending.target === page.target) dropPending(state, key, true)
   }
+  for (const [key, undecided] of state.undecidedPauses) {
+    if (undecided.target.page === page || undecided.target === page.target) state.undecidedPauses.delete(key)
+  }
   for (const [key, waiting] of state.awaitingInitiator) {
     if (waiting.target.page !== page && waiting.target !== page.target) continue
     state.awaitingInitiator.delete(key)
@@ -166,15 +170,13 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   state.pointerOn.delete(page.id)
   state.escapeCanceled.delete(page.id)
   state.drags.delete(page.id)
+  state.pendingDrag.delete(page.id)
   state.interceptingDrags.delete(page.id)
-  for (const [id, obligation] of state.obligations) {
-    if (obligation.target.page === page) {
-      state.obligations.delete(id)
-      state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
-    }
-  }
+  endObligations(state, (obligation) => obligation.target.page === page, evidence)
   Deferred.doneUnsafe(page.ready, Effect.fail(Kit.gone({ _tag: "Page", id: page.id }, reason)))
   Deferred.doneUnsafe(page.treeRead, Effect.void)
+  // After delivery, so a connection that waits on it lists pages without this one even while facts are held
+  state.buffer.afterDelivery(Effect.sync(() => Deferred.doneUnsafe(page.rendererChecked, Effect.void)))
 }
 
 // ── Documents and navigations ─────────────────────────────────────────────────────────────────────────────

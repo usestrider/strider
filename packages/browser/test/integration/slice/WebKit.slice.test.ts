@@ -22,6 +22,7 @@ import { contents } from "./contents.ts"
 import { deadlines } from "./deadlines.ts"
 import { declarations } from "./declarations.ts"
 import { events } from "./events.ts"
+import { fulfilledBodies } from "./fulfilledBodies.ts"
 import { interaction } from "./interaction.ts"
 import { modules } from "./modules.ts"
 import { pendingNavigation } from "./pendingNavigation.ts"
@@ -37,6 +38,7 @@ import { serviceWorkerBlocking } from "./serviceWorkerBlocking.ts"
 import { serviceWorkers } from "./serviceWorkers.ts"
 import { sharedContextChecks } from "./sharedContextChecks.ts"
 import { slice } from "./slice.ts"
+import { stalledNavigation } from "./stalledNavigation.ts"
 import { storageExport } from "./storageExport.ts"
 import { storageReplacement } from "./storageReplacement.ts"
 import { styleTags } from "./styleTags.ts"
@@ -80,6 +82,7 @@ storageReplacement("WebKit", backend)
 requestSizes("WebKit", backend)
 repeatedHeaders("WebKit", backend)
 responseStreams("WebKit", backend)
+fulfilledBodies("WebKit", backend)
 styleTags("WebKit", backend)
 
 bindings("WebKit", backend)
@@ -90,5 +93,6 @@ responseSecurityCases("WebKit", backend)
 serviceWorkers("WebKit", backend)
 serviceWorkerBlocking("WebKit", backend)
 baseUrl("WebKit", backend)
+stalledNavigation("WebKit", backend)
 childFrames("WebKit", backend)
 pendingNavigation("WebKit", backend)

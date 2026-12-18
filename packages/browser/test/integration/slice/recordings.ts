@@ -16,6 +16,7 @@ import {
   Dialog,
   Expect,
   Har,
+  NetworkConnection,
   NetworkRequest,
   NetworkRequestEnd,
   NetworkResponse,
@@ -129,6 +130,16 @@ const fetcher = `<button>Fetch</button><p id="out">waiting</p>
     fetch("/json", { headers: { authorization: "Bearer secret-token" } })
       .then((r) => r.text())
       .then((t) => { document.getElementById("out").textContent = t })
+</script>`
+
+/** A page that opens a WebSocket as it loads, sends `ping`, which the site echoes, and closes it on the echo. */
+const socketExchange = `<title>socket</title><script>
+  window.exchanged = new Promise((resolve) => {
+    const socket = new WebSocket("ws://" + location.host + "/ws");
+    socket.onopen = () => socket.send("ping");
+    socket.onmessage = () => socket.close();
+    socket.onclose = () => resolve();
+  });
 </script>`
 
 interface HarEntry {
@@ -723,6 +734,45 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
       )
 
       it.effect(
+        "writes a page for a document load the browser sends no request for",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const out = path.join(directory(), "data.har")
+            const page = yield* SharedContext.newPage
+            const har = yield* Har.record(page, { content: "embed" })
+            yield* page.goto("data:text/html,<title>Hello</title>")
+            yield* har.exportHar(out)
+            const log = JSON.parse(fs.readFileSync(out, "utf8")).log
+            const entries: ReadonlyArray<HarEntry> = log.entries
+            const pages: ReadonlyArray<{ readonly id: string }> = log.pages
+            const seen = entries.map((entry) => entry.request.url).join(", ")
+            // One load, one page, whether or not the browser reports a request for the document
+            assert.strictEqual(pages.length, 1, `pages for entries [${seen}]`)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "keeps a requestless load when recording stops immediately after goto",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const out = path.join(directory(), "data.har")
+            const page = yield* SharedContext.newPage
+            const har = yield* Har.record(page, { content: "embed" })
+            yield* page.goto("data:text/html,<title>Hello</title>")
+            yield* har.remove
+            yield* har.exportHar(out)
+            const log = JSON.parse(fs.readFileSync(out, "utf8")).log
+            const entries: ReadonlyArray<HarEntry> = log.entries
+            const pages: ReadonlyArray<{ readonly id: string }> = log.pages
+            const seen = entries.map((entry) => entry.request.url).join(", ")
+            // One load, one page, whether or not the browser reports a request for the document
+            assert.strictEqual(pages.length, 1, `pages for entries [${seen}]`)
+          })),
+        timeout
+      )
+
+      it.effect(
         "writes the bodies beside a minimal HAR in one zip, for the URLs asked for",
         () =>
           Effect.gen(function*() {
@@ -755,6 +805,45 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             const file = entry!.response.content._file!
             assert.isString(file)
             assert.strictEqual(text(files.get(file)), `{"hello":"world"}`)
+          }),
+        timeout
+      )
+
+      it.effect(
+        "writes a HAR's WebSocket messages beside it, one a line, in the file its handshake's entry names",
+        () =>
+          Effect.gen(function*() {
+            const out = path.join(directory(), "socket.zip")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              // Where the browser reports no frames, the page script does
+              const native = yield* supports("webSocketFrames")
+              const har = yield* Har.record(page, {
+                content: "attach",
+                webSocketFrames: native ? true : { implementation: "script" }
+              })
+              const watched = yield* NetworkConnection.next(page, {
+                kind: "webSocket",
+                observedBy: native ? "browser" : "script"
+              })
+              yield* page.goto(yield* fixture(socketExchange), { waitUntil: "load" })
+              yield* page.evaluateInMainWorld(() => (window as unknown as { exchanged: Promise<void> }).exchanged)
+              yield* (yield* watched).closed
+              yield* har.exportHar(out)
+            }))
+            const files = yield* unzip(out)
+            const entries: ReadonlyArray<HarEntry & { _resourceType?: string }> =
+              JSON.parse(text(files.get("har.har"))).log.entries
+            const handshakes = entries.filter((entry) => entry._resourceType === "webSocket")
+            assert.strictEqual(handshakes.length, 1, entries.map((entry) => entry.request.url).join(", "))
+            const [handshake] = handshakes
+            assert.strictEqual(handshake!.response.status, 101)
+            const file = handshake!.response.content._file!
+            assert.isString(file)
+            assert.deepStrictEqual(
+              lines(files.get(file)).map((message: any) => [message.type, message.data]),
+              [["send", "ping"], ["receive", "ping"]]
+            )
           }),
         timeout
       )
@@ -794,6 +883,35 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
       )
 
       it.effect(
+        "reports a WebSocket's handshake as a request with its 101 response",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(socketExchange)}`, {
+              waitUntil: "load"
+            })
+            yield* page.evaluateInMainWorld(() => (window as unknown as { exchanged: Promise<void> }).exchanged)
+            const requests = (yield* NetworkRequest.history(page)).entries
+              .filter((request) => request.resourceType === "webSocket")
+            // Firefox names the handshake by its http: URL, Chromium and WebKit by the socket's ws: one
+            assert.deepStrictEqual(
+              requests.map((request) => ({
+                method: request.method,
+                url: String(request.url).replace(/^http:/, "ws:")
+              })),
+              [{ method: "GET", url: `${served.origin.replace("http:", "ws:")}/ws` }]
+            )
+            const end = yield* yield* NetworkRequest.end(page, requests[0]!)
+            assert.strictEqual(end._tag, "Finished")
+            const responses = (yield* NetworkResponse.history(page)).entries
+              .filter((response) => response.hop === requests[0]!.hop)
+            assert.deepStrictEqual(responses.map((response) => response.status), [101])
+          })),
+        timeout
+      )
+
+      it.effect(
         "routes by a RegExp and a case-insensitive URLPattern, and records only the URLs a RegExp matches",
         () =>
           Effect.gen(function*() {
@@ -823,6 +941,37 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             const entries: ReadonlyArray<HarEntry> = JSON.parse(fs.readFileSync(out, "utf8")).log.entries
             assert.deepStrictEqual(entries.map((entry) => entry.request.url), [`${served.origin}/json`])
           }),
+        timeout
+      )
+
+      it.effect(
+        "dates an entry by when the browser started its request, not when the host got to its event",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const out = path.join(directory(), "started.har")
+            const page = yield* SharedContext.newPage
+            yield* page.goto(yield* fixture("<title>started</title>"), { waitUntil: "load" })
+            const har = yield* Har.record(page, { content: "omit", url: "**/json" })
+            // The page starts the fetch shortly after this returns, while the host is busy
+            yield* page.evaluateInMainWorld(() => {
+              setTimeout(() => void fetch("/json"), 20)
+            })
+            const busyUntil = Date.now() + 300
+            while (Date.now() < busyUntil) {
+              // Blocks the host's event loop, so the request's event waits
+            }
+            const unblockedAt = Date.now()
+            yield* har.entries.waitFor((count) => count === 1)
+            yield* har.exportHar(out)
+            const [entry]: ReadonlyArray<HarEntry & { readonly startedDateTime: string }> = JSON.parse(
+              fs.readFileSync(out, "utf8")
+            ).log.entries
+            const startedAt = Date.parse(entry!.startedDateTime)
+            assert.isTrue(
+              startedAt < unblockedAt - 100,
+              `started ${startedAt - unblockedAt} ms from the host's unblocking`
+            )
+          })),
         timeout
       )
 

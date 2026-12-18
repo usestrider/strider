@@ -59,8 +59,9 @@ export interface LaunchOptions extends Browser.LaunchOptions {
   /**
    * Open Chromium's startup window, with its first tab, at launch. With `false`, the launch passes
    * `--no-startup-window` and the browser starts with no page: open one with `Browser.newPage`. With `true`, the
-   * default context starts with one page at `about:blank`, which `browser.defaultContext.pages` lists once Strider
-   * has attached to it; wait for it with `pages.waitFor`.
+   * default context starts with one page at `about:blank`, or at a page among `args` (or a custom launch profile's
+   * `args`) in place of `about:blank`, which `browser.defaultContext.pages` lists once Strider has attached to it;
+   * wait for it with `pages.waitFor`.
    *
    * **When to use**
    *
@@ -71,9 +72,12 @@ export interface LaunchOptions extends Browser.LaunchOptions {
    *
    * Without the startup window, the default context's session cookies, those with no expiry, are cleared when its
    * last page closes while the browser runs. Keeping a page open, using a context of your own from
-   * `Browser.newContext`, or setting `startupWindow: true` keeps them. With `true`, an `args` entry of
-   * `--no-startup-window` fails the launch with `InvalidInput` before the browser starts; with `false`, the same
-   * entry changes nothing. The startup window costs about a tenth of a second of launch and first page.
+   * `Browser.newContext`, or setting `startupWindow: true` keeps them. With `true`, `--no-startup-window` (or
+   * `-no-startup-window`) in `args` or a custom launch profile's `args` fails the launch with `InvalidInput` before
+   * the browser starts; with `false`, the same switch changes nothing, while a page among `args` (or a custom launch
+   * profile's `args`), an argument that doesn't start with `-`, fails the launch with `InvalidInput` before the
+   * browser starts, saying to set `startupWindow: true`. The startup window costs about a tenth of a second of launch
+   * and first page.
    *
    * **Example** (Launching with no page, and opening one)
    *
@@ -259,7 +263,8 @@ export const layerConfig = (
  * (`http://127.0.0.1:9222`), whose `/json/version` names the WebSocket. `json/version` is added to the endpoint's
  * path, keeping its query, so a browser a gateway serves under a path (`https://gateway.example.com/browser?token=…`)
  * is asked at `/browser/json/version?token=…`. The pages that were open are observed:
- * `browser.pages` lists them, and `inspect` and `control` give access to one for a scope. The service and shared
+ * `browser.pages` lists them, and `inspect` and `control` give access to one for a scope. A tab whose page had
+ * crashed before the connection isn't listed. The service and shared
  * workers already running are listed in their context's `workers` once the layer is built: connecting waits until
  * each has answered its setup, or has ended. `options.headers` go with the handshake and the lookup. Pages and
  * contexts that were already open stay open after the layer's scope closes.

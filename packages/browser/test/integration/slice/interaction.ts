@@ -1060,23 +1060,18 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }), timeout)
       }
 
-      // A display: contents element has no box of its own, but its rendered content does, so the scroll doesn't wait.
-      // Whether the page then scrolls to that content isn't this case's rule.
-      it.effect(
-        "lets a display:contents element with rendered content through the scroll's box guard",
-        () =>
-          Effect.gen(function*() {
-            const { url } = yield* fixture(() =>
-              `<!doctype html><div style="height:3000px"></div><div id="target" style="display:contents"><p>Target</p></div>`
-            )
-            yield* Effect.scoped(Effect.gen(function*() {
-              const page = yield* newPage
-              yield* page.goto(url)
-              yield* page.locator("#target").scrollIntoView().pipe(Deadline.within("1 second"))
-            }))
-          }),
-        timeout
-      )
+      it.effect("scrolls a display-contents element with a rendered child into view", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<!doctype html><div style="height:3000px"></div><div id="target" style="display:contents"><p>Target</p></div><div style="height:3000px"></div>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#target").scrollIntoView().pipe(Deadline.within("1 second"))
+            assert.isAbove(yield* page.evaluateInMainWorld(() => globalThis.scrollY), 0)
+          }))
+        }), timeout)
 
       for (
         const [layout, html] of [
@@ -1532,13 +1527,13 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               } else if (mode === "drag target") {
                 assert(target instanceof LocatorImpl)
                 const point = yield* target.pointOf(undefined, undefined, {}).pipe(Operation.named("test.dragTarget"))
-                assert(Option.isSome(point))
+                assert(point._tag === "Point")
                 const expected = yield* page.evaluateInMainWorld(() => {
                   const rect = document.querySelector("iframe")!.contentDocument!.querySelector("#go")!
                     .getClientRects()[0]!
                   return { x: 20 + (rect.left + rect.right) / 2, y: 20 + (rect.top + rect.bottom) / 2 }
                 })
-                assert.deepStrictEqual({ x: point.value.x, y: point.value.y }, expected)
+                assert.deepStrictEqual({ x: point.point.x, y: point.point.y }, expected)
               } else {
                 const error = yield* target.click({
                   position: mode === "explicit covered" ? { x: 2, y: 2 } : undefined
@@ -1849,6 +1844,67 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           timeout
         )
       }
+
+      it.effect(
+        "scrolls an explicit position on a large element into view in an odd-sized scrollport",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // An odd scrollport puts the centered scroll target at a half-pixel (N + 0.5). overflow:hidden has no
+            // scrollbars, so its client box is 201x201 on every platform regardless of scrollbar metrics.
+            const button = `<button id="go" style="width:6000px;height:6000px;border-width:8px">Go</button>`
+            const record =
+              `<output id="out"></output><script>go.onclick=e=>out.textContent=JSON.stringify({trusted:e.isTrusted,x:e.offsetX,y:e.offsetY})</script>`
+            const container = yield* fixture(() =>
+              `<!doctype html><div style="width:201px;height:201px;overflow:hidden">${button}</div>${record}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(container.url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 1900, y: 1910 } }).pipe(Deadline.within("1 second"))
+            const containerClick = JSON.parse(yield* page.locator("#out").readText)
+            let viewportClick = { trusted: true, x: 1900, y: 1910 }
+            if (yield* supports("emulation.viewport")) {
+              const doc = yield* fixture(() => `<!doctype html>${button}${record}`)
+              yield* page.emulate({ viewport: { width: 641, height: 481 } })
+              yield* page.goto(doc.url, { waitUntil: "load" })
+              yield* page.locator("#go").click({ position: { x: 1900, y: 1910 } }).pipe(Deadline.within("1 second"))
+              viewportClick = JSON.parse(yield* page.locator("#out").readText)
+            }
+            assert.deepStrictEqual(
+              { container: containerClick, viewport: viewportClick },
+              {
+                container: { trusted: true, x: 1900, y: 1910 },
+                viewport: { trusted: true, x: 1900, y: 1910 }
+              }
+            )
+          })),
+        timeout
+      )
+
+      it.effect(
+        "preserves an explicit click offset in a frame at a half-pixel origin",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // The frame's centre at 100.5 CSS pixels is pixel 111 in the page. Keeping the button at a
+            // half-pixel origin makes that centre reachable even with whole-pixel scroll offsets.
+            const { origin } = yield* site
+            const child = fixtureUrl(
+              origin,
+              `<!doctype html><style>html { scrollbar-width:none } body { margin:0 }</style>
+             <button id="go" style="position:relative;left:.5px;top:.5px;width:6000px;height:6000px;border:0;padding:0">Go</button>
+             <output id="out"></output><script>go.onclick=e=>out.textContent=JSON.stringify([e.offsetX,e.offsetY])</script>`
+            )
+            const url = fixtureUrl(
+              origin,
+              `<!doctype html><iframe style="position:fixed;left:10.5px;top:10.5px;width:201px;height:201px;border:0" src="${child}"></iframe>`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const frame = page.frame(page.locator("iframe"))
+            yield* frame.locator("#go").click({ position: { x: 1900, y: 1910 } }).pipe(Deadline.within("1 second"))
+            assert.deepStrictEqual(JSON.parse(yield* frame.locator("#out").readText), [1900, 1910])
+          })),
+        timeout
+      )
 
       it.effect(
         "clicks an explicit position in the visible corner of a horizontally mirrored scroller",
@@ -3709,6 +3765,84 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               yield* field.pressSequentially(value)
               assert.strictEqual(yield* field.readValue, Redacted.isRedacted(value) ? Redacted.value(value) : value)
             }
+          }))
+        }), timeout)
+
+      // An input that wasn't focused takes the keys at the start of its value, whatever selection it kept from
+      // before or a browser makes as it gains focus.
+      it.effect(
+        "press and pressSequentially type at the start of an input that wasn't focused",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="kept" value="hello"><input id="keptSequence" value="hello"><input id="fresh" value="hello"><input id="freshSequence" value="hello"><input id="redirected" value="hello"><button id="away">away</button><script>for (const id of ["kept", "keptSequence", "redirected"]) { const input = document.getElementById(id); input.focus(); input.setSelectionRange(2, 4) } const away = document.getElementById("away"); away.focus(); document.getElementById("redirected").addEventListener("focus", () => away.focus())</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#kept").press("w")
+              // An input already focused keeps its caret, so the next key follows the last
+              yield* page.locator("#kept").press("x")
+              yield* page.locator("#keptSequence").pressSequentially("world")
+              yield* page.locator("#fresh").press("w")
+              yield* page.locator("#freshSequence").pressSequentially("world")
+              // When a focus handler moves focus elsewhere, press fails before touching the input's selection
+              const redirected = yield* page.locator("#redirected").press("w").pipe(Effect.flip)
+              assert(isFocusMiss(redirected), String(redirected))
+              assert.deepStrictEqual({
+                kept: yield* page.locator("#kept").readValue,
+                keptSequence: yield* page.locator("#keptSequence").readValue,
+                fresh: yield* page.locator("#fresh").readValue,
+                freshSequence: yield* page.locator("#freshSequence").readValue,
+                redirected: yield* page.evaluateInMainWorld(() => {
+                  const input = document.getElementById("redirected") as HTMLInputElement
+                  return { value: input.value, start: input.selectionStart, end: input.selectionEnd }
+                })
+              }, {
+                kept: "wxhello",
+                keptSequence: "worldhello",
+                fresh: "whello",
+                freshSequence: "worldhello",
+                redirected: { value: "hello", start: 2, end: 4 }
+              })
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("press and pressSequentially preserve an unfocused number input's value", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<input id="single" type="number" value="2"><input id="sequence" type="number" value="2">`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#single").press("1")
+            yield* page.locator("#sequence").pressSequentially("13")
+            assert.deepStrictEqual({
+              single: yield* page.locator("#single").readValue,
+              sequence: yield* page.locator("#sequence").readValue
+            }, { single: "12", sequence: "132" })
+          }))
+        }), timeout)
+
+      it.effect("press preserves a document selection when focusing a checkbox", () =>
+        Effect.gen(function*() {
+          // Stock WebKit clears a prior document selection natively when focus() activates a checkbox in a focused
+          // window; selecting inside the focus listener keeps a selection in place when the typing caret fallback runs.
+          const { url } = yield* fixture(() =>
+            `<p id="text">selected paragraph</p><input id="check" type="checkbox"><script>const selectText = () => { const range = document.createRange(); range.selectNodeContents(document.getElementById("text")); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range) }; selectText(); document.getElementById("check").addEventListener("focus", selectText)</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#check").press("Space")
+            assert.isTrue(yield* page.locator("#check").isChecked)
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => getSelection()?.toString()),
+              "selected paragraph"
+            )
           }))
         }), timeout)
 
@@ -5838,6 +5972,118 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      /** Whether a refusal is `InvalidInput`, or `Unsupported` folders where the backend takes no folder at all. */
+      const refusesKind = Effect.fnUntraced(function*(error: unknown, folder: boolean) {
+        const reason = Locator.isLocatorError(error) || FileChooser.isFileChooserError(error)
+          ? error.reason
+          : undefined
+        if (folder && !(yield* supports("upload.folders"))) {
+          return reason?._tag === "Unsupported" && reason.capability === "upload.folders"
+        }
+        return reason?._tag === "InvalidInput"
+      })
+
+      it.effect(
+        "refuses a folder on an input without webkitdirectory, before the input changes",
+        () =>
+          Effect.gen(function*() {
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() => `<input id="d" type="file" multiple>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const result = yield* page.locator("#d").setInputFiles(FileInput.local(folder)).pipe(Effect.exit)
+              const chosen = yield* page.evaluateInMainWorld(chosenFiles)
+              if (Exit.isSuccess(result)) return assert.fail(`Folder was set with ${JSON.stringify(chosen)}`)
+              const refused = Option.getOrThrow(Cause.findErrorOption(result.cause))
+              assert(yield* refusesKind(refused, true), String(refused))
+              assert.deepStrictEqual(chosen, [])
+            }))
+          }),
+        timeout
+      )
+
+      // Path.resolve removes the file/.. segment before native dispatch. A stat of the original spelling
+      // fails because the intermediate component is a file.
+      const relativeFile = `${path.relative(".", import.meta.filename)}/../${path.basename(import.meta.filename)}`
+      // Launched uploads keep an absolute path verbatim rather than resolving it through Path, unlike
+      // relative paths (resolved before native dispatch) and attached paths (always resolved through Path).
+      const absoluteFile = `${import.meta.filename}/../${path.basename(import.meta.filename)}`
+
+      it.effect(
+        "refuses a file on a webkitdirectory input, before the input changes",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<input id="d" type="file" webkitdirectory>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              for (const given of [import.meta.filename, relativeFile]) {
+                const result = yield* page.locator("#d").setInputFiles(FileInput.local(given)).pipe(
+                  Effect.exit
+                )
+                const chosen = yield* page.evaluateInMainWorld(chosenFiles)
+                if (Exit.isSuccess(result)) return assert.fail(`File was set with ${JSON.stringify(chosen)}`)
+                const refused = Option.getOrThrow(Cause.findErrorOption(result.cause))
+                assert(yield* refusesKind(refused, false), String(refused))
+                assert.deepStrictEqual(chosen, [])
+              }
+              const absoluteResult = yield* page.locator("#d").setInputFiles(FileInput.local(absoluteFile)).pipe(
+                Effect.exit
+              )
+              const chosen = yield* page.evaluateInMainWorld(chosenFiles)
+              if (Exit.isSuccess(absoluteResult)) return assert.fail(`File was set with ${JSON.stringify(chosen)}`)
+              const refused = Option.getOrThrow(Cause.findErrorOption(absoluteResult.cause))
+              assert(
+                Locator.isLocatorError(refused) && refused.reason._tag === "FileUnreadable" &&
+                  refused.reason.path === absoluteFile,
+                String(refused)
+              )
+              assert.deepStrictEqual(chosen, [])
+            }))
+          }),
+        timeout
+      )
+
+      for (
+        const [kind, markup] of [
+          ["a folder for a chooser without webkitdirectory", `<input id="d" type="file" multiple>`],
+          ["a file for a webkitdirectory chooser", `<input id="d" type="file" webkitdirectory>`]
+        ] as const
+      ) {
+        it.effect(
+          `fails a chooser's handler given ${kind}, leaving the input unchanged`,
+          () =>
+            Effect.gen(function*() {
+              if (!(yield* supports("fileChooser"))) return
+              const folder = yield* folderOnDisk
+              const given = markup.includes("webkitdirectory") ? relativeFile : folder
+              const { url } = yield* fixture(() => markup)
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* newPage
+                yield* page.goto(url)
+                const decided = yield* Deferred.make<
+                  Exit.Exit<FileChooser.Decision, Effect.Error<ReturnType<ReturnType<typeof FileChooser.choose>>>>
+                >()
+                yield* FileChooser.handle(page, (chooser) =>
+                  FileChooser.choose(FileInput.local(given))(chooser).pipe(
+                    Effect.exit,
+                    Effect.tap((exit) => Deferred.succeed(decided, exit)),
+                    Effect.flatten
+                  ))
+                yield* page.locator("#d").click()
+                const result = yield* Deferred.await(decided)
+                const chosen = yield* page.evaluateInMainWorld(chosenFiles)
+                if (Exit.isSuccess(result)) return assert.fail(`The chooser was given ${JSON.stringify(chosen)}`)
+                const refused = Option.getOrThrow(Cause.findErrorOption(result.cause))
+                assert(yield* refusesKind(refused, given === folder), String(refused))
+                assert.deepStrictEqual(chosen, [])
+              }))
+            }),
+          timeout
+        )
+      }
+
       for (const selector of ["#radio", "#label", "#descendant"]) {
         for (const [checked, trial] of [[true, false], [false, false], [true, true], [false, true]] as const) {
           it.effect(
@@ -6098,15 +6344,15 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                         yield* action()
                         assert.strictEqual(yield* page.locator("#out").readText, "reset")
                       }
-                      if (!own) {
+                      if (!own && kind === "inert-link") {
+                        // A link stands for itself in reads, so it has no checked state to read
                         const error = yield* target.isChecked.pipe(Effect.flip)
                         assert(Locator.isLocatorError(error) && error.reason._tag === "WrongElement", String(error))
-                        const expectation = yield* target.pipe(
-                          Expect.toBeChecked,
-                          Deadline.within("1 second"),
-                          Effect.flip
-                        )
-                        assert(expectation instanceof Expect.ExpectationFailed, String(expectation))
+                      } else if (!own) {
+                        // Other descendants stand for the label's control in reads too
+                        const state = kind === "prevented" ? !checked : checked
+                        assert.strictEqual(yield* target.isChecked, state)
+                        yield* target.pipe(Expect.toBeChecked({ checked: state }), Deadline.within("1 second"))
                       } else assert.strictEqual(yield* page.locator("#box").isChecked, !checked)
                     } else {
                       for (const state of [false, true]) {
@@ -6480,7 +6726,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               yield* go.click({ trial: true, checks: { enabled: false } })
               assert.strictEqual(yield* page.locator("#box").isChecked, false)
               assert.strictEqual(yield* page.locator("#out").readText, "")
-              const blocked = ["fieldset", "aria", "target", "trial"].includes(mode)
+              // A click on a label waits for the control it stands for to be enabled, as check does
+              const blocked = ["fieldset", "aria", "target", "trial", "click"].includes(mode)
               const action = mode === "click" ? go.click() : go.check({
                 checks: mode === "override" ? { enabled: false } : {},
                 trial: mode === "trial"
@@ -6717,13 +6964,38 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 }
                 assert.strictEqual(yield* page.locator("#box").isChecked, !checked)
                 assert.strictEqual(yield* page.locator("#out").readText, "prevented true")
-                const read = yield* label.isChecked.pipe(Effect.flip)
-                assert(Locator.isLocatorError(read) && read.reason._tag === "WrongElement", String(read))
+                assert.strictEqual(yield* label.isChecked, !checked)
               }))
             }),
           timeout
         )
       }
+
+      it.effect("reads the state of the control a label stands for", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<label id="agree">Agree <input type="checkbox" checked></label><label id="name">Name <input value="Ada"></label>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            assert.isTrue(yield* page.locator("#agree").isChecked)
+            yield* page.locator("#name").pipe(Expect.toHaveValue("Ada"), Deadline.within("1 second"))
+          }))
+        }), timeout)
+
+      it.effect("sets the files of the input a label stands for", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<label id="upload">Upload <input type="file" onchange="${say("this.files[0].name")}"></label>${out}`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#upload").setInputFiles(FileInput.local(import.meta.filename))
+            yield* page.getByText(path.basename(import.meta.filename)).pipe(Expect.toBeVisible)
+          }))
+        }), timeout)
 
       it.effect("rejects labels without an associated checkable control", () =>
         Effect.gen(function*() {

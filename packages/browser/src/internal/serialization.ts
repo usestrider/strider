@@ -6,9 +6,10 @@
  * What crosses: `undefined`, `null`, strings, numbers (with `NaN`, `-0` and the infinities), booleans, bigints,
  * `Date`, `RegExp`, arrays, `Map`, `Set` and objects, by their own enumerable string keys. In a result,
  * functions and symbols inside an object, a `Map` or a `Set` are left out, as `Serialized` leaves them out, and
- * in an array keep their place as `undefined`. In an argument, a function or symbol anywhere is an error at its
- * path, as is anything else that can't cross (a function or symbol on its own, a DOM node, a cycle, a value
- * nested deeper than the browser serializes). An argument's caller can have an object cross by reference
+ * in an array keep their place as `undefined`, while values the browser cannot send by value (such as a DOM node,
+ * an Error, or a built-in browser object) fail at their path. In an argument, a function or symbol anywhere is an
+ * error at its path, as is anything else that can't cross (a function or symbol on its own, a DOM node, a cycle, a
+ * value nested deeper than the browser serializes). An argument's caller can have an object cross by reference
  * instead, as a handle does, wherever it is nested.
  */
 import type * as Adapter from "./adapter.ts"
@@ -190,6 +191,12 @@ export const fromRemote = (value: Adapter.RemoteValue, path = "result"): unknown
       throw new Unserializable(path, "DOM nodes don't cross by value; use evaluateHandle")
     case "platformobject":
       throw new Unserializable(path, platformObject)
+    case "error":
+      // The browser sends an Error with no name, message or stack, so there is nothing to read
+      throw new Unserializable(
+        path,
+        "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"
+      )
     default:
       throw new Unserializable(path, `A ${value.type} doesn't cross by value; use evaluateHandle`)
   }

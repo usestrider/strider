@@ -25,6 +25,10 @@
  * document, reading its URL as `about:blank`. What it put on `window` carries over to the loaded document, but
  * what it did to `document` doesn't, and the loaded document gets no run of its own (`initScripts.reusedWindow`).
  *
+ * On Chromium, an init script added or removed while a cross-site (out-of-process) iframe's renderer is crashed takes
+ * effect from the next document after that frame recovers; pre-crash scripts remain in force on the first recovery
+ * document.
+ *
  * @stability unstable
  * @since 0.1.0
  */

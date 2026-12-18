@@ -121,6 +121,8 @@ export interface Options {
   readonly released: (session: Session) => void
   /** Ends a session, which then queues its end here. */
   readonly end: (session: Session, why: Protocol.SessionEnded["why"]) => void
+  /** Fails every command currently pending on a session without ending it. */
+  readonly failPending: (session: Session, why: Protocol.SessionEnded["why"]) => void
   /** Why the connection was lost, once it is, after which `FoldControl.run` runs nothing. */
   readonly lost: () => Transport.ConnectionLost | undefined
 }
@@ -216,6 +218,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       session: (key) => options.session(key, handling ?? handled),
       received: options.received,
       end: options.end,
+      failPending: options.failPending,
       run: (effect) =>
         Effect.suspend(() => {
           if (options.lost() !== undefined) return Effect.void

@@ -342,6 +342,11 @@ export type Fact =
     readonly outcome: NavigationOutcome
     readonly evidence: string
   }
+  /**
+   * A pointer guard's verdict, sent by the page as the gesture's first trusted event decides it: the element that
+   * stopped the gesture, or `null` when nothing did (`Adapter.guardVerdicts`).
+   */
+  | { readonly _tag: "GuardDecided"; readonly token: string; readonly blocked: string | null }
   /** Associates an already observed error document with an already ended navigation; never commits it again. */
   | {
     readonly _tag: "ErrorDocumentAttributed"
@@ -351,6 +356,11 @@ export type Fact =
   | {
     readonly _tag: "RequestSent"
     readonly request: NetworkRequest.NetworkRequest
+    /**
+     * The page a request was sent in when its initiator names no frame: a WebSocket handshake's, whose events name
+     * the page's target but not the frame whose document opened the socket.
+     */
+    readonly page?: Target.NavigableId | undefined
     /**
      * The context of a request whose initiator names no frame or realm but that the backend knows to be the
      * context's, as stock WebKit's download of a service worker's script: its events reach the context alone.
@@ -417,6 +427,8 @@ export type Fact =
     readonly kind: NetworkConnection.Kind
     readonly url: Url.Url
     readonly navigable: Option.Option<Target.NavigableId>
+    /** A WebSocket's handshake hop, which the backend reports after the socket, with the same request id. */
+    readonly handshake?: NetworkRequest.HopId | undefined
   }
   | {
     readonly _tag: "ConnectionFrame"
@@ -1069,6 +1081,8 @@ export type AdapterErrorReason =
   }
   | { readonly _tag: "Gone"; readonly target: TargetDescription; readonly reason: Target.CloseReason }
   | { readonly _tag: "Unsupported"; readonly capability: string; readonly hint: string }
+  /** A local file the browser was given by path and couldn't read, such as one that isn't there. */
+  | { readonly _tag: "FileUnreadable"; readonly path: string; readonly hint: string }
   | { readonly _tag: "Foreign"; readonly id: string }
   | { readonly _tag: "Protocol"; readonly error: Protocol.ProtocolError }
 
@@ -1095,6 +1109,8 @@ export class AdapterError extends Data.TaggedError("AdapterError")<{
         return `${reason.target._tag} gone: ${reason.reason._tag}`
       case "Unsupported":
         return `Unsupported: ${reason.capability} (${reason.hint})`
+      case "FileUnreadable":
+        return `Can't read ${reason.path} (${reason.hint})`
       case "Foreign":
         return `${reason.id} wasn't minted by this connection`
       case "Protocol":
@@ -1337,6 +1353,13 @@ export interface AdapterConnection {
    * doesn't insert natively is never sent `InsertText`.
    */
   readonly textInsertion: "native" | "editingCommand" | "beforeInputAndEditingCommand"
+  /**
+   * The name of the function in the engine's world that a pointer guard calls with its verdict as it decides,
+   * which the adapter reports as a `GuardDecided` fact; absent where the guard's verdict comes only as the reply
+   * that removes it. Chromium answers no call into a frame that is loading another document until that navigation
+   * ends, so its verdict on a gesture that starts one comes this way.
+   */
+  readonly guardVerdicts?: string | undefined
   /**
    * Sends input to a page, in its viewport's coordinates. Input aimed inside a frame names it, with the viewport
    * origin, in the page's coordinates, of it and each frame it is inside: a backend that can't deliver page
