@@ -19,6 +19,7 @@ import type * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Browser from "../Browser.ts"
 import * as BrowserCdp from "../cdp/Browser.ts"
+import * as Runtime from "../cdp/Runtime.ts"
 import * as Target from "../cdp/Target.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import type * as Transport from "../protocol/Transport.ts"
@@ -313,6 +314,10 @@ Network.register(handlers)
 Obligations.register(handlers)
 Input.register(handlers)
 Contexts.register(handlers)
+handlers.on(Runtime.bindingCalled, (params, event) => {
+  Targets.bindingCalled(params, event)
+  Input.bindingCalled(params, event)
+})
 
 const fold = (state: State.State): ProtocolClient.Fold => ({
   events: handlers.events,

@@ -39,6 +39,13 @@ import {
   type TargetEntry
 } from "./state.ts"
 
+/** Handles a pointer guard's verdict binding call. */
+export const bindingCalled = (params: Runtime.BindingCalledParams, { state }: Event) => {
+  if (params.name !== guardBinding) return
+  const verdict = decodeVerdict(params.payload)
+  if (verdict !== undefined) state.buffer.emit({ _tag: "GuardDecided", ...verdict })
+}
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers.on(Input.dragIntercepted, (params, { state, target }) => {
     // Chromium hands an intercepted drag to the client, which finishes it with drag events
@@ -46,10 +53,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const stale = (state.heldButtons.get(target.page.id) ?? 0) === 0
       state.drags.set(target.page.id, { data: params.data, entered: false, at: undefined, stale })
     }
-  }).on(Runtime.bindingCalled, (params, { state }) => {
-    if (params.name !== guardBinding) return
-    const verdict = decodeVerdict(params.payload)
-    if (verdict !== undefined) state.buffer.emit({ _tag: "GuardDecided", ...verdict })
   })
 
 /** A guard's verdict as the engine sends it; anything else, which only a broken engine sends, is dropped. */

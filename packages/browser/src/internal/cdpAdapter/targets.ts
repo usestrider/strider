@@ -875,6 +875,11 @@ const crashed = (state: State, target: TargetEntry, evidence: string) => {
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
+/** Handles a service worker's redundancy binding call. */
+export const bindingCalled = (params: Runtime.BindingCalledParams, { state, target }: Event) => {
+  if (params.name === state.redundantBinding && target?.kind === "service_worker") releaseRedundant(state, target)
+}
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Target.attachedToTarget, (params, { state, target }) => attached(state, target, params))
@@ -925,9 +930,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           Debugger.disable().pipe(on)
         ], { discard: true }).pipe(Effect.ensuring(Effect.sync(() => release(target))))
       )
-    })
-    .on(Runtime.bindingCalled, (params, { state, target }) => {
-      if (params.name === state.redundantBinding && target?.kind === "service_worker") releaseRedundant(state, target)
     })
     // A dedicated worker's script has loaded: evaluations held for it go out
     .on(Inspector.workerScriptLoaded, (_params, { target }) => {
