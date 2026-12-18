@@ -163,16 +163,31 @@ export interface TargetEntry {
    */
   holdsWorkerScripts?: boolean | undefined
   /**
-   * For a frame's session: the `Fetch.enable` writes that decide `holdsWorkerScripts`. Chromium applies a
-   * session's writes in the order they are sent, so the pattern may be in effect while the last write it
+   * Whether this target's patterns pause every request as it starts, so a catch-all `Fetch.enable` may be in effect
+   * while the last write Chromium acknowledged, or any write still in flight, includes it.
+   */
+  catchesAllRequests?: boolean | undefined
+  /**
+   * The `Fetch.enable` / `Fetch.disable` writes that decide `holdsWorkerScripts` and `catchesAllRequests`. Chromium
+   * applies a session's writes in the order they are sent, so either pattern may be in effect while the last write it
    * acknowledged, or any write still in flight, includes it; a write that fails changes nothing.
    */
-  workerScriptWrites?: {
+  interceptWrites?: {
     sent: number
     acknowledged: number
     acknowledgedHolds: boolean
-    readonly inFlight: Set<number>
+    acknowledgedAll: boolean
+    readonly inFlightHolds: Set<number>
+    readonly inFlightAll: Set<number>
   } | undefined
+  /**
+   * Requests paused at the request stage on this target only because of a catch-all pattern (`catchesAllRequests`,
+   * `holdsWorkerScripts`, proxy credentials, carried header changes, or an active credential hold), keyed by `Fetch`
+   * request id to their `Network` id. Kept until the request gets final response headers, pauses at the response
+   * stage, finishes, fails, or its target ends, so a late `Fetch.authRequired` after interception narrows still
+   * checks website-challenge coverage and preserves `Default` when uncovered.
+   */
+  unroutedAuthPauses?: Map<string, string | undefined> | undefined
   /**
    * Whether the HTTP cache was last set off, so a change is sent once; Chromium's default is on, and `"unknown"`
    * after a reply that failed or never came.
@@ -512,6 +527,13 @@ export type ObligationEntry =
     readonly target: TargetEntry
     readonly requestId: string
     readonly phase: "request" | "response" | "auth"
+    /** Whether a `resolve` decision is currently in flight for this obligation. */
+    resolving?: boolean | undefined
+    /**
+     * Terminal network event evidence recorded while `resolving` was in flight, so a failed or interrupted answer
+     * ends the obligation as `targetGone` instead of leaving it open.
+     */
+    endedEvidence?: string | undefined
     /** The hop's attribution, shared with Network even if its request has not arrived yet. */
     readonly attribution: Attribution | undefined
     /** The request's body, as `Fetch.requestPaused` carried it. */
@@ -675,10 +697,12 @@ export interface State extends Kit.Ending {
    */
   readonly bodyStreams: Set<PageEntry | ContextEntry>
   /**
-   * The `Network` ids of request chains a context's credentials were sent for, by `credentialsScope`. A Fetch
-   * pause names its chain before Network reports it, so the one attempt is counted from the first pause.
+   * The `Network` ids of request chains credentials were sent for, by `credentialsScope`, each mapped to the target
+   * holding interception while the chain can still challenge or redirect, or `undefined` once its response headers
+   * have arrived and the hold has been released while attempt bookkeeping stays until completion. A Fetch pause names
+   * its chain before Network reports it, so the one attempt is counted from the first pause.
    */
-  readonly credentialsAttempted: Map<string, Set<string>>
+  readonly credentialsAttempted: Map<string, Map<string, TargetEntry | undefined>>
   /** ExtraInfo that came before its request, by request key; a few hundred at most. */
   readonly earlyHeaders: Map<string, Array<ExtraInfo>>
   /**
@@ -1039,6 +1063,58 @@ export const requestPausedAs = (state: State, target: TargetEntry, fetchId: stri
     if (request.attribution.fetchId === fetchId && request.attribution.pausedOn === target) return request
   }
   return undefined
+}
+
+/**
+ * The targets that can hold pause or auth-obligation state for a request: the target reporting the event, its
+ * request scope (for dedicated workers paused on their parent), any target the hop's attribution names, and live
+ * page/iframe targets when a shared worker's main script completes, fails, or ends on the worker after pausing on
+ * its creating page or frame.
+ */
+export const requestHolders = (
+  state: State,
+  target: TargetEntry,
+  request: RequestEntry | undefined,
+  networkId: string
+): ReadonlySet<TargetEntry> => {
+  const holders = new Set<TargetEntry>([target, requestScope(target)])
+  if (request?.attribution.target !== undefined) holders.add(request.attribution.target)
+  if (request?.attribution.pausedOn !== undefined) holders.add(request.attribution.pausedOn)
+  if (target.kind === "shared_worker" && networkId === target.targetId) {
+    for (const candidate of state.targets.values()) {
+      if (!candidate.ended && (candidate.kind === "page" || candidate.kind === "iframe")) holders.add(candidate)
+    }
+  }
+  return holders
+}
+
+/** Ends every open obligation matching `predicate`, reporting each as gone with `evidence`. */
+export const endObligations = (
+  state: State,
+  predicate: (obligation: ObligationEntry) => boolean,
+  evidence: string
+) => {
+  for (const [id, obligation] of state.obligations) {
+    if (!predicate(obligation)) continue
+    state.obligations.delete(id)
+    state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
+  }
+}
+
+/**
+ * Drops unrouted catch-all pause records for a request once it can no longer emit a server challenge.
+ */
+export const dropUnroutedAuthPauses = (
+  state: State,
+  target: TargetEntry,
+  request: RequestEntry | undefined,
+  networkId: string
+) => {
+  for (const holder of requestHolders(state, target, request, networkId)) {
+    for (const [id, pausedNetworkId] of holder.unroutedAuthPauses ?? []) {
+      if (pausedNetworkId === networkId) holder.unroutedAuthPauses!.delete(id)
+    }
+  }
 }
 
 /**

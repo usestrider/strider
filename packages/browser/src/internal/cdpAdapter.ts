@@ -344,7 +344,10 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
     Effect.suspend(() => {
       if (session.key === undefined) {
         for (const context of state.contexts.values()) context.proxy = undefined
-        for (const target of state.targets.values()) target.proxyAuth?.clear()
+        for (const target of state.targets.values()) {
+          target.proxyAuth?.clear()
+          target.unroutedAuthPauses?.clear()
+        }
       }
       Targets.ended(state, session, reason)
       return state.buffer.flush
@@ -399,7 +402,10 @@ export const connect: (
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         for (const context of state.contexts.values()) context.proxy = undefined
-        for (const target of state.targets.values()) target.proxyAuth?.clear()
+        for (const target of state.targets.values()) {
+          target.proxyAuth?.clear()
+          target.unroutedAuthPauses?.clear()
+        }
       })
     )
     const version = yield* BrowserCdp.getVersion().pipe(
