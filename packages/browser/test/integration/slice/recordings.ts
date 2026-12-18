@@ -22,6 +22,7 @@ import {
   NetworkResponse,
   Operation,
   Page,
+  PageLifecycle,
   PageNavigation,
   Route,
   Trace
@@ -740,14 +741,15 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             const out = path.join(directory(), "data.har")
             const page = yield* SharedContext.newPage
             const har = yield* Har.record(page, { content: "embed" })
-            yield* page.goto("data:text/html,<title>Hello</title>")
+            yield* page.goto("data:text/html,<title>Hello</title>", { waitUntil: "load" })
             yield* har.exportHar(out)
             const log = JSON.parse(fs.readFileSync(out, "utf8")).log
             const entries: ReadonlyArray<HarEntry> = log.entries
-            const pages: ReadonlyArray<{ readonly id: string }> = log.pages
+            const pages: ReadonlyArray<{ readonly id: string; readonly title: string }> = log.pages
             const seen = entries.map((entry) => entry.request.url).join(", ")
             // One load, one page, whether or not the browser reports a request for the document
             assert.strictEqual(pages.length, 1, `pages for entries [${seen}]`)
+            assert.strictEqual(pages[0]!.title, "Hello")
           })),
         timeout
       )
@@ -773,6 +775,87 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
       )
 
       it.effect(
+        "writes one HAR page per top-level document load with its title, timings, and iframe requests",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const pageUrl = (html: string) => `${served.origin}/fixture?html=${encodeURIComponent(html)}`
+            const out = path.join(directory(), "pages.har")
+            const page = yield* SharedContext.newPage
+            const har = yield* Har.record(page, { content: "embed" })
+            const childUrl = `${served.origin}/fetching`
+            const emptyUrl = pageUrl(`<title></title><p>empty</p>`)
+            const secondUrl = pageUrl(
+              `<title>Second Page</title><a href="${emptyUrl}">Empty</a>`
+            )
+            const firstUrl = pageUrl(
+              `<title>First Page</title><iframe src="${childUrl}"></iframe><a href="${secondUrl}">Second</a>`
+            )
+            const childJson = yield* NetworkResponse.next(page, { url: `${served.origin}/json` })
+            yield* page.goto(firstUrl, { waitUntil: "load" })
+            yield* childJson
+            const secondLoaded = yield* PageLifecycle.next(page, { events: "Loaded" })
+            yield* page.getByRole("link", { name: "Second" }).click()
+            yield* secondLoaded
+            const emptyLoaded = yield* PageLifecycle.next(page, { events: "Loaded" })
+            yield* page.getByRole("link", { name: "Empty" }).click()
+            yield* emptyLoaded
+            yield* har.exportHar(out)
+            const log = JSON.parse(fs.readFileSync(out, "utf8")).log as {
+              readonly pages: ReadonlyArray<{
+                readonly id: string
+                readonly title: string
+                readonly pageTimings: {
+                  readonly onContentLoad?: number
+                  readonly onLoad?: number
+                }
+              }>
+              readonly entries: ReadonlyArray<
+                HarEntry & { readonly pageref?: string; readonly _frameref?: string }
+              >
+            }
+            assert.strictEqual(log.pages.length, 3)
+            assert.deepStrictEqual(
+              log.pages.map((entry) => entry.title),
+              ["First Page", "Second Page", ""]
+            )
+            assert.strictEqual(new Set(log.pages.map((entry) => entry.id)).size, 3)
+            for (const each of log.pages) {
+              assert.notStrictEqual(each.id, page.id)
+              assert.isNumber(each.pageTimings.onContentLoad)
+              assert.isAtLeast(each.pageTimings.onContentLoad!, 0)
+              assert.isNumber(each.pageTimings.onLoad)
+              assert.isAtLeast(each.pageTimings.onLoad!, 0)
+            }
+            const firstEntry = log.entries.find((entry) => entry.request.url === firstUrl)
+            const secondEntry = log.entries.find((entry) => entry.request.url === secondUrl)
+            const emptyEntry = log.entries.find((entry) => entry.request.url === emptyUrl)
+            const childDoc = log.entries.find((entry) => entry.request.url === childUrl)
+            const childFetch = log.entries.find((entry) => entry.request.url === `${served.origin}/json`)
+            assert.isDefined(firstEntry)
+            assert.isDefined(secondEntry)
+            assert.isDefined(emptyEntry)
+            assert.isDefined(childFetch)
+            assert.strictEqual(firstEntry!.pageref, log.pages[0]!.id)
+            assert.strictEqual(firstEntry!._frameref, page.id)
+            assert.strictEqual(secondEntry!.pageref, log.pages[1]!.id)
+            assert.strictEqual(secondEntry!._frameref, page.id)
+            assert.strictEqual(emptyEntry!.pageref, log.pages[2]!.id)
+            assert.strictEqual(emptyEntry!._frameref, page.id)
+            assert.strictEqual(childFetch!.pageref, log.pages[0]!.id)
+            assert.isString(childFetch!._frameref)
+            assert.notStrictEqual(childFetch!._frameref, page.id)
+            // Stock WebKit reports an iframe's initial document request before Page.frameNavigated registers the frame (QUIRKS.md, Q201)
+            if (name !== "WebKit") {
+              assert.isDefined(childDoc)
+              assert.strictEqual(childDoc!.pageref, log.pages[0]!.id)
+              assert.strictEqual(childDoc!._frameref, childFetch!._frameref)
+            }
+          })),
+        timeout
+      )
+
+      it.effect(
         "writes the bodies beside a minimal HAR in one zip, for the URLs asked for",
         () =>
           Effect.gen(function*() {
@@ -792,9 +875,12 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
               yield* har.exportHar(out)
             }))
             const files = yield* unzip(out)
-            const entries: ReadonlyArray<HarEntry> = JSON.parse(text(files.get("har.har"))).log.entries
+            const log = JSON.parse(text(files.get("har.har"))).log
+            assert.deepStrictEqual(log.pages, [])
+            const entries: ReadonlyArray<HarEntry> = log.entries
             assert.strictEqual(entries.length, 1)
             const [entry] = entries
+            assert.notProperty(entry!, "pageref")
             assert.deepStrictEqual(entry!.request.headers, [])
             assert.deepStrictEqual(entry!.timings, { send: -1, wait: -1, receive: -1 })
             // Minimal leaves sizes out: body sizes are -1, and the transfer size and compression aren't written

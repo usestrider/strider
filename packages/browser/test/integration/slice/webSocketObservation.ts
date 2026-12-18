@@ -398,7 +398,7 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
               log.entries.filter((entry: any) => entry._resourceType === "webSocket").map((entry: any) =>
                 entry.pageref
               ),
-              [page.id]
+              [log.pages[0].id]
             )
           }),
         timeout

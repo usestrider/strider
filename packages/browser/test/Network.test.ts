@@ -27,6 +27,7 @@ import * as Version from "../src/internal/version.ts"
 import * as NetworkConnection from "../src/NetworkConnection.ts"
 import * as NetworkRequest from "../src/NetworkRequest.ts"
 import * as NetworkResponse from "../src/NetworkResponse.ts"
+import type * as PageNavigation from "../src/PageNavigation.ts"
 import type * as Target from "../src/Target.ts"
 
 describe("A URLPattern route's intercept", () => {
@@ -876,7 +877,7 @@ describe("A HAR an export writes", () => {
     }).pipe(Effect.provide(NodeServices.layer)))
 
   const bytes = (text: string) => new TextEncoder().encode(text)
-  const full = (include: ReadonlyArray<"requestBodies" | "cookies">): Har.Writing => ({
+  const full = (include: ReadonlyArray<"requestBodies" | "cookies" | "credentials">): Har.Writing => ({
     detail: "full",
     include: new Set(include),
     bodies: { _tag: "Embed" }
@@ -912,15 +913,18 @@ describe("A HAR an export writes", () => {
     assert.isFalse("pageref" in unnamed || "_frameref" in unnamed, "no frame the browser didn't name")
   })
 
-  it("writes a page for each load, with or without a request, starting at its first load or request", () => {
+  it("writes a HAR page per top-level document load, with or without a request, and omits pages/pageref in minimal", () => {
     const main = "N1" as Target.NavigableId
     const other = "N2" as Target.NavigableId
+    const d1 = "D1" as Target.DocumentId
+    const d2 = "D2" as Target.DocumentId
+    const d3 = "D3" as Target.DocumentId
     const loads: ReadonlyArray<Har.Load> = [
-      { navigable: main, document: "D1" as Target.DocumentId, at: at(5) },
-      { navigable: other, document: "D2" as Target.DocumentId, at: at(7) },
-      { navigable: other, document: "D3" as Target.DocumentId, at: at(9) }
+      { navigable: main, document: d1, url: "https://shop.example.com/a", at: at(5), title: Option.some("Page A") },
+      { navigable: other, document: d2, url: "https://shop.example.com/b", at: at(7), title: Option.some("Page B") },
+      { navigable: other, document: d3, url: "https://shop.example.com/c", at: at(9), title: Option.some("Page C") }
     ]
-    // The main page's request came before its load; the other page has none
+    // Request at at(1) precedes main's first load at at(5) and has no recorded document, so it gets a navigable fallback
     const request = answered(
       new NetworkRequest.NetworkRequest({
         ...sent("GET", "https://shop.example.com/", "text/html", "Q1.0"),
@@ -933,19 +937,284 @@ describe("A HAR an export writes", () => {
     const { log } = Har.logOf([request], loads, clock, full([]), browser)
     assert.deepStrictEqual(log.log.pages, [
       { startedDateTime: "2026-10-30T00:00:00.001Z", id: main, title: main, pageTimings: {} },
-      { startedDateTime: "2026-10-30T00:00:00.007Z", id: other, title: other, pageTimings: {} }
+      { startedDateTime: "2026-10-30T00:00:00.005Z", id: d1, title: "Page A", pageTimings: {} },
+      { startedDateTime: "2026-10-30T00:00:00.007Z", id: d2, title: "Page B", pageTimings: {} },
+      { startedDateTime: "2026-10-30T00:00:00.009Z", id: d3, title: "Page C", pageTimings: {} }
     ])
     const loadOnly = Har.logOf([], loads.slice(0, 1), clock, full([]), browser).log
-    assert.deepStrictEqual(loadOnly.log.pages?.map((page) => page.id), [main], "a load with no request")
+    assert.deepStrictEqual(loadOnly.log.pages?.map((page) => page.id), [d1], "a load with no request")
     assert.deepStrictEqual(loadOnly.log.entries, [])
     const minimal = Har.logOf([request], loads, clock, { ...full([]), detail: "minimal" }, browser).log
     assert.deepStrictEqual(minimal.log.pages, [])
+    assert.isFalse("pageref" in minimal.log.entries[0]!, "minimal entries omit pageref")
   })
 
-  it("combines loads with an unattributed WebSocket handshake's page using the earlier timestamp", () => {
+  it("groups iframe and dedicated-worker requests under the top-level document and preserves _frameref", () => {
+    const pageId = "N1" as Target.NavigableId
+    const iframeId = "N2" as Target.NavigableId
+    const d1 = "D1" as Target.DocumentId
+    const d2 = "D2" as Target.DocumentId
+    const v1 = "V1" as PageNavigation.Id
+    const v2 = "V2" as PageNavigation.Id
+    const vFrame = "V3" as PageNavigation.Id
+    const loads: ReadonlyArray<Har.Load> = [
+      {
+        navigable: pageId,
+        document: d1,
+        url: "https://shop.example.com/one",
+        navigation: v1,
+        response: Option.some("Q1.0" as NetworkRequest.HopId),
+        at: at(10),
+        domContentLoadedAt: at(15),
+        loadedAt: at(25),
+        title: Option.some("First")
+      },
+      {
+        navigable: pageId,
+        document: d2,
+        url: "https://shop.example.com/two",
+        navigation: v2,
+        response: Option.some("Q5.0" as NetworkRequest.HopId),
+        at: at(40),
+        title: Option.some("Second")
+      }
+    ]
+    const withPage = (
+      recorded: Har.Recorded,
+      document: Option.Option<Har.RecordedDocument>
+    ): Har.Recorded => ({
+      ...recorded,
+      document,
+      hop: Option.map(recorded.hop, (entry) => ({
+        ...entry,
+        page: Option.some({ id: pageId } as Model.PageEntry)
+      }))
+    })
+    const doc1 = Option.some<Har.RecordedDocument>({ id: d1, url: "https://shop.example.com/one" })
+    const entries: ReadonlyArray<Har.Recorded> = [
+      // Top-level document request for d1
+      withPage(
+        answered(
+          new NetworkRequest.NetworkRequest({
+            ...sent("GET", "https://shop.example.com/one", "text/html", "Q1.0"),
+            resourceType: "document",
+            initiator: { _tag: "Document", navigable: pageId, navigation: Option.some(v1) },
+            wallTime: clock.wall + 5,
+            at: at(5)
+          }),
+          { status: 200, headers: {} },
+          { request: bytes(""), response: bytes("") }
+        ),
+        Option.none()
+      ),
+      // Iframe document navigation while d1 is active
+      withPage(
+        answered(
+          new NetworkRequest.NetworkRequest({
+            ...sent("GET", "https://shop.example.com/child", "text/html", "Q2.0"),
+            resourceType: "document",
+            initiator: { _tag: "Document", navigable: iframeId, navigation: Option.some(vFrame) },
+            wallTime: clock.wall + 12,
+            at: at(12)
+          }),
+          { status: 200, headers: {} },
+          { request: bytes(""), response: bytes("") }
+        ),
+        doc1
+      ),
+      // Dedicated worker started by the iframe
+      withPage(
+        answered(
+          new NetworkRequest.NetworkRequest({
+            ...sent("GET", "https://shop.example.com/worker-api", "application/json", "Q3.0"),
+            resourceType: "fetch",
+            initiator: { _tag: "Worker", realm: "R9" as Target.RealmId, navigable: Option.some(iframeId) },
+            wallTime: clock.wall + 14,
+            at: at(14)
+          }),
+          { status: 200, headers: {} },
+          { request: bytes(""), response: bytes("") }
+        ),
+        doc1
+      ),
+      // Shared/service worker request (no page, no frame)
+      answered(
+        new NetworkRequest.NetworkRequest({
+          ...sent("GET", "https://shop.example.com/sw-api", "application/json", "Q4.0"),
+          resourceType: "fetch",
+          initiator: { _tag: "Worker", realm: "R10" as Target.RealmId, navigable: Option.none() },
+          wallTime: clock.wall + 16,
+          at: at(16)
+        }),
+        { status: 200, headers: {} },
+        { request: bytes(""), response: bytes("") }
+      ),
+      // Next top-level document navigation while d1 is still active: must attribute to d2 via navigation id
+      withPage(
+        answered(
+          new NetworkRequest.NetworkRequest({
+            ...sent("GET", "https://shop.example.com/two", "text/html", "Q5.0"),
+            resourceType: "document",
+            initiator: { _tag: "Document", navigable: pageId, navigation: Option.some(v2) },
+            wallTime: clock.wall + 35,
+            at: at(35)
+          }),
+          { status: 200, headers: {} },
+          { request: bytes(""), response: bytes("") }
+        ),
+        doc1
+      )
+    ]
+    const browser = { name: "Chromium", version: "155" }
+    const { log } = Har.logOf(entries, loads, clock, full([]), browser)
+    assert.deepStrictEqual(log.log.pages, [
+      {
+        startedDateTime: "2026-10-30T00:00:00.005Z",
+        id: d1,
+        title: "First",
+        pageTimings: { onContentLoad: 10, onLoad: 20 }
+      },
+      {
+        startedDateTime: "2026-10-30T00:00:00.035Z",
+        id: d2,
+        title: "Second",
+        pageTimings: {}
+      }
+    ])
+    assert.deepStrictEqual(
+      log.log.entries.map((each) => ({ pageref: each.pageref, frameref: each._frameref })),
+      [
+        { pageref: d1, frameref: pageId },
+        { pageref: d1, frameref: iframeId },
+        { pageref: d1, frameref: iframeId },
+        { pageref: undefined, frameref: undefined },
+        { pageref: d2, frameref: pageId }
+      ]
+    )
+    // Trace mode (pageRef: "page") keeps top-level NavigableId as pageref, including for iframe requests
+    const traceLog = Har.logOf(entries, loads, clock, { ...full([]), pageRef: "page" }, browser).log
+    assert.deepStrictEqual(
+      traceLog.log.entries.map((each) => ({ pageref: each.pageref, frameref: each._frameref })),
+      [
+        { pageref: pageId, frameref: pageId },
+        { pageref: pageId, frameref: iframeId },
+        { pageref: pageId, frameref: iframeId },
+        { pageref: undefined, frameref: undefined },
+        { pageref: pageId, frameref: pageId }
+      ]
+    )
+  })
+
+  it("matches redirect chains and early document requests without navigation id via response hop prefix", () => {
+    const pageId = "N1" as Target.NavigableId
+    const d1 = "D1" as Target.DocumentId
+    const d2 = "D2" as Target.DocumentId
+    const loads: ReadonlyArray<Har.Load> = [
+      {
+        navigable: pageId,
+        document: d2,
+        url: "https://shop.example.com/landed",
+        response: Option.some("Q8.1" as NetworkRequest.HopId),
+        at: at(20),
+        title: Option.some("Landed")
+      }
+    ]
+    const prevDoc = Option.some<Har.RecordedDocument>({ id: d1, url: "https://shop.example.com/start" })
+    const hop = (id: string, url: string, status: number, instant: number): Har.Recorded => ({
+      ...answered(
+        new NetworkRequest.NetworkRequest({
+          ...sent("GET", url, "text/html", id),
+          resourceType: "document",
+          initiator: { _tag: "Document", navigable: pageId, navigation: Option.none() },
+          wallTime: clock.wall + instant,
+          at: at(instant)
+        }),
+        { status, headers: {} },
+        { request: bytes(""), response: bytes("") }
+      ),
+      document: prevDoc
+    })
+    const { log } = Har.logOf(
+      [
+        hop("Q8.0", "https://shop.example.com/redirect", 302, 5),
+        hop("Q8.1", "https://shop.example.com/landed", 200, 12)
+      ],
+      loads,
+      clock,
+      full([]),
+      { name: "Firefox", version: "158" }
+    )
+    assert.deepStrictEqual(
+      log.log.pages?.map((page) => ({ id: page.id, title: page.title, startedDateTime: page.startedDateTime })),
+      [
+        { id: d2, title: "Landed", startedDateTime: "2026-10-30T00:00:00.005Z" }
+      ]
+    )
+    assert.deepStrictEqual(log.log.entries.map((entry) => entry.pageref), [d2, d2])
+  })
+
+  it("preserves empty titles, redacts credentials on URL fallback, and creates fallback pages for pre-existing documents", () => {
+    const pageId = "N1" as Target.NavigableId
+    const preExisting = "D0" as Target.DocumentId
+    const emptyTitle = "D1" as Target.DocumentId
+    const fallbackTitle = "D2" as Target.DocumentId
+    const loads: ReadonlyArray<Har.Load> = [
+      {
+        navigable: pageId,
+        document: emptyTitle,
+        url: "https://user:pass@shop.example.com/empty",
+        at: at(10),
+        title: Option.some("")
+      },
+      {
+        navigable: pageId,
+        document: fallbackTitle,
+        url: "https://user:pass@shop.example.com/fallback",
+        at: at(20),
+        title: Option.none()
+      }
+    ]
+    const preExistingRequest: Har.Recorded = {
+      ...answered(
+        new NetworkRequest.NetworkRequest({
+          ...sent("GET", "https://shop.example.com/api", "application/json", "Q1.0"),
+          initiator: { _tag: "Document", navigable: pageId, navigation: Option.none() },
+          wallTime: clock.wall + 3,
+          at: at(3)
+        }),
+        { status: 200, headers: {} },
+        { request: bytes(""), response: bytes("") }
+      ),
+      document: Option.some({ id: preExisting, url: "https://alice:secret@shop.example.com/before" })
+    }
+    const browser = { name: "Chromium", version: "155" }
+    const redacted = Har.logOf([preExistingRequest], loads, clock, full([]), browser).log
+    assert.deepStrictEqual(
+      redacted.log.pages?.map((page) => ({ id: page.id, title: page.title })),
+      [
+        { id: preExisting, title: "https://REDACTED@shop.example.com/before" },
+        { id: emptyTitle, title: "" },
+        { id: fallbackTitle, title: "https://REDACTED@shop.example.com/fallback" }
+      ]
+    )
+    assert.strictEqual(redacted.log.entries[0]!.pageref, preExisting)
+    const unredacted = Har.logOf([preExistingRequest], loads, clock, full(["credentials"]), browser).log
+    assert.deepStrictEqual(
+      unredacted.log.pages?.map((page) => ({ id: page.id, title: page.title })),
+      [
+        { id: preExisting, title: "https://alice:secret@shop.example.com/before" },
+        { id: emptyTitle, title: "" },
+        { id: fallbackTitle, title: "https://user:pass@shop.example.com/fallback" }
+      ]
+    )
+  })
+
+  it("attributes unattributed WebSocket handshakes to their latest load or navigable fallback", () => {
     const handshakeFirst = "N1" as Target.NavigableId
     const loadFirst = "N2" as Target.NavigableId
     const handshakeOnly = "N3" as Target.NavigableId
+    const d1 = "D1" as Target.DocumentId
+    const d2 = "D2" as Target.DocumentId
     const handshake = (hop: string, page: Target.NavigableId, instant: number): Har.Recorded => {
       const recorded = answered(
         new NetworkRequest.NetworkRequest({
@@ -967,8 +1236,14 @@ describe("A HAR an export writes", () => {
       }
     }
     const loads: ReadonlyArray<Har.Load> = [
-      { navigable: handshakeFirst, document: "D1" as Target.DocumentId, at: at(6) },
-      { navigable: loadFirst, document: "D2" as Target.DocumentId, at: at(2) }
+      {
+        navigable: handshakeFirst,
+        document: d1,
+        url: "https://shop.example.com/one",
+        at: at(6),
+        title: Option.some("One")
+      },
+      { navigable: loadFirst, document: d2, url: "https://shop.example.com/two", at: at(2), title: Option.some("Two") }
     ]
     const entries = [
       handshake("WS1", handshakeFirst, 4),
@@ -977,15 +1252,16 @@ describe("A HAR an export writes", () => {
     ]
     const { log } = Har.logOf(entries, loads, clock, full([]), { name: "Chromium", version: "155" })
     assert.deepStrictEqual(log.log.pages, [
-      { startedDateTime: "2026-10-30T00:00:00.002Z", id: loadFirst, title: loadFirst, pageTimings: {} },
+      { startedDateTime: "2026-10-30T00:00:00.002Z", id: d2, title: "Two", pageTimings: {} },
       { startedDateTime: "2026-10-30T00:00:00.004Z", id: handshakeFirst, title: handshakeFirst, pageTimings: {} },
+      { startedDateTime: "2026-10-30T00:00:00.006Z", id: d1, title: "One", pageTimings: {} },
       { startedDateTime: "2026-10-30T00:00:00.010Z", id: handshakeOnly, title: handshakeOnly, pageTimings: {} }
     ])
     assert.deepStrictEqual(
       log.log.entries.map((entry) => ({ pageref: entry.pageref, hasFrameref: "_frameref" in entry })),
       [
         { pageref: handshakeFirst, hasFrameref: false },
-        { pageref: loadFirst, hasFrameref: false },
+        { pageref: d2, hasFrameref: false },
         { pageref: handshakeOnly, hasFrameref: false }
       ]
     )
@@ -996,6 +1272,9 @@ describe("A HAR an export writes", () => {
     const tied = "N2" as Target.NavigableId
     const loadOnly = "N3" as Target.NavigableId
     const delayedRequest = "N4" as Target.NavigableId
+    const d1 = "D1" as Target.DocumentId
+    const d2 = "D2" as Target.DocumentId
+    const d3 = "D3" as Target.DocumentId
     const entry = (hop: string, navigable: Target.NavigableId, instant: number, wallOffset: number) =>
       answered(
         new NetworkRequest.NetworkRequest({
@@ -1008,9 +1287,9 @@ describe("A HAR an export writes", () => {
         { request: bytes(""), response: bytes("") }
       )
     const loads: ReadonlyArray<Har.Load> = [
-      { navigable: loadFirst, document: "D1" as Target.DocumentId, at: at(10) },
-      { navigable: tied, document: "D2" as Target.DocumentId, at: at(20) },
-      { navigable: loadOnly, document: "D3" as Target.DocumentId, at: at(30) }
+      { navigable: loadFirst, document: d1, url: "https://shop.example.com/1", at: at(10), title: Option.some("One") },
+      { navigable: tied, document: d2, url: "https://shop.example.com/2", at: at(20), title: Option.some("Two") },
+      { navigable: loadOnly, document: d3, url: "https://shop.example.com/3", at: at(30), title: Option.some("Three") }
     ]
     const entries = [
       // Load precedes this request: page keeps the load's anchored wallTime (10 ms), entry keeps request.wallTime (2 ms)
@@ -1022,9 +1301,9 @@ describe("A HAR an export writes", () => {
     ]
     const { log } = Har.logOf(entries, loads, clock, full([]), { name: "Chromium", version: "155" })
     assert.deepStrictEqual(log.log.pages, [
-      { startedDateTime: "2026-10-30T00:00:00.010Z", id: loadFirst, title: loadFirst, pageTimings: {} },
-      { startedDateTime: "2026-10-30T00:00:00.007Z", id: tied, title: tied, pageTimings: {} },
-      { startedDateTime: "2026-10-30T00:00:00.030Z", id: loadOnly, title: loadOnly, pageTimings: {} },
+      { startedDateTime: "2026-10-30T00:00:00.010Z", id: d1, title: "One", pageTimings: {} },
+      { startedDateTime: "2026-10-30T00:00:00.007Z", id: d2, title: "Two", pageTimings: {} },
+      { startedDateTime: "2026-10-30T00:00:00.030Z", id: d3, title: "Three", pageTimings: {} },
       { startedDateTime: "2026-10-30T00:00:00.005Z", id: delayedRequest, title: delayedRequest, pageTimings: {} }
     ])
     assert.deepStrictEqual(

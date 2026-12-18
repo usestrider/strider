@@ -693,6 +693,7 @@ export const start = Effect.fnUntraced(function*(
       (yield* HarImpl.start(runtime, target.entry, {
         content: "attach",
         requestBodies: false,
+        readTitles: false,
         ...(settings.scriptBodies ? {} : { skipResponses: scriptResources }),
         matches: () => true,
         // The browser's frames where it reports them, else those of a page script a caller put in place
@@ -962,15 +963,16 @@ export const start = Effect.fnUntraced(function*(
     files.unshift({ path: "trace.trace", content: `${lines}\n` })
     if (Option.isSome(network)) {
       const recorder = network.value
-      yield* recorder.flush
+      const snapshot = yield* recorder.flush
       const { files: bodies, log } = HarImpl.logOf(
-        recorder.entries,
-        recorder.loads,
+        snapshot.entries,
+        snapshot.loads,
         recorder.clock,
         {
           detail: "full",
           include: new Set(),
-          bodies: { _tag: "File", prefix: "resources/" }
+          bodies: { _tag: "File", prefix: "resources/" },
+          pageRef: "page"
         },
         { name: info.product, version: info.version }
       )

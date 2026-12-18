@@ -27,8 +27,10 @@ const fromAFrame = Effect.fn("fromAFrame")(function*(page: Page.Page) {
 
 A request can still belong to a known page when its frame is unknown (`NetworkRequest.frame` is `None`), such as a
 WebSocket handshake on stock WebKit or in a page's own process on Chromium: its events still reach that page, and a
-HAR entry names that page as `pageref` with no `_frameref` (on Chromium, an out-of-process iframe supplies its frame
-and a worker can supply its worker realm).
+full-detail HAR entry names that page's top-level document as `pageref` with no `_frameref` (in a trace, `pageref`
+names the page itself; on Chromium, an out-of-process iframe supplies its frame and a worker can supply its worker
+realm). Requests from iframes and dedicated workers likewise share their top-level document's `pageref` in a
+full-detail HAR while keeping their own frame in `_frameref`.
 
 ## The cause
 

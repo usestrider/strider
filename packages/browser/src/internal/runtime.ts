@@ -595,6 +595,60 @@ const decode = (text: string): Effect.Effect<Engine.Response, SendFailure> =>
     }))
   )
 
+/**
+ * Reads `document`'s title once, apart from page routing: `titleRead` in the utility world where the backend makes
+ * worlds (no engine install), or through the engine where the backend shares the page's world (retrying once if a
+ * stale realm lost its engine), raced with an undecided dialog on `page`. Returns `None` when `document` or its
+ * realm has gone.
+ */
+export const readTitle = (
+  runtime: Runtime,
+  page: Model.PageEntry,
+  document: Target.DocumentId,
+  id: Diagnostics.OperationId
+): Effect.Effect<Option.Option<string>, SendFailure> =>
+  Effect.raceFirst(
+    Effect.gen(function*() {
+      const direct = !(yield* makesNoWorlds(runtime))
+      let result: Option.Option<Adapter.RemoteValue>
+      if (direct) {
+        result = yield* callInDocument(
+          runtime,
+          document,
+          titleRead,
+          undefined,
+          id,
+          undefined,
+          true,
+          runtime.model.adapter.realm(document, utilityWorld)
+        )
+      } else {
+        const request = JSON.stringify({ op: "title" })
+        let gone = false
+        const ask = () =>
+          callInDocument(
+            runtime,
+            document,
+            Engine.run,
+            request,
+            id,
+            undefined,
+            true,
+            engineRealm(runtime, document),
+            () => {
+              gone = true
+            }
+          )
+        result = yield* ask()
+        if (Option.isNone(result) && !gone) result = yield* ask()
+      }
+      if (Option.isNone(result) || result.value.type !== "string") return Option.none<string>()
+      const decoded = yield* decode(result.value.value)
+      return decoded._tag === "Title" ? Option.some(decoded.title) : Option.none<string>()
+    }),
+    promptBlocked(page)
+  )
+
 /** The one match in a document, by its node binding, or the engine's answer for why there is none. */
 type Element =
   | {
