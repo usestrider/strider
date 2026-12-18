@@ -6608,6 +6608,20 @@ register(function (self, n) {
               waitUntil: "load"
             })
             const jar = page.context.cookies
+            for (const url of ["about:blank", "data:,Hello%2C%20World!"]) {
+              const rejected = yield* Effect.result(jar.set({ name: "bad", value: "1", scope: { url } }))
+              assert.isTrue(Result.isFailure(rejected), `expected ${url} to fail`)
+              if (Result.isFailure(rejected)) {
+                assert.isTrue(CookieJar.isCookieJarError(rejected.failure), String(rejected.failure))
+                if (CookieJar.isCookieJarError(rejected.failure)) {
+                  assert.strictEqual(rejected.failure.reason._tag, "InvalidInput")
+                  if (rejected.failure.reason._tag === "InvalidInput") {
+                    assert.strictEqual(rejected.failure.reason.input, "scope")
+                    assert.include(rejected.failure.reason.message, url)
+                  }
+                }
+              }
+            }
             if (!(yield* fullySupports("cookies"))) {
               // Where a context's list is the cookies its pages are sent (QUIRKS.md, Q225), one shows once a page is
               const listed = Effect.map(jar.list, (cookies) =>

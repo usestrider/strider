@@ -44,6 +44,53 @@ describe("CookieJar.set", () => {
       assert.isDefined(cookie)
       assert.isTrue(cookie.secure)
     })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  for (
+    const url of [
+      "about:blank",
+      "data:,Hello%2C%20World!",
+      "file:///tmp/page.html",
+      "file://localhost/tmp/page.html",
+      "ftp://example.test/",
+      "ws://example.test/",
+      "wss://example.test/",
+      "/relative"
+    ]
+  ) {
+    it.effect(`refuses a non-HTTP(S) or invalid scope URL (${url}) as InvalidInput`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { cookies } = yield* Browser.newContext()
+        const set = yield* Effect.result(cookies.set({ name: "session", value: "1", scope: { url } }))
+        assert.isTrue(Result.isFailure(set), `expected ${url} to fail`)
+        if (Result.isSuccess(set)) return
+        assert.isTrue(CookieJar.isCookieJarError(set.failure), String(set.failure))
+        if (!CookieJar.isCookieJarError(set.failure)) return
+        assert.strictEqual(set.failure.reason._tag, "InvalidInput")
+        if (set.failure.reason._tag !== "InvalidInput") return
+        assert.strictEqual(set.failure.reason.input, "scope")
+        assert.include(set.failure.reason.message, url)
+        assert.deepStrictEqual(yield* cookies.list, [])
+      })).pipe(Effect.provide(Browser.layerTest(""))))
+  }
+
+  for (
+    const { expectedSecure, url } of [
+      { url: "http://example.test/app/page", expectedSecure: false },
+      { url: "https://example.test/app/page", expectedSecure: true },
+      { url: "HTTPS://EXAMPLE.TEST/app/page", expectedSecure: true }
+    ]
+  ) {
+    it.effect(`accepts an HTTP(S) scope URL (${url}) with its host, default path, and secure default`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { cookies } = yield* Browser.newContext()
+        yield* cookies.set({ name: "session", value: "1", scope: { url } })
+        const [cookie] = yield* cookies.list
+        assert.isDefined(cookie)
+        assert.strictEqual(cookie.domain, "example.test")
+        assert.strictEqual(cookie.path, "/app")
+        assert.strictEqual(cookie.secure, expectedSecure)
+      })).pipe(Effect.provide(Browser.layerTest(""))))
+  }
 })
 
 /** The names left after `remove(match)`, from a jar of cookies on two hosts, two paths and two partitions. */
