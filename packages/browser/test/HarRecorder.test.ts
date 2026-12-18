@@ -17,6 +17,7 @@ import type * as Scope from "effect/Scope"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import { vi } from "vitest"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
@@ -409,6 +410,52 @@ describe("HarRecorder", () => {
             yield* Deferred.succeed(release, undefined)
             yield* Fiber.join(exporting)
             assert.strictEqual(readHar(file).log.pages[0]!.title, "Resolved Later")
+          })
+      )
+    }))
+
+  it.effect("exports a consistent title when a document loads during export", () =>
+    Effect.gen(function*() {
+      const file = path.join(directory(), "during-export.har")
+      const resolving = yield* Deferred.make<void>()
+      const resumeExport = yield* Deferred.make<void>()
+      const reading = yield* Deferred.make<void>()
+      const resumeRead = yield* Deferred.make<void>()
+      yield* withFakeBrowser(
+        {
+          evaluate: Effect.fnUntraced(function*() {
+            yield* Deferred.succeed(reading, undefined)
+            yield* Deferred.await(resumeRead)
+            return titleResult("During export")
+          })
+        },
+        () =>
+          Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const har = yield* Har.record(page, { content: "omit" })
+            const fs = Option.getOrThrow(Handles.target(page).behind.runtime.fileSystem)
+            // A slow path lookup lets a document load while the export is in progress.
+            const lookup = vi.spyOn(fs, "realPath").mockImplementationOnce((dir) =>
+              Effect.gen(function*() {
+                yield* Deferred.succeed(resolving, undefined)
+                yield* Deferred.await(resumeExport)
+                return dir
+              })
+            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => lookup.mockRestore()))
+            const exporting = yield* har.exportHar(file).pipe(Effect.forkChild)
+            yield* Deferred.await(resolving)
+            yield* page.goto("https://example.test/during-export")
+            yield* Deferred.await(reading)
+            yield* Deferred.succeed(resumeExport, undefined)
+            yield* Effect.yieldNow
+            yield* Deferred.succeed(resumeRead, undefined)
+            yield* Fiber.join(exporting)
+            const first = readHar(file).log.pages
+            yield* har.exportHar(file)
+            assert.deepStrictEqual(readHar(file).log.pages.map((entry) => entry.title), ["During export"])
+            // The earlier export may omit the overlapping load. If included, it has the same successful read.
+            for (const entry of first) assert.strictEqual(entry.title, "During export")
           })
       )
     }))
