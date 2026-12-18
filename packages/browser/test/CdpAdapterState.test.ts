@@ -8563,6 +8563,76 @@ describe("CDP shared worker script patterns", () => {
       assert.isFalse(remaining?._tag === "PausedRequest" ? (remaining.resolving ?? false) : true)
     }).pipe(Effect.scoped))
 
+  it.effect("ends an aborted request's auth obligation when its in-flight credential answer is rejected", () =>
+    Effect.gen(function*() {
+      const answering = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<void>()
+      const mock = {
+        ...session,
+        send: (command: { method: string }) =>
+          command.method === "Fetch.continueWithAuth"
+            ? Deferred.succeed(answering, undefined).pipe(
+              Effect.andThen(Deferred.await(reply)),
+              Effect.andThen(Effect.fail(
+                new Protocol.ProtocolError({
+                  reason: new Protocol.Rejected({
+                    method: command.method,
+                    reason: "InvalidArgument",
+                    code: -32602,
+                    description: "Invalid InterceptionId"
+                  })
+                })
+              ))
+            )
+            : Effect.succeed({})
+      } as unknown as ProtocolClient.Session
+      const { state, page, target, facts } = yield* withPage(mock)
+      Object.assign(target, { page })
+      state.targets.set(mock, target)
+      const url = `${origin}/auth`
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [url],
+        phases: ["auth"]
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const event = { state, target, received: 0 }
+      const start = sent(url)
+      const pause = { requestId: "F1", frameId: "T1", resourceType: "Fetch", request: start.request }
+      handlers.apply("Network.requestWillBeSent", start, event)
+      handlers.apply("Fetch.requestPaused", { ...pause, networkId: "R1" }, event)
+      handlers.apply("Fetch.authRequired", {
+        ...pause,
+        authChallenge: { source: "Server", origin, scheme: "basic", realm: "site" }
+      }, event)
+      const obligation = [...state.obligations.values()][0]!
+      const answer = yield* Obligations.resolve(state, obligation.id, {
+        _tag: "ProvideCredentials",
+        username: "user",
+        password: "secret",
+        once: true
+      }).pipe(Effect.exit, Effect.forkChild)
+      yield* Deferred.await(answering)
+      handlers.apply("Network.loadingFailed", {
+        requestId: "R1",
+        timestamp: 2,
+        type: "Fetch",
+        errorText: "net::ERR_ABORTED",
+        canceled: true
+      }, event)
+      yield* Deferred.succeed(reply, undefined)
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(answer)))
+      yield* state.buffer.flush
+
+      const endReasons = facts.flatMap((fact) =>
+        fact._tag === "ObligationEnded" && fact.obligation === obligation.id ? [fact.reason] : []
+      )
+      assert.deepStrictEqual({ open: state.obligations.has(obligation.id), endReasons }, {
+        open: false,
+        endReasons: ["targetGone"]
+      })
+    }).pipe(Effect.scoped))
+
   it.effect("ends open auth obligations on Network.loadingFailed before ProvideCredentials on a live shared worker and an aborted page request", () =>
     Effect.gen(function*() {
       const run = Effect.fnUntraced(function*(kind: "sharedWorker" | "abortedPage") {
