@@ -1240,17 +1240,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Debugger.paused, (params, { state, target }) => {
       if (target === undefined || params.reason !== "instrumentation") return
       const on = Protocol.on(target.session)
-      // The worker always goes on, and the breakpoint stays only while its global has no version yet
+      // The worker always goes on, and the breakpoint stays only while its global has no version yet. When
+      // finishing, `Debugger.disable` clears the breakpoint and resumes execution in one command, avoiding a
+      // Chromium 155 SIGILL crash when `Debugger.resume` is followed by `Debugger.disable` on worker scripts with no
+      // executable top-level statements.
       if (target.kind === "service_worker") {
         state.buffer.later(
           Effect.suspend(() => target.watched === true ? Effect.succeed(true) : watch(state, target)).pipe(
-            Effect.flatMap((done) =>
-              Debugger.resume({}).pipe(
-                on,
-                Effect.ignore,
-                Effect.andThen(done ? Debugger.disable().pipe(on) : Effect.void)
-              )
-            )
+            Effect.flatMap((done) => done ? Debugger.disable().pipe(on) : Debugger.resume({}).pipe(on))
           )
         )
         return
@@ -1263,9 +1260,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         : state.registry.workerBundle(placement(target.page))
       state.buffer.later(
         Effect.all([
-          Option.isNone(bundle) ? Effect.void : Runtime.evaluate({ expression: bundle.value }).pipe(on),
-          // Disabling the debugger clears its breakpoint
-          Debugger.resume({}).pipe(on),
+          Option.isNone(bundle) ? Effect.void : Runtime.evaluate({ expression: bundle.value }).pipe(on, Effect.ignore),
+          // `Debugger.disable` clears the breakpoint and resumes execution in one command, avoiding a Chromium 155
+          // SIGILL crash when `Debugger.resume` is followed by `Debugger.disable` on worker scripts with no
+          // executable top-level statements.
           Debugger.disable().pipe(on)
         ], { discard: true }).pipe(Effect.ensuring(Effect.sync(() => release(target))))
       )

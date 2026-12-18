@@ -1100,14 +1100,90 @@ describe("Chromium adapter, CDP only", () => {
             )
             assert.isDefined(attached)
             const session = attached!.wire.params.sessionId
-            const resumed = log.findIndex(({ sent, wire }) =>
-              sent && wire.sessionId === session && wire.method === "Debugger.resume"
+            const paused = log.findIndex(({ sent, wire }) =>
+              !sent && wire.sessionId === session && wire.method === "Debugger.paused" &&
+              wire.params.reason === "instrumentation"
+            )
+            const disabled = log.findIndex(({ sent, wire }) =>
+              sent && wire.sessionId === session && wire.method === "Debugger.disable"
             )
             const evaluated = log.findIndex(({ sent, wire }) =>
               sent && wire.sessionId === session && wire.method === "Runtime.callFunctionOn"
             )
-            assert.notStrictEqual(resumed, -1, "the worker never paused for its init scripts")
-            assert.isAbove(evaluated, resumed, "the evaluation went to the worker before it resumed")
+            assert.notStrictEqual(paused, -1, "the worker never paused for its init scripts")
+            assert.isAbove(disabled, paused, "the worker never exited its instrumentation pause with Debugger.disable")
+            assert.isFalse(
+              log.some(({ sent, wire }) => sent && wire.sessionId === session && wire.method === "Debugger.resume"),
+              "Debugger.resume was sent on the dedicated worker session"
+            )
+            assert.isAbove(evaluated, disabled, "the evaluation went to the worker before Debugger.disable")
+          }),
+        timeout
+      )
+
+      it.effect(
+        "exits statementless worker instrumentation pauses with Debugger.disable alone",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const log: Array<{ readonly sent: boolean; readonly wire: any }> = []
+            const script = `/script?js=${encodeURIComponent("var a; function b() {}")}`
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              yield* page.addInitScript({ source: "self.__fromInit = 'ok'" }, { workers: true })
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent("<title>workers</title>")}`, {
+                waitUntil: "load"
+              })
+              const workerStarted = yield* BrowserWorker.next(page)
+              yield* page.evaluateInMainWorld((url: string) => {
+                ;(globalThis as any).w = new Worker(url)
+              }, script)
+              const worker = yield* workerStarted
+              const marked = yield* worker.evaluate(() => (self as any).__fromInit).pipe(
+                Deadline.within("10 seconds")
+              )
+              assert.strictEqual(marked, "ok")
+
+              const swStarted = yield* BrowserWorker.next(page.context, { kind: "service" })
+              const unregistered = yield* page.evaluateInMainWorld(async (url: string) => {
+                const registration = await navigator.serviceWorker.register(url)
+                await navigator.serviceWorker.ready
+                return await registration.unregister()
+              }, script)
+              assert.isTrue(unregistered)
+              const sw = yield* swStarted
+              const ended = yield* sw.closed.pipe(Effect.timeoutOption("5 seconds"))
+              assert(Option.isSome(ended), "the unregistered statementless service worker is still running")
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => document.title), "workers")
+            })).pipe(Effect.provide(loggedBackend(log)))
+            assert.isFalse(
+              log.some(({ sent, wire }) => !sent && wire.method === "Target.targetCrashed"),
+              "a target crashed while running statementless workers"
+            )
+            for (const type of ["worker", "service_worker"] as const) {
+              const attached = log.find(({ sent, wire }) =>
+                !sent && wire.method === "Target.attachedToTarget" && wire.params.targetInfo.type === type
+              )
+              assert.isDefined(attached, `no ${type} attached`)
+              const session = attached!.wire.params.sessionId
+              const paused = log.findIndex(({ sent, wire }) =>
+                !sent && wire.sessionId === session && wire.method === "Debugger.paused" &&
+                wire.params.reason === "instrumentation"
+              )
+              assert.notStrictEqual(paused, -1, `${type} never paused at beforeScriptExecution`)
+              assert.isDefined(
+                log[paused]!.wire.params.callFrames?.[0]?.returnValue,
+                `${type} did not pause at its implicit return`
+              )
+              const disabled = log.findIndex(({ sent, wire }) =>
+                sent && wire.sessionId === session && wire.method === "Debugger.disable"
+              )
+              assert.isAbove(disabled, paused, `${type} never sent Debugger.disable after pausing`)
+              assert.isFalse(
+                log.some(({ sent, wire }) => sent && wire.sessionId === session && wire.method === "Debugger.resume"),
+                `${type} sent Debugger.resume while disabling`
+              )
+            }
           }),
         timeout
       )
