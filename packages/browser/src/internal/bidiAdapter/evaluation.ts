@@ -21,6 +21,7 @@ import * as Operation from "../operation.ts"
 import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
 import { confirmFrameRemoval } from "./contexts.ts"
+import * as HostBridge from "./hostBridge.ts"
 import {
   closingOf,
   closingReason,
@@ -311,6 +312,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           origin: params.origin,
           ended: false,
           pending: false,
+          delivered: false,
           held: [],
           workers: new Set(),
           heldRegain: new Map(),
@@ -359,6 +361,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         origin: params.origin,
         ended: false,
         pending: false,
+        delivered: false,
         held: [],
         workers: new Set(),
         heldRegain: new Map(),
@@ -389,6 +392,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           page: Option.fromUndefinedOr(page?.id),
           context: Option.fromUndefinedOr(page?.context.id)
         }
+      })
+      state.buffer.onDelivered(() => {
+        realm.delivered = true
+        HostBridge.flush(state, realm)
       })
     })
     .on(Script.realmDestroyed, (params, { state }) => {

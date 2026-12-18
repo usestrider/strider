@@ -19,6 +19,7 @@ import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache } from "./declare.ts"
+import * as HostBridge from "./hostBridge.ts"
 import * as Preloads from "./preloads.ts"
 import {
   type CacheHold,
@@ -457,6 +458,10 @@ export const addWindowRealm = (state: State, realm: RealmEntry, document: Docume
     realm: realm.id,
     origin: realm.origin,
     kind: { _tag: "Window", navigable: document.navigable.id, document: document.id, world: realm.world }
+  })
+  state.buffer.onDelivered(() => {
+    realm.delivered = true
+    HostBridge.flush(state, realm)
   })
 }
 

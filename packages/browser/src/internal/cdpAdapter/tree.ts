@@ -38,6 +38,7 @@ export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.Cl
     state.realmsByContext.delete(contextKey(realm.target, realm.contextId))
     state.realmsByUnique.delete(realm.uniqueId)
     if (realm.target.realm === realm) realm.target.realm = undefined
+    HostBridge.discard(state, realm)
     forgetHandles(state, realm)
   })
 
@@ -83,7 +84,11 @@ export const adoptPending = (state: State, frame: FrameEntry, document: Document
       origin: realm.origin,
       kind: { _tag: "Window", navigable: frame.id, document: document.id, world: realm.world }
     })
-    HostBridge.flush(state, realm.target)
+    state.buffer.onDelivered(() => {
+      if (realm.ended) return
+      realm.delivered = true
+      HostBridge.flush(state, realm.target)
+    })
   }
 }
 
@@ -345,9 +350,16 @@ export const contextFor = (state: State, browserContextId: string | undefined): 
 /** A realm the fold learned of, in the tables but not yet reported. */
 export const addRealm = (
   state: State,
-  realm: Omit<RealmEntry, "ended" | "pending" | "held" | "id">
+  realm: Omit<RealmEntry, "ended" | "pending" | "held" | "id" | "delivered">
 ): RealmEntry => {
-  const entry: RealmEntry = { ...realm, id: state.ids.realm(), ended: false, pending: false, held: [] }
+  const entry: RealmEntry = {
+    ...realm,
+    id: state.ids.realm(),
+    ended: false,
+    pending: false,
+    delivered: false,
+    held: []
+  }
   state.realms.set(entry.id, entry)
   state.realmsByContext.set(contextKey(entry.target, entry.contextId), entry)
   state.realmsByUnique.set(entry.uniqueId, entry)
