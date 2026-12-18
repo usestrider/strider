@@ -191,9 +191,10 @@ export interface DocumentEntry {
    * the page and its dedicated workers) and `nsConsoleService` (250-entry) replay caches. Captures both pre-download
    * entries (which Firefox 158 replays from each cache independently when a download gives the same window a new realm
    * id) and subsequent live emissions while a replacement realm is pending. Snapshotted and reconciled by
-   * `regainWindow` against held copies (with any leftover count transferred to matching recovered realms'
-   * `regainedLogDedupe`), retained across `regainWindow` and transient pending-realm removals, cleared only on `commit`
-   * and `removeNavigable`, and never consulted on a new document `commit`.
+   * `regainWindow` and `reclaimPendingSandboxes` against held copies (with any leftover count transferred to matching
+   * recovered realms' `regainedLogDedupe`), retained across `regainWindow`, `reclaimPendingSandboxes`, and transient
+   * pending-realm removals, cleared only on `commit` and `removeNavigable`, and never consulted on a new document
+   * `commit`.
    */
   readonly emittedLogs: {
     readonly console: Map<string, EmittedLogEntry>
@@ -223,17 +224,19 @@ export interface RealmEntry extends Kit.RealmNode {
   /** The dedicated workers it owns that haven't ended. */
   readonly workers: Set<RealmEntry>
   /**
-   * Per-held-fact regain metadata recorded while this realm is pending, applied only when `regainWindow` adopts
-   * it into the current document (never on a new document `commit`), and cleared on announcement or removal.
+   * Per-held-fact regain metadata recorded while this realm is pending, applied only when `regainWindow` or
+   * `reclaimPendingSandboxes` adopts it into the current document (never on a new document `commit`), and cleared on
+   * announcement or removal.
    */
   readonly heldRegain: Map<
     Adapter.Fact,
     { readonly kind: EmittedLogKind; readonly key: string; readonly suppressFrame: boolean }
   >
   /**
-   * Counts of log and exception entries already emitted for the document before `regainWindow` whose replayed or
-   * paired copy on this recovered realm had not yet arrived, keyed by `logPairKey`. Checked on live emission so late
-   * post-recovery replays or paired copies are dropped once, and cleared on displacement or removal.
+   * Counts of log and exception entries already emitted for the document before `regainWindow` or
+   * `reclaimPendingSandboxes` whose replayed or paired copy on this recovered realm had not yet arrived, keyed by
+   * `logPairKey`. Checked on live emission so late post-recovery replays or paired copies are dropped once, and
+   * cleared on displacement or removal.
    */
   readonly regainedLogDedupe: Map<string, number>
   readonly world: Adapter.World

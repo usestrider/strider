@@ -2,9 +2,10 @@
  * The navigable tree as BiDi reports it: user contexts, navigables, documents, realms and navigations, added and
  * ended, with the facts each change makes. Firefox creates a new document's realm before `navigationCommitted`, so
  * a replacement main realm and its sandboxes are held for the next commit, which attaches only origin-eligible
- * pending realms and excludes the old realms when replacement is proved, unless nothing could commit another
- * document, when a pending main realm replaces the old realms in the same document (`regainWindow`) or pending
- * same-origin sandboxes are promoted back into the live document (`reclaimPendingSandboxes`).
+ * pending realms and retains only origin-eligible old realms when no replacement is proved, unless nothing could
+ * commit another document, when a pending main realm replaces the old realms in the same document (`regainWindow`)
+ * or pending same-origin sandboxes are promoted back into the live document (`reclaimPendingSandboxes`) after
+ * reconciling any buffered logs against `document.emittedLogs`.
  */
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -223,6 +224,7 @@ export const displaceRealm = (state: State, realm: RealmEntry): boolean => {
  */
 export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.CloseReason): void => {
   let removed = false
+  let wasPending = false
   Kit.removeRealm(state.buffer, realm, reason, (realm) => {
     removed = true
     realm.heldRegain.clear()
@@ -245,8 +247,11 @@ export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.Cl
     realm.navigable?.document?.realms.delete(realm)
     const pending = realm.navigable?.pendingRealms.indexOf(realm) ?? -1
     if (pending >= 0) {
+      wasPending = true
       const navigable = realm.navigable!
-      cancelRestoration(navigable)
+      // `navigable.restoring` observes only pending main realms; destroying an unrelated pending sandbox must not
+      // cancel an independent history traversal.
+      if (realm.world._tag === "Main") cancelRestoration(navigable)
       navigable.pendingRealms.splice(pending, 1)
       const document = navigable.document
       if (realm.world._tag === "Main" && document !== undefined && document.displaced.size > 0) {
@@ -263,7 +268,12 @@ export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.Cl
     }
     for (const ended of state.realmEnds) ended(realm, reason)
   })
-  if (removed && realm.navigable !== undefined) reclaimPendingSandboxes(state, realm.navigable)
+  if (removed && realm.navigable !== undefined) {
+    // When a pending realm leaves `pendingRealms`, an unrelated realm may have been blocking `regainWindow`;
+    // reconsider same-window recovery before sandbox reclamation (never when an active/displaced realm ended).
+    if (wasPending) regainWindow(state, realm.navigable)
+    reclaimPendingSandboxes(state, realm.navigable)
+  }
 }
 
 export const endNavigation = (
@@ -446,7 +456,7 @@ export const commit = (
         if (state.regainedIds.get(id) === realm) state.regainedIds.delete(id)
       }
       realm.aliasIds.clear()
-      if (realm.ended || replacement) continue
+      if (realm.ended || replacement || !eligible(realm)) continue
       document.realms.add(realm)
       if (realm.world._tag === "Main") document.hadMainRealm = true
       state.buffer.emit({ _tag: "RealmDocumentAdded", realm: realm.id, document: document.id })
@@ -477,6 +487,53 @@ export const addWindowRealm = (state: State, realm: RealmEntry, document: Docume
     origin: realm.origin,
     kind: { _tag: "Window", navigable: document.navigable.id, document: document.id, world: realm.world }
   })
+}
+
+/**
+ * Reconciles facts held while replacement realms were pending for the same document against a snapshot of both
+ * independent emitted-log caches (`document.emittedLogs.console` and `document.emittedLogs.javascript`, covering
+ * both pre-download cached replays and live overlapping emissions): drops held copies matched by the budget, keeps
+ * unmatched copies (clearing `frame` on main-world console messages logged while a dedicated worker was alive on the
+ * same origin, and recording each newly emitted held copy in its own cache bucket for any subsequent chained
+ * recovery), and transfers remaining budget counts to matching recovered realms' `regainedLogDedupe` so
+ * post-recovery replays and late paired copies are dropped once. Both `document.emittedLogs` caches stay intact
+ * across recovery; `commit` never calls this and leaves new-document held facts and frames untouched.
+ */
+const reconcileRegainedLogs = (document: DocumentEntry, realms: ReadonlyArray<RealmEntry>): void => {
+  if (realms.length === 0) return
+  const budget = new Map<string, EmittedLogEntry>()
+  for (const [key, entry] of document.emittedLogs.console) budget.set(key, { ...entry })
+  for (const [key, entry] of document.emittedLogs.javascript) budget.set(key, { ...entry })
+  for (const realm of realms) {
+    if (realm.heldRegain.size > 0) {
+      let write = 0
+      for (const fact of realm.held) {
+        const meta = realm.heldRegain.get(fact)
+        if (meta !== undefined) {
+          const seen = budget.get(meta.key)
+          if (seen !== undefined && seen.count > 0) {
+            if (seen.count === 1) budget.delete(meta.key)
+            else seen.count--
+            continue
+          }
+          recordEmittedLog(document, meta.kind, realm.origin, realm.world, meta.key)
+        }
+        realm.held[write++] = meta?.suppressFrame && fact._tag === "ConsoleMessage" && Option.isSome(fact.message.frame)
+          ? { ...fact, message: new ConsoleMessage.ConsoleMessage({ ...fact.message, frame: Option.none() }) }
+          : fact
+      }
+      realm.held.length = write
+      realm.heldRegain.clear()
+    }
+  }
+  for (const [key, entry] of budget) {
+    if (entry.count <= 0) continue
+    for (const target of realms) {
+      if (!target.ended && target.origin === entry.origin && sameWorld(target.world, entry.world)) {
+        target.regainedLogDedupe.set(key, (target.regainedLogDedupe.get(key) ?? 0) + entry.count)
+      }
+    }
+  }
 }
 
 /**
@@ -567,47 +624,7 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
     for (const id of displaced.ids) recordRegainedId(id)
   }
   document.displacedMain = false
-  // Reconcile facts held while these replacement realms were pending for the same window against a snapshot of both
-  // independent emitted-log caches (`document.emittedLogs.console` and `document.emittedLogs.javascript`, covering
-  // both pre-download cached replays and live overlapping emissions): drop held copies matched by the budget, keep
-  // unmatched copies (clearing `frame` on main-world console messages logged while a dedicated worker was alive on the
-  // same origin, and recording each newly emitted held copy in its own cache bucket for any subsequent chained
-  // download), and transfer remaining budget counts to matching recovered realms' `regainedLogDedupe` so post-recovery
-  // replays and late paired copies are dropped once. Keep both `document.emittedLogs` caches intact across recovery.
-  // Only `regainWindow` applies this; `commit` keeps new-document held facts and frames untouched.
-  const budget = new Map<string, EmittedLogEntry>()
-  for (const [key, entry] of document.emittedLogs.console) budget.set(key, { ...entry })
-  for (const [key, entry] of document.emittedLogs.javascript) budget.set(key, { ...entry })
-  for (const realm of realms) {
-    if (realm.heldRegain.size > 0) {
-      let write = 0
-      for (const fact of realm.held) {
-        const meta = realm.heldRegain.get(fact)
-        if (meta !== undefined) {
-          const seen = budget.get(meta.key)
-          if (seen !== undefined && seen.count > 0) {
-            if (seen.count === 1) budget.delete(meta.key)
-            else seen.count--
-            continue
-          }
-          recordEmittedLog(document, meta.kind, realm.origin, realm.world, meta.key)
-        }
-        realm.held[write++] = meta?.suppressFrame && fact._tag === "ConsoleMessage" && Option.isSome(fact.message.frame)
-          ? { ...fact, message: new ConsoleMessage.ConsoleMessage({ ...fact.message, frame: Option.none() }) }
-          : fact
-      }
-      realm.held.length = write
-      realm.heldRegain.clear()
-    }
-  }
-  for (const [key, entry] of budget) {
-    if (entry.count <= 0) continue
-    for (const target of realms) {
-      if (!target.ended && target.origin === entry.origin && sameWorld(target.world, entry.world)) {
-        target.regainedLogDedupe.set(key, (target.regainedLogDedupe.get(key) ?? 0) + entry.count)
-      }
-    }
-  }
+  reconcileRegainedLogs(document, realms)
   for (const realm of realms) addWindowRealm(state, realm, document)
   return true
 }
@@ -616,12 +633,14 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
  * Promotes any unended `Isolated` sandbox realm held in `pendingRealms` into the current document once nothing can
  * commit another document and no live `Main` realm is pending: true when any sandbox was promoted.
  *
- * A cross-process swap's late sandbox or an aborted same-origin navigation's prospective main realm can temporarily
+ * A same-origin duplicate sandbox or an aborted same-origin navigation's prospective main realm can temporarily
  * hold a current-document sandbox in `pendingRealms`; once that conflicting realm ends and no navigation, traversal,
- * restoration, command, or early document request remains active, Firefox keeps reusing the live sandbox without
- * sending another `script.realmCreated`, so reclaiming it here prevents `Evaluation.realm` from looping on
- * `DocumentReplaced`. A failed or aborted navigation's `failedNavigation` does not block reclaiming a same-origin
- * sandbox against a non-opaque `liveMain` (error pages have `"null"` origin), only against `"null"` `liveMain`.
+ * restoration (or restoration ambiguity), command, or early document request remains active, Firefox keeps reusing
+ * the live sandbox without sending another `script.realmCreated`, so reclaiming it here prevents `Evaluation.realm`
+ * from looping on `DocumentReplaced`. Held console and javascript logs are reconciled against `document.emittedLogs`
+ * before announcement (`reconcileRegainedLogs`). A failed or aborted navigation's `failedNavigation` does not block
+ * reclaiming a same-origin sandbox against a non-opaque `liveMain` (error pages have `"null"` origin), only against
+ * `"null"` `liveMain`.
  */
 export const reclaimPendingSandboxes = (state: State, navigable: NavigableEntry): boolean => {
   if (navigable.removed) return false
@@ -634,6 +653,7 @@ export const reclaimPendingSandboxes = (state: State, navigable: NavigableEntry)
   const navigations = [...navigable.navigations.values()]
   if (
     navigable.restoring !== undefined ||
+    navigable.restorationAmbiguous ||
     navigable.traversalCommands.size > 0 ||
     navigable.expected.list.length > 0 ||
     navigable.commandNavigations.size > 0 ||
@@ -665,6 +685,7 @@ export const reclaimPendingSandboxes = (state: State, navigable: NavigableEntry)
     }
   }
   navigable.pendingRealms.length = write
+  reconcileRegainedLogs(document, promoted)
   for (const realm of promoted) addWindowRealm(state, realm, document)
   return promoted.length > 0
 }

@@ -260,8 +260,8 @@ const consumeRegainedLogDedupe = (realm: RealmEntry, key: string): boolean => {
 
 /**
  * Records that a live realm of the current document actually emitted a console or javascript entry in its own cache
- * bucket (`document.emittedLogs[kind]`), so a later `regainWindow` drops both cached pre-download replays and
- * overlapping paired copies on the replacement realm.
+ * bucket (`document.emittedLogs[kind]`), so a later `regainWindow` or `reclaimPendingSandboxes` drops both cached
+ * pre-download replays and overlapping paired copies on the replacement realm.
  */
 const recordLiveEmittedLog = (realm: RealmEntry, kind: EmittedLogKind, key: string): void => {
   const document = realm.navigable?.document
@@ -271,9 +271,10 @@ const recordLiveEmittedLog = (realm: RealmEntry, kind: EmittedLogKind, key: stri
 
 /**
  * Records per-held-fact metadata for a log or exception buffered while a window realm is pending. Applied only if
- * `regainWindow` later adopts the realm into the current document (a real navigation `commit` clears and ignores it):
+ * `regainWindow` or `reclaimPendingSandboxes` later adopts the realm into the current document (a real navigation
+ * `commit` clears and ignores it):
  * - `kind`: which independent Firefox replay cache bucket (`"console"` or `"javascript"`) this entry belongs to.
- * - `key`: pair key reconciled against a snapshot of `document.emittedLogs` so `regainWindow` drops this held copy
+ * - `key`: pair key reconciled against a snapshot of `document.emittedLogs` so recovery drops this held copy
  *   only when a live realm of the document actually emitted it (covering both pre-download cached replays and paired
  *   emissions in either wire order across displacement and recovery).
  * - `suppressFrame`: a dedicated worker was alive on the same origin (owned by this pending realm, a live realm, or a
@@ -334,13 +335,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const conflictingPending = realm.world._tag === "Isolated"
           ? (liveMain === undefined || liveMain.origin === "null")
             ? navigable.pendingRealms.length > 0
-            : navigable.pendingRealms.some((pending) =>
-              !pending.ended && (
-                pending.origin === realm.origin ||
-                (pending.world._tag === "Isolated" && realm.world._tag === "Isolated" &&
-                  pending.world.name === realm.world.name)
-              )
-            )
+            : navigable.pendingRealms.some((pending) => !pending.ended && pending.origin === realm.origin)
           : navigable.pendingRealms.some((pending) =>
             !pending.ended && (
               pending.world._tag === "Main" ||
@@ -351,8 +346,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           )
         // A replacement main realm and its sandboxes belong to the next document. A duplicate sandbox or a
         // mismatched-origin sandbox against a live non-opaque main realm is also held pending rather than
-        // polluting the current document; unrelated-origin pending realms do not hold back a matching-origin
-        // sandbox for the current document.
+        // polluting the current document; unrelated-origin pending realms (even a same-name sandbox from another
+        // origin) do not hold back a matching-origin sandbox for the current document.
         if (
           document === undefined ||
           (realm.world._tag === "Main" && document.hadMainRealm) ||

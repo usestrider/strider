@@ -13656,7 +13656,7 @@ describe("BiDi sandbox realms across cross-process and aborted navigations", () 
       ...replies
     })
     const { page, state } = world
-    const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+    const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
     const utilitySandbox = WorldNames.wire(state.worlds, "__strider_utility__")
     const createRealm = (realm: string, origin: string, sandbox?: string) =>
       handlers.apply("script.realmCreated", {

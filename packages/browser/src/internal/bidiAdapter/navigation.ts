@@ -575,8 +575,10 @@ const sendNavigation = (
         navigable.commandEnds.delete(id)
         commandSettled(state, navigable, id)
         resolveTerminals(state, navigable)
-        if (reconsiderRegain && !navigable.removed && !pending(navigable, id)) regainWindow(state, navigable)
-        if (!navigable.removed) reclaimPendingSandboxes(state, navigable)
+        if (reconsiderRegain && !navigable.removed && !pending(navigable, id)) {
+          regainWindow(state, navigable)
+          reclaimPendingSandboxes(state, navigable)
+        }
       }))
     )
   })
@@ -741,7 +743,6 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
       if (!valid(realm)) return
       if (href === undefined) {
         cancelRestoration(navigable)
-        reclaimPendingSandboxes(state, navigable)
         return
       }
       const announced = [...navigable.navigations.values()].find((pending) => pending.id === navigation)
@@ -769,8 +770,10 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
         if (stayed) navigable.restoring = undefined
         else cancelRestoration(navigable)
       }
-      if (stayed && !navigable.removed) regainWindow(state, navigable)
-      if (!navigable.removed) reclaimPendingSandboxes(state, navigable)
+      if (stayed && !navigable.removed) {
+        regainWindow(state, navigable)
+        reclaimPendingSandboxes(state, navigable)
+      }
     })
   return yield* Effect.gen(function*() {
     const exit = yield* Effect.exit(
@@ -799,8 +802,10 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     let realm: RealmEntry | undefined
     yield* state.buffer.run(() => {
       if (navigable.restoring !== restoration) {
-        if (restoration.keptDocument && !navigable.removed) regainWindow(state, navigable)
-        if (!navigable.removed) reclaimPendingSandboxes(state, navigable)
+        if (restoration.keptDocument && !navigable.removed) {
+          regainWindow(state, navigable)
+          reclaimPendingSandboxes(state, navigable)
+        }
         return
       }
       const entry = [...navigable.navigations.values()].find((pending) => pending.id === navigation)
@@ -810,7 +815,6 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
           : entry.ended)
       ) {
         cancelRestoration(navigable)
-        if (!navigable.removed) reclaimPendingSandboxes(state, navigable)
         return
       }
       replied = true
