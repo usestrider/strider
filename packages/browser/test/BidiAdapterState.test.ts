@@ -652,7 +652,7 @@ describe("BidiAdapter state", () => {
         world.facts.flatMap((fact) => fact._tag === "PageAdded" ? [fact.url] : []).filter((url) =>
           url !== "about:blank"
         )
-      return { ...world, event, tree, realms, pages, refuse, installed }
+      return { ...world, event, tree, realms, pages, refuse, installed, requests }
     })
 
     const windowRealm = (realm: string, context = "P1") => ({ type: "window", context, realm, origin: "null" })
@@ -810,6 +810,166 @@ describe("BidiAdapter state", () => {
         // The worker has folded the destruction by the time buffer.run installs the reply.
         yield* realms({ T1: [main] }, 3)
         assert.isFalse(state.realms.has(main.realm))
+      }))
+
+    it.effect("does not revive a realm destroyed before a stale rebuild realm reply", () =>
+      Effect.gen(function*() {
+        const { event, realms, state } = yield* preloads()
+        Tree.reconcile(state, { contexts: [info("C1"), info("T1")] })
+        yield* state.buffer.flush
+        const main = windowRealm("rebuilt-main", "T1")
+        yield* event("script.realmCreated", main, 2)
+        yield* event("script.realmDestroyed", { realm: main.realm }, 3)
+        // A stale script.getRealms reply received after the destruction still lists the realm.
+        yield* realms({ T1: [main] }, 5)
+        assert.isFalse(state.realms.has(main.realm))
+      }))
+
+    it.effect("does not adopt a parked context early when a superseded preload snapshot succeeds", () =>
+      Effect.gen(function*() {
+        const reply = yield* Deferred.make<{ context: string }>()
+        const { event, page, realms, state, tree } = yield* preloads(Deferred.await(reply))
+        yield* event("browsingContext.contextCreated", info("P1", "about:blank"), 1)
+        yield* tree(["C1"], 2)
+        yield* event("browsingContext.contextCreated", info("P2"), 3)
+        yield* tree(["C1", "P1"], 4)
+        const listing = yield* Preloads.listed(state, "P1").pipe(Effect.forkChild)
+        yield* Effect.yieldNow
+        Windows.of(state).pages.set("C1", undefined)
+        const closing = yield* Contexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+        yield* Effect.yieldNow
+        Tree.reconcile(state, { contexts: [info("C1", "about:blank"), info("P1", "about:blank")] })
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+        const resolvedOnPark = listing.pollUnsafe() !== undefined
+        // The stale snapshot reply must not adopt P1 while it is still parked.
+        yield* tree([info("P1", "about:blank")], 5)
+        yield* realms({}, 6)
+        assert.isTrue(resolvedOnPark, "parking a superseded snapshot must resolve its adopted waiter")
+        assert.isFalse(state.navigables.has("P1"))
+        yield* Fiber.join(listing)
+        yield* Deferred.succeed(reply, { context: "spare" })
+        yield* Fiber.join(closing)
+        yield* state.buffer.flush
+        yield* realms({}, 7)
+        assert.isTrue(state.navigables.has("P1"))
+      }))
+
+    it.effect("does not clobber a parked context or its events when a superseded preload snapshot fails", () =>
+      Effect.gen(function*() {
+        const reply = yield* Deferred.make<{ context: string }>()
+        const { event, facts, page, realms, refuse, state, tree } = yield* preloads(Deferred.await(reply))
+        yield* event("browsingContext.contextCreated", info("P1", "about:blank"), 1)
+        yield* tree(["C1"], 2)
+        yield* event("browsingContext.contextCreated", info("P2"), 3)
+        yield* tree(["C1", "P1"], 4)
+        Windows.of(state).pages.set("C1", undefined)
+        const closing = yield* Contexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+        yield* Effect.yieldNow
+        Tree.reconcile(state, { contexts: [info("C1", "about:blank"), info("P1", "about:blank")] })
+        yield* state.buffer.flush
+        yield* event("script.realmCreated", windowRealm("parked-main", "P1"), 5)
+        yield* event("log.entryAdded", {
+          type: "console",
+          method: "log",
+          level: "info",
+          text: "before-fail",
+          args: [],
+          timestamp: 0,
+          source: { context: "P1", realm: "parked-main" }
+        }, 6)
+        // The stale snapshot rejects while P1 is parked.
+        yield* refuse("browsingContext.getTree")
+        yield* event("log.entryAdded", {
+          type: "console",
+          method: "log",
+          level: "info",
+          text: "after-fail",
+          args: [],
+          timestamp: 1,
+          source: { context: "P1", realm: "parked-main" }
+        }, 7)
+        yield* Deferred.succeed(reply, { context: "spare" })
+        yield* Fiber.join(closing)
+        yield* state.buffer.flush
+        yield* realms({}, 8)
+        assert.isTrue(state.navigables.has("P1"))
+        assert.isTrue(state.realms.has("parked-main"))
+        assert.deepStrictEqual(
+          facts.flatMap((fact) => fact._tag === "ConsoleMessage" ? [fact.message.text] : []),
+          ["before-fail", "after-fail"]
+        )
+      }))
+
+    it.effect("delivers post-tree events for a preload realm destroyed before getRealms replies", () =>
+      Effect.gen(function*() {
+        const { event, facts, realms, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        const initial = windowRealm("initial", "P1")
+        yield* event("script.realmCreated", initial, 2)
+        yield* tree(["C1"], 3)
+        yield* event("browsingContext.contextCreated", info("P2"), 4)
+        yield* tree(["C1", "P1"], 5)
+        yield* tree(["P1"], 6)
+        yield* event("log.entryAdded", {
+          type: "console",
+          method: "log",
+          level: "info",
+          text: "post-tree-before-destroy",
+          args: [],
+          timestamp: 0,
+          source: { context: "P1", realm: "initial" }
+        }, 7)
+        yield* event("script.realmDestroyed", { realm: "initial" }, 8)
+        yield* realms({ P1: [initial] }, 9)
+        assert.deepStrictEqual(
+          facts.flatMap((fact) => fact._tag === "ConsoleMessage" ? [fact.message.text] : []),
+          ["post-tree-before-destroy"]
+        )
+        assert.isFalse(state.realms.has("initial"))
+      }))
+
+    it.effect("does not hold or settle a late contextCreated for an adapter blank tab", () =>
+      Effect.gen(function*() {
+        const { event, requests, state } = yield* preloads()
+        Windows.of(state).blanks.add("B1")
+        let settles = 0
+        assert.isFalse(
+          Preloads.claim(state, "browsingContext.contextCreated", info("B1", "about:blank"), 1, () => {
+            settles++
+          })
+        )
+        assert.strictEqual(settles, 0)
+        assert.isFalse(Preloads.holding(state))
+        yield* event("browsingContext.contextCreated", info("B1", "about:blank"), 2)
+        yield* Effect.yieldNow
+        assert.isFalse(Preloads.holding(state))
+        assert.isFalse(state.navigables.has("B1"))
+        assert.strictEqual(requests.filter((request) => request.method === "browsingContext.getTree").length, 0)
+      }))
+
+    it.effect("reports a reconcile-refreshed parked tab at a non-blank URL as adopted on release", () =>
+      Effect.gen(function*() {
+        const reply = yield* Deferred.make<{ context: string }>()
+        const { event, facts, page, realms, state } = yield* preloads(Deferred.await(reply))
+        state.adopting = false
+        Windows.of(state).pages.set("C1", undefined)
+        const closing = yield* Contexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+        yield* Effect.yieldNow
+        yield* event("browsingContext.contextCreated", info("T1", "about:blank"), 1)
+        Tree.reconcile(state, { contexts: [info("C1", "about:blank"), info("T1", "https://example.com/loaded")] })
+        yield* state.buffer.flush
+        yield* Deferred.succeed(reply, { context: "spare" })
+        yield* Fiber.join(closing)
+        yield* state.buffer.flush
+        yield* realms({}, 2)
+        const id = state.navigables.get("T1")!.id
+        assert.deepStrictEqual(
+          facts.flatMap((fact) =>
+            fact._tag === "DocumentCommitted" && fact.navigable === id ? [fact.createdBy._tag] : []
+          ),
+          ["Adopted"]
+        )
       }))
 
     it.effect("keeps a privileged replacement announced before the rooted tree reply", () =>
