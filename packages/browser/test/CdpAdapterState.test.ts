@@ -14231,12 +14231,20 @@ it.effect("keeps Runtime.exceptionThrown stack only for error objects when CDP s
       columnNumber: 4,
       stackTrace: { callFrames: [frame] }
     })
+    // Missing exception object keeps a frame-like message line intact instead of truncating at "\n    at "
+    emit({
+      exceptionId: 8,
+      text: "Uncaught Error: first\n    at fake\nlast",
+      lineNumber: 0,
+      columnNumber: 4,
+      stackTrace: { callFrames: [frame] }
+    })
 
     yield* state.buffer.flush
     const exceptions = facts
       .filter((fact) => fact._tag === "UncaughtException")
       .map((fact) => fact.exception)
-    assert.strictEqual(exceptions.length, 7)
+    assert.strictEqual(exceptions.length, 8)
     assert.deepStrictEqual(exceptions[0]!.stack, Option.some(errorStack))
     assert.deepStrictEqual(exceptions[1]!.stack, Option.some(domExceptionStack))
     assert.deepStrictEqual(exceptions[2]!.stack, Option.none())
@@ -14254,4 +14262,723 @@ it.effect("keeps Runtime.exceptionThrown stack only for error objects when CDP s
       exceptions[6]!.stack,
       Option.some("Error: first\nsecond\n    at fail (https://example.test/app.js:1:5)")
     )
+    assert.strictEqual(exceptions[7]!.name, "Error")
+    assert.strictEqual(exceptions[7]!.message, "first\n    at fake\nlast")
+    assert.deepStrictEqual(
+      exceptions[7]!.stack,
+      Option.some("Error: first\n    at fake\nlast\n    at fail (https://example.test/app.js:1:5)")
+    )
+  }).pipe(Effect.scoped))
+
+it.effect("separates Error message and stack boundaries across ownStack and repeated-tail shapes", () =>
+  Effect.gen(function*() {
+    const { facts, page, state, target } = yield* withPage()
+    Object.assign(target, { page })
+    const handlers = Evaluation.register(Kit.handlers<State.Event>())
+    const shorten = (value: string): string => value.length > 100 ? `${value.slice(0, 50)}…${value.slice(-49)}` : value
+    const emit = (
+      exceptionId: number,
+      description: string,
+      properties: ReadonlyArray<CdpRuntime.PropertyPreview> = [],
+      overflow = false,
+      callFrames?: ReadonlyArray<CdpRuntime.CallFrame>
+    ) =>
+      handlers.apply("Runtime.exceptionThrown", {
+        timestamp: 0 as CdpRuntime.Timestamp,
+        exceptionDetails: {
+          exceptionId,
+          text: "Uncaught",
+          lineNumber: 0,
+          columnNumber: 0,
+          ...(callFrames !== undefined ? { stackTrace: { callFrames } } : {}),
+          exception: {
+            type: "object",
+            subtype: "error",
+            className: "Error",
+            description,
+            preview: { type: "object", subtype: "error", description, overflow, properties }
+          }
+        }
+      }, { state, target, received: 0 })
+    const callFrame = (
+      functionName: string,
+      url: string,
+      line: number,
+      column: number
+    ): CdpRuntime.CallFrame => ({
+      functionName,
+      scriptId: "1" as CdpRuntime.ScriptId,
+      url,
+      lineNumber: line - 1,
+      columnNumber: column - 1
+    })
+
+    const location = `https://example.test/${"scripts/".repeat(10)}app.js:1:2`
+    const loadMessage = `failed to load ${location}`
+    const loadDescription = `Error: ${loadMessage}\n    at ${location}`
+    const longFrameMessage = `${"a".repeat(60)}\n    at fake\n${"b".repeat(60)}`
+    const dupFrame = `\n    at ${location}`
+    const dupDescription = `Error: ${loadMessage}${dupFrame}${dupFrame}\n    at outer (a.js:1:1)`
+    const shortTailStack = `Error: ${"x".repeat(80)}\n    at real (a.js:1:1)`
+    const repeatedIdenticalFrames = `\n    at rec (https://example.test/app.js:1:1)`
+    const longWrappedFrame = `${"a".repeat(60)}\n    at foo (https://example.test/scripts/scripts/app.js:1:1)`
+    const wrappedLocation = `wrapped:\n    at ${location}`
+    const longWrappedLocation = `${"a".repeat(60)}\n    at ${location}`
+    const shortWrappedLocation = "wrapped:\n    at a.js:1:2"
+    const firstLine99 = "a".repeat(50) + location.slice(-49)
+    const message99 = `${firstLine99}\n    at ${location}`
+    const firstLine100 = `${"a".repeat(50)}X${location.slice(-49)}`
+    const message100 = `${firstLine100}\n    at ${location}`
+    const literal100Ellipsis = `${"a".repeat(50)}…${"b".repeat(49)}`
+    const firstLine101 = `${"a".repeat(50)}XX${location.slice(-49)}`
+    const message101 = `${firstLine101}\n    at ${location}`
+    const stackUrlPrefix = `https://example.test/${"p".repeat(16)}`
+    const stackUrlSuffix = `${"b".repeat(45)}:1:2`
+    const nonEllipsisFrame = `${stackUrlPrefix}X${stackUrlSuffix}`
+    const ellipsisFrame = `${stackUrlPrefix}…${stackUrlSuffix}`
+    const longPrefixStack = `Error\n    at ${stackUrlPrefix}123456\n    at ${nonEllipsisFrame}`
+    const literal100Stack = `Error\n    at ${ellipsisFrame}`
+    const prefixTopUrl = `https://example.test/${"scripts/".repeat(10)}app.js`
+    const prefixTopFrame = `    at f (${prefixTopUrl}:1:2)`
+    const prefixOwnStack = `Error\n${prefixTopFrame}\n    at outer (https://example.test/app.js:2:1)`
+    const prefixDupFirstLine = `${"a".repeat(52)}${prefixTopFrame.slice(-49)}`
+    const prefixDupMessage = `${prefixDupFirstLine}\n${prefixTopFrame}`
+    const prefixTrailPad = "z".repeat(49)
+    const prefixTrailFirstLine = `${"a".repeat(52)}${prefixTrailPad}`
+    const prefixTrailMessage = `${prefixTrailFirstLine}\n${prefixTopFrame}\n${prefixTrailPad}`
+    const suffixTopFrame = "    at f (x:1:1)"
+    const inherited100 = "x".repeat(100)
+    const inheritedRepeated = `${"x".repeat(60)}\n    at fake`
+    const repeatedTopFrame = "    at f (test.js:1:12)"
+    const suffixMsg = `${"z".repeat(60)}${"\n    at a".repeat(6)}`
+    const suffixMsgTopUrl = "https://example.test/abc"
+    const suffixMsgTopFrame = `    at f (${suffixMsgTopUrl}:1:1)`
+    const suffixNonShortTail = "\n    at extra: foo\n    at f (https://ab.test:1:1)"
+
+    // 1. Shortened own message ending in stack location, shortened ownStack with `at >= 0`
+    emit(1, loadDescription, [
+      { name: "message", type: "string", value: shorten(loadMessage) },
+      { name: "stack", type: "string", value: shorten(`Error\n    at ${location}`) }
+    ])
+    // 2. Same description, shortened ownStack with `at < 0` in prefix
+    emit(2, loadDescription, [
+      { name: "message", type: "string", value: shorten(loadMessage) },
+      { name: "stack", type: "string", value: shorten(`Error: ${"x".repeat(60)}\n    at ${location}`) }
+    ])
+    // 3. Same description, ownStack omitted (overflowed preview)
+    emit(3, loadDescription, [
+      { name: "message", type: "string", value: shorten(loadMessage) }
+    ], true)
+    // 4. Long message with `\n    at fake\n`, rewritten stack without frames
+    emit(4, `Error: ${longFrameMessage}`, [
+      { name: "message", type: "string", value: shorten(longFrameMessage) },
+      { name: "stack", type: "string", value: "Custom: trace" }
+    ])
+    // 5. Long message with `\n    at fake\n`, exact rewritten stack with frame
+    emit(5, `Error: ${longFrameMessage}\n    at real (a.js:1:1)`, [
+      { name: "message", type: "string", value: shorten(longFrameMessage) },
+      { name: "stack", type: "string", value: "Error\n    at real (a.js:1:1)" }
+    ])
+    // 6. Long message with `\n    at fake\n`, non-string primitive ownStack
+    emit(6, `Error: ${longFrameMessage}`, [
+      { name: "message", type: "string", value: shorten(longFrameMessage) },
+      { name: "stack", type: "number", value: "123" }
+    ])
+    // 7. Long message with `\n    at fake\n`, shortened ownStack with no frames
+    emit(7, `Error: ${longFrameMessage}`, [
+      { name: "message", type: "string", value: shorten(longFrameMessage) },
+      { name: "stack", type: "string", value: shorten(`Custom: ${"z".repeat(120)}`) }
+    ])
+    // 8. Rewritten stack with duplicated identical top frames matching message suffix
+    emit(8, dupDescription, [
+      { name: "message", type: "string", value: shorten(loadMessage) },
+      { name: "stack", type: "string", value: shorten(`Error${dupFrame}${dupFrame}\n    at outer (a.js:1:1)`) }
+    ])
+    // 9. Inherited multiline message, shortened ownStack (`Prefix` + repeated-tail)
+    emit(
+      9,
+      "E: first\n    at fake\nlast\n    at fake\nlast\n    at real (https://example.test/app.js:1:1)\n    at outer (https://example.test/app.js:2:1)",
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(
+            "E: first\n    at fake\nlast\n    at real (https://example.test/app.js:1:1)\n    at outer (https://example.test/app.js:2:1)"
+          )
+        }
+      ]
+    )
+    // 10. Long inherited multiline message, shortened ownStack with `at < 0`
+    const longInherited = `${"a".repeat(60)}\n    at fake\nlast`
+    emit(10, `E: ${longInherited}\n    at fake\nlast\n    at real (https://example.test/app.js:1:1)`, [
+      {
+        name: "stack",
+        type: "string",
+        value: shorten(`E: ${longInherited}\n    at real (https://example.test/app.js:1:1)`)
+      }
+    ])
+    // 11. Inherited multiline message, exact rewritten stack
+    emit(11, "E: first\n    at fake\nlast\n    at real (a.js:1:1)", [
+      { name: "stack", type: "string", value: "E\n    at real (a.js:1:1)" }
+    ])
+    // 12. Inherited multiline message, rewritten stack without frames
+    emit(12, "E: first\n    at fake\nlast", [
+      { name: "stack", type: "string", value: "Custom: trace" }
+    ])
+    // 13. DOMException / overflowed preview (no own message or stack) with repeated tail
+    emit(13, "AbortError: first\n    at fake\nlast\n    at fake\nlast\n    at real (a.js:1:1)", [], true)
+    // 14. Recursive stack with 3 identical top frames and inherited message (frames must not be absorbed)
+    emit(
+      14,
+      `E: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at outer (a.js:2:1)`,
+      [],
+      true
+    )
+    // 15. Shortened ownStack whose short frame tail lies inside stackSuffix (`!description.endsWith(stackSuffix)`)
+    emit(15, "E: first\n    at fake\nlast\n    at real (a.js:1:1)", [
+      { name: "stack", type: "string", value: shorten(shortTailStack) }
+    ])
+    // 16. 2 identical recursive top frames (`rec(1)`) with shortened ownStack (`header = "Error"`)
+    emit(
+      16,
+      `E: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at outer (https://example.test/app.js:2:1)`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(
+            `Error${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at outer (https://example.test/app.js:2:1)`
+          )
+        }
+      ]
+    )
+    // 17. 2 identical recursive top frames (`rec(1)`) with callFrames and matching ownStack header
+    emit(
+      17,
+      `E: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at outer (https://example.test/app.js:2:1)`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(
+            `E: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at outer (https://example.test/app.js:2:1)`
+          )
+        }
+      ],
+      false,
+      [
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("outer", "https://example.test/app.js", 2, 1)
+      ]
+    )
+    // 18. 2 identical recursive top frames (`rec(1)`) with overflowed preview and no callFrames
+    emit(
+      18,
+      `E: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at outer (https://example.test/app.js:2:1)`,
+      [],
+      true
+    )
+    // 19. Mutual recursion (`a -> b -> a -> b`) with callFrames
+    emit(
+      19,
+      "E: boom\n    at a (https://example.test/app.js:1:1)\n    at b (https://example.test/app.js:2:1)\n    at a (https://example.test/app.js:1:1)\n    at b (https://example.test/app.js:2:1)\n    at top (https://example.test/app.js:3:1)",
+      [],
+      true,
+      [
+        callFrame("a", "https://example.test/app.js", 1, 1),
+        callFrame("b", "https://example.test/app.js", 2, 1),
+        callFrame("a", "https://example.test/app.js", 1, 1),
+        callFrame("b", "https://example.test/app.js", 2, 1),
+        callFrame("top", "https://example.test/app.js", 3, 1)
+      ]
+    )
+    // 20. Native-interleaved recursion (`Array.forEach (<anonymous>)`) with callFrames
+    emit(
+      20,
+      "E: boom\n    at rec (https://example.test/app.js:1:1)\n    at Array.forEach (<anonymous>)\n    at rec (https://example.test/app.js:1:1)\n    at Array.forEach (<anonymous>)\n    at top (https://example.test/app.js:3:1)",
+      [],
+      true,
+      [
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("top", "https://example.test/app.js", 3, 1)
+      ]
+    )
+    // 21. `Error.stackTraceLimit`-truncated recursion (`callFrames` longer than `description`'s frames)
+    emit(
+      21,
+      `E: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}`,
+      [],
+      true,
+      [
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("top", "https://example.test/app.js", 3, 1)
+      ]
+    )
+    // 22-25. Non-string own `stack` previews: object, null, function, and accessor
+    emit(22, "E: first\n    at fake\nlast", [
+      { name: "stack", type: "object", value: "Object" }
+    ])
+    emit(23, "E: first\n    at fake\nlast", [
+      { name: "stack", type: "object", subtype: "null", value: "null" }
+    ])
+    emit(24, "E: first\n    at fake\nlast", [
+      { name: "stack", type: "function", value: "" }
+    ])
+    emit(25, "E: first\n    at fake\nlast", [
+      { name: "stack", type: "accessor" }
+    ])
+    // 26. Long own message ending in stack location + 2 identical frames, shortened ownStack (`at < 0`, mismatched headerPrefix)
+    emit(26, dupDescription, [
+      { name: "message", type: "string", value: shorten(loadMessage) },
+      {
+        name: "stack",
+        type: "string",
+        value: shorten(`Error: ${"x".repeat(60)}${dupFrame}${dupFrame}\n    at outer (a.js:1:1)`)
+      }
+    ])
+    // 27. Long own message ending in stack location + 2 identical frames, overflowed ownStack (no callFrames)
+    emit(27, dupDescription, [
+      { name: "message", type: "string", value: shorten(loadMessage) }
+    ], true)
+    // 28. Overflowed DOMException/own message ending in `"\n    at fake"` (no `\nlast`), with callFrames
+    emit(
+      28,
+      "AbortError: first\n    at fake\n    at fake\n    at real (a.js:1:1)",
+      [],
+      true,
+      [callFrame("real", "a.js", 1, 1)]
+    )
+    // 29. Overflowed message with wrapped frame `"wrapped:\n    at foo (a.js:1:1)"` with callFrames
+    emit(
+      29,
+      "Error: wrapped:\n    at foo (a.js:1:1)\n    at foo (a.js:1:1)\n    at real (a.js:2:1)",
+      [],
+      true,
+      [callFrame("real", "a.js", 2, 1)]
+    )
+    // 30. Long wrapped frame in own message (shortened message, overflowed stack, no callFrames)
+    emit(
+      30,
+      `Error: ${longWrappedFrame}\n    at foo (https://example.test/scripts/scripts/app.js:1:1)\n    at real (a.js:2:1)`,
+      [{ name: "message", type: "string", value: shorten(longWrappedFrame) }],
+      true
+    )
+    // 31. Inherited message `"first\n    at fake\n    at fake"` with standard V8 ownStack (`"Error\n    at ..."`)
+    emit(
+      31,
+      "E: first\n    at fake\n    at fake\n    at real (https://example.test/app.js:1:1)\n    at outer (https://example.test/app.js:2:1)",
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(
+            "Error\n    at real (https://example.test/app.js:1:1)\n    at outer (https://example.test/app.js:2:1)"
+          )
+        }
+      ]
+    )
+    // 32. Long wrapped frame in own message with callFrames
+    emit(
+      32,
+      `Error: ${longWrappedFrame}\n    at foo (https://example.test/scripts/scripts/app.js:1:1)\n    at real (a.js:2:1)`,
+      [{ name: "message", type: "string", value: shorten(longWrappedFrame) }],
+      true,
+      [callFrame("real", "a.js", 2, 1)]
+    )
+    // 33. Overflowed DOMException/own message ending in `"\n    at fake"` (no `\nlast`), without callFrames
+    emit(
+      33,
+      "AbortError: first\n    at fake\n    at fake\n    at real (a.js:1:1)",
+      [],
+      true
+    )
+    // 34. Wire-ambiguous: inherited message ending in formatted location, shortened ownStack (`Prefix` stops before second frame) and unmatched callFrames -> splits at first frame
+    emit(
+      34,
+      `E: ${wrappedLocation}\n    at ${location}\n    at copied (https://example.test/app.js:1:20)`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`Error: ${wrappedLocation}\n    at copied (https://example.test/app.js:1:20)`)
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 1, 5)]
+    )
+    // 35. Wire-ambiguous: long-first-line inherited message ending in formatted location, shortened ownStack (`Unknown`, headerPrefix) and unmatched callFrames -> splits at first frame
+    emit(
+      35,
+      `E: ${longWrappedLocation}\n    at ${location}\n    at copied (https://example.test/app.js:1:20)`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`Error: ${longWrappedLocation}\n    at copied (https://example.test/app.js:1:20)`)
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 1, 5)]
+    )
+    // 36. Wire-ambiguous: inherited message ending in formatted location, empty-name shortened ownStack (`Prefix` stops before second frame) and unmatched callFrames -> splits at first frame
+    emit(
+      36,
+      `E: ${wrappedLocation}\n    at ${location}\n    at copied (https://example.test/app.js:1:20)`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`${wrappedLocation}\n    at copied (https://example.test/app.js:1:20)`)
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 1, 5)]
+    )
+    // 37. Recursive `rec(1)` with matching ownStack header (`"Error: boom"`) and description frames matching a trailing suffix of callFrames
+    emit(
+      37,
+      `E: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at top (https://example.test/app.js:3:1)`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(
+            `Error: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at top (https://example.test/app.js:3:1)`
+          )
+        }
+      ],
+      false,
+      [
+        callFrame("leaf", "https://example.test/app.js", 4, 1),
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("rec", "https://example.test/app.js", 1, 1),
+        callFrame("top", "https://example.test/app.js", 3, 1)
+      ]
+    )
+    // 38. Recursive `rec(1)` captured in a helper that returns before throw (shortened ownStack header `"Error: boom"`, unmatched callFrames)
+    emit(
+      38,
+      `E: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at top (https://example.test/app.js:3:1)`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(
+            `Error: boom${repeatedIdenticalFrames}${repeatedIdenticalFrames}\n    at top (https://example.test/app.js:3:1)`
+          )
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 9, 1)]
+    )
+    // 39. Inherited `wrappedLocation` with matched callFrames (`realFramesStart` preserves full message)
+    emit(
+      39,
+      `E: ${wrappedLocation}\n    at ${location}\n    at copied (https://example.test/app.js:1:20)`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`Error: ${wrappedLocation}\n    at copied (https://example.test/app.js:1:20)`)
+        }
+      ],
+      false,
+      [callFrame("copied", "https://example.test/app.js", 1, 20)]
+    )
+    // 40. Inherited location message with unshortened (`<= 100`-char) copied stack (`Exact` preserves full message)
+    emit(
+      40,
+      `E: ${shortWrappedLocation}\n    at a.js:1:2\n    at copied (a.js:2:1)`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: `Error: ${shortWrappedLocation}\n    at copied (a.js:2:1)`
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 1, 5)]
+    )
+    // 41. Inherited location message with shortened copied stack whose first 50 preview chars cross into the second frame line (`Prefix` preserves full message)
+    emit(
+      41,
+      `E: ${shortWrappedLocation}\n    at a.js:1:2\n    at copied (${location})`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`Error: ${shortWrappedLocation}\n    at copied (${location})`)
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 1, 5)]
+    )
+    // 42. Shortened own message with 99-char first line ending in `location.slice(-49)` (cannot produce shortened preview; preserves full message)
+    emit(
+      42,
+      `Error: ${message99}\n    at ${location}\n    at copied (https://example.test/app.js:1:20)`,
+      [
+        { name: "message", type: "string", value: shorten(message99) },
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`Error: ${message99}\n    at copied (https://example.test/app.js:1:20)`)
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 1, 5)]
+    )
+    // 43. Shortened own message with 100-char non-ellipsis first line ending in `location.slice(-49)` (cannot produce shortened preview; preserves full message)
+    emit(
+      43,
+      `Error: ${message100}\n    at ${location}\n    at copied (https://example.test/app.js:1:20)`,
+      [
+        { name: "message", type: "string", value: shorten(message100) },
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`Error: ${message100}\n    at copied (https://example.test/app.js:1:20)`)
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 1, 5)]
+    )
+    // 44. Literal 100-char own message with `"…"` at index 50 (with stack) preserves full 100-char message
+    emit(
+      44,
+      `Error: ${literal100Ellipsis}\n    at origin (https://example.test/app.js:1:5)`,
+      [
+        { name: "message", type: "string", value: literal100Ellipsis },
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`Error: ${literal100Ellipsis}\n    at origin (https://example.test/app.js:1:5)`)
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 1, 5)]
+    )
+    // 45. Literal 100-char own message with `"…"` at index 50 (`Exact` non-frame stack) preserves full 100-char message
+    emit(
+      45,
+      `Error: ${literal100Ellipsis}`,
+      [
+        { name: "message", type: "string", value: literal100Ellipsis },
+        { name: "stack", type: "string", value: "Custom: trace" }
+      ]
+    )
+    // 46. Shortened own message with 101-char first line ending in `location.slice(-49)` and unmatched copied stack (wire-ambiguous: cuts at first frame line)
+    emit(
+      46,
+      `Error: ${message101}\n    at ${location}\n    at copied (https://example.test/app.js:1:20)`,
+      [
+        { name: "message", type: "string", value: shorten(message101) },
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`Error: ${message101}\n    at copied (https://example.test/app.js:1:20)`)
+        }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 1, 5)]
+    )
+    // 47. `stackHint` `Prefix` exact 100-char boundary: rejects non-ellipsis frame at `maxIndex`
+    emit(
+      47,
+      `E: boom\n    at ${stackUrlPrefix}123456\n    at ${nonEllipsisFrame}`,
+      [{ name: "stack", type: "string", value: shorten(longPrefixStack) }],
+      false,
+      [callFrame("", `${stackUrlPrefix}X${"b".repeat(45)}`, 1, 2)]
+    )
+    // 48. `stackHint` `Prefix` exact 100-char boundary: accepts literal 100-char `ownStack` with `"…"` at index 50
+    emit(
+      48,
+      `E: first\n    at fake\nlast\n    at ${ellipsisFrame}`,
+      [{ name: "stack", type: "string", value: literal100Stack }]
+    )
+    // 49. `stackHint` `Prefix` exact 100-char boundary in `messageAt`: accepts literal 100-char `ownStack` with `"…"` at index 50
+    emit(
+      49,
+      `Error: first\n    at fake\nlast\n    at ${ellipsisFrame}`,
+      [
+        { name: "message", type: "string", value: "first\n    at fake\nlast" },
+        { name: "stack", type: "string", value: literal100Stack }
+      ]
+    )
+    // 50. `Prefix` stack hint with matching `callFrames` and duplicated real top frame in shortened `e.message` -> preserves full message
+    emit(
+      50,
+      `Error: ${prefixDupMessage}\n${prefixTopFrame}\n    at outer (https://example.test/app.js:2:1)`,
+      [
+        { name: "message", type: "string", value: shorten(prefixDupMessage) },
+        { name: "stack", type: "string", value: shorten(prefixOwnStack) }
+      ],
+      false,
+      [
+        callFrame("f", prefixTopUrl, 1, 2),
+        callFrame("outer", "https://example.test/app.js", 2, 1)
+      ]
+    )
+    // 51. `Prefix` stack hint with matching `callFrames` and non-frame trailing line after `Prefix`-matching line -> preserves full message
+    emit(
+      51,
+      `Error: ${prefixTrailMessage}\n${prefixTopFrame}\n    at outer (https://example.test/app.js:2:1)`,
+      [
+        { name: "message", type: "string", value: shorten(prefixTrailMessage) },
+        { name: "stack", type: "string", value: shorten(prefixOwnStack) }
+      ],
+      false,
+      [
+        callFrame("f", prefixTopUrl, 1, 2),
+        callFrame("outer", "https://example.test/app.js", 2, 1)
+      ]
+    )
+    // 52. `Prefix` stack hint with unmatched `callFrames` for the duplicated top-frame payload -> fallback loop still cuts at `firstFrame`
+    emit(
+      52,
+      `Error: ${prefixDupMessage}\n${prefixTopFrame}\n    at outer (https://example.test/app.js:2:1)`,
+      [
+        { name: "message", type: "string", value: shorten(prefixDupMessage) },
+        { name: "stack", type: "string", value: shorten(prefixOwnStack) }
+      ],
+      false,
+      [callFrame("origin", "https://example.test/app.js", 9, 1)]
+    )
+    // 53. `Unknown` stack hint with `"\n    at extra"` visible in `stackSuffix` and `callFrames` matching only `topFrame` -> preserves inherited 100-char message
+    emit(
+      53,
+      `E: ${inherited100}\n    at extra\n${suffixTopFrame}`,
+      [{ name: "stack", type: "string", value: shorten(`${inherited100}\n    at extra\n${suffixTopFrame}`) }],
+      false,
+      [callFrame("f", "x", 1, 1)]
+    )
+    // 54. `Unknown` stack hint with duplicated `"\n    at e1\n    at e1"` visible in `stackSuffix` -> half-split honors `maxIndex`
+    emit(
+      54,
+      `E: ${inherited100}\n    at e1\n    at e1\n${suffixTopFrame}`,
+      [{ name: "stack", type: "string", value: shorten(`${inherited100}\n    at e1\n    at e1\n${suffixTopFrame}`) }],
+      false,
+      [callFrame("f", "x", 1, 1)]
+    )
+    // 55. `Unknown` stack hint with repeated-tail inherited message and `"\n    at fake\n    at extra"` visible in `stackSuffix` -> rejects `realStart` past `maxIndex` and splits at the second `"\n    at fake"`
+    emit(
+      55,
+      `E: ${inheritedRepeated}\n    at fake\n    at extra\n${repeatedTopFrame}`,
+      [
+        {
+          name: "stack",
+          type: "string",
+          value: shorten(`Error: ${inheritedRepeated}\n    at extra\n${repeatedTopFrame}`)
+        }
+      ],
+      false,
+      [callFrame("f", "test.js", 1, 12)]
+    )
+    // 56. `messageAt` with shortened own message and `Unknown` `maxIndex` before `realStart` -> preserves exact 114-char message
+    emit(
+      56,
+      `Error: ${suffixMsg}\n    at a\n${suffixMsgTopFrame}`,
+      [
+        { name: "message", type: "string", value: shorten(suffixMsg) },
+        { name: "stack", type: "string", value: shorten(`${"z".repeat(60)}\n    at a\n${suffixMsgTopFrame}`) }
+      ],
+      false,
+      [callFrame("f", suffixMsgTopUrl, 1, 1)]
+    )
+    // 57. `messageAt` with non-shortened own message (`suffix === undefined`) rejects a boundary past `Unknown` `maxIndex`
+    emit(
+      57,
+      `A: B${suffixNonShortTail}`,
+      [
+        { name: "message", type: "string", value: "foo" },
+        { name: "stack", type: "string", value: shorten(`${"x".repeat(60)}${suffixNonShortTail}`) }
+      ]
+    )
+    // 58. `messageAt` with non-shortened own message (`suffix === undefined`) accepts the boundary at `Unknown` `maxIndex`
+    emit(
+      58,
+      `A: B: foo${suffixNonShortTail}`,
+      [
+        { name: "message", type: "string", value: "foo" },
+        { name: "stack", type: "string", value: shorten(`${"x".repeat(60)}${suffixNonShortTail}`) }
+      ]
+    )
+    // 59. `stackHint` with `at >= 0` in `stackPrefix` and `!description.endsWith(stackSuffix)` does not treat frames as absent
+    emit(
+      59,
+      "E: boom\n    at real (a.js:1:1)",
+      [{ name: "stack", type: "string", value: shorten(`Error\n    at foo (${"a".repeat(100)}.js:1:1)`) }]
+    )
+
+    yield* state.buffer.flush
+    const exceptions = facts
+      .filter((fact) => fact._tag === "UncaughtException")
+      .map((fact) => [fact.exception.name, fact.exception.message, Option.isSome(fact.exception.stack)] as const)
+
+    assert.deepStrictEqual(exceptions, [
+      ["Error", loadMessage, true],
+      ["Error", loadMessage, true],
+      ["Error", loadMessage, true],
+      ["Error", longFrameMessage, false],
+      ["Error", longFrameMessage, true],
+      ["Error", longFrameMessage, false],
+      ["Error", longFrameMessage, false],
+      ["Error", loadMessage, true],
+      ["E", "first\n    at fake\nlast", true],
+      ["E", longInherited, true],
+      ["E", "first\n    at fake\nlast", true],
+      ["E", "first\n    at fake\nlast", false],
+      ["AbortError", "first\n    at fake\nlast", true],
+      ["E", "boom", true],
+      ["E", "first\n    at fake\nlast", true],
+      ["E", "boom", true],
+      ["E", "boom", true],
+      ["E", "boom", true],
+      ["E", "boom", true],
+      ["E", "boom", true],
+      ["E", "boom", true],
+      ["E", "first\n    at fake\nlast", false],
+      ["E", "first\n    at fake\nlast", false],
+      ["E", "first\n    at fake\nlast", false],
+      ["E", "first\n    at fake\nlast", false],
+      ["Error", loadMessage, true],
+      ["Error", loadMessage, true],
+      ["AbortError", "first\n    at fake", true],
+      ["Error", "wrapped:\n    at foo (a.js:1:1)", true],
+      ["Error", longWrappedFrame, true],
+      ["E", "first\n    at fake\n    at fake", true],
+      ["Error", longWrappedFrame, true],
+      ["AbortError", "first\n    at fake", true],
+      ["E", "wrapped:", true],
+      ["E", "a".repeat(60), true],
+      ["E", "wrapped:", true],
+      ["E", "boom", true],
+      ["E", "boom", true],
+      ["E", wrappedLocation, true],
+      ["E", shortWrappedLocation, true],
+      ["E", shortWrappedLocation, true],
+      ["Error", message99, true],
+      ["Error", message100, true],
+      ["Error", literal100Ellipsis, true],
+      ["Error", literal100Ellipsis, false],
+      ["Error", firstLine101, true],
+      ["E", "boom", true],
+      ["E", "first\n    at fake\nlast", true],
+      ["Error", "first\n    at fake\nlast", true],
+      ["Error", prefixDupMessage, true],
+      ["Error", prefixTrailMessage, true],
+      ["Error", prefixDupFirstLine, true],
+      ["E", inherited100, true],
+      ["E", inherited100, true],
+      ["E", inheritedRepeated, true],
+      ["Error", suffixMsg, true],
+      ["A: B", "foo", true],
+      ["A: B", "foo", true],
+      ["E", "boom", true]
+    ])
   }).pipe(Effect.scoped))

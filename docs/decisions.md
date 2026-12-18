@@ -479,12 +479,13 @@ request paused, which may be older than the store.
   and partition eligibility, and sent cookies Firefox wouldn't.
 
 **A challenge no route answers gets the server's response, in a context the library creates.** Headless, a
-browser's own answer to an authentication challenge is a prompt nobody sees: Firefox and stock WebKit wait on it, and
-Chromium fails a navigation with `net::ERR_INVALID_AUTH_CREDENTIALS` and leaves a `fetch` waiting. A timeout that
-stands for a prompt tells a test nothing it can act on, while the server's `401` page is what a visitor without
-credentials sees. So a context the library creates pauses the challenges its backend can, and one no route answers
-is canceled: by default on Firefox, and on Chromium only with `cancelChallenges`, since pausing its documents keeps
-request interception on (Chromium's request interception, below).
+browser's own answer to an authentication challenge is a prompt nobody sees: headless Firefox waits on the prompt,
+stock WebKit either waits on it or cancels the challenged navigation before the `401` commits, and Chromium fails a
+navigation with `net::ERR_INVALID_AUTH_CREDENTIALS` and leaves a `fetch` waiting. A timeout that stands for a prompt
+tells a test nothing it can act on, while the server's `401` page is what a visitor without credentials sees. So a
+context the library creates pauses the challenges its backend can, and one no route answers is canceled: by default on
+Firefox, and on Chromium only with `cancelChallenges`, since pausing its documents keeps request interception on
+(Chromium's request interception, below).
 
 - **Why only documents on Chromium.** Chromium asks about a challenge only for a request it paused as it started, so
   asking about a subresource's would pause every request, a round trip each: about 0.17 ms over a local pipe, and a
@@ -2919,3 +2920,14 @@ already on its way out and neither Chromium nor stock WebKit lets Strider act on
 navigation to end is the one consistent behavior all three browsers share. Rejected: failing early on Chromium and
 stock WebKit while Firefox acts on the old document, which would split behavior by engine and break callers expecting
 the next page; and leaving the three browsers divergent with opaque deadline timeouts.
+
+## Implicit roles beyond HTML-AAM's table
+
+The engine's implicit roles follow HTML-AAM, with two additions where its table gives no role: an `svg` is an `img`,
+as Chromium exposes it and Playwright reports it, and an input of type `file` is a `button`, while `date`, `time`,
+`datetime-local`, `month`, and `week` are a `textbox`, as Playwright reports them. A browser that doesn't support a
+type, as Firefox doesn't support `week` and `month`, treats the input as `text`, so it is a `textbox` there too.
+`password` and `color` stay roleless ([Password snapshot designation](#password-snapshot-designation)). Rejected:
+HTML-AAM's "no role" for these, which leaves controls a user sees with nothing `getByRole` finds; and each
+browser's own accessibility roles, which differ between Chromium, Firefox, and WebKit and would make the same
+query match differently on each.
