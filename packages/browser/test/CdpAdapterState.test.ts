@@ -4950,6 +4950,133 @@ describe("CDP closed-shadow drag watching", () => {
         }).pipe(Effect.scoped)
       ))
   }
+
+  it.effect("evicts pressedAt lazily in pressTarget when the captured session is gone without hit-testing the parent", () =>
+    Effect.gen(function*() {
+      const parentHitTests: Array<unknown> = []
+      const mainSession = {
+        ...session,
+        key: "main",
+        send: (command: Protocol.Command<string, { readonly returnByValue?: boolean }, unknown>) =>
+          Effect.sync(() => {
+            if (command.method === "Runtime.callFunctionOn") return { result: { type: "undefined" } }
+            if (command.method === "Runtime.evaluate") {
+              return command.params.returnByValue
+                ? { result: { type: "object", value: [0, 0] } }
+                : { result: { type: "object", subtype: "null" } }
+            }
+            if (command.method === "DOM.getNodeForLocation") {
+              parentHitTests.push(command.params)
+              return { backendNodeId: 1, frameId: "T1" }
+            }
+            return {}
+          })
+      } as unknown as ProtocolClient.Session
+      const childSession = { ...session, key: "child" } as ProtocolClient.Session
+      const { page, state, target: parent } = yield* withPage(mainSession)
+      Object.assign(parent, { page })
+      state.targets.set(mainSession, parent)
+      state.targetsById.set("T1", parent)
+      const mainFrame = state.frames.get("T1")!
+      const mainDoc = Tree.commit(
+        state,
+        mainFrame,
+        { loaderId: "main-doc", url: "https://example.test/", origin: "https://example.test" },
+        () => ({ _tag: "InitialBlank" }),
+        undefined,
+        "test"
+      )
+      mainDoc.realms.add(Tree.addRealm(state, {
+        uniqueId: "main-utility",
+        contextId: 10,
+        target: parent,
+        frame: mainFrame,
+        world: CdpInput.utilityWorld,
+        origin: "https://example.test"
+      }))
+      const childFrame = Tree.addFrame(state, "child", mainFrame, parent)
+      const child: State.TargetEntry = {
+        ...parent,
+        kind: "iframe",
+        targetId: "child",
+        session: childSession,
+        frame: childFrame,
+        page,
+        configured: true
+      }
+      childFrame.owner = child
+      // Simulate a stale pressedOn entry whose target was already removed from state.targets
+      state.pressedOn.set(page.id, { target: child, x: 100, y: 100 })
+      state.pressedAt.set(page.id, { x: 120, y: 130, id: 1, watched: false })
+      state.heldButtons.set(page.id, 1)
+      yield* state.buffer.flush
+
+      yield* CdpInput.dispatchInput(
+        state,
+        page.id,
+        [{ _tag: "Mouse", type: "move", x: 20, y: 20, button: "left", buttons: 1, clickCount: 0, modifiers }],
+        { frame: page.id, origin: { x: 0, y: 0 }, path: [] },
+        [page.id]
+      )
+      assert.isFalse(state.pressedOn.has(page.id))
+      assert.isFalse(state.pressedAt.has(page.id))
+      assert.deepStrictEqual(parentHitTests, [], "evicted press must not hit-test on the surviving parent session")
+    }).pipe(Effect.scoped))
+
+  it.effect("preserves pressedAt when an unrelated iframe crashes or detaches", () =>
+    Effect.gen(function*() {
+      const childASession = { ...session, key: "childA" } as ProtocolClient.Session
+      const childBSession = { ...session, key: "childB" } as ProtocolClient.Session
+      const { page, state, target: parent } = yield* withPage()
+      Object.assign(parent, { page })
+      state.targets.set(parent.session, parent)
+      state.targetsById.set("T1", parent)
+      const mainFrame = state.frames.get("T1")!
+
+      const frameA = Tree.addFrame(state, "childA", mainFrame, parent)
+      const childA: State.TargetEntry = {
+        ...parent,
+        kind: "iframe",
+        targetId: "childA",
+        session: childASession,
+        frame: frameA,
+        page,
+        configured: true
+      }
+      frameA.owner = childA
+      state.targets.set(childASession, childA)
+      state.targetsById.set("childA", childA)
+
+      const frameB = Tree.addFrame(state, "childB", mainFrame, parent)
+      const childB: State.TargetEntry = {
+        ...parent,
+        kind: "iframe",
+        targetId: "childB",
+        session: childBSession,
+        frame: frameB,
+        page,
+        configured: true
+      }
+      frameB.owner = childB
+      state.targets.set(childBSession, childB)
+      state.targetsById.set("childB", childB)
+
+      const press: State.PressedAt = { x: 40, y: 50, id: 1, watched: false }
+      state.pressedIn.set(page.id, [frameA])
+      state.pressedOn.set(page.id, { target: childA, x: 10, y: 10 })
+      state.pressedAt.set(page.id, press)
+
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      // Unrelated iframe crash preserves pressedOn and pressedAt
+      handlers.apply("Inspector.targetCrashed", {}, { state, target: childB, received: 1 })
+      assert.strictEqual(state.pressedOn.get(page.id)?.target, childA)
+      assert.strictEqual(state.pressedAt.get(page.id), press)
+
+      // Unrelated iframe detach preserves pressedOn and pressedAt
+      Tree.removeFrame(state, frameB, new Target.FrameDetached({}), "cdp:Page.frameDetached")
+      assert.strictEqual(state.pressedOn.get(page.id)?.target, childA)
+      assert.strictEqual(state.pressedAt.get(page.id), press)
+    }).pipe(Effect.scoped))
 })
 
 describe("CDP adopted out-of-process frames", () => {
