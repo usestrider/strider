@@ -2019,7 +2019,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const translated = yield* this.translate(
         answer.routed,
         response.point,
-        { inViewport: true, receivesPointer: false },
+        { visible: true, inViewport: true, receivesPointer: false },
         id
       ).pipe(Effect.mapError((failure) => this.sendFailure("Locator.dragTo", failure, record)))
       if (translated._tag === "Navigating") return translated
@@ -2723,7 +2723,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   translate(
     routed: Runtime.Routed,
     point: { readonly x: number; readonly y: number },
-    checks: { readonly inViewport: boolean; readonly receivesPointer: boolean },
+    checks: { readonly visible: boolean; readonly inViewport: boolean; readonly receivesPointer: boolean },
     id: Diagnostics.OperationId
   ): Effect.Effect<
     | {
@@ -2752,6 +2752,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               op: "frame",
               steps: hop.steps,
               scroll: checks.inViewport,
+              visible: checks.visible,
               cap: Runtime.roundCap((yield* Operation.record).left()),
               point: checks.receivesPointer ? at : null,
               identity: hop.identity,
@@ -2767,6 +2768,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           return { _tag: "NotReady", reason: { _tag: "NoMatch" } } as const
         }
         const frame = answer.value.value
+        if (checks.visible && frame.shown === "hidden") {
+          return { _tag: "NotReady", reason: { _tag: "NotVisible" } } as const
+        }
         // The iframe moved into view: the point inside it is right, but the next round reads it again
         if (frame.scrolled) return { _tag: "NotReady", reason: { _tag: "OutsideViewport" } } as const
         if (frame.covered !== null) return { _tag: "NotReady", reason: frame.covered } as const

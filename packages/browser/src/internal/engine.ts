@@ -573,6 +573,8 @@ export type Request =
     readonly cap?: number
     readonly steps: ReadonlyArray<Step>
     readonly scroll: boolean
+    /** Whether the caller requires the iframe to be visible; a hidden iframe isn't scrolled when so. */
+    readonly visible?: boolean
     readonly clip?: Clip
     readonly point: { readonly x: number; readonly y: number } | null
     /** The identity the iframe's lookup answered: the answer says whether the iframe found has it still. */
@@ -854,7 +856,9 @@ export const Response = Schema.Union([
     /** This document's scroll offset. */
     scroll: Point,
     /** Given an identity, whether the iframe found has it: the same iframe, holding the same frame. */
-    held: Schema.optionalKey(Schema.Boolean)
+    held: Schema.optionalKey(Schema.Boolean),
+    /** How the iframe shows the document it holds, in this document alone. */
+    shown: Schema.optionalKey(Schema.Literals(["visible", "rendered", "hidden"]))
   }),
   /**
    * A `frameFocus`'s answer: whether the steps still find the iframe with the identity given, and who has this
@@ -7350,8 +7354,9 @@ export function engine(render: (root: SnapNode) => string) {
     if (found.length > 1) return strict(found, shown)
     const iframe = found[0]
     if (iframe === undefined) return { _tag: "NoMatch" }
+    let ownShown = frameShown(iframe)
     let scrolled = false
-    if (request.scroll) {
+    if (request.scroll && !(request.visible === true && (ownShown === "hidden" || shown === "hidden"))) {
       let outside = visibleFragment(iframe, request.clip) === null
       if (!outside) {
         const observation = clippedByScroller(iframe, request.cap ?? 1000, request.clip)
@@ -7360,10 +7365,11 @@ export function engine(render: (root: SnapNode) => string) {
           clearTreeCaches()
           const current = resolve(request.steps, shown)
           if (result === null || current.length !== 1 || current[0] !== iframe) return { _tag: "NoMatch" }
+          ownShown = frameShown(iframe)
           outside = result
         }
       }
-      if (outside) {
+      if (outside && !(request.visible === true && (ownShown === "hidden" || shown === "hidden"))) {
         scrollToFragments(iframe, request.clip)
         scrolled = true
       }
@@ -7396,6 +7402,7 @@ export function engine(render: (root: SnapNode) => string) {
       scrolled,
       covered,
       scroll: { x: scrollX, y: scrollY },
+      shown: ownShown,
       ...(request.identity === undefined ? {} : { held: frameIdentity(iframe) === request.identity })
     }
   }

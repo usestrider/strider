@@ -1104,6 +1104,9 @@ const prepareRound = Effect.fnUntraced(function*(
     ((request.action._tag === "Point" && (request.action.position === null || request.checks.inViewport)) ||
       request.checks.receivesPointer)
   ) {
+    if (request.checks.visible && routed.hops.some((hop) => hop.shown === "hidden")) {
+      return { _tag: "Prepared", clip: undefined, frameOrigin: undefined } as const
+    }
     const targetFrame = routed.hops.at(-1)?.frame ?? page.id
     // Read each ancestor in its own document: this also works across origin and process boundaries.
     for (const [index, hop] of routed.hops.entries()) {
@@ -1116,6 +1119,7 @@ const prepareRound = Effect.fnUntraced(function*(
             op: "frame",
             steps: hop.steps,
             scroll: request.checks.inViewport,
+            visible: request.checks.visible,
             cap: request.cap,
             point: null,
             identity: hop.identity,
@@ -1154,6 +1158,7 @@ const prepareRound = Effect.fnUntraced(function*(
       }
       // Steps that find another iframe than the route's would read another frame's geometry: route again
       if (answer.value.value.held !== true) return { _tag: "Moved" } as const
+      if (request.checks.visible && answer.value.value.shown === "hidden") return { _tag: "Moved" } as const
       if (answer.value.value.scrolled) {
         return {
           _tag: "Answer",
@@ -1584,6 +1589,7 @@ export const sendCooperative = <E, R>(
           ) return { _tag: "Changed" as const }
           return { _tag: "Same" as const, route: again.value }
         })
+        let currentShown = frameShown(destination.hops).frameShown
         let navigated = false
         const navigationResult = () =>
           waitForNavigation
@@ -1677,7 +1683,7 @@ export const sendCooperative = <E, R>(
               navigated = true
               return navigationResult()
             }
-            const decision = checkedDecision.value
+            let decision = checkedDecision.value
             const left = yield* BrowserClock.left(at)
             if (left <= 0) return "Expired" as const
             if (decision === "restart") {
@@ -1701,6 +1707,11 @@ export const sendCooperative = <E, R>(
               return Option.some(again.value)
             }
             if (again.value._tag === "Changed") return Option.none()
+            const nextShown = frameShown(again.value.route.routed.hops).frameShown
+            if (request.op === "act" && nextShown !== currentShown) {
+              currentShown = nextShown
+              if (decision === "continue") decision = "invalidate"
+            }
             // A handler invalidates viewport coordinates as well as samples and resolved elements.
             if (decision === "invalidate") {
               const reprepared = yield* raceNavigation(
