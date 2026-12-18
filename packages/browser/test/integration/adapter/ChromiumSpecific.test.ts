@@ -645,7 +645,16 @@ describe("Chromium adapter, CDP only", () => {
             const longFrameMessage = `${"a".repeat(60)}\n    at fake\n${"b".repeat(60)}`
             const longInheritedMessage = `${"a".repeat(60)}\n    at fake\nlast`
             const stackLocation = `https://example.test/${"scripts/".repeat(10)}app.js:1:2`
+            const wrappedMessage = `wrapped:\n    at ${stackLocation}`
             const cases: ReadonlyArray<readonly [string, string, string, boolean]> = [
+              [
+                `class E extends Error {}; E.prototype.message = ${
+                  JSON.stringify(wrappedMessage)
+                }; const e = new E(); e.stack = new Error(e.message).stack; throw e`,
+                "E",
+                wrappedMessage,
+                true
+              ],
               [
                 `const location = ${
                   JSON.stringify(stackLocation)
