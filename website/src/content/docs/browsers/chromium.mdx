@@ -248,13 +248,46 @@ deadline.
 
 **A failed navigation's document is Chromium's error page,** not a navigation of its own.
 
+**Some of Chromium's own pages open only in the default context.** `chrome://apps`, `chrome://extensions`,
+`chrome://help`, `chrome://history`, `chrome://password-manager`, and `chrome://settings`, however the URL is spelled,
+take Chromium down in a context it created over its protocol, so `goto` there fails with `Unsupported` before anything
+is sent. A page in the browser's [default context](/docs/pages/contexts#logging-in-once) opens them:
+
+```ts
+import { Browser } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const openSettings = Effect.fn("openSettings")(function*() {
+  const browser = yield* Browser.Browser
+  const context = yield* browser.defaultContext.control
+  const page = yield* context.newPage
+  return yield* page.goto("chrome://settings")
+}, Effect.scoped)
+```
+
 **Native HTML drag and drop works,** except [between a page and a cross-site iframe](/docs/pages/actions#dragging), where only a one-move drag from the iframe onto the page drops, and the iframe fires no `dragleave` or `dragend`. [`html: "synthetic"`](/docs/pages/actions#dragging) works too, but Chromium ignores a script's `dropEffect`.
 
 **[Video](/docs/tools/video) takes a writer.** `Capability.Video` needs a
 [`VideoWriter`](/docs/api/browser/VideoWriter) on Chromium's layer, such as `VideoWriter.layerFfmpeg`; without
 one it's `Unsupported`.
 
+**Screencasts on Chromium earlier than 160 can miss a viewport resize.** Starting
+[`Capability.Screencast`](/docs/api/browser/Capability#Screencast) or
+[`Capability.Video`](/docs/api/browser/Capability#Video) before the page's first paint, or navigating while one is
+running, can suppress Chromium's passive refresh frames for the rest of that stream. Because Chromium discards the
+first frame at a new size while reconfiguring capture, no resized image arrives unless a later repaint supplies a
+new frame, while passive refreshes remain blocked. Wait for the page to paint before starting, or trigger a repaint
+after resizing, on Chromium earlier than 160.
+
 **Cross-site frames render only in view,** so actions scroll each iframe into view first.
+
+**A service worker ends once nothing can use it.** Chromium keeps a worker running while a debugger is attached,
+so Strider lets go of a service worker once it is unregistered or replaced by a newer version, and its [`closed`](/docs/api/browser/BrowserWorker#ObservedBrowserWorker.closed) completes when Chromium ends it. A
+worker that still controls a page runs until that page leaves it. A classic worker with a top-level
+`function serviceWorker()` declaration overwrites `self.serviceWorker` before Strider's pre-script pause, and a
+worker whose script had already run when Strider attached—such as one already running on a browser Strider connected
+to—gets Strider's `statechange` listener after the script's own; in those cases, overwriting `self.serviceWorker`,
+replacing the event methods, or stopping `statechange` propagation keeps the worker running.
 
 **`console.timeLog` reads as `log`.** Chromium sends it as a plain message, so its
 [`method`](/docs/events/console) is `log`. `countReset`, `timeLog`, and `timeEnd` of a counter or timer that doesn't

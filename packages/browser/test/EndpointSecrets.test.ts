@@ -588,7 +588,7 @@ describe("an endpoint that came from a variable", () => {
         userAgent: "Chrome",
         jsVersion: "15"
       },
-      later: "Target.setAutoAttach",
+      later: "Target.setDiscoverTargets",
       rejection: (id: number, message: string) => ({ id, error: { code: -32000, message } })
     },
     BiDi: {

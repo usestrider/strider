@@ -225,6 +225,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         // The earlier hop's id stays, so a body read for it says it was a redirect (QUIRKS.md, Q39)
         request.redirects++
         request.hop = state.ids.hop(request.id, request.redirects)
+        request.wallTime = Kit.wallTime(params.walltime * 1000)
         request.url = params.request.url
         request.postData[request.redirects] = params.request.postData
         request.method = params.request.method
@@ -261,6 +262,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           redirects: 0,
           network: false,
           hop: state.ids.hop(id, 0),
+          wallTime: Kit.wallTime(params.walltime * 1000),
           responded: undefined,
           responseHeaders: undefined,
           url: params.request.url,
@@ -318,6 +320,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             ? { _tag: "Worker", realm: request.worker.realm.id, navigable: Option.none() }
             : { _tag: "Unattributed" },
           cause: request.cause,
+          wallTime: request.wallTime,
           at: Adapter.now()
         }),
         context: request.frame === undefined ? request.context?.id : undefined
@@ -390,6 +393,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         redirects: 0,
         network: false,
         hop: state.ids.hop(id, 0),
+        // The event gives only the monotonic time the browser served it at
+        wallTime: Date.now(),
         responded: undefined,
         responseHeaders: undefined,
         url: resource.url,
@@ -420,6 +425,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             ? { _tag: "Document", navigable: frame.id, navigation: Option.none() }
             : { _tag: "Unattributed" },
           cause: request.cause,
+          wallTime: request.wallTime,
           at: Adapter.now()
         }),
         context: frame === undefined ? request.context?.id : undefined
@@ -525,6 +531,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // The handshake's events name no frame, and a page's socket could be any of its frames, so the request names
       // only its page
       const id = created.request
+      const wallTime = Kit.wallTime(params.walltime * 1000)
       const request: RequestEntry = {
         id,
         session,
@@ -533,6 +540,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         redirects: 0,
         network: false,
         hop: state.ids.hop(id, 0),
+        wallTime,
         responded: undefined,
         url,
         frame: undefined,
@@ -564,6 +572,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             ? { _tag: "Worker", realm: worker.realm.id, navigable: Option.none() }
             : { _tag: "Unattributed" },
           cause: request.cause,
+          wallTime,
           at: Adapter.now()
         }),
         page: worker === undefined ? page?.id : undefined

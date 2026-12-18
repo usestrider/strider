@@ -19,7 +19,7 @@ import type * as Script from "../../bidi-protocol/Script.ts"
 import type * as Dialog from "../../Dialog.ts"
 import type * as Download from "../../Download.ts"
 import type * as NetworkRequest from "../../NetworkRequest.ts"
-import type * as NetworkResponse from "../../NetworkResponse.ts"
+import * as NetworkResponse from "../../NetworkResponse.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
@@ -265,13 +265,38 @@ export interface NavigationEntry extends Kit.NavigationNode {
   committedOthersErrorPage?: boolean | undefined
 }
 
+export interface HeldChallenge {
+  readonly preFacts: ReadonlyArray<Adapter.Fact>
+  readonly response: NetworkResponse.NetworkResponse
+  /**
+   * Set while a response-phase `network.continueResponse` that continued this challenge is still awaiting its reply:
+   * completion before the reply reports Firefox's delivered status and headers, while a failure or page close discards
+   * it, matching `entry.answering`.
+   */
+  pendingContinue: boolean
+}
+
+export interface PendingAnswer {
+  readonly preFacts: ReadonlyArray<Adapter.Fact>
+  readonly response: NetworkResponse.NetworkResponse
+}
+
 export interface RequestEntry {
   credentialsAttempted?: boolean | undefined
+  /**
+   * The current hop's challenged 401 or 407, and its sent headers, sizes and timing, held while credentials may still
+   * answer it: until the challenge is answered without credentials, the hop ends, or its page ends; a retry under the
+   * same id and redirect count, which credentials bring, drops it.
+   */
+  challenge?: HeldChallenge | undefined
   terminalRedirect: boolean
   readonly id: NetworkRequest.Id
   readonly bidi: Network.Request
   redirects: number
   hop: NetworkRequest.HopId
+  /** When the browser started the current hop, by its wall clock, in milliseconds since the epoch. */
+  wallTime: number
+  readonly context: ContextEntry | undefined
   readonly navigable: NavigableEntry | undefined
   /** For a document request, its navigation; one that arrived before its navigation's start takes it at the start. */
   navigation: NavigationEntry | undefined
@@ -290,7 +315,7 @@ export interface RequestEntry {
    * The response a route's continue reports, from when the command is sent until the browser accepts it or its
    * request goes on, whichever Strider learns first: completion can come before the command's reply.
    */
-  answering?: NetworkResponse.NetworkResponse | undefined
+  answering?: PendingAnswer | undefined
   /**
    * Firefox's `fromCache` for the current hop's response, true for its cache and a service worker alike: a body it
    * refuses for such a response is one it didn't keep from its cache.
@@ -304,6 +329,45 @@ export interface RequestEntry {
 }
 
 export type Phase = "request" | "response" | "auth"
+
+/** Reports a hop's held challenge as its response: nothing will send the request again with credentials. */
+export const settleChallenge = (
+  state: State,
+  request: RequestEntry | undefined,
+  delivered?: Pick<NetworkResponse.NetworkResponse, "status" | "statusText" | "headers" | "headerFields">
+) => {
+  if (request?.challenge === undefined) return
+  const challenge = request.challenge
+  request.challenge = undefined
+  for (const fact of challenge.preFacts) state.buffer.emit(fact)
+  state.buffer.emit({
+    _tag: "ResponseReceived",
+    response: delivered === undefined
+      ? challenge.response
+      : new NetworkResponse.NetworkResponse({ ...challenge.response, ...delivered })
+  })
+}
+
+/**
+ * Whether `response` is a challenged 401 or 407 that Firefox may answer with credentials:
+ * 401 with `WWW-Authenticate`, 407 with `Proxy-Authenticate`, or 407 with `WWW-Authenticate` after a prior proxy
+ * attempt on this request (Firefox's stale-407 response to an origin challenge).
+ */
+export const isChallengeResponse = (
+  context: ContextEntry | undefined,
+  bidiRequest: string,
+  response: NetworkResponse.NetworkResponse
+): boolean => {
+  if (response.status === 401) {
+    return response.headerFields.some((header) => header.name.toLowerCase() === "www-authenticate")
+  }
+  if (response.status === 407) {
+    if (response.headerFields.some((header) => header.name.toLowerCase() === "proxy-authenticate")) return true
+    return context?.proxyAttempts?.has(bidiRequest) === true &&
+      response.headerFields.some((header) => header.name.toLowerCase() === "www-authenticate")
+  }
+  return false
+}
 
 export type ObligationEntry =
   | {
@@ -319,11 +383,14 @@ export type ObligationEntry =
     readonly url: string
     /** Whether it loads a document into a navigable, the only request Firefox sends on to a new URL intact. */
     readonly navigation: boolean
+    readonly context: ContextEntry | undefined
     /**
      * At the response phase, the response as the network gave it, reported once the route decides, with what the
      * route continued it with.
      */
     readonly response: NetworkResponse.NetworkResponse | undefined
+    /** At the response phase, the hop's sent headers, sizes, and timing held until the response is reported. */
+    readonly preFacts?: ReadonlyArray<Adapter.Fact> | undefined
   }
   | {
     readonly _tag: "Prompt"
@@ -658,6 +725,16 @@ export const recordEmittedLog = (
 
 export const navigableOf = (state: State, context: string | null | undefined) =>
   context === null || context === undefined ? undefined : state.navigables.get(context)
+
+export const networkContextOf = (
+  state: State,
+  params: { readonly userContext?: string | null | undefined; readonly context?: string | null | undefined },
+  request?: RequestEntry | undefined
+): ContextEntry | undefined =>
+  (params.userContext != null ? state.contextsByBidi.get(params.userContext) : undefined) ??
+    navigableOf(state, params.context)?.context ??
+    request?.context ??
+    request?.navigable?.context
 
 /**
  * Why a page is closing, once something closes it: a close command's, or its context's removal. A page that closes
