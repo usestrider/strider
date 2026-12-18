@@ -26,7 +26,11 @@
  * — or, only on `Protocol.Unsupported` (as for privileged `about:newtab` scope), the window realms alive at the rooted
  * tree's receive sequence. What it receives while the snapshot is in flight is recorded, and each frame's `getRealms`
  * batch is merged chronologically at its own receive sequence with post-tree events so replacement realms land on the
- * document they belong to. A snapshot has its current state only: a dedicated worker started while it was hidden is
+ * document they belong to; window realms alive at the rooted tree's receive sequence that are already absent from
+ * `getRealms` (or whose frame's lookup failed) and whose destruction is recorded in post-tree events
+ * (`script.realmDestroyed` or `browsingContext.contextDestroyed` of their frame or an ancestor) are seeded at the
+ * rooted tree's receive sequence so their post-tree events replay through their recorded lifetime before destruction
+ * removes them. A snapshot has its current state only: a dedicated worker started while it was hidden is
  * missing, as `getRealms` by context reports window realms. A rebuild from the tree takes any held context's live
  * window realms as `Unsupported` fallback, adds it from that tree, and queries `script.getRealms` concurrently for each
  * added context (`realmsOf`), tracking pending realm queries so `HostBridge.prepare` waits for covered queries and
@@ -599,7 +603,11 @@ const flatten = (
  * Adopts a hidden context from a snapshot of its own, never a recording: a sequenced tree rooted at it gives its URL
  * and frames (added as adopted), and a sequenced `script.getRealms` for each frame their realms (falling back to live
  * window realms at `tree.received` only on `Protocol.Unsupported`). Its events received meanwhile are recorded, and
- * each frame's `getRealms` batch is merged chronologically at its own receive sequence with post-tree events.
+ * each frame's `getRealms` batch is merged chronologically at its own receive sequence with post-tree events; window
+ * realms alive at `tree.received` (`liveAtTree`) that are absent from `getRealms` (including on a failed frame lookup)
+ * and whose destruction is recorded in post-tree events (`script.realmDestroyed` or `browsingContext.contextDestroyed`)
+ * are seeded at `tree.received` so their post-tree events replay through their recorded lifetime before destruction
+ * removes them.
  */
 const snapshot = (state: State, preloads: Preloads, context: string, held: Held): Deferred.Deferred<void> => {
   held.phase = "adopting"
@@ -645,18 +653,19 @@ const snapshot = (state: State, preloads: Preloads, context: string, held: Held)
         // Reconstruct window realms alive at `tree.received` from `liveBeforeAdopting` + events `<= tree.received`
         const liveAtTree = new Map(liveBeforeAdopting)
         const childrenAtTree = cloneChildren(childrenBeforeAdopting)
+        const addChild = (parent: string, child: string) => {
+          let kids = childrenAtTree.get(parent)
+          if (kids === undefined) {
+            kids = new Set()
+            childrenAtTree.set(parent, kids)
+          }
+          kids.add(child)
+        }
         for (const event of held.events) {
           if ("run" in event || event.received === undefined || event.received > tree.received) continue
           if (event.method === "browsingContext.contextCreated") {
             const info = event.params as BrowsingContext.Info
-            if (info.parent !== null && info.parent !== undefined) {
-              let kids = childrenAtTree.get(info.parent)
-              if (kids === undefined) {
-                kids = new Set()
-                childrenAtTree.set(info.parent, kids)
-              }
-              kids.add(info.context)
-            }
+            if (info.parent !== null && info.parent !== undefined) addChild(info.parent, info.context)
           } else if (event.method === "script.realmCreated" && field(event.params, "type") === "window") {
             liveAtTree.set(field(event.params, "realm") as string, event.params)
           } else if (event.method === "script.realmDestroyed") {
@@ -672,6 +681,23 @@ const snapshot = (state: State, preloads: Preloads, context: string, held: Held)
             }
           }
         }
+        for (const frame of frames) {
+          if (frame.parent !== null && frame.parent !== undefined) addChild(frame.parent, frame.context)
+        }
+        const postTreeDestroyedRealms = new Set<string>()
+        const postTreeDestroyedContexts = new Set<string>()
+        for (const event of held.events) {
+          if ("run" in event || (event.received !== undefined && event.received <= tree.received)) continue
+          if (event.method === "script.realmDestroyed") {
+            const realmId = field(event.params, "realm")
+            if (typeof realmId === "string") postTreeDestroyedRealms.add(realmId)
+          } else if (event.method === "browsingContext.contextDestroyed") {
+            const destroyedCtx = field(event.params, "context")
+            if (typeof destroyedCtx === "string") {
+              collectSubtree(childrenAtTree, destroyedCtx, postTreeDestroyedContexts)
+            }
+          }
+        }
         folded(preloads, () => {
           for (const frame of frames) addAdopted(state, frame)
           const batches: Array<{ readonly at: number; readonly realms: ReadonlyArray<Script.RealmInfo> }> = []
@@ -683,25 +709,37 @@ const snapshot = (state: State, preloads: Preloads, context: string, held: Held)
               if (fallbackRealms.length > 0) batches.push({ at: tree.received, realms: fallbackRealms })
               continue
             }
-            if (entry.status !== "ok") continue
-            const reportedIds = new Set(entry.realms.map((realm) => realm.realm as string))
-            // If `liveAtTree` had a main realm not present in `getRealms`, the initial document already had a main
-            // realm that was replaced before `getRealms`: mark `hadMainRealm` so pre-commit replacements stay pending.
-            for (const realm of liveAtTree.values()) {
-              if (
-                field(realm, "context") === entry.context && field(realm, "sandbox") === undefined &&
-                !reportedIds.has(field(realm, "realm") as string)
-              ) {
-                const navigable = state.navigables.get(entry.context)
-                if (navigable?.document !== undefined) navigable.document.hadMainRealm = true
-                break
+            if (entry.status === "failed") {
+              const destroyedAtTree: Array<Script.RealmInfo> = []
+              for (const [realmId, realm] of liveAtTree) {
+                if (
+                  field(realm, "context") === entry.context &&
+                  (postTreeDestroyedRealms.has(realmId) || postTreeDestroyedContexts.has(entry.context))
+                ) {
+                  destroyedAtTree.push(realm as Script.RealmInfo)
+                }
               }
+              if (destroyedAtTree.length > 0) batches.push({ at: tree.received, realms: destroyedAtTree })
+              continue
             }
+            const reportedIds = new Set(entry.realms.map((realm) => realm.realm as string))
             const existingAtTree: Array<Script.RealmInfo> = []
             const atReply: Array<Script.RealmInfo> = []
             for (const realm of entry.realms) {
               if (liveAtTree.has(realm.realm)) existingAtTree.push(realm)
               else atReply.push(realm)
+            }
+            for (const [realmId, realm] of liveAtTree) {
+              if (field(realm, "context") !== entry.context || reportedIds.has(realmId)) continue
+              if (postTreeDestroyedRealms.has(realmId) || postTreeDestroyedContexts.has(entry.context)) {
+                existingAtTree.push(realm as Script.RealmInfo)
+              } else if (field(realm, "sandbox") === undefined) {
+                // If `liveAtTree` had a main realm not present in `getRealms` and without a post-tree destruction
+                // event, the initial document already had a main realm that was replaced before `getRealms`: mark
+                // `hadMainRealm` without seeding the realm so pre-commit replacements stay pending.
+                const navigable = state.navigables.get(entry.context)
+                if (navigable?.document !== undefined) navigable.document.hadMainRealm = true
+              }
             }
             if (existingAtTree.length > 0) batches.push({ at: tree.received, realms: existingAtTree })
             if (atReply.length > 0) batches.push({ at: entry.at, realms: atReply })
