@@ -48,14 +48,40 @@ import * as Windows from "./windows.ts"
  * Settles the held contexts that may be preloads by a tree, once the fold has folded or recorded every event received
  * before it (`preloads.ts`).
  */
-const settlePreloads = (state: State) =>
-  Effect.flatMap(
-    state.root().sendSequenced(BrowsingContext.getTree({ maxDepth: 0 })),
-    ({ received, result }) => state.buffer.run(() => Preloads.settle(state, result, received))
+const settlePreloads = (state: State) => {
+  const token = Preloads.trackSettle(state)
+  return Effect.suspend(() => {
+    const session = state.root()
+    if (typeof session.sendSequenced !== "function") {
+      Preloads.finishSettle(state, token)
+      return Effect.void
+    }
+    return session.sendSequenced(BrowsingContext.getTree({ maxDepth: 0 })).pipe(
+      Effect.flatMap(({ received, result }) =>
+        state.buffer.run(() => {
+          Preloads.finishSettle(state, token)
+          Preloads.settle(state, result, received)
+        })
+      ),
+      Effect.catch(() => state.buffer.run(() => Preloads.settleFailed(state, token)))
+    )
+  }).pipe(
+    Effect.onInterrupt(() => Effect.sync(() => Preloads.finishSettle(state, token)))
   )
+}
 
 export const register = (handlers: Kit.Handlers<Event>) => {
-  Preloads.register((state, method, params, received) => handlers.apply(method, params, { state, received }))
+  Preloads.register(
+    (state, method, params, received) => handlers.apply(method, params, { state, received }),
+    (state, frame) => {
+      const known = state.navigables.has(frame.context)
+      const navigable = addNavigable(state, frame, true)
+      if (!known && navigable !== undefined && navigable.parent === undefined) {
+        state.buffer.later(applyCache(state))
+      }
+      return navigable
+    }
+  )
   return handlers
     // A context that may be Firefox's hidden new-tab preload is held, its events recorded, until a tree settles it,
     // as only the tree tells a preload from a tab (`preloads.ts`). Strider's own blank tabs are held first
@@ -65,10 +91,13 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       !(method === "browsingContext.contextCreated" && Windows.holds(state, params as BrowsingContext.Info)) &&
       Preloads.claim(state, method, params, received, () => state.buffer.later(settlePreloads(state)))
     )
-    .on(BrowsingContext.contextCreated, (params, { state }) => {
+    .on(BrowsingContext.contextCreated, (params, { received, state }) => {
       if (Windows.hidden(state, params.context)) return
       // It may be a blank tab whose creation hasn't answered: held until it does
-      if (Windows.hold(state, params, state.adopting)) return
+      if (Windows.hold(state, params, state.adopting, false, received ?? 0)) {
+        Preloads.holdParked(state, params, received ?? 0)
+        return
+      }
       const known = state.navigables.has(params.context)
       const navigable = addNavigable(state, params, state.adopting)
       // A page the session's cache setting doesn't suit, as one in a context without routes while another
@@ -461,22 +490,33 @@ const openBlank = (state: State, page: BrowsingContext.BrowsingContext) =>
       })
     ).pipe(
       Effect.tap((created) => Effect.sync(() => windows.blanks.add(created.context))),
-      Effect.ensuring(Effect.sync(() => {
-        windows.creating.delete(answered)
-        Deferred.doneUnsafe(answered, Effect.void)
-        windows.pending--
-        if (windows.pending > 0) return
-        for (const { adopted, info, listed } of windows.parked.splice(0)) {
-          if (windows.blanks.has(info.context)) continue
-          const add = () => {
-            const navigable = addTree(state, info, adopted)
-            if (navigable !== undefined && navigable.parent === undefined) state.buffer.later(applyCache(state))
-          }
-          // Not the blank tab, and listed by no tree, it may be a preload: a tree settles it, as one held by its own
-          // announcement is
-          if (listed || !Preloads.park(state, info, add, () => state.buffer.later(settlePreloads(state)))) add()
-        }
-      }))
+      Effect.ensuring(
+        Effect.suspend(() => {
+          windows.creating.delete(answered)
+          Deferred.doneUnsafe(answered, Effect.void)
+          windows.pending--
+          if (windows.pending > 0) return Effect.void
+          return state.buffer.run(() => {
+            for (const { adopted, at, info, listed } of windows.parked.splice(0)) {
+              if (windows.blanks.has(info.context)) {
+                Preloads.forget(state, info.context)
+                continue
+              }
+              const add = () => {
+                const navigable = addTree(state, info, adopted)
+                if (navigable !== undefined && navigable.parent === undefined) state.buffer.later(applyCache(state))
+              }
+              // Not the blank tab, and listed by no tree, it may be a preload: a tree settles it, as one held by its own
+              // announcement is
+              if (listed) {
+                Preloads.releaseParked(state, info.context, add)
+              } else if (!Preloads.park(state, info, at, add, () => state.buffer.later(settlePreloads(state)))) {
+                Preloads.releaseParked(state, info.context, add)
+              }
+            }
+          })
+        })
+      )
     )
   })
 
@@ -502,15 +542,19 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
   windows.pages.set(created.context, blank)
   // The context was announced before the reply; it is folded once this returns
   yield* state.root().drainObserved
-  // Held back as a possible preload, it is a tab: the reply says so. Its recorded events are folded in the worker,
-  // which delivers what they report
-  yield* state.buffer.run(() => Preloads.listed(state, created.context))
   // Held back as a possible blank tab of a close under way, it is the page's: the reply says so
-  const at = windows.parked.findIndex((parked) => parked.info.context === created.context)
-  if (at !== -1) {
-    const { adopted, info } = windows.parked.splice(at, 1)[0]!
-    addTree(state, info, adopted)
-  }
+  yield* state.buffer.run(() => {
+    const at = windows.parked.findIndex((parked) => parked.info.context === created.context)
+    if (at !== -1) {
+      const { adopted, info } = windows.parked.splice(at, 1)[0]!
+      Preloads.releaseParked(state, info.context, () => {
+        addTree(state, info, adopted)
+      })
+    }
+  })
+  // Held back as a possible preload, it is a tab: the reply says so. Its recorded events are folded in the worker,
+  // or its adopting snapshot completes before returning
+  yield* Preloads.listed(state, created.context)
   const navigable = state.navigables.get(created.context)
   if (navigable === undefined) {
     return yield* Effect.fail(Kit.gone({ _tag: "Browser" }, new L1Target.Vanished({})))

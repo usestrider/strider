@@ -23,6 +23,8 @@ export interface Parked {
   readonly adopted: boolean
   /** Whether a tree has listed it, so it is a tab, not a preload a tree has yet to tell from one. */
   listed: boolean
+  /** The receive sequence number of its announcement, so a later preload settle only trusts trees received after it. */
+  readonly at: number
 }
 
 /** A held context and its frames, which grow as frames are created in it and shrink as they end. */
@@ -30,7 +32,11 @@ export interface Held extends BrowsingContext.Info {
   readonly children: Array<Held>
 }
 
-const own = (info: BrowsingContext.Info): Held => ({ ...info, children: (info.children ?? []).map(own) })
+const own = (info: BrowsingContext.Info, parent: BrowsingContext.BrowsingContext | null = null): Held => ({
+  ...info,
+  parent: info.parent ?? parent ?? null,
+  children: (info.children ?? []).map((child) => own(child, info.context))
+})
 
 /** The held context or frame of that id, if any. */
 const find = (contexts: ReadonlyArray<Held>, context: string): Held | undefined => {
@@ -48,10 +54,10 @@ const find = (contexts: ReadonlyArray<Held>, context: string): Held | undefined 
  */
 const refresh = (held: Held, info: BrowsingContext.Info) => {
   const { children, ...fields } = info
-  Object.assign(held, fields)
+  Object.assign(held, { ...fields, parent: fields.parent ?? held.parent ?? null })
   for (const child of children ?? []) {
     const known = held.children.find((frame) => frame.context === child.context)
-    if (known === undefined) held.children.push(own(child))
+    if (known === undefined) held.children.push(own(child, held.context))
     else refresh(known, child)
   }
 }
@@ -154,7 +160,13 @@ export const holds = (state: State, info: BrowsingContext.Info): boolean => {
  * creation event, is refreshed from the newer view, keeping the frames held since. The creation's reply settles it:
  * the blank tab is dropped, and any other context is folded then, with its frames.
  */
-export const hold = (state: State, info: BrowsingContext.Info, adopted: boolean, listed = false): boolean => {
+export const hold = (
+  state: State,
+  info: BrowsingContext.Info,
+  adopted: boolean,
+  listed = false,
+  at = 0
+): boolean => {
   if (!holds(state, info)) return false
   const windows = of(state)
   const held = windows.parked.map((parked) => parked.info)
@@ -167,11 +179,11 @@ export const hold = (state: State, info: BrowsingContext.Info, adopted: boolean,
   }
   const parent = info.parent === null || info.parent === undefined ? undefined : find(held, info.parent)
   if (parent !== undefined) {
-    parent.children.push(own(info))
+    parent.children.push(own(info, parent.context))
     return true
   }
   if (!mayBeBlank(state, info)) return false
-  windows.parked.push({ info: own(info), adopted, listed })
+  windows.parked.push({ info: own(info), adopted, listed, at })
   return true
 }
 
