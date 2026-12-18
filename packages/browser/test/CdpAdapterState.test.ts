@@ -15176,6 +15176,37 @@ describe("Pending attribution queue and hop adoption", () => {
       assert.strictEqual(sentFacts[6]!.adopted, q2Issued)
     }).pipe(Effect.scoped))
 
+  it.effect("keeps a pause with a queued predecessor off an already reported hop at the same URL", () =>
+    Effect.gen(function*() {
+      const { state, page, target, facts } = yield* withPage()
+      Object.assign(target, { page })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const ev = { state, target, received: 0 }
+      const loop = `${origin}/loop`
+      const other = `${origin}/other`
+      handlers.apply("Network.requestWillBeSent", sent(`${origin}/start`), ev)
+      handlers.apply("Network.requestWillBeSent", sent(loop, { from: "/start", location: loop }), ev)
+
+      allowIntercept(state, page)
+      handlers.apply("Fetch.requestPaused", pause("f1", other), ev)
+      const predecessor = [...state.obligations.keys()][0]!
+      yield* Obligations.resolve(state, predecessor, { _tag: "Continue", overrides: Option.none() })
+      handlers.apply("Fetch.requestPaused", pause("f2", loop, { redirectedRequestId: "f1" }), ev)
+      yield* state.buffer.flush
+      const pauses = facts.filter((fact) => fact._tag === "ObligationOpened")
+      const reported = facts.filter((fact) => fact._tag === "RequestSent")
+      assert.strictEqual(pauses.length, 2)
+      const finalPause = pauses[1]!.subject
+      assert.strictEqual(finalPause._tag, "PausedRequest")
+      if (finalPause._tag !== "PausedRequest") return
+      assert.notStrictEqual(finalPause.request.hop, reported[1]!.request.hop)
+
+      handlers.apply("Network.requestWillBeSent", sent(other, { from: "/loop", location: other }), ev)
+      handlers.apply("Network.requestWillBeSent", sent(loop, { from: "/other", location: loop }), ev)
+      yield* state.buffer.flush
+      assert.strictEqual(facts.findLast((fact) => fact._tag === "RequestSent")?.adopted, finalPause.request.hop)
+    }).pipe(Effect.scoped))
+
   it.effect("matches an early pause by continuedUrl and rolls continuedUrl back if Fetch.continueRequest fails", () =>
     Effect.gen(function*() {
       let failContinue = true
@@ -15262,57 +15293,71 @@ describe("Pending attribution queue and hop adoption", () => {
       assert.strictEqual(sentFact.request.hop, hop0Issued)
     }).pipe(Effect.scoped))
 
-  it.effect("consumes pending attribution with adoption in unannouncedRedirects", () =>
-    Effect.gen(function*() {
-      const { state, page, target, facts } = yield* withPage()
-      Object.assign(target, { page })
-      allowIntercept(state, page)
-      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-      const ev = { state, target, received: 0 }
-      const scriptUrl = `${origin}/worker.js`
-      const nextUrl = `${origin}/worker-v2.js`
+  for (const event of ["Network.responseReceived", "Network.loadingFailed"] as const) {
+    it.effect(`adopts an unannounced worker script redirect on ${event}`, () =>
+      Effect.gen(function*() {
+        const { state, page, target, facts } = yield* withPage()
+        Object.assign(target, { page })
+        allowIntercept(state, page)
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const ev = { state, target, received: 0 }
+        const scriptUrl = `${origin}/worker.js`
+        const nextUrl = `${origin}/worker-v2.js`
 
-      handlers.apply("Network.requestWillBeSent", {
-        ...sent(scriptUrl),
-        loaderId: "",
-        documentURL: scriptUrl,
-        type: "Script",
-        frameId: undefined
-      }, ev)
-      handlers.apply("Fetch.requestPaused", pause("w0", scriptUrl), ev)
-      handlers.apply("Fetch.requestPaused", pause("w1", nextUrl, { redirectedRequestId: "w0" }), ev)
-      const w1Issued = state.pendingAttribution.get(State.requestKey(target, "R1"))![0]!.hop!
+        handlers.apply("Network.requestWillBeSent", {
+          ...sent(scriptUrl),
+          loaderId: "",
+          documentURL: scriptUrl,
+          type: "Script",
+          frameId: undefined
+        }, ev)
+        handlers.apply("Fetch.requestPaused", pause("w0", scriptUrl), ev)
+        yield* Obligations.resolve(state, [...state.obligations.keys()][0]!, {
+          _tag: "Continue",
+          overrides: Option.none()
+        })
+        handlers.apply("Fetch.requestPaused", pause("w1", nextUrl, { redirectedRequestId: "w0" }), ev)
+        const w1Issued = state.pendingAttribution.get(State.requestKey(target, "R1"))![0]!.hop!
+        yield* Obligations.resolve(state, [...state.obligations.keys()][0]!, {
+          _tag: "Continue",
+          overrides: Option.none()
+        })
 
-      handlers.apply("Network.responseReceivedExtraInfo", {
-        requestId: "R1",
-        blockedCookies: [],
-        headers: { Location: nextUrl },
-        statusCode: 302
-      }, ev)
-      handlers.apply("Network.responseReceived", {
-        requestId: "R1",
-        loaderId: "",
-        timestamp: 1,
-        type: "Script",
-        hasExtraInfo: false,
-        response: {
-          url: nextUrl,
-          status: 200,
-          statusText: "OK",
-          headers: { "content-type": "application/javascript" },
-          mimeType: "application/javascript",
-          protocol: "http/1.1"
+        handlers.apply("Network.responseReceivedExtraInfo", {
+          requestId: "R1",
+          blockedCookies: [],
+          headers: { Location: nextUrl },
+          statusCode: 302
+        }, ev)
+        if (event === "Network.loadingFailed") {
+          handlers.apply(event, { requestId: "R1", timestamp: 1, type: "Script", errorText: "net::ERR_FAILED" }, ev)
+        } else {
+          handlers.apply("Network.responseReceived", {
+            requestId: "R1",
+            loaderId: "",
+            timestamp: 1,
+            type: "Script",
+            hasExtraInfo: false,
+            response: {
+              url: nextUrl,
+              status: 200,
+              statusText: "OK",
+              headers: { "content-type": "application/javascript" },
+              mimeType: "application/javascript",
+              protocol: "http/1.1"
+            }
+          }, ev)
         }
-      }, ev)
-      assert.strictEqual(state.pendingAttribution.size, 0)
+        assert.strictEqual(state.pendingAttribution.size, 0)
 
-      yield* state.buffer.flush
-      assert.isFalse(facts.some((fact) => fact._tag === "HopWithdrawn"))
-      const sentFacts = facts.filter((fact) => fact._tag === "RequestSent")
-      assert.strictEqual(sentFacts.length, 2)
-      assert.strictEqual(sentFacts[1]!.request.url, nextUrl)
-      assert.strictEqual(sentFacts[1]!.adopted, w1Issued)
-    }).pipe(Effect.scoped))
+        yield* state.buffer.flush
+        assert.isFalse(facts.some((fact) => fact._tag === "HopWithdrawn"))
+        const sentFacts = facts.filter((fact) => fact._tag === "RequestSent")
+        assert.strictEqual(sentFacts.length, 2)
+        assert.strictEqual(sentFacts[1]!.request.url, nextUrl)
+        assert.strictEqual(sentFacts[1]!.adopted, w1Issued)
+      }).pipe(Effect.scoped))
+  }
 
   it.effect("withdraws every queued pending hop when its target or page closes", () =>
     Effect.gen(function*() {

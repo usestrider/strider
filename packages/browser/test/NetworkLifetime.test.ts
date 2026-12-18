@@ -527,6 +527,34 @@ describe("Provisional hop adoption", () => {
       assert.isTrue(Option.isNone(fold.issuedHop(provisional)))
     }))
 
+  it.effect("keeps a pending route's adopted hop reachable when finished redirects are evicted", () =>
+    Effect.gen(function*() {
+      const fold = yield* Fold.make({ release: () => Effect.void })
+      const first = request(0, { _tag: "Unattributed" })
+      const provisional = "pause-0.0" as NetworkRequest.HopId
+      yield* fold.sink({ _tag: "HopIssued", hop: provisional })
+      yield* fold.sink({ _tag: "RequestSent", request: first, adopted: provisional })
+      for (let i = 1; i <= Fold.maxHops; i++) {
+        const next = request(i, { _tag: "Unattributed" })
+        const adopted = `pause-${i}.0` as NetworkRequest.HopId
+        yield* fold.sink({ _tag: "HopIssued", hop: adopted })
+        yield* fold.sink({ _tag: "RequestSent", request: next, adopted })
+        yield* fold.sink({
+          _tag: "RequestFinished",
+          hop: next.hop,
+          transferBytes: Option.none(),
+          bodyBytes: Option.none(),
+          requestHeadersBytes: Option.none(),
+          responseHeadersBytes: Option.none(),
+          at: next.at
+        })
+      }
+      const kept = Option.getOrThrow(fold.hop(first.hop))
+      const body = Option.some(new TextEncoder().encode("first route"))
+      fold.fulfilled(provisional, body)
+      assert.deepStrictEqual(kept.fulfilled, body)
+    }))
+
   it.effect("routes post-RequestSent fulfilled, rollback, and continued calls through the adopted alias", () =>
     Effect.gen(function*() {
       const fold = yield* Fold.make({ release: () => Effect.void })
