@@ -2049,11 +2049,12 @@ them have passed on it.
 
 No browser protocol Strider speaks sets a TLS client certificate for one context, so a context with
 `clientCertificates` routes its TLS traffic through a loopback proxy of its own, which ends each tunnel with a
-self-signed certificate only that context accepts, and opens its own connection to the site, presenting the
-matching certificate and checking the site's. Following [Pay for what you use](#pay-for-what-you-use), the proxy
-exists only for that context and closes with it. Rejected: launch-wide certificate stores or browser policies,
-which reach every context; and refusing plain HTTP on Firefox, whose user contexts take no PAC proxy, which would
-break `http://` pages there.
+self-signed certificate only that context accepts (per page and its dedicated workers on Chromium, where CDP has no
+per-worker or per-context certificate override; per user context on Firefox), and opens its own connection to the
+site, presenting the matching certificate and checking the site's. Following [Pay for what you use](#pay-for-what-you-use),
+the proxy exists only for that context and closes with it. Rejected: launch-wide certificate stores, browser policies,
+or browser-root `Security.setIgnoreCertificateErrors` on Chromium, which reach sibling contexts; and refusing plain
+HTTP on Firefox, whose user contexts take no PAC proxy, which would break `http://` pages there.
 
 ## Cooperative readiness checks
 

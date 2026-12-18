@@ -523,7 +523,15 @@ the site, presents the certificate whose origin matches by scheme, hostname, and
 site against Node's trusted certificates and hostname unless the context accepts insecure certificates. Other
 tunnels pass through unchanged. A site it can't reach or verify closes the browser's connection. Keys and
 passphrases stay Redacted until the proxy loads them, at creation. Stock WebKit, a connected Firefox, a
-reclaimable context, and a context with `proxy` of any scheme refuse the option.
+reclaimable context, and a context with `proxy` of any scheme refuse the option. On Chromium (confirmed on
+155.0.8059.79), CDP exposes no `Security` domain on worker sessions, `Target.createBrowserContext` has no
+certificate-error option, and browser-root `Security.setIgnoreCertificateErrors` applies browser-wide (silently
+ignoring `browserContextId`), which would break sibling-context isolation; so the override stays per page.
+Dedicated workers inherit their owning page's override and work under both `acceptInsecureCerts` and
+`clientCertificates`, whereas HTTPS service-worker registration fails on the script fetch, service-worker fetches to
+untrusted HTTPS origins (and all HTTPS fetches under `clientCertificates`) fail, and shared-worker fetches to
+untrusted HTTPS origins not already loaded by the creating page (and untouched HTTPS origins under
+`clientCertificates`) fail.
 
 Context HTTP credentials install a context-owned auth route before user routes and an auth-phase intercept only
 when configured, following [Pay for what you use](docs/decisions.md#pay-for-what-you-use). Page routes and later
