@@ -9,7 +9,9 @@ import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { Firefox } from "@usestrider/browser/firefox"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import { afterAll } from "vitest"
 import { assertPinned, firefox } from "../browsers.ts"
+import * as FirefoxCrashReports from "../firefoxCrashReports.ts"
 import { anyFrame } from "./anyFrame.ts"
 import { attaching, firefoxAttachable } from "./attaching.ts"
 import { baseUrl } from "./baseUrl.ts"
@@ -45,11 +47,15 @@ import { tooling } from "./tooling.ts"
 import { toolkit } from "./toolkit.ts"
 import { webauthn } from "./webauthn.ts"
 
+// This file's Firefox writes the crash reports of a content process it kills, kept when a test fails
+// (`firefoxCrashReports.ts`); the file undoes it when it ends, so later files launch Firefox as usual
+afterAll(FirefoxCrashReports.optIn())
+
 // Firefox keeps about 10 MB per window opened and closed, so a suite's browser is replaced after 100 pages when the shared context settles with nothing live (recycledBrowser.ts); suites that don't settle keep theirs.
 // STRIDER_FIREFOX_RECYCLE_PAGES=0 turns the replacement off, to measure the growth it prevents.
 const recyclePages = Number(process.env["STRIDER_FIREFOX_RECYCLE_PAGES"] ?? 100)
 const backend = recycling(
-  Firefox.layer({ executablePath: firefox.executable }).pipe(
+  Firefox.layer({ executablePath: firefox.executable, prefs: { "remote.log.level": "Warn" } }).pipe(
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor))
   ),
   recyclePages > 0 ? recyclePages : Number.POSITIVE_INFINITY
