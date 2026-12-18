@@ -2172,7 +2172,7 @@ describe("Chromium adapter, CDP only", () => {
                 };
               </script>`
               const page = yield* Browser.newPage()
-              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(fixture)}`)
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(fixture)}`, { waitUntil: "load" })
               yield* page.mouse.move({ x: 30, y: 30 })
               const first = yield* page.mouse.hold("left")
               yield* page.mouse.move({ x: 31, y: 30 })
@@ -2202,7 +2202,7 @@ describe("Chromium adapter, CDP only", () => {
                 }, true);
               </script>`
               const page = yield* Browser.newPage()
-              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(fixture)}`)
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(fixture)}`, { waitUntil: "load" })
               yield* page.mouse.move({ x: 30, y: 30 })
               const held = yield* page.mouse.hold("left")
               yield* page.mouse.move({ x: 200, y: 30 }).pipe(Deadline.within("3 seconds"))
