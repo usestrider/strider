@@ -13650,9 +13650,10 @@ describe("BiDi null realm lookup retry", () => {
 })
 
 describe("BiDi sandbox realms across cross-process and aborted navigations", () => {
-  const setupDocumentB = Effect.fnUntraced(function*() {
+  const setupDocumentB = Effect.fnUntraced(function*(replies: Readonly<Record<string, unknown>> = {}) {
     const world = yield* withPage({
-      "script.evaluate": { type: "success", realm: "util-b", result: { type: "number", value: 0 } }
+      "script.evaluate": { type: "success", realm: "util-b", result: { type: "number", value: 0 } },
+      ...replies
     })
     const { page, state } = world
     const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
@@ -13674,6 +13675,118 @@ describe("BiDi sandbox realms across cross-process and aborted navigations", () 
     yield* state.buffer.flush
     return { ...world, handlers, utilitySandbox, createRealm, destroyRealm, docB: page.document! }
   })
+
+  it.effect("resolves the browser's current sandbox while another origin's same-name sandbox is still alive", () =>
+    Effect.gen(function*() {
+      const { createRealm, docB, state, utilitySandbox } = yield* setupDocumentB()
+      createRealm("late-sandbox", "https://origin-a.test", utilitySandbox)
+      createRealm("util-b", "https://origin-b.test", utilitySandbox)
+      assert.strictEqual(
+        yield* Evaluation.realm(state, docB.id, { _tag: "Isolated", name: "__strider_utility__" }),
+        state.realms.get("util-b")!.id
+      )
+    }))
+
+  it.effect("keeps a history traversal's reservation when a sandbox from before the command is destroyed", () =>
+    Effect.gen(function*() {
+      const { createRealm, destroyRealm, page, state, utilitySandbox } = yield* setupDocumentB({
+        "browsingContext.traverseHistory": {}
+      })
+      createRealm("late-sandbox", "https://origin-a.test", utilitySandbox)
+      const traversal = yield* Navigation.traverse(state, page.id, -1)
+      assert(Option.isSome(traversal))
+      destroyRealm("late-sandbox")
+      assert.strictEqual(page.restoring?.navigation, traversal.value)
+    }))
+
+  it.effect("recovers a same-window main realm after an unrelated pending sandbox is destroyed", () =>
+    Effect.gen(function*() {
+      const { createRealm, destroyRealm, docB, handlers, page, state, utilitySandbox } = yield* setupDocumentB()
+      createRealm("late-sandbox", "https://origin-a.test", utilitySandbox)
+      const download = { context: page.bidi, navigation: "download", url: docB.url + "file", timestamp: 2 }
+      handlers.apply("browsingContext.navigationStarted", download, { state })
+      handlers.apply("browsingContext.downloadWillBegin", {
+        ...download,
+        download: "file",
+        suggestedFilename: "file.txt"
+      }, { state })
+      createRealm("same-window", "https://origin-b.test")
+      destroyRealm("late-sandbox")
+      yield* state.buffer.flush
+      assert.strictEqual(yield* Evaluation.realm(state, docB.id, { _tag: "Main" }), state.realms.get("same-window")!.id)
+    }))
+
+  it.effect("does not carry the previous origin's live main into a commit awaiting its first realm", () =>
+    Effect.gen(function*() {
+      const { createRealm, handlers, page, state, utilitySandbox } = yield* setupDocumentB()
+      createRealm("late-sandbox", "https://origin-a.test", utilitySandbox)
+      const navC = { context: page.bidi, navigation: "nav-c", url: "https://origin-c.test/", timestamp: 2 }
+      handlers.apply("browsingContext.navigationStarted", navC, { state })
+      handlers.apply("browsingContext.navigationCommitted", navC, { state })
+      createRealm("main-c", "https://origin-c.test")
+      yield* state.buffer.flush
+      assert.strictEqual(
+        yield* Evaluation.realm(state, page.document!.id, { _tag: "Main" }),
+        state.realms.get("main-c")!.id
+      )
+    }))
+
+  for (const command of ["navigate", "traverse"] as const) {
+    it.effect(`keeps a destination sandbox pending after interrupting an unanswered ${command}`, () =>
+      Effect.gen(function*() {
+        const sent = yield* Deferred.make<void>()
+        const method = command === "navigate" ? "browsingContext.navigate" : "browsingContext.traverseHistory"
+        const { document, page, state } = yield* withPage({
+          [method]: Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never))
+        })
+        const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+        const sandbox = WorldNames.wire(state.worlds, "__strider_utility__")
+        const create = (realm: string) =>
+          handlers.apply(
+            "script.realmCreated",
+            { realm, context: page.bidi, type: "window", origin: "null", sandbox },
+            {
+              state
+            }
+          )
+        create("old-sandbox")
+        const waiting = command === "navigate"
+          ? yield* Navigation.navigate(state, page.id, "about:blank", {
+            referrer: Option.none(),
+            referrerPolicy: Option.none()
+          }).pipe(Effect.asVoid, Effect.forkChild)
+          : yield* Navigation.traverse(state, page.id, -1).pipe(Effect.asVoid, Effect.forkChild)
+        yield* Deferred.await(sent)
+        create("destination-sandbox")
+        handlers.apply("script.realmDestroyed", { realm: "old-sandbox" }, { state })
+        const destination = state.realms.get("destination-sandbox")!
+        assert.isTrue(destination.pending)
+        yield* Fiber.interrupt(waiting)
+        assert.isFalse(document.realms.has(destination), "interrupting the caller cannot establish which document won")
+      }))
+  }
+
+  it.effect("delivers a cached console message once when a waiting sandbox rejoins the same document", () =>
+    Effect.gen(function*() {
+      const { createRealm, destroyRealm, facts, handlers, page, state, utilitySandbox } = yield* setupDocumentB()
+      const log = (realm: string) =>
+        handlers.apply("log.entryAdded", {
+          type: "console",
+          level: "info",
+          method: "log",
+          args: [{ type: "string", value: "ready" }],
+          text: "ready",
+          timestamp: 3,
+          source: { realm, context: page.bidi }
+        }, { state })
+      createRealm("util-old", "https://origin-b.test", utilitySandbox)
+      log("util-old")
+      createRealm("util-b", "https://origin-b.test", utilitySandbox)
+      log("util-b")
+      destroyRealm("util-old")
+      yield* state.buffer.flush
+      assert.lengthOf(facts.filter((fact) => fact._tag === "ConsoleMessage"), 1)
+    }))
 
   it.effect("does not attach a late cross-origin sandbox to the committed document or strand its utility sandbox", () =>
     Effect.gen(function*() {
