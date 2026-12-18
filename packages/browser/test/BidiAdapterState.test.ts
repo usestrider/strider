@@ -8997,6 +8997,7 @@ describe("BiDi request body identity", () => {
         resourceType: "fetch",
         cause: Option.none(),
         initiator: { _tag: "Unattributed" },
+        wallTime: 0,
         at: 0 as Request.NetworkRequest["at"]
       })
       const reading = yield* Network.captureRequestBody(state, snapshot, 100).pipe(Effect.forkChild)
@@ -10644,6 +10645,818 @@ it.effect("keeps a reload whose start is folded after its null navigation reply"
     assert.strictEqual(ended[0].outcome._tag, "Committed")
     assert.isEmpty(state.cache.reloads)
   }))
+
+it.effect("keeps each BiDi hop's wall time in request and later pause snapshots", () =>
+  Effect.gen(function*() {
+    const { state, facts } = yield* withPage()
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    const paused: Array<number> = []
+    for (const [redirectCount, timestamp] of [[0, 1_000_500], [1, 1_001_250]] as const) {
+      const params = {
+        context: "C1",
+        navigation: null,
+        timestamp,
+        redirectCount,
+        isBlocked: false,
+        request: {
+          request: "request",
+          url: `https://example.test/${redirectCount}`,
+          method: "GET",
+          headers: [],
+          destination: "",
+          bodySize: 0
+        }
+      }
+      handlers.apply("network.beforeRequestSent", params, { state })
+      const entry = [...state.requests.values()][0]!
+      // Response and auth pauses share this snapshot builder, after their later event arrives.
+      const later = { ...params, timestamp: timestamp + 500 }
+      paused.push(
+        Obligations.requestSnapshot(later as unknown as Parameters<typeof Obligations.requestSnapshot>[0], entry)
+          .wallTime
+      )
+    }
+    yield* state.buffer.flush
+    assert.deepStrictEqual(facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request.wallTime] : []), [
+      1_000_500,
+      1_001_250
+    ])
+    assert.deepStrictEqual(paused, [1_000_500, 1_001_250])
+  }).pipe(Effect.scoped))
+
+describe("Firefox held challenge handling", () => {
+  const requestParams = (
+    request: string,
+    url: string,
+    redirectCount = 0,
+    headers: ReadonlyArray<
+      { readonly name: string; readonly value: { readonly type: "string"; readonly value: string } }
+    > = []
+  ) => ({
+    context: "C1",
+    userContext: "default",
+    navigation: null,
+    timestamp: 1,
+    redirectCount,
+    isBlocked: false,
+    request: {
+      request,
+      url,
+      method: "GET",
+      headers,
+      destination: "fetch",
+      bodySize: 0,
+      headersSize: 0,
+      timings: {
+        timeOrigin: 0,
+        requestTime: 0,
+        redirectStart: 0,
+        redirectEnd: 0,
+        fetchStart: 0,
+        dnsStart: 0,
+        dnsEnd: 0,
+        connectStart: 0,
+        connectEnd: 0,
+        tlsStart: 0,
+        requestStart: 0,
+        responseStart: 0,
+        responseEnd: 0
+      }
+    }
+  })
+
+  const challengeResponse = (
+    request: string,
+    url: string,
+    status: 401 | 407 = 401,
+    headerName = status === 407 ? "Proxy-Authenticate" : "WWW-Authenticate",
+    requestHeaders: ReadonlyArray<
+      { readonly name: string; readonly value: { readonly type: "string"; readonly value: string } }
+    > = []
+  ) => ({
+    ...requestParams(request, url, 0, requestHeaders),
+    response: {
+      url,
+      protocol: "http/1.1",
+      status,
+      statusText: status === 407 ? "Proxy Authentication Required" : "Unauthorized",
+      fromCache: false,
+      headers: [{ name: headerName, value: { type: "string", value: "Basic realm=\"r\"" } }],
+      mimeType: "text/html",
+      bytesReceived: 0,
+      headersSize: 0,
+      bodySize: 0,
+      content: { size: 0 }
+    }
+  })
+
+  it.effect("reports a 401 with only Proxy-Authenticate at headers", () =>
+    Effect.gen(function*() {
+      const { state, facts } = yield* withPage({})
+      const url = "http://cached.test/resource"
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      handlers.apply("network.beforeRequestSent", requestParams("R1", url), { state })
+      handlers.apply("network.responseStarted", challengeResponse("R1", url, 401, "Proxy-Authenticate"), { state })
+      yield* state.buffer.flush
+      assert.isUndefined(state.requests.get("R1")?.challenge)
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived").map((fact) =>
+          fact._tag === "ResponseReceived" ? fact.response.status : fact._tag
+        ),
+        ["HopHeaders", 401]
+      )
+    }))
+
+  it.effect("emits a 407 with only WWW-Authenticate immediately without proxyAttempts, and holds it with proxyAttempts", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          sent.push(command.method)
+          return Effect.succeed({})
+        },
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { state, page, facts } = yield* withPage({}, {}, root)
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const url = "http://proxy.test/resource"
+      // Without a prior proxy attempt, a 407 carrying only WWW-Authenticate is not a challenge
+      handlers.apply("network.beforeRequestSent", requestParams("R1", url), { state })
+      handlers.apply("network.responseStarted", challengeResponse("R1", url, 407, "WWW-Authenticate"), { state })
+      yield* state.buffer.flush
+      assert.isUndefined(state.requests.get("R1")?.challenge)
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "ResponseReceived").map((fact) => fact.response.status),
+        [407]
+      )
+      // With a prior proxy attempt (Firefox's stale-407 rule), a 407 carrying WWW-Authenticate is held
+      page.context.proxyAttempts = new Set(["R2"])
+      handlers.apply("network.beforeRequestSent", requestParams("R2", url), { state })
+      handlers.apply("network.responseStarted", challengeResponse("R2", url, 407, "WWW-Authenticate"), { state })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      assert.isDefined(state.requests.get("R2")?.challenge)
+      assert.isFalse(sent.includes("browsingContext.getTree"))
+      assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
+      handlers.apply("network.responseCompleted", challengeResponse("R2", url, 407, "WWW-Authenticate"), { state })
+      yield* state.buffer.flush
+      assert.isUndefined(state.requests.get("R2")?.challenge)
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "ResponseReceived").map((fact) => fact.response.status),
+        [407, 407]
+      )
+    }))
+
+  for (const settlement of ["unblocked", "cancel", "default", "completed", "failed"] as const) {
+    it.effect(`holds a challenged 401 without probing and settles it on ${settlement}`, () =>
+      Effect.gen(function*() {
+        const sent: Array<string> = []
+        const root = {
+          key: undefined,
+          send: (command: Protocol.Command<string, unknown, unknown>) => {
+            sent.push(command.method)
+            return Effect.succeed({})
+          },
+          drainObserved: Effect.void
+        } as unknown as ProtocolClient.Session
+        const { state, facts } = yield* withPage({}, {}, root)
+        const registration = state.ids.registration()
+        state.intercepts.set(registration, {
+          registration,
+          bidi: "auth" as State.InterceptEntry["bidi"],
+          scope: { _tag: "Browser" },
+          globs: [],
+          phases: ["auth"]
+        })
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const url = "http://challenge.test/auth"
+        const base = challengeResponse("R1", url)
+        handlers.apply("network.beforeRequestSent", requestParams("R1", url), { state })
+        handlers.apply("network.responseStarted", base, { state })
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+        assert.isFalse(sent.includes("browsingContext.getTree"))
+        assert.isDefined(state.requests.get("R1")?.challenge)
+        assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
+        if (settlement === "unblocked") {
+          handlers.apply("network.authRequired", { ...base, isBlocked: false }, { state })
+        } else if (settlement === "cancel" || settlement === "default") {
+          handlers.apply("network.authRequired", { ...base, isBlocked: true, intercepts: ["auth"] }, { state })
+          yield* state.buffer.flush
+          assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+          const obligation = [...state.obligations.keys()][0]!
+          yield* Obligations.resolve(state, obligation, {
+            _tag: settlement === "cancel" ? "CancelAuth" : "DefaultAuth"
+          })
+        } else if (settlement === "completed") {
+          handlers.apply("network.responseCompleted", base, { state })
+        } else {
+          handlers.apply("network.fetchError", { ...requestParams("R1", url), errorText: "NS_BINDING_ABORTED" }, {
+            state
+          })
+        }
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+        assert.isFalse(sent.includes("browsingContext.getTree"))
+        assert.isUndefined(state.requests.get("R1")?.challenge)
+        const headersIndex = facts.findIndex((fact) => fact._tag === "HopHeaders")
+        const responseIndex = facts.findIndex((fact) => fact._tag === "ResponseReceived")
+        assert.isAtLeast(headersIndex, 0)
+        assert.isBelow(headersIndex, responseIndex)
+        const received = facts[responseIndex]
+        assert(received?._tag === "ResponseReceived")
+        assert.strictEqual(received.response.status, 401)
+        if (settlement === "completed") {
+          const finishedIndex = facts.findIndex((fact) => fact._tag === "RequestFinished")
+          assert.isAbove(finishedIndex, responseIndex)
+        } else if (settlement === "failed") {
+          const failedIndex = facts.findIndex((fact) => fact._tag === "RequestFailed")
+          assert.isAbove(failedIndex, responseIndex)
+        }
+      }))
+  }
+
+  it.effect("holds a response-phase paused 401 that no route matches without probing", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          sent.push(command.method)
+          return Effect.succeed({})
+        },
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { state, facts } = yield* withPage({}, {}, root)
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "other" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [/\/other$/],
+        phases: ["response"]
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://unmatched.test/a"), { state })
+      handlers.apply("network.responseStarted", {
+        ...challengeResponse("R1", "http://unmatched.test/a"),
+        isBlocked: true,
+        intercepts: ["other"]
+      }, { state })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      assert.deepStrictEqual(sent, ["network.continueResponse"])
+      assert.isDefined(state.requests.get("R1")?.challenge)
+      assert.isFalse(state.requests.get("R1")?.challenge?.pendingContinue)
+      assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
+    }))
+
+  it.effect("holds HopHeaders on a 401 across ProvideCredentials and retry until the authenticated responseStarted", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          sent.push(command.method)
+          return Effect.succeed({})
+        },
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { state, facts } = yield* withPage({}, {}, root)
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "auth" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [],
+        phases: ["auth"]
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const unauth = [{ name: "x-attempt", value: { type: "string" as const, value: "1" } }]
+      const auth = [
+        { name: "x-attempt", value: { type: "string" as const, value: "2" } },
+        { name: "authorization", value: { type: "string" as const, value: "Basic c3RyaWRlcjpzZWNyZXQ=" } }
+      ]
+      const url = "http://retry-headers.test/a"
+      handlers.apply("network.beforeRequestSent", requestParams("R1", url, 0, unauth), { state })
+      handlers.apply(
+        "network.responseStarted",
+        challengeResponse("R1", url, 401, "WWW-Authenticate", unauth),
+        { state }
+      )
+      yield* state.buffer.flush
+      assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
+      handlers.apply("network.authRequired", {
+        ...challengeResponse("R1", url, 401, "WWW-Authenticate", unauth),
+        isBlocked: true,
+        intercepts: ["auth"]
+      }, { state })
+      yield* state.buffer.flush
+      const obligation = [...state.obligations.keys()][0]!
+      yield* Obligations.resolve(state, obligation, {
+        _tag: "ProvideCredentials",
+        username: "strider",
+        password: "secret"
+      })
+      yield* state.buffer.flush
+      assert.isDefined(state.requests.get("R1")?.challenge)
+      assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
+      // Retry at the same redirectCount emits no second RequestSent and no HopHeaders yet, and drops the held 401
+      handlers.apply("network.beforeRequestSent", requestParams("R1", url, 0, auth), { state })
+      yield* state.buffer.flush
+      assert.strictEqual(facts.filter((fact) => fact._tag === "RequestSent").length, 1)
+      assert.isUndefined(state.requests.get("R1")?.challenge)
+      assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
+      handlers.apply("network.responseStarted", {
+        ...requestParams("R1", url, 0, auth),
+        response: {
+          url,
+          protocol: "http/1.1",
+          status: 200,
+          statusText: "OK",
+          fromCache: false,
+          headers: [],
+          mimeType: "text/plain",
+          bytesReceived: 0,
+          headersSize: 0,
+          bodySize: 0,
+          content: { size: 0 }
+        }
+      }, { state })
+      yield* state.buffer.flush
+      assert.isFalse(sent.includes("browsingContext.getTree"))
+      const hopHeaders = facts.filter((fact) => fact._tag === "HopHeaders")
+      assert.strictEqual(hopHeaders.length, 1)
+      assert(hopHeaders[0]?._tag === "HopHeaders")
+      assert.strictEqual(
+        hopHeaders[0].fields.find((f) => f.name === "authorization")?.value,
+        "Basic c3RyaWRlcjpzZWNyZXQ="
+      )
+      const responses = facts.filter((fact) => fact._tag === "ResponseReceived")
+      assert.strictEqual(responses.length, 1)
+      assert(responses[0]?._tag === "ResponseReceived")
+      assert.strictEqual(responses[0].response.status, 200)
+    }))
+
+  it.effect("emits a held challenge before NavigableRemoved when its page closes", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) => {
+          sent.push(command.method)
+          return Effect.succeed({})
+        },
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { state, page, facts } = yield* withPage({}, {}, root)
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://closing.test/omit"), { state })
+      handlers.apply("network.responseStarted", challengeResponse("R1", "http://closing.test/omit"), { state })
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+      assert.isFalse(sent.includes("browsingContext.getTree"))
+      assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
+      Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
+      yield* state.buffer.flush
+      const headersIndex = facts.findIndex((fact) => fact._tag === "HopHeaders")
+      const responseIndex = facts.findIndex((fact) => fact._tag === "ResponseReceived")
+      const removedIndex = facts.findIndex((fact) => fact._tag === "NavigableRemoved")
+      assert.isAtLeast(headersIndex, 0)
+      assert.isBelow(headersIndex, responseIndex)
+      assert.isBelow(responseIndex, removedIndex)
+    }))
+
+  it.effect("continues a response-phase paused 401 with pendingContinue, clearing on error and staying held after reply", () =>
+    Effect.gen(function*() {
+      const continueSent = yield* Deferred.make<void>()
+      const continueReply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+      const sent: Array<string> = []
+      let continueCalls = 0
+      const root = {
+        key: undefined,
+        send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+          sent.push(command.method)
+          if (command.method === "network.continueResponse") {
+            if (++continueCalls === 1) {
+              return yield* Effect.fail(
+                new Protocol.ProtocolError({
+                  reason: new Protocol.Rejected({
+                    method: "network.continueResponse",
+                    reason: "InvalidArgument",
+                    code: "invalid argument",
+                    description: "Invalid header: bad header"
+                  })
+                })
+              )
+            }
+            yield* Deferred.succeed(continueSent, undefined)
+            return yield* Deferred.await(continueReply)
+          }
+          return {}
+        }),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { state, facts } = yield* withPage({}, {}, root)
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "route" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [],
+        phases: ["response"]
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const reqHeaders = [{ name: "x-sent", value: { type: "string" as const, value: "yes" } }]
+      const base = challengeResponse("R1", "http://routed-401.test/a", 401, "WWW-Authenticate", reqHeaders)
+      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://routed-401.test/a", 0, reqHeaders), {
+        state
+      })
+      handlers.apply("network.responseStarted", { ...base, isBlocked: true, intercepts: ["route"] }, { state })
+      yield* state.buffer.flush
+      const entry = state.requests.get("R1")!
+      assert.isUndefined(entry.challenge)
+      assert.isUndefined(entry.answering)
+      assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
+      const obligation = [...state.obligations.keys()][0]!
+      // 1. Refused ContinueResponse still carrying WWW-Authenticate clears entry.challenge on error
+      const refused = yield* Effect.exit(Obligations.resolve(state, obligation, {
+        _tag: "ContinueResponse",
+        status: Option.none(),
+        headers: Option.some({ "www-authenticate": "Basic realm=\"r\"", "bad header": "value" })
+      }))
+      assert(Exit.isFailure(refused))
+      assert.isUndefined(entry.challenge)
+      assert.isUndefined(entry.answering)
+      // 2. Fallback Continue installs entry.challenge with pendingContinue: true and stays held after reply
+      const resolving = yield* Obligations.resolve(state, obligation, {
+        _tag: "Continue",
+        overrides: Option.none()
+      }).pipe(Effect.exit, Effect.forkChild)
+      yield* Deferred.await(continueSent)
+      const pending = state.requests.get("R1")!.challenge
+      assert.isDefined(pending)
+      assert.isTrue(pending.pendingContinue)
+      assert.isUndefined(entry.answering)
+      yield* Deferred.succeed(continueReply, {})
+      assert(Exit.isSuccess(yield* Fiber.join(resolving)))
+      yield* Effect.yieldNow
+      assert.strictEqual(state.requests.get("R1")!.challenge, pending)
+      assert.isFalse(pending.pendingContinue)
+      assert.isFalse(sent.includes("browsingContext.getTree"))
+      assert.isFalse(facts.some((fact) => fact._tag === "HopHeaders" || fact._tag === "ResponseReceived"))
+      handlers.apply("network.responseCompleted", base, { state })
+      yield* state.buffer.flush
+      const headersIndex = facts.findIndex((fact) => fact._tag === "HopHeaders")
+      const responseIndex = facts.findIndex((fact) => fact._tag === "ResponseReceived")
+      assert.isAtLeast(headersIndex, 0)
+      assert.isBelow(headersIndex, responseIndex)
+      const received = facts[responseIndex]
+      assert(received?._tag === "ResponseReceived")
+      assert.strictEqual(received.response.status, 401)
+    }))
+
+  it.effect("drops a response-phase continued 401 without emitting when its page closes while pendingContinue", () =>
+    Effect.gen(function*() {
+      const continueSent = yield* Deferred.make<void>()
+      const continueReply = yield* Deferred.make<unknown>()
+      const root = {
+        key: undefined,
+        send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+          if (command.method === "network.continueResponse") {
+            yield* Deferred.succeed(continueSent, undefined)
+            return yield* Deferred.await(continueReply)
+          }
+          return {}
+        }),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { state, page, facts } = yield* withPage({}, {}, root)
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "route" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [],
+        phases: ["response"]
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://routed-close.test/a"), { state })
+      handlers.apply("network.responseStarted", {
+        ...challengeResponse("R1", "http://routed-close.test/a"),
+        isBlocked: true,
+        intercepts: ["route"]
+      }, { state })
+      yield* state.buffer.flush
+      const entry = state.requests.get("R1")!
+      const obligation = [...state.obligations.keys()][0]!
+      const resolving = yield* Obligations.resolve(state, obligation, {
+        _tag: "Continue",
+        overrides: Option.none()
+      }).pipe(Effect.exit, Effect.forkChild)
+      yield* Deferred.await(continueSent)
+      assert.isTrue(entry.challenge?.pendingContinue)
+      Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
+      yield* state.buffer.flush
+      assert.isUndefined(entry.challenge)
+      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+      yield* Deferred.succeed(continueReply, {})
+      assert(Exit.isSuccess(yield* Fiber.join(resolving)))
+      yield* state.buffer.flush
+      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+    }))
+
+  for (const variant of ["status200", "strippedHeader"] as const) {
+    it.effect(`uses entry.answering without holding when a response-phase route overrides a 401 (${variant})`, () =>
+      Effect.gen(function*() {
+        const continueSent = yield* Deferred.make<void>()
+        const continueReply = yield* Deferred.make<unknown>()
+        const sent: Array<string> = []
+        const root = {
+          key: undefined,
+          send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+            sent.push(command.method)
+            if (command.method === "network.continueResponse") {
+              yield* Deferred.succeed(continueSent, undefined)
+              return yield* Deferred.await(continueReply)
+            }
+            return {}
+          }),
+          drainObserved: Effect.void
+        } as unknown as ProtocolClient.Session
+        const { state, facts } = yield* withPage({}, {}, root)
+        const registration = state.ids.registration()
+        state.intercepts.set(registration, {
+          registration,
+          bidi: "route" as State.InterceptEntry["bidi"],
+          scope: { _tag: "Browser" },
+          globs: [],
+          phases: ["response"]
+        })
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        handlers.apply("network.beforeRequestSent", requestParams("R1", "http://routed-override.test/a"), { state })
+        handlers.apply("network.responseStarted", {
+          ...challengeResponse("R1", "http://routed-override.test/a"),
+          isBlocked: true,
+          intercepts: ["route"]
+        }, { state })
+        yield* state.buffer.flush
+        const entry = state.requests.get("R1")!
+        const obligation = [...state.obligations.keys()][0]!
+        const resolving = yield* Obligations.resolve(state, obligation, {
+          _tag: "ContinueResponse",
+          status: variant === "status200" ? Option.some(200) : Option.none(),
+          headers: variant === "strippedHeader" ? Option.some({ "x-clean": "yes" }) : Option.none()
+        }).pipe(Effect.exit, Effect.forkChild)
+        yield* Deferred.await(continueSent)
+        assert.isDefined(entry.answering)
+        assert.isUndefined(entry.challenge)
+        yield* Deferred.succeed(continueReply, {})
+        assert(Exit.isSuccess(yield* Fiber.join(resolving)))
+        yield* state.buffer.flush
+        assert.isUndefined(entry.answering)
+        assert.isFalse(sent.includes("browsingContext.getTree"))
+        const headersIndex = facts.findIndex((fact) => fact._tag === "HopHeaders")
+        const responseIndex = facts.findIndex((fact) => fact._tag === "ResponseReceived")
+        assert.isAtLeast(headersIndex, 0)
+        assert.isBelow(headersIndex, responseIndex)
+        const received = facts[responseIndex]
+        assert(received?._tag === "ResponseReceived")
+        assert.strictEqual(received.response.status, variant === "status200" ? 200 : 401)
+        if (variant === "strippedHeader") {
+          assert.deepStrictEqual(received.response.headers, Headers.fromInput({ "x-clean": "yes" }))
+        }
+      }))
+  }
+
+  for (const outcome of ["completed", "failed", "authRequired"] as const) {
+    it.effect(`handles ${outcome} arriving while a response-phase 401 continue is still pendingContinue`, () =>
+      Effect.gen(function*() {
+        const continueSent = yield* Deferred.make<void>()
+        const continueReply = yield* Deferred.make<unknown>()
+        const sent: Array<string> = []
+        const root = {
+          key: undefined,
+          send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+            sent.push(command.method)
+            if (command.method === "network.continueResponse") {
+              yield* Deferred.succeed(continueSent, undefined)
+              return yield* Deferred.await(continueReply)
+            }
+            return {}
+          }),
+          drainObserved: Effect.void
+        } as unknown as ProtocolClient.Session
+        const { state, page, facts } = yield* withPage({}, {}, root)
+        const routeReg = state.ids.registration()
+        state.intercepts.set(routeReg, {
+          registration: routeReg,
+          bidi: "route" as State.InterceptEntry["bidi"],
+          scope: { _tag: "Browser" },
+          globs: [],
+          phases: ["response"]
+        })
+        const authReg = state.ids.registration()
+        state.intercepts.set(authReg, {
+          registration: authReg,
+          bidi: "auth" as State.InterceptEntry["bidi"],
+          scope: { _tag: "Browser" },
+          globs: [],
+          phases: ["auth"]
+        })
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const base = challengeResponse("R1", "http://routed-pending.test/a")
+        handlers.apply("network.beforeRequestSent", requestParams("R1", "http://routed-pending.test/a"), { state })
+        handlers.apply("network.responseStarted", { ...base, isBlocked: true, intercepts: ["route"] }, { state })
+        yield* state.buffer.flush
+        const entry = state.requests.get("R1")!
+        const obligation = [...state.obligations.keys()][0]!
+        const resolving = yield* Obligations.resolve(state, obligation, {
+          _tag: "ContinueResponse",
+          status: Option.none(),
+          headers: Option.some({ "www-authenticate": "Basic realm=\"r\"", "x-route": "one" })
+        }).pipe(Effect.exit, Effect.forkChild)
+        yield* Deferred.await(continueSent)
+        assert.isTrue(entry.challenge?.pendingContinue)
+        if (outcome === "completed") {
+          handlers.apply("network.responseCompleted", {
+            ...base,
+            response: {
+              ...base.response,
+              headers: [
+                { name: "www-authenticate", value: { type: "string", value: "Basic realm=\"r\"" } },
+                { name: "x-delivered", value: { type: "string", value: "firefox" } }
+              ]
+            }
+          }, { state })
+        } else if (outcome === "failed") {
+          handlers.apply("network.fetchError", {
+            ...requestParams("R1", "http://routed-pending.test/a"),
+            errorText: "NS_BINDING_ABORTED"
+          }, { state })
+        } else {
+          handlers.apply("network.authRequired", { ...base, isBlocked: true, intercepts: ["auth"] }, { state })
+        }
+        yield* state.buffer.flush
+        if (outcome === "authRequired") {
+          assert.isDefined(entry.challenge)
+          assert.isFalse(entry.challenge?.pendingContinue)
+        } else {
+          assert.isUndefined(entry.challenge)
+        }
+        yield* Deferred.succeed(continueReply, {})
+        assert(Exit.isSuccess(yield* Fiber.join(resolving)))
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+        assert.isFalse(sent.includes("browsingContext.getTree"))
+        if (outcome === "completed") {
+          const ordered = facts.filter((fact) =>
+            fact._tag === "HopHeaders" || fact._tag === "ResponseReceived" || fact._tag === "RequestFinished"
+          )
+          assert.deepStrictEqual(ordered.map((fact) => fact._tag), [
+            "HopHeaders",
+            "ResponseReceived",
+            "RequestFinished"
+          ])
+          assert(ordered[1]?._tag === "ResponseReceived")
+          assert.strictEqual(ordered[1].response.headers["x-delivered"], "firefox")
+        } else if (outcome === "failed") {
+          assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+          assert.isTrue(facts.some((fact) => fact._tag === "HopHeaders"))
+          assert.isTrue(facts.some((fact) => fact._tag === "RequestFailed"))
+        } else {
+          assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+          // Firefox already resumed the channel, so closing the page now emits the held 401
+          Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
+          yield* state.buffer.flush
+          assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
+        }
+      }))
+  }
+
+  it.effect("emits HopHeaders immediately for a non-challenge 200 paused at the response phase, with no duplicate on continue", () =>
+    Effect.gen(function*() {
+      const { state, facts } = yield* withPage({ "network.continueResponse": {} })
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "route" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [],
+        phases: ["response"]
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const reqHeaders = [{ name: "x-sent", value: { type: "string" as const, value: "yes" } }]
+      handlers.apply("network.beforeRequestSent", requestParams("R1", "http://ok-paused.test/data", 0, reqHeaders), {
+        state
+      })
+      handlers.apply("network.responseStarted", {
+        ...requestParams("R1", "http://ok-paused.test/data", 0, reqHeaders),
+        isBlocked: true,
+        intercepts: ["route"],
+        response: {
+          url: "http://ok-paused.test/data",
+          protocol: "http/1.1",
+          status: 200,
+          statusText: "OK",
+          fromCache: false,
+          headers: [{ name: "content-type", value: { type: "string", value: "text/plain" } }],
+          mimeType: "text/plain",
+          bytesReceived: 0,
+          headersSize: 0,
+          bodySize: 0,
+          content: { size: 0 }
+        }
+      }, { state })
+      yield* state.buffer.flush
+      assert.strictEqual(facts.filter((fact) => fact._tag === "HopHeaders").length, 1)
+      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+      const obligation = [...state.obligations.keys()][0]!
+      yield* Obligations.resolve(state, obligation, { _tag: "Continue", overrides: Option.none() })
+      yield* state.buffer.flush
+      assert.strictEqual(facts.filter((fact) => fact._tag === "HopHeaders").length, 1)
+      assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
+    }))
+
+  it.effect("preserves the hop's wallTime across a same-hop credentials retry and its pause snapshots", () =>
+    Effect.gen(function*() {
+      const { state, facts } = yield* withPage({
+        "network.continueWithAuth": {},
+        "network.continueRequest": {},
+        "network.continueResponse": {}
+      })
+      for (const [bidi, phases] of [["auth", ["auth"]], ["req", ["request"]], ["res", ["response"]]] as const) {
+        const registration = state.ids.registration()
+        state.intercepts.set(registration, {
+          registration,
+          bidi: bidi as State.InterceptEntry["bidi"],
+          scope: { _tag: "Browser" },
+          globs: [],
+          phases: [...phases]
+        })
+      }
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const url = "http://retry-walltime.test/resource"
+      const initial = { ...requestParams("R1", url), timestamp: 1_000_500 }
+      handlers.apply("network.beforeRequestSent", initial, { state })
+      handlers.apply("network.responseStarted", { ...challengeResponse("R1", url), timestamp: 1_000_700 }, { state })
+      handlers.apply("network.authRequired", {
+        ...challengeResponse("R1", url),
+        timestamp: 1_000_750,
+        isBlocked: true,
+        intercepts: ["auth"]
+      }, { state })
+      yield* state.buffer.flush
+      const authObligation = [...state.obligations.keys()][0]!
+      yield* Obligations.resolve(state, authObligation, {
+        _tag: "ProvideCredentials",
+        username: "strider",
+        password: "secret"
+      })
+      yield* state.buffer.flush
+      // Same-hop credentials retry arrives with a later BiDi timestamp
+      const retry = {
+        ...requestParams("R1", url, 0, [
+          { name: "authorization", value: { type: "string" as const, value: "Basic c3RyaWRlcjpzZWNyZXQ=" } }
+        ]),
+        timestamp: 1_001_250,
+        isBlocked: true,
+        intercepts: ["req"]
+      }
+      handlers.apply("network.beforeRequestSent", retry, { state })
+      yield* state.buffer.flush
+      assert.strictEqual(state.requests.get("R1")?.wallTime, 1_000_500)
+      const requestObligation = [...state.obligations.keys()][0]!
+      yield* Obligations.resolve(state, requestObligation, { _tag: "Continue", overrides: Option.none() })
+      handlers.apply("network.responseStarted", {
+        ...retry,
+        timestamp: 1_001_500,
+        isBlocked: true,
+        intercepts: ["res"],
+        response: {
+          url,
+          protocol: "http/1.1",
+          status: 200,
+          statusText: "OK",
+          fromCache: false,
+          headers: [],
+          mimeType: "text/plain",
+          bytesReceived: 0,
+          headersSize: 0,
+          bodySize: 0,
+          content: { size: 0 }
+        }
+      }, { state })
+      yield* state.buffer.flush
+      const sentWallTimes = facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request.wallTime] : [])
+      const pausedWallTimes = facts.flatMap((fact) =>
+        fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" ? [fact.subject.request.wallTime] : []
+      )
+      assert.deepStrictEqual(sentWallTimes, [1_000_500])
+      assert.deepStrictEqual(pausedWallTimes, [1_000_500, 1_000_500, 1_000_500])
+    }))
+})
 
 describe("BiDi response decisions", () => {
   for (const mode of ["unrouted", "continued", "refused"] as const) {

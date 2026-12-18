@@ -433,6 +433,8 @@ export type Request =
     readonly checks: Checks
     /** Visible bounds inherited from parent frames, in this document’s viewport coordinates. */
     readonly clip?: Clip
+    /** This frame's viewport origin in top-level page viewport coordinates, when inside one or more frames. */
+    readonly frameOrigin?: { readonly x: number; readonly y: number }
     /** Milliseconds this round may wait for the checks to pass. */
     readonly cap: number
     /**
@@ -4489,11 +4491,12 @@ export function engine(render: (root: SnapNode) => string) {
     element: Element,
     position: { readonly x: number; readonly y: number } | null,
     inherited: Clip | undefined,
+    frameOrigin: { readonly x: number; readonly y: number } | undefined,
     state: { alignment: number }
   ) => {
     const alignment = coverAlignments[state.alignment % coverAlignments.length]!
     if (position === null) scrollIntoView(element, alignment, alignment)
-    else scrollToPoint(element, position, inherited, alignment)
+    else scrollToPoint(element, position, inherited, frameOrigin, alignment)
     state.alignment = (state.alignment + 1) % coverAlignments.length
   }
 
@@ -4520,17 +4523,24 @@ export function engine(render: (root: SnapNode) => string) {
    * each scroller the viewport and the parent frames leave in view, or in all of it when none is, decided on each
    * axis alone, since a transform can mirror one axis and not the other. Without an
    * alignment, only a scroller the point lies outside is scrolled, to put it at the centre; with one, every scroller
-   * puts it at that edge or the centre. Without an alignment, a point the browser already paints the element at
-   * is left where it is, and no ancestor is tried. Answers whether a scroller brought the point closer.
+   * puts it at that edge or the centre. Each target inside `[low, high)` is snapped to a whole pixel on the top-level
+   * page viewport grid (`local + origin`) whose frame-local coordinate stays inside `[low, high)` whenever one fits, so
+   * browsers with sub-pixel scroll offsets and whole-pixel pointer delivery don't round a half-pixel scroll target onto
+   * an adjacent CSS pixel, including inside fractionally positioned frames. Without an alignment, a point the browser
+   * already paints the element at is left where it is, and no ancestor is tried. Answers whether a scroller brought the
+   * point closer.
    */
   const scrollToPoint = (
     element: Element,
     position: { readonly x: number; readonly y: number },
     inherited?: Clip,
+    frameOrigin?: { readonly x: number; readonly y: number },
     alignment?: typeof coverAlignments[number]
   ): boolean => {
     type Interval = { readonly low: number; readonly high: number }
     let scrolled = false
+    const originX = frameOrigin?.x ?? 0
+    const originY = frameOrigin?.y ?? 0
     const bounds = viewportBounds(inherited)
     const across: Interval = { low: bounds.left, high: bounds.right }
     const down: Interval = { low: bounds.top, high: bounds.bottom }
@@ -4543,9 +4553,26 @@ export function engine(render: (root: SnapNode) => string) {
         paintedAt(element, point.x, point.y)
       ) return false
     }
-    const offset = (point: number, low: number, high: number): number => {
+    const offset = (point: number, low: number, high: number, origin: number): number => {
       if (point >= low && point < high && alignment === undefined) return 0
-      return point - (alignment === "start" ? low : alignment === "end" ? high - 1 : (low + high) / 2)
+      // Clamp `end` to `low` so sub-pixel intervals keep the goal inside `[low, high)`.
+      const goal = alignment === "start" ? low : alignment === "end" ? Math.max(low, high - 1) : (low + high) / 2
+      // Place the scrolled point at a whole pixel on the top-level page grid (`local + origin`) whose frame-local
+      // coordinate lies inside `[low, high)` whenever one fits, so sub-pixel scroll offsets paired with whole-pixel
+      // pointer delivery don't shift the click off the requested offset (including in fractionally positioned frames).
+      const pageGoal = goal + origin
+      const rounded = Math.round(pageGoal)
+      const floored = Math.floor(pageGoal)
+      const ceiled = Math.ceil(pageGoal)
+      let target = goal
+      for (const page of [rounded, floored, ceiled, rounded + 1, rounded - 1]) {
+        const local = page - origin
+        if (local >= low && local < high) {
+          target = local
+          break
+        }
+      }
+      return point - target
     }
     // Moves the point into a scroller's interval along one axis, with the scale first estimated from its box. An axis
     // that is mirrored draws the scroller's borders and scrollbar on its other side, so it has an interval of its own;
@@ -4556,7 +4583,8 @@ export function engine(render: (root: SnapNode) => string) {
       const scrollOffset = () => axis === "x" ? dom.scrollLeft(scroller) : dom.scrollTop(scroller)
       const scrollBy = (by: number) =>
         dom.scrollBy(scroller, { left: axis === "x" ? by : 0, top: axis === "y" ? by : 0, behavior: "instant" })
-      const distance = (interval: Interval) => offset(before, interval.low, interval.high)
+      const distance = (interval: Interval) =>
+        offset(before, interval.low, interval.high, axis === "x" ? originX : originY)
       const start = scrollOffset()
       const estimate = distance(upright) || (mirrored === null ? 0 : distance(mirrored))
       if (estimate === 0) return
@@ -5223,7 +5251,7 @@ export function engine(render: (root: SnapNode) => string) {
         reason = { _tag: "OutsideViewport" }
         if (!state.scrolled) {
           if (position === null) scrollToFragments(element, request.clip)
-          else scrollToPoint(element, position, request.clip)
+          else scrollToPoint(element, position, request.clip, request.frameOrigin)
           state.scrolled = true
         }
       } else if (checks.stable > 0) {
@@ -5238,7 +5266,7 @@ export function engine(render: (root: SnapNode) => string) {
       // The element is in view, but an explicit position's point may not be: scroll the point itself
       if (
         reason === null && element !== undefined && position !== null && checks.inViewport &&
-        scrollToPoint(element, position, request.clip)
+        scrollToPoint(element, position, request.clip, request.frameOrigin)
       ) {
         reason = { _tag: "OutsideViewport" }
         state.scrolled = true
@@ -5253,7 +5281,9 @@ export function engine(render: (root: SnapNode) => string) {
           const hit = hitTarget(point.x, point.y)
           if (hit === null || !flatContains(pointerRecipient(element), hit)) {
             reason = missed(element, hit)
-            if (reason._tag === "Covered" && checks.inViewport) scrollAside(element, position, request.clip, state)
+            if (reason._tag === "Covered" && checks.inViewport) {
+              scrollAside(element, position, request.clip, request.frameOrigin, state)
+            }
           }
         }
       }
@@ -7680,6 +7710,7 @@ export type CooperativeCommand =
       readonly left: number
       readonly decision: "continue" | "invalidate" | "restart"
       readonly clip?: Clip
+      readonly frameOrigin?: { readonly x: number; readonly y: number }
     }
     | { readonly command: "cancel" }
     | { readonly command: "finish" }
@@ -7975,8 +8006,12 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
     if (session.end <= now()) return expired(session)
     if (command.decision === "invalidate" && session.request.op === "act") {
       // Do not consume a stale shared capture token when a callback has changed DOM/focus/scroll.
-      const { stability: _capture, ...fresh } = session.request
-      session.request = command.clip === undefined ? fresh : { ...fresh, clip: command.clip }
+      const { clip: _clip, frameOrigin: _frameOrigin, stability: _capture, ...fresh } = session.request
+      session.request = {
+        ...fresh,
+        ...(command.clip === undefined ? {} : { clip: command.clip }),
+        ...(command.frameOrigin === undefined ? {} : { frameOrigin: command.frameOrigin })
+      }
       session.state = helpers.createAction(session.request)
       if (session.request.checks.rendered && session.request.checks.stable === 0) {
         if (!(await wait(session, false))) return stopped(session)
