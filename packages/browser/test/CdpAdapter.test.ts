@@ -10784,3 +10784,32 @@ describe("CDP worker beforeScriptExecution pause", () => {
       ).pipe(Effect.scoped)
   )
 })
+
+describe("Chromium certificate capability notes", () => {
+  it("reports acceptInsecureCerts and clientCertificates as partial with worker limitations", () => {
+    const info = new Browser.Info({
+      protocol: "cdp",
+      product: "HeadlessChrome/155.0.8059.79",
+      version: "155.0.8059.79",
+      revision: "test"
+    })
+    for (const ownership of ["launched", "attached"] as const) {
+      const capabilities = CdpAdapter.capabilities(info, ownership, true)
+      const acceptInsecure = capabilities.entries.find((entry) => entry.name === "acceptInsecureCerts")
+      assert.isDefined(acceptInsecure)
+      assert.strictEqual(acceptInsecure.status, "partial")
+      const acceptNotes = acceptInsecure.limitations.join(" ")
+      assert.include(acceptNotes, "dedicated workers")
+      assert.include(acceptNotes, "service-worker")
+      assert.include(acceptNotes, "shared-worker")
+
+      const clientCerts = capabilities.entries.find((entry) => entry.name === "clientCertificates")
+      assert.isDefined(clientCerts)
+      assert.strictEqual(clientCerts.status, "partial")
+      const clientNotes = clientCerts.limitations.join(" ")
+      assert.include(clientNotes, "dedicated workers")
+      assert.include(clientNotes, "service-worker")
+      assert.include(clientNotes, "shared-worker")
+    }
+  })
+})
