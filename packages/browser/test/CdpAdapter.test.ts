@@ -8461,7 +8461,8 @@ describe("CDP worker beforeScriptExecution pause", () => {
           params: { callFrames: [], reason: "instrumentation" }
         })
         yield* drain
-        const swMethods = () => commands.filter((command) => command.sessionId === "SW").map((command) => command.method)
+        const swMethods = () =>
+          commands.filter((command) => command.sessionId === "SW").map((command) => command.method)
         assert.strictEqual(swMethods().filter((method) => method === "Debugger.resume").length, 1)
         assert.strictEqual(swMethods().filter((method) => method === "Debugger.disable").length, 0)
 
