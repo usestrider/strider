@@ -34,6 +34,7 @@ import { serviceWorkerBlocking } from "./serviceWorkerBlocking.ts"
 import { serviceWorkers } from "./serviceWorkers.ts"
 import { sharedContextChecks } from "./sharedContextChecks.ts"
 import { slice } from "./slice.ts"
+import { stalledNavigation } from "./stalledNavigation.ts"
 import { stalledReadProbes } from "./stalledReadProbes.ts"
 import { storageExport } from "./storageExport.ts"
 import { storageReplacement } from "./storageReplacement.ts"
@@ -94,5 +95,6 @@ responseSecurityCases("Chromium", backend)
 serviceWorkers("Chromium", backend)
 serviceWorkerBlocking("Chromium", backend)
 baseUrl("Chromium", backend)
+stalledNavigation("Chromium", backend)
 childFrames("Chromium", backend)
 pendingNavigation("Chromium", backend)

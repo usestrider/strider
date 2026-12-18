@@ -2898,3 +2898,24 @@ does, whose launch flags Strider doesn't choose. The cost is that a test that ex
 back has to navigate or reload instead. Rejected: turning the cache off for the whole browser at launch, as Playwright
 does on Chromium, so that going back always makes a request, which hides those bugs; and turning it off only for pages
 with a route, since neither CDP nor WebDriver BiDi has a switch for one page.
+
+## Actions, reads, expectations, and evaluations wait for a frame's pending navigation
+
+When a cross-document navigation is already under way in a frame or any of its ancestors (including the page's main
+frame), actions, reads, expectations, and page or frame evaluations targeting that frame wait for the navigation to
+end — commit, fail, return 204, become a download, cancel, or be superseded — on every browser, then proceed on the
+resulting document. A child frame's navigation blocks only that child frame and its descendants, never the main frame
+or sibling frames, and `anyFrame` searches skip child frames that are currently navigating; same-document navigations
+never cause waiting. Navigation commands (`goto`, `reload`, `back`, `forward`), `Page.close`, declarations, existing
+`JSHandle` calls, guard disarms, and trace DOM captures do not wait. If the operation's deadline passes while waiting,
+it fails with `Timeout` whose `hint` and `message` name the pending navigation's URL (redacted by
+`Diagnostics.CurrentPreset`) and `PageNavigation.Id` (and expectations record that hint in `ExpectationFailed.history`),
+while `MayHaveBeenSent` still takes precedence once input or a call has been sent.
+
+Chromium holds replies to all `Runtime.*` calls into a frame until its pending cross-document navigation ends, and
+stock WebKit stops drawing animation frames while one is pending so pointer actionability checks stall on
+`NoRenderingOpportunity`. Only Firefox answers immediately against the outgoing document. Because that old document is
+already on its way out and neither Chromium nor stock WebKit lets Strider act on it reliably, waiting for the pending
+navigation to end is the one consistent behavior all three browsers share. Rejected: failing early on Chromium and
+stock WebKit while Firefox acts on the old document, which would split behavior by engine and break callers expecting
+the next page; and leaving the three browsers divergent with opaque deadline timeouts.

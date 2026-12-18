@@ -1330,6 +1330,10 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    *
    * **Gotchas**
    *
+   * If a cross-document navigation is already pending on the page, `evaluate` waits for it to end on every browser
+   * before running on the resulting document; if the deadline passes first, `Timeout` names the pending navigation
+   * (URL redacted by `Diagnostics.CurrentPreset` and navigation id).
+   *
    * Fails with `Unsupported` on WebKit, which has no isolated worlds (`isolatedWorlds`); use `evaluateInMainWorld`.
    *
    * **Example** (Reading the page's time as a `Date`)
@@ -1633,6 +1637,9 @@ export interface Page extends ReadonlyPage {
    *
    * **Gotchas**
    *
+   * If a cross-document navigation is already pending on the page, `evaluateInMainWorld` waits for it to end on every
+   * browser before running on the resulting document, naming the pending navigation on `Timeout`.
+   *
    * Page scripts can see and tamper with what runs here. Prefer `evaluate` unless you need the page's
    * globals. Wrap the call in `Page.withUserGesture` when the page checks for one.
    *
@@ -1657,6 +1664,9 @@ export interface Page extends ReadonlyPage {
    * Calls `fn` in the isolated world and returns its result as a handle, for values that can't come back by value.
    *
    * **Gotchas**
+   *
+   * Waits for any pending cross-document navigation on the page to end before acquiring a realm, naming the pending
+   * navigation on `Timeout`.
    *
    * Fails with `Unsupported` on WebKit, which has no isolated worlds (`isolatedWorlds`); use `evaluateInMainWorld`.
    *
@@ -1688,6 +1698,9 @@ export interface Page extends ReadonlyPage {
    * isolated worlds. Unlike `evaluateHandle`, it works on WebKit too.
    *
    * **Gotchas**
+   *
+   * Waits for any pending cross-document navigation on the page to end before acquiring a realm, naming the pending
+   * navigation on `Timeout`.
    *
    * Page scripts can see and tamper with what runs here. Prefer `evaluateHandle` unless you need the page's
    * globals.
