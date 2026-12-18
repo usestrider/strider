@@ -115,6 +115,73 @@ describe("SharedContext", () => {
       }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(Browser.layerTest(""))))
   )
 
+  it.effect("isolates the next guarded case when an interrupted page finalizer outlasts the test-finished hook", () =>
+    Effect.gen(function*() {
+      const shared = yield* SharedContext.Shared
+      const original = yield* shared.current
+      const { adapter } = modelOf(original)
+      const resolveRealm = adapter.realm
+      const reading = yield* Deferred.make<void>()
+      let stalled = false
+      const bounded = BoundedAdapter.make({
+        ...adapter,
+        realm: (document, world) =>
+          stalled
+            ? Deferred.succeed(reading, undefined).pipe(Effect.andThen(Effect.never))
+            : resolveRealm(document, world)
+      } as Adapter.AdapterConnection)
+      ;(adapter as { realm: typeof bounded.realm }).realm = bounded.realm
+
+      const first = yield* Effect.forkChild(guarded("stalled while closing", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.goto("https://example.test/")
+          stalled = true
+        })))
+      yield* Deferred.await(reading)
+      const interrupt = yield* Effect.forkChild(Fiber.interrupt(first), { startImmediately: true })
+      // On timeout Vitest awaits the running test in onTestFinished only until hookTimeout.
+      yield* TestClock.adjust("10 seconds")
+      const next = yield* Effect.forkChild(guarded("next passing case", () => shared.current), {
+        startImmediately: true
+      })
+      stalled = false
+      yield* TestClock.adjust("30 seconds")
+      yield* Fiber.join(interrupt)
+      assert.notStrictEqual(yield* Fiber.join(next), original)
+    }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(Browser.layerTest("")))))
+
+  it.effect("shares one recovered context across concurrent acquisitions in the next case", () =>
+    Effect.gen(function*() {
+      const shared = yield* SharedContext.Shared
+      const { adapter } = modelOf(yield* shared.current)
+      const create = adapter.createUserContext
+      let attempts = 0
+      const started = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      ;(adapter as { createUserContext: typeof create }).createUserContext = Effect.fnUntraced(
+        function*(...args: Parameters<typeof create>) {
+          if (++attempts === 1) return yield* Effect.die("replacement context unavailable")
+          yield* Deferred.succeed(started, undefined)
+          yield* Deferred.await(release)
+          return yield* create(...args)
+        }
+      )
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(shared.reset)))
+
+      yield* guarded("parallel acquisitions after failed replacement", () =>
+        Effect.gen(function*() {
+          const a = yield* Effect.forkChild(shared.current)
+          yield* Deferred.await(started)
+          const b = yield* Effect.forkChild(shared.current, { startImmediately: true })
+          yield* Deferred.succeed(release, undefined)
+          const first = yield* Fiber.join(a)
+          const second = yield* Fiber.join(b)
+          assert.strictEqual(first.id, second.id)
+          assert.strictEqual(attempts, 2)
+        }))
+    }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(Browser.layerTest("")))))
+
   it.effect("enforces the 5-second deadline on shared.read(page) when evaluate stalls", () =>
     Effect.gen(function*() {
       const shared = yield* SharedContext.Shared
@@ -389,6 +456,41 @@ describe("SharedContext", () => {
           yield* SharedContext.newPage
         }))
     }).pipe(Effect.scoped, Effect.provide(Layer.merge(SharedContext.layer(backend), backend)))
+  })
+
+  it.effect("recovers on the next case when recycling fails to launch the replacement browser", () => {
+    let launches = 0
+    const backend = Layer.effect(
+      Browser.Browser,
+      Effect.gen(function*() {
+        if (++launches === 2) return yield* Effect.fail("browser launch failed")
+        const browser = yield* Browser.Browser
+        let closed = false
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            closed = true
+          })
+        )
+        return new Proxy(browser, {
+          get: (target, key) => {
+            if (key !== "newContext") return Reflect.get(target, key)
+            return (...args: Parameters<Browser.Browser["newContext"]>) =>
+              closed ? Effect.die("context opened on a closed browser") : target.newContext(...args)
+          }
+        })
+      })
+    ).pipe(Layer.provide(Browser.layerTest("")))
+    const recycled = recycling(backend, 1)
+    return Effect.gen(function*() {
+      const shared = yield* SharedContext.Shared
+      const original = yield* shared.current
+      yield* Effect.scoped(original.newPage)
+      const reset = yield* Effect.exit(shared.reset)
+      assert.deepStrictEqual(Exit.findErrorOption(reset), Option.some("browser launch failed"))
+      const recovered = yield* shared.current
+      yield* Effect.scoped(recovered.newPage)
+      assert.strictEqual(launches, 3)
+    }).pipe(Effect.provide(SharedContext.layer(recycled)))
   })
 
   it.effect("gives readPage a fresh 5-second budget under an already-expired enclosing deadline", () =>
