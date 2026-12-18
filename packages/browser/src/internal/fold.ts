@@ -12,10 +12,12 @@
  * (`readable.ts`). The fold's tables, which find an entity by id, are its own, and its indexes of requests and
  * navigations are bounded (`networkIndex.ts`).
  */
+import * as Cause from "effect/Cause"
 import type * as Context from "effect/Context"
 import * as DateTime from "effect/DateTime"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Scope from "effect/Scope"
@@ -37,6 +39,7 @@ import * as Events from "./events.ts"
 import * as Execution from "./execution.ts"
 import * as Input from "./input.ts"
 import type * as Model from "./model.ts"
+import * as Navigated from "./navigated.ts"
 import * as NetworkIndex from "./networkIndex.ts"
 import type * as Obligations from "./obligations.ts"
 import * as Readable from "./readable.ts"
@@ -846,6 +849,7 @@ export const make = Effect.fnUntraced(function*(options: {
             }),
             closed: yield* Deferred.make<Target.CloseReason>(),
             input: yield* Semaphore.make(1),
+            inputGuard: { holds: 0, broken: false, pending: new Set() },
             inputState: Input.make(),
             frameRefs: { numbers: new Map(), last: 0 },
             navigated: Events.navigated(),
@@ -1140,6 +1144,26 @@ export const make = Effect.fnUntraced(function*(options: {
               ...state,
               navigating: state.navigating.filter((each) => each.navigation !== fact.navigation)
             }))
+            if (pending.inputGuard.pending.size > 0) {
+              const state = pending.state.getUnsafe()
+              for (const item of pending.inputGuard.pending) {
+                if (item.done || !documents.has(item.document)) continue
+                const polled = item.removal.pollUnsafe()
+                if (polled !== undefined) {
+                  const exit = Exit.isSuccess(polled) ? polled.value : polled
+                  if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause) && !pending.inputGuard.broken) {
+                    pending.inputGuard.broken = true
+                    yield* pending.input.resize(0)
+                  }
+                  continue
+                }
+                if (!item.holding && Navigated.pendingNavigation(state, pending.id, item.frame) === undefined) {
+                  item.holding = true
+                  pending.inputGuard.holds++
+                  yield* pending.input.resize(0)
+                }
+              }
+            }
           }
           const start = started.get(fact.navigation)
           if (Option.isSome(start)) {

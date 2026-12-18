@@ -28,6 +28,7 @@ import * as Option from "effect/Option"
 import { pipeArguments } from "effect/Pipeable"
 import * as Redacted from "effect/Redacted"
 import type * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as AriaRole from "../AriaRole.ts"
 import * as Deadline from "../Deadline.ts"
@@ -56,6 +57,7 @@ import * as Geometry from "./geometry.ts"
 import * as Input from "./input.ts"
 import * as Keys from "./keys.ts"
 import type { Locate, Owner } from "./locatorOwner.ts"
+import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Recorders from "./recorders.ts"
 import * as Runtime from "./runtime.ts"
@@ -2367,8 +2369,6 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         )
         startedRemovals.set(entry, removal)
         if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, entry.frame) !== undefined) {
-          pending.delete(entry)
-          remainingCleanup = [...pending]
           navigated ??= entry.frame
         } else {
           removals.push({ entry, removal })
@@ -2381,8 +2381,6 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         ).pipe(BrowserClock.until(record.budget.at))
         if (Option.isSome(settled)) {
           if (settled.value._tag === "Navigating") {
-            pending.delete(entry)
-            remainingCleanup = [...pending]
             navigated ??= entry.frame
           } else if (Exit.isSuccess(settled.value.exit)) {
             pending.delete(entry)
@@ -2499,60 +2497,139 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         const cleanupTargets = remainingCleanup ?? armed
         if (cleanupTargets.length === 0) return Effect.void
         return Effect.gen({ self: this }, function*() {
-          const toAwait = cleanupTargets.filter((entry) =>
-            Runtime.pendingNavigation(page.state.getUnsafe(), page.id, entry.frame) === undefined
-          )
-          const holdPermit = toAwait.length > 0
-          // Close the permit while we still own it when any non-navigating document still needs guard removal.
-          // Taking it again in the cleanup fiber would queue behind already waiting input, which must not run
-          // through the guard we are removing.
-          if (holdPermit) {
-            yield* this.owner.page.input.resize(0)
+          const cleanupId = record.id
+          const guardState = page.inputGuard
+          const navigationEnded = (frame: Target.NavigableId): Effect.Effect<void> =>
+            page.state.changes.pipe(
+              Stream.filter((state) => Runtime.pendingNavigation(state, page.id, frame) === undefined),
+              Stream.runHead,
+              Effect.flatMap(Option.match({
+                onNone: () => Effect.never,
+                onSome: () => Effect.void
+              }))
+            )
+          for (const entry of cleanupTargets) {
+            const removal = startedRemovals.get(entry) ?? (yield* Runtime.releaseInDocument(
+              this.owner.runtime,
+              entry.document,
+              { op: "fillDisarm", guard },
+              cleanupId
+            ).pipe(
+              Operation.detached,
+              Effect.exit,
+              Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true })
+            ))
+            const polled = removal.pollUnsafe()
+            if (polled !== undefined) {
+              const exit = Exit.isSuccess(polled) ? polled.value : polled
+              if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause)) {
+                guardState.broken = true
+                yield* page.input.resize(0)
+                yield* Effect.logWarning(
+                  "Native insertion guard cleanup failed; page input remains blocked. Close this page before sending more input.",
+                  { pageId: page.id, cause: exit.cause }
+                )
+              }
+              continue
+            }
+            const item: Model.PendingFillGuard = {
+              document: entry.document,
+              frame: entry.frame,
+              removal,
+              holding: false,
+              done: false
+            }
+            // Close the permit while we still own it for main-frame guards and any non-navigating child frame.
+            // Taking it again in the cleanup fiber would queue behind already waiting input, which must not run
+            // through the guard we are removing.
+            if (
+              entry.frame === page.id ||
+              Runtime.pendingNavigation(page.state.getUnsafe(), page.id, entry.frame) === undefined
+            ) {
+              item.holding = true
+              guardState.holds++
+              yield* page.input.resize(0)
+            }
+            guardState.pending.add(item)
+            const acquireHold = Effect.suspend(() => {
+              if (item.holding) return Effect.void
+              item.holding = true
+              guardState.holds++
+              return page.input.resize(0)
+            })
+            const releaseHold = Effect.suspend(() => {
+              if (!item.holding) return Effect.void
+              item.holding = false
+              guardState.holds--
+              return guardState.holds === 0 && !guardState.broken ? page.input.resize(1) : Effect.void
+            })
+            const releaseHoldWhileNavigating = Effect.suspend(() => {
+              if (
+                !item.holding ||
+                Runtime.pendingNavigation(page.state.getUnsafe(), page.id, item.frame) === undefined
+              ) {
+                return Effect.void
+              }
+              item.holding = false
+              guardState.holds--
+              return guardState.holds === 0 && !guardState.broken ? page.input.resize(1) : Effect.void
+            })
+            const failCleanup = (cause: Cause.Cause<unknown>) =>
+              Effect.suspend(() => {
+                guardState.broken = true
+                return page.input.resize(0).pipe(
+                  Effect.andThen(Effect.logWarning(
+                    "Native insertion guard cleanup failed; page input remains blocked. Close this page before sending more input.",
+                    { pageId: page.id, cause }
+                  ))
+                )
+              })
+            yield* Effect.gen(function*() {
+              while (true) {
+                const navigating = item.frame !== page.id &&
+                  Runtime.pendingNavigation(page.state.getUnsafe(), page.id, item.frame) !== undefined
+                if (!navigating) {
+                  yield* acquireHold
+                  const settled = item.frame === page.id
+                    ? yield* Effect.map(Fiber.join(item.removal), (exit) => ({ _tag: "Done" as const, exit }))
+                    : yield* Effect.raceFirst(
+                      Effect.map(Fiber.join(item.removal), (exit) => ({ _tag: "Done" as const, exit })),
+                      Effect.as(Runtime.navigationPending(page, item.frame), { _tag: "Navigating" as const })
+                    )
+                  if (settled._tag === "Done") {
+                    item.done = true
+                    guardState.pending.delete(item)
+                    if (Exit.isFailure(settled.exit) && !Cause.hasInterruptsOnly(settled.exit.cause)) {
+                      yield* failCleanup(settled.exit.cause)
+                    }
+                    yield* releaseHold
+                    return
+                  }
+                  yield* releaseHoldWhileNavigating
+                  continue
+                }
+                yield* releaseHoldWhileNavigating
+                const settled = yield* Effect.raceFirst(
+                  Effect.map(Fiber.join(item.removal), (exit) => ({ _tag: "Done" as const, exit })),
+                  Effect.as(navigationEnded(item.frame), { _tag: "Ended" as const })
+                )
+                if (settled._tag === "Done") {
+                  item.done = true
+                  guardState.pending.delete(item)
+                  if (Exit.isFailure(settled.exit) && !Cause.hasInterruptsOnly(settled.exit.cause)) {
+                    yield* failCleanup(settled.exit.cause)
+                  }
+                  yield* releaseHold
+                  return
+                }
+              }
+            }).pipe(
+              Operation.named(`${operation}.guardCleanup`, { attributes: { "browser.page.id": page.id } }),
+              Operation.detached,
+              // The interrupted caller returns promptly, including when a dialog holds the browser command.
+              Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true })
+            )
           }
-          yield* Effect.gen({ self: this }, function*() {
-            const cleanup = yield* Operation.record
-            const removals = yield* Effect.forEach(cleanupTargets, (entry) => {
-              const existing = startedRemovals.get(entry)
-              if (existing !== undefined) {
-                return Effect.succeed({ entry, removal: existing })
-              }
-              return Runtime.releaseInDocument(
-                this.owner.runtime,
-                entry.document,
-                { op: "fillDisarm", guard },
-                cleanup.id
-              ).pipe(
-                Operation.detached,
-                Effect.exit,
-                Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true }),
-                Effect.map((removal) => ({ entry, removal }))
-              )
-            })
-            if (!holdPermit) return
-            const results = yield* Effect.forEach(removals, ({ entry, removal }) => {
-              if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, entry.frame) !== undefined) {
-                return Effect.succeed(Exit.void)
-              }
-              return Effect.raceFirst(
-                Fiber.join(removal),
-                Effect.as(Runtime.navigationPending(page, entry.frame), Exit.void)
-              )
-            })
-            const failed = results.find(Exit.isFailure)
-            if (failed !== undefined) return yield* Effect.failCause(failed.cause)
-            yield* this.owner.page.input.resize(1)
-          }).pipe(
-            Operation.named(`${operation}.guardCleanup`, { attributes: { "browser.page.id": this.owner.page.id } }),
-            Operation.detached,
-            Effect.catchCause((cause) =>
-              Effect.logWarning(
-                "Native insertion guard cleanup failed; page input remains blocked. Close this page before sending more input.",
-                { pageId: this.owner.page.id, cause }
-              )
-            ),
-            // The interrupted caller returns promptly, including when a dialog holds the browser command.
-            Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true })
-          )
         })
       }
     )

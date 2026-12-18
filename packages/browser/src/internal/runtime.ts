@@ -42,6 +42,7 @@ import * as BrowserClock from "./browserClock.ts"
 import type * as Clock from "./clock.ts"
 import * as Engine from "./engine.ts"
 import type * as Model from "./model.ts"
+import * as Navigated from "./navigated.ts"
 import * as Operation from "./operation.ts"
 import * as Spans from "./spans.ts"
 
@@ -170,23 +171,7 @@ const gone = (target: Target.Description, reason: Target.CloseReason, id: Diagno
  * including `page`), or `undefined` when none is pending. A child frame's navigation does not block its parent or
  * sibling frames; an ancestor's or the main frame's blocks every descendant frame.
  */
-export const pendingNavigation = (
-  state: Model.PageState,
-  page: Target.NavigableId,
-  frame: Target.NavigableId
-): Model.PendingNavigation | undefined => {
-  if (state.navigating.length === 0) return undefined
-  if (frame === page) return state.navigating.findLast((each) => each.frame === page)
-  const chain = new Set<Target.NavigableId>([page, frame])
-  let current = frame
-  while (current !== page) {
-    const entry = state.frames.find((each) => each.id === current)
-    if (entry === undefined || chain.has(entry.parent)) break
-    chain.add(entry.parent)
-    current = entry.parent
-  }
-  return state.navigating.findLast((each) => chain.has(each.frame))
-}
+export const pendingNavigation = Navigated.pendingNavigation
 
 /** The timeout hint naming a pending cross-document navigation, its URL redacted under `preset`. */
 export const pendingNavigationHint = (
@@ -1886,21 +1871,29 @@ export const releaseInDocument = (
     const entry = runtime.model.document(document)
     if (Option.isNone(entry)) return Effect.void
     let gone = false
-    return callInDocument(
-      runtime,
-      document,
-      Engine.run,
-      JSON.stringify(request),
-      id,
-      undefined,
-      true,
-      engineRealm(runtime, document),
-      () => {
-        gone = true
-      }
+    return Effect.raceFirst(
+      Effect.map(
+        callInDocument(
+          runtime,
+          document,
+          Engine.run,
+          JSON.stringify(request),
+          id,
+          undefined,
+          true,
+          engineRealm(runtime, document),
+          () => {
+            gone = true
+          }
+        ),
+        (value) => ({ _tag: "Value" as const, value })
+      ),
+      Effect.as(Deferred.await(entry.value.ended), { _tag: "Ended" as const })
     ).pipe(
-      Effect.flatMap((value) =>
+      Effect.flatMap((settled) =>
         Effect.gen(function*() {
+          if (settled._tag === "Ended") return
+          const value = settled.value
           if (request.op !== "fillDisarm" || Option.isNone(runtime.model.document(document))) return
           if (
             Option.isSome(value) && value.value.type === "string" &&

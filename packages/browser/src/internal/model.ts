@@ -14,6 +14,7 @@
 import type * as DateTime from "effect/DateTime"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import type * as Exit from "effect/Exit"
 import type * as Fiber from "effect/Fiber"
 import type * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as Option from "effect/Option"
@@ -437,6 +438,32 @@ export interface PendingNavigation {
   readonly url: Url.Url
 }
 
+/**
+ * The latest cross-document navigation currently under way in `frame` or any of its ancestors up to `page` (always
+ * including `page`), or `undefined` when none is pending. A child frame's navigation does not block its parent or
+ * sibling frames; an ancestor's or the main frame's blocks every descendant frame.
+ */
+export { pendingNavigation } from "./navigated.ts"
+
+/** An unconfirmed fill-guard removal tracked across pending navigations on its page. */
+export interface PendingFillGuard {
+  readonly document: Target.DocumentId
+  readonly frame: Target.NavigableId
+  readonly removal: Fiber.Fiber<Exit.Exit<void, unknown>>
+  holding: boolean
+  done: boolean
+}
+
+/**
+ * Page-level native insertion guard cleanup state: active holds keeping `input` closed, whether an unconfirmed
+ * cleanup failure permanently closed `input`, and removals still in flight across pending navigations.
+ */
+export interface InputGuardState {
+  holds: number
+  broken: boolean
+  readonly pending: Set<PendingFillGuard>
+}
+
 /** Everything about a page that changes: what the browser says of it, and the caller's settings for it. */
 export interface PageState {
   /** Active dialog details, independent of the bounded event history. */
@@ -479,6 +506,8 @@ export interface PageEntry {
   readonly closed: Deferred.Deferred<Target.CloseReason>
   /** Input to one page is serialized (CONCEPTS.md §5). */
   readonly input: Semaphore.Semaphore
+  /** Fill-guard cleanup holds and failure state guarding `input` across pending navigations. */
+  readonly inputGuard: InputGuardState
   /**
    * The keys and buttons held and the pointer's position, which every gesture is built from: written only by the
    * gesture holding `input`, the one state the fold doesn't write (CONCEPTS.md §5).
