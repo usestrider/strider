@@ -5,6 +5,7 @@ import {
   NetworkRequest,
   NetworkResponse,
   type Page,
+  type PageNavigation,
   Target,
   type Url,
   type UserContext
@@ -428,5 +429,133 @@ describe("Early fulfilled body lifetime", () => {
       }
       yield* fold.sink({ _tag: "RequestSent", request: pending })
       assert.deepStrictEqual(Option.getOrThrow(fold.hop(pending.hop)).fulfilled, Option.some(body))
+    }))
+
+  it.effect("ignores late fold.fulfilled for unissued or withdrawn hops without evicting pending bodies", () =>
+    Effect.gen(function*() {
+      const fold = yield* Fold.make({ release: () => Effect.void })
+      const pending = request(0, { _tag: "Unattributed" })
+      const body = new TextEncoder().encode("still pending")
+      yield* fold.sink({ _tag: "HopIssued", hop: pending.hop })
+      fold.fulfilled(pending.hop, Option.some(body))
+      for (let id = 1; id <= Fold.maxHops + 5; id++) {
+        const unissued = request(id, { _tag: "Unattributed" })
+        fold.fulfilled(unissued.hop, Option.some(new Uint8Array([1])))
+      }
+      for (let id = Fold.maxHops + 6; id <= Fold.maxHops * 2 + 10; id++) {
+        const withdrawn = request(id, { _tag: "Unattributed" })
+        yield* fold.sink({ _tag: "HopIssued", hop: withdrawn.hop })
+        yield* fold.sink({ _tag: "HopWithdrawn", hop: withdrawn.hop, targetClosed: false })
+        fold.fulfilled(withdrawn.hop, Option.some(new Uint8Array([2])))
+      }
+      const unissuedLater = request(1, { _tag: "Unattributed" })
+      yield* fold.sink({ _tag: "RequestSent", request: unissuedLater })
+      assert.isTrue(Option.isNone(Option.getOrThrow(fold.hop(unissuedLater.hop)).fulfilled))
+      yield* fold.sink({ _tag: "RequestSent", request: pending })
+      assert.deepStrictEqual(Option.getOrThrow(fold.hop(pending.hop)).fulfilled, Option.some(body))
+    }))
+
+  it.effect("drops early fulfilled bodies when HopIssued overflows maxHops", () =>
+    Effect.gen(function*() {
+      const fold = yield* Fold.make({ release: () => Effect.void })
+      const overflowed = request(0, { _tag: "Unattributed" })
+      yield* fold.sink({ _tag: "HopIssued", hop: overflowed.hop })
+      fold.fulfilled(overflowed.hop, Option.some(new TextEncoder().encode("dropped")))
+      for (let id = 1; id <= Fold.maxHops; id++) {
+        yield* fold.sink({ _tag: "HopIssued", hop: request(id, { _tag: "Unattributed" }).hop })
+      }
+      assert.isTrue(Option.isNone(fold.issuedHop(overflowed.hop)))
+      yield* fold.sink({ _tag: "RequestSent", request: overflowed })
+      assert.isTrue(Option.isNone(Option.getOrThrow(fold.hop(overflowed.hop)).fulfilled))
+    }))
+})
+
+describe("Provisional hop adoption", () => {
+  it.effect("transfers early fulfilled/continued state, resolves aliases, and settles issuedHop waiters", () =>
+    Effect.gen(function*() {
+      const fold = yield* Fold.make({ release: () => Effect.void })
+      const provisional = "request-provisional.0" as NetworkRequest.HopId
+      const navigation = "nav-1" as PageNavigation.Id
+      const real = new NetworkRequest.NetworkRequest({
+        ...request(1, { _tag: "Document", navigable: page, navigation: Option.some(navigation) }),
+        hop: "request-1.1" as NetworkRequest.HopId
+      })
+      const body = new TextEncoder().encode("before RequestSent")
+      const continued = {
+        url: "https://example.com/rewritten" as Url.Url,
+        method: "POST" as const,
+        headers: Option.some({ "x-test": "1" }),
+        body: Option.none()
+      }
+      yield* fold.sink({ _tag: "HopIssued", hop: provisional })
+      const issued = Option.getOrThrow(fold.issuedHop(provisional))
+      fold.fulfilled(provisional, Option.some(body))
+      yield* fold.continued(provisional, continued)
+      yield* fold.sink({ _tag: "RequestSent", request: real, adopted: provisional })
+
+      const settled = yield* Deferred.await(issued)
+      assert.strictEqual(settled._tag, "Reported")
+      if (settled._tag !== "Reported") return
+      const kept = Option.getOrThrow(fold.hop(real.hop))
+      assert.strictEqual(settled.hop, kept)
+      assert.strictEqual(Option.getOrThrow(fold.hop(provisional)), kept)
+      assert.deepStrictEqual(kept.fulfilled, Option.some(body))
+      assert.deepStrictEqual((yield* kept.state.get).continued, Option.some(continued))
+
+      const response = new NetworkResponse.NetworkResponse({
+        hop: real.hop,
+        url: real.url,
+        status: 200 as NetworkResponse.StatusCode,
+        statusText: "OK",
+        httpVersion: Option.none(),
+        serverAddress: Option.none(),
+        securityDetails: Option.none(),
+        headerFields: [],
+        headers: Headers.empty,
+        servedBy: "route",
+        at: real.at
+      })
+      yield* fold.sink({ _tag: "ResponseReceived", response })
+      assert.deepStrictEqual(fold.response(provisional), Option.some(response))
+
+      // Re-issuing an already-adopted provisional hop is ignored even after the real hop is evicted.
+      for (let id = 2; id <= Fold.maxHops + 2; id++) {
+        yield* fold.sink({ _tag: "RequestSent", request: request(id, { _tag: "Unattributed" }) })
+      }
+      assert.isTrue(Option.isNone(fold.hop(real.hop)))
+      yield* fold.sink({ _tag: "HopIssued", hop: provisional })
+      assert.isTrue(Option.isNone(fold.issuedHop(provisional)))
+    }))
+
+  it.effect("routes post-RequestSent fulfilled, rollback, and continued calls through the adopted alias", () =>
+    Effect.gen(function*() {
+      const fold = yield* Fold.make({ release: () => Effect.void })
+      const provisional = "request-provisional.0" as NetworkRequest.HopId
+      const real = new NetworkRequest.NetworkRequest({
+        ...request(1, { _tag: "Unattributed" }),
+        hop: "request-1.1" as NetworkRequest.HopId
+      })
+      const body = new TextEncoder().encode("after RequestSent")
+      const continued = {
+        url: real.url,
+        method: "GET" as const,
+        headers: Option.some({ "x-added": "yes" }),
+        body: Option.none()
+      }
+      yield* fold.sink({ _tag: "HopIssued", hop: provisional })
+      yield* fold.sink({ _tag: "RequestSent", request: real, adopted: provisional })
+
+      fold.fulfilled(provisional, Option.some(body))
+      assert.deepStrictEqual(Option.getOrThrow(fold.hop(real.hop)).fulfilled, Option.some(body))
+      // Rollback clears the fulfilled body on the real hop.
+      fold.fulfilled(provisional, Option.none())
+      assert.isTrue(Option.isNone(Option.getOrThrow(fold.hop(real.hop)).fulfilled))
+
+      yield* fold.continued(provisional, continued)
+      assert.deepStrictEqual((yield* Option.getOrThrow(fold.hop(real.hop)).state.get).continued, Option.some(continued))
+
+      // Disconnecting clears adopted aliases.
+      yield* fold.loseConnection(new Target.ConnectionLost({}))
+      assert.isTrue(Option.isNone(fold.hop(provisional)))
     }))
 })

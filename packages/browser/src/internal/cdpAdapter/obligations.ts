@@ -28,7 +28,7 @@ import {
   type Answer,
   type Attribution,
   credentialsScope,
-  dropPending,
+  dropPendingEntry,
   endObligations,
   type Event,
   frameOf,
@@ -108,8 +108,8 @@ const authNetworkId = (
   direct: RequestEntry | undefined = requestPausedAs(state, target, requestId)
 ) => {
   if (direct !== undefined) return direct.requestId
-  const pending = [...state.pendingAttribution].find(([, entry]) =>
-    entry.pausedOn === target && entry.fetchId === requestId
+  const pending = [...state.pendingAttribution].find(([, queue]) =>
+    queue.some((entry) => entry.pausedOn === target && entry.fetchId === requestId)
   )
   return pending?.[0].slice(requestKey(target, "").length) ?? target.unroutedAuthPauses?.get(requestId)
 }
@@ -247,11 +247,24 @@ const paused = (
     ;(target.unroutedAuthPauses ??= new Map()).set(params.requestId, params.networkId)
   }
   const key = params.networkId === undefined ? undefined : requestKey(target, params.networkId)
-  const attribution = request?.attribution ?? (key === undefined ?
-    undefined :
-    state.pendingAttribution.get(key) ?? { target, fulfilled: false })
-  if (request === undefined && key !== undefined && attribution !== undefined) {
-    state.pendingAttribution.set(key, attribution)
+  let attribution: Attribution | undefined = request?.attribution
+  if (attribution === undefined && key !== undefined) {
+    let queue = state.pendingAttribution.get(key)
+    attribution = queue?.find((entry) => entry.fetchId === params.requestId)
+    if (attribution === undefined) {
+      attribution = {
+        target,
+        fulfilled: false,
+        redirectedFrom: params.redirectedRequestId,
+        url: params.request.url
+      }
+      if (queue === undefined) {
+        queue = [attribution]
+        state.pendingAttribution.set(key, queue)
+      } else {
+        queue.push(attribution)
+      }
+    }
   }
   if (attribution !== undefined) {
     attribution.fetchId = params.requestId
@@ -306,9 +319,12 @@ const paused = (
         headers: params.responseHeaders ?? []
       }
   })
-  // A pause can come before its request's Network event; the hop it names is the one that event takes
+  // A pause can come before its request's Network event: an unredirected initial hop reserves its request id, while
+  // an early-paused redirect hop takes a provisional hop id that `RequestSent` adopts onto the real hop
   const hop = request?.hop ??
-    (attribution === undefined ? state.ids.hop(state.ids.request(), 0) : pendingHop(state, attribution))
+    (attribution === undefined
+      ? state.ids.hop(state.ids.request(), 0)
+      : pendingHop(state, attribution, known !== undefined || attribution.redirectedFrom !== undefined))
   state.buffer.emit({
     _tag: "ObligationOpened",
     obligation,
@@ -599,6 +615,16 @@ const decide = (
           : { headers: Object.entries(headers).map(([name, value]) => ({ name, value })) }),
         ...(overrides?.body === undefined ? {} : { postData: Kit.encodeBase64(overrides.body) })
       }).pipe(on)
+      const withContinuedUrl = <A, E>(effect: Effect.Effect<A, E>): Effect.Effect<A, E> => {
+        if (overrides?.url === undefined || obligation.attribution === undefined) return effect
+        const attribution = obligation.attribution
+        const before = attribution.continuedUrl
+        attribution.continuedUrl = overrides.url
+        return Effect.onError(effect, () =>
+          Effect.sync(() => {
+            if (attribution.continuedUrl === overrides.url) attribution.continuedUrl = before
+          }))
+      }
       // A route's change is measured against the headers it saw, the carried change already applied
       const seen = obligation.carried === undefined
         ? obligation.headers
@@ -606,20 +632,22 @@ const decide = (
       const change = obligation.phase === "request" && headers !== undefined
         ? Kit.composeHeaderChanges(obligation.carried, Kit.headerChange(headers, seen))
         : undefined
-      if (change === undefined || obligation.networkId === undefined) return send
+      if (change === undefined || obligation.networkId === undefined) return withContinuedUrl(send)
       // Each later hop of the chain carries the change, so every request pauses until the chain ends, whatever
       // its URL: a pattern can't say which URL a redirect goes to
       const networkId = obligation.networkId
       const entry = { target: obligation.target, change }
       state.carried.set(networkId, entry)
       // A record whose patterns couldn't be installed is rolled back
-      return carryIntercepts(state, obligation.target).pipe(
-        Effect.onError(() =>
-          Effect.sync(() => {
-            if (state.carried.get(networkId) === entry) state.carried.delete(networkId)
-          })
-        ),
-        Effect.andThen(send)
+      return withContinuedUrl(
+        carryIntercepts(state, obligation.target).pipe(
+          Effect.onError(() =>
+            Effect.sync(() => {
+              if (state.carried.get(networkId) === entry) state.carried.delete(networkId)
+            })
+          ),
+          Effect.andThen(send)
+        )
       )
     }
     case "ContinueResponse": {
@@ -775,7 +803,7 @@ export const resolve = Effect.fnUntraced(
           })
         )
         if (decision._tag === "Fail" && obligation.networkId !== undefined) {
-          dropPending(state, requestKey(obligation.target, obligation.networkId))
+          dropPendingEntry(state, requestKey(obligation.target, obligation.networkId), obligation.attribution)
         }
         if (!state.obligations.delete(id)) return yield* Effect.fail(Kit.ended({ _tag: "Obligation", id }))
         yield* state.buffer.run(() =>
