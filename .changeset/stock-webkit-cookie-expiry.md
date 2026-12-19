@@ -2,4 +2,4 @@
 "@usestrider/browser": patch
 ---
 
-Preserve persistent cookie expiry when listing cookies in stock WebKit and when setting cookies through an attached browser. Listed cookies can be set back with their original expiry.
+Stock WebKit now lists the correct expiry for persistent cookies. A listed cookie keeps its expiry when set back. Stock WebKit browsers attached through the remote inspector now keep cookies set with a future expiry. Previously, those cookies were dropped immediately as expired.
