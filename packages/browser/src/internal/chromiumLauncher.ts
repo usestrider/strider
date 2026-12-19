@@ -239,7 +239,16 @@ export const launchWithPort = Effect.fnUntraced(function*(
   const path = yield* Launch.executable(options.executablePath)
   const userDataDir = yield* Launch.profileDirectory(options, "strider-chromium-")
   const previous = yield* DevToolsActivePort.snapshot(userDataDir).pipe(
-    Effect.catch((error) => Launch.refused(`Couldn't read the previous DevToolsActivePort: ${error.message}`))
+    Effect.catch((error) =>
+      Launch.fail(
+        new Browser.ProfileUnavailable({
+          path: `${userDataDir}/DevToolsActivePort`,
+          hint: `Couldn't read the previous DevToolsActivePort: ${error.message}`,
+          cause: error
+        }),
+        "read the profile"
+      )
+    )
   )
   const args = argsFor(options, userDataDir, "port")
   const callerPort = debuggingPort(options.args ?? [])
