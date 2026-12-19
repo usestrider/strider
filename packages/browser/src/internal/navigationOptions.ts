@@ -23,25 +23,22 @@ export const decodeLoadState = Schema.decodeUnknownOption(LoadState)
 const decodeReferrerPolicy = Schema.decodeUnknownOption(ReferrerPolicy)
 const decodeAccept = Schema.decodeUnknownOption(Schema.Array(GotoAccept))
 
-/** Describes an input without coercing objects or calling their serialization hooks. */
-const show = (value: unknown): string => {
+/** Reports only the type or shape of a rejected input. */
+const describeType = (value: unknown): string => {
   if (value === null) return "null"
-  switch (typeof value) {
-    case "object":
-      return "an object"
-    case "function":
-      return "a function"
-    case "string":
-      return JSON.stringify(value)
-    case "bigint":
-      return `${value}n`
-    default:
-      return String(value)
+  const type = typeof value
+  if (type === "undefined") return "undefined"
+  if (type !== "object") return `a ${type}`
+  try {
+    return Array.isArray(value) ? "an array" : "an object"
+  } catch {
+    // Array.isArray throws for a revoked proxy.
+    return "an object"
   }
 }
 
 const invalid = (input: string, expected: string, value: unknown) =>
-  new Reason.InvalidInput({ input, expected, hint: `received ${show(value)}` })
+  new Reason.InvalidInput({ input, expected, hint: `received ${describeType(value)}` })
 
 const choices = (literals: ReadonlyArray<string>) => literals.map((literal) => JSON.stringify(literal)).join(" or ")
 
