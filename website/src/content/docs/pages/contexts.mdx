@@ -398,10 +398,11 @@ const signedIn = Effect.fn("signedIn")(function*() {
 
 - In memory, its secrets are `Redacted`. `StorageState.Json` writes them out in full: keep the file out of version
   control.
-- Origin-private files need a browser that has them and a secure origin: HTTPS, or HTTP on a loopback host such as
-  `localhost` or `127.0.0.1`. For a partitioned origin, the top-level origin it was saved under must qualify too. A
-  state with files for any other origin, or any state with files on WebKit, which has none, is refused before a
-  context is made or its storage replaced.
+- Restoring origin-private files needs a browser that supports them and a secure origin: HTTPS, or HTTP on a loopback
+  host such as `localhost` or `127.0.0.1`. For a partitioned origin, the top-level origin it was saved under must
+  qualify too. A state containing origin-private files for any other origin, or any state containing them on stock
+  WebKit (`storageState.opfs` is `unsupported`, including on a persistent attach where the page exposes them), is
+  refused before a context is made or its storage replaced.
 - Firefox restores a state's partitioned cookies, each in its top-level site's partition, but exports every cookie
   as `Unpartitioned`, since its list doesn't say which partition a cookie is in. A state saved there and restored
   sends a cross-site frame's cookie to top-level pages too. A partition with a cross-site ancestor
@@ -592,5 +593,6 @@ apart from the site's own restores it: Chromium and Firefox do, and stock WebKit
 with its ancestor origins.
 
 This is **not full Playwright equivalence**: it requires opt-in, preserves cache and service-worker registrations,
-and refuses held virtual authenticators. On WebKit, which has no origin-private files, a state that has some is
-refused before anything changes.
+and refuses held virtual authenticators. On stock WebKit, Strider refuses a state containing origin-private files
+(`storageState.opfs` is `unsupported`, including on a persistent attach where the page exposes them) before anything
+changes.
