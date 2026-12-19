@@ -1,7 +1,7 @@
 /**
  * Stock WebKit launched in automation mode: its Automation sessions, a context's browser process each
  * (`webkitAutomation.ts`), make and drive what its inspector only looks at. A page is paired with its Automation
- * handle by its document's time origin; its dialogs are found by asking, since Automation reports none on its own
+ * handle by a temporary mark on its window; its dialogs are found by asking, since Automation reports none on its own
  * (QUIRKS.md, Q206); and the viewport is the window's size.
  */
 import * as Deferred from "effect/Deferred"
@@ -65,11 +65,10 @@ export const resultOf = (result: string): Option.Option<unknown> => {
     return Option.none()
   }
 }
-const timeOrigin = "function() { return performance.timeOrigin }"
 
 /**
- * A page's two names: Automation's handle and the inspector's target, paired by the document's time origin, which
- * both read and neither writes (QUIRKS.md, Q219). A handle found now is stored with the page's setup still to run
+ * A page's two names: Automation's handle and the inspector's target, paired by a temporary window mark.
+ * A handle found now is stored with the page's setup still to run
  * (`fresh`), which the caller runs once it has released the pairing permit.
  */
 interface Paired {
@@ -83,32 +82,47 @@ const pairOnce = Effect.fnUntraced(function*(state: State, page: PageEntry) {
   if (known !== undefined) return Option.some<Paired>({ handle: known, fresh: undefined })
   const process = yield* processOfContext(state, page.context)
   const target = page.target
-  if (target === undefined || target.ended) return Option.none<Paired>()
-  const ours = yield* Runtime.evaluate({ expression: "performance.timeOrigin", returnByValue: true }).pipe(
-    Protocol.on(target.session),
-    Effect.map((reply) => reply.result.value as number),
-    Effect.option
-  )
-  if (Option.isNone(ours)) return Option.none<Paired>()
-  const { contexts: listed } = yield* automationOf(process, Automation.getBrowsingContexts())
-  for (const candidate of listed) {
-    if (candidate.handle === process.anchor || state.pairedHandles.has(candidate.handle)) continue
-    const theirs = yield* automationOf(
-      process,
-      Automation.evaluateJavaScriptFunction({
-        browsingContextHandle: candidate.handle,
-        function: timeOrigin,
-        arguments: []
-      })
-    ).pipe(Effect.map(({ result }) => resultOf(result)), Effect.orElseSucceed(() => Option.none()))
-    if (Option.isSome(theirs) && theirs.value === ours.value) {
-      state.pageHandles.set(page, candidate.handle)
-      state.pairedHandles.add(candidate.handle)
-      page.setup = Deferred.makeUnsafe()
-      return Option.some<Paired>({ handle: candidate.handle, fresh: process })
+  if (target === undefined || target.ended || page.ended) return Option.none<Paired>()
+  const { contexts } = yield* automationOf(process, Automation.getBrowsingContexts())
+  const candidates = contexts.filter(({ handle }) => handle !== process.anchor && !state.pairedHandles.has(handle))
+  if (candidates.length === 0 || page.ended || target.ended || page.target !== target) return Option.none<Paired>()
+
+  // Concurrent pages can share a time origin. Confirm that both sessions reach the same window.
+  const mark = JSON.stringify(`__strider_page_${crypto.randomUUID().replaceAll("-", "")}`)
+  const onTarget = (expression: string) =>
+    Runtime.evaluate({ expression, returnByValue: true, doNotPauseOnExceptionsAndMuteConsole: true }).pipe(
+      Protocol.on(target.session)
+    )
+  const matched = yield* Effect.gen(function*() {
+    const set = yield* onTarget(`Object.defineProperty(window, ${mark}, { value: true, configurable: true }); true`)
+      .pipe(Effect.option)
+    if (Option.isNone(set) || set.value.wasThrown || set.value.result.value !== true) return Option.none()
+    for (const { handle } of candidates) {
+      const seen = yield* automationOf(
+        process,
+        Automation.evaluateJavaScriptFunction({
+          browsingContextHandle: handle,
+          function: `function() { return Object.hasOwn(window, ${mark}) }`,
+          arguments: []
+        })
+      ).pipe(Effect.map(({ result }) => resultOf(result)), Effect.orElseSucceed(() => Option.none()))
+      if (Option.isSome(seen) && seen.value === true) return Option.some(handle)
     }
-  }
-  return Option.none<Paired>()
+    return Option.none<Automation.BrowsingContextHandle>()
+  }).pipe(
+    Effect.ensuring(
+      Effect.suspend(() =>
+        target.ended ? Effect.void : Viewport.cleanup(onTarget(`delete window[${mark}]`)).pipe(Effect.ignore)
+      )
+    )
+  )
+  if (Option.isNone(matched) || page.ended || target.ended || page.target !== target) return Option.none<Paired>()
+
+  const handle = matched.value
+  state.pageHandles.set(page, handle)
+  state.pairedHandles.add(handle)
+  page.setup = Deferred.makeUnsafe()
+  return Option.some<Paired>({ handle, fresh: process })
 })
 
 // Settles the page's setup with how it ended; one interrupted, as when the connection closes, is the page gone

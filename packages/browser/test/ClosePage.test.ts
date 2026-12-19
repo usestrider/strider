@@ -13,6 +13,7 @@ import * as Fiber from "effect/Fiber"
 import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import * as vm from "node:vm"
 import type * as BrowserBidi from "../src/bidi-protocol/Browser.ts"
 import type * as BrowsingContext from "../src/bidi-protocol/BrowsingContext.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
@@ -73,8 +74,11 @@ const refused = (method: string) =>
 // ── Stock WebKit ──────────────────────────────────────────────────────────────────────────────────────────
 
 const makeWebKit = Effect.fnUntraced(function*(
-  send: (command: Protocol.Command<string, unknown, unknown>) => Effect.Effect<unknown, Protocol.ProtocolError>,
-  options: { readonly paired?: boolean; readonly timeOrigin?: number } = {}
+  send: (
+    command: Protocol.Command<string, unknown, unknown>,
+    windowContext: vm.Context
+  ) => Effect.Effect<unknown, Protocol.ProtocolError>,
+  options: { readonly paired?: boolean } = {}
 ) {
   const ids = Kit.makeIds()
   const context = {
@@ -85,10 +89,17 @@ const makeWebKit = Effect.fnUntraced(function*(
   } as WebKitState.ContextEntry
   const ready = yield* Deferred.make<void, Adapter.AdapterError>()
   yield* Deferred.succeed(ready, undefined)
+  const window: Record<string, unknown> = {}
+  window.window = window
+  const windowContext = vm.createContext(window)
   const target = {
     ended: false,
     session: {
-      send: () => Effect.succeed({ result: { value: options.timeOrigin ?? 42 } }),
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.sync(() => {
+          const { expression } = command.params as { readonly expression: string }
+          return { result: { value: vm.runInContext(expression, windowContext) } }
+        }),
       ended: Effect.never
     }
   } as unknown as WebKitState.TargetEntry
@@ -105,7 +116,7 @@ const makeWebKit = Effect.fnUntraced(function*(
   const process = {
     key: "context",
     anchor: "anchor" as Automation.BrowsingContextHandle,
-    automation: { send }
+    automation: { send: (command: Protocol.Command<string, unknown, unknown>) => send(command, windowContext) }
   } as unknown as WebKitProcess.Process
   const started: Array<Fiber.Fiber<unknown, unknown>> = []
   yield* Effect.addFinalizer(() => Fiber.interruptAll(started))
@@ -127,7 +138,7 @@ const makeWebKit = Effect.fnUntraced(function*(
       }
     }
   } as unknown as WebKitState.State
-  return { state, page, handle }
+  return { state, page, handle, window }
 })
 
 describe("stock WebKit closePageLaunched", () => {
@@ -201,8 +212,8 @@ describe("stock WebKit closePageLaunched", () => {
       const sent: Array<string> = []
       const listing = yield* Deferred.make<void>()
       const releaseListing = yield* Deferred.make<void>()
-      const { page, state } = yield* makeWebKit(
-        (command) => {
+      const { page, state, window } = yield* makeWebKit(
+        (command, windowContext) => {
           sent.push(command.method)
           switch (command.method) {
             case "Automation.getBrowsingContexts":
@@ -211,14 +222,19 @@ describe("stock WebKit closePageLaunched", () => {
                 Effect.as({ contexts: [{ handle: "handle-1" }] })
               )
             case "Automation.evaluateJavaScriptFunction":
-              return Effect.succeed({ result: "42" })
+              return Effect.sync(() => {
+                const params = command.params as Automation.EvaluateJavaScriptFunctionParams
+                assert.strictEqual(params.browsingContextHandle, "handle-1")
+                const probe = vm.runInContext(`(${params.function})`, windowContext) as () => boolean
+                return { result: JSON.stringify(probe()) }
+              })
             case "Automation.isShowingJavaScriptDialog":
               return Effect.succeed({ result: false })
             default:
               return Effect.succeed({})
           }
         },
-        { paired: false, timeOrigin: 42 }
+        { paired: false }
       )
       const first = yield* WebKitAutomation.closePageLaunched(state, page.id, {
         runBeforeUnload: false,
@@ -241,6 +257,7 @@ describe("stock WebKit closePageLaunched", () => {
       )
       assert.deepStrictEqual(page.closing, new Target.PageClosed({ by: "command", reason: "Popup first" }))
       assert.strictEqual(page.closeConfirmed, true)
+      assert.deepStrictEqual(Object.getOwnPropertyNames(window), ["window"])
     }))
 
   for (
