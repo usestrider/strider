@@ -5,7 +5,15 @@
 //   <BrowserLimits browser="firefox" />
 //   <BrowserLimits browser="firefox" caveats />
 //   <BrowserLimits browser="firefox" when="attached" />
-import { allGroups, backends, runs, statusLabel, type Backend, type Entry } from "../features/browsers/capabilities.ts"
+import {
+  allGroups,
+  backends,
+  limitationSentences,
+  runs,
+  statusLabel,
+  type Backend,
+  type Entry
+} from "../features/browsers/capabilities.ts"
 
 interface Props {
   readonly browser: Backend["id"]
@@ -39,9 +47,6 @@ const listed = (name: string): Entry | undefined => {
     ? entry.status === "supported" && entry.limitations.length > 0 ? entry : undefined
     : entry.status !== "supported" ? entry : undefined
 }
-// The adapters write a reason as a clause; here it's a sentence
-const sentence = (reasons: ReadonlyArray<string>) =>
-  reasons.map((reason) => reason.charAt(0).toUpperCase() + reason.slice(1) + ".").join(" ")
 const sections = allGroups(all)
   .map((group) => ({
     label: group.label,
@@ -63,7 +68,7 @@ const sections = allGroups(all)
             <li>
               <strong>{runs(label).map((run, i) => (i % 2 === 1 ? <code>{run}</code> : run))}</strong>
               {!caveats && <span class="status" data-status={entry.status}>{statusLabel[entry.status]}</span>}
-              {entry.limitations.length > 0 && <span class="why">{sentence(entry.limitations)}</span>}
+              {entry.limitations.length > 0 && <span class="why">{limitationSentences(entry.limitations)}</span>}
             </li>
           ))}
         </ul>

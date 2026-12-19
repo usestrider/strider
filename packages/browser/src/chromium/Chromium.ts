@@ -211,7 +211,7 @@ export const layer = (
           CdpAdapter.connect(transport, {
             sink,
             ownership: "launched",
-            exited: launched.handle.exitCode,
+            launched,
             acceptInsecureCerts: options.defaultContext?.acceptInsecureCerts,
             proxy
           })

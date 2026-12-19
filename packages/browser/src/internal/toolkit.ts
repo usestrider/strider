@@ -36,6 +36,7 @@ import type * as Browser from "../Browser.ts"
 import * as ConsoleMessage from "../ConsoleMessage.ts"
 import * as Deadline from "../Deadline.ts"
 import type * as Declaration from "../Declaration.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as Dialog from "../Dialog.ts"
 import * as Download from "../Download.ts"
 import * as Expect from "../Expect.ts"
@@ -59,6 +60,7 @@ import * as Keys from "./keys.ts"
 import * as LocatorImpl from "./locator.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
 import * as Secrets from "./secrets.ts"
 import * as SnapshotImpl from "./snapshot.ts"
@@ -707,11 +709,14 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
           tab !== undefined ? String(each.page.id) === tab : matches!(each.page, each.at)
         )
         if (found.length !== 1) {
+          const preset = yield* Diagnostics.CurrentPreset
           return yield* Effect.fail(
             failed(
               "InvalidInput",
-              `${found.length === 0 ? "No tab" : `${found.length} tabs`} matched ${tab ?? url}; the tabs are ${
-                listed.map((each) => `${each.page.id} ${each.at}`).join(", ") || "none"
+              `${found.length === 0 ? "No tab" : `${found.length} tabs`} matched ${
+                tab ?? Redaction.describeUrl(url, preset, "the URL pattern")
+              }; the tabs are ${
+                listed.map((each) => `${each.page.id} ${Redaction.describeUrl(each.at, preset)}`).join(", ") || "none"
               }`
             )
           )

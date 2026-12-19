@@ -1,6 +1,6 @@
 /** Scoped overlay handlers must validate ownership before doing any browser work. */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Deadline, type Declaration, Expect, Target } from "@usestrider/browser"
+import { Browser, Deadline, type Declaration, Diagnostics, Expect, Target } from "@usestrider/browser"
 import * as Cause from "effect/Cause"
 import * as Clock from "effect/Clock"
 import * as Context from "effect/Context"
@@ -425,6 +425,23 @@ await runtime.dispose()
       const exit = yield* page.locator("#target").focus().pipe(Effect.exit)
       assert.isTrue(Exit.isFailure(exit))
       if (Exit.isFailure(exit)) assert.strictEqual(Result.getOrThrow(Cause.findDefect(exit.cause)), sentinel)
+    }).pipe(Effect.scoped, Effect.provide(f.layer))
+  })
+
+  it.effect("locator handler trigger and callback hints follow the active diagnostics preset", () => {
+    const f = fixture()
+    const local = "a[href='data:text/plain,handler-payload']"
+    const strict = "a[href='data:REDACTED']"
+    return Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* page.addLocatorHandler(page.locator(local), () => Effect.fail(`Could not dismiss ${local}`))
+      for (const preset of ["strict", "local"] as const) {
+        const error = yield* page.locator("#target").focus().pipe(Diagnostics.withPreset(preset), Effect.flip)
+        assert(error._tag === "LocatorError" && error.reason._tag === "LocatorHandlerFailed")
+        const selector = preset === "strict" ? strict : local
+        assert.strictEqual(error.reason.trigger, `page.locator(${JSON.stringify(selector)})`)
+        assert.strictEqual(error.reason.hint, `Could not dismiss ${selector}`)
+      }
     }).pipe(Effect.scoped, Effect.provide(f.layer))
   })
 

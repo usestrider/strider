@@ -33,7 +33,7 @@ import * as Browser from "../Browser.ts"
 import * as CookieJar from "../CookieJar.ts"
 import * as Deadline from "../Deadline.ts"
 import * as Declaration from "../Declaration.ts"
-import type * as Diagnostics from "../Diagnostics.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as Ledger from "../Ledger.ts"
 import * as Page from "../Page.ts"
 import * as PageClock from "../PageClock.ts"
@@ -69,6 +69,7 @@ import * as Operation from "./operation.ts"
 import * as PageImpl from "./page.ts"
 import * as Paths from "./paths.ts"
 import * as Proxy from "./proxy.ts"
+import * as Redaction from "./redaction.ts"
 import * as Routes from "./routes.ts"
 import * as Runtime from "./runtime.ts"
 import * as Storage from "./storage.ts"
@@ -410,14 +411,24 @@ const makeDeniedContext = (
       setTime: () => notInstalled("PageClock.setTime"),
       resume: Effect.suspend(() => notInstalled("PageClock.resume"))
     },
-    route: (pattern: Url.Filter) =>
-      Effect.fail(
-        new Route.RouteError({
-          pattern: Url.Pattern.make(UrlPattern.describe(pattern)),
-          reason: notPermitted("UserContext.route"),
+    route: (pattern: Url.Filter) => {
+      const snapshot = UrlPattern.snapshot(pattern)
+      const reason = notPermitted("UserContext.route")
+      return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
+        const routeError = new Route.RouteError({
+          pattern: Url.Pattern.make(Redaction.routePattern(snapshot, preset)),
+          reason,
           diagnostics: Operation.diagnostics(id())
         })
-      ),
+        return Effect.fail(
+          Redaction.withErrorMessage(
+            routeError,
+            (p) => `${Redaction.routePattern(snapshot, p)}: ${reason.message}`,
+            preset
+          )
+        )
+      })
+    },
     routeWebSocket: () =>
       Effect.fail(
         new WebSocketRoute.WebSocketRouteError({
@@ -608,6 +619,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
     fileSystem: yield* Effect.serviceOption(FileSystem.FileSystem),
     path: yield* Effect.serviceOption(Path.Path),
     engineRealms: yield* Runtime.makeEngineRealms(model),
+    guardScope: crypto.randomUUID(),
     timelines: Clock.makeTimelines(),
     settle: (operation, navigation, page, frame, url, at, outcome, id) =>
       Navigation.settle(model, operation, navigation, page, frame, url, at, outcome, id)
@@ -661,17 +673,28 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
           id
         ))
       }
-      const baseURL = options?.baseURL === undefined ? undefined : URL.parse(options.baseURL)?.href
-      if (options?.baseURL !== undefined && baseURL === undefined) {
-        return yield* Effect.fail(contextError(
-          operation,
+      const rawBaseURL = options?.baseURL
+      const baseURL = rawBaseURL === undefined
+        ? undefined
+        : typeof rawBaseURL === "string"
+        ? URL.parse(rawBaseURL)?.href
+        : undefined
+      if (rawBaseURL !== undefined && baseURL === undefined) {
+        const preset = yield* Diagnostics.CurrentPreset
+        const invalid = (p: Diagnostics.Preset) =>
           new Reason.InvalidInput({
             input: "baseURL",
             expected: "an absolute URL, such as \"http://localhost:3000/\"",
-            hint: `${JSON.stringify(options.baseURL)} doesn't parse as an absolute URL`
-          }),
-          id
-        ))
+            hint: `${Redaction.describeUrl(rawBaseURL, p)} doesn't parse as an absolute URL`
+          })
+        const reason = Redaction.withErrorMessage(invalid(preset), (p) => invalid(p).message, preset)
+        return yield* Effect.fail(
+          Redaction.withErrorMessage(
+            contextError(operation, reason, id),
+            (p) => `${operation}: ${Redaction.errorMessage(reason, reason.message, p)}`,
+            preset
+          )
+        )
       }
       const credentials = options?.httpCredentials
       if (
@@ -731,6 +754,10 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
           ))
         }
         preparedCertificates = prepared
+      }
+      const emulationFields = Emulation.fields(options?.emulation ?? {}, !(mode !== undefined && "context" in mode))
+      if (emulationFields instanceof Reason.InvalidInput) {
+        return yield* Effect.fail(contextError(operation, emulationFields, id))
       }
       const ownerScope = yield* Effect.scope
       const reclaimable = mode !== undefined
@@ -949,6 +976,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       if (credentials !== undefined) {
         yield* model.route(entry, {
           phase: "auth",
+          preset: yield* Diagnostics.CurrentPreset,
           matches: () => true,
           ask: (_obligation, paused) =>
             Effect.succeed({
@@ -1012,14 +1040,10 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
         : undefined
       // The options that are declarations, held for the context's life, before its first page
       if (options?.emulation !== undefined || focus === "emulated" || options?.bypassCSP === true) {
-        const fields = Emulation.fields(options?.emulation ?? {}, !(mode !== undefined && "context" in mode))
-        if (!Array.isArray(fields)) {
-          return yield* Effect.fail(contextError(operation, fields as Reason.InvalidInput, id))
-        }
         yield* Emulation.declare(
           { runtime, scope, operation, retiring: () => retiring },
           [
-            ...fields,
+            ...emulationFields,
             ...(focus === "emulated"
               ? [{ capability: "emulation.focus", override: { _tag: "FocusEmulation", enabled: true } } as const]
               : []),
@@ -1136,15 +1160,22 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
     newContext,
     newPage: Operation.fn("Browser.newPage")(function*(options?: UserContext.Options) {
       const context = yield* newContext(options).pipe(
-        Effect.mapError((error) =>
-          Deadline.isTimeout(error) ? error : new Page.PageError({
+        Effect.mapError((error) => {
+          if (Deadline.isTimeout(error)) return error
+          const pageError = new Page.PageError({
             operation: "Browser.newPage",
             reason: error.reason._tag === "Incompatible" || error.reason._tag === "PartiallyApplied"
               ? new Page.InitializationFailed({ step: "create the context", hint: error.reason.message })
               : error.reason,
             diagnostics: error.diagnostics
           })
-        )
+          return Redaction.hasErrorMessage(error.reason)
+            ? Redaction.withErrorMessage(
+              pageError,
+              (p) => `Browser.newPage: ${Redaction.errorMessage(error.reason, error.reason.message, p)}`
+            )
+            : pageError
+        })
       )
       return yield* context.newPage
     }),

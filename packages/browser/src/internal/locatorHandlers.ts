@@ -25,6 +25,7 @@ import type { Owner } from "./locatorOwner.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Recorders from "./recorders.ts"
+import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
 
 const Suppressed = Context.Reference<boolean>("@usestrider/browser/LocatorHandlers/Suppressed", {
@@ -97,6 +98,16 @@ const failureHint = (error: unknown): string => {
   return "Inspect error for the original callback failure"
 }
 const asFailure = (failure: Runtime.SendFailure): Execution.Failure => failure
+const unexpectedTrigger = (entry: Entry, answer: string): Execution.Failure => ({
+  _tag: "Reason",
+  reason: Redaction.presetReason((preset) =>
+    new Reason.BackendFailure({
+      kind: "IncompatibleResponse",
+      method: "Page.addLocatorHandler",
+      hint: `Trigger ${entry.locator.diagnosticDescription[preset]} returned ${answer}`
+    })
+  )
+})
 const probe = Effect.fnUntraced(function*(entry: Entry, record: Operation.Record, final: boolean) {
   yield* Access.check(entry.pageGrant)
   yield* Access.check(entry.locator.owner.grant)
@@ -114,14 +125,7 @@ const probe = Effect.fnUntraced(function*(entry: Entry, record: Operation.Record
     ).pipe(Effect.mapError(asFailure))
     if ("_tag" in answer) return "navigating" as const
     if (answer.response._tag === "Visible") return answer.response.visible
-    return yield* Effect.fail<Execution.Failure>({
-      _tag: "Reason",
-      reason: new Reason.BackendFailure({
-        kind: "IncompatibleResponse",
-        method: "Page.addLocatorHandler",
-        hint: `Trigger ${entry.locator.displayName} returned ${answer.response._tag}`
-      })
-    })
+    return yield* Effect.fail(unexpectedTrigger(entry, answer.response._tag))
   }
   const response = yield* Runtime.send(
     entry.locator.owner.runtime,
@@ -134,14 +138,7 @@ const probe = Effect.fnUntraced(function*(entry: Entry, record: Operation.Record
     record.budget.at
   ).pipe(Effect.mapError(asFailure))
   if (response._tag === "Visible") return response.visible
-  return yield* Effect.fail<Execution.Failure>({
-    _tag: "Reason",
-    reason: new Reason.BackendFailure({
-      kind: "IncompatibleResponse",
-      method: "Page.addLocatorHandler",
-      hint: `Trigger ${entry.locator.displayName} returned ${response._tag}`
-    })
-  })
+  return yield* Effect.fail(unexpectedTrigger(entry, response._tag))
 })
 /** How `check` reports the operation's deadline passing in a wait of its own: an action's `Timeout`, as it is. */
 type Expiry = (timeout: Deadline.Timeout) => Execution.Failure
@@ -218,18 +215,22 @@ const check = (
           yield* Access.check(entry.locator.owner.grant)
           yield* callback().pipe(Effect.catch((error) => {
             if (Deadline.isTimeout(error) || Target.isTargetGone(error)) return Effect.fail(error)
+            const trigger = entry.locator.diagnosticDescription
+            const hint = failureHint(error)
             return Effect.fail<Execution.Failure>({
               _tag: "Reason",
-              reason: new Reason.LocatorHandlerFailed({
-                error,
-                trigger: entry.locator.displayName,
-                hint: failureHint(error)
-              })
+              reason: Redaction.presetReason((preset) =>
+                new Reason.LocatorHandlerFailed({
+                  error,
+                  trigger: trigger[preset],
+                  hint: Redaction.locatorDescription(Redaction.errorMessage(error, hint, preset), preset)
+                })
+              )
             })
           }))
           if (entry.stopped) return yield* Effect.interrupt
           if (!entry.noWaitAfter) {
-            const trigger = entry.locator.displayName
+            const trigger = entry.locator.diagnosticDescription
             const hidden = Effect.gen(function*() {
               while (true) {
                 yield* Access.check(entry.pageGrant)
