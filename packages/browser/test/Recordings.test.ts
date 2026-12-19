@@ -57,7 +57,9 @@ describe("Trace.exportTrace", () => {
         const entries = yield* fs.stream(archive).pipe(
           Stream.pipeThroughChannel(Zip.decode()),
           Stream.mapEffect((entry) =>
-            Stream.mkString(Stream.decodeText(entry.body)).pipe(Effect.map((body) => [entry.header.path, body] as const))
+            Stream.mkString(Stream.decodeText(entry.body)).pipe(
+              Effect.map((body) => [entry.header.path, body] as const)
+            )
           ),
           Stream.runCollect
         )

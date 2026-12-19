@@ -254,6 +254,9 @@ A HAR is committed as a fixture or attached to a bug report, so its export leave
 | `"authorizationHeaders"` | `Authorization` and `Proxy-Authorization` headers          |
 | `"requestBodies"`        | the bodies requests sent, which can hold a password        |
 
-- A trace follows the [diagnostics preset](/docs/errors#secrets-and-urls). Under `strict`, the default, DOM snapshots write password fields and
-  fields filled with a `Redacted` value as `REDACTED`.
+- A trace follows the [diagnostics preset](/docs/errors#secrets-and-urls) active at export. Under `strict`, the
+  default, console location URLs lose credentials and fragments, query values become `REDACTED`, `data:` URLs
+  become `data:REDACTED`, and withheld URLs such as `javascript:` become `REDACTED`. Under `local`, the full URLs
+  are exported. Both presets preserve the recorded line and column.
+- Under `strict`, DOM snapshots write password fields and fields filled with a `Redacted` value as `REDACTED`.
 - Screenshots, bodies, and DOM snapshots hold whatever the page showed. Treat them as a screen recording.
