@@ -13,6 +13,10 @@ export interface Entry {
   readonly limitations: ReadonlyArray<string>
 }
 
+/** Format the adapters' limitation clauses as sentences. */
+export const limitationSentences = (limitations: ReadonlyArray<string>): string =>
+  limitations.map((limitation) => limitation.charAt(0).toUpperCase() + limitation.slice(1) + ".").join(" ")
+
 export interface Backend {
   readonly id: "chromium" | "firefox" | "webkit"
   readonly label: string

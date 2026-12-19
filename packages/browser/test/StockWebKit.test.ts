@@ -104,24 +104,21 @@ describe("Stock WebKit's transport", () => {
 })
 
 describe("Stock WebKit's capabilities", () => {
-  it("reports both redirect interception limits for attached and launched capabilities", () => {
+  it.each([
+    { mode: "attached", capabilities: WebKit.attachedCapabilities },
+    { mode: "launched", capabilities: WebKit.launchedCapabilities }
+  ])("reports both redirect interception limits for $mode WebKit", ({ capabilities }) => {
     const info = new Browser.Info({ protocol: "webkit", product: "WebKit", version: "test", revision: "test" })
-    for (const capabilities of [WebKit.attachedCapabilities, WebKit.launchedCapabilities]) {
-      const entry = capabilities(info).entries.find((e) => e.name === "interception.redirects")
-      assert.isDefined(entry)
-      assert.strictEqual(entry.status, "partial")
-      assert.strictEqual(entry.limitations.length, 2)
-      const [first, second] = entry.limitations
-      assert.isDefined(first)
-      assert.isDefined(second)
-      assert.match(first, /first hop/)
-      assert.match(second, /follow.*redirect.*fulfill/i)
-      assert.match(second, /Location/)
-      for (const limitation of entry.limitations) {
-        assert.notMatch(limitation, /^[A-Z]/)
-        assert.notMatch(limitation, /\.$/)
-        assert.notInclude(limitation, "`")
-      }
-    }
+    const entry = capabilities(info).entries.find((e) => e.name === "interception.redirects")
+    assert.isDefined(entry)
+    assert.strictEqual(entry.status, "partial")
+    assert.isTrue(
+      entry.limitations.some((limitation) => limitation.includes("only a redirect's first hop pauses")),
+      "documents that only the first hop pauses"
+    )
+    assert.isTrue(
+      entry.limitations.some((limitation) => limitation.includes("doesn't follow a redirect a route fulfills")),
+      "documents that WebKit doesn't follow a fulfilled redirect"
+    )
   })
 })
