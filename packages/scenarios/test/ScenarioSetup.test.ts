@@ -143,3 +143,41 @@ it("rejects --upload and --record when --only selects scenarios with no recordin
     expect(child.stderr).toContain("None of the selected scenarios use a recording: login")
   }
 })
+
+it("keeps helpers used by both libraries out of their reported implementation lines", () => {
+  const source = fs.readFileSync(path.resolve(import.meta.dirname, "../src/scenarios.ts"), "utf8")
+  const misattributed: Array<string> = []
+  for (const { name } of scenarios.filter((scenario) => scenario.recording && scenario.recording !== "the-internet")) {
+    const region = (library: string) => source.split(`// #region ${name}/${library}\n`)[1]!.split("// #endregion")[0]!
+    for (const [library, twin] of [["strider", "playwright"], ["playwright", "strider"]] as const) {
+      for (const match of region(library).matchAll(/^const (\w+) =/gm)) {
+        if (new RegExp(`\\b${match[1]}\\b`).test(region(twin))) {
+          misattributed.push(`${name}/${library}: ${match[1]}`)
+        }
+      }
+    }
+  }
+  expect(misattributed).toEqual([])
+})
+
+it.each([{ example: "missing", args: ["--only"] }, { example: "empty", args: ["--only", ""] }])(
+  "rejects an upload with a $example --only value",
+  ({ args }) => {
+    const child = spawnSync(
+      process.execPath,
+      [path.resolve(import.meta.dirname, "../src/bin.ts"), "--upload", ...args],
+      {
+        env: {
+          STRIDER_ENVIRONMENT: "nix-integration",
+          STRIDER_CHROMIUM: process.execPath,
+          STRIDER_FFMPEG: process.execPath
+        },
+        encoding: "utf8",
+        timeout: 15_000
+      }
+    )
+    expect(child.status).toBe(1)
+    expect(child.stderr).toMatch(/--only|scenario names/i)
+    expect(child.stderr).not.toContain("--upload needs")
+  }
+)
