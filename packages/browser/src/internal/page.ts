@@ -25,7 +25,7 @@ import { pipeArguments } from "effect/Pipeable"
 import type * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as Deadline from "../Deadline.ts"
-import type * as Diagnostics from "../Diagnostics.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import type * as JSHandle from "../JSHandle.ts"
 import type * as Locator from "../Locator.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
@@ -64,6 +64,7 @@ import * as Navigated from "./navigated.ts"
 import * as Navigation from "./navigation.ts"
 import * as NavigationOptions from "./navigationOptions.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import * as Routes from "./routes.ts"
 import * as Runtime from "./runtime.ts"
 import * as Snapshots from "./snapshot.ts"
@@ -102,7 +103,7 @@ const frameTree = (page: Target.NavigableId, state: Model.PageState): Page.Frame
 }
 
 const pageError = (operation: string, reason: Page.PageErrorReason, id: Diagnostics.OperationId) =>
-  new Page.PageError({ operation, reason, diagnostics: Operation.diagnostics(id) })
+  Redaction.withReasonMessage(new Page.PageError({ operation, reason, diagnostics: Operation.diagnostics(id) }))
 
 /** What any handle for a page is made from: its runtime and entry, and how it gains access. */
 export interface ObservedOwner {
@@ -241,6 +242,30 @@ const withWaitUntil = <A, E, R>(
     ? Effect.fail(pageError(operation, waitUntil, Operation.idNow()))
     : run(waitUntil)
 }
+
+/** Why a `goto` URL didn't parse, formatted under the active diagnostics preset. */
+export const invalidGotoUrl = (
+  url: unknown,
+  base: string | undefined,
+  preset: Diagnostics.Preset
+): Reason.InvalidInput =>
+  new Reason.InvalidInput({
+    input: "url",
+    expected: base === undefined
+      ? "an absolute URL"
+      : `a URL, absolute or relative to ${Redaction.describeUrl(base, preset, "the context's baseURL")}`,
+    hint: base === undefined
+      ? `${Redaction.describeUrl(url, preset)} doesn't parse; a context's baseURL would resolve a relative one`
+      : `${Redaction.describeUrl(url, preset)} doesn't parse`
+  })
+
+/** Why a `goto` `referer` didn't parse, formatted under the active diagnostics preset. */
+export const invalidReferer = (referer: unknown, preset: Diagnostics.Preset): Reason.InvalidInput =>
+  new Reason.InvalidInput({
+    input: "referer",
+    expected: "an absolute URL",
+    hint: `${Redaction.describeUrl(referer, preset)} doesn't parse as one`
+  })
 
 /**
  * Waits for a navigation the adapter started, then for `waitUntil` on the document it committed. A frame's
@@ -562,21 +587,23 @@ export const make = (owner: PageOwner): Page.Page => {
       const base = BaseUrl.of(entry)
       const parsed = BaseUrl.url(url, base)
       if (parsed === undefined) {
-        return Effect.fail(pageError(
-          "Page.goto",
-          new Reason.InvalidInput({
-            input: "url",
-            expected: base === undefined ? "an absolute URL" : `a URL, absolute or relative to ${base}`,
-            hint: base === undefined
-              ? `${JSON.stringify(url)} doesn't parse; a context's baseURL would resolve a relative one`
-              : `${JSON.stringify(url)} doesn't parse`
-          }),
-          Operation.idNow()
-        ))
+        return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
+          const id = Operation.idNow()
+          const make = (p: Diagnostics.Preset) => pageError("Page.goto", invalidGotoUrl(url, base, p), id)
+          return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
+        })
       }
       const validated = NavigationOptions.gotoOptions(options)
       if (validated instanceof Reason.InvalidInput) {
         return Effect.fail(pageError("Page.goto", validated, Operation.idNow()))
+      }
+      if ("_tag" in validated) {
+        const referer = validated.referer
+        return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
+          const id = Operation.idNow()
+          const make = (p: Diagnostics.Preset) => pageError("Page.goto", invalidReferer(referer, p), id)
+          return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
+        })
       }
       const { accept, navigation, waitUntil } = validated
       return navigateIn(

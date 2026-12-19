@@ -1666,6 +1666,8 @@ const ExpectationFailedTypeId = "~@usestrider/browser/Expect/ExpectationFailed"
  *   the step that matched nothing.
  * - `suggestions`, when nothing matched a `getByRole` with a name, are locators for elements with that role and a
  *   similar name.
+ * - Locator descriptions in `subject`, handler diagnostics, diagnostic observations, and suggestions follow
+ *   the active diagnostics preset. Trace export applies its own preset to these descriptions.
  *
  * **Example** (Logging a failed expectation as a warning)
  *

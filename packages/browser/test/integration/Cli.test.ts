@@ -1278,8 +1278,7 @@ describe("strider", () => {
         assert.include(typoFailure.err, "%pasword% names no secret")
         assert.notInclude(typoFailure.out + typoFailure.err, "hunter2")
         assert.notInclude(hintedError.message, "was sent")
-        // It names the URL it was going to, with the secret's name back in
-        assert.include(refused.err, "Navigation to http://127.0.0.1:9/?pw=%password%&typo=%pasword% failed")
+        assert.include(refused.err, "Navigation to http://127.0.0.1:9/?pw=REDACTED&typo=REDACTED failed")
         // Its page is closed again, so the session holds no page the exported test leaves out
         const held = names(yield* run("-s", "shop", "pages"))
         assert.notInclude(held, "refused")
@@ -1447,7 +1446,7 @@ describe("strider", () => {
         try {
           const failure = yield* run("-s", "once", "page", "new", "http://127.0.0.1:9/?pw=%password%&typo=%pasword%")
           assert.strictEqual(failure.code, 11, failure.err)
-          assert.include(failure.err, "Navigation to http://127.0.0.1:9/?pw=%password%&typo=%pasword% failed")
+          assert.include(failure.err, "Navigation to http://127.0.0.1:9/?pw=REDACTED&typo=REDACTED failed")
           assert.include(failure.err, "%pasword% names no secret")
           assert.notInclude(failure.err, "pw=password")
           assert.notInclude(failure.err, "was sent")

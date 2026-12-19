@@ -30,6 +30,7 @@ import * as Operation from "./internal/operation.ts"
 import * as Paths from "./internal/paths.ts"
 import * as ReasonCause from "./internal/reasonCause.ts"
 import * as Recordings from "./internal/recordings.ts"
+import * as Redaction from "./internal/redaction.ts"
 import * as Spans from "./internal/spans.ts"
 import * as UrlPattern from "./internal/urlPattern.ts"
 import * as Watchable from "./internal/watchable.ts"
@@ -311,6 +312,7 @@ export interface Recording extends Declaration.Registration {
  *   the script's with `{ implementation: "script" }`.
  * - Chromium keeps only the body a request's last hop sent, so an earlier hop's body that its event didn't carry,
  *   such as a file upload that a 307 redirected, is left out.
+ * - An invalid `options.url` pattern fails with `InvalidInput`, formatted under `Diagnostics.CurrentPreset`.
  *
  * **Example** (Recording a checkout's traffic)
  *
@@ -358,21 +360,23 @@ export const record = (
     const fail = (reason: HarErrorReason) => new HarError({ reason, diagnostics: Operation.diagnostics(id) })
     yield* Access.check(grant)
     let matches: (url: string) => boolean = () => true
-    if (options.url !== undefined) {
-      try {
-        const url = options.url
-        matches = UrlPattern.compile(
-          typeof url === "string" ? BaseUrl.pattern(url, BaseUrl.of(found.behind.entry)) : url
-        )
-      } catch (error) {
-        return yield* Effect.fail(fail(
-          new Reason.InvalidInput({
-            input: "url",
-            expected: "a URL pattern, a RegExp, or a URLPattern",
-            hint: `${UrlPattern.describe(options.url)} doesn't compile: ${String(error)}`
-          })
-        ))
+    const rawUrl = options.url
+    if (rawUrl !== undefined) {
+      const resolved = typeof rawUrl === "string" ? BaseUrl.pattern(rawUrl, BaseUrl.of(found.behind.entry)) : rawUrl
+      const compiled = UrlPattern.tryCompile(resolved)
+      if (compiled._tag === "Failure") {
+        const preset = yield* Diagnostics.CurrentPreset
+        const make = (p: Diagnostics.Preset) =>
+          fail(
+            new Reason.InvalidInput({
+              input: "url",
+              expected: "a URL pattern, a RegExp, or a URLPattern",
+              hint: UrlPattern.compileHint(compiled.snapshot, compiled.error, p)
+            })
+          )
+        return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
       }
+      matches = compiled.matches
     }
     if (options.resourcesDir !== undefined && options.content !== "attach") {
       return yield* Effect.fail(fail(

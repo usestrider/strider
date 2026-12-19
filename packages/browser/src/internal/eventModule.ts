@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect"
 import type * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
 import type * as Deadline from "../Deadline.ts"
+import type * as Diagnostics from "../Diagnostics.ts"
 import type * as Subscription from "../Subscription.ts"
 import type * as Target from "../Target.ts"
 import * as Events from "./events.ts"
@@ -35,7 +36,7 @@ export interface Spec<T, F, A, B, DE = never> {
   /** What one event is called in a hint: `"a popup"`. */
   readonly noun: string
   /** What a filter asks of an event, as a timed-out `next`'s hint names it after the noun: `"whose URL matches …"`. */
-  readonly describe?: ((filter: F | undefined) => ReadonlyArray<string>) | undefined
+  readonly describe?: ((filter: F | undefined, preset: Diagnostics.Preset) => ReadonlyArray<string>) | undefined
   /**
    * Resolves the target, checks what the backend must support, and compiles the filter, failing with
    * `SubscriptionError` for either. `operation` is the operation being run: `"Popup.next"`.
@@ -108,7 +109,9 @@ export const make = <T, F, A, B, DE = never>(spec: Spec<T, F, A, B, DE>): EventM
         kind: {
           operation,
           noun: spec.noun,
-          waitingFor: forNext ? Events.describe(spec.noun, spec.describe?.(filter) ?? []) : undefined,
+          waitingFor: forNext
+            ? Events.describe(spec.noun, (preset) => spec.describe?.(filter, preset) ?? [])
+            : undefined,
           deliver: prepared.deliver
         } satisfies Events.Kind<A, B>
       }))

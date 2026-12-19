@@ -33,6 +33,7 @@ import type { LocatorImpl } from "./locator.ts"
 import type * as Model from "./model.ts"
 import * as NavigationOptions from "./navigationOptions.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
 import { describeSteps } from "./steps.ts"
 import * as Watchables from "./watchable.ts"
@@ -114,10 +115,39 @@ export const classifyFailure = (
 /** Metadata lives as long as its failure; it does not keep the failure alive or change the public error. */
 export const evidenceKind = (error: Expect.ExpectationFailed): EvidenceKind | undefined => evidenceKinds.get(error)
 
+const alternateFailures = new WeakMap<
+  Expect.ExpectationFailed,
+  { readonly active: Diagnostics.Preset; readonly alternate: Expect.ExpectationFailed }
+>()
+
+/** The same failure's locator diagnostics under the preset used for export. */
+export const failureForPreset = (error: Expect.ExpectationFailed, preset: Diagnostics.Preset) => {
+  const pair = alternateFailures.get(error)
+  return pair === undefined || pair.active === preset ? error : pair.alternate
+}
+
+const strictObservations = new WeakMap<object, { readonly error: string }>()
+
+/** Keeps both forms of diagnostic evidence without classifying arbitrary values observed from the page. */
+const errorObservation = (format: (preset: Diagnostics.Preset) => string) => {
+  const local = { error: format("local") }
+  const strict = format("strict")
+  if (strict !== local.error) strictObservations.set(local, { error: strict })
+  return local
+}
+
+const reasonObservation = (reason: { readonly message: string }) =>
+  errorObservation((preset) => Redaction.errorMessage(reason, reason.message, preset))
+
+const invalidSelectorObservation = (response: Extract<Engine.Response, { _tag: "InvalidSelector" }>) =>
+  errorObservation((preset) =>
+    `invalid selector ${Redaction.selectorError(response.selector, response.message, preset)}`
+  )
+
 /** What a failed expectation says, from what it saw. */
 const failure = (
   id: Diagnostics.OperationId,
-  subject: string,
+  subject: string | Redaction.LocatorDescription,
   condition: string,
   started: number,
   history: ReadonlyArray<Diagnostics.ObservedValue>,
@@ -127,30 +157,46 @@ const failure = (
   matcherName: string = "that",
   source?: object,
   handlerFailure?: Reason.LocatorHandlerFailed,
-  handlerTrigger?: string
-) =>
-  classifyFailure(
-    new Expect.ExpectationFailed({
-      subject,
+  handlerTrigger?: Redaction.LocatorDescription
+) => {
+  const active = Redaction.presetNow()
+  const elapsed = Duration.millis((now() - started) / 1e6)
+  const checked = { count: checks, triggeredBy: Array.from(triggers) }
+  const make = (preset: Diagnostics.Preset) => {
+    const observations = history.map((entry) => {
+      const value = entry.value
+      const strict = preset === "strict" && typeof value === "object" && value !== null
+        ? strictObservations.get(value)
+        : undefined
+      return strict === undefined ? entry : { ...entry, value: strict }
+    })
+    const last = Option.fromNullishOr(observations.at(-1))
+    return new Expect.ExpectationFailed({
+      subject: typeof subject === "string" ? subject : subject[preset],
       condition,
       ...(handlerFailure === undefined ? {} : { handlerFailure }),
-      ...(handlerTrigger === undefined ? {} : { handlerTrigger }),
-      last: Option.fromNullishOr(history.at(-1)),
-      history: [...history],
-      elapsed: Duration.millis((now() - started) / 1e6),
-      checks: { count: checks, triggeredBy: Array.from(triggers) },
+      ...(handlerTrigger === undefined ? {} : { handlerTrigger: handlerTrigger[preset] }),
+      last,
+      history: observations,
+      elapsed,
+      checks: checked,
       nearest: explained.nearest,
-      suggestions: explained.suggestions,
-      diagnostics: Operation.diagnostics(id, { last: Option.fromNullishOr(history.at(-1)) })
-    }),
-    matcherName,
-    source
-  )
+      suggestions: explained.suggestions.map((suggestion) => suggestion[preset]),
+      diagnostics: Operation.diagnostics(id, { last })
+    })
+  }
+  const error = make(active)
+  if (typeof subject !== "string" || handlerTrigger !== undefined) {
+    const alternate = make(active === "local" ? "strict" : "local")
+    alternateFailures.set(error, { active, alternate })
+  }
+  return classifyFailure(error, matcherName, source)
+}
 
 /** What a failed expectation says when nothing matched its locator. */
 interface Explained {
   readonly nearest: Option.Option<string>
-  readonly suggestions: ReadonlyArray<string>
+  readonly suggestions: ReadonlyArray<Redaction.LocatorDescription>
 }
 
 /** How long explaining a failure may take, past the expectation's deadline. */
@@ -180,17 +226,19 @@ const explain = (subject: InPage, id: Diagnostics.OperationId): Effect.Effect<Ex
       const last = subject.steps.slice(boundary + 1)
       return {
         nearest: Option.fromNullishOr(response.nearest),
-        suggestions: response.suggestions.map((suggestion) =>
-          `page.${
-            describeSteps([...frames, ...last.slice(0, response.prefix), {
-              _tag: "Role",
-              role: suggestion.role,
-              name: { _tag: "String", value: suggestion.name, exact: true },
-              description: null,
-              includeHidden: false
-            }])
-          }`
-        )
+        suggestions: response.suggestions.map((suggestion) => {
+          const steps: ReadonlyArray<Engine.Step> = [...frames, ...last.slice(0, response.prefix), {
+            _tag: "Role",
+            role: suggestion.role,
+            name: { _tag: "String", value: suggestion.name, exact: true },
+            description: null,
+            includeHidden: false
+          }]
+          return Redaction.makeLocatorDescription(
+            `page.${describeSteps(steps)}`,
+            `page.${describeSteps(steps, "strict")}`
+          )
+        })
       }
     }),
     Effect.orElseSucceed(() => none)
@@ -203,7 +251,7 @@ interface InPage {
   /** The grant the subject's handle was made under. */
   readonly grant: Option.Option<Access.Grant>
   readonly steps: ReadonlyArray<Engine.Step>
-  readonly description: string
+  readonly description: string | Redaction.LocatorDescription
 }
 
 /** An expectation on a locator, in its page. */
@@ -215,7 +263,7 @@ export const expectLocator = (
 ) =>
   Effect.suspend(() => {
     if (!Locator.isLocator(subject)) return Effect.die(new Error("Expect: not a locator of this library"))
-    const { displayName: description, owner, steps } = subject as LocatorImpl
+    const { diagnosticDescription: description, owner, steps } = subject as LocatorImpl
     return expectIn(
       { runtime: owner.runtime, page: owner.page, grant: owner.grant, steps, description },
       expectation,
@@ -292,17 +340,21 @@ const expectUsing = (
       checks++
       const response:
         | Engine.Response
-        | { readonly error: string; readonly final: boolean }
+        | { readonly observation: { readonly error: string }; readonly final: boolean }
         | { readonly deadline: boolean; readonly pendingNavigation: boolean } = yield* execute(
           checks === 1 ? 0 : Runtime.roundCap(left),
           record,
           provisional
         ).pipe(
-          Effect.map((response): Engine.Response | { readonly error: string; readonly final: boolean } => response),
+          Effect.map((
+            response
+          ): Engine.Response | { readonly observation: { readonly error: string }; readonly final: boolean } =>
+            response
+          ),
           Effect.catch((
             failure
           ): Effect.Effect<
-            | { readonly error: string; readonly final: boolean }
+            | { readonly observation: { readonly error: string }; readonly final: boolean }
             | { readonly deadline: boolean; readonly pendingNavigation: boolean },
             Target.TargetGone | Deadline.Timeout | Expect.ExpectationFailed
           > =>
@@ -320,13 +372,16 @@ const expectUsing = (
                 return { deadline: true, pendingNavigation: failure.pendingNavigation === true }
               })
               // A dialog nothing will decide holds the page until someone else decides it
-              : Effect.succeed({ error: failure.reason.message, final: failure.reason._tag === "PromptBlocking" })
+              : Effect.succeed({
+                observation: reasonObservation(failure.reason),
+                final: failure.reason._tag === "PromptBlocking"
+              })
           )
         )
       if ("deadline" in response) return yield* failed(undefined, response.pendingNavigation)
-      provisional = !("error" in response) && response._tag === "Expected" && response.provisional === true
-      if ("error" in response) {
-        Operation.appendObservation(history, { error: response.error })
+      provisional = !("observation" in response) && response._tag === "Expected" && response.provisional === true
+      if ("observation" in response) {
+        Operation.appendObservation(history, response.observation)
         if (response.final) return yield* failed()
         continue
       }
@@ -338,9 +393,7 @@ const expectUsing = (
           break
         case "InvalidSelector":
           // A selector that doesn't parse never will
-          Operation.appendObservation(history, {
-            error: `invalid selector ${JSON.stringify(response.selector)}: ${response.message}`
-          })
+          Operation.appendObservation(history, invalidSelectorObservation(response))
           return yield* failed()
         case "Strict":
           // An iframe on the way matches more than one element: waiting may narrow it
@@ -1038,7 +1091,7 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
   Effect.suspend(() => {
     if (!Locator.isLocator(locator)) return Effect.die(new Error("Expect: not a locator of this library"))
     const impl = locator as LocatorImpl
-    const { displayName: description, owner, steps } = impl
+    const { diagnosticDescription: description, owner, steps } = impl
     const subject: InPage = { runtime: owner.runtime, page: owner.page, grant: owner.grant, steps, description }
     const operation = "Expect.toSatisfy"
     const condition = "to satisfy the page function"
@@ -1166,9 +1219,7 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
             return true
           // What no waiting mends ends it, as it ends the other locator expectations
           case "InvalidSelector":
-            Operation.appendObservation(history, {
-              error: `invalid selector ${JSON.stringify(response.selector)}: ${response.message}`
-            })
+            Operation.appendObservation(history, invalidSelectorObservation(response))
             return false
           case "StaleRef":
             Operation.appendObservation(history, { error: `stale ref (${response.why})` })
@@ -1312,7 +1363,7 @@ export const toHaveJSProperty = (
       const failed = (handlerFailure?: Reason.LocatorHandlerFailed) =>
         failure(
           id,
-          subject.displayName,
+          subject.diagnosticDescription,
           condition,
           started,
           history,
@@ -1353,7 +1404,7 @@ export const toHaveJSProperty = (
               }
               return yield* Effect.fail(failed())
             }
-            Operation.appendObservation(history, { error: serviced.reason.message })
+            Operation.appendObservation(history, reasonObservation(serviced.reason))
             // A dialog nothing will decide holds the page until someone else decides it
             if (serviced.reason._tag === "PromptBlocking") return yield* Effect.fail(failed())
           }
@@ -1367,7 +1418,7 @@ export const toHaveJSProperty = (
               )
             ),
             Effect.catchTag("LocatorError", (error) =>
-              Effect.succeed(Option.some({ observed: { error: error.reason.message }, passed: false }))),
+              Effect.succeed(Option.some({ observed: reasonObservation(error.reason), passed: false }))),
             // A check the deadline cut off didn't finish: the observations are what the others saw
             Effect.catchIf(
               (error) =>
@@ -1404,7 +1455,7 @@ export const toHaveJSProperty = (
     }).pipe(Operation.named("Expect.toHaveJSProperty", {
       attributes: {
         "browser.page.id": subject.owner.page.id,
-        "browser.subject": subject.displayName,
+        "browser.subject": subject.diagnosticDescription,
         "browser.property": path
       }
     }))

@@ -70,7 +70,7 @@ export const readinessOptions = (
 ): typeof LoadState.Type | Reason.InvalidInput =>
   checkOptions(options, "options") ?? waitUntil(options?.waitUntil, fallback, "waitUntil")
 
-/** The readiness, accepted outcomes, and adapter options selected by a valid `goto` call. */
+/** Validates `goto` options, leaving rejected referrers for preset-aware formatting. */
 export const gotoOptions = (
   options: {
     readonly waitUntil?: unknown
@@ -78,7 +78,7 @@ export const gotoOptions = (
     readonly referrerPolicy?: unknown
     readonly accept?: unknown
   } | undefined
-): Reason.InvalidInput | {
+): Reason.InvalidInput | { readonly _tag: "InvalidReferer"; readonly referer: unknown } | {
   readonly waitUntil: typeof LoadState.Type
   readonly accept: ReadonlyArray<typeof GotoAccept.Type>
   readonly navigation: Adapter.NavigateOptions
@@ -88,7 +88,7 @@ export const gotoOptions = (
 
   const referer = options?.referer
   if (referer !== undefined && (typeof referer !== "string" || !URL.canParse(referer))) {
-    return invalid("referer", "an absolute URL string", referer)
+    return { _tag: "InvalidReferer", referer }
   }
   const policy = options?.referrerPolicy
   const referrerPolicy = decodeReferrerPolicy(policy)

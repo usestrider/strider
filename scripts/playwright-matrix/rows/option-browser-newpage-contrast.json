@@ -14,7 +14,7 @@
   ],
   "notes": "Set under emulation, permissions or proxy; see adapter limits.",
   "capabilities": [
-    "emulation.media"
+    "emulation.media.contrast"
   ],
   "requirements": [
     {

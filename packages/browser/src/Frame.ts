@@ -152,7 +152,8 @@ export interface Frame extends ReadonlyFrame {
    * Invalid `waitUntil`, `referer`, `referrerPolicy`, or `accept` values fail with `InvalidInput` before the browser is contacted.
    * On WebKit the frame navigates by script. For a child frame, `"domContentLoaded"` and `"load"` fail with
    * `Unsupported`, since WebKit doesn't report its readiness.
-   * A URL that isn't absolute resolves against the context's `baseURL`, as `Page.goto`'s does.
+   * A URL that isn't absolute resolves against the context's `baseURL`, as `Page.goto`'s does; invalid `url` and
+   * `options.referer` inputs fail with `InvalidInput`, formatted under `Diagnostics.CurrentPreset`.
    * On Chromium, a frame in any context but the browser's default one can't open `chrome://apps`,
    * `chrome://extensions`, `chrome://help`, `chrome://history`, `chrome://password-manager`, or `chrome://settings`,
    * however the URL is spelled: Chromium exits opening them there, so `goto` fails with `Unsupported` before anything

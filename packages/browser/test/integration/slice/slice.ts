@@ -4,7 +4,16 @@
  * the cases around it that the design says how to handle.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Deadline, Expect, Locator, NetworkRequest, PageNavigation, Route } from "@usestrider/browser"
+import {
+  Browser,
+  Deadline,
+  Expect,
+  Locator,
+  NetworkRequest,
+  NetworkResponse,
+  PageNavigation,
+  Route
+} from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
@@ -13,7 +22,7 @@ import * as Option from "effect/Option"
 import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
-import { site } from "../adapter/harness.ts"
+import { site, tlsSite } from "../adapter/harness.ts"
 import {
   cachesFetches,
   endsUnloadablePageNavigation,
@@ -254,6 +263,118 @@ export const slice = (
           }))
         }), timeout)
 
+      it.effect("commits a document served with Cross-Origin-Opener-Policy: same-origin", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const coopBody = "<title>coop</title><p>isolated</p>"
+          const coopUrl = `${served.origin}/coop?html=${encodeURIComponent(coopBody)}`
+          const plainUrl = `${served.origin}/fixture?html=${encodeURIComponent("<title>plain</title>")}`
+          const coopAgainUrl = `${served.origin}/coop?html=${encodeURIComponent("<title>coop-again</title>")}`
+          const redirectTarget = `/coop?html=${encodeURIComponent("<title>coop-redirected</title>")}`
+          const redirectUrl = `${served.origin}/redirect-to?to=${encodeURIComponent(redirectTarget)}`
+          const landedUrl = `${served.origin}${redirectTarget}`
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+
+            // Entering COOP from about:blank with a NetworkResponse.next body read
+            const nextBody = yield* NetworkResponse.next(page, {
+              url: coopUrl,
+              body: (message) =>
+                message.text
+            })
+            const fromBlank = yield* page.goto(coopUrl, { waitUntil: "load" })
+            assert(fromBlank._tag === "Committed" && Option.isSome(fromBlank.response), String(fromBlank))
+            assert.strictEqual(fromBlank.response.value.status, 200)
+            assert.strictEqual(yield* page.title, "coop")
+            const captured = yield* nextBody
+            assert.strictEqual(captured.status, 200)
+            assert.strictEqual(captured.body, coopBody)
+
+            // Leaving COOP back to same-origin non-COOP
+            const leftCoop = yield* page.goto(plainUrl, { waitUntil: "load" })
+            assert(leftCoop._tag === "Committed" && Option.isSome(leftCoop.response), String(leftCoop))
+            assert.strictEqual(leftCoop.response.value.status, 200)
+            assert.strictEqual(yield* page.title, "plain")
+
+            // Entering COOP from same-origin non-COOP
+            const fromSameOrigin = yield* page.goto(coopAgainUrl, { waitUntil: "load" })
+            assert(
+              fromSameOrigin._tag === "Committed" && Option.isSome(fromSameOrigin.response),
+              String(fromSameOrigin)
+            )
+            assert.strictEqual(fromSameOrigin.response.value.status, 200)
+            assert.strictEqual(yield* page.title, "coop-again")
+
+            // Leaving COOP again, then 302 redirecting back into COOP with ordered events and an intact chain
+            yield* page.goto(plainUrl, { waitUntil: "load" })
+            const reqStream = yield* NetworkRequest.stream(page)
+            const resStream = yield* NetworkResponse.stream(page)
+            const reqFiber = yield* reqStream.pipe(
+              Stream.filter((request) =>
+                request.url === redirectUrl || request.url === landedUrl
+              ),
+              Stream.take(2),
+              Stream.runCollect,
+              Effect.forkChild
+            )
+            const resFiber = yield* resStream.pipe(
+              Stream.filter((response) =>
+                response.url === redirectUrl || response.url === landedUrl
+              ),
+              Stream.take(2),
+              Stream.runCollect,
+              Effect.forkChild
+            )
+            const redirected = yield* page.goto(redirectUrl, { waitUntil: "load" })
+            assert(redirected._tag === "Committed" && Option.isSome(redirected.response), String(redirected))
+            assert.strictEqual(redirected.response.value.status, 200)
+            assert.strictEqual(yield* page.title, "coop-redirected")
+
+            const [firstReq, secondReq] = Array.from(yield* Fiber.join(reqFiber))
+            const [firstRes, secondRes] = Array.from(yield* Fiber.join(resFiber))
+            assert.strictEqual(firstReq!.url, redirectUrl)
+            assert.strictEqual(secondReq!.url, landedUrl)
+            assert.strictEqual(firstRes!.url, redirectUrl)
+            assert.strictEqual(firstRes!.status, 302)
+            assert.strictEqual(secondRes!.url, landedUrl)
+            assert.strictEqual(secondRes!.status, 200)
+            assert.strictEqual(firstReq!.hop, firstRes!.hop)
+            assert.strictEqual(secondReq!.hop, secondRes!.hop)
+            assert.strictEqual(redirected.response.value.hop, secondRes!.hop)
+            assert.isAtMost(firstReq!.at, firstRes!.at)
+            assert.isAtMost(firstRes!.at, secondReq!.at)
+            assert.isAtMost(secondReq!.at, secondRes!.at)
+
+            const links = yield* NetworkRequest.redirects(page)
+            assert.deepStrictEqual(yield* links.from(firstReq!), Option.none())
+            assert.strictEqual(Option.getOrThrow(yield* links.to(firstReq!)).hop, secondReq!.hop)
+            assert.strictEqual(Option.getOrThrow(yield* links.from(secondReq!)).hop, firstReq!.hop)
+            assert.deepStrictEqual(yield* links.to(secondReq!), Option.none())
+          }))
+        }), timeout)
+
+      it.effect(
+        "commits an HTTPS Cross-Origin-Opener-Policy and Cross-Origin-Embedder-Policy document with acceptInsecureCerts",
+        () =>
+          Effect.gen(function*() {
+            const secure = yield* tlsSite
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* Browser.newPage({ acceptInsecureCerts: true })
+              const navigation = yield* page.goto(`${secure.origin}/coop-coep`, { waitUntil: "load" })
+              assert(navigation._tag === "Committed" && Option.isSome(navigation.response), String(navigation))
+              assert.strictEqual(navigation.response.value.status, 200)
+              assert.strictEqual(yield* page.title, "coop-coep")
+              assert.strictEqual(
+                yield* page.evaluateInMainWorld(() =>
+                  self.crossOriginIsolated
+                ),
+                true
+              )
+            }))
+          }),
+        timeout
+      )
+
       it.effect("reloads past the cache when asked, for the document and what it loads, and only that once", () =>
         Effect.gen(function*() {
           const served = yield* site
@@ -322,13 +443,10 @@ export const slice = (
             }))
             // The page's load waits for the frame's, which waits for its script
             yield* Effect.suspend(() =>
-              page.evaluateInMainWorld(() =>
-                document.readyState
-              )
+              page.evaluateInMainWorld(() => document.readyState)
             ).pipe(
               Effect.repeat({
-                until: (state) =>
-                  state === "complete",
+                until: (state) => state === "complete",
                 schedule: Schedule.spaced("10 millis")
               })
             )
@@ -345,9 +463,7 @@ export const slice = (
           const url = `${served.origin}/fixture?html=${encodeURIComponent("<p>interrupted reload</p>")}`
           const doc = new URL(url).pathname + new URL(url).search
           const sent = () =>
-            served.served.filter((request) =>
-              request.path === doc
-            )
+            served.served.filter((request) => request.path === doc)
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.goto(url, { waitUntil: "load" })
@@ -355,9 +471,7 @@ export const slice = (
             yield* Effect.scoped(Effect.gen(function*() {
               const release = yield* served.hold(doc)
               const reload = yield* Effect.forkChild(page.reload({ bypassCache: true, waitUntil: "load" }))
-              yield* Effect.suspend(() =>
-                sent().length < 2 ? Effect.fail("not yet") : Effect.void
-              ).pipe(
+              yield* Effect.suspend(() => sent().length < 2 ? Effect.fail("not yet") : Effect.void).pipe(
                 Effect.retry(Schedule.spaced("10 millis"))
               )
               yield* Fiber.interrupt(reload)

@@ -54,8 +54,8 @@ export type Id = typeof Id.Type
  * Every navigation names its `page`, and the `frame` it happened in: the page's own id for the page's document, or
  * a frame's.
  *
- * - `Committed`: a new document. `response` is `None` for `about:blank`, `data:` URLs, and `blob:` URLs, which the browser
- *   answers without a network request.
+ * - `Committed`: a new document. `response` is `None` for `about:` URLs (such as `about:blank` and `about:srcdoc`),
+ *   `data:` URLs, and `blob:` URLs, which the browser answers without a network request.
  * - `SameDocument`: the document stayed, through a fragment, the History API, or an intercepted navigation.
  * - `Restored`: a document came back from the back/forward cache.
  * - `Activated`: a prerendered document became the page's.
@@ -369,6 +369,11 @@ const going = (url: Option.Option<Url.Url>): string =>
 /**
  * Reason for a navigation that failed at the network level, such as a DNS failure.
  *
+ * **Details**
+ *
+ * `url` and the message follow `Diagnostics.CurrentPreset` when the navigation fails. `url` is `None` if
+ * the destination is unknown or the preset withholds it.
+ *
  * @stability unstable
  * @category reasons
  * @since 0.1.0
@@ -394,6 +399,7 @@ export class NavigationFailed
  * `why` says who stopped it: a `beforeunload` prompt, the page's `navigate` event, the sandbox, an unloading
  * document, or another traversal in progress.
  *
+ * @see {@link NavigationFailed} for how the diagnostics preset shows the URL
  * @stability unstable
  * @category reasons
  * @since 0.1.0
@@ -414,6 +420,7 @@ export class NavigationCanceled extends Schema.Error<NavigationCanceled>(
 /**
  * Reason for a navigation replaced by a later one before it committed.
  *
+ * @see {@link NavigationFailed} for how the diagnostics preset shows the URL
  * @stability unstable
  * @category reasons
  * @since 0.1.0
@@ -434,6 +441,7 @@ export class NavigationSuperseded extends Schema.Error<NavigationSuperseded>(
 /**
  * Reason for a navigation that became a download, unless the call accepted downloads.
  *
+ * @see {@link NavigationFailed} for how the diagnostics preset shows the URL
  * @stability unstable
  * @category reasons
  * @since 0.1.0
@@ -451,6 +459,7 @@ export class BecameDownload extends Schema.Error<BecameDownload>("@usestrider/br
 /**
  * Reason for a navigation the server answered without content (204 or 205), unless the call accepted it.
  *
+ * @see {@link NavigationFailed} for how the diagnostics preset shows the URL
  * @stability unstable
  * @category reasons
  * @since 0.1.0
