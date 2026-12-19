@@ -88,6 +88,9 @@ startup window, and Playwright's nonpersistent launch has no initial targets or 
 no additional context or page. Strider disposes its scope, signals the process and removes its temporary profile;
 Playwright uses its supported `browser.close()` path. Shutdown costs and first-page comparisons describe these
 supported defaults with different readiness and release paths, rather than equal work.
+On Linux, both cases record the actual browser argv for Strider and Playwright from `/proc` in
+`launchArguments`. The first-page runner reads it after the timer and the URL check. The shutdown runner
+reads it before starting the timer, while the browser is still alive.
 `repeated-lifecycle` reports the sum of acquisition and release times for five sequential isolated context/page
 cycles, not a per-cycle average. Between timers, it checks `about:blank`, one additional live page and return
 to the initial page count after every release. Strider also awaits each context's acknowledged terminal state;
@@ -383,14 +386,55 @@ counters, warmup-independent measured cells and failures; preserve the exact too
 
 ## Capture diagnostics
 
-Screenshot diagnostics use `pnpm profile:screenshot /absolute/path/diagnostic.json` in the same browser lock.
-This separate, instrumented Strider run records command intervals, response sizes, extra JSON parsing cost and
-replayed Effect/Buffer/adapter-helper base64 decoding cost for 20 samples of each screenshot workload. It does not measure an isolated renderer or network duration:
-`Page.captureScreenshot` combines renderer synchronization, capture/encoding and response transfer. Time after
-its response includes protocol decoding, base64 decoding and operation completion. Do not use diagnostic times
-as uninstrumented performance results. The dense case reconstructs every PNG row and checks every seeded pixel.
-Solid large and element cases check dimensions and the first pixel's color. The cross-browser capture integration
-tests retain the broader scale, clip, transparency and invalidation checks.
+Run the controls and instrumented modes in order in the pinned Linux integration environment. Use a
+different output path for each run and retain the trace directory with the trace report.
+
+```sh
+pnpm profile:screenshot --mode uninstrumented --output .data/benchmarks/screenshot-before.json
+nix develop .#integration --ignore-environment --keep TERM --command \
+  node --import ./packages/scenarios/benchmark/screenshot-profile-loader.mjs \
+  packages/scenarios/benchmark/screenshot-profile.ts --mode wire --output .data/benchmarks/screenshot-wire.json
+nix develop .#integration --ignore-environment --keep TERM --command \
+  node --import ./packages/scenarios/benchmark/screenshot-profile-loader.mjs \
+  packages/scenarios/benchmark/screenshot-profile.ts --mode trace --output .data/benchmarks/screenshot-trace.json \
+  --traces-dir .data/benchmarks/screenshot-traces
+pnpm profile:screenshot --mode uninstrumented --output .data/benchmarks/screenshot-after.json
+```
+
+The Strider-only `uninstrumented` mode times the five screenshot workloads through the ordinary Chromium
+layer. `wire` records pipe receipt, UTF-8 decoding, JSON parsing and base64 decoding from the running
+operation. `trace` adds Chromium's `devtools,viz` events to time synchronization, readback, result transfer
+and PNG encoding. It checks trace completeness and bounds the offset between the native and host clocks.
+The interval from PNG encode completion to the first host pipe chunk includes response serialization and
+pipe delivery. Its bounds describe the combined interval. The report also includes commands sent before,
+between and after captures. Workload verification stays outside timing. The dense case reconstructs
+every PNG row and checks every seeded pixel. The solid large and element cases check the dimensions
+and first pixel's color.
+
+The profiler defaults to 20 measured samples and three warmups per case. Compare wire and trace to
+both uninstrumented controls and to each other. Control drift and differences in the measured distributions
+limit what those comparisons can attribute to instrumentation. Use `--only` to select cases and
+`--profile` or `--screenshot-surface` for a separate diagnostic configuration. Keep the pinned browser
+build with the reports because the native event names and coverage can change across builds.
+
+### Minimized-window capture
+
+```sh
+nix develop .#integration --ignore-environment --keep TERM --command \
+  node packages/scenarios/benchmark/minimized-capture.ts --profile concurrent \
+  --output .data/benchmarks/minimized-capture.json --png-dir .data/benchmarks/minimized-pngs
+```
+
+This headed Chromium probe uses a private Xvfb display with Openbox and reads X11 window properties using
+`xprop`. Pass `--openbox` and `--xprop` to select the executables when needed. The probe checks the
+browser's window bounds, the native minimized state and document visibility around capture. Once the
+window is confirmed minimized, it changes the fixture twice and verifies fresh pixels and exact PNG
+dimensions for viewport, clip and element captures at CSS and device scale, using the runtime device pixel
+ratio. The report records the native window proofs and the actual launch arguments. Use
+`--screenshot-surface on --continue-on-error` for a
+bounded opt-in contrast that records individual capture failures and exits unsuccessfully if any step fails.
+Retain the PNGs and JSON together when comparing runs. These results are specific to the pinned Chromium
+build and Xvfb/Openbox setup.
 
 ### Screenshot surface experiment
 
