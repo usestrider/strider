@@ -5616,9 +5616,11 @@ export function engine(render: (root: SnapNode) => string) {
   const actRounds = async (request: Extract<Request, { op: "act" }>, state: ActionState): Promise<Response> => {
     while (true) {
       const left = state.end - now()
-      if (left <= 0) return actionTimeout(request, state)
+      if (state.sampled && left <= 0) return actionTimeout(request, state)
       // The baseline is immediate; later samples and the independent rendered check wait for a frame.
-      if (state.sampled || (request.checks.rendered && !(request.checks.stable > 0))) {
+      // A cap: 0 check (such as when a blocking ancestor iframe is watched separately) still takes one immediate
+      // sample so Final, Strict, InvalidSelector, StaleRef, and NotReady history are reported.
+      if (state.sampled || (request.checks.rendered && !(request.checks.stable > 0) && left > 0)) {
         const measure = request.action._tag === "Measure"
         if (measure && state.timed) {
           // Each timer sample is a full interval after the last. One due after the round's end waits for the next
@@ -5650,6 +5652,7 @@ export function engine(render: (root: SnapNode) => string) {
       // The first round returns early only when its first sample observed a blocker; after a stability
       // baseline it keeps waiting like any round, through later samples too.
       if (request.sample === true && first && state.history.length > 0) return actionTimeout(request, state)
+      if (request.cap <= 0) return actionTimeout(request, state)
     }
   }
 
