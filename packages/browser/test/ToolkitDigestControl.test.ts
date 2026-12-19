@@ -1,6 +1,6 @@
 /** Shared contexts publish events for every tab; only explicitly controlled tabs enter this session's digest. */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, ConsoleMessage, Target, UncaughtException } from "@usestrider/browser"
+import { Browser, ConsoleMessage, Diagnostics, Target, UncaughtException } from "@usestrider/browser"
 import { CapturePolicy } from "@usestrider/browser/ai"
 import * as DateTime from "effect/DateTime"
 import * as Effect from "effect/Effect"
@@ -25,6 +25,39 @@ const digest = (session: Toolkit.Session) =>
   )
 
 describe("Shared-context digest control", () => {
+  for (const preset of ["strict", "local"] as const) {
+    it.effect(`formats a control mismatch and the open tabs under ${preset}`, () =>
+      Effect.gen(function*() {
+        const browser = yield* Browser.Browser
+        const context = yield* Browser.newContext()
+        const page = yield* context.newPage
+        const openUrl = "https://example.test/open?token=open-tab-query-marker"
+        const requestedUrl = "https://example.test/missing?token=requested-tab-query-marker"
+        yield* page.goto(openUrl)
+        const session = yield* Toolkit.makeSession({
+          context,
+          browser,
+          secrets: {},
+          capture: CapturePolicy.local,
+          discoverContextPages: false
+        })
+        const last = yield* session.toolkit.handle("control", { url: requestedUrl }).pipe(
+          Effect.flatMap(Stream.runLast),
+          Diagnostics.withPreset(preset)
+        )
+        const result = Option.getOrThrow(last).result
+        assert(result instanceof ToolFailure)
+        assert.include(result.message, "No tab matched")
+        assert.include(result.message, String(page.id))
+        if (preset === "local") {
+          assert.include(result.message, requestedUrl)
+          assert.include(result.message, openUrl)
+        } else {
+          assert.notMatch(result.message, /requested-tab-query-marker|open-tab-query-marker/)
+        }
+      }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+  }
+
   it.effect("reports page and worker events only between control and release", () =>
     Effect.gen(function*() {
       const browser = yield* Browser.Browser

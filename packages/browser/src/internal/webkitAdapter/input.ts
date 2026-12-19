@@ -13,6 +13,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Keys from "../keys.ts"
 import type * as WebKitAutomation from "../webkitAutomation.ts"
 import { automationOf, pageHandleOf, processOfContext, resultOf, settleDialog } from "./automation.ts"
+import { waitFrameDiscovery } from "./frameDiscovery.ts"
 import { answered, closingReason, documentOf, type FrameEntry, pageOf, type State, targetOf } from "./state.ts"
 
 // ── Input ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -217,13 +218,14 @@ export const dispatchInputLaunched = Effect.fnUntraced(
       }
     }
     yield* flush
+    if (page.target !== undefined) yield* waitFrameDiscovery(state, page.target)
   }
 )
 
 // ── Frames and nodes ──────────────────────────────────────────────────────────────────────────────────────
 
 // A frame's Automation handle: the main frame's is "", a child's found among its parent's children by its
-// window mark (QUIRKS.md, Q228); page pairing remains separate (Q219)
+// window mark (QUIRKS.md, Q228). The page handle is confirmed separately in automation.ts.
 const mainFrameHandle = "" as Automation.FrameHandle
 /** The page's world of a frame's current document. */
 export const pageWorldOf = (frame: FrameEntry) =>
@@ -379,6 +381,7 @@ export const contentFrameLaunched = Effect.fnUntraced(function*(state: State, no
   // An element that holds no frame, or one whose document hasn't loaded yet; the main frame's handle is
   // Automation's answer for no frame at all (QUIRKS.md, Q227)
   if (Option.isNone(child) || child.value === mainFrameHandle) return Option.none<L1Target.NavigableId>()
+  if (frame.page.target !== undefined) yield* waitFrameDiscovery(state, frame.page.target)
   const matched = yield* matchFrame(process, handle, child.value, [...frame.children])
   if (Option.isNone(matched)) return Option.none<L1Target.NavigableId>()
   state.frameHandles.set(matched.value, child.value)

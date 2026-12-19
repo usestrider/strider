@@ -479,8 +479,11 @@ export interface LaunchOptions {
    *
    * The launch manages the browser's profile, so an argument that names one fails with `InvalidInput` before the
    * browser starts: `--user-data-dir` on Chromium, `-profile` or `-P` on Firefox, and `--profile-dir` on WebKit. A
-   * Chromium launch profile's `args` are checked the same way. Name a profile directory of your own with
-   * `userDataDir` instead.
+   * Chromium launch profile's `args` are checked the same way. On Chromium and Firefox, name a profile directory of
+   * your own with `userDataDir`. Launched stock WebKit is always ephemeral and ignores `--profile-dir` in
+   * automation mode. Clicking and typing require a launched MiniBrowser. Use `StorageState` to reuse cookies and
+   * storage between launches. To inspect or navigate a persistent profile, use `WebKit.layerAttach` with a
+   * MiniBrowser started outside Strider with `--profile-dir`.
    *
    * An argument spelled as one of those switches is refused even where the browser would read it as the value of
    * the option before it, as in `["--cookies-file", "--profile-dir"]`. Join such a value to its option with `=`
@@ -553,9 +556,13 @@ export interface LaunchOptions {
   /**
    * A profile directory you own, never deleted. A directory that isn't there is created, with its parents, before
    * the browser starts, and a relative path is taken from the working directory. Chromium and Firefox lock it while
-   * they run, so two browsers can't share one. On WebKit, it's the default context's only. Closing `Chromium.layer`
-   * or `Firefox.layer` closes the browser it launched cleanly to preserve recent writes to this profile, stopping it
-   * if it does not exit within five seconds.
+   * they run, so two browsers can't share one. Closing `Chromium.layer` or `Firefox.layer` closes the browser it
+   * launched cleanly to preserve recent writes to this profile, stopping it if it does not exit within five seconds.
+   * Unsupported on launched stock WebKit, where `MiniBrowser --automation` is always ephemeral: setting `userDataDir`
+   * fails with `Unsupported` before creating the directory or starting the browser. Clicking and typing require a
+   * launched MiniBrowser. Use `StorageState` to reuse cookies and storage between launches, and
+   * `temporaryDirectory` to choose where temporary directories go. To inspect or navigate a persistent profile, use
+   * `WebKit.layerAttach` with a MiniBrowser started outside Strider with `--profile-dir`.
    *
    * **Gotchas**
    *
@@ -563,11 +570,14 @@ export interface LaunchOptions {
    * `prefs.js`, including the startup page's `browser.startup.page` `0` and `browser.startup.homepage` `"about:blank"`
    * when written: each gets the value it had before, or is unset. A preference changed to another value while Firefox
    * ran stays, as do cookies, storage, and history. If the program is killed first, or taking them back fails, which
-   * doesn't fail the close, the next launch in the directory takes them back. A launch reads both files first, so it
-   * fails with `ConnectionFailed`, at the stage `refused`, when one is there and can't be read.
+   * doesn't fail the close, the next launch in the directory takes them back.
    *
-   * This is the only way to name the profile directory: the launch manages the profile, so a switch in `args` that
-   * names one, such as Chromium's `--user-data-dir`, fails with `InvalidInput`.
+   * A launch fails with `ProfileUnavailable` before the browser starts if the directory can't be created or resolved,
+   * on Firefox if `user.js` or `prefs.js` can't be read, leftover `prefs.js` can't be restored, or `user.js` can't be
+   * written, or on port-mode Chromium if an existing `DevToolsActivePort` can't be read.
+   *
+   * On Chromium and Firefox, this is the only way to name the profile directory: the launch manages the profile, so a
+   * switch in `args` that names one, such as Chromium's `--user-data-dir`, fails with `InvalidInput`.
    *
    * **Example** (Keeping a profile in a directory beside the program)
    *
@@ -592,9 +602,10 @@ export interface LaunchOptions {
    *
    * **Gotchas**
    *
-   * A relative path fails with `InvalidInput` before the browser starts, and so does a launch that sets
-   * `userDataDir` too, since that profile is never temporary. Downloads go to their own directory, which the
-   * default context's `downloads` option sets.
+   * A relative path fails with `InvalidInput` before the browser starts. On Chromium and Firefox, combining
+   * `temporaryDirectory` with `userDataDir` also fails with `InvalidInput`. On stock WebKit, setting `userDataDir`
+   * fails with `Unsupported`. If the temporary profile directory can't be created, the launch fails with
+   * `ProfileUnavailable` before the browser starts. The default context's `downloads` option sets the downloads directory.
    *
    * **Example** (Making the temporary profile on a larger disk)
    *
@@ -903,6 +914,36 @@ export const TracerDisabledWhen: Context.Reference<Predicate.Predicate<Operation
 export const TraceProtocolCommands: Context.Reference<boolean> = Tracing.TraceProtocolCommands
 
 /**
+ * Reason for a launch that couldn't create or resolve the profile directory or read, restore, or write a profile
+ * file before the browser started.
+ *
+ * **Details**
+ *
+ * `path` identifies the directory or file involved. If temporary profile creation fails, `path` is the parent
+ * supplied as `temporaryDirectory`, if set. Otherwise, it is the path reported by the filesystem, which can be a
+ * name prefix, or an empty string if the filesystem reports no path. `cause` carries the underlying filesystem
+ * error when available.
+ *
+ * @stability unstable
+ * @category reasons
+ * @since 0.1.0
+ */
+export class ProfileUnavailable extends Schema.Error<ProfileUnavailable>(
+  "@usestrider/browser/Browser/ProfileUnavailable"
+)({
+  _tag: Schema.tag("ProfileUnavailable"),
+  path: Schema.String,
+  hint: Schema.String,
+  cause: Schema.optional(Schema.Defect())
+}) {
+  override get message(): string {
+    return this.path === ""
+      ? `Browser profile unavailable (${this.hint})`
+      : `Browser profile unavailable at ${this.path} (${this.hint})`
+  }
+}
+
+/**
  * Reason for a launch whose `executablePath` names no file.
  *
  * **Details**
@@ -1002,6 +1043,7 @@ export class ConnectionFailed extends Schema.Error<ConnectionFailed>("@usestride
  */
 export const BrowserErrorReason = Schema.Union([
   ExecutableNotFound,
+  ProfileUnavailable,
   ProcessExited,
   IncompatibleRevision,
   ConnectionFailed,

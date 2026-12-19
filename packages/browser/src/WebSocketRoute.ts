@@ -151,6 +151,10 @@ const ErrorTypeId = "~@usestrider/browser/WebSocketRoute/WebSocketRouteError"
 /**
  * Error for registration or an operation on a routed connection.
  *
+ * **Details**
+ *
+ * Pattern-validation `InvalidInput` errors follow `Diagnostics.CurrentPreset`.
+ *
  * @stability unstable
  * @category errors
  * @since 0.1.0

@@ -5,6 +5,7 @@
 import * as Option from "effect/Option"
 import * as Browser from "../../Browser.ts"
 import * as Adapter from "../adapter.ts"
+import { mediaCapabilities, webKitContrastLimit, webKitForcedColorsLimit } from "../mediaEmulation.ts"
 
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
 
@@ -114,6 +115,10 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "with <meta charset>: WebKit's interception takes a MIME type with no parameters and ignores the charset in " +
         "Content-Type"
       ]),
+      entry("interception.fulfillSetCookie", "unsupported", [
+        "WebKit exposes fulfilled Set-Cookie headers in response events and skips the cookie store, including during HAR replay",
+        "set cookies explicitly with page.context.cookies.set"
+      ]),
       entry("interception.responseHeaders", "unsupported", [
         "WebKit's Network.getResponseBody has no content for a response paused there, so it can't send it on with " +
         "new headers"
@@ -121,7 +126,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("interception.continueUrl", "supported"),
       entry("interception.abortReason", "unsupported", ["WebKit reports every reason as \"Blocked by Web Inspector\""]),
       entry("interception.redirects", "partial", [
-        "only a redirect's first hop pauses, so a continue's header change reaches only that hop"
+        "only a redirect's first hop pauses, so a continue's header change reaches only that hop",
+        "stock WebKit doesn't follow a redirect a route fulfills, so it never requests the Location target. " +
+        "A document navigation can fail with \"Frame load interrupted\", and a redirected script's target doesn't load"
       ]),
       entry("bodies", "supported"),
       entry("console", "supported", [
@@ -241,7 +248,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("cookies.partitioned.crossSiteAncestor", "unsupported", ["WebKit doesn't report partitioned cookies"]),
       entry("cookies.nameless", "supported"),
       entry("storageState.opfs", "unsupported", [
-        "the MiniBrowser has no navigator.storage, so no origin-private file system"
+        "WebKitGTK disables StorageAPI and FileSystem by default (so navigator.storage is absent), and MiniBrowser's ephemeral automation session rejects navigator.storage.getDirectory(); Strider refuses OPFS restores on stock WebKit even when attached to a persistent session with StorageAPI and FileSystem enabled"
       ]),
       entry("storageState.closedFileHistory", "unsupported", [
         "file storage and file-top child partitions survive page closure; replacement refuses for the context lifetime"
@@ -270,6 +277,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "emulation.geolocation",
         "emulation.geolocation.unavailable",
         "emulation.media",
+        ...mediaCapabilities,
         "emulation.network.offline",
         "emulation.network.throttling",
         "emulation.cpuSlowdown",
@@ -397,12 +405,16 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
       "WebKitGTK hands a started drag to GTK's drag and drop, which Automation's synthesized mouse doesn't drive"
     ]],
     "input.touch": ["unsupported", ["WebKitGTK builds its Automation without touch"]],
-    prompts: ["partial", ["a dialog's kind and default text aren't reported"]],
-    "prompts.kind": ["unsupported", [
-      "every dialog is Unknown: stock WebKit's Automation says one is open, not which kind"
+    // `WebPageProxy::runBeforeUnloadConfirmPanel` allows every automated page to unload on navigation, reload, or
+    // close, as WebDriver dismisses beforeunload prompts implicitly; this limits `prompts` and makes
+    // `close.runBeforeUnload` unsupported.
+    prompts: ["partial", [
+      "a dialog's kind and default text aren't reported",
+      "stock WebKit answers leave for every automated page, so beforeunload prompts never open on navigation, reload, or close"
     ]],
-    // `WebPageProxy::runBeforeUnloadConfirmPanel` allows every automated page to unload, as WebDriver dismisses
-    // beforeunload prompts implicitly
+    "prompts.kind": ["unsupported", [
+      "every dialog that opens is Unknown: stock WebKit's Automation says an alert, confirm, or prompt is open, not which kind"
+    ]],
     "close.runBeforeUnload": ["unsupported", [
       "stock WebKit answers leave for every automated page, so the beforeunload prompt never opens"
     ]],
@@ -431,7 +443,12 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "emulation.javaScript.disabled": ["unsupported", [
       "with scripts off, stock WebKit gives the page no script context, so Strider can't read or act on it"
     ]],
-    "emulation.media": ["supported", []],
+    "emulation.media": ["partial", [webKitForcedColorsLimit, webKitContrastLimit]],
+    "emulation.media.type": ["supported", []],
+    "emulation.media.colorScheme": ["supported", []],
+    "emulation.media.reducedMotion": ["supported", []],
+    "emulation.media.forcedColors": ["unsupported", [webKitForcedColorsLimit]],
+    "emulation.media.contrast": ["partial", [webKitContrastLimit]],
     "emulation.extraHTTPHeaders": ["supported", []],
     "emulation.serviceWorkers": ["unsupported", [
       "a popup gets none of its context's init scripts, so it, and an opener borrowing its register, can register"

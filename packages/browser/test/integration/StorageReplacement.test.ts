@@ -121,6 +121,7 @@ for (const [name, backend] of backends) {
                   server.on("connection", (socket) => {
                     sockets.add(socket)
                     socket.on("close", () => sockets.delete(socket))
+                    socket.on("error", () => socket.destroy())
                   })
                   return server
                 }),

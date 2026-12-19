@@ -3,7 +3,7 @@
 // A browser Strider launched is shown; where one it attached to differs, the cell says so on a second line.
 //
 //   <Capabilities />
-import { allGroups, backends, runs, statusLabel, type Entry } from "../features/browsers/capabilities.ts"
+import { allGroups, backends, limitationSentences, runs, statusLabel, type Entry } from "../features/browsers/capabilities.ts"
 
 const all = backends()
 const shown = all.map((backend) => ({
@@ -13,7 +13,7 @@ const shown = all.map((backend) => ({
     ? undefined
     : new Map(backend.attached.map((entry) => [entry.name, entry]))
 }))
-const title = (entry: Entry | undefined) => entry?.limitations.join(" ") || undefined
+const title = (entry: Entry | undefined) => entry && (limitationSentences(entry.limitations) || undefined)
 ---
 
 <div class="capabilities not-prose">

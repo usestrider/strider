@@ -67,6 +67,7 @@ const fixture = Effect.fnUntraced(function*() {
     pausedRequests: new Map(),
     realms: new Map(),
     obligations: new Map(),
+    errorPageFor: new Map(),
     retire: () => {}
   } as unknown as State.State
   const event = State.eventContext(state, session, page, target, undefined)

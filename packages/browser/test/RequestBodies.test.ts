@@ -1,6 +1,6 @@
 /** Request body subscriptions without a browser: ownership, decoding and scoped collection. */
 import { assert, describe, it } from "@effect/vitest"
-import { Deadline, NetworkRequest, type Page, type Target, type Url } from "@usestrider/browser"
+import { Deadline, Diagnostics, NetworkRequest, type Page, type Target, type Url } from "@usestrider/browser"
 import * as ByteSize from "effect/ByteSize"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -14,6 +14,7 @@ import * as Events from "../src/internal/events.ts"
 import * as Handles from "../src/internal/handles.ts"
 import type * as Model from "../src/internal/model.ts"
 import * as Operation from "../src/internal/operation.ts"
+import * as Redaction from "../src/internal/redaction.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
 
 const sent = (headers: Record<string, string> = {}) =>
@@ -285,7 +286,8 @@ describe("Request body subscriptions", () => {
 describe("Request wait hints", () => {
   const hintOf = <A, E, R>(wait: Effect.Effect<Effect.Effect<A, R>, E, Scope.Scope>) =>
     Effect.scoped(Effect.gen(function*() {
-      const error = yield* Effect.flatten(wait.pipe(Deadline.within("20 millis"))).pipe(Effect.flip)
+      const error = yield* Effect.flatten(wait.pipe(Deadline.within("20 millis"), Diagnostics.withPreset("local")))
+        .pipe(Effect.flip)
       assert(Deadline.isTimeout(error))
       assert.strictEqual(error.phase, "waitingForEvent")
       return Option.getOrUndefined(error.hint)
@@ -307,6 +309,22 @@ describe("Request wait hints", () => {
         "waited for a request whose URL matches \"**/send\""
       )
     }))
+
+  it.live("withholds a local captured-request URL filter when exporting its timeout under strict", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const world = setup(bytes("unused"))
+      const pattern = "**/relative-filter-marker"
+      const wait = yield* NetworkRequest.next(world.page, { url: pattern, body: (message) => message.text }).pipe(
+        Deadline.within("20 millis"),
+        Diagnostics.withPreset("local")
+      )
+      const error = yield* Effect.flip(wait)
+      assert(Deadline.isTimeout(error))
+      assert.include(Option.getOrThrow(error.hint), pattern)
+      const exported = Redaction.errorMessage(error, error.message, "strict")
+      assert.include(exported, "whose URL matches")
+      assert.notInclude(exported, "relative-filter-marker")
+    })))
 
   it.live("follows what it waited for with a matching request that came before it subscribed", () =>
     Effect.gen(function*() {
