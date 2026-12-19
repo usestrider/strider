@@ -407,9 +407,11 @@ const signedIn = Effect.fn("signedIn")(function*() {
   sends a cross-site frame's cookie to top-level pages too. A partition with a cross-site ancestor
   (`crossSiteAncestor: true`), which only Chromium has, is refused on Firefox before a context is made or its storage
   replaced.
-- It doesn't carry `sessionStorage`, service workers, or logins bound to a device. For those, use a profile
-  directory: `userDataDir` keeps the profile in a directory of yours instead of a temporary one, so a login made
-  there once, by hand in a headed run, is there at the next launch.
+- It doesn't carry `sessionStorage`, service workers, or logins bound to a device. On Chromium and Firefox, use a
+  profile directory: `userDataDir` keeps the profile in a directory of yours instead of a temporary one, so a login
+  made there once, by hand in a headed run, is there at the next launch. Launched stock WebKit is always ephemeral and
+  refuses `userDataDir` with `Unsupported`; reuse cookies and storage with `StorageState`, or attach to an externally
+  started browser with `WebKit.layerAttach`.
 
 A browser's default context is the one it starts with, which holds its profile's cookies and storage. A
 profile's logins are there, not in the context `Browser.newPage()` makes, so open the page in it, taking

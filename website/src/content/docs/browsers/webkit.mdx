@@ -50,9 +50,12 @@ const WebKitLive = WebKit.layerConfig({
 
 `SocketConnector` is provisional; Effect's own will replace it.
 
-Strider manages each process's profile directory, so a `--profile-dir` in `args` fails with
-[`InvalidInput`](/docs/errors#three-kinds-of-failure) before MiniBrowser starts. `userDataDir` names the default
-context's instead.
+Launched stock WebKit's MiniBrowser automation session is always ephemeral, so `userDataDir` fails with
+[`Unsupported`](/docs/errors#three-kinds-of-failure) before creating the directory or starting MiniBrowser, and
+`--profile-dir` in `args` fails with [`InvalidInput`](/docs/errors#three-kinds-of-failure) (MiniBrowser ignores it in
+automation mode). Use [`StorageState`](/docs/pages/contexts#logging-in-once) to reuse cookies and storage,
+`temporaryDirectory` to choose where each process's temporary directories go, or [`WebKit.layerAttach`](#attaching)
+with an externally started browser using `--profile-dir`.
 
 On a server or in CI, run the program under a virtual display:
 
@@ -60,7 +63,8 @@ On a server or in CI, run the program under a virtual display:
 WEBKIT_PATH=/usr/libexec/webkitgtk-6.0/MiniBrowser xvfb-run -a node checkout.ts
 ```
 
-Each context is a browser process with its own ephemeral profile, about 0.6 seconds to start. The default context
+Each context is a browser process with its own ephemeral automation profile, about 0.6 seconds to start
+(`temporaryDirectory` chooses where each process's temporary directories are created). The default context
 is the first tab's: it keeps a page among `args` as its first tab in place of `about:blank`, while each context
 created later runs its own process with those arguments too, so the page starts loading in that process's first window
 before `newContext` closes it. [Launch profiles](/docs/browsers/chromium#launching) don't apply to WebKit.
