@@ -194,9 +194,13 @@ export interface Recording extends Declaration.Registration {
  *   `emulate`, whose calls are steps.
  * - `exportTrace` writes a zip that trace.playwright.dev opens, with step params (including `browser.route.pattern`)
  *   and recorded step error messages formatted under the `Diagnostics.CurrentPreset` active at `exportTrace` time.
- *   Console locations retain their line and column under both presets. Under `strict`, their URLs have credentials
- *   and fragments removed and query values redacted, `data:` URLs become `data:REDACTED`, and withheld URLs such
- *   as `javascript:` become `REDACTED`. Under `local`, console location URLs are copied in full.
+ *   Console locations, uncaught exception messages and stacks, and browser-generated console diagnostics also
+ *   follow the export preset. Under `strict`, URLs in those fields lose credentials and fragments, query values
+ *   become `REDACTED`, `data:` URLs become `data:REDACTED`, and withheld URLs such as `javascript:` become
+ *   `REDACTED`. In diagnostic text, redacting an unquoted script URL can remove the rest of its line.
+ *   Console locations and stack frames retain their line and column under both presets. Under
+ *   `local`, the exporter copies those fields in full. Page-authored console text is copied as recorded under
+ *   both presets.
  *   Under the strict preset, snapshots also redact password inputs and fields filled with `Redacted` text.
  *
  * **Gotchas**

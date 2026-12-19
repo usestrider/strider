@@ -141,6 +141,45 @@ interface VideoFailure {
   readonly cause: Cause.Cause<unknown>
 }
 
+const scriptUrl = /(?:data|javascript):/.source
+const diagnosticUrl = /(?:[a-z][a-z\d+.-]*:\/\/|(?:about|blob|data|javascript|view-source):)/.source
+const diagnosticUrls = new RegExp(
+  String
+    .raw`(["'\x60])(${scriptUrl}(?:\\[^\r\n]|[^\\\r\n])*?)\1(?=\)*(?:$|[\s,.:;!?\]<>]))|\b(?:(${scriptUrl}[^\r\n]*)|${diagnosticUrl}[^\s"<>]*)`,
+  "gi"
+)
+const stackFrameUrl = new RegExp(
+  String.raw`(^[ \t]+at (?:async )?|^[ \t]+at .*? \()(${diagnosticUrl}.*?)(:\d+:\d+)((?:\), <anonymous>:\d+:\d+)*\)?)$`,
+  "i"
+)
+
+const strictDiagnosticUrl = (url: string): string => Redaction.urlValue(url, "strict") ?? "REDACTED"
+
+/** Quoted script URLs can contain spaces. An unquoted script payload can run to the end of the line. */
+const redactDiagnosticUrls = (line: string, frame = false): string =>
+  line.replace(diagnosticUrls, (found, quote?: string, quotedScript?: string, bareScript?: string) => {
+    if (quotedScript !== undefined) return quote + strictDiagnosticUrl(quotedScript) + quote
+    if (bareScript !== undefined && !frame) return strictDiagnosticUrl(bareScript)
+    const end = /[)\]'`.,:;]*$/.exec(found)!.index
+    const url = found.slice(0, end)
+    // Keep coordinates on URL tokens in other frame shapes too.
+    const coordinates = frame ? /:\d+:\d+$/.exec(url) : null
+    const urlEnd = coordinates?.index ?? end
+    return strictDiagnosticUrl(found.slice(0, urlEnd)) + found.slice(urlEnd)
+  })
+
+const diagnosticText = (text: string, preset: Diagnostics.Preset): string =>
+  preset === "local" ? text : redactDiagnosticUrls(text)
+
+/** Split the V8 location from its coordinates before redacting, since a query or fragment can swallow them. */
+const diagnosticStack = (stack: string, preset: Diagnostics.Preset): string =>
+  preset === "local" ? stack : stack.replace(/[^\r\n]+/g, (line) => {
+    const location = stackFrameUrl.exec(line)
+    if (location === null) return redactDiagnosticUrls(line, /^[ \t]+at /.test(line))
+    const [, prefix, url, coordinates, suffix] = location
+    return redactDiagnosticUrls(prefix!) + strictDiagnosticUrl(url!) + coordinates + suffix
+  })
+
 /** Console errors are displayed by the reader, including their page and the complete underlying cause. */
 const videoFailureEvent = (failure: VideoFailure, preset: Diagnostics.Preset): Record<string, unknown> => {
   let detail: string
@@ -831,7 +870,7 @@ export const start = Effect.fnUntraced(function*(
           time: Recordings.millis(message.at),
           ...(message.origin._tag === "Page" ? { pageId: message.origin.page } : {}),
           messageType: message.level,
-          text: message.text,
+          text: message.source._tag === "Browser" ? diagnosticText(message.text, preset) : message.text,
           location: Option.match(message.location, {
             onNone: () => ({ url: "", lineNumber: 0, columnNumber: 0 }),
             onSome: (location) => ({
@@ -855,8 +894,8 @@ export const start = Effect.fnUntraced(function*(
             error: {
               error: {
                 name: exception.name,
-                message: exception.message,
-                ...(Option.isSome(exception.stack) ? { stack: exception.stack.value } : {})
+                message: diagnosticText(exception.message, preset),
+                ...(Option.isSome(exception.stack) ? { stack: diagnosticStack(exception.stack.value, preset) } : {})
               }
             }
           },
