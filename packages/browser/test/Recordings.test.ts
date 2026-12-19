@@ -174,6 +174,94 @@ describe("Trace.exportTrace", () => {
         }
       ])
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest("").pipe(Layer.provideMerge(NodeServices.layer)))))
+
+  /** Exports one recording of the given page errors under each preset and reads back their `pageError` errors. */
+  const exportedPageErrors = Effect.fnUntraced(function*(
+    exceptions: ReadonlyArray<{ readonly name: string; readonly message: string }>
+  ) {
+    const fs = yield* FileSystem.FileSystem
+    const directory = yield* fs.makeTempDirectoryScoped()
+    const page = yield* Browser.newPage()
+    const trace = yield* Trace.record(page)
+    const events = Handles.page(page).entry.events
+    for (const exception of exceptions) {
+      Events.publish(
+        events.exception,
+        new UncaughtException.UncaughtException({
+          kind: "unknown",
+          ...exception,
+          stack: Option.none(),
+          stackTrace: [],
+          location: Option.none(),
+          origin: { _tag: "Page", page: page.id },
+          at: Adapter.now()
+        })
+      )
+    }
+    yield* TestClock.adjust("1 millis")
+    const read = Effect.fnUntraced(function*(preset: Diagnostics.Preset) {
+      const archive = yield* trace.exportTrace(`${directory}/${preset}.zip`).pipe(Diagnostics.withPreset(preset))
+      return (yield* readTraceEvents(fs, archive))
+        .filter((event) => event.type === "event" && event.method === "pageError")
+        .map((event) => event.params.error.error)
+    })
+    return { local: yield* read("local"), strict: yield* read("strict") }
+  })
+
+  it.effect("keeps ordinary text that names a URL scheme in strict page errors", () =>
+    Effect.gen(function*() {
+      // A word such as `data` or `about` followed by a colon and a space is prose, not a URL
+      const exceptions = [
+        { name: "Error", message: "Invalid data: expected a number" },
+        { name: "Error", message: "Read more about: limits" },
+        { name: "TypeError", message: "Unknown javascript: handler" }
+      ]
+      const { local, strict } = yield* exportedPageErrors(exceptions)
+      assert.deepStrictEqual(local, exceptions)
+      assert.deepStrictEqual(strict, exceptions)
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest("").pipe(Layer.provideMerge(NodeServices.layer)))))
+
+  it.effect("ends a URL at the closing quote Firefox writes around it in strict page errors", () =>
+    Effect.gen(function*() {
+      // Firefox reports script loading failures as uncaught exceptions, quoting the URL in curly quotes
+      const exceptions = [
+        {
+          name: "Error",
+          message: "Loading failed for the <script> with source “https://example.test/script.js?token=trace-token”."
+        },
+        { name: "Error", message: "Loading failed for the <script> with source “https://example.test/script.js”." },
+        {
+          name: "Error",
+          message: "Loading failed for the <script> with source “https://example.test/script.js#trace-fragment”."
+        }
+      ]
+      const { local, strict } = yield* exportedPageErrors(exceptions)
+      assert.deepStrictEqual(local, exceptions)
+      assert.deepStrictEqual(strict, [
+        {
+          name: "Error",
+          message: "Loading failed for the <script> with source “https://example.test/script.js?token=REDACTED”."
+        },
+        { name: "Error", message: "Loading failed for the <script> with source “https://example.test/script.js”." },
+        { name: "Error", message: "Loading failed for the <script> with source “https://example.test/script.js”." }
+      ])
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest("").pipe(Layer.provideMerge(NodeServices.layer)))))
+
+  it.effect("applies the export preset to a URL in a page error's name", () =>
+    Effect.gen(function*() {
+      // Firefox sends `The resource from “…” was blocked due to MIME type (“text/html”) mismatch
+      // (X-Content-Type-Options: nosniff).` as an uncaught exception, whose name is the text before its first `: `
+      const name = (url: string) =>
+        `The resource from “${url}” was blocked due to MIME type (“text/html”) mismatch (X-Content-Type-Options`
+      const exceptions = [
+        { name: name("https://reader:trace-password@example.test/script.js?token=trace-token"), message: "nosniff)." }
+      ]
+      const { local, strict } = yield* exportedPageErrors(exceptions)
+      assert.deepStrictEqual(local, exceptions)
+      assert.deepStrictEqual(strict, [
+        { name: name("https://example.test/script.js?token=REDACTED"), message: "nosniff)." }
+      ])
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest("").pipe(Layer.provideMerge(NodeServices.layer)))))
 })
 
 describe("Recordings.writeStream", () => {
