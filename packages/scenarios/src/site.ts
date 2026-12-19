@@ -4,6 +4,7 @@
  */
 import * as http from "node:http"
 import type { AddressInfo } from "node:net"
+import { gzipSync } from "node:zlib"
 
 export interface Site {
   readonly origin: string
@@ -56,10 +57,21 @@ window.tells = (async () => {
 })()
 </script>`
 
-export const responseBody = (size: number): Buffer =>
-  Buffer.from(Uint8Array.from({ length: size }, (_, i) => (i * 31 + (i >>> 8)) & 255))
+export const responseBody = (size: number, seed = 0): Buffer => {
+  const buffer = Buffer.allocUnsafe(size)
+  const offset = seed * 97
+  for (let i = 0; i < size; i++) buffer[i] = (i * 31 + (i >>> 8) + offset) & 255
+  return buffer
+}
 
-const bodies = new Map([4096, 4 * 1024 * 1024].map((size) => [size, responseBody(size)]))
+const largeBodySize = 4 * 1024 * 1024
+const bodies = new Map<string, Buffer>([
+  ["4096:0", responseBody(4096, 0)],
+  ...[0, 1, 2, 3].map((seed): [string, Buffer] => [`${largeBodySize}:${seed}`, responseBody(largeBodySize, seed)])
+])
+const gzipBodies = new Map<number, Buffer>([
+  [largeBodySize, gzipSync(bodies.get(`${largeBodySize}:0`)!)]
+])
 
 const routes: Record<
   string,
@@ -68,10 +80,39 @@ const routes: Record<
     request: http.IncomingMessage
   ) => { status?: number; type?: string; headers?: Record<string, string>; body: string | Buffer; delay?: number }
 > = {
-  "/benchmark/body": (url) => ({
-    type: "application/octet-stream",
-    body: bodies.get(Number(url.searchParams.get("size"))) ?? Buffer.alloc(0)
-  }),
+  "/benchmark/body": (url) => {
+    const size = Number(url.searchParams.get("size"))
+    const seed = Number(url.searchParams.get("seed") ?? "0")
+    return {
+      type: "application/octet-stream",
+      headers: { "cache-control": "no-store" },
+      body: bodies.get(`${size}:${seed}`) ?? Buffer.alloc(0)
+    }
+  },
+  "/benchmark/body-gzip": (url) => {
+    const size = Number(url.searchParams.get("size"))
+    const body = gzipBodies.get(size)
+    return body === undefined
+      ? { status: 404, type: "text/plain", headers: { "cache-control": "no-store" }, body: "not found" }
+      : {
+        type: "application/octet-stream",
+        headers: { "content-encoding": "gzip", "cache-control": "no-store" },
+        body
+      }
+  },
+  "/benchmark/body-redirect": (url) => {
+    const size = url.searchParams.get("size") ?? "0"
+    const seed = url.searchParams.get("seed")
+    const location = seed === null
+      ? `/benchmark/body?size=${encodeURIComponent(size)}`
+      : `/benchmark/body?size=${encodeURIComponent(size)}&seed=${encodeURIComponent(seed)}`
+    return {
+      status: 302,
+      type: "text/plain",
+      headers: { location, "cache-control": "no-store" },
+      body: ""
+    }
+  },
   "/benchmark": () => ({
     body: page(
       "Benchmark",

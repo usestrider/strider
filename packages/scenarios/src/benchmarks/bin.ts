@@ -19,6 +19,7 @@ import {
   cases as ordinaryCases,
   handlerMeasurementNames,
   queryMeasurementNames,
+  transferMeasurementNames,
   viewport,
   viewportMeasurementNames
 } from "./cases.ts"
@@ -28,16 +29,18 @@ import { compare, elapsed, measure, options } from "./measure.ts"
 const cases = [...ordinaryCases, ...captureCases]
 const config = options(process.argv.slice(2))
 const lifecycleNames = ["launch-first-page", "launch", "first-page", "shutdown", "page-lifecycle", "repeated-lifecycle"]
+const directTransferNames = ["response-body-small", "response-body-large"]
 const networkNames = [
   "navigate",
   "resources",
   "routed-scripts",
   "routed-workers",
-  "response-body-small",
-  "response-body-large"
+  ...directTransferNames
 ]
 const names = [
   "network",
+  "transfer",
+  "transfer-direct",
   "lifecycle",
   "queries",
   "handler-default-path",
@@ -162,6 +165,8 @@ const save = () => {
 const chosen = (name: string) =>
   config.only === undefined || config.only === name || (config.only === "lifecycle" && lifecycleNames.includes(name)) ||
   (config.only === "network" && networkNames.includes(name)) ||
+  (config.only === "transfer" && transferMeasurementNames.includes(name)) ||
+  (config.only === "transfer-direct" && directTransferNames.includes(name)) ||
   (config.only === "queries" && queryMeasurementNames.includes(name)) ||
   (config.only === "handler-default-path" && handlerMeasurementNames.includes(name)) ||
   (config.only === "viewport-install" && viewportMeasurementNames.includes(name))

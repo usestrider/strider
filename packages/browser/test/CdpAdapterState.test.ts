@@ -139,6 +139,263 @@ const withPage = Effect.fnUntraced(function*(protocolSession = session, requestT
   return { state, page, target, facts }
 })
 
+const heldBodies = (maxBytes: number): Adapter.Declaration => ({
+  _tag: "BodyCollection",
+  bodies: ["response"],
+  maxBytes
+})
+
+const durableLimit = (limit: number) => ({ maxTotalBufferSize: 10 * limit, maxResourceBufferSize: limit })
+const durableCommand = "Network.configureDurableMessages"
+const crashedReply = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "crashed" }) })
+
+const bodyWire = (
+  write: (params: unknown) => Effect.Effect<void, Protocol.ProtocolError>,
+  commands?: Array<string>
+) =>
+  ({
+    ...session,
+    send: (command: Protocol.Command<string, unknown, unknown>) =>
+      Effect.suspend(() => {
+        commands?.push(command.method)
+        return command.method === durableCommand ? write(command.params).pipe(Effect.as({})) : Effect.succeed({})
+      })
+  }) as unknown as ProtocolClient.Session
+
+const recordDurable = (writes: Array<unknown>) => (params: unknown) => Effect.sync(() => void writes.push(params))
+
+const withBodyTarget = Effect.fnUntraced(function*(
+  kind: "page" | "iframe" | "service_worker" | "shared_worker",
+  wire: ProtocolClient.Session
+) {
+  const { page, state, target: parent } = yield* withPage()
+  const frame = kind === "iframe" ? Tree.addFrame(state, "child", state.frames.get("T1")!, parent) : undefined
+  const target: State.TargetEntry & { durableMessages?: number | "unknown" | undefined } = {
+    ...parent,
+    kind,
+    targetId: kind === "page" ? "T1" : "child",
+    session: wire,
+    frame,
+    page: kind === "page" || kind === "iframe" ? page : undefined,
+    configured: true,
+    rendererChecked: Deferred.makeUnsafe()
+  }
+  Deferred.doneUnsafe(target.rendererChecked!, Effect.void)
+  if (frame !== undefined) frame.owner = target
+  if (target.page === undefined) state.workerContexts.set(target, page.context)
+  state.targets.set(wire, target)
+  state.targetsById.set(target.targetId, target)
+  const where: Adapter.DeclarationScope = { _tag: "UserContext", context: page.context.id }
+  return { state, page, target, where }
+})
+
+describe("CDP durable response collection", () => {
+  for (const kind of ["page", "iframe", "service_worker", "shared_worker"] as const) {
+    it.effect(`tracks the largest held response limit and disables it on release for a ${kind}`, () =>
+      Effect.gen(function*() {
+        const writes: Array<unknown> = []
+        const { page, state, target, where } = yield* withBodyTarget(kind, bodyWire(recordDurable(writes)))
+        for (
+          const declaration of [
+            { _tag: "BodyCollection", bodies: ["request"], maxBytes: 50 },
+            { _tag: "BodyCollection", bodies: ["response"], maxBytes: 50, streamed: true }
+          ] as const
+        ) {
+          yield* Effect.scoped(Effect.gen(function*() {
+            yield* Declare.declare(state, where, declaration)
+            if ("streamed" in declaration) assert.isTrue(state.bodyStreams.has(target.page ?? page.context))
+          }))
+        }
+        assert.isFalse(state.bodyStreams.has(target.page ?? page.context))
+        yield* Effect.scoped(Effect.gen(function*() {
+          yield* Declare.declare(state, where, heldBodies(20))
+          yield* Effect.scoped(Effect.gen(function*() {
+            yield* Declare.declare(state, where, heldBodies(20))
+            yield* Declare.declare(state, where, heldBodies(10))
+          }))
+          yield* Effect.scoped(Declare.declare(state, where, heldBodies(30)))
+        }))
+        assert.deepStrictEqual(writes, [durableLimit(20), durableLimit(30), durableLimit(20), {}])
+      }))
+  }
+
+  for (const kind of ["service_worker", "shared_worker"] as const) {
+    for (const active of [false, true]) {
+      it.effect(`configures held bodies before resuming a ${kind} when active (${active})`, () =>
+        Effect.gen(function*() {
+          const writes: Array<unknown> = []
+          const commands: Array<string> = []
+          const { page, state, target, where } = yield* withBodyTarget(kind, bodyWire(recordDurable(writes), commands))
+          if (active) state.registry.add(where, heldBodies(20), state.ids.registration())
+          yield* page.context.workerGate(state, target, true)
+          const resume = commands.indexOf("Runtime.runIfWaitingForDebugger")
+          assert.isAtLeast(resume, 0)
+          assert.deepStrictEqual(writes, active ? [durableLimit(20)] : [])
+          if (active) assert.isBelow(commands.indexOf(durableCommand), resume)
+          assert.strictEqual(target.durableMessages, active ? 20 : undefined)
+        }))
+    }
+  }
+
+  for (const succeeds of [false, true]) {
+    it.effect(`holds staged body writes through gate close with reply success ${succeeds}`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const writes: Array<unknown> = []
+          const { state, page, target, where } = yield* withBodyTarget("page", bodyWire(recordDurable(writes)))
+          state.registry.add(where, heldBodies(20), state.ids.registration())
+          const gate = yield* Scope.make()
+          let settle: (() => void) | undefined
+          const setup: Declare.Setup = {
+            send: (command, receive) =>
+              Effect.sync(() => {
+                if (command.method === durableCommand) {
+                  writes.push(command.params)
+                  settle = () => receive?.(undefined as never)
+                }
+              }),
+            read: () => Effect.void
+          }
+          yield* Declare.configureTarget(state, target, page, setup).pipe(Scope.provide(gate))
+          const beforeReply = target.durableMessages
+          const acquired = yield* Declare.declare(state, where, heldBodies(30)).pipe(Effect.forkChild)
+          yield* drain
+          if (succeeds) settle?.()
+          const afterReply = target.durableMessages
+          const beforeClose = [...writes]
+          const blocked = acquired.pollUnsafe() === undefined
+          yield* Scope.close(gate, succeeds ? Exit.void : Exit.fail(crashedReply))
+          yield* Fiber.join(acquired)
+          assert.deepStrictEqual(beforeClose, [durableLimit(20)])
+          assert.isTrue(blocked)
+          assert.strictEqual(beforeReply, "unknown")
+          assert.strictEqual(afterReply, succeeds ? 20 : "unknown")
+          assert.deepStrictEqual(writes, [durableLimit(20), durableLimit(30)])
+          assert.strictEqual(target.durableMessages, 30)
+        })
+      ))
+  }
+
+  it.effect("serializes acquire and release and reads the current limits after taking the permit", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const writes: Array<unknown> = []
+        const started = yield* Deferred.make<void>()
+        const reply = yield* Deferred.make<void>()
+        const wire = bodyWire((params) =>
+          Effect.gen(function*() {
+            writes.push(params)
+            if (writes.length === 3) {
+              yield* Deferred.succeed(started, undefined)
+              yield* Deferred.await(reply)
+            }
+          })
+        )
+        const { state, where } = yield* withBodyTarget("page", wire)
+        const acquire = (limit: number) => Declare.declare(state, where, heldBodies(limit))
+        const low = yield* Scope.make()
+        const high = yield* Scope.make()
+        yield* acquire(10).pipe(Scope.provide(low))
+        yield* acquire(40).pipe(Scope.provide(high))
+        const closing = yield* Scope.close(high, Exit.void).pipe(Effect.forkChild)
+        yield* Deferred.await(started)
+        const middle = yield* acquire(20).pipe(Effect.forkChild)
+        yield* drain
+        const higher = yield* acquire(30).pipe(Effect.forkChild)
+        const releasing = yield* Scope.close(low, Exit.void).pipe(Effect.forkChild)
+        yield* drain
+        const beforeReply = [...writes]
+        yield* Deferred.succeed(reply, undefined)
+        yield* Fiber.join(closing)
+        yield* Fiber.join(middle)
+        yield* Fiber.join(higher)
+        yield* Fiber.join(releasing)
+        assert.deepStrictEqual(beforeReply, [durableLimit(10), durableLimit(40), durableLimit(10)])
+        assert.deepStrictEqual(writes, [...beforeReply, durableLimit(30)])
+      })
+    ))
+
+  for (const unanswered of [false, true]) {
+    it.effect(`reissues an unconfirmed durable configuration (unanswered: ${unanswered})`, () =>
+      Effect.gen(function*() {
+        const writes: Array<unknown> = []
+        const started = yield* Deferred.make<void>()
+        const wire = bodyWire((params) =>
+          Effect.gen(function*() {
+            writes.push(params)
+            if (writes.length === 1 || writes.length === 3) {
+              yield* Deferred.succeed(started, undefined)
+              if (unanswered && writes.length === 1) return yield* Effect.never
+              return yield* Effect.fail(crashedReply)
+            }
+          })
+        )
+        const { state, target, where } = yield* withBodyTarget("page", wire)
+        const first = yield* Scope.make()
+        const acquire = Declare.declare(state, where, heldBodies(20))
+        const acquiring = yield* acquire.pipe(Scope.provide(first), Effect.forkChild)
+        yield* Deferred.await(started)
+        if (unanswered) yield* Fiber.interrupt(acquiring)
+        assert.isTrue(Exit.isFailure(yield* Fiber.await(acquiring)))
+        const unconfirmed = target.durableMessages
+        yield* Scope.close(first, Exit.void)
+        assert.deepStrictEqual(writes, [durableLimit(20), {}])
+        assert.strictEqual(unconfirmed, "unknown")
+        assert.isUndefined(target.durableMessages)
+
+        const second = yield* Scope.make()
+        assert.isTrue(Exit.isFailure(yield* acquire.pipe(Scope.provide(second), Effect.exit)))
+        assert.strictEqual(target.durableMessages, "unknown")
+        yield* acquire
+        yield* Scope.close(second, Exit.void)
+        assert.deepStrictEqual(writes, [durableLimit(20), {}, durableLimit(20), durableLimit(20)])
+        assert.strictEqual(target.durableMessages, 20)
+      }))
+  }
+
+  for (const released of [false, true]) {
+    it.effect(`reconciles durable messages after an iframe crash (released: ${released})`, () =>
+      Effect.gen(function*() {
+        const writes: Array<unknown> = []
+        let fail = false
+        const wire = bodyWire((params) =>
+          recordDurable(writes)(params).pipe(Effect.andThen(Effect.suspend(() =>
+            fail
+              ? Effect.fail(crashedReply)
+              : Effect.void
+          )))
+        )
+        const { state, page, target, where } = yield* withBodyTarget("iframe", wire)
+        const collection = yield* Scope.make()
+        yield* Declare.declare(state, where, heldBodies(20)).pipe(Scope.provide(collection))
+        Targets.register(Kit.handlers<State.Event>()).apply(
+          "Inspector.targetCrashed",
+          {},
+          { state, target, received: 1 }
+        )
+        if (released) {
+          yield* Scope.close(collection, Exit.void)
+          assert.isTrue(target.missedBodyCollection)
+        }
+        target.gone = undefined
+        fail = true
+        const failed = yield* Declare.reconcileTarget(state, target, page).pipe(Effect.exit)
+        const missed = target.missedBodyCollection
+        const unconfirmed = target.durableMessages
+        fail = false
+        yield* Declare.reconcileTarget(state, target, page)
+        const desired = released ? {} : durableLimit(20)
+        assert.deepStrictEqual(writes, [durableLimit(20), desired, desired])
+        assert.isTrue(Exit.isFailure(failed))
+        assert.strictEqual(missed, released ? true : undefined)
+        assert.strictEqual(unconfirmed, "unknown")
+        assert.isUndefined(target.missedBodyCollection)
+        assert.strictEqual(target.durableMessages, released ? undefined : 20)
+        yield* Scope.close(collection, Exit.void)
+      }))
+  }
+})
+
 describe("CDP iframe crash lifetime", () => {
   it.effect("keeps a crashed iframe's target until its detach, and ends only its renderer's realms", () =>
     Effect.gen(function*() {

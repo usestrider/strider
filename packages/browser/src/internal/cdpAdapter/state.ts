@@ -139,6 +139,13 @@ export interface TargetEntry {
   /** Whether body collection was added or released while this target's renderer was gone. */
   missedBodyCollection?: boolean | undefined
   /**
+   * The acknowledged durable response limit, or `undefined` when disabled. An unanswered write or a renderer
+   * reload leaves it `"unknown"` until the next successful write.
+   */
+  durableMessages?: number | "unknown" | undefined
+  /** Serializes durable configuration through its reply, including commands staged before a target resumes. */
+  bodyCollectionLock?: Semaphore.Semaphore | undefined
+  /**
    * For a dedicated worker attached waiting for the debugger: done once its script has loaded, or it has ended.
    * Evaluations in its realm wait on it (`Evaluation.evaluate`).
    */

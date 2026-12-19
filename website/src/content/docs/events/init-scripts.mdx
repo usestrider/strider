@@ -48,6 +48,9 @@ const purchaseTracked = Effect.fn("purchaseTracked")(function*(page: Page.Page) 
 - On Firefox a same-origin iframe's or popup's first document keeps the window of its blank `about:blank` start,
   so a script runs only in that blank document: what it put on `window` carries over, but the loaded document gets
   no run of its own (the capability `initScripts.reusedWindow` is `partial`).
+- Launched WebKit installs context scripts when it discovers a popup, so they reach the first URL load on a
+  best-effort basis. A synchronous `window.open("about:blank")` creates the first document before they can be
+  installed. They run on subsequent navigations.
 - The context's scripts run before the page's, each in the order added.
 - With `after`, a script runs only if each script it names ran in that document without throwing.
 - A script that throws is reported as an [`UncaughtException`](/docs/events/events#history).

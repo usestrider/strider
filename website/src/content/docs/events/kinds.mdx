@@ -33,8 +33,9 @@ const openOrders = Effect.fn("openOrders")(function*(page: Page.Page) {
 The navigation is data: `Committed` with its response, `SameDocument` for a fragment or the History API, which
 WebKit doesn't report, `Restored` from the back/forward cache, and the rest of
 [`PageNavigation`'s variants](/docs/api/browser/PageNavigation#PageNavigation). A committed navigation's response
-is an `Option`, with `None` for `about:` (`about:blank`, `about:srcdoc`), `data:`, and `blob:` URLs, because these loads don't use the network.
-`waitUntil: "load"` also waits for the document to load.
+is an `Option`, with `None` for `about:` URLs (including `about:blank` and `about:srcdoc`), `data:` URLs, and
+`blob:` URLs, because these loads don't use the network. In `PageNavigation.next`, `waitUntil: "load"` also waits for
+the document to load. An invalid load state fails the subscription with `InvalidInput` naming `filter.waitUntil`.
 
 On a context, `PageNavigation` takes the navigations of every page in it, and each navigation's `page` says which:
 

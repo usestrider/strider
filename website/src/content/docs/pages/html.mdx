@@ -41,7 +41,7 @@ const renderPreview = Effect.fn("renderPreview")(function*(page: Page.Page) {
 ```
 
 `waitUntil` accepts `"load"`, `"domContentLoaded"` for parsing and deferred scripts, or `"commit"` to return after
-writing and closing without a readiness wait. The operation returns no navigation result and creates no history
+writing and closing without a readiness wait. An invalid load state fails with `InvalidInput` before writing. The operation returns no navigation result and creates no history
 entry. There is no network-idle wait; observe the application condition you need instead.
 
 Interruption and deadlines stop waiting without undoing the replacement or stopping scripts and requests already
