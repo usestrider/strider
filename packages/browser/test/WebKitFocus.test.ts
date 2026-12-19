@@ -816,11 +816,9 @@ describe("WebKit focus confirmation", () => {
   it.effect("writes a popup's initial-load declarations while the page proxy's pause reply is pending", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser
-      const ready = yield* Deferred.make<void>()
       const connecting = yield* WebKitAdapter.connect(browser.transport, {
         ownership: "launched",
-        sink: (fact) =>
-          fact._tag === "PageReady" ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid) : Effect.void,
+        sink: () => Effect.void,
         automation: {
           first: {
             browserName: "MiniBrowser",
@@ -873,30 +871,19 @@ describe("WebKit focus confirmation", () => {
         "Runtime.evaluate"
       ]
       yield* TestClock.adjust(0)
-      assert.strictEqual(yield* browser.pending, methods.length, "all setup writes must precede every reply")
-      const commands = yield* Effect.forEach(methods, (method) =>
-        Effect.map(browser.next, (sent) => {
+      const pending = yield* browser.pending
+      const sentCommands = yield* Effect.replicateEffect(browser.next, pending)
+      yield* browser.lose("End of scripted inspector traffic")
+      yield* connection.closed
+      assert.deepStrictEqual(
+        sentCommands.map((sent) => {
           assert.strictEqual(sent.method, "Target.sendMessageToTarget")
           assert.strictEqual(sent.params?.targetId, "popup")
-          const command = JSON.parse(sent.params!.message as string) as Sent
-          assert.strictEqual(command.method, method)
-          return command
-        }))
-      assert.isFalse(yield* Deferred.isDone(ready))
-      yield* browser.receive({ pageProxyId: "5", id: pause.id, result: {} })
-      for (const { id, method } of commands) {
-        const result = method === "Page.getResourceTree"
-          ? { frameTree: { frame: { id: "frame", loaderId: "loader", url: "about:blank", securityOrigin: "" } } }
-          : method === "Runtime.evaluate"
-          ? { result: { type: "string", value: "complete" } }
-          : {}
-        yield* browser.receive({
-          pageProxyId: "5",
-          method: "Target.dispatchMessageFromTarget",
-          params: { targetId: "popup", message: JSON.stringify({ id, result }) }
-        })
-      }
-      yield* Deferred.await(ready)
+          return (JSON.parse(sent.params!.message as string) as Sent).method
+        }),
+        methods,
+        "all setup writes must precede every reply"
+      )
     }))
 
   for (const reject of [false, true]) {

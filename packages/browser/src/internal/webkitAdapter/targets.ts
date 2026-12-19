@@ -119,7 +119,9 @@ const pageProxyCreated = (state: State, params: Envelope.PageProxyCreatedParams)
       : { _tag: "Opened", opener: Option.none() },
     url: Urls.reported("about:blank")
   })
-  state.control.sync(session, pageProxyGate(page))
+  // The proxy has no snapshot. Fold its events in order as they arrive so initial target setup can start
+  // while the pause request for future targets is still pending.
+  state.control.sync(session, pageProxyGate(page), () => true)
 }
 
 const targetCreated = (state: State, page: PageEntry, params: Target.TargetCreatedParams) => {
