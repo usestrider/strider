@@ -228,6 +228,16 @@ export type Preset = typeof Preset.Type
  * field and its message. Under `"strict"`, a withheld navigation URL is `None`, a withheld tag URL is `REDACTED`,
  * and CSP keywords such as `inline` stay visible.
  *
+ * Locator descriptions in spans, errors, capture hints, handler diagnostics, and expectation subjects and
+ * diagnostic observations follow the preset. Under `"strict"`, URL details follow the same rules and locator
+ * RegExp arguments become `REDACTED`.
+ * URL-bearing selector attributes such as `href` and `src` give relative and scheme-prefixed URLs context,
+ * including with CSS namespace prefixes and XPath `contains` and `starts-with`. Strict keeps the relative
+ * path and any explicit host and port, drops credentials and fragments, and redacts query values. CSS `*=` and
+ * `$=` and XPath `contains` also redact values in bare query fragments such as `token=example` on URL
+ * attributes. The URL rules apply to each URL in `ping` and `srcset`. A recognizable URL in an ordinary
+ * attribute follows the same policy, and labels such as `Tel:` or `About: our team` stay visible.
+ *
  * Route warnings use the preset at registration. A warning about a refused decision uses the deciding route's
  * preset. A warning about pending changes that couldn't be applied uses the preset of the last route to update
  * those changes. Event-wait hints use the preset at subscription. Invalid CLI `--site` values and toolkit
