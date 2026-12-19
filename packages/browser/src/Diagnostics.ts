@@ -225,8 +225,11 @@ export type Preset = typeof Preset.Type
  * withheld tag URL is `REDACTED`, and keywords such as `inline` stay visible. Locator descriptions in spans,
  * errors, capture hints, handler diagnostics, and expectation subjects and diagnostic observations follow the
  * preset. Under `"strict"`, URL details follow the same rules and locator RegExp arguments become `REDACTED`.
- * URL-bearing selector attributes such as `href` and `src` give scheme-prefixed values URL context. In
- * ordinary text, a label such as `Tel:` or `About: our team` stays visible.
+ * URL-bearing selector attributes such as `href` and `src` give relative and scheme-prefixed URLs context,
+ * including with CSS namespace prefixes and XPath `contains`. Strict keeps the relative path and any explicit
+ * host and port, drops credentials and fragments, and redacts query values. It applies the same rule to each
+ * URL in `ping` and `srcset`. A recognizable URL in an ordinary attribute follows the same policy, and labels
+ * such as `Tel:` or `About: our team` stay visible.
  * Exported traces read the preset at `exportTrace` time for step params and recorded step error messages.
  *
  * @stability unstable

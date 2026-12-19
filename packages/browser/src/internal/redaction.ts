@@ -244,8 +244,12 @@ export const endpoint = (endpoint: string, preset: Diagnostics.Preset): string =
   return parsed !== null && hasAuthority(parsed) ? url(endpoint, preset) : "REDACTED"
 }
 
-const locatorUrlStart =
-  /(?<attribute>(?<![\w.:\\|-])(?<name>[a-zA-Z][\w.-]*(?:(?:\\?:|\|)[a-zA-Z][\w.-]*)?)\s*[~|^$*]?=\s*(?<quote>["'])\s*)|\b(?<scheme>[a-zA-Z][a-zA-Z\d+.-]*):(?<authority>\/\/)?/
+const locatorAttributeStart =
+  /(?<attribute>(?<![\w.:\\|-])(?<name>(?:\*?\|)?[a-zA-Z][\w.-]*(?:(?:\\?:|\|)[a-zA-Z][\w.-]*)?)\s*[~|^$*]?=\s*(?<quote>["'])\s*)/
+const xpathContainsStart = /(?<contains>\bcontains\s*\(\s*@(?<xpathName>[a-zA-Z][\w.:-]*)\s*,\s*(?<xpathQuote>["'])\s*)/
+const locatorUrlStart = /\b(?<scheme>[a-zA-Z][a-zA-Z\d+.-]*):(?<authority>\/\/)?/
+const locatorTokens = [locatorAttributeStart, xpathContainsStart, locatorUrlStart].map((pattern) => pattern.source)
+  .join("|")
 const locatorUrlAttributes = new Set([
   "action",
   "background",
@@ -309,15 +313,12 @@ const strictLocatorAttribute = (name: string, value: string): string => {
 
 /** A quoted attribute can contain spaces and escaped quotes. An unquoted opaque URL can contain the remaining input. */
 const redactLocator = (value: string, decodeStrings: boolean, selector = false): string => {
-  if (!/[:=]/.test(value)) return value
-  const starts = new RegExp(
-    decodeStrings ? locatorString.source + "|" + locatorUrlStart.source : locatorUrlStart.source,
-    "g"
-  )
+  if (!/[:=@]/.test(value)) return value
+  const starts = new RegExp(decodeStrings ? locatorString.source + "|" + locatorTokens : locatorTokens, "g")
   let result = ""
   let from = 0
   for (let match = starts.exec(value); match !== null; match = starts.exec(value)) {
-    const start = match.index + (match.groups?.attribute?.length ?? 0)
+    const start = match.index + (match.groups?.attribute ?? match.groups?.contains ?? "").length
     result += value.slice(from, start)
     if (match[0].startsWith("\"")) {
       const decoded: string = JSON.parse(match[0])
@@ -327,8 +328,9 @@ const redactLocator = (value: string, decodeStrings: boolean, selector = false):
       continue
     }
     const rest = value.slice(start)
-    const quote = match.groups?.quote ?? value[start - 1]
-    const attributeName = match.groups?.name?.toLowerCase().replace("\\:", ":").replace("|", ":")
+    const quote = match.groups?.quote ?? match.groups?.xpathQuote ?? value[start - 1]
+    const attributeName = (match.groups?.name ?? match.groups?.xpathName)
+      ?.toLowerCase().replace(/^\*?\|/, "").replace("\\:", ":").replace("|", ":")
     const authority = match.groups?.authority !== undefined
     const afterColon = value[starts.lastIndex]
     const opaque = opaqueLocatorSchemes.has(match.groups?.scheme?.toLowerCase() ?? "") &&
@@ -358,8 +360,8 @@ const redactLocator = (value: string, decodeStrings: boolean, selector = false):
     } else if (locatorUrlAttributes.has(attributeName)) {
       result += strictLocatorAttribute(attributeName, raw)
     } else {
-      // A non-URL attribute can still contain an explicitly recognizable URL.
-      result += redactLocator(raw, false, selector)
+      // The surrounding quotes already identify this as text inside an attribute.
+      result += redactLocator(raw, false)
     }
     if (quoted !== null) result += value[end]!
     starts.lastIndex = from = end + (quoted === null ? 0 : 1)
