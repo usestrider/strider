@@ -8,10 +8,12 @@
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as Reason from "../Reason.ts"
 import * as Subscription from "../Subscription.ts"
 import * as BaseUrl from "./baseUrl.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import type * as Runtime from "./runtime.ts"
 import * as UrlPattern from "./urlPattern.ts"
 
@@ -41,10 +43,20 @@ export const url = (
   base: string | undefined,
   input = "filter.url"
 ): Effect.Effect<Option.Option<(url: string) => boolean>, Subscription.SubscriptionError> =>
-  pattern === undefined ? Effect.succeed(Option.none()) : Effect.try({
-    try: () => Option.some(UrlPattern.compile(BaseUrl.pattern(pattern, base))),
-    catch: (error) => invalid(operation, input, "a URL, a glob, or a URLPattern", String(error))
-  })
+  pattern === undefined
+    ? Effect.succeed(Option.none())
+    : Effect.gen(function*() {
+      const resolved = typeof pattern === "string" ? BaseUrl.pattern(pattern, base) : pattern
+      try {
+        return Option.some(UrlPattern.compileString(resolved))
+      } catch (error) {
+        const preset = yield* Diagnostics.CurrentPreset
+        const snapshot = UrlPattern.snapshot(resolved)
+        const make = (p: Diagnostics.Preset) =>
+          invalid(operation, input, "a URL, a glob, or a URLPattern", UrlPattern.compileHint(snapshot, error, p))
+        return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
+      }
+    })
 
 /** Whether a URL matches a compiled filter, or there is none. */
 export const urlMatches = (matches: Option.Option<(url: string) => boolean>, url: string): boolean =>
@@ -90,14 +102,14 @@ export const requires = (
 
 /**
  * What a filter asks of an event, in words, for a timed-out wait's hint: each part present, in order, such as
- * `whose URL matches "**\/foo.css"`. A pattern is quoted whole.
+ * `whose URL matches "**\/foo.css"`.
  */
 export const described = (parts: ReadonlyArray<string | undefined>): ReadonlyArray<string> =>
   parts.filter((part): part is string => part !== undefined)
 
 /** A URL filter in words. */
-export const describeUrl = (pattern: string | undefined): string | undefined =>
-  pattern === undefined ? undefined : `whose URL matches ${JSON.stringify(pattern)}`
+export const describeUrl = (pattern: string | undefined, preset: Diagnostics.Preset): string | undefined =>
+  pattern === undefined ? undefined : `whose URL matches ${Redaction.describeUrl(pattern, preset, "the pattern")}`
 
 /** One value or several in words, `"GET or POST"`, after what they are. */
 export const describeAmong = <A>(label: string, wanted: A | ReadonlyArray<A> | undefined): string | undefined =>

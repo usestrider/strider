@@ -192,9 +192,20 @@ export interface Recording extends Declaration.Registration {
  *   created with (`UserContext.Options.emulation`), or its page's context was; a setting it wasn't created with is
  *   left out. Its extra HTTP headers, credentials, and cookies are never written, nor emulation applied later with
  *   `emulate`, whose calls are steps.
- * - `exportTrace` writes a zip that trace.playwright.dev opens, with params redacted under
- *   `Diagnostics.CurrentPreset`. Under the strict preset, snapshots also redact password inputs and fields filled
- *   with `Redacted` text.
+ * - `exportTrace` writes a zip that trace.playwright.dev opens, with step params (including `browser.route.pattern`)
+ *   and recorded step error messages formatted under the `Diagnostics.CurrentPreset` active at `exportTrace` time.
+ *   Console locations, uncaught exception names, messages, and stacks, and browser-generated console diagnostics also
+ *   follow the export preset. Under `strict`, URLs in those fields lose credentials and fragments, query values
+ *   become `REDACTED`, `data:` URLs become `data:REDACTED`, and withheld URLs such as `javascript:` become
+ *   `REDACTED`. In diagnostic text, an explicit `data URL:` label identifies an unquoted `data:` value
+ *   through the end of its line. Strict export preserves the label and replaces the value with `data:REDACTED`.
+ *   In unlabeled prose, the payload of an unquoted data URL can remain visible even under strict export
+ *   if the header contains spaces and falls outside recognized media-type syntax. Redacting an unquoted
+ *   script URL can remove the rest of its line.
+ *   Console locations and stack frames retain their line and column under both presets. Under
+ *   `local`, the exporter copies those fields in full. Page-authored console text is copied as recorded under
+ *   both presets.
+ *   Under the strict preset, snapshots also redact password inputs and fields filled with `Redacted` text.
  *
  * **Gotchas**
  *

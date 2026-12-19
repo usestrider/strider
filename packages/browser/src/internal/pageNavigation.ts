@@ -17,6 +17,7 @@ import * as Handles from "./handles.ts"
 import type * as Model from "./model.ts"
 import * as Navigated from "./navigated.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 
 export const { history, next, stream } = EventModule.make<
   Page.ObservedPage | UserContext.ObservedUserContext,
@@ -27,9 +28,9 @@ export const { history, next, stream } = EventModule.make<
 >({
   name: "PageNavigation",
   noun: "a navigation",
-  describe: (filter) =>
+  describe: (filter, preset) =>
     Filters.described([
-      Filters.describeUrl(filter?.url),
+      Filters.describeUrl(filter?.url, preset),
       filter?.frames === "all" ? "in any frame" : undefined,
       Filters.describeAmong("that reached", filter?.waitUntil)
     ]),
@@ -87,8 +88,10 @@ export const { history, next, stream } = EventModule.make<
             }
             return result
           }),
-          unfinished: (event: Model.NavigationEvent) =>
-            `A navigation to ${event.url} committed, but its document hadn't reached ${waitUntil}`
+          unfinished: (event: Model.NavigationEvent, preset) =>
+            `A navigation to ${
+              Redaction.describeUrl(event.url, preset)
+            } committed, but its document hadn't reached ${waitUntil}`
         }
       }
     })

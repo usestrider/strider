@@ -7,7 +7,7 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
-import { Declaration, Ledger, Reason } from "@usestrider/browser"
+import { Declaration, Diagnostics, Ledger, Reason } from "@usestrider/browser"
 import * as McpSchema from "effect/ai/McpSchema"
 import * as Tool from "effect/ai/Tool"
 import * as Command from "effect/cli/Command"
@@ -282,6 +282,32 @@ describe("strider mcp", () => {
         }
       )
     }))
+})
+
+describe("strider state save diagnostics", () => {
+  for (const preset of ["strict", "local"] as const) {
+    it.effect(`formats an invalid --site under ${preset}`, () =>
+      Effect.gen(function*() {
+        const site = "https://fixture:site-password-marker@example.test:badport/?token=site-query-marker"
+        // An invalid site is rejected before state save reads the session.
+        const command = Daemon.commands(() => ({} as ReturnType<Parameters<typeof Daemon.commands>[0]>))
+        const run = Command.runWith(command, { version: "" })(["state", "save", "unused.json", "--site", site])
+        // The other commands in the tree require the daemon's private request and working-directory services.
+        const services = (yield* Effect.context<Layer.Success<typeof NodeServices.layer>>()) as Context.Context<
+          Effect.Services<typeof run>
+        >
+        const exit = yield* run.pipe(Effect.provideContext(services), Diagnostics.withPreset(preset), Effect.exit)
+        const { code, message = "" } = Daemon.exitOf(exit)
+        assert.notStrictEqual(code, 0)
+        assert.include(message, "isn't a site, such as okta.com")
+        if (preset === "local") {
+          assert.include(message, site)
+        } else {
+          assert.notInclude(message, "site-password-marker")
+          assert.notInclude(message, "site-query-marker")
+        }
+      }).pipe(Effect.provide(NodeServices.layer)))
+  }
 })
 
 describe("strider start's launch flags", () => {

@@ -235,7 +235,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const reported = state.frames.get(frameKey(target, params.frameId))
         // A service worker's script download is reported on the registering page's main frame, but is no request
         // of the page: it is its context's alone, as a service worker's requests are
-        const frame = serviceWorkerScript(params.request.headers) ? undefined : reported
+        const swScript = serviceWorkerScript(params.request.headers)
+        const frame = swScript ? undefined : reported
         const loader = loaderKey(target, params.loaderId)
         let navigation: NavigationEntry | undefined
         if (params.type === "Document" && frame !== undefined) {
@@ -267,7 +268,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           responseHeaders: undefined,
           url: params.request.url,
           frame,
-          context: reported?.page.context,
+          context: reported?.page.context ?? target.page.context,
+          serviceWorkerScript: swScript,
           navigation: navigation !== undefined && navigation.documentHop === undefined ? navigation : undefined,
           worker,
           finished: Deferred.makeUnsafe(),
@@ -323,7 +325,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           wallTime: request.wallTime,
           at: Adapter.now()
         }),
-        context: request.frame === undefined ? request.context?.id : undefined
+        page: request.frame === undefined && request.worker === undefined && request.serviceWorkerScript !== true
+          ? target.page.id
+          : undefined,
+        context: request.frame === undefined && request.serviceWorkerScript === true ? request.context?.id : undefined
       })
     })
     .on(Network.responseReceived, (params, { state, session }) => {
@@ -383,7 +388,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target === undefined || Urls.answeredLocally(params.resource.url)) return
       const reported = state.frames.get(frameKey(target, params.frameId))
       const resource = params.resource
-      const frame = serviceWorkerScript(resource.response?.requestHeaders) ? undefined : reported
+      const swScript = serviceWorkerScript(resource.response?.requestHeaders)
+      const frame = swScript ? undefined : reported
       const id = state.ids.request()
       const request: RequestEntry = {
         id,
@@ -399,7 +405,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         responseHeaders: undefined,
         url: resource.url,
         frame,
-        context: reported?.page.context,
+        context: reported?.page.context ?? target.page.context,
+        serviceWorkerScript: swScript,
         navigation: undefined,
         worker: undefined,
         finished: Deferred.makeUnsafe(),
@@ -428,7 +435,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           wallTime: request.wallTime,
           at: Adapter.now()
         }),
-        context: frame === undefined ? request.context?.id : undefined
+        page: frame === undefined && !swScript ? target.page.id : undefined,
+        context: frame === undefined && swScript ? request.context?.id : undefined
       })
       state.buffer.emit({
         _tag: "HopHeaders",
@@ -501,7 +509,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             )
           } else {
             failLoad(state, navigation, params.errorText, "webkit:Network.loadingFailed")
-            if (!params.canceled) state.errorPageFor.set(navigation.frame, navigation.id)
+            // Failed initial child loads emit no about:blank error page on WebKit; only a main frame or a child frame
+            // with an existing document can receive one
+            if (
+              !params.canceled && (navigation.frame.parent === undefined || navigation.frame.document !== undefined)
+            ) {
+              state.errorPageFor.set(navigation.frame, navigation.id)
+            }
           }
         }
       }
@@ -697,7 +711,9 @@ export const captureRequestBody = Effect.fnUntraced(
     limit: number
   ): Effect.fn.Return<Adapter.RequestBody, Adapter.AdapterError> {
     const request = yield* hopOf(state, snapshot.hop)
-    const page = request.frame?.page ?? request.worker?.target.page
+    const page = request.frame?.page ??
+      request.worker?.target.page ??
+      (request.serviceWorkerScript === true ? undefined : state.targets.get(request.session)?.page)
     if (page === undefined || Option.isNone(state.registry.bodyLimit(placement(page), "request"))) {
       return { _tag: "Unavailable", why: "notCollected" }
     }

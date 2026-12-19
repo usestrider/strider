@@ -142,6 +142,175 @@ describe("Diagnostics presets", () => {
     assert.strictEqual(Redaction.attribute("url.full", "about:blank", "strict"), "about:blank")
   })
 
+  it("describes rejected URLs by preset across authority, special, non-authority, and runtime inputs", () => {
+    const authority = "https://reader:secret@shop.example.com/cart?token=abc#frag"
+    assert.strictEqual(Redaction.describeUrl(authority, "local"), JSON.stringify(authority))
+    assert.strictEqual(
+      Redaction.describeUrl(authority, "strict"),
+      JSON.stringify("https://shop.example.com/cart?token=REDACTED")
+    )
+    assert.strictEqual(Redaction.describeUrl("http://reader:secret@host:badport/", "strict"), "the URL")
+    assert.strictEqual(
+      Redaction.describeUrl("http://reader:secret@host:badport/", "strict", "the origin"),
+      "the origin"
+    )
+    assert.strictEqual(Redaction.describeUrl("user:secret@host", "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl("data:text/plain,secret", "strict"), JSON.stringify("data:REDACTED"))
+    assert.strictEqual(Redaction.describeUrl("data:///,secret", "strict"), JSON.stringify("data:REDACTED"))
+    assert.strictEqual(Redaction.describeUrl("javascript:alert('secret')", "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl("javascript://user:secret@host/%0aalert(1)", "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl("about:blank?token=secret#frag", "strict"), JSON.stringify("about:blank"))
+    assert.strictEqual(
+      Redaction.describeUrl("about:srcdoc?token=secret#frag", "strict"),
+      JSON.stringify("about:srcdoc")
+    )
+    assert.strictEqual(Redaction.describeUrl("about://user:secret@host/blank", "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl("about:config", "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl("blob:https://user:secret@host/uuid", "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl("view-source:https://user:secret@host/a?token=1", "strict"), "the URL")
+    const runtimeUrl = new URL(authority)
+    assert.strictEqual(Redaction.describeUrl(runtimeUrl, "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl(runtimeUrl, "local"), authority)
+    const throwing = {
+      toString(): string {
+        throw new Error("secret")
+      }
+    }
+    assert.strictEqual(Redaction.describeUrl(throwing, "strict"), "the URL")
+    assert.strictEqual(Redaction.describeUrl(throwing, "local"), "[Unreadable]")
+  })
+
+  it("redacts route patterns and browser.route.pattern attributes across structured snapshots, authority strings, and opaque forms", () => {
+    const parseable = "https://reader:secret@*.shop.example.com/api/**?token=abc#frag"
+    const asString = (value: string): Redaction.RoutePattern => Redaction.makeRoutePattern({ _tag: "String", value })
+    const asUrlPattern = (
+      entries: ReadonlyArray<readonly [Redaction.PatternComponent, string]>
+    ): Redaction.RoutePattern => Redaction.makeRoutePattern({ _tag: "URLPattern", entries })
+
+    assert.strictEqual(Redaction.attribute("browser.route.pattern", parseable, "local"), parseable)
+    assert.strictEqual(
+      Redaction.attribute("browser.route.pattern", parseable, "strict"),
+      "https://*.shop.example.com/api/**?token=REDACTED"
+    )
+    assert.strictEqual(
+      Redaction.attribute("browser.route.pattern", asString(parseable), "strict"),
+      "https://*.shop.example.com/api/**?token=REDACTED"
+    )
+    assert.strictEqual(
+      Redaction.routePattern(asString("http://reader:secret@host/:id("), "strict"),
+      "http://host/:id("
+    )
+    assert.strictEqual(Redaction.routePattern(asString("//reader:secret@host/api?token=abc"), "strict"), "REDACTED")
+    assert.strictEqual(Redaction.routePattern(asString("/api?token=abc"), "strict"), "REDACTED")
+    assert.strictEqual(Redaction.routePattern(asString("user:secret@host"), "strict"), "REDACTED")
+    assert.strictEqual(
+      Redaction.routePattern({ _tag: "RegExp", source: "reader:secret", flags: "i" }, "strict"),
+      "REDACTED"
+    )
+    assert.strictEqual(
+      Redaction.routePattern({ _tag: "RegExp", source: "reader:secret", flags: "i" }, "local"),
+      "/reader:secret/i"
+    )
+    assert.strictEqual(Redaction.routePattern({ _tag: "Other", description: "[Unreadable]" }, "strict"), "REDACTED")
+    assert.strictEqual(Redaction.routePattern({ _tag: "Other", description: "[Unreadable]" }, "local"), "[Unreadable]")
+    assert.strictEqual(Redaction.routePattern(asString("data:text/plain,secret"), "strict"), "data:REDACTED")
+    assert.strictEqual(Redaction.routePattern(asString("data:///,secret"), "strict"), "data:REDACTED")
+    assert.strictEqual(Redaction.routePattern(asString("javascript:alert(1)"), "strict"), "REDACTED")
+    assert.strictEqual(Redaction.routePattern(asString("about:blank?token=abc#frag"), "strict"), "about:blank")
+    assert.strictEqual(Redaction.routePattern(asString("about://reader:secret@host/blank"), "strict"), "REDACTED")
+    // A raw string resembling a displayed URLPattern is never parsed as a structured URLPattern object
+    assert.strictEqual(
+      Redaction.routePattern(asString(`URLPattern { protocol: "https", pathname: "/items" }`), "strict"),
+      "REDACTED"
+    )
+    assert.strictEqual(
+      Redaction.attribute("browser.route.pattern", `URLPattern { protocol: "https", pathname: "/items" }`, "strict"),
+      "REDACTED"
+    )
+
+    assert.strictEqual(Redaction.routePattern(asUrlPattern([]), "strict"), "URLPattern {}")
+    assert.strictEqual(
+      Redaction.routePattern(
+        asUrlPattern([
+          ["protocol", "https"],
+          ["username", "reader"],
+          ["password", "secret"],
+          ["hostname", "shop.example.com"],
+          ["port", "443"],
+          ["pathname", `/api/a, "b": "c"`],
+          ["search", "token=abc"],
+          ["hash", "frag"]
+        ]),
+        "strict"
+      ),
+      `URLPattern { protocol: "https", hostname: "shop.example.com", port: "443", pathname: "/api/a, \\"b\\": \\"c\\"", search: "REDACTED" }`
+    )
+    assert.strictEqual(
+      Redaction.routePattern(asUrlPattern([["protocol", "data"], ["pathname", "text/plain,secret"]]), "strict"),
+      `URLPattern { protocol: "data", pathname: "REDACTED" }`
+    )
+    assert.strictEqual(
+      Redaction.routePattern(asUrlPattern([["protocol", "javascript"], ["pathname", "alert(1)"]]), "strict"),
+      "REDACTED"
+    )
+    assert.strictEqual(
+      Redaction.routePattern(
+        asUrlPattern([
+          ["protocol", "about"],
+          ["pathname", "blank"],
+          ["search", "token=abc"],
+          ["hash", "frag"]
+        ]),
+        "strict"
+      ),
+      `URLPattern { protocol: "about", pathname: "blank", search: "REDACTED" }`
+    )
+    assert.strictEqual(
+      Redaction.routePattern(asUrlPattern([["protocol", "about"], ["hostname", ""], ["pathname", "srcdoc"]]), "strict"),
+      `URLPattern { protocol: "about", hostname: "", pathname: "srcdoc" }`
+    )
+    assert.strictEqual(
+      Redaction.routePattern(
+        asUrlPattern([["protocol", "about"], ["hostname", "host"], ["pathname", "blank"]]),
+        "strict"
+      ),
+      "REDACTED"
+    )
+    assert.strictEqual(
+      Redaction.routePattern(asUrlPattern([["protocol", "about"], ["pathname", "config"]]), "strict"),
+      "REDACTED"
+    )
+    assert.strictEqual(
+      Redaction.routePattern(asUrlPattern([["username", "reader"], ["password", "secret"]]), "strict"),
+      "URLPattern {}"
+    )
+    for (
+      const entries of [
+        [["pathname", "sample-payload"]] as const,
+        [["protocol", "data*"], ["pathname", "sample-payload"]] as const,
+        [["protocol", "javascript*"], ["pathname", "sample-payload"]] as const,
+        [["protocol", "blob"], ["pathname", "sample-payload"]] as const,
+        [["protocol", "user"], ["pathname", "sample-payload"]] as const,
+        [["protocol", "http*"], ["pathname", "sample-payload"]] as const
+      ]
+    ) {
+      assert.strictEqual(Redaction.routePattern(asUrlPattern(entries), "strict"), "REDACTED")
+    }
+    const unbranded = { _tag: "URLPattern" }
+    assert.strictEqual(Redaction.attribute("browser.route.pattern", unbranded, "strict"), unbranded)
+    const { proxy, revoke } = Proxy.revocable({}, {})
+    revoke()
+    assert.strictEqual(Redaction.attribute("browser.route.pattern", proxy, "strict"), proxy)
+  })
+
+  it.effect("a caller's tagged operation attribute cannot be mistaken for an internal route snapshot", () =>
+    Effect.gen(function*() {
+      const result = yield* Effect.succeed(42).pipe(
+        PublicOperation.named("user.step", { attributes: { "browser.route.pattern": { _tag: "URLPattern" } } })
+      )
+      assert.strictEqual(result, 42)
+    }))
+
   it("shows an error whole only locally, and otherwise a redacted copy of all it holds", () => {
     const url = "http://user:secret@a.example/?token=abc"
     const inner = Object.assign(new Error(`refused ${url}`), { code: "ECONNREFUSED", port: 80, url })

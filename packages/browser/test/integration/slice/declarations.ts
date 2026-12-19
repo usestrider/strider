@@ -11,6 +11,7 @@ import {
   Deadline,
   Declaration,
   Device,
+  Diagnostics,
   Expect,
   NetworkRequest,
   NetworkRequestEnd,
@@ -1907,16 +1908,27 @@ export const declarations = (
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             const seen: Array<string> = []
-            yield* page.route(`${origin}/json*`, (intercepted) =>
+            const bodyErrorPatterns: Array<string> = []
+            yield* page.route(`${origin}/json?count=42`, (intercepted) =>
               Effect.gen(function*() {
                 seen.push(`${intercepted.response.status} ${intercepted.response.headers["x-test"]}`)
-                const body = yield* intercepted.responseBody
+                const body = yield* intercepted.responseBody.pipe(
+                  Diagnostics.withPreset("strict"),
+                  Effect.tapError((error) =>
+                    Effect.sync(() => {
+                      if (Route.isRouteError(error)) {
+                        bodyErrorPatterns.push(error.pattern)
+                      }
+                    })
+                  )
+                )
                 const original = JSON.parse(new TextDecoder().decode(body)) as Record<string, unknown>
                 return yield* Route.fulfill(json({ ...original, patched: true }))
-              }), { phase: "response" })
-            const result = yield* run(page, origin, `return fetch('/json').then((r) => r.json())`)
+              }), { phase: "response" }).pipe(Diagnostics.withPreset("local"))
+            const result = yield* run(page, origin, `return fetch('/json?count=42').then((r) => r.json())`)
             assert.deepStrictEqual(seen, ["200 yes"])
             // The body is CDP's alone: elsewhere the handler fails, and the response continues as it was
+            assert.deepStrictEqual(bodyErrorPatterns, name === "Chromium" ? [] : [`${origin}/json?count=REDACTED`])
             assert.deepStrictEqual(result, name === "Chromium" ? { hello: "world", patched: true } : { hello: "world" })
           }))
         }), timeout)

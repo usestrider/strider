@@ -63,11 +63,12 @@ export const reportedOption = (url: string): Option.Option<Url.Url> => Schema.de
 
 /**
  * Whether the browser answers a URL itself, from the URL or from memory, so that loading it is no network request:
- * `data:` and `blob:` URLs. The model reports no request, response or route for one, on any backend, though Chromium
- * and stock WebKit report both and Firefox reports `data:` ones; `about:blank` no browser reports. Nor does it report
- * the browser's own ask for a site's icon (`siteIcon`).
+ * `data:`, `blob:`, and `about:` URLs. The model reports no request, response or route for one, on any backend, though
+ * Chromium and stock WebKit report `data:` and `blob:`, Firefox reports `data:`, and stock WebKit reports
+ * `about:srcdoc` and `about:blank` error-page loads through `Network.requestWillBeSent`. Nor does it report the
+ * browser's own ask for a site's icon (`siteIcon`).
  */
-export const answeredLocally = (url: string): boolean => /^(?:data|blob):/i.test(url)
+export const answeredLocally = (url: string): boolean => /^(?:data|blob|about):/i.test(url)
 
 /**
  * Whether a request is for `/favicon.ico` at the origin of the document it was made for: the URL Chromium and Firefox

@@ -6,10 +6,13 @@ import {
   BrowserWorker,
   ConsoleMessage,
   Deadline,
+  Diagnostics,
   Dialog,
   DialogClose,
   NetworkConnection,
+  NetworkRequest,
   NetworkRequestEnd,
+  Operation,
   PageLifecycle,
   PageNavigation,
   UncaughtException
@@ -18,6 +21,7 @@ import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
 import * as Events from "../src/internal/events.ts"
+import * as Redaction from "../src/internal/redaction.ts"
 import type * as Page from "../src/Page.ts"
 
 const kind: Events.Kind<string, string> = { operation: "test.next", noun: "an event", deliver: (value) => value }
@@ -88,6 +92,40 @@ describe("event wait hints", () => {
       assert.notInclude(hint, "matched")
     })))
 
+  for (const preset of ["strict", "local"] as const) {
+    it.live(`formats the NetworkRequest URL filter under ${preset}`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const pattern = "https://example.test/api?token=filter-query-marker#filter-fragment-marker"
+        const page = yield* Browser.newPage()
+        const wait = yield* NetworkRequest.next(page, { url: pattern }).pipe(
+          Deadline.within("20 millis"),
+          Diagnostics.withPreset(preset)
+        )
+        const error = yield* Effect.flip(wait)
+        assert(Deadline.isTimeout(error))
+        assert.strictEqual(error.phase, "waitingForEvent")
+        const hint = Option.getOrThrow(error.hint)
+        assert.include(hint, "whose URL matches")
+        assert.include(error.message, hint)
+        const strictMessage = Redaction.errorMessage(error, error.message, "strict")
+        const localMessage = Redaction.errorMessage(error, error.message, "local")
+        assert.include(strictMessage, "whose URL matches")
+        assert.notMatch(strictMessage, /filter-query-marker|filter-fragment-marker/)
+        assert.include(localMessage, pattern)
+        if (preset === "local") assert.include(hint, pattern)
+        else assert.notMatch(hint, /filter-query-marker|filter-fragment-marker/)
+
+        const adopted = yield* Effect.flip(Operation.named("observe request")(wait))
+        assert(Deadline.isTimeout(adopted))
+        assert.strictEqual(adopted.operation, "observe request")
+        assert.include(Redaction.errorMessage(adopted, adopted.message, "local"), pattern)
+        assert.notMatch(
+          Redaction.errorMessage(adopted, adopted.message, "strict"),
+          /filter-query-marker|filter-fragment-marker/
+        )
+      })).pipe(Effect.provide(Browser.layerTest(""))))
+  }
+
   const filteredWaits: ReadonlyArray<
     {
       readonly name: string
@@ -145,7 +183,7 @@ describe("event wait hints", () => {
     it.live(`describes the ${test.name} filter`, () =>
       Effect.scoped(Effect.gen(function*() {
         const page = yield* Browser.newPage()
-        const wait = yield* test.next(page).pipe(Deadline.within("20 millis"))
+        const wait = yield* test.next(page).pipe(Deadline.within("20 millis"), Diagnostics.withPreset("local"))
         assert.include((yield* hintOf(wait)) ?? "", test.text)
       })).pipe(Effect.provide(Browser.layerTest(""))))
   }
