@@ -118,9 +118,9 @@ export const releaseHeld = (state: State, ends: (request: RequestEntry, frame: F
  * - One that moved to another session (`handOver`): Chromium sends `ExtraInfo` to the session the frame has then, and
  *   drops it where that session hasn't enabled `Network` yet.
  * - One whose session lost events before its response came (`lost`): its `ExtraInfo` may have been among them.
- * - One a redirect of which said it had `ExtraInfo`. A redirect served from a prefetch says so and gets none, and is
- *   given the next hop's, which leaves the last hop none. Nothing in the events says whose an `ExtraInfo` is, so every
- *   such request counts, and a redirected document whose `ExtraInfo` comes after its load's end goes without it.
+ * - One whose redirect reserved `ExtraInfo`. A reused prefetch redirect can promise it and get none on the
+ *   navigation's request ID. With a matching prior prefetch redirect, the adapter reserves neither phase for it.
+ *   Otherwise the redirect can take the last hop's events, so the document is released at its load's end.
  */
 export const mayMissExtraInfo = (state: State, request: RequestEntry) => {
   request.extraInfoUnsure = true

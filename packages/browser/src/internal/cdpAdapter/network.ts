@@ -412,8 +412,36 @@ const handshakeFailed = (state: State, target: TargetEntry, requestId: string, e
 }
 
 /**
+ * A navigation can reuse a prefetch redirect whose ExtraInfo was reported under the prefetch's request ID.
+ * Chromium repeats its network response, including both timestamps, even when `fromPrefetchCache` is false.
+ */
+const redirectExpectsExtraInfo = (
+  target: TargetEntry,
+  request: RequestEntry,
+  response: Network.Response,
+  announced: boolean | undefined
+): boolean => {
+  if (announced !== true) return false
+  const requestTime = response.timing?.requestTime
+  const responseTime = response.responseTime
+  if (
+    request.target !== target || requestTime === undefined || requestTime <= 0 || !Number.isFinite(requestTime) ||
+    responseTime === undefined || responseTime <= 0 || !Number.isFinite(responseTime)
+  ) return true
+  if (request.prefetch === true && servedBy(request, response) === "network") {
+    const redirects = target.prefetchRedirects ??= new Map()
+    redirects.set(requestTime, { url: response.url, status: response.status, responseTime })
+    if (redirects.size > 500) redirects.delete(redirects.keys().next().value!)
+  }
+  const startedAt = request.documentStartedAt
+  if (startedAt === undefined || !(requestTime < startedAt)) return true
+  const prefetch = target.prefetchRedirects?.get(requestTime)
+  return prefetch?.url !== response.url || prefetch.status !== response.status || prefetch.responseTime !== responseTime
+}
+
+/**
  * Ends a request's current hop as a redirect, with the response it got, and makes `next` its current hop. The
- * redirect says whether `ExtraInfo` comes for the hop it ends.
+ * hop expects `ExtraInfo` if Chromium announced it and it wasn't already reported under a prefetch's request ID.
  */
 const redirect = (
   state: State,
@@ -433,7 +461,7 @@ const redirect = (
 ) => {
   if (ended.hasExtraInfo) {
     expectExtraInfo(state, request, ["request", "response"])
-    // It can say so and get none, as one served from a prefetch does, and is then given a later hop's
+    // An unrecognized prefetch reuse can still take a later hop's ExtraInfo.
     mayMissExtraInfo(state, request)
   } else noExtraInfo(state, request)
   const timing = request.frame?.page.context.requestTiming?.get(request.hop)
@@ -633,7 +661,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         })
         adopted = redirect(state, request, {
           response: params.redirectResponse,
-          hasExtraInfo: params.redirectHasExtraInfo === true,
+          hasExtraInfo: redirectExpectsExtraInfo(target, request, params.redirectResponse, params.redirectHasExtraInfo),
           timestamp: params.timestamp
         }, {
           url: params.request.url,
@@ -696,6 +724,10 @@ export const register = (handlers: Kit.Handlers<Event>) => {
           network: false,
           attribution,
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
+          prefetch: params.type === "Prefetch" ? true : undefined,
+          documentStartedAt: params.type === "Document" && (params.requestId as string) === (params.loaderId as string)
+            ? params.timestamp
+            : undefined,
           // A dedicated worker's script is its own document, and no loader's
           workerScript: params.type === "Script" && params.loaderId === "" &&
             params.documentURL === params.request.url,
