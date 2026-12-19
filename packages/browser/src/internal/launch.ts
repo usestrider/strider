@@ -141,14 +141,23 @@ export const executable = Effect.fnUntraced(function*(executablePath: string | u
  * Switches a launch manages itself, which the caller's arguments can't also name: the browser would read only one
  * copy, so the caller's would be dropped or the launch's own replaced without a word.
  */
-export interface OwnedSwitches {
-  /** Each switch as the browser reads it, with its dashes, such as `--user-data-dir`. */
-  readonly switches: ReadonlyArray<string>
-  /** What the switches set, such as "the profile directory". */
-  readonly sets: string
-  /** The launch option that sets it instead. */
-  readonly option: string
-}
+export type OwnedSwitches =
+  & {
+    /** Each switch as the browser reads it, with its dashes, such as `--user-data-dir`. */
+    readonly switches: ReadonlyArray<string>
+    /** What the switches set, such as "the profile directory". */
+    readonly sets: string
+  }
+  & (
+    | {
+      /** The launch option that sets it instead. */
+      readonly option: string
+    }
+    | {
+      /** Guidance shown when no launch option replaces the switch. */
+      readonly instead: string
+    }
+  )
 
 /** How a browser reads its command line, as far as finding a switch in it needs. */
 export interface CommandLine {
@@ -214,12 +223,13 @@ export const findSwitch = (
  */
 export const checkArgs = (inputs: ReadonlyArray<Arguments>, commandLine: CommandLine) => {
   for (const { input, name, raw } of switchesOf(inputs, commandLine)) {
-    for (const { option, sets, switches } of commandLine.owned) {
-      if (switches.some((owned) => sameSwitch(commandLine, owned, name))) {
+    for (const entry of commandLine.owned) {
+      if (entry.switches.some((owned) => sameSwitch(commandLine, owned, name))) {
+        const guidance = "option" in entry ? `use the ${entry.option} option instead` : entry.instead
         return invalidInput({
           input,
-          expected: `no ${switches.join(" or ")} switch: the launch manages ${sets}`,
-          hint: `${JSON.stringify(raw)} names ${sets}, which the launch manages; use the ${option} option instead`
+          expected: `no ${entry.switches.join(" or ")} switch: the launch manages ${entry.sets}`,
+          hint: `${JSON.stringify(raw)} names ${entry.sets}, which the launch manages; ${guidance}`
         }, "check the arguments")
       }
     }
