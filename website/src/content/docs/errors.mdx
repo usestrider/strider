@@ -231,6 +231,8 @@ under both presets.
 
 Route handler warnings use the preset at registration. Event-wait timeout hints use the preset at subscription.
 Trace exports format recorded error messages, including event-wait timeouts, under the preset active at export.
+That preset also applies to URLs in uncaught exception names, messages, and stacks and in browser-generated
+console diagnostics.
 
 To see URLs and patterns whole while debugging on your own machine, apply `Diagnostics.withPreset("local")` where a
 debug run starts.

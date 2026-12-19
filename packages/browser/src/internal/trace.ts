@@ -143,9 +143,12 @@ interface VideoFailure {
 
 const scriptUrl = /(?:data|javascript):/.source
 const diagnosticUrl = /(?:[a-z][a-z\d+.-]*:\/\/|(?:about|blob|data|javascript|view-source):)/.source
+const scriptPayload = String.raw`${scriptUrl}(?:\\[^\r\n]|[^\\\r\n])*?`
+const quotedScript = String.raw`(?<quote>["'\x60])${scriptPayload}\k<quote>|“${scriptPayload}”|‘${scriptPayload}’`
+// In prose, a bare scheme followed by whitespace is a label. Quoted script URLs can contain whitespace.
 const diagnosticUrls = new RegExp(
   String
-    .raw`(["'\x60])(${scriptUrl}(?:\\[^\r\n]|[^\\\r\n])*?)\1(?=\)*(?:$|[\s,.:;!?\]<>]))|\b(?:(${scriptUrl}[^\r\n]*)|${diagnosticUrl}[^\s"<>]*)`,
+    .raw`(${quotedScript})(?=\)*(?:$|[\s,.:;!?\]<>]))|\b(?:(${scriptUrl}(?!\s)[^\r\n]*)|${diagnosticUrl}(?!\s)[^\s"“”‘’<>]*)`,
   "gi"
 )
 const stackFrameUrl = new RegExp(
@@ -157,8 +160,8 @@ const strictDiagnosticUrl = (url: string): string => Redaction.urlValue(url, "st
 
 /** Quoted script URLs can contain spaces. An unquoted script payload can run to the end of the line. */
 const redactDiagnosticUrls = (line: string, frame = false): string =>
-  line.replace(diagnosticUrls, (found, quote?: string, quotedScript?: string, bareScript?: string) => {
-    if (quotedScript !== undefined) return quote + strictDiagnosticUrl(quotedScript) + quote
+  line.replace(diagnosticUrls, (found, quoted?: string, _quote?: string, bareScript?: string) => {
+    if (quoted !== undefined) return quoted[0] + strictDiagnosticUrl(quoted.slice(1, -1)) + quoted.slice(-1)
     if (bareScript !== undefined && !frame) return strictDiagnosticUrl(bareScript)
     const end = /[)\]'`.,:;]*$/.exec(found)!.index
     const url = found.slice(0, end)
@@ -893,7 +896,7 @@ export const start = Effect.fnUntraced(function*(
           params: {
             error: {
               error: {
-                name: exception.name,
+                name: diagnosticText(exception.name, preset),
                 message: diagnosticText(exception.message, preset),
                 ...(Option.isSome(exception.stack) ? { stack: diagnosticStack(exception.stack.value, preset) } : {})
               }
