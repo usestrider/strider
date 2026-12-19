@@ -18,6 +18,7 @@ import {
   captureCases,
   cases as ordinaryCases,
   handlerMeasurementNames,
+  transferMeasurementNames,
   viewport,
   viewportMeasurementNames
 } from "./cases.ts"
@@ -36,6 +37,7 @@ const networkNames = [
 ]
 const names = [
   "network",
+  "transfer",
   "lifecycle",
   "handler-default-path",
   "viewport-install",
@@ -159,6 +161,7 @@ const save = () => {
 const chosen = (name: string) =>
   config.only === undefined || config.only === name || (config.only === "lifecycle" && lifecycleNames.includes(name)) ||
   (config.only === "network" && networkNames.includes(name)) ||
+  (config.only === "transfer" && transferMeasurementNames.includes(name)) ||
   (config.only === "handler-default-path" && handlerMeasurementNames.includes(name)) ||
   (config.only === "viewport-install" && viewportMeasurementNames.includes(name))
 const record = async (
