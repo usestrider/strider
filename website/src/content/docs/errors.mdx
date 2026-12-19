@@ -248,8 +248,10 @@ those attributes. Under `strict`, the value in `starts-with(@href, '../reset?tok
 credentials and fragments removed. The same rules apply to each URL in `ping` and `srcset`, and recognizable
 `srcset` descriptors stay visible.
 
-For URL substring and suffix matches, CSS `*=` and `$=` and XPath `contains` also redact bare query values.
-`a[href*="token=example"]` shows `token=REDACTED`. A path such as `assets/icon=dark.svg` keeps its spelling.
+For URL substring and suffix matches, CSS `*=` and `$=` and XPath `contains` also redact bare query values
+and ambiguous value tails. `a[href*="token=example"]` shows `token=REDACTED`, and
+`a[href*="/settings&token=example"]` shows `REDACTED&token=REDACTED`. A token ending in Base64 padding
+such as `c2FtcGxlIQ==` appears as `REDACTED`. A path such as `assets/icon=dark.svg` keeps its spelling.
 
 Ordinary values such as `[style="color:red"]` and labels such as `Tel:` or `About: our team` stay visible.
 In free text and ordinary attributes such as `title`, an opaque URL prefix such as `tel:` must be followed

@@ -268,6 +268,12 @@ const opaqueLocatorSchemes = new Set(["data", "javascript", "about", "blob", "vi
 // oxlint-disable-next-line no-control-regex -- JSON requires these characters to be escaped inside string literals
 const locatorString = /"(?:\\(?:["\\/bfnrt]|u[\da-fA-F]{4})|[^"\\\x00-\x1f])*"/
 
+const strictLocatorQuery = (query: string): string => {
+  const params = new URLSearchParams(query)
+  redactQuery(params)
+  return params.toString()
+}
+
 /** Keeps the spelling of a relative path, which cannot be resolved without the page's base URL. */
 const strictLocatorReference = (raw: string, queryFragment: boolean): string => {
   // oxlint-disable-next-line no-control-regex -- URL parsing trims leading and trailing C0 controls and spaces
@@ -284,18 +290,23 @@ const strictLocatorReference = (raw: string, queryFragment: boolean): string => 
     path = reference.slice(authority[0].length)
   }
   const withoutFragment = host + path.split("#", 1)[0]!
-  // Substring and suffix matchers can start at "=" or in a value ending before the first "&".
-  // A slash before the first "=" still identifies a path.
-  const barePrefix = queryFragment ? /^(&*(?:[^&/?#=]+&+)?)[^&/?#=\s]*=/.exec(withoutFragment)?.[1] : undefined
   const query = withoutFragment.indexOf("?")
-  if (barePrefix === undefined && query < 0) return withoutFragment
-  const valuesStart = barePrefix?.length ?? query + 1
-  const params = new URLSearchParams(withoutFragment.slice(valuesStart))
-  redactQuery(params)
-  const prefix = barePrefix === undefined
-    ? withoutFragment.slice(0, valuesStart)
-    : barePrefix.replace(/[^&]+/, "REDACTED")
-  return prefix + params.toString()
+  if (queryFragment) {
+    const separator = /&+/.exec(withoutFragment)
+    const head = withoutFragment.slice(0, separator?.index)
+    const assignment = /^[^/?=\s]*=/.test(head)
+    const padded = /^(?:[a-z\d+/_-]|%2[bf])+(?:=|%3d){1,2}$/i.test(head)
+    // A matcher can start inside a value, including one with a slash or padding before the first separator.
+    if (padded || !assignment && separator !== null && (query < 0 || separator.index < query)) {
+      if (separator === null) return "REDACTED"
+      const tail = withoutFragment.slice(separator.index + separator[0].length)
+      return (head === "" ? "" : "REDACTED") + separator[0] + strictLocatorQuery(tail)
+    }
+    if (assignment) return strictLocatorQuery(withoutFragment)
+  }
+  return query < 0
+    ? withoutFragment
+    : withoutFragment.slice(0, query + 1) + strictLocatorQuery(withoutFragment.slice(query + 1))
 }
 
 // https://html.spec.whatwg.org/multipage/images.html#parsing-a-srcset-attribute

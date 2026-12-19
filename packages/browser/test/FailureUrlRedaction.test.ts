@@ -579,14 +579,32 @@ describe("diagnostics for navigation and tag failures", () => {
   it("redacts bare query fragments whose leading value holds a slash or has no later key's value", () => {
     // A redirect value such as `/settings` ends before `&token=…`, and a fragment can end at the next key.
     for (
-      const [raw, hidden] of [
-        [`a[href*="/settings&token=private"]`, /private/],
-        [`//a[contains(@href, '/settings&token=private')]`, /private/],
-        [`a[href*="private&next"]`, /private/],
-        [`a[href$="private&"]`, /private/]
+      const [raw, shown] of [
+        [`a[href*="/settings&token=private"]`, `a[href*="REDACTED&token=REDACTED"]`],
+        [`//a[contains(@href, '/settings&token=private')]`, `//a[contains(@href, 'REDACTED&token=REDACTED')]`],
+        [`a[href*="private&next"]`, `a[href*="REDACTED&next=REDACTED"]`],
+        [`a[href$="private&"]`, `a[href$="REDACTED&"]`]
       ] as const
     ) {
-      expect.soft(Redaction.locatorText(raw, "strict"), raw).not.toMatch(hidden)
+      expect.soft(Redaction.locatorText(raw, "strict"), raw).toBe(shown)
+      expect.soft(Redaction.locatorText(raw, "local"), raw).toBe(raw)
+    }
+  })
+
+  it("withholds padded value tails and preserves explicit query and path context", () => {
+    for (
+      const [raw, shown] of [
+        [`a[href$="c2VjcmV0=="]`, `a[href$="REDACTED"]`],
+        [`a[href*="c2VjcmV0%3D%3D&token=private"]`, `a[href*="REDACTED&token=REDACTED"]`],
+        [
+          `a[href*="/settings?next=/profile&token=private"]`,
+          `a[href*="/settings?next=REDACTED&token=REDACTED"]`
+        ],
+        [`a[href$="assets/icon=dark.svg"]`, `a[href$="assets/icon=dark.svg"]`],
+        [`a[href="/settings&help"]`, `a[href="/settings&help"]`]
+      ] as const
+    ) {
+      expect.soft(Redaction.locatorText(raw, "strict"), raw).toBe(shown)
       expect.soft(Redaction.locatorText(raw, "local"), raw).toBe(raw)
     }
   })
