@@ -225,7 +225,7 @@ export const dispatchInputLaunched = Effect.fnUntraced(
 // ── Frames and nodes ──────────────────────────────────────────────────────────────────────────────────────
 
 // A frame's Automation handle: the main frame's is "", a child's found among its parent's children by its
-// window mark (QUIRKS.md, Q228); page pairing remains separate (Q219)
+// window mark (QUIRKS.md, Q228). The page handle is confirmed separately in automation.ts.
 const mainFrameHandle = "" as Automation.FrameHandle
 /** The page's world of a frame's current document. */
 export const pageWorldOf = (frame: FrameEntry) =>

@@ -3179,12 +3179,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       // What the input sent in this round may have done, as `perform` says it (`io.unconfirmed`)
       let unconfirmed = sentInput
       // The record's phase says where the action stopped; the hint says why, from what it saw
-      const hint = (noDocument?: string, pendingNavigation = false): Option.Option<string> => {
+      const hint = (noDocument?: string, pendingNavigation = false): Operation.TimeoutHint => {
         // Input that may have reached the page: a timeout after it can't say the action didn't happen. The action's
         // wait and `perform`'s own end at one deadline, in either order, so both give the same hint
         if (record.dispatch._tag === "MayHaveBeenSent") return Option.some(unconfirmed)
         if (pendingNavigation && noDocument !== undefined) return Option.some(noDocument)
         if (record.pendingNavigation !== undefined) return Option.some(record.pendingNavigation)
+        if (record.handlerHint !== undefined) return record.handlerHint
         const reasons = record.history.map((each) => each.value as Engine.NotReady)
         const last = reasons.at(-1)
         // A page that rendered no frame in some rounds and one in others renders too seldom to tell the element
