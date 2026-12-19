@@ -2748,11 +2748,13 @@ A trace with `network: true` records no body for a request whose resource type i
 `includeScriptBodies: true` asks for them; the entry stays, with its headers and sizes. The trace viewer never runs a
 snapshot's scripts, so their bodies only add size, and a trace shared from CI would carry every bundle the page
 loaded, at a cost in archive size, in the browser's memory, and in a body read for each. The rule goes by resource
-type, as Playwright's does: JavaScript fetched with `fetch` or `XMLHttpRequest` is data the page reads, and keeps its
-body. Leaving out by MIME type was rejected, since it would drop that data too. The trace declares its body
-collection without scripts, so a backend that keeps a body for each collection, Firefox's, releases a script's for the
-trace as its response ends; a `Har` recorded beside the trace still keeps every body. Keeping every body, so the
-network tab shows the exact script the browser received, was rejected as the default and is the option.
+type, as Playwright's does: JavaScript fetched with `fetch` or `XMLHttpRequest` is data the page reads, and its
+body can be recorded. Leaving out by MIME type was rejected, since it would drop that data too. The trace declares
+its body collection without scripts, so a backend that keeps a body for each collection, Firefox's, releases a
+script's body for the trace as its response ends. Each recording uses the `NetworkResponse.BodyLimit` it took at
+startup. A `Har` recorded beside the trace can still include script bodies within its own limit. Including script
+bodies by default was rejected because they add cost for content the viewer only shows in the network tab.
+`includeScriptBodies` opts in to those bodies within the trace's limit.
 
 ## Recordings of one context are independent
 

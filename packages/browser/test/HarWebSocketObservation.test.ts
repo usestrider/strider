@@ -1,5 +1,5 @@
 import { assert, it } from "@effect/vitest"
-import { Browser, NetworkConnection, NetworkRequest, Target, Url } from "@usestrider/browser"
+import { Browser, NetworkConnection, NetworkRequest, NetworkResponse, Target, Url } from "@usestrider/browser"
 import * as DateTime from "effect/DateTime"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -20,6 +20,7 @@ it.effect("matches script connections to HTTP-filtered handshakes from their own
       const target = found.behind.entry as Model.ContextEntry
       const { recorder } = yield* Har.start(found.behind.runtime, target, {
         content: "omit",
+        responseBodyLimit: yield* NetworkResponse.BodyLimit,
         requestBodies: false,
         readTitles: false,
         matches: (url) => url === "http://example.com/socket",
@@ -28,6 +29,7 @@ it.effect("matches script connections to HTTP-filtered handshakes from their own
       }, yield* Effect.scope)
       const { recorder: wsFiltered } = yield* Har.start(found.behind.runtime, target, {
         content: "omit",
+        responseBodyLimit: yield* NetworkResponse.BodyLimit,
         requestBodies: false,
         readTitles: false,
         matches: (url) => url === "ws://example.com/ws-only",
@@ -157,6 +159,7 @@ it.effect("keeps same-URL iframe handshakes with no messages under script observ
         target,
         {
           content: "omit",
+          responseBodyLimit: yield* NetworkResponse.BodyLimit,
           requestBodies: false,
           readTitles: false,
           matches: () => true,
@@ -245,6 +248,7 @@ it.effect("detaches script messages when a second same-URL handshake or connecti
         target,
         {
           content: "omit",
+          responseBodyLimit: yield* NetworkResponse.BodyLimit,
           requestBodies: false,
           readTitles: false,
           matches: () => true,
@@ -371,6 +375,7 @@ it.effect("matches same-URL iframe handshakes when the handshake names its frame
         target,
         {
           content: "omit",
+          responseBodyLimit: yield* NetworkResponse.BodyLimit,
           requestBodies: false,
           readTitles: false,
           matches: () => true,
@@ -384,6 +389,7 @@ it.effect("matches same-URL iframe handshakes when the handshake names its frame
         target,
         {
           content: "omit",
+          responseBodyLimit: yield* NetworkResponse.BodyLimit,
           requestBodies: false,
           readTitles: false,
           matches: () => true,
@@ -513,6 +519,7 @@ it.effect("attaches a large pending WebSocket frame backlog without overflowing 
         target,
         {
           content: "omit",
+          responseBodyLimit: yield* NetworkResponse.BodyLimit,
           requestBodies: false,
           readTitles: false,
           matches: () => true,
@@ -586,6 +593,7 @@ it.effect("keeps a large frame backlog when its handshake is reported later", ()
       const target = found.behind.entry as Model.ContextEntry
       const { recorder } = yield* Har.start(found.behind.runtime, target, {
         content: "omit",
+        responseBodyLimit: yield* NetworkResponse.BodyLimit,
         requestBodies: false,
         readTitles: false,
         matches: () => true,
@@ -650,6 +658,7 @@ for (const boundary of ["stops", "exports"] as const) {
           const target = found.behind.entry as Model.ContextEntry
           const { recorder, stop } = yield* Har.start(found.behind.runtime, target, {
             content: "omit",
+            responseBodyLimit: yield* NetworkResponse.BodyLimit,
             requestBodies: false,
             readTitles: false,
             matches: () => true,

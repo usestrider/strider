@@ -167,7 +167,7 @@ const apiFixture = Effect.fn("apiFixture")(function*(page: Page.Page) {
     content: "embed",
     url: "**/api/**",
     inFlightAtStop: "wait"
-  })
+  }).pipe(NetworkResponse.withBodyLimit("20 MiB"))
   yield* page.goto("https://shop.example.com")
   const added = yield* NetworkResponse.next(page, {
     url: "**/api/cart",
@@ -185,6 +185,11 @@ const apiFixture = Effect.fn("apiFixture")(function*(page: Page.Page) {
 | `"embed"`  | in the `.har` itself                                                   |
 | `"attach"` | the export is one zip of `har.har` and the bodies it names, which `Route.fromHar` reads; with `resourcesDir`, a plain `.har` and each body a file in that directory |
 | `"omit"`   | left out                                                               |
+
+Each HAR or network trace takes its response body limit when recording starts. The default is 10 MiB.
+Apply `NetworkResponse.withBodyLimit` to the recording call to set a different limit. An oversized response
+keeps its entry in the export and its body is omitted. The size follows the same rules as for
+[response body subscriptions](/docs/events/network#decoding-bodies).
 
 On Firefox and WebKit, a textual response body, embedded or attached, is the text the browser decoded, so bytes
 that aren't valid text in its encoding aren't recorded exactly, and an embedded one is written as text rather than

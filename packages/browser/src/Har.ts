@@ -284,7 +284,8 @@ export interface Recording extends Declaration.Registration {
  *
  * **Gotchas**
  *
- * - Bodies are collected for the target while it records, up to `NetworkResponse.BodyLimit`.
+ * - The recording uses the `NetworkResponse.BodyLimit` in effect when it starts. It keeps the entries for
+ *   responses over that limit and leaves their bodies out.
  * - On WebKit, while response bodies are collected, navigation and reload wait for the responded, committed main
  *   document to finish loading and for document body reads already started on the page to settle. Unresponded
  *   or uncommitted loads and unfinished iframe loads do not delay dispatch. The wait is interruptible within the
@@ -412,15 +413,17 @@ export const record = (
       ? { _tag: "Page", page: found.behind.entry.id }
       : { _tag: "UserContext", context: found.behind.entry.id }
     // Requests' bodies are always kept, which an export can include; responses' unless they are omitted
+    const responseBodyLimit = yield* NetworkResponse.BodyLimit
     yield* HarImpl.collect(
       runtime,
       found,
       options.content === "omit" ? ["request"] : ["request", "response"],
-      yield* NetworkResponse.BodyLimit,
+      responseBodyLimit,
       id
     ).pipe(Effect.mapError((error) => Deadline.isTimeout(error) ? error : fail(error)))
     const { recorder, stop } = yield* HarImpl.start(runtime, found.behind.entry, {
       content: options.content,
+      responseBodyLimit,
       requestBodies: true,
       readTitles: (options.detail ?? "full") === "full",
       matches,
