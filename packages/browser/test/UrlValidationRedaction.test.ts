@@ -970,6 +970,26 @@ describe("Additional wired APIs, traces, and edge cases", () => {
       )
     }).pipe(Effect.provide(NodeServices.layer)))
 
+  for (const operation of ["Page.route", "Har.record"] as const) {
+    it.effect(`${operation} reports the RegExp source it tried to compile`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        let reads = 0
+        class ChangingPattern extends RegExp {
+          override get source() {
+            return ++reads === 1 ? "first(" : "second["
+          }
+        }
+        const pattern = new ChangingPattern("original")
+        const error = operation === "Page.route"
+          ? yield* page.route(pattern, () => Route.fallthrough).pipe(Effect.flip)
+          : yield* Har.record(page, { content: "omit", url: pattern }).pipe(Effect.flip)
+        assert.include(error.message, "/first(/")
+        assert.notInclude(error.message, "second[")
+        assert.strictEqual(reads, 1)
+      })).pipe(Diagnostics.withPreset("local"), Effect.provide(Browser.layerTest(""))))
+  }
+
   it.effect("stateful non-string inputs are formatted once across all wired validation sites", () =>
     Effect.gen(function*() {
       const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-stateful-validation-"))
