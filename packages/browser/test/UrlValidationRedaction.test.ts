@@ -971,6 +971,22 @@ describe("Additional wired APIs, traces, and edge cases", () => {
     }).pipe(Effect.provide(NodeServices.layer)))
 
   for (const operation of ["Page.route", "Har.record"] as const) {
+    it.effect(`${operation} reads a rejected object's tag once when describing it`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        let reads = 0
+        const pattern = {
+          get [Symbol.toStringTag]() {
+            return ++reads === 1 ? "First" : "Second"
+          }
+        } as unknown as RegExp
+        const error = operation === "Page.route"
+          ? yield* page.route(pattern, () => Route.fallthrough).pipe(Effect.flip)
+          : yield* Har.record(page, { content: "omit", url: pattern }).pipe(Effect.flip)
+        assert.strictEqual(reads, 1)
+        assert.include(error.message, "[object First]")
+      })).pipe(Diagnostics.withPreset("local"), Effect.provide(Browser.layerTest(""))))
+
     it.effect(`${operation} reports the RegExp source it tried to compile`, () =>
       Effect.scoped(Effect.gen(function*() {
         const page = yield* Browser.newPage()

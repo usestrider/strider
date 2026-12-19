@@ -27,6 +27,19 @@ describe("An exact URL pattern", () => {
 })
 
 describe("A regular expression filter", () => {
+  it("retains an error thrown while reading the filter's tag", () => {
+    const error = new Error("cannot read pattern tag")
+    const pattern = /orders/
+    Object.defineProperty(pattern, Symbol.toStringTag, {
+      get() {
+        throw error
+      }
+    })
+    const result = UrlPattern.tryCompile(pattern)
+    assert.strictEqual(result._tag, "Failure")
+    if (result._tag === "Failure") assert.strictEqual(result.error, error)
+  })
+
   it("is tested against the whole URL", () => {
     const matches = UrlPattern.compile(/\/api\/items$/)
     assert.isTrue(matches("https://shop.example/api/items"))
@@ -50,6 +63,17 @@ describe("A regular expression filter", () => {
 })
 
 describe("A URLPattern filter", () => {
+  it("describes the pathname tested by a native URLPattern with an overridden pathname getter", () => {
+    const filter = new URLPattern({ pathname: "/orders" })
+    Object.defineProperty(filter, "pathname", { get: () => "/archive" })
+
+    const prepared = UrlPattern.prepare(filter)
+    const matches = prepared.compile()
+    assert.isTrue(matches("https://example.test/orders"))
+    assert.isFalse(matches("https://example.test/archive"))
+    assert.strictEqual(Redaction.routePattern(prepared.snapshot, "local"), "URLPattern { pathname: \"/orders\" }")
+  })
+
   it("keeps its ignoreCase", () => {
     const matches = UrlPattern.compile(new URLPattern("https://shop.example/API/:id", { ignoreCase: true }))
     assert.isTrue(matches("https://shop.example/api/42"))
