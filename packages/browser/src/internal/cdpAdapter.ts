@@ -96,10 +96,12 @@ export const capabilities = (
       ]),
       entry("userContexts", "supported"),
       entry("acceptInsecureCerts", "partial", [
-        "per-page certificate override on each of the context's pages; refused for a reclaimable context"
+        "per-page certificate override on each of the context's pages (dedicated workers inherit it); refused for a reclaimable context",
+        "service-worker registration on untrusted HTTPS origins, service-worker fetches to untrusted HTTPS origins, and a shared worker's fetches to untrusted HTTPS origins its creating page hasn't already loaded fail because CDP has no per-worker or per-context certificate override"
       ]),
       entry("clientCertificates", "partial", [
-        "a loopback proxy per context for HTTPS and WebSocket over TLS; not with proxy or a reclaimable context"
+        "a loopback proxy per context for HTTPS and WebSocket over TLS; not with proxy or a reclaimable context",
+        "dedicated workers inherit the page's proxy-certificate override; service-worker registration on proxied HTTPS origins, service-worker HTTPS fetches, and a shared worker's fetches to HTTPS origins its creating page hasn't already loaded fail because CDP has no per-worker or per-context certificate override"
       ]),
       entry("userContexts.proxy", "supported", [
         "http, https and socks5 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback and link-local go through the proxy"
@@ -241,6 +243,7 @@ export const capabilities = (
       entry("interception.responseBody", "supported"),
       entry("interception.responseFulfill", "supported"),
       entry("interception.fulfillCharset", "supported"),
+      entry("interception.fulfillSetCookie", "supported"),
       entry("interception.responseHeaders", "supported"),
       entry("interception.continueUrl", "supported"),
       entry("interception.abortReason", "supported"),
@@ -358,14 +361,25 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
 
 /**
  * Connects the CDP adapter over a transport. The connection lives as long as the scope.
+ *
+ * For a launched browser, a lost connection during the handshake waits up to the launch deadline for a confirmed
+ * exit. A confirmed exit fails with `ProcessExited` and includes the exit code and stderr. If no exit is confirmed
+ * by the deadline, the failure is `ConnectionFailed`. Attached connections and other handshake errors fail with
+ * `ConnectionFailed` immediately. When `options.exited` is omitted, the launched process supplies it for graceful close.
  */
 export const connect: (
   transport: Transport.Transport,
-  options: Adapter.ConnectOptions & { readonly exited?: Effect.Effect<unknown, unknown> | undefined }
+  options: Adapter.ConnectOptions & {
+    readonly exited?: Effect.Effect<unknown, unknown> | undefined
+    readonly launched?: Launch.Launched | undefined
+  }
 ) => Effect.Effect<Adapter.AdapterConnection, Browser.BrowserError, Scope.Scope> = Effect.fnUntraced(
   function*(
     transport: Transport.Transport,
-    options: Adapter.ConnectOptions & { readonly exited?: Effect.Effect<unknown, unknown> | undefined }
+    options: Adapter.ConnectOptions & {
+      readonly exited?: Effect.Effect<unknown, unknown> | undefined
+      readonly launched?: Launch.Launched | undefined
+    }
   ) {
     const cleanupScope = yield* Effect.scope
     const buffer = yield* Kit.makeFactBuffer(options.sink)
@@ -390,8 +404,8 @@ export const connect: (
     // Register before adapter cleanup, but enable only after the handshake succeeds.
     // The protocol client and transport must remain alive until the owned process exits.
     let connected = false
-    if (options.ownership === "launched" && options.exited !== undefined) {
-      const exited = options.exited
+    const exited = options.exited ?? options.launched?.handle.exitCode
+    if (options.ownership === "launched" && exited !== undefined) {
       yield* Effect.addFinalizer(() =>
         connected
           ? Launch.closeGracefully("Chromium.close", BrowserCdp.close().pipe(Protocol.on(client.root)), exited)
@@ -408,70 +422,78 @@ export const connect: (
         }
       })
     )
-    const version = yield* BrowserCdp.getVersion().pipe(
-      Protocol.on(root),
-      Effect.catch((error) => Launch.handshakeFailed(error))
-    )
-    state.popupWindowFrame = Declare.popupWindowFrameFor(version.userAgent)
-    const info = new Browser.Info({
-      product: version.product,
-      version: version.product.split("/")[1] ?? version.product,
-      protocol: "cdp",
-      revision: version.protocolVersion
-    })
-    const contextIds = yield* Target.getBrowserContexts().pipe(Protocol.on(root), Effect.option)
-    const defaultEntry = new State.ContextEntry(
-      state.defaultContext,
-      Option.isSome(contextIds) ? contextIds.value.defaultBrowserContextId : undefined,
-      true
-    )
-    // Each of its pages gets the certificate override, which ends with the connection, as a launched browser does
-    if (options.acceptInsecureCerts === true) defaultEntry.ignoreCertificateErrors = true
-    // The launch's proxy is the browser's, whose challenges the default context's pages answer
-    defaultEntry.proxy = options.proxy
-    state.launchProxy = options.proxy !== undefined
-    state.contexts.set(state.defaultContext, defaultEntry)
-    if (defaultEntry.browserContextId !== undefined) {
-      state.contextsByCdp.set(defaultEntry.browserContextId, defaultEntry)
-    }
-    yield* buffer.run(() => {
-      buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true })
-      // The contexts the browser already has, empty ones too: no event announces them
-      if (Option.isSome(contextIds) && defaultEntry.browserContextId !== undefined) {
-        for (const id of contextIds.value.browserContextIds) {
-          if (id !== defaultEntry.browserContextId) Tree.contextFor(state, id)
-        }
+    const failConnect = (error: Protocol.ProtocolError) => Launch.handshakeFailed(error, "", options.launched)
+    const handshake = Effect.gen(function*() {
+      const version = yield* BrowserCdp.getVersion().pipe(
+        Protocol.on(root),
+        Effect.catch(failConnect)
+      )
+      state.popupWindowFrame = Declare.popupWindowFrameFor(version.userAgent)
+      const info = new Browser.Info({
+        product: version.product,
+        version: version.product.split("/")[1] ?? version.product,
+        protocol: "cdp",
+        revision: version.protocolVersion
+      })
+      const contextIds = yield* Target.getBrowserContexts().pipe(Protocol.on(root), Effect.option)
+      const defaultEntry = new State.ContextEntry(
+        state.defaultContext,
+        Option.isSome(contextIds) ? contextIds.value.defaultBrowserContextId : undefined,
+        true
+      )
+      // Each of its pages gets the certificate override, which ends with the connection, as a launched browser does
+      if (options.acceptInsecureCerts === true) defaultEntry.ignoreCertificateErrors = true
+      // The launch's proxy is the browser's, whose challenges the default context's pages answer
+      defaultEntry.proxy = options.proxy
+      state.launchProxy = options.proxy !== undefined
+      state.contexts.set(state.defaultContext, defaultEntry)
+      if (defaultEntry.browserContextId !== undefined) {
+        state.contextsByCdp.set(defaultEntry.browserContextId, defaultEntry)
       }
+      yield* buffer.run(() => {
+        buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true })
+        // The contexts the browser already has, empty ones too: no event announces them
+        if (Option.isSome(contextIds) && defaultEntry.browserContextId !== undefined) {
+          for (const id of contextIds.value.browserContextIds) {
+            if (id !== defaultEntry.browserContextId) Tree.contextFor(state, id)
+          }
+        }
+      })
+      yield* Declare.applyDownloads(state, defaultEntry).pipe(Effect.ignore)
+      // Reports when Chromium ends a service worker Strider has let go of (`Targets.ended`); no other target
+      yield* Target.setDiscoverTargets({ discover: true, filter: [{ type: "service_worker" }, { exclude: true }] })
+        .pipe(
+          Protocol.on(root),
+          Effect.catch(failConnect)
+        )
+      yield* Target.setAutoAttach({
+        autoAttach: true,
+        waitForDebuggerOnStart: options.ownership === "launched",
+        flatten: true,
+        filter: [
+          { type: "page" },
+          { type: "service_worker" },
+          { type: "shared_worker" },
+          { exclude: true }
+        ]
+      }).pipe(Protocol.on(root), Effect.catch(failConnect))
+      // Targets that existed before are attached by now; from here on, new pages were created
+      yield* root.drainObserved
+      // A page whose renderer is gone, as one that crashed before, ends as soon as the browser says so, and isn't
+      // listed (`snapshot` in cdpAdapter/targets.ts)
+      yield* Effect.forEach(state.pages.values(), (page) => Deferred.await(page.rendererChecked), { discard: true })
+      state.attachedAtConnect = false
+      // A worker is listed once its first sync is done; a connection lists the workers the browser already has.
+      // Each sync ends with its replies, or with the worker's end; a failed one ends the worker.
+      yield* Effect.forEach(state.connectWorkers.splice(0), (session) => state.control.settled(session), {
+        concurrency: "unbounded",
+        discard: true
+      })
+      return { info, version }
     })
-    yield* Declare.applyDownloads(state, defaultEntry).pipe(Effect.ignore)
-    // Reports when Chromium ends a service worker Strider has let go of (`Targets.ended`); no other target
-    yield* Target.setDiscoverTargets({ discover: true, filter: [{ type: "service_worker" }, { exclude: true }] }).pipe(
-      Protocol.on(root),
-      Effect.catch((error) => Launch.handshakeFailed(error))
-    )
-    yield* Target.setAutoAttach({
-      autoAttach: true,
-      waitForDebuggerOnStart: options.ownership === "launched",
-      flatten: true,
-      filter: [
-        { type: "page" },
-        { type: "service_worker" },
-        { type: "shared_worker" },
-        { exclude: true }
-      ]
-    }).pipe(Protocol.on(root), Effect.catch((error) => Launch.handshakeFailed(error)))
-    // Targets that existed before are attached by now; from here on, new pages were created
-    yield* root.drainObserved
-    // A page whose renderer is gone, as one that crashed before, ends as soon as the browser says so, and isn't
-    // listed (`snapshot` in cdpAdapter/targets.ts)
-    yield* Effect.forEach(state.pages.values(), (page) => Deferred.await(page.rendererChecked), { discard: true })
-    state.attachedAtConnect = false
-    // A worker is listed once its first sync is done; a connection lists the workers the browser already has.
-    // Each sync ends with its replies, or with the worker's end; a failed one ends the worker.
-    yield* Effect.forEach(state.connectWorkers.splice(0), (session) => state.control.settled(session), {
-      concurrency: "unbounded",
-      discard: true
-    })
+    const { info, version } = yield* (options.launched === undefined
+      ? handshake
+      : Launch.duringHandshake(options.launched, "The browser exited during the CDP handshake", handshake))
     const writer = yield* Effect.serviceOption(VideoWriter.VideoWriter)
     const capabilitySet = yield* SubscriptionRef.make(
       capabilities(info, options.ownership, version.userAgent.includes("HeadlessChrome"), Option.isSome(writer))
@@ -493,7 +515,7 @@ export const connect: (
         Kit.closeBrowser(
           state,
           BrowserCdp.close().pipe(Protocol.on(client.root)),
-          options.ownership === "launched" && options.exited !== undefined ? options.exited : client.closed
+          options.ownership === "launched" && exited !== undefined ? exited : client.closed
         ),
       // `Page.documentOpened`
       reportsDocumentOpen: true,

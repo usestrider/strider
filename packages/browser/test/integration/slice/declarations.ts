@@ -11,6 +11,7 @@ import {
   Deadline,
   Declaration,
   Device,
+  Diagnostics,
   Expect,
   NetworkRequest,
   NetworkRequestEnd,
@@ -1907,16 +1908,27 @@ export const declarations = (
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             const seen: Array<string> = []
-            yield* page.route(`${origin}/json*`, (intercepted) =>
+            const bodyErrorPatterns: Array<string> = []
+            yield* page.route(`${origin}/json?count=42`, (intercepted) =>
               Effect.gen(function*() {
                 seen.push(`${intercepted.response.status} ${intercepted.response.headers["x-test"]}`)
-                const body = yield* intercepted.responseBody
+                const body = yield* intercepted.responseBody.pipe(
+                  Diagnostics.withPreset("strict"),
+                  Effect.tapError((error) =>
+                    Effect.sync(() => {
+                      if (Route.isRouteError(error)) {
+                        bodyErrorPatterns.push(error.pattern)
+                      }
+                    })
+                  )
+                )
                 const original = JSON.parse(new TextDecoder().decode(body)) as Record<string, unknown>
                 return yield* Route.fulfill(json({ ...original, patched: true }))
-              }), { phase: "response" })
-            const result = yield* run(page, origin, `return fetch('/json').then((r) => r.json())`)
+              }), { phase: "response" }).pipe(Diagnostics.withPreset("local"))
+            const result = yield* run(page, origin, `return fetch('/json?count=42').then((r) => r.json())`)
             assert.deepStrictEqual(seen, ["200 yes"])
             // The body is CDP's alone: elsewhere the handler fails, and the response continues as it was
+            assert.deepStrictEqual(bodyErrorPatterns, name === "Chromium" ? [] : [`${origin}/json?count=REDACTED`])
             assert.deepStrictEqual(result, name === "Chromium" ? { hello: "world", patched: true } : { hello: "world" })
           }))
         }), timeout)
@@ -2046,19 +2058,67 @@ export const declarations = (
           assert.strictEqual((yield* response).headers["bad header"], undefined)
         }), timeout)
 
-      it.effect("reports the Set-Cookie a route fulfills a response with in its response event", () =>
+      it.effect("reports Set-Cookie from a fulfilled navigation and fetch and stores it where supported", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
+          const storesCookies = yield* fullySupports("interception.fulfillSetCookie")
+          const expectedCookies = storesCookies ? ["doc=one", "fetched=two"] : []
           yield* Effect.scoped(Effect.gen(function*() {
-            // A context of its own: the browser stores the cookie
+            // Use a fresh context because the browser may store the cookies.
             const page = yield* Browser.newPage()
-            yield* page.route(`${origin}/fulfilled-cookie`, () =>
+            yield* page.route(`${origin}/fulfilled-doc`, () =>
               Route.fulfill(
-                HttpServerResponse.text("ok", { headers: Headers.fromInput({ "set-cookie": "a=b" }) })
+                HttpServerResponse.text("<!doctype html><title>fulfilled</title>", {
+                  contentType: "text/html",
+                  headers: Headers.fromInput({ "set-cookie": "doc=one; Path=/" })
+                })
               ))
-            const response = yield* NetworkResponse.next(page, { url: `${origin}/fulfilled-cookie` })
-            yield* run(page, origin, `return fetch('/fulfilled-cookie').then((r) => r.text())`)
-            assert.strictEqual((yield* response).headers["set-cookie"], "a=b")
+            yield* page.route(`${origin}/fulfilled-fetch`, () =>
+              Route.fulfill(
+                HttpServerResponse.text("ok", {
+                  headers: Headers.fromInput({ "set-cookie": "fetched=two; Path=/" })
+                })
+              ))
+            const navigationResponse = yield* NetworkResponse.next(page, { url: `${origin}/fulfilled-doc` })
+            yield* page.goto(`${origin}/fulfilled-doc`)
+            assert.strictEqual((yield* navigationResponse).headers["set-cookie"], "doc=one; Path=/")
+            const docCookieAfterNav = yield* page.evaluateInMainWorld(() =>
+              document.cookie
+            )
+            assert.strictEqual(docCookieAfterNav, storesCookies ? "doc=one" : "")
+
+            const fetchResponse = yield* NetworkResponse.next(page, { url: `${origin}/fulfilled-fetch` })
+            const fetchText = yield* page.evaluateInMainWorld(() =>
+              fetch("/fulfilled-fetch").then((r) =>
+                r.text()
+              )
+            )
+            assert.strictEqual(fetchText, "ok")
+            assert.strictEqual((yield* fetchResponse).headers["set-cookie"], "fetched=two; Path=/")
+            const docCookieAfterFetch = yield* page.evaluateInMainWorld(() =>
+              document.cookie
+            )
+            assert.deepStrictEqual(
+              docCookieAfterFetch.split("; ").filter(Boolean).sort(),
+              expectedCookies
+            )
+            const listed = (yield* page.context.cookies.list)
+              .map((cookie) =>
+                [String(cookie.name), Redacted.value(cookie.value)] as const
+              )
+              .sort((a, b) =>
+                a[0].localeCompare(b[0])
+              )
+            assert.deepStrictEqual(listed, storesCookies ? [["doc", "one"], ["fetched", "two"]] : [])
+            const headers = yield* page.evaluateInMainWorld(() =>
+              fetch("/headers").then((r) =>
+                r.json() as Promise<Record<string, string | undefined>>
+              )
+            )
+            assert.deepStrictEqual(
+              (headers.cookie ?? "").split("; ").filter(Boolean).sort(),
+              expectedCookies
+            )
           }))
         }), timeout)
 
@@ -3932,6 +3992,34 @@ export const declarations = (
               [51.5, -0.1]
             )
           }))
+        }), timeout)
+
+      it.effect("rejects invalid geolocation coordinates before applying any field", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const width = yield* page.evaluateInMainWorld(() =>
+            innerWidth
+          )
+          const targetWidth = width === 640 ? 641 : 640
+          for (
+            const [geolocation, input] of [
+              [{ latitude: 10, longitude: 200 }, "geolocation.longitude"],
+              [{ latitude: 95, longitude: 10 }, "geolocation.latitude"],
+              [{ latitude: 10, longitude: 10, accuracy: -1 }, "geolocation.accuracy"]
+            ] as const
+          ) {
+            const error = yield* Effect.flip(
+              page.emulate({ viewport: { width: targetWidth, height: 480 }, geolocation })
+            )
+            assert(Declaration.isDeclarationError(error) && error.reason._tag === "InvalidInput", String(error))
+            assert.strictEqual(error.reason.input, input)
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                innerWidth
+              ),
+              width
+            )
+          }
         }), timeout)
 
       // ── Permissions ──

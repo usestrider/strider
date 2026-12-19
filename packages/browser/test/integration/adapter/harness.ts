@@ -549,11 +549,13 @@ export const site: Effect.Effect<Site, never, Scope.Scope> = Effect.acquireRelea
       if (answers !== undefined) return void answers.push(answer)
       answer()
     })
-    // closeAllConnections() doesn't reach upgraded sockets, so the release destroys them itself
+    // closeAllConnections() doesn't reach upgraded sockets, so the release destroys them itself.
+    // http.Server drops its built-in socket error listener on "upgrade", so guard the socket here.
     const upgraded = new Set<net.Socket>()
     server.on("upgrade", (request: http.IncomingMessage, socket: net.Socket) => {
       upgraded.add(socket)
       socket.on("close", () => upgraded.delete(socket))
+      socket.on("error", () => socket.destroy())
       upgrade(request, socket)
     })
     server.listen(0, "127.0.0.1", () => {

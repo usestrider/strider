@@ -35,7 +35,9 @@ export const of = (entry: Model.ContextEntry | Model.PageEntry): string | undefi
 
 /** A URL to navigate to, resolved against the base; `undefined` when it doesn't parse. */
 export const url = (input: string, base: string | undefined): URL | undefined =>
-  URL.parse(input) ?? (base === undefined ? null : URL.parse(input, base)) ?? undefined
+  typeof input !== "string"
+    ? undefined
+    : URL.parse(input) ?? (base === undefined ? null : URL.parse(input, base)) ?? undefined
 
 /** A URL pattern resolved against the base, or as given when it starts with `*` or a scheme, or there is none. */
 export const pattern = (input: string, base: string | undefined): string => {

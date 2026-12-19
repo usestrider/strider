@@ -25,6 +25,7 @@ import type { Owner } from "./locatorOwner.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Recorders from "./recorders.ts"
+import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
 
 const Suppressed = Context.Reference<boolean>("@usestrider/browser/LocatorHandlers/Suppressed", {
@@ -97,6 +98,16 @@ const failureHint = (error: unknown): string => {
   return "Inspect error for the original callback failure"
 }
 const asFailure = (failure: Runtime.SendFailure): Execution.Failure => failure
+const unexpectedTrigger = (entry: Entry, answer: string): Execution.Failure => ({
+  _tag: "Reason",
+  reason: Redaction.presetReason((preset) =>
+    new Reason.BackendFailure({
+      kind: "IncompatibleResponse",
+      method: "Page.addLocatorHandler",
+      hint: `Trigger ${entry.locator.diagnosticDescription[preset]} returned ${answer}`
+    })
+  )
+})
 const probe = Effect.fnUntraced(function*(entry: Entry, record: Operation.Record, final: boolean) {
   yield* Access.check(entry.pageGrant)
   yield* Access.check(entry.locator.owner.grant)
@@ -114,14 +125,7 @@ const probe = Effect.fnUntraced(function*(entry: Entry, record: Operation.Record
     ).pipe(Effect.mapError(asFailure))
     if ("_tag" in answer) return "navigating" as const
     if (answer.response._tag === "Visible") return answer.response.visible
-    return yield* Effect.fail<Execution.Failure>({
-      _tag: "Reason",
-      reason: new Reason.BackendFailure({
-        kind: "IncompatibleResponse",
-        method: "Page.addLocatorHandler",
-        hint: `Trigger ${entry.locator.displayName} returned ${answer.response._tag}`
-      })
-    })
+    return yield* Effect.fail(unexpectedTrigger(entry, answer.response._tag))
   }
   const response = yield* Runtime.send(
     entry.locator.owner.runtime,
@@ -134,14 +138,7 @@ const probe = Effect.fnUntraced(function*(entry: Entry, record: Operation.Record
     record.budget.at
   ).pipe(Effect.mapError(asFailure))
   if (response._tag === "Visible") return response.visible
-  return yield* Effect.fail<Execution.Failure>({
-    _tag: "Reason",
-    reason: new Reason.BackendFailure({
-      kind: "IncompatibleResponse",
-      method: "Page.addLocatorHandler",
-      hint: `Trigger ${entry.locator.displayName} returned ${response._tag}`
-    })
-  })
+  return yield* Effect.fail(unexpectedTrigger(entry, response._tag))
 })
 /** How `check` reports the operation's deadline passing in a wait of its own: an action's `Timeout`, as it is. */
 type Expiry = (timeout: Deadline.Timeout) => Execution.Failure
@@ -157,16 +154,18 @@ const asDeadline: Expiry = (timeout) => ({ _tag: "Deadline", error: timeout })
  * the deadline runs out of it at the same instant: its `Timeout` then is the deadline's, whichever timer fired first;
  * a callback's shorter deadline of its own is its own.
  */
-const bounded = <A>(
+const bounded = <A, R>(
   record: Operation.Record,
-  self: Effect.Effect<A, Execution.Failure>,
-  hint: () => Option.Option<string>,
+  self: Effect.Effect<A, Execution.Failure, R>,
+  hint: () => Operation.TimeoutHint,
   expiry: Expiry
-): Effect.Effect<A, Execution.Failure> =>
+): Effect.Effect<A, Execution.Failure, R> =>
   record.bound(Effect.mapError(self, (failure) => ({ failure })), hint).pipe(
     Effect.mapError((error) =>
       Deadline.isTimeout(error)
-        ? expiry(error)
+        ? record.pendingNavigation !== undefined
+          ? { _tag: "Deadline", hint: record.pendingNavigation, pendingNavigation: true }
+          : expiry(error)
         : error.failure._tag === "Timeout" && record.left() <= 0
         ? expiry(error.failure)
         : error.failure
@@ -211,52 +210,79 @@ const check = (
         state.busy = true
         const done = yield* Deferred.make<void>()
         entry.done = done
-        const invoke = Effect.gen(function*() {
+        const trigger = entry.locator.diagnosticDescription
+        const preset = Redaction.presetNow()
+        const hintFor = (format: (description: string) => string): Operation.TimeoutHint => ({
+          preset,
+          values: { local: format(trigger.local), strict: format(trigger.strict) }
+        })
+        const callbackHint = hintFor((description) => `Waiting for the locator handler callback for ${description}`)
+        const hiddenHint = hintFor((description) =>
+          `Waiting for the locator handler trigger ${description} to disappear`
+        )
+        const runCallback = Effect.gen(function*() {
           entry.invokingFiber = Fiber.getCurrent()
           if (entry.stopped) return yield* Effect.interrupt
           yield* Access.check(entry.pageGrant)
           yield* Access.check(entry.locator.owner.grant)
           yield* callback().pipe(Effect.catch((error) => {
             if (Deadline.isTimeout(error) || Target.isTargetGone(error)) return Effect.fail(error)
+            const hint = failureHint(error)
             return Effect.fail<Execution.Failure>({
               _tag: "Reason",
-              reason: new Reason.LocatorHandlerFailed({
-                error,
-                trigger: entry.locator.displayName,
-                hint: failureHint(error)
-              })
+              reason: Redaction.presetReason((preset) =>
+                new Reason.LocatorHandlerFailed({
+                  error,
+                  trigger: trigger[preset],
+                  hint: Redaction.locatorDescription(Redaction.errorMessage(error, hint, preset), preset)
+                })
+              )
             })
           }))
+        })
+        const hiddenExpiry = (): Execution.Failure =>
+          record.pendingNavigation !== undefined
+            ? { _tag: "Deadline", hint: record.pendingNavigation, pendingNavigation: true }
+            : expiry(record.timeout(hiddenHint))
+        const hidden = Effect.gen(function*() {
+          while (true) {
+            yield* Access.check(entry.pageGrant)
+            yield* Access.check(entry.locator.owner.grant)
+            if (record.left() <= 0) return yield* Effect.fail(hiddenExpiry())
+            const response = yield* Runtime.send(
+              entry.locator.owner.runtime,
+              entry.locator.owner.page,
+              {
+                op: "expect",
+                steps: entry.locator.steps,
+                expectation: { _tag: "Hidden" },
+                cap: Runtime.roundCap(record.left())
+              },
+              record.id,
+              record.budget.at
+            ).pipe(Effect.mapError((failure) =>
+              failure._tag === "Deadline" && failure.pendingNavigation !== true &&
+                record.pendingNavigation === undefined
+                ? hiddenExpiry()
+                : failure
+            ))
+            if (record.left() <= 0) return yield* Effect.fail(hiddenExpiry())
+            if (response._tag === "Expected" && response.passed) return
+          }
+        })
+        yield* Effect.gen(function*() {
+          yield* bounded(record, runCallback, () => callbackHint, expiry).pipe(
+            Effect.onExit((exit) =>
+              Effect.sync(() => {
+                if (Exit.hasInterrupts(exit) && !entry.stopped && record.left() <= 0) record.handlerHint = callbackHint
+              })
+            )
+          )
           if (entry.stopped) return yield* Effect.interrupt
-          if (!entry.noWaitAfter) {
-            const trigger = entry.locator.displayName
-            const hidden = Effect.gen(function*() {
-              while (true) {
-                yield* Access.check(entry.pageGrant)
-                yield* Access.check(entry.locator.owner.grant)
-                const response = yield* Runtime.send(
-                  entry.locator.owner.runtime,
-                  entry.locator.owner.page,
-                  {
-                    op: "expect",
-                    steps: entry.locator.steps,
-                    expectation: { _tag: "Hidden" },
-                    cap: Runtime.roundCap(record.left())
-                  },
-                  record.id,
-                  record.budget.at
-                )
-                if (response._tag === "Expected" && response.passed) return
-                if (record.left() <= 0) {
-                  return yield* Effect.fail(
-                    expiry(record.timeout(Option.some("Waiting for the locator handler trigger to disappear")))
-                  )
-                }
-              }
-            })
-            // The deadline ends this wait as its own failure, or as an interruption at it when the operation's
-            // deadline timer fires first; a registration closed, which interrupts it too, is no deadline's doing
-            yield* hidden.pipe(Effect.onExit((exit) =>
+          if (entry.noWaitAfter) return
+          // The cooperative deadline can interrupt this wait before its own timer fires.
+          yield* bounded(record, hidden, () => hiddenHint, expiry).pipe(
+            Effect.onExit((exit) =>
               Effect.sync(() => {
                 const byDeadline = Exit.isFailure(exit) && (
                   Exit.hasInterrupts(exit)
@@ -266,23 +292,19 @@ const check = (
                       (error) => error._tag === "Timeout" || error._tag === "Deadline"
                     )
                 )
-                if (byDeadline) record.handlerWait = trigger
+                if (byDeadline) {
+                  record.handlerWait = trigger
+                  record.handlerHint = hiddenHint
+                }
               })
-            ))
-          }
+            )
+          )
         }).pipe(
           Effect.provideService(Suppressed, true),
           Effect.raceFirst(Deferred.await(entry.closed).pipe(Effect.andThen(Effect.interrupt))),
           Effect.ensuring(Effect.sync(() => {
             state.busy = false
-          }))
-        )
-        yield* bounded(
-          record,
-          invoke,
-          () => Option.some("Waiting for the locator handler callback and disappearance"),
-          expiry
-        ).pipe(
+          })),
           Effect.ensuring(Effect.andThen(
             Deferred.succeed(done, undefined),
             Effect.sync(() => {
@@ -298,16 +320,20 @@ const check = (
       return "continue" as const
     })
     // Never queue behind a callback while holding the input permit: that callback may need input itself.
-    if (final) {
-      const available = yield* state.serial.withPermitsIfAvailable(1)(work)
-      return Option.isSome(available) ? available.value : "restart" as const
-    }
-    return yield* bounded(
-      record,
-      state.serial.withPermit(work),
-      () => Option.some("Waiting for another locator handler"),
-      expiry
-    )
+    const available = yield* state.serial.withPermitsIfAvailable(1)(work)
+    if (Option.isSome(available)) return available.value
+    if (final) return "restart" as const
+    const permitHint = Option.some("Waiting for another locator handler")
+    return yield* Effect.scoped(Effect.gen(function*() {
+      yield* bounded(record, state.serial.takeScoped(1), () => permitHint, expiry).pipe(
+        Effect.onInterrupt(() =>
+          Effect.sync(() => {
+            if (record.left() <= 0) record.handlerHint = permitHint
+          })
+        )
+      )
+      return yield* work
+    }))
   })
 
 const activate = (page: Model.PageEntry, state: State) => {

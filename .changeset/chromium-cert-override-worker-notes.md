@@ -1,0 +1,5 @@
+---
+"@usestrider/browser": patch
+---
+
+Clarify Chromium's per-page certificate-error override behavior for workers in `UserContext.Options` (`acceptInsecureCerts` and `clientCertificates`) documentation and `Browser.capabilities` notes. Dedicated workers inherit their owning page's override and work, while CDP has no per-worker or per-context certificate override and browser-wide `Security.setIgnoreCertificateErrors` would leak across sibling contexts. Under `acceptInsecureCerts`, service-worker registration on untrusted HTTPS origins, service-worker fetches to untrusted HTTPS origins, and a shared worker's fetches to untrusted HTTPS origins its creating page hasn't already loaded fail. Under `clientCertificates`, where the context's loopback proxy presents its self-signed certificate for every proxied HTTPS origin, service-worker registration on proxied HTTPS origins, all service-worker HTTPS fetches, and a shared worker's fetches to HTTPS origins its creating page hasn't already loaded fail.

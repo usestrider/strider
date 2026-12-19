@@ -525,6 +525,7 @@ describe("WebKit provisional target load transfer", () => {
       targetId: string,
       opts: {
         readonly requestId: string
+        readonly frameId?: string
         readonly loaderId: string
         readonly url: string
         readonly type?: string
@@ -540,7 +541,7 @@ describe("WebKit provisional target load transfer", () => {
         method: "Network.requestWillBeSent",
         params: {
           requestId: opts.requestId,
-          frameId: "0.1",
+          frameId: opts.frameId ?? "0.1",
           loaderId: opts.loaderId,
           documentURL: opts.url,
           request: {
@@ -707,6 +708,49 @@ describe("WebKit provisional target load transfer", () => {
       const sentBody = yield* f.adapter.requestBody(sent.request.hop)
       assert(Option.isSome(sentBody))
       assert.strictEqual(new TextDecoder().decode(sentBody.value), "posted=1")
+    }))
+
+  it.effect("transfers a document whose cancellation is held behind child frame discovery", () =>
+    Effect.gen(function*() {
+      const f = yield* makeCoopFixture()
+      const url = "http://localhost/coop"
+      yield* f.requestWillBeSent("t1", { requestId: "original", loaderId: "0.3", url })
+      const started = yield* f.until("NavigationStarted")
+      const sent = yield* f.until("RequestSent")
+
+      const treeStarted = Deferred.makeUnsafe<void>()
+      f.treeStarted.set("t1", treeStarted)
+      f.heldTrees.set("t1", Deferred.makeUnsafe())
+      yield* f.requestWillBeSent("t1", {
+        requestId: "child",
+        frameId: "0.2",
+        loaderId: "0.4",
+        url: "http://localhost/child"
+      })
+      yield* Deferred.await(treeStarted)
+      yield* f.createProvisional("t2")
+      yield* f.loadingFailed("t1", { requestId: "original", canceled: true })
+      yield* f.requestWillBeSent("t2", { requestId: "replayed", loaderId: "0.3", url })
+      yield* f.responseReceived("t2", { requestId: "replayed", loaderId: "0.3", url })
+      yield* f.commitProvisional("t1", "t2")
+      yield* f.frameNavigated("t2", "0.3", url)
+      yield* f.loadingFinished("t2", "replayed")
+      yield* f.until("RequestFinished")
+      yield* f.drain
+
+      assert.deepStrictEqual(
+        f.seen.flatMap((fact) => fact._tag === "RequestSent" && fact.request.url === url ? [fact.request.hop] : []),
+        [sent.request.hop]
+      )
+      assert.deepStrictEqual(
+        f.seen.flatMap((fact) => fact._tag === "ResponseReceived" ? [fact.response.hop] : []),
+        [sent.request.hop]
+      )
+      assert.isFalse(f.seen.some((fact) => fact._tag === "RequestFailed" && fact.hop === sent.request.hop))
+      assert.deepStrictEqual(
+        f.seen.flatMap((fact) => fact._tag === "NavigationEnded" ? [[fact.navigation, fact.outcome._tag]] : []),
+        [[started.navigation, "Committed"]]
+      )
     }))
 
   it.effect("preserves the redirect chain when a 302 redirects into a COOP process swap", () =>

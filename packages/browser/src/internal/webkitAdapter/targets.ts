@@ -36,6 +36,7 @@ import * as WebKitWire from "../webkitWire.ts"
 import { focusEmulated, pageHandleOf } from "./automation.ts"
 import { mainRealmOf } from "./console.ts"
 import { configureTarget } from "./declare.ts"
+import { cancelFrameDiscovery, flushFrameDiscovery } from "./frameDiscovery.ts"
 import { failProvisionalRequest, settleTransferred } from "./network.ts"
 import {
   closingReason,
@@ -144,7 +145,8 @@ const targetCreated = (state: State, page: PageEntry, params: Target.TargetCreat
     mainFrameId: undefined,
     intercepts: [],
     lastConsole: undefined,
-    ended: false
+    ended: false,
+    discoveryGeneration: 0
   }
   target.event = eventContext(state, session, page, target, undefined)
   state.targets.set(session, target)
@@ -177,6 +179,7 @@ export const endedEvent = (
     return
   }
   if (target !== undefined) {
+    flushFrameDiscovery(state, target)
     target.ended = true
     const page = target.page
     const evidence = `webkit: the target's session ended (${reason.why})`
@@ -260,6 +263,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Target.didCommitProvisionalTarget, (params, { state, page }) => {
       const target = page?.provisional
       if (page === undefined || target === undefined || target.targetId !== params.newTargetId) return
+      if (page.target !== undefined) flushFrameDiscovery(state, page.target)
       page.provisional = undefined
       target.provisional = false
       page.target = target
@@ -507,6 +511,7 @@ const pageProxyGate = Effect.fnUntraced(function*(page: PageEntry) {
 
 /** A target whose events were lost: its model is rebuilt from a fresh resource tree, as at initialization. */
 export const lostEvent = ({ state, session, target }: Event) => {
+  if (target !== undefined) cancelFrameDiscovery(target)
   state.control.sync(
     session,
     target !== undefined

@@ -6,6 +6,11 @@
  * before it loads, so a handler or route registered on it at once is in place for its first document. `next`,
  * `history`, and the context's `pages` give the same `Page` for it.
  *
+ * A popup's initial `about:blank` document can already be `interactive` or `complete` before the requested URL
+ * commits. To wait for the destination document to be ready, match both its URL and readiness in
+ * `popup.status.waitFor`. To wait for the URL alone, use `popup.url.waitFor`. To capture the navigation at commit,
+ * subscribe with `PageNavigation.next` on the context before the action that opens the popup.
+ *
  * On a backend without the `popups.opener` capability, such as WebKit, `next`, `stream`, and `history` fail with
  * `Unsupported`, because the browser doesn't say which page opened another; wait for the new page in the context's
  * `pages` instead.

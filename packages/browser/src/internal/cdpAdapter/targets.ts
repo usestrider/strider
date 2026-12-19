@@ -326,7 +326,10 @@ const dropTargetState = (
   // Drop input capture, drag, and hover state before returning frame ownership to the parent so `each.owner === target` matches
   if (target.page !== undefined) {
     const pageId = target.page.id
-    if (state.pressedOn.get(pageId)?.target === target) state.pressedOn.delete(pageId)
+    if (state.pressedOn.get(pageId)?.target === target) {
+      state.pressedOn.delete(pageId)
+      state.pressedAt.delete(pageId)
+    }
     if (state.touchCapture.get(pageId)?.target === target) state.touchCapture.delete(pageId)
     if (state.pointerOn.get(pageId) === target) state.pointerOn.delete(pageId)
     const pressed = state.pressedIn.get(pageId)

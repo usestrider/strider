@@ -82,6 +82,7 @@ export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.Cl
         if (timing.owner === frame.id) frame.page.context.requestSizes.delete(hop)
       }
     }
+    state.errorPageFor.delete(frame)
     if (state.frames.get(frame.frameId) === frame) state.frames.delete(frame.frameId)
     state.navigables.delete(frame.id)
     if (frame.document !== undefined) dropDocument(state, frame.document, reason)
@@ -177,6 +178,7 @@ export const commit = (
   for (const child of Array.from(frame.children)) {
     removeFrame(state, child, new L1Target.FrameDetached({}), "webkit: the parent's document was replaced")
   }
+  if (createdBy._tag !== "ErrorPage") state.errorPageFor.delete(frame)
   const old = frame.document
   if (old !== undefined && frame.parent === undefined) endWorkers(state, frame.page, new L1Target.RealmDestroyed({}))
   const document: DocumentEntry = {
