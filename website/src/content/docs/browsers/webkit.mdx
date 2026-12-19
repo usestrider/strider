@@ -260,6 +260,12 @@ the context sets `cancelChallenges: true`.
 fails with `UnknownError`. WebKit refuses them in a private session, and automation always uses one
 ([WebKit bug 156347](https://bugs.webkit.org/show_bug.cgi?id=156347)). Strings and typed arrays store as usual.
 
+**`CacheStorage` clears on reload, and no OPFS.** MiniBrowser's automation session is always ephemeral, so
+`CacheStorage` entries do not survive a reload, and subsequent writes to the same cache name read back empty. The
+origin-private file system (`storageState.opfs`) is unavailable both because WebKitGTK disables `StorageAPI` and
+`FileSystem` by default (so `navigator.storage` is absent) and because ephemeral sessions reject
+`navigator.storage.getDirectory()`.
+
 For WebM files, [enable PNG-polled video explicitly](/docs/browsers/webkit-video). It uses a supplied writer and
 a caller-owned directory, independently of downloads.
 

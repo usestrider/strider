@@ -2532,6 +2532,7 @@ describe("WebKit launcher", () => {
       behavior: (spawn: number) => {
         readonly held: boolean
         readonly silentSession?: boolean | undefined
+        readonly completeHandshake?: boolean | undefined
         readonly closeHandshake?:
           | "before session reply"
           | "before automation target"
@@ -2683,19 +2684,23 @@ describe("WebKit launcher", () => {
           connected.push(port)
           yield* Effect.addFinalizer(() => Effect.sync(() => closed.push(port)))
           yield* connect
-          const handshake = behavior(ports.indexOf(port)).closeHandshake
+          const spawnBehavior = behavior(ports.lastIndexOf(port))
+          const handshake = spawnBehavior.completeHandshake === true ? "complete" : spawnBehavior.closeHandshake
           if (handshake !== undefined) {
             const sent = yield* Deferred.make<void>()
             const commands = [
               yield* Deferred.make<number>(),
               yield* Deferred.make<number>(),
+              yield* Deferred.make<number>(),
               yield* Deferred.make<number>()
             ]
-            // The session's contexts before the first window is claimed, then the two windows the launch takes
+            // The session's contexts before the first window is claimed, then the two windows the launch takes,
+            // and hiding the anchor window once it is announced.
             const methods = [
               "Automation.getBrowsingContexts",
               "Automation.createBrowsingContext",
-              "Automation.createBrowsingContext"
+              "Automation.createBrowsingContext",
+              "Automation.hideWindowOfBrowsingContext"
             ]
             const results = [
               {
@@ -2708,7 +2713,8 @@ describe("WebKit launcher", () => {
                 }]
               },
               { handle: "window-2", presentation: "Window" },
-              { handle: "window-3", presentation: "Window" }
+              { handle: "window-3", presentation: "Window" },
+              {}
             ]
             let command = 0
             let read = 0
@@ -2727,7 +2733,7 @@ describe("WebKit launcher", () => {
               if (handshake !== "before session reply" && step === 0) {
                 return Effect.succeed(frame("DidStartAutomationSession", "(ss)", ["MiniBrowser", "2.54.1"]))
               }
-              if (handshake === "before anchor announcement") {
+              if (handshake === "before anchor announcement" || handshake === "complete") {
                 if (step === 1) {
                   return Effect.succeed(frame("SetTargetList", "(ta(tsssb))", [
                     1n,
@@ -2745,6 +2751,30 @@ describe("WebKit launcher", () => {
                     )
                   )
                 }
+              }
+              if (handshake === "complete") {
+                if (step === 5) {
+                  return Effect.succeed(frame("SetTargetList", "(ta(tsssb))", [
+                    1n,
+                    [
+                      [1n, "Automation", "", "", false],
+                      [2n, "WebPage", "", "", false],
+                      [3n, "WebPage", "", "", false]
+                    ]
+                  ]))
+                }
+                if (step === 6) {
+                  return Deferred.await(commands[3]!).pipe(
+                    Effect.map((id) =>
+                      frame("SendMessageToFrontend", "(tts)", [
+                        1n,
+                        1n,
+                        JSON.stringify({ id, result: results[3] })
+                      ])
+                    )
+                  )
+                }
+                return Effect.never
               }
               return Effect.fail(
                 new Socket.SocketError({
@@ -2779,7 +2809,7 @@ describe("WebKit launcher", () => {
           const write = () =>
             Effect.andThen(
               Effect.sync(() => written.push(port)),
-              behavior(ports.indexOf(port)).silentSession === true ? Effect.void : Effect.fail(
+              spawnBehavior.silentSession === true ? Effect.void : Effect.fail(
                 new Socket.SocketError({
                   reason: new Socket.SocketWriteError({ cause: "stop after the first write" })
                 })
@@ -2789,14 +2819,24 @@ describe("WebKit launcher", () => {
           return { pull: Effect.never, upgrade: () => Effect.void, write, writeAll: write, close: Effect.void }
         })
       }
-      const exit = yield* around(WebKitAutomation.start({ executablePath, timeout }).pipe(onPlatform("linux"))).pipe(
+      let stoppedOnSuccess: ReadonlyArray<number> | undefined
+      const exit = yield* around(
+        WebKitAutomation.start({ executablePath, timeout }).pipe(
+          onPlatform("linux"),
+          Effect.tap(() =>
+            Effect.sync(() => {
+              stoppedOnSuccess = [...stopped]
+            })
+          )
+        )
+      ).pipe(
         Effect.scoped,
         Effect.provideService(FileSystem.FileSystem, procfs),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(SocketConnector.SocketConnector, connector),
         Effect.exit
       )
-      return { exit, ports, stopped, connected, closed, written }
+      return { exit, ports, stopped, stoppedOnSuccess, connected, closed, written }
     })
 
     for (const stage of ["before session reply", "before automation target", "before anchor announcement"] as const) {
@@ -2830,6 +2870,25 @@ describe("WebKit launcher", () => {
         assert.deepStrictEqual(result.connected, [result.ports[1]])
         assert.deepStrictEqual(result.written, [result.ports[1]])
         assert.include(result.stopped, 0)
+      }).pipe(Random.withSeed("port-in-use")))
+
+    it.effect("succeeds on the fifth owned attempt after four foreign-listener collisions", () =>
+      Effect.gen(function*() {
+        const result = yield* scriptedLaunch((spawn) =>
+          spawn < 4
+            ? { held: false, foreign: true, collides: true }
+            : { held: true, completeHandshake: true }
+        )
+        assert.isTrue(Exit.isSuccess(result.exit))
+        assert.strictEqual(result.ports.length, 5)
+        assert.strictEqual(new Set(result.ports).size, 5)
+        const fifth = result.ports[4]!
+        assert.deepStrictEqual(result.connected, [fifth])
+        assert.strictEqual(result.written.length, 7)
+        assert.isTrue(result.written.every((port) => port === fifth))
+        assert.deepStrictEqual(result.stoppedOnSuccess, [0, 1, 2, 3])
+        assert.deepStrictEqual(result.stopped, [0, 1, 2, 3, 4])
+        assert.deepStrictEqual(result.closed, [fifth])
       }).pipe(Random.withSeed("port-in-use")))
 
     it.effect("reports only the last port attempt after a collision", () =>

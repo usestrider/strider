@@ -2942,3 +2942,40 @@ type, as Firefox doesn't support `week` and `month`, treats the input as `text`,
 HTML-AAM's "no role" for these, which leaves controls a user sees with nothing `getByRole` finds; and each
 browser's own accessibility roles, which differ between Chromium, Firefox, and WebKit and would make the same
 query match differently on each.
+
+## Guarded pointer actions arm lightweight stray guards in other live documents
+
+When `receivesPointer` is enabled on a page with more than one live document, a guarded pointer action arms its
+target guard in the element's document and also concurrently arms a lightweight reject-only capture guard in every
+other live, non-navigating document on the page right before dispatching input, using the utility world where
+supported (and the main world on stock WebKit) without installing the full query engine into unrelated frames. Both
+the source frame and a `dragTo`'s destination frame are treated as required frames while arming, so a cross-document
+navigation starting in either aborts arming and retries before any input is sent. A stray guard trips only on trusted
+gesture-start events (`pointerdown`, `mousedown`, `touchstart`), so cross-frame `dragTo` releases
+(`pointerup`/`mouseup`) in a destination document are not blocked; once tripped, it cancels that event and the
+remaining guarded events and reports a safe element description (`localName`, `#id`, and up to two classes, suffixed
+`(in another document)`). The target guard's `Guarded` reply also reports whether it observed a first trusted event
+(`decided`), and on Chromium a resolved `GuardDecided` binding verdict takes precedence over an inconclusive target
+removal reply, so a gesture whose first event the target already accepted (such as the first click of `dblclick` or a
+`tap` whose handler removes its iframe) is never retried even if a later event lands in another document. On
+single-document pages no stray guard calls are made; navigating sibling frames are skipped, and per-document failures
+on unrelated frames (gone, sandboxed without scripts, crashed) are tolerated. Each stray guard is keyed by a
+per-connection, per-page scope (`${runtime.guardScope}:${page.id}`) and a strictly monotonic sequence number
+allocated under `page.input`; disarming advances that scope's watermark (`maxDisarmed`, O(1) memory with no eviction)
+and removes any active guard at or below it, so any out-of-order or delayed arm is a no-op without colliding across
+independent connections. Non-navigating stray disarms settle before releasing `page.input`, and any stray removal
+still in flight on exit, failure, or interruption holds `page.input` closed via `page.inputGuard` (`failOnError:
+false`) until it settles or its document ends (except while only a child-frame navigation holds that child's removal,
+re-acquiring the hold if the child document survives), while letting the interrupted caller return promptly.
+
+Chromium's `Input.dispatchMouseEvent` (for same-process frames) and stock WebKit's Automation input hit-test page
+coordinates at dispatch time, and all three browsers (including Firefox) hit-test a child iframe that shifts over a
+main-document target; guarding only the target document let a page that moved or covered an iframe after `translate`
+deliver the click to an unrelated document's handlers while the target guard saw nothing. Rejected: installing the
+full query engine into every frame on the page, which adds unnecessary script injection and state to frames the
+locator never touches; blocking `pointerup`/`mouseup` in stray documents, which would break cross-frame `dragTo`
+releases; retrying on any stray block without checking `target.decided` or letting an inconclusive removal override
+Chromium's resolved `GuardDecided` verdict, which could replay an already-accepted `dblclick` or `tap`; using a
+fixed-size eviction set for out-of-order disarms, which could let a delayed arm leak listeners after eviction;
+releasing `page.input` while live stray removals are still in flight after interruption, which could suppress a
+subsequent mouse click; and letting a broken or navigating sibling frame fail a healthy frame's click.

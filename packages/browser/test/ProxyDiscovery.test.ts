@@ -35,6 +35,7 @@ const serve = (answer: (request: http.IncomingMessage, response: http.ServerResp
           answer(request, response)
         })
         server.on("connect", (request: http.IncomingMessage, socket: net.Socket) => {
+          socket.on("error", () => socket.destroy())
           seen.push({ method: "CONNECT", url: request.url!, host: request.headers.host })
           socket.end("HTTP/1.1 403 Forbidden\r\n\r\n")
         })
@@ -150,6 +151,7 @@ describe("HTTPS proxy tunnels", () => {
     const track = (socket: net.Socket) => {
       sockets.add(socket)
       socket.on("close", () => sockets.delete(socket))
+      socket.on("error", () => socket.destroy())
     }
     const target = https.createServer(
       { key: fixture("server-key.pem"), cert: fixture("server.pem") },
@@ -247,12 +249,17 @@ describe("HTTPS proxy tunnels, untrusted", () => {
     const fixture = (name: string) =>
       fs.readFileSync(new URL(`./fixtures/client-certificates/${name}`, import.meta.url))
     const sockets = new Set<net.Socket>()
+    const track = (socket: net.Socket) => {
+      sockets.add(socket)
+      socket.on("close", () => sockets.delete(socket))
+      socket.on("error", () => socket.destroy())
+    }
     const target = https.createServer(
       { key: fixture("server-key.pem"), cert: fixture("server.pem") },
       version("ws://localhost/devtools/browser/untrusted")
     )
     const proxy = http.createServer()
-    target.on("connection", (socket) => sockets.add(socket))
+    target.on("connection", track)
     const listen = (server: http.Server | https.Server) =>
       new Promise<number>((done) =>
         server.listen(0, "127.0.0.1", () => done((server.address() as net.AddressInfo).port))
@@ -261,13 +268,13 @@ describe("HTTPS proxy tunnels, untrusted", () => {
       const targetPort = await listen(target)
       const proxyPort = await listen(proxy)
       proxy.on("connect", (_request, socket: net.Socket, head) => {
-        sockets.add(socket)
+        track(socket)
         const upstream = net.connect(targetPort, "127.0.0.1", () => {
           socket.write("HTTP/1.1 200 Connection Established\r\n\r\n")
           upstream.write(head)
           socket.pipe(upstream).pipe(socket)
         })
-        sockets.add(upstream)
+        track(upstream)
       })
       const exit = await Effect.runPromise(Effect.exit(resolve(`https://localhost:${targetPort}`, {
         HTTPS_PROXY: `http://127.0.0.1:${proxyPort}`

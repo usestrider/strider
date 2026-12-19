@@ -937,7 +937,7 @@ export interface ScreenshotOptions {
   readonly scale: "css" | "device"
   /** A multiplier of a clip's image pixels, over `scale`: 1 unless a clip is given (`screenshot.clipScale`). */
   readonly clipScale: number
-  /** The default white background made transparent (`screenshot.omitBackground`). */
+  /** The default white background made transparent for PNG and WebP; ignored for JPEG (`screenshot.omitBackground`). */
   readonly omitBackground: boolean
 }
 
@@ -1295,6 +1295,13 @@ export interface AdapterConnection {
   /**
    * Closes a page, returning once the browser has answered; with `runBeforeUnload`, a backend whose reply waits on
    * the beforeunload prompt returns once the command is sent. Its end is the page's fact, which L1 waits for.
+   * Concurrent forced closes (`runBeforeUnload: false`) serialize per page so once one succeeds, later calls return
+   * without resending and preserve its `reason`, while a refused or interrupted forced close rolls back its close
+   * state (including any spare tab or skipped page declarations on BiDi) so a queued forced close can proceed.
+   * `runBeforeUnload` closes run outside that lock so a forced close still preempts an open prompt, keeping ordered
+   * active prompt reasons and returning immediately once a forced close has been confirmed. A wire target-gone failure
+   * (`NoSuchTarget`, `NoSuchFrame`, or `SessionEnded`) maps to `Gone` (preserving any recorded page end or
+   * connection/model/crash session-end reason) and rolls back unconfirmed close state.
    */
   readonly closePage: (page: Target.NavigableId, options: ClosePage) => Effect.Effect<void, AdapterError>
   /** Reads the viewport declaration in force, without measuring the browser window. */

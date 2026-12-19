@@ -908,6 +908,28 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
         timeout
       )
 
+      it.effect(
+        "succeeds when the same page is closed twice at once and again after, keeping the first close's reason",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const first = yield* page.close({ reason: "First close" }).pipe(
+              Effect.forkChild({ startImmediately: true })
+            )
+            const second = yield* page.close().pipe(
+              Effect.forkChild({ startImmediately: true })
+            )
+            yield* Fiber.join(first)
+            yield* Fiber.join(second)
+            yield* page.close()
+            const closed = yield* page.closed
+            assert(closed._tag === "PageClosed", String(closed))
+            assert.strictEqual(closed.by, "command")
+            assert.strictEqual(closed.reason, "First close")
+          })),
+        timeout
+      )
+
       it.effect("reads the browser's own accessibility tree where there is one", () =>
         Effect.gen(function*() {
           const { info } = yield* Browser.Browser
