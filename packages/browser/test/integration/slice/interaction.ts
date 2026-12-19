@@ -2811,7 +2811,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       it.effect("fills, clears and types into every kind of field", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() =>
-            `<input id="name" value="old"><textarea id="notes"></textarea><div id="rich" contenteditable="true">old</div><input id="day" type="date"><input id="keys"><div id="plain">plain</div>`
+            `<input id="name" value="old"><textarea id="notes"></textarea><div id="rich" contenteditable="true">old</div><input id="day" type="date"><input id="boxless-day" type="date" hidden><input id="keys"><div id="plain">plain</div>`
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
@@ -2829,6 +2829,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             assert.strictEqual(yield* page.locator("#day").readValue, "2026-10-23")
             yield* page.locator("#day").clear()
             assert.strictEqual(yield* page.locator("#day").readValue, "")
+            const boxless = page.locator("#boxless-day")
+            yield* boxless.fill("2026-10-23", { checks: { visible: false } })
+            assert.strictEqual(yield* boxless.readValue, "2026-10-23")
             const refused = yield* page.locator("#day").fill("soon").pipe(Effect.flip)
             assert(Locator.isLocatorError(refused) && refused.reason._tag === "InvalidInput", String(refused))
             const plain = yield* page.locator("#plain").fill("x").pipe(Effect.flip)
