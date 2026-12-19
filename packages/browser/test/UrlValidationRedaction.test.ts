@@ -908,6 +908,8 @@ describe("Additional wired APIs, traces, and edge cases", () => {
         const page = yield* Browser.newPage()
         const options = { baseURL: "first relative URL", origin: "first relative origin" }
         const suppliedUrl = new URL("https://example.test/first")
+        let descriptions = 0
+        const changingUrl = { toString: () => `relative URL ${++descriptions}` }
         const cookieSchemeScope = { url: `ftp://reader:${password}@example.test/first?token=${token}#frag` }
         const cookieMalformedScope = { url: `http://reader:${password}@example.test:badport/first?token=${token}` }
         const cookieRuntimeScope = { url: suppliedUrl as unknown as string }
@@ -917,6 +919,7 @@ describe("Additional wired APIs, traces, and edge cases", () => {
             ["createPage", Browser.newPage(options)],
             ["grant", page.context.grant(["clipboard-read"], options)],
             ["listFor", page.context.cookies.listFor(suppliedUrl as unknown as string)],
+            ["listForChangingUrl", page.context.cookies.listFor(changingUrl as unknown as string)],
             ["setCookieScheme", page.context.cookies.set({ name: "session", value: "1", scope: cookieSchemeScope })],
             [
               "setCookieMalformed",
