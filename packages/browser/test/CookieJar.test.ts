@@ -59,6 +59,7 @@ describe("CookieJar.set", () => {
       { url: "about:blank", expectedHint: `"about:blank" isn't one` },
       { url: "about:srcdoc", expectedHint: `"about:srcdoc" isn't one` },
       { url: "data:,Hello%2C%20World!", expectedHint: `"data:REDACTED" isn't one`, omitted: "Hello" },
+      { url: "data:///,", expectedHint: `"data:REDACTED" isn't one` },
       { url: "file:///tmp/page.html", expectedHint: `"file:///tmp/page.html" isn't one` },
       { url: "file://localhost/tmp/page.html", expectedHint: `"file:///tmp/page.html" isn't one` },
       { url: "ftp://example.test/", expectedHint: `"ftp://example.test/" isn't one` },
