@@ -14574,8 +14574,7 @@ describe("BiDi sandbox realms across cross-process and aborted navigations", () 
         result: "value",
         userActivation: false
       })
-      assert(first._tag === "Value")
-      assert.strictEqual(first.value.type, "node")
+      assert(first._tag === "Value" && first.value.type === "node")
       assert.deepStrictEqual(first.value.node, { document: document.id, binding: "shared-node-1" })
 
       const second = yield* Evaluation.evaluate(state, realm.id, {
@@ -14585,12 +14584,13 @@ describe("BiDi sandbox realms across cross-process and aborted navigations", () 
         result: "value",
         userActivation: false
       })
-      assert(second._tag === "Value")
-      assert.strictEqual(second.value.type, "array")
-      assert.strictEqual(second.value.value?.length, 3)
-      assert.deepStrictEqual(second.value.value?.[0]?.node, { document: document.id, binding: "shared-node-2" })
-      assert.strictEqual(second.value.value?.[1]?.type, "string")
-      assert.strictEqual(second.value.value?.[2]?.type, "string")
+      assert(second._tag === "Value" && second.value.type === "array" && second.value.value !== undefined)
+      assert.strictEqual(second.value.value.length, 3)
+      const [secondNode, secondId, secondShown] = second.value.value
+      assert(secondNode?.type === "node")
+      assert.deepStrictEqual(secondNode.node, { document: document.id, binding: "shared-node-2" })
+      assert.strictEqual(secondId?.type, "string")
+      assert.strictEqual(secondShown?.type, "string")
 
       yield* state.buffer.flush
       assert.deepStrictEqual(commands.map((c) => c.method), ["script.callFunction", "script.callFunction"])
