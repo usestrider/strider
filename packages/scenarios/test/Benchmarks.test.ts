@@ -1,8 +1,11 @@
 import * as assert from "node:assert/strict"
-import { deflateSync } from "node:zlib"
+import { execFileSync } from "node:child_process"
+import * as http from "node:http"
+import * as path from "node:path"
+import { deflateSync, gunzipSync } from "node:zlib"
 import { describe, expect, it } from "vitest"
 import { chromiumArgs } from "../../browser/src/internal/profiles.ts"
-import { captureCases, cases } from "../src/benchmarks/cases.ts"
+import { captureCases, cases, transferMeasurementNames } from "../src/benchmarks/cases.ts"
 import { compare, measure, options, summarize } from "../src/benchmarks/measure.ts"
 import { responseBody, start } from "../src/site.ts"
 
@@ -168,7 +171,21 @@ describe("benchmark measurements", () => {
 })
 
 describe("response-body fixtures", () => {
-  for (const [name, size] of [["response-body-small", 4096], ["response-body-large", 4 * 1024 * 1024]] as const) {
+  const largeSize = 4 * 1024 * 1024
+
+  it("keeps seed 0 deterministic and distinguishes seeds 0..3", () => {
+    const legacy = Buffer.from(Uint8Array.from({ length: 4096 }, (_, i) => (i * 31 + (i >>> 8)) & 255))
+    expect(responseBody(4096).equals(legacy)).toBe(true)
+    expect(responseBody(4096, 0).equals(legacy)).toBe(true)
+    const seeded = [0, 1, 2, 3].map((seed) => responseBody(4096, seed))
+    for (let i = 0; i < seeded.length; i++) {
+      for (let j = i + 1; j < seeded.length; j++) {
+        expect(seeded[i]!.equals(seeded[j]!)).toBe(false)
+      }
+    }
+  })
+
+  for (const [name, size] of [["response-body-small", 4096], ["response-body-large", largeSize]] as const) {
     it(`serves and verifies every byte of ${name} without caching`, async () => {
       const site = await start()
       try {
@@ -187,28 +204,147 @@ describe("response-body fixtures", () => {
       }
     })
   }
+
+  it("serves seeded, gzip-compressed and 302-redirected 4 MiB transfer fixtures without caching", async () => {
+    const site = await start()
+    try {
+      const concurrentBodies: Array<Uint8Array> = []
+      for (const seed of [0, 1, 2, 3]) {
+        const response = await fetch(`${site.origin}/benchmark/body?size=${largeSize}&seed=${seed}`)
+        expect(response.status).toBe(200)
+        expect(response.headers.get("cache-control")).toBe("no-store")
+        expect(response.headers.get("content-type")).toBe("application/octet-stream")
+        const bytes = new Uint8Array(await response.arrayBuffer())
+        expect(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).equals(responseBody(largeSize, seed)))
+          .toBe(true)
+        concurrentBodies.push(bytes)
+      }
+      cases.find((entry) => entry.name === "response-body-concurrent")!.verify(concurrentBodies)
+
+      const rawGzip = await new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }>(
+        (resolve, reject) => {
+          http.get(`${site.origin}/benchmark/body-gzip?size=${largeSize}`, (res) => {
+            const chunks: Array<Buffer> = []
+            res.on("data", (chunk: Buffer) => chunks.push(chunk))
+            res.on(
+              "end",
+              () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) })
+            )
+            res.on("error", reject)
+          }).on("error", reject)
+        }
+      )
+      expect(rawGzip.status).toBe(200)
+      expect(rawGzip.headers["content-encoding"]).toBe("gzip")
+      expect(rawGzip.headers["cache-control"]).toBe("no-store")
+      expect(rawGzip.body.length).toBeLessThan(largeSize)
+      const decompressed = gunzipSync(rawGzip.body)
+      cases.find((entry) => entry.name === "response-body-gzip")!.verify(decompressed)
+
+      const manualRedirect = await fetch(`${site.origin}/benchmark/body-redirect?size=${largeSize}`, {
+        redirect: "manual"
+      })
+      expect(manualRedirect.status).toBe(302)
+      expect(manualRedirect.headers.get("cache-control")).toBe("no-store")
+      expect(manualRedirect.headers.get("location")).toBe(`/benchmark/body?size=${largeSize}`)
+
+      const followed = await fetch(`${site.origin}/benchmark/body-redirect?size=${largeSize}`)
+      expect(followed.status).toBe(200)
+      expect(followed.url).toBe(`${site.origin}/benchmark/body?size=${largeSize}`)
+      cases.find((entry) => entry.name === "response-body-redirect")!.verify(
+        new Uint8Array(await followed.arrayBuffer())
+      )
+    } finally {
+      await site.close()
+    }
+  })
+
+  it("registers the complete transfer group", () => {
+    expect(transferMeasurementNames).toEqual([
+      "response-body-small",
+      "response-body-large",
+      "response-body-gzip",
+      "response-body-redirect",
+      "response-body-concurrent"
+    ])
+    for (const name of transferMeasurementNames) {
+      expect(cases.some((entry) => entry.name === name)).toBe(true)
+    }
+  })
 })
 
 describe("response-body rejection diagnostics", () => {
-  for (const kind of ["corrupt", "truncated"] as const) {
-    it(`rejects a ${kind} 4 MiB body with bounded scalar diagnostics`, () => {
-      const entry = cases.find((entry) => entry.name === "response-body-large")!
-      const bytes = responseBody(4 * 1024 * 1024)
-      if (kind === "corrupt") bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1
-      const malformed = kind === "corrupt" ? bytes : bytes.subarray(0, -1)
+  for (const name of ["response-body-large", "response-body-gzip", "response-body-redirect"] as const) {
+    for (const kind of ["corrupt", "truncated"] as const) {
+      it(`rejects a ${kind} 4 MiB body in ${name} with bounded scalar diagnostics`, () => {
+        const entry = cases.find((entry) => entry.name === name)!
+        const bytes = responseBody(4 * 1024 * 1024)
+        if (kind === "corrupt") bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1
+        const malformed = kind === "corrupt" ? bytes : bytes.subarray(0, -1)
+        let failure: unknown
+        try {
+          entry.verify(malformed)
+        } catch (error) {
+          failure = error
+        }
+        assert.ok(failure instanceof assert.AssertionError)
+        // Node inspects object-valued assertion operands before shortening its message.
+        assert.equal(typeof failure.actual, "boolean")
+        assert.equal(typeof failure.expected, "boolean")
+        assert.ok(failure.message.length < 256)
+      })
+    }
+  }
+
+  for (const kind of ["corrupt", "truncated", "swapped"] as const) {
+    it(`rejects a ${kind} concurrent batch with bounded scalar diagnostics`, () => {
+      const entry = cases.find((entry) => entry.name === "response-body-concurrent")!
+      const bodies = [0, 1, 2, 3].map((seed) => responseBody(4 * 1024 * 1024, seed))
+      if (kind === "corrupt") bodies[2]![bodies[2]!.length - 1] = bodies[2]![bodies[2]!.length - 1]! ^ 1
+      else if (kind === "truncated") bodies[3] = bodies[3]!.subarray(0, -1)
+      else [bodies[1], bodies[2]] = [bodies[2]!, bodies[1]!]
       let failure: unknown
       try {
-        entry.verify(malformed)
+        entry.verify(bodies)
       } catch (error) {
         failure = error
       }
       assert.ok(failure instanceof assert.AssertionError)
-      // Node inspects object-valued assertion operands before shortening its message.
       assert.equal(typeof failure.actual, "boolean")
       assert.equal(typeof failure.expected, "boolean")
       assert.ok(failure.message.length < 256)
     })
   }
+})
+
+describe("body profiler hook site matching", () => {
+  it("transforms every pinned body-profile source site exactly once and rejects stale sources", () => {
+    const root = path.resolve(import.meta.dirname, "../../..")
+    execFileSync(process.execPath, [
+      "--input-type=module",
+      "-e",
+      `
+      import { transform } from './packages/scenarios/benchmark/body-profile-hooks.mjs';
+      import fs from 'node:fs';
+      import assert from 'node:assert/strict';
+      import { createRequire } from 'node:module';
+      const require = createRequire(new URL('./packages/scenarios/package.json', import.meta.url));
+      const files = [
+        'packages/scenarios/src/benchmarks/bin.ts',
+        'packages/browser/src/internal/networkResponse.ts',
+        'packages/browser/src/internal/cdpAdapter/network.ts',
+        require.resolve('playwright-core/package.json').replace('package.json', 'lib/coreBundle.js')
+      ];
+      for (const file of files) {
+        const source = fs.readFileSync(file, 'utf8');
+        const transformed = transform(file, source);
+        assert.notEqual(transformed, source);
+        assert.throws(() => transform(file, 'stale'), /Body profiler needs exactly one site/);
+        assert.throws(() => transform(file, source + '\\n' + source), /Body profiler needs exactly one site/);
+      }
+    `
+    ], { cwd: root, stdio: "pipe" })
+  })
 })
 
 describe("capture benchmark verification", () => {

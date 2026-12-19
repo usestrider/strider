@@ -7,6 +7,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import { site } from "../adapter/harness.ts"
 import * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
@@ -233,6 +234,32 @@ export const locatorHandlers = (name: string, backend: Layer.Layer<Browser.Brows
           )
           assert.isTrue(Exit.isSuccess(result), `assertion failed after ${calls} handler calls: ${String(result)}`)
           assert.strictEqual(calls, 2)
+        }).pipe(Effect.scoped))
+
+      it.effect("names the handler trigger when an action times out waiting for it to disappear", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const page = yield* newPage
+          yield* page.goto(
+            `${served.origin}/fixture?html=${
+              encodeURIComponent("<div id=\"overlay\">Overlay</div><button id=\"target\">Click</button>")
+            }`,
+            { waitUntil: "domContentLoaded" }
+          )
+          const trigger = page.locator("#overlay")
+          assert.isTrue(yield* trigger.isVisible)
+          let calls = 0
+          yield* page.addLocatorHandler(trigger, () =>
+            Effect.sync(() => {
+              calls++
+            }))
+          const failure = yield* page.locator("#target").click().pipe(Deadline.within("500 millis"), Effect.flip)
+          assert(Deadline.isTimeout(failure), String(failure))
+          assert.strictEqual(calls, 1)
+          assert.deepStrictEqual(
+            failure.hint,
+            Option.some("Waiting for the locator handler trigger page.locator(\"#overlay\") to disappear")
+          )
         }).pipe(Effect.scoped))
 
       it.effect("keeps the hidden-wait diagnostic after the last handler exhausts its invocation limit", () =>

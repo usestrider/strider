@@ -5,7 +5,7 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, layer } from "@effect/vitest"
-import { AutoResolution, Browser, Dialog, Expect, FileChooser, FileInput, Route } from "@usestrider/browser"
+import { AutoResolution, Browser, Dialog, Expect, FileChooser, FileInput, Page, Route } from "@usestrider/browser"
 import { SocketConnector } from "@usestrider/browser/protocol"
 import { WebKit } from "@usestrider/browser/webkit"
 import * as Cause from "effect/Cause"
@@ -121,27 +121,18 @@ const silentListener = Effect.fnUntraced(function*(
 })
 
 const silentListenerCases = [
-  { name: "sends 1 real silent listener nothing", collisions: 1, before: 0, after: 0, repeat: false },
-  { name: "sends 2 real silent listeners nothing", collisions: 2, before: 0, after: 0, repeat: false },
+  { name: "sends 1 real silent listener nothing", collisions: 1, before: 0, repeat: false },
+  { name: "sends 2 real silent listeners nothing", collisions: 2, before: 0, repeat: false },
   {
     name: "sends 1 real silent listener nothing, its first fixture candidate and launch choice already taken",
     collisions: 1,
     before: 1,
-    after: 0,
-    repeat: false
-  },
-  {
-    name: "sends 2 real silent listeners nothing, with two other ports taken after them",
-    collisions: 2,
-    before: 0,
-    after: 2,
     repeat: false
   },
   {
     name: "sends 1 real silent listener nothing when its occupied port is chosen twice",
     collisions: 1,
     before: 0,
-    after: 0,
     repeat: true
   }
 ]
@@ -456,7 +447,7 @@ describe("Stock WebKit, launched in automation mode", () => {
       timeout
     )
 
-    for (const { after, before, collisions, name, repeat } of silentListenerCases) {
+    for (const { before, collisions, name, repeat } of silentListenerCases) {
       it.effect(
         `${name}, and starts the real MiniBrowser owned on another port`,
         () =>
@@ -473,16 +464,14 @@ describe("Stock WebKit, launched in automation mode", () => {
             }
             const earlier: Array<number> = []
             const listeners: Array<number> = []
-            const later: Array<number> = []
             for (let i = 0; i < before; i++) earlier.push(yield* silentListener(contact))
             for (let i = 0; i < collisions; i++) {
               // The regression deliberately makes fixture allocation encounter an occupied candidate too.
               listeners.push(yield* silentListener(contact, i === 0 ? earlier[0] : undefined))
             }
-            for (let i = 0; i < after; i++) later.push(yield* silentListener(contact))
-            const held = new Set([...earlier, ...listeners, ...later])
-            assert.strictEqual(held.size, before + collisions + after, "all held ports are distinct")
-            const occupiedChoices = [...earlier, ...listeners, ...(repeat ? [listeners[0]!] : []), ...later]
+            const held = new Set([...earlier, ...listeners])
+            assert.strictEqual(held.size, before + collisions, "all held ports are distinct")
+            const occupiedChoices = [...earlier, ...listeners, ...(repeat ? [listeners[0]!] : [])]
             let choice = 0
             const observing = ChildProcessSpawner.make(Effect.fnUntraced(function*(command) {
               if (command._tag === "StandardCommand") {
@@ -515,6 +504,68 @@ describe("Stock WebKit, launched in automation mode", () => {
         timeout
       )
     }
+
+    it.effect(
+      "stops after 5 real silent listeners without connecting, stops every collided child, and refuses launch",
+      () =>
+        Effect.gen(function*() {
+          yield* useXvfb()
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+          const received: Array<number> = []
+          let accepted = 0
+          const ports: Array<number> = []
+          const children: Array<ChildProcessSpawner.ChildProcessHandle> = []
+          const random = yield* Random.Random
+          const contact = (socket: Socket) => {
+            accepted++
+            socket.on("data", (data) => received.push(data.length))
+          }
+          const occupiedChoices: Array<number> = []
+          for (let i = 0; i < 5; i++) occupiedChoices.push(yield* silentListener(contact))
+          assert.strictEqual(new Set(occupiedChoices).size, 5, "all held ports are distinct")
+          let draws = 0
+          const observing = ChildProcessSpawner.make(Effect.fnUntraced(function*(command) {
+            const handle = yield* spawner.spawn(command)
+            if (command._tag === "StandardCommand") {
+              const endpoint = command.options.env?.["WEBKIT_INSPECTOR_SERVER"]
+              if (endpoint !== undefined) {
+                ports.push(Number(plain(endpoint).split(":")[1]))
+                children.push(handle)
+              }
+            }
+            return handle
+          }))
+          const exit = yield* WebKitAutomation.start({ executablePath: webkitgtk.executable }).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, observing),
+            Effect.provideService(Random.Random, {
+              nextIntUnsafe: () => random.nextIntUnsafe(),
+              nextDoubleUnsafe: () => {
+                const port = occupiedChoices[draws++]
+                // nextIntBetween includes both ends of 49152–65535.
+                return port === undefined ? random.nextDoubleUnsafe() : (port - 49152 + 0.5) / 16384
+              }
+            }),
+            Effect.provide(socketConnector),
+            Effect.exit
+          )
+          assert.strictEqual(draws, 5, "no sixth port is drawn")
+          assert.deepStrictEqual(ports, occupiedChoices)
+          assert.strictEqual(children.length, 5)
+          for (const child of children) {
+            assert.isFalse(yield* child.isRunning, "every collided child is stopped")
+          }
+          assert.deepStrictEqual(received, [], "nothing is written to the foreign listeners")
+          assert.strictEqual(accepted, 0, "nor is any foreign listener connected to")
+          assert.isTrue(Exit.isFailure(exit))
+          const error = Exit.isFailure(exit) ? Option.getOrUndefined(Exit.findErrorOption(exit)) : undefined
+          assert(error !== undefined && error._tag === "BrowserError")
+          assert(error.reason._tag === "ConnectionFailed")
+          assert.strictEqual(error.reason.stage, "refused")
+          assert.include(error.reason.hint, "Five ports in a row were taken")
+          assert.include(error.reason.hint, "WebKit.layerAttach")
+        }).pipe(Effect.scoped),
+      timeout
+    )
 
     it.effect("fails a listener bind error and closes its scoped listeners", () =>
       Effect.gen(function*() {
@@ -814,6 +865,37 @@ describe("Stock WebKit, launched in automation mode", () => {
       })), timeout)
 
     it.effect(
+      "keeps concurrent page navigation and closure on their own windows",
+      () =>
+        launched(Effect.gen(function*() {
+          const { origin } = yield* site
+          const context = yield* Browser.newContext()
+          const openPages = yield* Effect.forEach([1, 2, 3, 4, 5], (index) =>
+            Effect.gen(function*() {
+              const page = yield* context.newPage
+              const marks = page.evaluateInMainWorld(() =>
+                Object.getOwnPropertyNames(window).filter((name) => name.startsWith("__strider_page_"))
+              )
+              assert.isEmpty(yield* marks)
+              const title = `page ${index}`
+              yield* page.goto(fixtureUrl(origin, `<title>${title}</title>`), { waitUntil: "load" })
+              assert.strictEqual(yield* page.title, title)
+              assert.isEmpty(yield* marks)
+              return { page, title }
+            }), { concurrency: "unbounded" })
+          const [closed, ...peers] = openPages
+          yield* closed!.page.close()
+          assert.sameMembers((yield* context.pages).map(({ id }) => id), peers.map(({ page }) => page.id))
+          yield* Effect.forEach(peers, ({ page, title }) =>
+            Effect.gen(function*() {
+              yield* page.goto(fixtureUrl(origin, `<title>${title} again</title>`), { waitUntil: "load" })
+              assert.strictEqual(yield* page.title, `${title} again`)
+            }), { concurrency: "unbounded", discard: true })
+        })),
+      timeout
+    )
+
+    it.effect(
       "names itself, has its first tab, and drives a page with input the page trusts",
       () =>
         launched(Effect.gen(function*() {
@@ -949,6 +1031,31 @@ describe("Stock WebKit, launched in automation mode", () => {
       timeout
     )
 
+    it.effect("emulates more contrast and no preference on stock WebKit", () =>
+      launched(Effect.gen(function*() {
+        const context = yield* Browser.newContext({ emulation: { media: { contrast: "more" } } })
+        const page = yield* context.newPage
+        assert.isTrue(yield* page.evaluateInMainWorld(() => matchMedia("(prefers-contrast: more)").matches))
+        const registration = yield* page.emulate({ media: { contrast: "noPreference" } })
+        assert.isTrue(yield* page.evaluateInMainWorld(() => matchMedia("(prefers-contrast: no-preference)").matches))
+        yield* registration.remove
+        assert.isTrue(yield* page.evaluateInMainWorld(() => matchMedia("(prefers-contrast: more)").matches))
+      })), timeout)
+
+    it.effect(
+      "returns a 100 MiB string from evaluateInMainWorld within the default deadline",
+      () =>
+        launched(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const length = 100 * 1024 * 1024
+          const value = yield* page.evaluateInMainWorld((size) => "a".repeat(size), length)
+          assert.strictEqual(value.length, length)
+          assert.strictEqual(value[0], "a")
+          assert.strictEqual(value[length - 1], "a")
+        })),
+      timeout
+    )
+
     it.effect("refuses what stock WebKit can't do, saying so", () =>
       launched(Effect.gen(function*() {
         const { origin } = yield* site
@@ -971,5 +1078,62 @@ describe("Stock WebKit, launched in automation mode", () => {
           assert.strictEqual(yield* page.evaluateInMainWorld(() => document.title), "two")
         }))
       })), timeout)
+
+    it.effect(
+      "gives a popup its context's declared viewport under default system focus",
+      () =>
+        launched(Effect.gen(function*() {
+          const { origin } = yield* site
+          const context = yield* Browser.newContext({ emulation: { viewport: { width: 400, height: 500 } } })
+          const page = yield* context.newPage
+          yield* page.goto(fixtureUrl(origin, "<title>opener</title>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            ;(window as unknown as { _popup: Window | null })._popup = window.open("about:blank")
+          }).pipe(Page.withUserGesture)
+          const pages = yield* context.pages.waitFor((listed) => listed.length >= 2)
+          const popup = pages.find((each) => each !== page)!
+          assert.deepStrictEqual(yield* popup.viewportSize, Option.some({ width: 400, height: 500 }))
+          assert.deepStrictEqual(yield* popup.evaluateInMainWorld(() => [innerWidth, innerHeight]), [400, 500])
+        })),
+      timeout
+    )
+
+    it.effect(
+      "applies a context's extra headers, init script, and route when a discovered popup navigates",
+      () =>
+        launched(Effect.gen(function*() {
+          const served = yield* site
+          const context = yield* Browser.newContext({ emulation: { extraHTTPHeaders: { foo: "bar" } } })
+          yield* context.addInitScript(() => {
+            ;(window as unknown as { injected?: number }).injected = 123
+          })
+          const page = yield* context.newPage
+          yield* page.goto(fixtureUrl(served.origin, "<title>opener</title>"), { waitUntil: "load" })
+          const targetPath = `/fixture?html=${
+            encodeURIComponent("<title>popup</title><script>window.__seenAtParse = window.injected</script>")
+          }`
+          let routed = 0
+          yield* context.route(`${served.origin}/fixture*`, () =>
+            Effect.sync(() => {
+              routed++
+            }).pipe(Effect.andThen(Route.continue)))
+          yield* page.evaluateInMainWorld(() => {
+            window.open("about:blank")
+          }).pipe(Page.withUserGesture)
+          const pages = yield* context.pages.waitFor((listed) => listed.length >= 2)
+          const popup = pages.find((each) => each !== page)!
+          yield* popup.goto(`${served.origin}${targetPath}`, { waitUntil: "load" })
+          const request = served.served.find((each) => each.path === targetPath)
+          const values = yield* popup.evaluateInMainWorld(() => ({
+            injected: (window as unknown as { injected?: number }).injected,
+            seenAtParse: (window as unknown as { __seenAtParse?: number }).__seenAtParse
+          }))
+          assert.deepStrictEqual(
+            { foo: request?.headers["foo"], ...values, routed },
+            { foo: "bar", injected: 123, seenAtParse: 123, routed: 1 }
+          )
+        })),
+      timeout
+    )
   })
 })

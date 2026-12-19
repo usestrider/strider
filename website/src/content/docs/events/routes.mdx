@@ -54,13 +54,17 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
 | [`Route.fallthroughWith(change)`](/docs/api/browser/Route#fallthroughWith) | asks the next route that matches its changed URL, with the request changed, or lets it continue changed |
 
 - A pattern is a glob, a URL, or a `URLPattern` string, or a `RegExp` or `URLPattern` object ([patterns](#patterns)).
-- A `data:` or `blob:` URL can't be routed: the browser answers it without the network, so no route sees it.
+- A `data:`, `blob:`, or `about:` URL can't be routed: the browser answers it without the network, so no route sees it.
 - No route sees the request the browser makes on its own for a site's `/favicon.ico` after a page loads; it goes to
   the network untouched. A page's own `fetch` or `<img>` of that URL is routed.
 - A handler runs in the request phase, before the request is sent, unless given a `phase`.
 - A fulfilled response can have any status from 100 to 599, an informational one such as 100 included. The page
   reads its `statusText`, or without one the status's standard phrase (`Unprocessable Content` for 422), or
   `Unknown` for a status with none, such as 430.
+- Stock WebKit exposes a fulfilled response's `Set-Cookie` headers in response events and skips the cookie store
+  (`interception.fulfillSetCookie`). To set a cookie explicitly, call
+  [`page.context.cookies.set`](/docs/pages/contexts#cookies-and-storage) in the route handler before returning
+  `Route.fulfill`.
 - On Chromium, a request already underway without response interception may miss a later response route, even
   before its headers arrive. Existing response pauses select the current routes by precedence.
 - Cross-origin CORS preflights (`OPTIONS`) differ by browser: on Chromium, a request-phase route pauses `OPTIONS`
@@ -85,8 +89,10 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
   gets it too; headers it leaves alone follow the browser's redirect rules. On Chromium and Firefox, while a page
   has such a request in flight, every request of the page pauses for a round trip, matched or not. On Firefox a
   redirect with a `Location` that a `redirect: "manual"` fetch doesn't follow keeps that up until the page closes
-  or Strider lets the request go. WebKit pauses only a redirect's first hop, so there the change reaches only that
-  hop.
+  or Strider lets the request go. Stock WebKit pauses only a redirect's first hop, so there the change reaches only
+  that hop.
+- Stock WebKit doesn't follow a redirect a route fulfills, so it never requests the `Location` target. A document
+  navigation can fail with `Frame load interrupted`, and a redirected script's target doesn't load.
 - A handler that fails, interrupts itself, or times out lets the request continue. So does a continue to a new URL
   with another scheme than the request's, such as `http:` to `https:` or `file:`, which Strider refuses on every browser; a
   route below a `fallthroughWith` still sees the new URL and can fulfill or abort it. So does a decision the browser
@@ -95,6 +101,9 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
   as an [`AutoResolution`](/docs/events/events#event-modules) event, and its failure is logged, except a handler's
   own interruption. A handler interrupted because its route's scope closed falls through to the routes below
   instead, with nothing logged.
+
+Warnings use the [diagnostics preset](/docs/errors#secrets-and-urls) from the route's registration. If pending
+`fallthroughWith` changes can't be applied, the warning uses the preset of the last route to update those changes.
 
 Each decision is an Effect, so a handler returns it directly. After other work in a generator, use
 `return yield*` to return its decision, as in the response handler below.
@@ -348,4 +357,10 @@ const replayCart = Effect.fn("replayCart")(
 ```
 
 A request with no entry is aborted, unless `notFound` is `"fallthrough"`, as here, which lets it through to the
-server.
+server. Each matched entry is fulfilled as recorded, including redirects. Stock WebKit doesn't follow those
+redirects, so it never requests the `Location` target. A document navigation can fail with `Frame load interrupted`,
+and a redirected script's target doesn't load from the HAR.
+
+On stock WebKit, replayed `Set-Cookie` headers also skip the cookie store. Use
+[`page.context.cookies.set`](/docs/pages/contexts#cookies-and-storage) to seed any cookies the replay needs
+before starting requests that depend on them.
