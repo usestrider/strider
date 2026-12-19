@@ -565,9 +565,11 @@ Timing starts before response subscription registration. Strider awaits body-col
 before starting the fetch; Playwright installs `waitForResponse` before starting it. Timing includes registration,
 fetch dispatch, server/network completion, protocol body retrieval, decoding and delivery of bytes to the caller.
 The page also consumes the fetch body on both sides. Initial navigation, byte verification and context cleanup
-are excluded. Strider closes the collection scope before returning. These are end-to-end collection cases,
-not isolated decoder measurements or streaming/throughput/memory tests. The 4 MiB case stays below Strider's
-default 10 MiB collection limit; Playwright has no equivalent collection-limit contract here.
+are excluded. Strider closes the collection scope before returning. On Chromium, releasing the last collection
+that keeps response bodies sends `Network.configureDurableMessages({})` and waits for the reply inside the
+end-to-end timer. The 4 MiB case stays below Strider's default 10 MiB collection limit. Playwright has no
+equivalent collection-limit contract here. To measure the release separately, see the
+[hosted transfer reset diagnostic](#hosted-transfer-reset-diagnostic).
 
 For separate critical-path diagnostics (never a speed comparison), use the exact-site loader without overlapping
 other browser runs:
@@ -966,6 +968,42 @@ at `NetworkResponse.BodyLimit` (10 MiB default per resource; 100 MiB total durab
 that scope when the batch completes, whereas Playwright has no equivalent collection-limit declaration. Page/context
 creation, initial navigation, exact byte verification and page cleanup are outside timing; subscription setup,
 page-side `fetch`, transfer, body decoding and (for Strider) collection-scope release are inside timing.
+
+### Hosted transfer reset diagnostic
+
+Set `DRIVER_REF` to a branch containing the diagnostic driver and set `BASE_SHA` and `HEAD_SHA` to full commit
+SHAs. Choose a base that closes the collection scope without resetting Chromium's durable messages and a head
+that sends one successful reset per Strider sample during scope release. The driver checks these expectations
+for warmups and measured samples.
+
+```sh
+gh workflow run benchmarks.yml --ref "$DRIVER_REF" \
+  -f base="$BASE_SHA" -f head="$HEAD_SHA" \
+  -f workload=bench -f only=transfer-reset-diagnostic -f browser=chromium -f runs=40
+```
+
+The driver runs `--only transfer-direct` on both refs, selecting the direct 4 KiB and 4 MiB cases. Both refs
+use the same benchmark code, exact-byte checks and instrumentation. The run takes three warmup repetitions
+before the measured repetitions for each case. `runs` must be a multiple of four from 4 to 40.
+
+Open `samples.ndjson` at the root of the `benchmarks-<driver SHA>` artifact. Group rows by case (`name`) and
+match `base:strider` and `head:strider` roles by `repetition` after filtering to `warmup: false`. Their
+`transferTiming` fields contain the following durations in milliseconds:
+
+- `releaseMs` starts after the body bytes have been prepared for return, just before scope finalization, and
+  ends when the scoped effect returns after its finalizers finish.
+- `reset` is `null` on base. On head, `reset.sendOffsetMs` and `reset.replyOffsetMs` are measured from the
+  start of release to CDP pipe enqueue and dispatch of the matching decoded reply. `reset.sendToReplyMs`
+  spans those two marks within `releaseMs`. It includes browser processing, transport and host scheduling.
+
+Compare total `ms`, `releaseMs`, and time outside release (`ms - releaseMs` per sample) between base and head
+to see how much of the measured difference falls inside scope release. The two Playwright arms provide a
+control for differences between refs and have no `transferTiming` field.
+Use the ordinary uninstrumented `only=transfer` run with the same pins to compare
+end-to-end performance across all five cases. Use the diagnostic to locate differences in the two direct
+cases. Identical hooks can still add different overhead when only head sends a reset.
+
+### Standalone retention diagnostic
 
 Use the standalone retention and attribution diagnostic separately from uninstrumented parity benchmarks, under
 `--expose-gc` in the pinned Nix integration environment:
