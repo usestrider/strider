@@ -203,7 +203,7 @@ export const layer = (
             BidiAdapter.connect(transport, {
               sink,
               ownership: "launched",
-              exited: launched.handle.exitCode,
+              launched,
               acceptInsecureCerts: options.defaultContext?.acceptInsecureCerts,
               proxy,
               allowSystemAccess: options.allowSystemAccess,

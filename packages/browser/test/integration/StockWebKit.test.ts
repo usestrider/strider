@@ -271,7 +271,13 @@ describe("Stock WebKit, attached through its remote inspector", () => {
               "number"
             )
             const context = yield* browser.defaultContext.control
+            const expires = DateTime.makeUnsafe((Math.floor(Date.now() / 1000) + 86_400) * 1000)
             yield* context.cookies.set({ name: "who", value: "me", scope: { url: origin } })
+            yield* context.cookies.set({ name: "lasting", value: "day", scope: { url: origin }, expires })
+            const cookies = yield* context.cookies.list
+            assert.deepStrictEqual(cookies.find((cookie) => cookie.name === "who")?.expires, Option.none())
+            assert.deepStrictEqual(cookies.find((cookie) => cookie.name === "lasting")?.expires, Option.some(expires))
+            yield* context.cookies.remove({ name: "lasting" })
             const unsupported = { _tag: "Unsupported", capability: "cookies.nameless" }
             const set = yield* Effect.exit(context.cookies.set({ name: "", value: "refused", scope: { url: origin } }))
             assert.include(reasonOf(set)?.reason, unsupported)
@@ -300,7 +306,6 @@ describe("Stock WebKit, attached through its remote inspector", () => {
 
             // Write a cookie for localhost while the only open page is on 127.0.0.1.
             const title = yield* tab.evaluateInMainWorld(() => document.title)
-            const expires = DateTime.makeUnsafe(Math.floor(Date.now() / 1000) * 1000 + 3600000)
             yield* context.cookies.set({
               name: "remote",
               value: "kept",

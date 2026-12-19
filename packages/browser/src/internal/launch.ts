@@ -34,7 +34,7 @@ export interface Launched {
   readonly handle: ChildProcessSpawner.ChildProcessHandle
   /** The last 8 KiB the browser wrote to stderr. */
   readonly stderrTail: Effect.Effect<string>
-  /** Raw collector completion, including failure; `notReady` bounds its wait by the readiness deadline. */
+  /** Raw collector completion, including failure; `reportExited` bounds its wait by the readiness deadline. */
   readonly stderrDone: Effect.Effect<void>
   /**
    * Waits for a line of stderr that matches, and returns its match; `None` if stderr ends first. Made once, as
@@ -70,12 +70,28 @@ export const refused = (hint: string) => fail(new Browser.ConnectionFailed({ sta
 /**
  * Fails a connection whose protocol handshake failed, with `advice` after why. For an endpoint that came from a
  * variable, why is Strider's own words, since the browser's can quote the endpoint.
+ *
+ * For a launched browser whose connection is lost, waits up to the launch deadline for confirmation of its exit.
+ * A confirmed exit fails with `ProcessExited`, including the exit code and stderr collected by the deadline.
+ * If no exit is confirmed by then, the failure is `ConnectionFailed`. Attached connections and other handshake
+ * errors fail with `ConnectionFailed` immediately.
  */
-export const handshakeFailed = (error: Protocol.ProtocolError, advice = "") =>
-  Effect.flatMap(EndpointSource.Variable, (variable) => {
-    const why = variable === undefined ? error.message : EndpointSource.handshakeFailure(variable, error)
-    return fail(new Browser.ConnectionFailed({ stage: "handshake", hint: `${why}${advice}` }), "connect")
-  })
+export const handshakeFailed = Effect.fnUntraced(function*(
+  error: Protocol.ProtocolError,
+  advice = "",
+  launched?: Launched | undefined
+): Effect.fn.Return<never, LaunchError> {
+  const variable = yield* EndpointSource.Variable
+  const why = variable === undefined ? error.message : EndpointSource.handshakeFailure(variable, error)
+  const connectionFailed = failure(
+    new Browser.ConnectionFailed({ stage: "handshake", hint: `${why}${advice}` }),
+    "connect"
+  )
+  if (launched === undefined || error.reason._tag !== "SessionEnded" || error.reason.why !== "connectionLost") {
+    return yield* Effect.fail(connectionFailed)
+  }
+  return yield* connectionFailedOrExited(launched, connectionFailed, why, yield* deadlineOf(undefined))
+})
 
 /** Fails a launch given what it can't take. */
 export const invalidInput = (
@@ -278,13 +294,26 @@ export const profileDirectory = Effect.fnUntraced(function*(location: ProfileLoc
   const fs = yield* FileSystem.FileSystem
   const { userDataDir } = location
   if (userDataDir !== undefined) {
-    return yield* fs.makeDirectory(userDataDir, { recursive: true }).pipe(
-      Effect.flatMap(() => isAbsolute(userDataDir) ? Effect.succeed(userDataDir) : fs.realPath(userDataDir)),
+    yield* fs.makeDirectory(userDataDir, { recursive: true }).pipe(
       Effect.catch((error) =>
         fail(
-          new Browser.ConnectionFailed({
-            stage: "refused",
-            hint: `Couldn't create the profile directory ${JSON.stringify(userDataDir)}: ${error.message}`
+          new Browser.ProfileUnavailable({
+            path: userDataDir,
+            hint: `Couldn't create the profile directory: ${error.message}`,
+            cause: error
+          }),
+          "create the profile"
+        )
+      )
+    )
+    if (isAbsolute(userDataDir)) return userDataDir
+    return yield* fs.realPath(userDataDir).pipe(
+      Effect.catch((error) =>
+        fail(
+          new Browser.ProfileUnavailable({
+            path: userDataDir,
+            hint: `Couldn't resolve the profile directory: ${error.message}`,
+            cause: error
           }),
           "create the profile"
         )
@@ -301,9 +330,14 @@ export const profileDirectory = Effect.fnUntraced(function*(location: ProfileLoc
   }).pipe(
     Effect.catch((error) =>
       fail(
-        new Browser.ConnectionFailed({
-          stage: "refused",
-          hint: `Couldn't create a temporary profile: ${error.message}`
+        new Browser.ProfileUnavailable({
+          path: location.temporaryDirectory ?? (
+            error.reason._tag !== "BadArgument" && typeof error.reason.pathOrDescriptor === "string"
+              ? error.reason.pathOrDescriptor
+              : ""
+          ),
+          hint: `Couldn't create a temporary profile: ${error.message}`,
+          cause: error
         }),
         "create the profile"
       )
@@ -690,27 +724,57 @@ export const unanswered = (description: string): Effect.Effect<never, LaunchErro
         )
   )
 
-/**
- * What a launch that couldn't connect failed with: `ProcessExited` if the browser is gone, with its exit code
- * and stderr collected before the readiness deadline, or, if it is still running, what `unanswered` says.
- */
-export const notReady = Effect.fnUntraced(function*(
+/** Reads a process's exit code as an `Option`, so signal exits and read failures yield `None` without swallowing interrupts. */
+const exitCodeOf = (launched: Launched): Effect.Effect<Option.Option<number>> =>
+  launched.handle.exitCode.pipe(Effect.map((code) => code as number), Effect.option)
+
+/** Builds the lazy `ProcessExited` failure for `launched`, reading its current `stderrTail` when evaluated. */
+const processExited = (
   launched: Launched,
-  description: string,
-  deadline: MonotonicInstant.MonotonicInstant
-) {
-  const running = yield* launched.handle.isRunning.pipe(Effect.orElseSucceed(() => false))
-  if (running) return yield* unanswered(description)
-  const code = yield* launched.handle.exitCode.pipe(Effect.option)
-  const exited = Effect.map(launched.stderrTail, (stderrTail) =>
+  code: Option.Option<number>,
+  description: string
+): Effect.Effect<LaunchError> =>
+  Effect.map(launched.stderrTail, (stderrTail) =>
     failure(
       new Browser.ProcessExited({
-        code: Option.map(code, (code) => code as number),
+        code,
         stderrTail,
         hint: `The message ends with the browser's last lines of standard error. ${description}`
       }),
       "connect"
     ))
+
+/**
+ * Waits for `launched` to exit, bounded by `deadline`: returns `Some(code)` once the process has exited (`code` is
+ * `None` for a signal exit or an unreadable exit code), or `None` if it is still running when `deadline` passes.
+ *
+ * On POSIX, the kernel closes a dying process's file descriptors (`fd4`, `stderr`) before delivering `SIGCHLD`, so
+ * `isRunning` can still be `true` when EOF arrives. Waiting on `exitCode` while budget remains bridges that reaping
+ * race without adding any wait once `deadline` has already passed.
+ */
+const awaitExit = Effect.fnUntraced(function*(
+  launched: Launched,
+  deadline: MonotonicInstant.MonotonicInstant
+): Effect.fn.Return<Option.Option<Option.Option<number>>> {
+  const running = yield* launched.handle.isRunning.pipe(Effect.orElseSucceed(() => false))
+  if (!running) return Option.some(yield* exitCodeOf(launched))
+  const remaining = BrowserClock.millisLeft(BrowserClock.live, deadline)
+  if (remaining === 0) return Option.none()
+  return yield* exitCodeOf(launched).pipe(BrowserClock.timeoutOn(BrowserClock.live, remaining))
+})
+
+/**
+ * Reports an already-observed exit of `launched`: notes `ProcessExited` through `decide` before draining `stderrDone`
+ * within the remaining `deadline`, so a descendant that keeps stderr open past the launch deadline still fails the
+ * launch with `ProcessExited` rather than `Deadline.Timeout`.
+ */
+const reportExited = Effect.fnUntraced(function*(
+  launched: Launched,
+  code: Option.Option<number>,
+  description: string,
+  deadline: MonotonicInstant.MonotonicInstant
+): Effect.fn.Return<never, LaunchError> {
+  const exited = processExited(launched, code, description)
   // The exit is known: if the operation's deadline passes while stderr drains, the launch fails with it
   yield* decide(exited)
   // Exit can precede pipe EOF, but descendants can keep stderr open indefinitely. Drain only within the
@@ -719,4 +783,98 @@ export const notReady = Effect.fnUntraced(function*(
   const remaining = BrowserClock.millisLeft(BrowserClock.live, deadline)
   if (remaining > 0) yield* launched.stderrDone.pipe(BrowserClock.timeoutOn(BrowserClock.live, remaining))
   return yield* Effect.flatMap(exited, Effect.fail)
+})
+
+/** Keeps the connection failure at the deadline unless the browser's exit is confirmed first. */
+const connectionFailedOrExited = Effect.fnUntraced(function*(
+  launched: Launched,
+  connectionFailed: LaunchError,
+  description: string,
+  deadline: MonotonicInstant.MonotonicInstant
+): Effect.fn.Return<never, LaunchError> {
+  yield* decide(Effect.succeed(connectionFailed))
+  const exited = yield* awaitExit(launched, deadline)
+  if (Option.isSome(exited)) return yield* reportExited(launched, exited.value, description, deadline)
+  return yield* Effect.fail(connectionFailed)
+})
+
+/** Waits for a confirmed exit after a WebSocket refusal, keeping the original refusal if the deadline passes. */
+export const webSocketRefused = (
+  launched: Launched,
+  hint: string,
+  deadline: MonotonicInstant.MonotonicInstant
+): Effect.Effect<never, LaunchError> =>
+  connectionFailedOrExited(
+    launched,
+    failure(new Browser.ConnectionFailed({ stage: "refused", hint }), "connect"),
+    hint,
+    deadline
+  )
+
+/**
+ * Runs a launched browser's protocol handshake `self` while watching `launched.handle.exitCode`. If the browser
+ * exits while a descendant inherits and holds the transport descriptors open (so the transport sees no EOF), the
+ * exit wins the race and `reportExited` runs once outside the race (so `decide` is never raced across branches) to
+ * fail with `ProcessExited`. If `self` completes or fails first, its outcome stands.
+ */
+export const duringHandshake = <A, E, R>(
+  launched: Launched,
+  description: string,
+  self: Effect.Effect<A, E, R>
+): Effect.Effect<A, E | LaunchError, R> =>
+  Effect.flatMap(
+    Effect.raceFirst(
+      Effect.map(self, (value) => ({ _tag: "Completed" as const, value })),
+      Effect.map(exitCodeOf(launched), (code) => ({ _tag: "Exited" as const, code }))
+    ),
+    (outcome) =>
+      outcome._tag === "Completed"
+        ? Effect.succeed(outcome.value)
+        : Effect.flatMap(
+          deadlineOf(undefined),
+          (deadline) => reportExited(launched, outcome.code, description, deadline)
+        )
+  )
+
+/**
+ * Waits up to `deadline` for a line of `launched`'s stderr matching `pattern`, while a forked watcher notes
+ * `ProcessExited` through `decide` if the browser exits. That way, an early exit whose descendant holds stderr open
+ * fails a `bound` launch with `ProcessExited` instead of `Deadline.Timeout`, without racing buffered stderr lines
+ * (such as `Cannot start http server for devtools`) against process exit.
+ */
+export const awaitStderrLine = (
+  launched: Launched,
+  pattern: RegExp,
+  description: string,
+  deadline: MonotonicInstant.MonotonicInstant
+): Effect.Effect<Option.Option<RegExpMatchArray>> =>
+  Effect.acquireUseRelease(
+    exitCodeOf(launched).pipe(
+      Effect.flatMap((code) => decide(processExited(launched, code, description))),
+      Effect.interruptible,
+      Effect.forkChild
+    ),
+    () =>
+      launched.stderrLine(pattern).pipe(
+        BrowserClock.timeoutOn(BrowserClock.live, BrowserClock.millisLeft(BrowserClock.live, deadline)),
+        Effect.map(Option.flatten),
+        // The browser starts in real time, whatever clock the program's fiber has (QUIRKS.md, Q235)
+        BrowserClock.onLive
+      ),
+    Fiber.interrupt
+  )
+
+/**
+ * What a launch that couldn't connect failed with: `ProcessExited` if the browser is gone (including an exit reaped
+ * within the remaining readiness deadline), with its exit code and stderr collected before `deadline`, or, if it is
+ * still running, what `unanswered` says.
+ */
+export const notReady = Effect.fnUntraced(function*(
+  launched: Launched,
+  description: string,
+  deadline: MonotonicInstant.MonotonicInstant
+) {
+  const exited = yield* awaitExit(launched, deadline)
+  if (Option.isSome(exited)) return yield* reportExited(launched, exited.value, description, deadline)
+  return yield* unanswered(description)
 })

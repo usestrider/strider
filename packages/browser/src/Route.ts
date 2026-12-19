@@ -16,9 +16,9 @@
  *
  * **Gotchas**
  *
- * A `data:` or `blob:` URL can't be routed: the browser answers it without the network, so no route sees it. Nor
- * does a route see the request the browser makes on its own for a site's `/favicon.ico`, which goes to the network
- * untouched; a page's own request for that URL is routed.
+ * A `data:`, `blob:`, or `about:` URL can't be routed: the browser answers it without the network, so no route sees
+ * it. Nor does a route see the request the browser makes on its own for a site's `/favicon.ico`, which goes to the
+ * network untouched; a page's own request for that URL is routed.
  *
  * This module uses `effect/http`'s types, which Effect marks unstable, so it can change when they do.
  *
@@ -458,6 +458,10 @@ export const continueWith: {
  * `Location` target. A document navigation can fail with `Frame load interrupted`, and a redirected script's
  * target doesn't load.
  *
+ * Stock WebKit exposes the fulfilled response's `Set-Cookie` headers in response events and skips the cookie
+ * store (`interception.fulfillSetCookie`). To set a cookie explicitly, call `page.context.cookies.set` in
+ * the route handler before returning `Route.fulfill`.
+ *
  * **Example** (Stubbing an API response)
  *
  * ```ts import.meta.vitest
@@ -668,6 +672,9 @@ export interface FromHarOptions {
  * Replay fulfills redirects as recorded. Stock WebKit doesn't follow those redirects (`interception.redirects`),
  * so it never requests the `Location` target. A document navigation can fail with `Frame load interrupted`, and a
  * redirected script's target doesn't load from the HAR.
+ *
+ * Stock WebKit skips the cookie store for replayed `Set-Cookie` headers (`interception.fulfillSetCookie`).
+ * Use `page.context.cookies.set` to seed any cookies the replay needs before starting requests that depend on them.
  *
  * **Example** (Answering a page's API calls from a recording)
  *

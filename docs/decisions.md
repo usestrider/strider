@@ -1577,6 +1577,22 @@ rejected: a headless launch's pointer, or a proxy setting, would change what a l
 does there, and a value of the caller's that the launch overrode would be lost. Restoring both files byte for byte, as
 Puppeteer does, was rejected too: it would also undo the preferences the session changed.
 
+## Profile preparation has its own launch failure reason
+
+Strider reports `ProfileUnavailable` when it can't create or resolve a profile directory or read, restore, or write
+a profile file before starting the browser. A valid path can still fail because the filesystem denies access, and
+creating a profile in the system temporary directory can fail without a path supplied by the caller. `InvalidInput`
+is reserved for invalid options. `ConnectionFailed` would describe a connection failure before any browser process
+exists to accept a connection. The dedicated reason carries the path, a hint about the failed operation, and the
+filesystem error when available.
+
+## Chromium reports the process exit when it starts with a read-only profile
+
+Chromium can start with an existing read-only `userDataDir` because preparing the directory can succeed without
+writing to it. If Chromium then exits before it is ready, Strider reports `ProcessExited` and includes available
+stderr. An upfront writability probe was rejected because it would substitute a filesystem check for Chromium's
+own startup result and lose Chromium's diagnostic output.
+
 ## A launch's environment replaces the launching process's
 
 `env` is the browser process's whole environment, as in Playwright and Puppeteer, not variables merged over the
@@ -2356,13 +2372,14 @@ On Chromium, pointer input (mouse, wheel and touch) whose points all land in fra
 
 ## No requests for URLs the browser answers
 
-A `data:` or `blob:` URL is no network request: on every backend, Strider reports no request, response, or route pause
-for one, and a navigation to one commits with no response, as one to `about:blank` does. Each adapter drops such a
-request where it receives it, and continues any pause for it. The navigation docs already promised no response for
-these, Playwright's `goto` and `reload` resolve to `null` for them, and the browsers disagree: Chromium and stock WebKit
-report both kinds as requests, and Firefox reports `data:` but not `blob:`. Reporting each browser's own events was
-rejected: the same page would report different requests on each backend, and a `data:` navigation would carry a
-response with no network behind it. `file:` URLs stay requests.
+A `data:`, `blob:`, or `about:` URL is no network request: on every backend, Strider reports no request, response, or
+route pause for one, and a navigation to one commits with no response. Each adapter drops such a request where it
+receives it, and continues any pause for it. The navigation docs already promised no response for these, Playwright's
+`goto` and `reload` resolve to `null` for them, and the browsers disagree: Chromium and stock WebKit report `data:` and
+`blob:` as requests, Firefox reports `data:` but not `blob:`, and stock WebKit reports `about:srcdoc` and `about:blank`
+error-page loads through `Network.requestWillBeSent`. Reporting each browser's own events was rejected: the same page
+would report different requests on each backend, and a `data:` or `about:srcdoc` navigation would carry a response with
+no network behind it. `file:` URLs stay requests.
 
 ## No requests for the browser's own site icon
 
@@ -2988,3 +3005,16 @@ Chromium's resolved `GuardDecided` verdict, which could replay an already-accept
 fixed-size eviction set for out-of-order disarms, which could let a delayed arm leak listeners after eviction;
 releasing `page.input` while live stray removals are still in flight after interruption, which could suppress a
 subsequent mouse click; and letting a broken or navigating sibling frame fail a healthy frame's click.
+
+## Screenshot dimension limits stay with the browser
+
+`Page.screenshot` enforces no client-side width or height cap and leaves dimension limits to each browser. Chromium
+(`Page.captureScreenshot`) and stock WebKitGTK (`Page.snapshotRect`) capture PNG images well past 32,767 and 65,535
+pixels cleanly — modern WebKitGTK renders with Skia rather than Cairo, so Cairo's 32,767-pixel surface ceiling does not
+apply, and Chromium has no 32,767-pixel cap either — matching `API.md` and the 70,000-row PNG capture test in
+`packages/browser/test/integration/slice/contents.ts`. (On stock WebKit, JPEG and WebP are re-encoded in-page from that
+PNG via `OffscreenCanvas`, whose encoder limits are separate from `Page.snapshotRect`'s own PNG capture.) Firefox
+refuses images wider or taller than 65,535 pixels on `browsingContext.captureScreenshot`. Strider reports that refusal as
+`InvalidInput` naming `area` and includes Firefox's message. Rejected: adding Playwright's 32,767-pixel client-side
+guard for non-macOS WebKit (a carryover from Cairo-based builds that Playwright skips on macOS), which would reject
+captures stock WebKitGTK renders cleanly and split WebKit from Chromium without cause.

@@ -239,7 +239,16 @@ export const launchWithPort = Effect.fnUntraced(function*(
   const path = yield* Launch.executable(options.executablePath)
   const userDataDir = yield* Launch.profileDirectory(options, "strider-chromium-")
   const previous = yield* DevToolsActivePort.snapshot(userDataDir).pipe(
-    Effect.catch((error) => Launch.refused(`Couldn't read the previous DevToolsActivePort: ${error.message}`))
+    Effect.catch((error) =>
+      Launch.fail(
+        new Browser.ProfileUnavailable({
+          path: `${userDataDir}/DevToolsActivePort`,
+          hint: `Couldn't read the previous DevToolsActivePort: ${error.message}`,
+          cause: error
+        }),
+        "read the profile"
+      )
+    )
   )
   const args = argsFor(options, userDataDir, "port")
   const callerPort = debuggingPort(options.args ?? [])
@@ -254,17 +263,14 @@ export const launchWithPort = Effect.fnUntraced(function*(
       ? "the browser to write DevToolsActivePort"
       : `the browser to report listening on port ${callerPort}`
   )
+  const description = callerPort === undefined
+    ? "It didn't write DevToolsActivePort before the launch's deadline"
+    : `It didn't report listening on port ${callerPort}, which args set, before the launch's deadline`
   const endpoint = callerPort === undefined
     ? yield* activePortEndpoint(launched, userDataDir, previous, deadline)
-    : yield* listeningEndpoint(launched, deadline)
+    : yield* listeningEndpoint(launched, description, deadline)
   if (endpoint._tag === "None") {
-    return yield* Launch.notReady(
-      launched,
-      callerPort === undefined
-        ? "It didn't write DevToolsActivePort before the launch's deadline"
-        : `It didn't report listening on port ${callerPort}, which args set, before the launch's deadline`,
-      deadline
-    )
+    return yield* Launch.notReady(launched, description, deadline)
   }
   if (endpoint.value === undefined) {
     return yield* Launch.refused(
@@ -272,9 +278,7 @@ export const launchWithPort = Effect.fnUntraced(function*(
     )
   }
   const transport = yield* Transport.webSocket(endpoint.value).pipe(
-    Effect.catch((error) =>
-      Launch.fail(new Browser.ConnectionFailed({ stage: "refused", hint: error.message }), "connect")
-    )
+    Effect.catch((error) => Launch.webSocketRefused(launched, error.message, deadline))
   )
   yield* Launch.waiting("the browser to answer over its WebSocket")
   return { launched, transport }
@@ -302,11 +306,14 @@ const activePortEndpoint = (
  * `DevToolsActivePort`; `undefined` when Chromium reports it can't listen there, and `None` if it reports neither by
  * the deadline. Chromium listens on IPv6 loopback when IPv4's port is taken, and reports that endpoint.
  */
-const listeningEndpoint = (launched: Launch.Launched, deadline: MonotonicInstant.MonotonicInstant) =>
-  launched.stderrLine(/DevTools listening on (ws:\/\/\S+)|Cannot start http server for devtools/).pipe(
-    BrowserClock.timeoutOn(BrowserClock.live, BrowserClock.millisLeft(BrowserClock.live, deadline)),
-    Effect.map(Option.flatten),
-    Effect.map(Option.map((match): string | undefined => match[1])),
-    // The browser starts in real time, whatever clock the program's fiber has
-    BrowserClock.onLive
-  )
+const listeningEndpoint = (
+  launched: Launch.Launched,
+  description: string,
+  deadline: MonotonicInstant.MonotonicInstant
+) =>
+  Launch.awaitStderrLine(
+    launched,
+    /DevTools listening on (ws:\/\/\S+)|Cannot start http server for devtools/,
+    description,
+    deadline
+  ).pipe(Effect.map(Option.map((match): string | undefined => match[1])))

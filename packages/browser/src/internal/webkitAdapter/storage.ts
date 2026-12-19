@@ -27,6 +27,7 @@ const cookiesOf = Effect.fnUntraced(function*(pages: ReadonlyArray<PageEntry>) {
         value: cookie.value,
         domain: cookie.domain,
         path: cookie.path,
+        // Page.getCookies reports milliseconds. Adapter.Cookie stores seconds.
         expires: cookie.session || cookie.expires < 0 ? Option.none() : Option.some(cookie.expires / 1000),
         httpOnly: cookie.httpOnly,
         secure: cookie.secure,
@@ -131,7 +132,7 @@ export const setCookies = Effect.fnUntraced(function*(inspector: Inspector, list
           value: cookie.value,
           domain: cookie.domain,
           path: cookie.path,
-          // The inspector uses milliseconds and treats nonpositive expiries as session cookies.
+          // Storage.setCookie takes milliseconds and treats nonpositive expiries as session cookies.
           expires: expires === undefined ? 0 : Math.max(1000, expires * 1000),
           session: expires === undefined,
           httpOnly: cookie.httpOnly,

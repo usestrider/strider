@@ -5,12 +5,12 @@
  * launched, WebKit's Automation protocol drives it as well (`webkitAutomation.ts`).
  *
  * It is built on the adapter kit (`adapterKit.ts`): its state is one object (`webkitAdapter/state.ts`), and each
- * part of it a module that takes the state: pages, targets and their gate (`targets.ts`), frames, documents and how
- * they end (`tree.ts`), navigations (`navigation.ts`), realms and evaluation (`evaluation.ts`), the console
- * (`console.ts`), the network and its bodies (`network.ts`), obligations (`obligations.ts`), declarations
- * (`declare.ts`), screenshots (`capture.ts`), cookies (`storage.ts`), and what a launched browser's Automation
- * session does: contexts, pages, dialogs and the viewport (`automation.ts`), and input, frames and file inputs
- * (`input.ts`). Its capabilities are `capabilities.ts`'. This module connects them.
+ * part of it a module that takes the state: pages, targets and their gate (`targets.ts`), per-target frame discovery
+ * (`frameDiscovery.ts`), frames, documents and how they end (`tree.ts`), navigations (`navigation.ts`), realms and
+ * evaluation (`evaluation.ts`), the console (`console.ts`), the network and its bodies (`network.ts`), obligations
+ * (`obligations.ts`), declarations (`declare.ts`), screenshots (`capture.ts`), cookies (`storage.ts`), and what a
+ * launched browser's Automation session does: contexts, pages, dialogs and the viewport (`automation.ts`), and input,
+ * frames and file inputs (`input.ts`). Its capabilities are `capabilities.ts`'. This module connects them.
  */
 import * as Cache from "effect/Cache"
 import * as Effect from "effect/Effect"
@@ -36,6 +36,7 @@ import * as Console from "./webkitAdapter/console.ts"
 import * as Declare from "./webkitAdapter/declare.ts"
 import * as Evaluation from "./webkitAdapter/evaluation.ts"
 import * as FileChooser from "./webkitAdapter/fileChooser.ts"
+import * as FrameDiscovery from "./webkitAdapter/frameDiscovery.ts"
 import * as Input from "./webkitAdapter/input.ts"
 import * as Navigation from "./webkitAdapter/navigation.ts"
 import * as Network from "./webkitAdapter/network.ts"
@@ -63,9 +64,14 @@ Obligations.register(handlers)
 
 const fold = (state: State.State): ProtocolClient.Fold => ({
   events: handlers.events,
-  apply: (session, method, params) =>
+  apply: (session, method, params, received) =>
     Effect.suspend(() => {
       const event = State.eventOf(state, session)
+      if (event.target !== undefined && event.worker === undefined) {
+        if (FrameDiscovery.hold(event.state, event.target, method, params, received)) {
+          return state.buffer.flush
+        }
+      }
       event.handlers.apply(method, params, event)
       return state.buffer.flush
     }),

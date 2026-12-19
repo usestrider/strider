@@ -216,13 +216,50 @@ Errors are Schemas, so they encode as data; the [`strider` CLI](/docs/agents/cli
 ## Secrets and URLs
 
 A failure's message ends up in logs, traces, and bug reports, so `Redacted` values, cookies, and typed passwords are
-left out of it, and of spans and logs. A diagnostics preset sets how much of a URL or URL pattern they show: under the
-default `strict` preset, ordinary URLs (`url.full`, logs, and inspection) keep the origin and path, redact query values,
-and drop credentials and fragments, while URL and pattern `InvalidInput` errors, `RouteError.pattern`, and
-`browser.route.pattern` span or trace attributes also withhold unparseable inputs, `javascript:` and unsafe `about:`
-URLs, non-authority URLs, `data:` payloads, non-hierarchical `URLPattern` objects, and `RegExp` route patterns. To see
-URLs and patterns whole while debugging on your own machine, apply `Diagnostics.withPreset("local")` where a debug run
-starts, not inside a step:
+left out of it, and of spans and logs. Under the default `strict` diagnostics preset, ordinary URLs
+(`url.full`, logs, and inspection) keep the origin and path, redact query values, and drop credentials and fragments.
+URL and pattern validation messages, navigation and tag insertion failures, route warnings, event-wait hints,
+invalid CLI `--site` errors, and toolkit `control` mismatches also redact or withhold unparseable inputs,
+`javascript:` and unsafe `about:` URLs, non-authority URLs, and `data:` payloads. Opaque patterns, such as
+`RegExp` route patterns, are withheld in route diagnostics, including `RouteError.pattern` and
+`browser.route.pattern` span and trace attributes.
+
+Navigation, script tag, and style tag failures use the preset active when the failure occurs. Their messages and
+encoded reason fields show the same URL. Under `strict`, a withheld navigation URL is `None` and a withheld tag URL
+is `REDACTED`. CSP keywords such as `inline` stay visible. Chromium WebUI navigation refusals name the host
+under both presets.
+
+Route warnings use the preset at registration. The warning for a refused decision uses the deciding route's preset.
+If pending changes can't be applied, the warning uses the preset of the last route to update those changes.
+Event-wait timeout hints use the preset at subscription.
+Trace exports format recorded error messages, including event-wait timeouts, under the preset active at export.
+That preset also applies to URLs in uncaught exception names, messages, and stacks and in browser-generated
+console diagnostics.
+
+Locator descriptions in span attributes, capture and handler errors, and expectation subjects and diagnostic
+observations also follow the preset. Under `strict`, network URLs keep their origin and path with redacted query
+values. `data:` URLs become `data:REDACTED`. Withheld URLs such as `javascript:`, `mailto:`, and `tel:`
+appear as `REDACTED`, as do locator RegExp arguments.
+
+In selectors, URL-bearing attributes such as `href` and `src` also give relative URLs context. This includes
+CSS namespace selectors such as `[*|href]` and `[|href]`, and XPath `contains` and `starts-with` checks on
+those attributes. Under `strict`, the value in `starts-with(@href, '../reset?token=abc#form')` appears as
+`../reset?token=REDACTED`. A reference that starts with `//` keeps its host, explicit port, and path with
+credentials and fragments removed. The same rules apply to each URL in `ping` and `srcset`, and recognizable
+`srcset` descriptors stay visible.
+
+For URL substring and suffix matches, CSS `*=` and `$=` and XPath `contains` also redact bare query values
+and ambiguous value tails. `a[href*="token=example"]` shows `token=REDACTED`, and
+`a[href*="/settings&token=example"]` shows `REDACTED&token=REDACTED`. A token ending in Base64 padding
+such as `c2FtcGxlIQ==` appears as `REDACTED`. A path such as `assets/icon=dark.svg` keeps its spelling.
+
+Ordinary values such as `[style="color:red"]` and labels such as `Tel:` or `About: our team` stay visible.
+In free text and ordinary attributes such as `title`, an opaque URL prefix such as `tel:` must be followed
+immediately by its payload to be redacted. Under `local`, the description includes whole URLs and patterns.
+Each trace export applies its preset to the step parameters and recorded error messages.
+
+To see URLs and patterns whole while debugging on your own machine, apply `Diagnostics.withPreset("local")` where a
+debug run starts.
 
 ```ts title="debug.ts"
 import { NodeRuntime, NodeServices } from "@effect/platform-node"

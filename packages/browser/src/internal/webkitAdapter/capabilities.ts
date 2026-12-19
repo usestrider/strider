@@ -114,6 +114,10 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "with <meta charset>: WebKit's interception takes a MIME type with no parameters and ignores the charset in " +
         "Content-Type"
       ]),
+      entry("interception.fulfillSetCookie", "unsupported", [
+        "WebKit exposes fulfilled Set-Cookie headers in response events and skips the cookie store, including during HAR replay",
+        "set cookies explicitly with page.context.cookies.set"
+      ]),
       entry("interception.responseHeaders", "unsupported", [
         "WebKit's Network.getResponseBody has no content for a response paused there, so it can't send it on with " +
         "new headers"

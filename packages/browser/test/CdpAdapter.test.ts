@@ -4,6 +4,7 @@ import {
   Browser,
   Capability,
   Deadline,
+  Diagnostics,
   NetworkConnection,
   NetworkRequest,
   NetworkResponse,
@@ -6112,7 +6113,7 @@ describe("CDP owned Chromium shutdown", () => {
  * A page whose init scripts the fake keeps as Chromium does: it carries out each command as it arrives, and holds
  * only the reply to the methods the test names, as when a reply comes after the deadline.
  */
-const initScriptPage = Effect.fnUntraced(function*() {
+const initScriptPage = Effect.fnUntraced(function*(browserContextId?: string) {
   const browser = yield* makeBrowser
   const ready = yield* Deferred.make<void>()
   const live = new Map<string, string>()
@@ -6143,7 +6144,7 @@ const initScriptPage = Effect.fnUntraced(function*() {
           jsVersion: "test"
         }
         : command.method === "Target.getBrowserContexts"
-        ? { browserContextIds: [] }
+        ? { browserContextIds: browserContextId === undefined ? [] : [browserContextId] }
         : command.method === "Page.getFrameTree"
         ? {
           frameTree: {
@@ -6185,7 +6186,14 @@ const initScriptPage = Effect.fnUntraced(function*() {
     method: "Target.attachedToTarget",
     params: {
       sessionId: "S1",
-      targetInfo: { targetId: "T1", type: "page", title: "", url: "about:blank", attached: true },
+      targetInfo: {
+        targetId: "T1",
+        type: "page",
+        title: "",
+        url: "about:blank",
+        attached: true,
+        browserContextId
+      },
       waitingForDebugger: false
     }
   })
@@ -6204,6 +6212,23 @@ const initScriptPage = Effect.fnUntraced(function*() {
      */
     hold: (method: string) =>
       Effect.sync(() => holding.set(method, (holding.get(method) ?? 0) + 1)).pipe(Effect.as(Queue.take(held)))
+  }
+})
+
+describe("Chromium WebUI navigation diagnostics", () => {
+  for (const preset of ["strict", "local"] as const) {
+    it.effect(`reports only the WebUI host under ${preset}`, () =>
+      Effect.gen(function*() {
+        const { page } = yield* initScriptPage("non-default")
+        const url = "chrome://fixture:webui-password-marker@settings/?token=webui-query-marker#webui-fragment-marker"
+        const error = yield* page.goto(url).pipe(Diagnostics.withPreset(preset), Effect.flip)
+        assert(error._tag === "PageError" && error.reason._tag === "Unsupported", String(error))
+        assert.strictEqual(error.reason.capability, "navigation to chrome://settings")
+        assert.include(error.message, error.reason.capability)
+        for (const marker of ["webui-password-marker", "webui-query-marker", "webui-fragment-marker"]) {
+          assert.notInclude(error.message, marker)
+        }
+      }).pipe(onTestClock))
   }
 })
 

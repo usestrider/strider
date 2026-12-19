@@ -33,7 +33,7 @@ const openOrders = Effect.fn("openOrders")(function*(page: Page.Page) {
 The navigation is data: `Committed` with its response, `SameDocument` for a fragment or the History API, which
 WebKit doesn't report, `Restored` from the back/forward cache, and the rest of
 [`PageNavigation`'s variants](/docs/api/browser/PageNavigation#PageNavigation). A committed navigation's response
-is an `Option`, with `None` for `about:blank`, `data:`, and `blob:` URLs, because these loads don't use the network.
+is an `Option`, with `None` for `about:` (`about:blank`, `about:srcdoc`), `data:`, and `blob:` URLs, because these loads don't use the network.
 `waitUntil: "load"` also waits for the document to load.
 
 On a context, `PageNavigation` takes the navigations of every page in it, and each navigation's `page` says which:
@@ -97,6 +97,44 @@ const connectAccount = Effect.fn("connectAccount")(function*(page: Page.Page) {
 Here [`Dialog.handle`](#dialogs-and-file-choosers) accepts every dialog the popup opens. The popup is reported
 before its first document loads, so a handler or route registered on it applies to that document; a Chromium you
 attached to doesn't hold a popup back, so there its first document may load before either.
+
+The popup's initial `about:blank` document can already be `interactive` or `complete` before the requested URL
+commits. To wait until the destination document has been parsed, match its URL and readiness together in
+`popup.status.waitFor`.
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const waitForReceipt = Effect.fn("waitForReceipt")(function*(popup: Page.ObservedPage) {
+  return yield* popup.status.waitFor((status) =>
+    status._tag === "Open" &&
+    status.url === "https://shop.example.com/receipt" &&
+    (status.document.readiness === "interactive" ||
+      status.document.readiness === "complete")
+  )
+})
+```
+
+If you only need the destination URL, use [`popup.url.waitFor`](/docs/api/browser/Page#ObservedPage.url).
+To capture the navigation at commit, subscribe with `PageNavigation.next` on the opener's context before the
+action that opens the popup, then await the matching navigation.
+
+```ts
+import { Page, PageNavigation, UserContext } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const openReceipt = Effect.fn("openReceipt")(
+  function*(context: UserContext.ObservedUserContext, opener: Page.Page) {
+    const receipt = yield* PageNavigation.next(context, {
+      url: "https://shop.example.com/receipt",
+      waitUntil: "commit"
+    })
+    yield* opener.getByRole("link", { name: "Receipt" }).click()
+    return yield* receipt
+  }
+)
+```
 
 On Chromium, a popup's opener keeps rendering, since a context Strider creates there emulates focus by default
 ([`focus: "emulated"`](/docs/tools/testing#concurrent-pages)). In a context made with `focus: "system"`, it stops

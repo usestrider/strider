@@ -146,6 +146,10 @@ export interface ConnectOptions extends Browser.ConnectOptions {
  *   context's `pages`.
  * - A context's cookie list is the cookies its open pages are sent, and a host-only cookie is set as a domain
  *   cookie.
+ * - A plain `page.reload()` refetches the main document without `If-Modified-Since` or `If-None-Match`. WebKit can
+ *   reuse eligible subresources from its memory cache or revalidate them with those conditional headers. The
+ *   launched MiniBrowser has no HTTP disk cache, so neither documents nor `fetch()` responses can come from that
+ *   cache.
  * - MiniBrowser's automation session is always ephemeral, so `CacheStorage` entries do not survive a reload (and
  *   subsequent writes to the same cache name read back empty), and the origin-private file system
  *   (`storageState.opfs`) is unavailable both because WebKitGTK disables `StorageAPI` and `FileSystem` by default
@@ -330,6 +334,8 @@ export const layerConfig = (
  * - `goto` navigates by setting `location.href`, and fails with `Unsupported` for a fragment of the current
  *   document. Stock WebKit reports no same-document navigation, so `page.url` doesn't follow `history.pushState`
  *   either.
+ * - A plain `page.reload()` refetches the main document without `If-Modified-Since` or `If-None-Match`. WebKit can
+ *   reuse eligible subresources from its memory cache or revalidate them with those conditional headers.
  * - After a failed load, the failed navigation's document is the browser's error page, at `about:blank`.
  * - `screenshot` writes PNG, and JPEG or WebP re-encoded from it in the page by WebKit's own encoder.
  * - An `alert` the page opens stops its scripts, unreported, until a person dismisses it.

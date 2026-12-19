@@ -10,7 +10,7 @@ import {
   type Dialog,
   Expect,
   FileInput,
-  type PageNavigation,
+  PageNavigation,
   Reason,
   Target,
   type Url,
@@ -379,6 +379,36 @@ describe("PendingNavigation", () => {
         Effect.provideService(BrowserClock.CurrentClock, h.clock)
       )
     }))
+
+  for (const preset of ["strict", "local"] as const) {
+    it.effect(`formats a committed navigation's unfinished load hint under ${preset}`, () =>
+      Effect.gen(function*() {
+        const h = yield* makeHarness()
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const url = "https://example.com/unfinished?token=navigation-query-marker#navigation-fragment-marker"
+          const wait = yield* PageNavigation.next(page, { waitUntil: "load" }).pipe(
+            Deadline.within("200 millis"),
+            Diagnostics.withPreset(preset)
+          )
+          yield* h.startNavigation(page.id, "nav-incomplete", url)
+          yield* h.commitNavigation(page.id, "nav-incomplete", "doc-incomplete", url)
+          yield* TestClock.adjust("200 millis")
+          const error = yield* Effect.flip(wait)
+          assert(Deadline.isTimeout(error))
+          assert.strictEqual(error.phase, "waitingForEvent")
+          const hint = Option.getOrThrow(error.hint)
+          assert.include(hint, "its document hadn't reached load")
+          assert.include(error.message, hint)
+          if (preset === "local") {
+            assert.include(hint, url)
+          } else {
+            assert.notInclude(hint, "navigation-query-marker")
+            assert.notInclude(hint, "navigation-fragment-marker")
+          }
+        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+      }))
+  }
 
   it.effect("redacts credentials, fragment, and query values in Timeout under strict preset and shows whole URL under local", () =>
     Effect.gen(function*() {

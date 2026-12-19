@@ -167,7 +167,8 @@ const keepingBrowserOwned = (
 const changedTo = (
   paused: Model.PausedRequestEvent,
   change: (request: HttpClientRequest.HttpClientRequest) => HttpClientRequest.HttpClientRequest,
-  previous: Model.ChangedRequest | undefined
+  previous: Model.ChangedRequest | undefined,
+  preset: Diagnostics.Preset
 ): Effect.Effect<Model.ChangedRequest, Undecidable> =>
   Effect.gen(function*() {
     const original = unchanged(paused)
@@ -175,7 +176,13 @@ const changedTo = (
     const request = keepingBrowserOwned(change(base), original)
     const url = (request: HttpClientRequest.HttpClientRequest) =>
       Effect.map(HttpClientRequest.toWeb(request), (web) => web.url).pipe(
-        Effect.mapError((error) => new Undecidable({ message: `its URL doesn't parse: ${error.message}` }))
+        Effect.mapError((error) =>
+          new Undecidable({
+            message: preset === "local" && error.message !== ""
+              ? `its URL doesn't parse: ${error.message}`
+              : `its URL doesn't parse (${Redaction.describeUrl(request.url, preset)})`
+          })
+        )
       )
     // A fragment is never sent: the routes below see the URL without it, and one that changes only the fragment
     // changes nothing the browser is sent
@@ -188,7 +195,13 @@ const changedTo = (
         body = new Uint8Array(0)
       } else {
         const web = yield* HttpClientRequest.toWeb(request).pipe(
-          Effect.mapError((error) => new Undecidable({ message: `its body can't be sent: ${error.message}` }))
+          Effect.mapError((error) =>
+            new Undecidable({
+              message: preset === "local" && error.message !== ""
+                ? `its body can't be sent: ${error.message}`
+                : "its body can't be sent"
+            })
+          )
         )
         body = yield* bytesOf(web)
       }
@@ -219,8 +232,13 @@ const changedTo = (
         ...HeaderFields.of(HeaderFields.fieldsOf(request.headers))
       }),
       body: Option.fromUndefinedOr(body),
+      preset,
       decision: new URL(after).protocol !== new URL(before).protocol
-        ? Result.fail(`its new URL, ${after}, has another scheme than the request's, ${before}`)
+        ? Result.fail((shown: Diagnostics.Preset) =>
+          `its new URL, ${Redaction.describeUrl(after, shown)}, has another scheme than the request's, ${
+            Redaction.describeUrl(before, shown)
+          }`
+        )
         : Result.succeed({
           _tag: "Continue",
           overrides: Option.some({
@@ -234,10 +252,13 @@ const changedTo = (
   })
 
 /** Continuing a changed request, unless it can't be continued with its changes. */
-const continued = (changed: Model.ChangedRequest): Effect.Effect<Adapter.Decision, Undecidable> =>
+const continued = (
+  changed: Model.ChangedRequest,
+  preset: Diagnostics.Preset
+): Effect.Effect<Adapter.Decision, Undecidable> =>
   Result.isSuccess(changed.decision)
     ? Effect.succeed(changed.decision.success)
-    : Effect.fail(new Undecidable({ message: changed.decision.failure }))
+    : Effect.fail(new Undecidable({ message: changed.decision.failure(preset) }))
 
 /**
  * The adapter's decision for a route's, about the request as the routes before it changed it. `continue` sends
@@ -246,7 +267,8 @@ const continued = (changed: Model.ChangedRequest): Effect.Effect<Adapter.Decisio
 const toAdapter = (
   data: Exclude<RouteDecision.Data, { readonly _tag: "Fallthrough" | "FallthroughWith" }>,
   paused: Model.PausedRequestEvent,
-  changed: Model.ChangedRequest | undefined
+  changed: Model.ChangedRequest | undefined,
+  preset: Diagnostics.Preset
 ): Effect.Effect<Adapter.Decision, Undecidable> =>
   Effect.gen(function*() {
     switch (data._tag) {
@@ -255,9 +277,9 @@ const toAdapter = (
           ? { _tag: "CancelAuth" }
           : changed === undefined
           ? { _tag: "Continue", overrides: Option.none() }
-          : yield* continued(changed)
+          : yield* continued(changed, preset)
       case "ContinueWith": {
-        return yield* continued(yield* changedTo(paused, data.change, changed))
+        return yield* continued(yield* changedTo(paused, data.change, changed, preset), preset)
       }
       case "ContinueResponse": {
         let headers: Record<string, string> | undefined
@@ -413,7 +435,7 @@ export const register = <E, R, P extends Route.Phase>(
     // object is used as given
     const filter = typeof given === "string" ? BaseUrl.pattern(given, BaseUrl.of(owner.routes)) : given
     const filterSnapshot = typeof given === "string" ? UrlPattern.snapshot(filter) : snapshot
-    const pattern = Redaction.routePattern(filterSnapshot, "local")
+    const pattern = Redaction.routePattern(filterSnapshot, preset)
     const matches = yield* Effect.try({
       try: () => typeof given === "string" ? UrlPattern.compileString(filter) : prepared.compile(),
       catch: (error) => {
@@ -467,6 +489,7 @@ export const register = <E, R, P extends Route.Phase>(
     })
     const route: Model.RouteEntry = {
       phase,
+      preset,
       matches,
       ask: (obligation, paused, changed) =>
         Effect.suspend((): Effect.Effect<Model.RouteAnswer> => {
@@ -494,9 +517,13 @@ export const register = <E, R, P extends Route.Phase>(
           Effect.provideContext(handler(given).pipe(Operation.apart(owner.operation, budget)), context)
         )
         const exit = yield* Fiber.await(fiber).pipe(BrowserClock.timeoutOn(clock, Duration.toMillis(budget)))
-        const described = `${owner.operation}: the route ${pattern} didn't decide ${request.method} ${request.url}`
         const failed = (why: string, cause: Cause.Cause<unknown> = Cause.empty) =>
-          Effect.as(Handlers.report(`${described}: ${why}, so it continues`, cause), { _tag: "Failed" } as const)
+          Handlers.report(
+            `${owner.operation}: the route ${pattern} didn't decide ${request.method} ${
+              Redaction.describeUrl(request.url, preset)
+            }: ${why}, so it continues`,
+            cause
+          ).pipe(Diagnostics.withPreset(preset), Effect.as({ _tag: "Failed" } as const))
         if (Option.isNone(exit)) {
           yield* Fiber.interrupt(fiber)
           return yield* failed(`it took more than ${Duration.format(budget)}`)
@@ -514,11 +541,14 @@ export const register = <E, R, P extends Route.Phase>(
           return yield* failed(`its decision, ${data._tag}, isn't one for the ${paused.phase} phase`)
         }
         if (data._tag === "FallthroughWith") {
-          const next = yield* changedTo(paused, data.change, changed).pipe(Effect.exit)
+          const next = yield* changedTo(paused, data.change, changed, preset).pipe(Effect.exit)
           if (Exit.isFailure(next)) return yield* failed("its change couldn't be made", next.cause)
           return { _tag: "Fallthrough", changed: next.value } as const
         }
-        const decision = yield* toAdapter(data, paused, changed).pipe(Effect.provideContext(context), Effect.exit)
+        const decision = yield* toAdapter(data, paused, changed, preset).pipe(
+          Effect.provideContext(context),
+          Effect.exit
+        )
         if (Exit.isFailure(decision)) return yield* failed("its decision couldn't be made", decision.cause)
         return { _tag: "Decided", decision: decision.value } as const
       }

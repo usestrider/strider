@@ -1192,7 +1192,7 @@ An entry with no marker is open.
 **Q156. The model's own log uses the layer's diagnostics preset** (Ours). A route decision the backend refused is logged by the model's fiber, which runs with the layer's context, so `Diagnostics.withPreset` around an operation doesn't reach it.
 - *We:* as above.
 - *Reconsider:* carrying the preset with the route's declaration.
-- **Kept**: the *We* line is the decision.
+- **Resolved** in `f3ea0b869`: the warning for a refused decision uses the deciding route's registration preset. The warning for unapplied pending changes uses the preset of the last route to update them. Both apply that preset to URLs in the adapter's refusal text.
 
 **Q157. Vitest copies each attached file into `.vitest/attachments`** (Ours, from Vitest). `recordArtifact` with a path copies the file under the project root, named by its hash.
 - *Seen:* the `TestRun.attach` test.

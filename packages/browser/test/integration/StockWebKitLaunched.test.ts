@@ -865,6 +865,37 @@ describe("Stock WebKit, launched in automation mode", () => {
       })), timeout)
 
     it.effect(
+      "keeps concurrent page navigation and closure on their own windows",
+      () =>
+        launched(Effect.gen(function*() {
+          const { origin } = yield* site
+          const context = yield* Browser.newContext()
+          const openPages = yield* Effect.forEach([1, 2, 3, 4, 5], (index) =>
+            Effect.gen(function*() {
+              const page = yield* context.newPage
+              const marks = page.evaluateInMainWorld(() =>
+                Object.getOwnPropertyNames(window).filter((name) => name.startsWith("__strider_page_"))
+              )
+              assert.isEmpty(yield* marks)
+              const title = `page ${index}`
+              yield* page.goto(fixtureUrl(origin, `<title>${title}</title>`), { waitUntil: "load" })
+              assert.strictEqual(yield* page.title, title)
+              assert.isEmpty(yield* marks)
+              return { page, title }
+            }), { concurrency: "unbounded" })
+          const [closed, ...peers] = openPages
+          yield* closed!.page.close()
+          assert.sameMembers((yield* context.pages).map(({ id }) => id), peers.map(({ page }) => page.id))
+          yield* Effect.forEach(peers, ({ page, title }) =>
+            Effect.gen(function*() {
+              yield* page.goto(fixtureUrl(origin, `<title>${title} again</title>`), { waitUntil: "load" })
+              assert.strictEqual(yield* page.title, `${title} again`)
+            }), { concurrency: "unbounded", discard: true })
+        })),
+      timeout
+    )
+
+    it.effect(
       "names itself, has its first tab, and drives a page with input the page trusts",
       () =>
         launched(Effect.gen(function*() {
@@ -1011,6 +1042,20 @@ describe("Stock WebKit, launched in automation mode", () => {
             assert.strictEqual(yield* page.getByRole("heading").readText, "Policy")
             assert.strictEqual(yield* page.evaluateInMainWorld(large.fn), large.length)
           }))
+        })),
+      timeout
+    )
+
+    it.effect(
+      "returns a 100 MiB string from evaluateInMainWorld within the default deadline",
+      () =>
+        launched(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const length = 100 * 1024 * 1024
+          const value = yield* page.evaluateInMainWorld((size) => "a".repeat(size), length)
+          assert.strictEqual(value.length, length)
+          assert.strictEqual(value[0], "a")
+          assert.strictEqual(value[length - 1], "a")
         })),
       timeout
     )

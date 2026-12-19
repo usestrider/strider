@@ -1,6 +1,6 @@
 /** Response body subscriptions without a browser: collection ends with borrowed inspect access. */
 import { assert, describe, it } from "@effect/vitest"
-import { Deadline, NetworkResponse, type Page, type Target, type Url } from "@usestrider/browser"
+import { Deadline, Diagnostics, NetworkResponse, type Page, type Target, type Url } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -61,7 +61,7 @@ const setup = (
     runtime: { backend: "test", model: { adapter } } as unknown as Runtime.Runtime
   })
   const publishWith = Effect.fnUntraced(function*(
-    ended: Model.HopEnd = {
+    ended: Model.HopEnd | null = {
       _tag: "Finished",
       transferBytes: Option.some(1),
       bodyBytes: Option.some(1)
@@ -69,7 +69,7 @@ const setup = (
     fulfilled: Option.Option<Uint8Array> = Option.none()
   ) {
     const end = yield* Deferred.make<Model.HopEnd>()
-    yield* Deferred.succeed(end, ended)
+    if (ended !== null) yield* Deferred.succeed(end, ended)
     Events.publish(channel, {
       response: observedResponse,
       hop: { request: { method: "GET" }, end, fulfilled } as unknown as Model.HopEntry
@@ -356,12 +356,39 @@ describe("the body of a response a route fulfilled", () => {
     })))
 })
 
+for (const preset of ["strict", "local"] as const) {
+  it.live(`formats the captured response's unfinished body hint under ${preset}`, () =>
+    Effect.scoped(Effect.gen(function*() {
+      const url = "https://example.test/data?token=response-query-marker"
+      const observed = new NetworkResponse.NetworkResponse({ ...response, url: url as Url.Url })
+      const world = setup(bytes, Option.none(), undefined, undefined, observed)
+      const wait = yield* NetworkResponse.next(world.page, { url, body: (message) => message.text }).pipe(
+        Deadline.within("50 millis"),
+        Diagnostics.withPreset(preset)
+      )
+      yield* world.publishWith(null)
+      const error = yield* Effect.flip(wait)
+      assert(Deadline.isTimeout(error))
+      assert.strictEqual(error.phase, "waitingForEvent")
+      const hint = Option.getOrThrow(error.hint)
+      assert.include(hint, "its body hadn't finished loading")
+      assert.include(error.message, hint)
+      if (preset === "local") {
+        assert.include(hint.split("; ")[0], url)
+        assert.include(hint.split("; ")[1], url)
+      } else {
+        assert.notInclude(hint, "response-query-marker")
+      }
+    })))
+}
+
 it.live("names the URL pattern and status a timed-out response wait was for", () =>
   Effect.gen(function*() {
     const world = setup(bytes, Option.none())
     const hintOf = <A, E, R>(wait: Effect.Effect<Effect.Effect<A, R>, E, Scope.Scope>) =>
       Effect.scoped(Effect.gen(function*() {
-        const error = yield* Effect.flatten(wait.pipe(Deadline.within("20 millis"))).pipe(Effect.flip)
+        const error = yield* Effect.flatten(wait.pipe(Deadline.within("20 millis"), Diagnostics.withPreset("local")))
+          .pipe(Effect.flip)
         assert(Deadline.isTimeout(error))
         return Option.getOrUndefined(error.hint)
       }))

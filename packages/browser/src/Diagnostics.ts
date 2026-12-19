@@ -4,10 +4,11 @@
  * Every failure carries its operation's record as `diagnostics`, which says, for an action, whether the input was
  * sent. `CurrentPreset` decides how much of a URL or URL pattern is shown: in an operation's span attributes, wherever
  * Effect's logger, formatter, or inspection shows a `NetworkRequest` or `NetworkResponse`, in the errors of connecting
- * to a browser's endpoint, in URL and URL-pattern `InvalidInput` errors, in `RouteError.pattern`, and in exported
- * traces. Under `"strict"`, the default, `url.full` keeps a URL's origin and path with each query value redacted, and
- * validation errors, `RouteError.pattern`, and `browser.route.pattern` also withhold unparseable or unsafe inputs;
- * under `"local"` they're shown whole.
+ * to a browser's endpoint, in URL and URL-pattern validation errors, in navigation and tag insertion failures,
+ * in `RouteError.pattern`, in route warnings and event-wait timeout hints, and in exported traces.
+ * Under `"strict"`, the default, `url.full` keeps a URL's origin and path with each query value redacted. Diagnostics
+ * such as validation errors, navigation and tag insertion failures, and event-wait hints also withhold unparseable
+ * or unsafe inputs. Under `"local"`, these diagnostics show the full URL or pattern.
  *
  * @stability unstable
  * @since 0.1.0
@@ -177,17 +178,18 @@ export class Diagnostics extends Schema.Class<Diagnostics>("@usestrider/browser/
 }) {}
 
 /**
- * Schema for how much of a URL or URL pattern Strider shows in its spans, logs, connect and validation errors,
- * `RouteError.pattern`, and exported traces.
+ * Schema for how much of a URL or URL pattern Strider shows in spans, logs, diagnostic messages, and exported traces.
  *
  * **Details**
  *
  * - `"strict"`: ordinary URLs (`url.full`, logs, inspection) keep their origin and path, with each query value
- *   `REDACTED` and no credentials or fragment. URL and URL-pattern `InvalidInput` errors, `RouteError.pattern`, and
- *   `browser.route.pattern` also redact or withhold unparseable, `javascript:`, unsafe `about:`, and non-authority
- *   URLs, `data:` payloads, opaque route patterns, and raw runtime `URLPattern` error text. For production, exported
- *   traces, and agents.
- * - `"local"`: URLs and patterns are shown whole. For a developer's own machine.
+ *   `REDACTED` and no credentials or fragment. URL and pattern validation diagnostics, navigation and tag insertion
+ *   failures, route warnings, event-wait hints, invalid CLI `--site` errors, and toolkit `control` mismatches
+ *   also redact or withhold unparseable or non-authority URLs, `javascript:` and unsafe `about:` URLs, `data:`
+ *   payloads, and opaque patterns. For production, exported traces, and agents.
+ * - `"local"`: URL and pattern redaction is off. For a developer's own machine.
+ *
+ * Chromium WebUI navigation refusals name the host under both presets.
  *
  * Text passed as `Redacted` stays redacted under both, except in an exported trace's DOM snapshots: there,
  * `"local"` shows the values of password inputs and of fields filled with `Redacted` text.
@@ -199,8 +201,7 @@ export class Diagnostics extends Schema.Class<Diagnostics>("@usestrider/browser/
 export const Preset = Schema.Literals(["local", "strict"])
 
 /**
- * How much of a URL or URL pattern Strider shows in its spans, logs, connect and validation errors,
- * `RouteError.pattern`, and exported traces.
+ * How much of a URL or URL pattern Strider shows in spans, logs, diagnostic messages, and exported traces.
  *
  * @stability unstable
  * @category models
@@ -221,8 +222,28 @@ export type Preset = typeof Preset.Type
  * reads it at route registration or when a handler's `requestBody`/`responseBody` read fails: under `"strict"`,
  * credentials, query values, fragments, `data:` payloads, unparseable inputs, `javascript:`, unsafe `about:`,
  * non-authority URLs, non-hierarchical `URLPattern` objects, `RegExp` route patterns, and raw runtime `URLPattern`
- * error text are redacted or withheld. Exported traces read it at `exportTrace` time for step params (including
- * `browser.route.pattern`) and recorded step error messages.
+ * error text are redacted or withheld.
+ *
+ * Navigation and tag insertion failures use the preset active when they occur for the reason's `url` or `blocked`
+ * field and its message. Under `"strict"`, a withheld navigation URL is `None`, a withheld tag URL is `REDACTED`,
+ * and CSP keywords such as `inline` stay visible.
+ *
+ * Locator descriptions in spans, errors, capture hints, handler diagnostics, and expectation subjects and
+ * diagnostic observations follow the preset. Under `"strict"`, URL details follow the same rules and locator
+ * RegExp arguments become `REDACTED`.
+ * URL-bearing selector attributes such as `href` and `src` give relative and scheme-prefixed URLs context,
+ * including with CSS namespace prefixes and XPath `contains` and `starts-with`. Strict keeps the relative
+ * path and any explicit host and port, drops credentials and fragments, and redacts query values. CSS `*=` and
+ * `$=` and XPath `contains` on URL attributes also redact bare query values and ambiguous value tails, such as
+ * text before a query separator or a token ending in Base64 padding. The URL rules apply to each URL in
+ * `ping` and `srcset` and to recognizable URLs in ordinary attributes. Labels such as `Tel:` or
+ * `About: our team` stay visible.
+ *
+ * Route warnings use the preset at registration. A warning about a refused decision uses the deciding route's
+ * preset. A warning about pending changes that couldn't be applied uses the preset of the last route to update
+ * those changes. Event-wait hints use the preset at subscription. Invalid CLI `--site` values and toolkit
+ * `control` mismatches use the preset in force when the command runs. Exported traces read it at `exportTrace` time
+ * for step params (including `browser.route.pattern`) and recorded step error messages, including event-wait timeouts.
  *
  * @stability unstable
  * @category references

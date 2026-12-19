@@ -63,6 +63,7 @@ import type { Locate, Owner } from "./locatorOwner.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Recorders from "./recorders.ts"
+import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
 import * as Snapshots from "./snapshot.ts"
 import { describeSteps, matcher, place, queries, type Relative, roleStep, selectorStep } from "./steps.ts"
@@ -383,6 +384,16 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return Option.getOrElse(this.label, () => `page.${describeSteps(this.steps)}`)
   }
 
+  get diagnosticDescription(): Redaction.LocatorDescription {
+    return Redaction.makeLocatorDescription(
+      this.displayName,
+      Option.match(this.label, {
+        onNone: () => `page.${describeSteps(this.steps, "strict")}`,
+        onSome: (label) => Redaction.locatorDescription(label, "strict")
+      })
+    )
+  }
+
   private with(steps: ReadonlyArray<Engine.Step>) {
     return new LocatorImpl(this.owner, steps)
   }
@@ -609,7 +620,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       })
     })).pipe(
       Operation.named(operation, {
-        attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
+        attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.diagnosticDescription }
       })
     )
   }
@@ -703,7 +714,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         return new LocatorImpl(this.owner, steps)
       }
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.diagnosticDescription }
     }))
   }
   get readText() {
@@ -755,7 +766,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       }
       return yield* this.unmatched(operation, taken.response, id)
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.diagnosticDescription }
     }))
   }
 
@@ -805,7 +816,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       }
       return yield* this.callOnMatch(operation, found, fn, args, result, world, record, then)
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.diagnosticDescription }
     }))
   }
 
@@ -983,7 +994,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         return yield* Tags.insert<A>(owner.runtime, realm, owner.page, tag, record)
       }).pipe(Effect.mapError(Tags.fail(record, (reason) => this.error(operation, reason, id))))
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.diagnosticDescription }
     }))
   }
 
@@ -1050,7 +1061,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       ))
       return value as JSHandle.Serialized<B>
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.diagnosticDescription }
     }))
   }
 
@@ -1362,7 +1373,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     }).pipe(
       Effect.raceFirst(Runtime.pageEnded(owner.page)),
       Operation.named(operation, {
-        attributes: { "browser.page.id": owner.page.id, "browser.locator": this.displayName }
+        attributes: { "browser.page.id": owner.page.id, "browser.locator": this.diagnosticDescription }
       }),
       Effect.provideService(Recorders.CurrentSubject, Option.some({ steps: this.steps, secret: false }))
     )
@@ -1490,14 +1501,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               "gesture" as const
             )
             : Effect.andThen(io.disarm, this.syntheticDrag(to, options, record, io.unconfirmed, io.sourceFrame)),
-        position: options?.position
+        position: options?.position,
+        attributes: {
+          "browser.locator.target": to.diagnosticDescription,
+          "browser.drag.steps": steps,
+          "browser.drag.html": html
+        }
       }
-    ).pipe(
-      Effect.annotateSpans({
-        "browser.locator.target": to.displayName,
-        "browser.drag.steps": steps,
-        "browser.drag.html": html
-      })
     )
   }
 
@@ -1636,7 +1646,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               ? Effect.succeed(found)
               : Effect.fail(this.error(
                 operation,
-                new Locator.NoMatch({ hint: `${locator.displayName} matched no one element as the drag began` }),
+                Redaction.presetReason((preset) =>
+                  new Locator.NoMatch({
+                    hint: `${locator.diagnosticDescription[preset]} matched no one element as the drag began`
+                  })
+                ),
                 id
               ))
           )
@@ -1774,12 +1788,19 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     id: Diagnostics.OperationId,
     dispatch?: Diagnostics.DispatchState
   ) {
-    return new Locator.LocatorError({
+    const display = this.diagnosticDescription
+    const active = Redaction.presetNow()
+    const error = new Locator.LocatorError({
       operation,
-      locator: this.displayName,
+      locator: display[active],
       reason,
       diagnostics: Operation.diagnostics(id, { dispatch })
     })
+    return Redaction.withErrorMessage(
+      error,
+      (preset) => `${operation} ${display[preset]}: ${Redaction.errorMessage(reason, reason.message, preset)}`,
+      active === "local" ? active : undefined
+    )
   }
 
   strict(operation: string, response: Extract<Engine.Response, { _tag: "Strict" }>, id: Diagnostics.OperationId) {
@@ -1790,7 +1811,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       new Locator.StrictViolation({
         count: response.count,
         candidates: response.candidates,
-        suggestions: visible === 1 ? [`${this.displayName}.filter({ visible: true })`] : [],
+        suggestions: visible === 1
+          ? [`${this.diagnosticDescription[Redaction.presetNow()]}.filter({ visible: true })`]
+          : [],
         hint: response.frames !== undefined && visible !== 1
           ? `${response.count} elements match${where}, and a search across frames needs one frame; narrow the locator, or enter its frame with frame()`
           : visible === 1
@@ -1943,7 +1966,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       }
       return yield* answer(response, id)
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.diagnosticDescription }
     }))
   }
 
@@ -1954,15 +1977,17 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   ) {
     return this.error(
       operation,
-      new Reason.InvalidInput({
-        input: "selector",
-        expected: response.kind === "role"
-          ? "a role query with supported state filters"
-          : response.kind === "xpath"
-          ? "an XPath expression"
-          : "a CSS selector",
-        hint: `${JSON.stringify(response.selector)}: ${response.message}`
-      }),
+      Redaction.presetReason((preset) =>
+        new Reason.InvalidInput({
+          input: "selector",
+          expected: response.kind === "role"
+            ? "a role query with supported state filters"
+            : response.kind === "xpath"
+            ? "an XPath expression"
+            : "a CSS selector",
+          hint: Redaction.selectorError(response.selector, response.message, preset)
+        })
+      ),
       id
     )
   }
@@ -2074,7 +2099,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         Runtime.completesOnOwnClose(this.owner.page, () => true)
       )
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.diagnosticDescription }
     }))
   }
 
@@ -2154,6 +2179,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       >
       readonly position?: Mouse.Point | undefined
       readonly button?: Mouse.Button | undefined
+      readonly attributes?: Readonly<Record<string, unknown>> | undefined
     } = {}
   ) {
     const owner = this.owner
@@ -2258,7 +2284,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           Effect.onError((cause) =>
             guard && !Cause.hasInterruptsOnly(cause) ? io.disarm : Effect.void
           )
-        )
+        ),
+      { attributes: extra.attributes }
     )
   }
 
@@ -3061,6 +3088,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     >,
     extra: {
       readonly redacted?: boolean
+      readonly attributes?: Readonly<Record<string, unknown>> | undefined
       readonly result?: (ready: Extract<Engine.Response, { _tag: "Ready" }>) => A
     } = {}
   ) {
@@ -3151,12 +3179,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       // What the input sent in this round may have done, as `perform` says it (`io.unconfirmed`)
       let unconfirmed = sentInput
       // The record's phase says where the action stopped; the hint says why, from what it saw
-      const hint = (noDocument?: string, pendingNavigation = false): Option.Option<string> => {
+      const hint = (noDocument?: string, pendingNavigation = false): Operation.TimeoutHint => {
         // Input that may have reached the page: a timeout after it can't say the action didn't happen. The action's
         // wait and `perform`'s own end at one deadline, in either order, so both give the same hint
         if (record.dispatch._tag === "MayHaveBeenSent") return Option.some(unconfirmed)
         if (pendingNavigation && noDocument !== undefined) return Option.some(noDocument)
         if (record.pendingNavigation !== undefined) return Option.some(record.pendingNavigation)
+        if (record.handlerHint !== undefined) return record.handlerHint
         const reasons = record.history.map((each) => each.value as Engine.NotReady)
         const last = reasons.at(-1)
         // A page that rendered no frame in some rounds and one in others renders too seldom to tell the element
@@ -3387,7 +3416,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             annotated = true
             annotatedAttempt = true
             yield* annotate({
-              title: `${operation.slice("Locator.".length)} ${this.displayName}`,
+              title: `${operation.slice("Locator.".length)} ${this.diagnosticDescription[Redaction.presetNow()]}`,
               point: first.value.response.point,
               box: this.boundingBox.pipe(
                 Effect.map(Option.map((box) => ({ x: box.x, y: box.y, width: box.width, height: box.height }))),
@@ -3732,10 +3761,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     }).pipe(
       Operation.named(operation, {
         attributes: {
-          "browser.locator": this.displayName,
+          "browser.locator": this.diagnosticDescription,
           "browser.page.id": owner.page.id,
           ...(options?.checks === undefined ? {} : { "browser.action.checks": JSON.stringify(options.checks) }),
-          ...(extra.redacted === true ? { "browser.action.redacted": true } : {})
+          ...(extra.redacted === true ? { "browser.action.redacted": true } : {}),
+          ...extra.attributes
         }
       }),
       // What a recording's DOM snapshots mark as the action's target

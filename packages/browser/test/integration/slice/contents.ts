@@ -11,6 +11,7 @@ import {
   ConsoleMessage,
   CookieJar,
   Deadline,
+  Diagnostics,
   Expect,
   JSHandle,
   Locator,
@@ -23,6 +24,7 @@ import {
   UncaughtException,
   Url
 } from "@usestrider/browser"
+import * as DateTime from "effect/DateTime"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -3095,7 +3097,7 @@ register(function (self, n) {
           }))
         }), timeout)
 
-      it.effect("finds test ids by pattern, and names the pattern when it matches several", () =>
+      it.effect("finds test ids by pattern and formats strict and local errors", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
@@ -3109,11 +3111,16 @@ register(function (self, n) {
             )
             assert.strictEqual(yield* page.getByTestId(/^row-/).count, 2)
             assert.strictEqual(yield* page.getByTestId(/^ROW-1$/i).readText, "a")
-            const error = reasonOf(
-              yield* Effect.exit(page.getByTestId(/^row-/i).readText)
-            ) as unknown as Locator.LocatorError
-            assert.strictEqual(error.reason._tag, "StrictViolation")
-            assert.strictEqual(error.locator, "page.getByTestId(/^row-/i)")
+            const readText = page.getByTestId(/^row-/i).readText
+            const strict = yield* Effect.flip(readText)
+            assert(Locator.isLocatorError(strict), String(strict))
+            assert.strictEqual(strict.reason._tag, "StrictViolation")
+            assert.strictEqual(strict.locator, "page.getByTestId(REDACTED)")
+
+            const local = yield* readText.pipe(Diagnostics.withPreset("local"), Effect.flip)
+            assert(Locator.isLocatorError(local), String(local))
+            assert.strictEqual(local.reason._tag, "StrictViolation")
+            assert.strictEqual(local.locator, "page.getByTestId(/^row-/i)")
           }))
         }), timeout)
 
@@ -6794,11 +6801,15 @@ register(function (self, n) {
           const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* Browser.newPage()
+            const target = DateTime.makeUnsafe((Math.floor(Date.now() / 1000) + 86_400) * 1000)
             yield* page.goto(
               fixtureUrl(
                 origin,
                 `<script>document.cookie = "plain=1; path=/"; ` +
-                  `document.cookie = "strict=2; path=/; SameSite=Strict"</script><p>hi</p>`
+                  `document.cookie = "strict=2; path=/; SameSite=Strict"; ` +
+                  `document.cookie = "persistent=3; path=/; expires=${
+                    DateTime.toDateUtc(target).toUTCString()
+                  }"</script><p>hi</p>`
               ),
               { waitUntil: "load" }
             )
@@ -6822,14 +6833,20 @@ register(function (self, n) {
               before.map((cookie) =>
                 cookie.name
               ),
-              ["plain", "strict"]
+              ["persistent", "plain", "strict"]
+            )
+            assert.deepStrictEqual(
+              before.map((cookie) => cookie.expires),
+              [Option.some(target), Option.none(), Option.none()]
             )
             yield* jar.clear
+            assert.deepStrictEqual(yield* jar.list, [])
             for (const cookie of listed) {
               yield* jar.set({
                 name: cookie.name,
                 value: cookie.value,
                 scope: { domain: cookie.domain, path: cookie.path },
+                expires: Option.getOrUndefined(cookie.expires),
                 httpOnly: cookie.httpOnly,
                 secure: cookie.secure,
                 sameSite: Option.getOrUndefined(cookie.sameSite)
