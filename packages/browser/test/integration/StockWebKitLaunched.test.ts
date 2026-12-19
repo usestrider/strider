@@ -992,7 +992,7 @@ describe("Stock WebKit, launched in automation mode", () => {
     )
 
     it.effect(
-      "applies a context's extra headers and init script to a popup's initial URL load",
+      "applies a context's extra headers, init script, and route to a popup's initial URL load",
       () =>
         launched(Effect.gen(function*() {
           const served = yield* site
@@ -1005,6 +1005,11 @@ describe("Stock WebKit, launched in automation mode", () => {
           const targetPath = `/fixture?html=${
             encodeURIComponent("<title>popup</title><script>window.__seenAtParse = window.injected</script>")
           }`
+          let routed = 0
+          yield* context.route(`${served.origin}/fixture*`, () =>
+            Effect.sync(() => {
+              routed++
+            }).pipe(Effect.andThen(Route.continue)))
           yield* page.evaluateInMainWorld((url) => {
             ;(window as unknown as { _popup: Window | null })._popup = window.open(url)
           }, `${served.origin}${targetPath}`).pipe(Page.withUserGesture)
@@ -1018,8 +1023,8 @@ describe("Stock WebKit, launched in automation mode", () => {
             seenAtParse: (window as unknown as { __seenAtParse?: number }).__seenAtParse
           }))
           assert.deepStrictEqual(
-            { foo: request?.headers["foo"], ...values },
-            { foo: "bar", injected: 123, seenAtParse: 123 }
+            { foo: request?.headers["foo"], ...values, routed },
+            { foo: "bar", injected: 123, seenAtParse: 123, routed: 1 }
           )
         })),
       timeout

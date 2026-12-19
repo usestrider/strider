@@ -52,6 +52,58 @@ const fixture = Effect.fnUntraced(function*(
   return { state, process, first, second, handles, scope }
 })
 
+const popupFixture = Effect.fnUntraced(function*(
+  f: Effect.Success<ReturnType<typeof fixture>>,
+  reply: (method: string) => Effect.Effect<void, Protocol.ProtocolError> = () => Effect.void
+) {
+  const popup = {
+    ...f.second,
+    popup: true,
+    ready: yield* Deferred.make<void, Adapter.AdapterError>(),
+    main: { id: f.second.id, children: new Set() }
+  } as State.PageEntry
+  const sent: Array<string> = []
+  const target = {
+    page: popup,
+    ended: false,
+    intercepts: [],
+    session: {
+      key: "popup",
+      send: () => Effect.succeed({ result: { value: 1 } }),
+      start: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.sync(() => {
+          sent.push(command.method)
+          return Effect.suspend(() => reply(command.method)).pipe(
+            Effect.as({
+              result: command.method === "Page.getResourceTree"
+                ? { frameTree: { frame: { id: "frame", loaderId: "loader", url: "about:blank", securityOrigin: "" } } }
+                : { result: { value: "complete" } },
+              received: 9
+            })
+          )
+        })
+    }
+  } as unknown as State.TargetEntry
+  popup.target = target
+  f.state.pages.set(popup.id, popup)
+  let setup: Effect.Effect<unknown, unknown> | undefined
+  const emitted: Array<Parameters<State.State["buffer"]["emit"]>[0]["_tag"]> = []
+  const state = {
+    ...f.state,
+    frames: new Map(),
+    navigations: new Map(),
+    documents: new Map(),
+    buffer: {
+      emit: (event: Parameters<State.State["buffer"]["emit"]>[0]) => emitted.push(event._tag),
+      flush: Effect.void,
+      start: (effect: Effect.Effect<unknown, unknown>) => {
+        setup = effect
+      }
+    }
+  } as unknown as State.State
+  return { popup, target, state, sent, emitted, setup: () => setup }
+})
+
 // A created page whose inspector identity has already arrived and been paired.
 const creationFixture = Effect.fnUntraced(function*(
   activate: Effect.Effect<unknown, Protocol.ProtocolError>,
@@ -728,47 +780,11 @@ describe("WebKit focus confirmation", () => {
         })
       })
       const f = yield* fixture(() => Effect.fail(error))
-      const popup = {
-        ...f.second,
-        popup: true,
-        ready: yield* Deferred.make<void, Adapter.AdapterError>(),
-        main: { id: f.second.id, children: new Set() }
-      } as State.PageEntry
-      const target = {
-        page: popup,
-        ended: false,
-        session: {
-          key: "popup",
-          send: () => Effect.succeed({ result: { value: 1 } }),
-          sendSequenced: () =>
-            Effect.succeed({
-              result: {
-                frameTree: { frame: { id: "frame", loaderId: "loader", url: "about:blank", securityOrigin: "" } }
-              },
-              received: 0
-            })
-        }
-      } as unknown as State.TargetEntry
-      popup.target = target
-      f.state.pages.set(popup.id, popup)
-      let setup: Effect.Effect<unknown, unknown> | undefined
-      const state = {
-        ...f.state,
-        frames: new Map(),
-        navigations: new Map(),
-        documents: new Map(),
-        buffer: {
-          emit: () => {},
-          flush: Effect.void,
-          start: (effect: Effect.Effect<unknown, unknown>) => {
-            setup = effect
-          }
-        }
-      } as unknown as State.State
-      const snapshot = yield* Targets.snapshot(state, target, true, Effect.void)
+      const { popup, state, target, setup } = yield* popupFixture(f)
+      const snapshot = yield* Targets.snapshot(state, target, true)
       yield* snapshot.apply
-      assert.isDefined(setup)
-      const pairing = yield* Effect.exit(setup!)
+      assert.isDefined(setup())
+      const pairing = yield* Effect.exit(setup()!)
       assert.strictEqual(pairing._tag, "Failure", "the Automation pairing command was rejected")
       assert.include(JSON.stringify(pairing), "InternalError")
       const settled = yield* Deferred.isDone(popup.initialization!)
@@ -776,6 +792,79 @@ describe("WebKit focus confirmation", () => {
       const operation = yield* State.pageOf(state, popup.id).pipe(Effect.exit)
       assert.strictEqual(operation._tag, "Failure", "settling the gate must preserve the pairing failure")
     }))
+
+  it.effect("starts pairing a popup with a declared viewport under system focus", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture(() => Effect.never, false)
+      f.state.registry.add(f.scope, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 400, height: 500, deviceScaleFactor: 1, mobile: false }
+      }, f.state.ids.registration())
+      const { popup, setup, state, target } = yield* popupFixture(f)
+      assert.isFalse(Focus.focusEmulated(state, popup))
+      const snapshot = yield* Targets.snapshot(state, target, true)
+      yield* snapshot.apply
+      assert.isDefined(setup())
+      assert.isDefined(popup.initialization)
+      assert.isFalse(yield* Deferred.isDone(popup.initialization!))
+    }))
+
+  for (const reject of [false, true]) {
+    it.effect(`pipelines popup declarations before runtime and console replay (declaration rejection: ${reject})`, () =>
+      Effect.gen(function*() {
+        const f = yield* fixture(() => Effect.never, false)
+        f.state.registry.add(f.scope, {
+          _tag: "Override",
+          override: { _tag: "ExtraHeaders", headers: { foo: "bar" } }
+        }, f.state.ids.registration())
+        f.state.registry.add(f.scope, {
+          _tag: "InitScript",
+          source: "window.injected = 123",
+          world: { _tag: "Main" },
+          phase: "user",
+          timing: "beforeAuthorScript",
+          workers: false,
+          after: []
+        }, f.state.ids.registration())
+        f.state.registry.add(f.scope, {
+          _tag: "Intercept",
+          patterns: ["*"],
+          phases: ["request"]
+        }, f.state.ids.registration())
+        const error = new Protocol.ProtocolError({
+          reason: new Protocol.Rejected({
+            method: "Page.setBootstrapScript",
+            reason: "Unrecognized",
+            code: -32000,
+            description: "InternalError"
+          })
+        })
+        const { emitted, popup, sent, state, target } = yield* popupFixture(f, (method) => {
+          assert.strictEqual(sent.at(-1), "Runtime.evaluate", "setup must write every command before awaiting replies")
+          return reject && method === "Page.setBootstrapScript" ? Effect.fail(error) : Effect.void
+        })
+        const snapshot = yield* Targets.snapshot(state, target, true)
+        assert.strictEqual(snapshot.through, 9)
+        assert.deepStrictEqual(sent, [
+          "Page.enable",
+          "Page.getResourceTree",
+          "Network.enable",
+          "Network.setExtraHTTPHeaders",
+          "Page.setBootstrapScript",
+          "Network.setInterceptionEnabled",
+          "Network.addInterception",
+          "Runtime.enable",
+          "Console.enable",
+          "Worker.enable",
+          "Runtime.evaluate"
+        ])
+        yield* snapshot.apply
+        assert.include(emitted, reject ? "PageInitializationFailed" : "PageReady")
+        assert.notInclude(emitted, reject ? "PageReady" : "PageInitializationFailed")
+        const readiness = yield* Deferred.await(popup.ready).pipe(Effect.exit)
+        assert.strictEqual(readiness._tag, reject ? "Failure" : "Success")
+      }))
+  }
 
   it.effect("fails an operation waiting on a popup's setup once the popup closes", () =>
     Effect.gen(function*() {
