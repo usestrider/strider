@@ -406,14 +406,14 @@ describe("Trace.exportTrace", () => {
         "data:; charset = utf-8; base64,dHJhY2U=",
         "data:text/plain; note=\"before, after\"; charset=utf-8,trace payload",
         "data:text/plain; charset=utf-8; ,trace payload"
-      ].map((url) => ({ name: "Error", message: `Not allowed to navigate top frame to data URL: ${url}` }))
+      ].map((url) => ({ name: "Error", message: `Refused to load ${url}` }))
       const { local, strict } = yield* exportedPageErrors(exceptions)
       assert.deepStrictEqual(local, exceptions)
       assert.deepStrictEqual(
         strict,
         exceptions.map(() => ({
           name: "Error",
-          message: "Not allowed to navigate top frame to data URL: data:REDACTED"
+          message: "Refused to load data:REDACTED"
         }))
       )
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest("").pipe(Layer.provideMerge(NodeServices.layer)))))

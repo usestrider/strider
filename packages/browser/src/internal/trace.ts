@@ -145,16 +145,16 @@ const urlScheme = /[a-z][a-z\d+.-]*:/.source
 const authorityUrl = String.raw`${urlScheme}\/\/`
 // A closing quote or bracket can end a scheme token, with sentence punctuation after it.
 const tokenEnd = /(?:["'`”’)\]}>]+[.,:;!?]*)?(?:\s|$)/.source
-const dataHeaderChar = /[^\s,"'`“”‘’<>()[\]{}]/.source
-// A header attached to the scheme can contain spaces even when it isn't a media type.
-// A semicolon followed by whitespace can end a standalone scheme source in a policy.
-const attachedDataHeader = String.raw`(?!;[ \t])${dataHeaderChar}+(?:[ \t](?:${dataHeaderChar}|[ \t])*)?`
+// In prose, require a data header before the comma so a standalone policy source cannot consume later prose.
+const compactDataHeader = /[^\s,"'`“”‘’<>()[\]{}]*/.source
 const mimeToken = /[!#$%&'*+.^_`|~a-z\d-]+/.source
 // The first literal comma starts the data payload even when it occurs inside a MIME parameter's quotes.
 const mimeValue = String.raw`(?:${mimeToken}|"(?:\\[^,\r\n]|[^"\\,\r\n])*(?:"|\\?(?=,)))`
 const mimeParameter = String.raw`;[ \t]*(?:${mimeToken}[ \t]*=[ \t]*${mimeValue}[ \t]*)?`
 const mediaType = String.raw`[ \t]*(?:${mimeToken}\/${mimeToken}[ \t]*)?(?:${mimeParameter})*(?:;[ \t]*base64[ \t]*)?`
-const dataUrl = String.raw`data:(?:${attachedDataHeader}|${mediaType}),`
+const dataUrl = String.raw`data:(?:${compactDataHeader}|${mediaType}),`
+// The label identifies the URL even when its header would be ambiguous in prose.
+const labeledDataUrl = /\b(data URL:[ \t]*)data:[^\r\n]*/.source
 const diagnosticUrl = String
   .raw`(?:${authorityUrl}|about:(?!;?${tokenEnd})|blob:(?=${authorityUrl}|null\/)|view-source:(?=${urlScheme}))`
 const quoteEnd = /(?=\)*(?:$|[\s,.:;!?\]<>]))/.source
@@ -169,7 +169,7 @@ const quotedScript = String.raw`(?<quote>["'\x60])${quotedScriptBody(asciiQuote)
 }`
 const diagnosticUrls = new RegExp(
   String
-    .raw`(${quotedScript})${quoteEnd}|\b(?:((?:${dataUrl}|javascript:(?!${tokenEnd}))[^\r\n]*)|${diagnosticUrl}[^\s"“”‘’<>]*)`,
+    .raw`${labeledDataUrl}|(${quotedScript})${quoteEnd}|\b(?:((?:${dataUrl}|javascript:(?!${tokenEnd}))[^\r\n]*)|${diagnosticUrl}[^\s"“”‘’<>]*)`,
   "gi"
 )
 // A V8 location identifies the URL even when its spelling would be ambiguous in prose.
@@ -183,7 +183,8 @@ const strictDiagnosticUrl = (url: string): string => Redaction.urlValue(url, "st
 
 /** Quoted script URLs can contain spaces. An unquoted script payload can run to the end of the line. */
 const redactDiagnosticUrls = (line: string, frame = false): string =>
-  line.replace(diagnosticUrls, (found, quoted?: string, _quote?: string, bareScript?: string) => {
+  line.replace(diagnosticUrls, (found, label?: string, quoted?: string, _quote?: string, bareScript?: string) => {
+    if (label !== undefined) return label + strictDiagnosticUrl(found.slice(label.length))
     if (quoted !== undefined) {
       const url = quoted.slice(1, -1)
       if (url.slice(url.indexOf(":") + 1).trim() === "") return quoted
