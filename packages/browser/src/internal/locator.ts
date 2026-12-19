@@ -2768,7 +2768,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           return { _tag: "NotReady", reason: { _tag: "NoMatch" } } as const
         }
         const frame = answer.value.value
-        if (checks.visible && frame.shown === "hidden") {
+        if (frame.shown === "boxless" || (checks.visible && frame.shown === "hidden")) {
           return { _tag: "NotReady", reason: { _tag: "NotVisible" } } as const
         }
         // The iframe moved into view: the point inside it is right, but the next round reads it again

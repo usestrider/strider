@@ -1234,9 +1234,12 @@ export interface ReadonlyLocator
  * `display: contents` has no box, so it needs a visible child element or visible text instead, and its action
  * point, its scrolling, and its viewport checks use what it renders. Pointer actions also check that the point receives input. Non-pointer actions do not hit-test: `fill` and `clear` check enabled,
  * editable, and not inert; `focus`, `press`, and `pressSequentially` check not inert; `blur` has no checks by default; `selectOption` checks enabled;
- * `selectText` checks only visibility; `scrollIntoView` checks stability, and waits for the element to have a layout box,
- * or a `display: contents` element for content it shows to have one.
- * `setInputFiles` runs no readiness checks.
+ * `selectText` checks only visibility; `scrollIntoView` checks stability. `setInputFiles` runs no readiness checks.
+ *
+ * Pointer actions, `scrollIntoView`, and the `inViewport` and `receivesPointer` checks require a layout box on
+ * the target and on each ancestor iframe. They wait with `NotVisible` while a box is missing, even with
+ * `checks: { visible: false }`. A `display: contents` target can use the boxes of its rendered content.
+ * With `inViewport` on, a zero-size box still reports `OutsideViewport` when no nonempty fragment is in view.
  *
  * **Gotchas**
  *
@@ -2064,10 +2067,9 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Details**
    *
-   * An element with `visibility: hidden` or no height is scrolled to. One with no layout box, such as one under
-   * `display: none`, makes the action wait for it to get one, whatever its `checks`, and time out with "The element
-   * isn't visible". A `display: contents` element has no box of its own, waits for content it shows to have one,
-   * and scrolls to what it renders.
+   * By default this scrolls even to an element with `visibility: hidden` or no height. If the target or an ancestor
+   * iframe has no layout box, as under `display: none`, the action waits with `NotVisible` for a box to appear,
+   * even with `checks: { visible: false }`. A `display: contents` target scrolls to the boxes of the content it renders.
    *
    * **Gotchas**
    *

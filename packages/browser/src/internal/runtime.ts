@@ -393,12 +393,14 @@ export interface Hop {
 }
 
 /**
- * How the iframes on the way show the document they lead to: hidden when one isn't rendered, rendered when one is
- * transparent, and nothing to say for a page's own document.
+ * How the iframes on the way show the document they lead to: boxless when one has no layout box, otherwise hidden
+ * when one isn't rendered, rendered when one is transparent, and nothing to say for a page's own document.
  */
 const frameShown = (hops: ReadonlyArray<Hop> | undefined): { readonly frameShown?: Engine.FrameShown } =>
   hops === undefined || hops.length === 0 ? {} : {
-    frameShown: hops.some((hop) => hop.shown === "hidden")
+    frameShown: hops.some((hop) => hop.shown === "boxless")
+      ? "boxless"
+      : hops.some((hop) => hop.shown === "hidden")
       ? "hidden"
       : hops.some((hop) => hop.shown === "rendered")
       ? "rendered"
@@ -662,7 +664,7 @@ type Element =
   | { readonly _tag: "Response"; readonly response: Engine.Response }
 
 const isFrameShown = (value: unknown): value is Engine.FrameShown =>
-  value === "visible" || value === "rendered" || value === "hidden"
+  value === "visible" || value === "rendered" || value === "hidden" || value === "boxless"
 
 export const elementIn = (
   runtime: Runtime,
@@ -1158,7 +1160,9 @@ const prepareRound = Effect.fnUntraced(function*(
     ((request.action._tag === "Point" && (request.action.position === null || request.checks.inViewport)) ||
       request.checks.receivesPointer)
   ) {
-    if (request.checks.visible && routed.hops.some((hop) => hop.shown === "hidden")) {
+    const unavailable = (shown: Engine.FrameShown | undefined) =>
+      shown === "boxless" || (request.checks.visible && shown === "hidden")
+    if (routed.hops.some((hop) => unavailable(hop.shown))) {
       return { _tag: "Prepared", clip: undefined, frameOrigin: undefined } as const
     }
     const targetFrame = routed.hops.at(-1)?.frame ?? page.id
@@ -1212,7 +1216,7 @@ const prepareRound = Effect.fnUntraced(function*(
       }
       // Steps that find another iframe than the route's would read another frame's geometry: route again
       if (answer.value.value.held !== true) return { _tag: "Moved" } as const
-      if (request.checks.visible && answer.value.value.shown === "hidden") return { _tag: "Moved" } as const
+      if (unavailable(answer.value.value.shown)) return { _tag: "Moved" } as const
       if (answer.value.value.scrolled) {
         return {
           _tag: "Answer",
