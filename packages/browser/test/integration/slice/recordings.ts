@@ -468,6 +468,37 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
           })),
         timeout
       )
+      it.effect(
+        "exports a frame locator's tag failure under the preset active at export",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const served = yield* site
+            yield* page.goto(
+              `${served.origin}/fixture?html=${
+                encodeURIComponent(`<iframe src="${served.origin}/fixture?html=frame"></iframe>`)
+              }`,
+              { waitUntil: "load" }
+            )
+            const trace = yield* Trace.record(page).pipe(Diagnostics.withPreset("local"))
+            const payload = "frame-script-payload-secret"
+            const error = yield* page.frame(page.locator("iframe")).addScriptTag({
+              url: `javascript:void('${payload}')`
+            })
+              .pipe(Diagnostics.withPreset("local"), Effect.flip)
+            assert(error._tag === "LocatorError" && error.reason._tag === "ResourceFailed", String(error))
+            assert.include(error.message, payload)
+            const out = path.join(directory(), "strict.zip")
+            yield* trace.exportTrace(out).pipe(Diagnostics.withPreset("strict"))
+            const content = text((yield* unzip(out)).get("trace.trace"))
+            const failure = lines(new TextEncoder().encode(content)).find((event) =>
+              event.type === "after" && event.error
+            )
+            assert.include(failure?.error?.message, "REDACTED didn't load")
+            assert.notInclude(content, payload)
+          })),
+        timeout
+      )
 
       for (
         const [source, boundary] of [
