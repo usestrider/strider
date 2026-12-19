@@ -6313,6 +6313,69 @@ describe("CdpAdapter handles", () => {
 })
 
 describe("CDP request attribution snapshots", () => {
+  for (const order of ["pause first", "network first", "missing network event", "missing network id"] as const) {
+    it.effect(`publishes the first dedicated-worker route snapshot with ${order}`, () =>
+      Effect.gen(function*() {
+        const { state, target, page, facts } = yield* withPage()
+        target.page = page
+        const worker: State.TargetEntry = {
+          ...target,
+          kind: "worker",
+          attachedBy: target,
+          ownerFrameId: "T1",
+          session: { ...session, key: "worker" as Protocol.SessionKey }
+        }
+        state.targets.set(worker.session, worker)
+        worker.realm = Tree.addRealm(state, {
+          uniqueId: "worker-realm",
+          contextId: 1,
+          target: worker,
+          frame: undefined,
+          world: { _tag: "Main" },
+          origin
+        })
+        state.registry.add({ _tag: "Page", page: page.id }, {
+          _tag: "Intercept",
+          patterns: ["*"],
+          phases: ["request"]
+        }, state.ids.registration())
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const request = { ...sent(`${origin}/data`), frameId: undefined, requestId: "38910.4" }
+        const network = () => handlers.apply("Network.requestWillBeSent", request, { state, target: worker, received: 0 })
+        if (order === "network first") network()
+        // Chromium pauses on the page with its frameId and reports the same Network id on the worker without a frameId.
+        handlers.apply("Fetch.requestPaused", {
+          requestId: "interception-job-18.0",
+          ...(order === "missing network id" ? {} : { networkId: request.requestId }),
+          frameId: "T1",
+          resourceType: "XHR",
+          request: request.request
+        }, { state, target, received: 0 })
+        yield* state.buffer.flush
+        const snapshots = () =>
+          facts.flatMap((fact) =>
+            fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" ? [fact.subject.request] : []
+          )
+        if (order === "pause first") {
+          network()
+          yield* state.buffer.flush
+        }
+        if (order === "missing network event") yield* TestClock.adjust("50 millis")
+        const published = facts.find((fact) => fact._tag === "RequestSent")
+        const matching = order === "pause first" || order === "network first"
+        assert.lengthOf(snapshots(), 1)
+        assert.deepStrictEqual(
+          snapshots()[0]!.initiator,
+          matching
+            ? { _tag: "Worker", realm: worker.realm.id, navigable: Option.some(page.id) }
+            : { _tag: "Document", navigable: page.id, navigation: Option.none() }
+        )
+        if (matching) assert.strictEqual(snapshots()[0]!.hop, published?.request.hop)
+        yield* TestClock.adjust("50 millis")
+        assert.lengthOf(snapshots(), 1, "a later timeout cannot publish a duplicate pause")
+      }).pipe(onTestClock, Effect.scoped))
+  }
+
   for (const order of ["pause first", "network first"] as const) {
     it.effect(`keeps the reported cause after ${order}, including authentication`, () =>
       Effect.gen(function*() {
