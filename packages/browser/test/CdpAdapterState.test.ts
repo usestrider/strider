@@ -6387,6 +6387,59 @@ describe("CDP request attribution snapshots", () => {
       }).pipe(onTestClock, Effect.scoped))
   }
 
+  it.effect("publishes a dedicated worker's route snapshot as its worker when the Network event comes late", () =>
+    Effect.gen(function*() {
+      const { state, target: initialTarget, page, facts } = yield* withPage()
+      const target: State.TargetEntry = { ...initialTarget, page }
+      const worker: State.TargetEntry = {
+        ...target,
+        kind: "worker",
+        attachedBy: target,
+        ownerFrameId: "T1",
+        session: { ...session, key: "worker" as Protocol.SessionKey }
+      }
+      state.targets.set(worker.session, worker)
+      worker.realm = Tree.addRealm(state, {
+        uniqueId: "worker-realm",
+        contextId: 1,
+        target: worker,
+        frame: undefined,
+        world: { _tag: "Main" },
+        origin
+      })
+      state.registry.add({ _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: ["*"],
+        phases: ["request"]
+      }, state.ids.registration())
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const request = { ...sent(`${origin}/data`), loaderId: "", frameId: undefined, requestId: "38910.4" }
+      // Chromium orders no event across sessions: the worker's Network event can follow the page's pause by any time.
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "interception-job-18.0",
+        networkId: request.requestId,
+        frameId: "T1",
+        resourceType: "XHR",
+        request: request.request
+      }, { state, target, received: 0 })
+      yield* state.buffer.flush
+      yield* TestClock.adjust("60 millis")
+      handlers.apply("Network.requestWillBeSent", request, { state, target: worker, received: 0 })
+      yield* state.buffer.flush
+      const snapshots = facts.flatMap((fact) =>
+        fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" ? [fact.subject.request] : []
+      )
+      const published = facts.find((fact) => fact._tag === "RequestSent")
+      assert.lengthOf(snapshots, 1)
+      assert.deepStrictEqual(published?.request.initiator, {
+        _tag: "Worker",
+        realm: worker.realm.id,
+        navigable: Option.some(page.id)
+      })
+      assert.deepStrictEqual(snapshots[0]!.initiator, published?.request.initiator)
+      assert.strictEqual(snapshots[0]!.hop, published?.request.hop)
+    }).pipe(onTestClock, Effect.scoped))
+
   for (const order of ["pause first", "network first"] as const) {
     it.effect(`keeps the reported cause after ${order}, including authentication`, () =>
       Effect.gen(function*() {
