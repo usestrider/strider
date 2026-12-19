@@ -14534,4 +14534,75 @@ describe("BiDi sandbox realms across cross-process and aborted navigations", () 
       yield* state.buffer.flush
       assert.isEmpty(page.pendingRealms)
     }))
+
+  it.effect("evaluates synchronous by-value node results in one callFunction with no settle or disown", () =>
+    Effect.gen(function*() {
+      const nodeReply = {
+        type: "success",
+        realm: "R1",
+        result: { type: "node", sharedId: "shared-node-1", value: { nodeType: 1, localName: "iframe" } }
+      }
+      const arrayReply = {
+        type: "success",
+        realm: "R1",
+        result: {
+          type: "array",
+          value: [
+            { type: "node", sharedId: "shared-node-2", value: { nodeType: 1, localName: "iframe" } },
+            { type: "string", value: "frame-id-1" },
+            { type: "string", value: "visible" }
+          ]
+        }
+      }
+      const replies = [nodeReply, arrayReply]
+      const commands: Array<{ readonly method: string; readonly params: unknown }> = []
+      const root = {
+        key: undefined,
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.sync(() => {
+            commands.push(command)
+            return replies.shift() ?? {}
+          }),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const { document, realm, state } = yield* withPage({}, {}, root)
+
+      const first = yield* Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "() => document.querySelector('iframe')",
+        arguments: [],
+        awaitPromise: false,
+        result: "value",
+        userActivation: false
+      })
+      assert.strictEqual(first._tag, "Value")
+      assert.strictEqual(first.value.type, "node")
+      assert.deepStrictEqual(first.value.node, { document: document.id, binding: "shared-node-1" })
+
+      const second = yield* Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "() => [document.querySelector('iframe'), 'frame-id-1', 'visible']",
+        arguments: [],
+        awaitPromise: false,
+        result: "value",
+        userActivation: false
+      })
+      assert.strictEqual(second._tag, "Value")
+      assert.strictEqual(second.value.type, "array")
+      assert.strictEqual(second.value.value?.length, 3)
+      assert.deepStrictEqual(second.value.value?.[0]?.node, { document: document.id, binding: "shared-node-2" })
+      assert.strictEqual(second.value.value?.[1]?.type, "string")
+      assert.strictEqual(second.value.value?.[2]?.type, "string")
+
+      yield* state.buffer.flush
+      assert.deepStrictEqual(commands.map((c) => c.method), ["script.callFunction", "script.callFunction"])
+      for (const command of commands) {
+        const params = command.params as {
+          readonly awaitPromise: boolean
+          readonly resultOwnership: string
+          readonly serializationOptions: { readonly maxObjectDepth: number; readonly maxDomDepth: number }
+        }
+        assert.strictEqual(params.awaitPromise, false)
+        assert.strictEqual(params.resultOwnership, "none")
+        assert.deepStrictEqual(params.serializationOptions, { maxObjectDepth: 64, maxDomDepth: 0 })
+      }
+    }))
 })

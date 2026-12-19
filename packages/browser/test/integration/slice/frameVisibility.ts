@@ -230,4 +230,46 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
       const target = page.frame(page.locator("iframe")).locator("button").filter({ visible: true })
       yield* target.click()
     }).pipe(Deadline.within("5 seconds"), Effect.scoped))
+
+  it.effect("wakes waiting toBeVisible and click promptly when an outer document unhides an iframe", () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      yield* page.goto(
+        fixtureUrl(
+          origin,
+          `<iframe id="hidden-wait" style="visibility:hidden" src="${fixtureUrl(origin, counter("Hidden"))}"></iframe>
+<iframe id="transparent-wait" style="opacity:0" src="${fixtureUrl(origin, counter("Transparent"))}"></iframe>
+<iframe id="hidden-click" style="visibility:hidden" src="${fixtureUrl(origin, counter("Click"))}"></iframe>`
+        ),
+        { waitUntil: "load" }
+      )
+      // Schedule each unhide ~30 ms in the future after the wait starts, all under a single 500 ms budget.
+      yield* Effect.gen(function*() {
+        yield* page.evaluateInMainWorld(() => {
+          setTimeout(() => {
+            document.getElementById("hidden-wait")!.style.visibility = "visible"
+          }, 30)
+        })
+        yield* page.frame(page.locator("#hidden-wait")).getByRole("button", { name: "Add" }).pipe(Expect.toBeVisible)
+
+        yield* page.evaluateInMainWorld(() => {
+          setTimeout(() => {
+            document.getElementById("transparent-wait")!.style.opacity = "1"
+          }, 30)
+        })
+        yield* page.frame(page.locator("#transparent-wait")).getByRole("button", { name: "Add" }).pipe(
+          Expect.toBeVisible
+        )
+
+        yield* page.evaluateInMainWorld(() => {
+          setTimeout(() => {
+            document.getElementById("hidden-click")!.style.visibility = "visible"
+          }, 30)
+        })
+        const clickFrame = page.frame(page.locator("#hidden-click"))
+        yield* clickFrame.getByRole("button", { name: "Add" }).click()
+        assert.strictEqual(yield* clickFrame.locator("#count").readText, "1")
+      }).pipe(Deadline.within("500 millis"))
+    }).pipe(Effect.scoped))
 }
