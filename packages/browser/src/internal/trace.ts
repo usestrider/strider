@@ -82,8 +82,13 @@ export type Recorded =
   | { readonly _tag: "Page"; readonly entry: Model.PageEntry }
   | { readonly _tag: "UserContext"; readonly entry: Model.ContextEntry }
 
-/** Ordinary errors are already text; expectations retain evidence until the export chooses its preset. */
-type RecordedError = { readonly name: string; readonly message: string } | Expect.ExpectationFailed
+/**
+ * Ordinary errors retain the original error object so `exportTrace` can re-format preset-dependent messages under
+ * the export preset; expectations retain evidence until the export chooses its preset.
+ */
+type RecordedError =
+  | { readonly name: string; readonly message: string; readonly error?: unknown }
+  | Expect.ExpectationFailed
 
 interface Step {
   readonly stack: ReadonlyArray<Recorders.Location>
@@ -289,7 +294,8 @@ const errorOf = (exit: Exit.Exit<unknown, unknown>, name: string): Option.Option
     }
     return Option.some({
       name: typeof error._tag === "string" ? error._tag : typeof error.name === "string" ? error.name : "Error",
-      message: typeof error.message === "string" ? error.message : String(failure.error)
+      message: typeof error.message === "string" ? error.message : String(failure.error),
+      error: failure.error
     })
   }
   return Option.some(
@@ -731,14 +737,12 @@ export const start = Effect.fnUntraced(function*(
     }
     const params = (raw: Readonly<Record<string, unknown>>) =>
       Object.fromEntries(
-        Object.entries(raw).flatMap(([key, value]) =>
-          value === undefined || typeof value === "object" && value !== null
+        Object.entries(raw).flatMap(([key, value]) => {
+          const redacted = Redaction.attribute(key, value, preset)
+          return redacted === undefined || typeof redacted === "object" && redacted !== null
             ? []
-            : [[
-              key,
-              Redaction.attribute(key, value, preset)
-            ]]
-        )
+            : [[key, redacted]]
+        })
       )
     for (const step of steps) {
       const { start, end } = bounds(step)
@@ -767,7 +771,10 @@ export const start = Effect.fnUntraced(function*(
             ? {
               error: Expect.isExpectationFailed(step.error.value)
                 ? { name: step.error.value._tag, message: expectationMessage(step.error.value, preset) }
-                : step.error.value
+                : {
+                  name: step.error.value.name,
+                  message: Redaction.errorMessage(step.error.value.error, step.error.value.message, preset)
+                }
             }
             : {})
         }

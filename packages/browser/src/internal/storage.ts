@@ -37,8 +37,15 @@ import * as Runtime from "./runtime.ts"
 
 // ── Cookies ───────────────────────────────────────────────────────────────────────────────────────────────
 
-const cookieError = (operation: string, reason: CookieJar.CookieJarErrorReason, id: Diagnostics.OperationId) =>
-  new CookieJar.CookieJarError({ operation, reason, diagnostics: Operation.diagnostics(id) })
+const cookieError = (operation: string, reason: CookieJar.CookieJarErrorReason, id: Diagnostics.OperationId) => {
+  const error = new CookieJar.CookieJarError({ operation, reason, diagnostics: Operation.diagnostics(id) })
+  return Redaction.hasErrorMessage(reason)
+    ? Redaction.withErrorMessage(
+      error,
+      (p) => `${operation}: ${Redaction.errorMessage(reason, reason.message, p)}`
+    )
+    : error
+}
 
 /** An adapter's failure, as a cookie jar's: a context that ended is `TargetGone` (QUIRKS.md, Q131). */
 const cookieFailure = (runtime: Runtime.Runtime, operation: string, id: Diagnostics.OperationId) =>
@@ -100,26 +107,6 @@ const defaultPath = (pathname: string) => {
   return last <= 0 ? "/" : pathname.slice(0, last)
 }
 
-/**
- * How a rejected scope URL appears in an `InvalidInput` hint under `preset`: whole under `"local"`, and under
- * `"strict"` `"data:REDACTED"` for every `data:` URL, `"about:blank"`/`"about:srcdoc"` for those non-authority
- * `about:` URLs, `"the URL"` for any other `about:` URL, every `javascript:` URL, and unparseable or other
- * non-authority inputs, and `Redaction.url` for other authority URLs.
- */
-const describeScopeUrl = (raw: string, parsed: URL | undefined, preset: Diagnostics.Preset): string => {
-  if (preset === "local") return JSON.stringify(raw)
-  if (parsed === undefined) return "the URL"
-  if (parsed.protocol === "data:") return JSON.stringify("data:REDACTED")
-  if (parsed.protocol === "about:") {
-    return !Redaction.hasAuthority(parsed) && (parsed.pathname === "blank" || parsed.pathname === "srcdoc")
-      ? JSON.stringify(`${parsed.protocol}${parsed.pathname}`)
-      : "the URL"
-  }
-  if (parsed.protocol === "javascript:") return "the URL"
-  if (Redaction.hasAuthority(parsed)) return JSON.stringify(Redaction.url(raw, preset))
-  return "the URL"
-}
-
 /** A cookie to set, as the adapter takes it, or why it can't be one. */
 const fromInput = (input: CookieJar.Input, preset: Diagnostics.Preset): Adapter.Cookie | Reason.InvalidInput => {
   const invalid = (field: string, expected: string, hint: string) =>
@@ -138,30 +125,28 @@ const fromInput = (input: CookieJar.Input, preset: Diagnostics.Preset): Adapter.
   let domain: string
   let path: string
   let secure = input.secure ?? false
-  if (input.scope.url !== undefined) {
-    const parsed = HttpUrl.fromString(input.scope.url)
+  const scope = input.scope
+  const rawUrl = scope.url
+  if (rawUrl !== undefined) {
+    const parsed = typeof rawUrl === "string" ? HttpUrl.fromString(rawUrl) : Result.fail(undefined)
     if (Result.isFailure(parsed)) {
-      return invalid(
-        "scope",
-        "an http or https URL",
-        `${describeScopeUrl(input.scope.url, undefined, preset)} doesn't parse`
-      )
+      const make = (p: Diagnostics.Preset) =>
+        invalid("scope", "an http or https URL", `${Redaction.describeUrl(rawUrl, p)} doesn't parse`)
+      return Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset)
     }
     const url = parsed.success
     if (url.protocol !== "http:" && url.protocol !== "https:") {
-      return invalid(
-        "scope",
-        "an http or https URL",
-        `${describeScopeUrl(input.scope.url, url, preset)} isn't one`
-      )
+      const make = (p: Diagnostics.Preset) =>
+        invalid("scope", "an http or https URL", `${Redaction.describeUrl(rawUrl, p)} isn't one`)
+      return Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset)
     }
     domain = url.hostname
     path = defaultPath(url.pathname)
     // A cookie for an https URL is Secure unless the caller says otherwise, so SameSite=None, which needs Secure, is kept
     secure = input.secure ?? url.protocol === "https:"
   } else {
-    domain = input.scope.domain
-    path = input.scope.path
+    domain = scope.domain ?? ""
+    path = scope.path ?? ""
     if (domain === "" || !path.startsWith("/")) {
       return invalid("scope", "a domain and a path starting with /", `${domain}${path} isn't one`)
     }
@@ -283,17 +268,20 @@ export const cookieJar = (
     },
     listFor: Operation.fn("CookieJar.listFor", attributes)(function*(url: Url.Url | string) {
       const { id } = yield* Operation.record
-      const result = HttpUrl.fromString(url)
+      const result = typeof url === "string" ? HttpUrl.fromString(url) : Result.fail(undefined)
       if (Result.isFailure(result)) {
-        return yield* Effect.fail(cookieError(
-          "CookieJar.listFor",
-          new Reason.InvalidInput({
-            input: "url",
-            expected: "an absolute URL",
-            hint: `${JSON.stringify(url)} doesn't parse`
-          }),
-          id
-        ))
+        const preset = yield* Diagnostics.CurrentPreset
+        const make = (p: Diagnostics.Preset) =>
+          cookieError(
+            "CookieJar.listFor",
+            new Reason.InvalidInput({
+              input: "url",
+              expected: "an absolute URL",
+              hint: `${Redaction.describeUrl(url, p)} doesn't parse`
+            }),
+            id
+          )
+        return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
       }
       const parsed = result.success
       const now = Date.now()
