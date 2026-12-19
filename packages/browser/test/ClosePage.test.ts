@@ -754,6 +754,85 @@ describe("BiDi closePage", () => {
       assert.strictEqual(page.scriptsWritten, true)
     }))
 
+  it.effect("restores an observer-configured new tab when its context override expires during close", () =>
+    Effect.gen(function*() {
+      const counting = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<void, Protocol.ProtocolError>()
+      const { page, sent, state } = yield* makeBidi((command) => {
+        if (command.method === "browsingContext.getTree") {
+          return Deferred.succeed(counting, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+        }
+        if (command.method !== "script.evaluate") return Effect.succeed({})
+        const expression = String(command.params.expression)
+        const value = expression.includes("if (true)") || expression.includes("outcomes.delete(bc)") ||
+          expression.includes("bc.allowJavascript = true")
+        return Effect.succeed({ type: "success", result: { type: "boolean", value } })
+      })
+      state.systemAccess = { _tag: "Present", chrome: "chrome" as BrowsingContext.BrowsingContext }
+      const lifetime = yield* Scope.make()
+      yield* BidiDeclare.declare(state, { _tag: "UserContext", context: page.context.id }, {
+        _tag: "Override",
+        override: { _tag: "JavaScriptEnabled", enabled: false }
+      }).pipe(Effect.provideService(Scope.Scope, lifetime))
+      const tab = BidiTree.addNavigable(state, {
+        context: "P2" as BrowsingContext.BrowsingContext,
+        userContext: page.context.bidi,
+        originalOpener: null,
+        url: "about:blank"
+      }, false)!
+      yield* state.buffer.flush
+      yield* Deferred.await(tab.confirmation!)
+      const close = yield* BidiContexts.closePage(state, tab.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      yield* Deferred.await(counting)
+      yield* Scope.close(lifetime, Exit.void)
+      yield* Deferred.fail(reply, refused("browsingContext.getTree"))
+      yield* Fiber.join(close).pipe(Effect.flip)
+      assert.isTrue(
+        sent.some(({ params }) => {
+          const expression = String(params.expression)
+          return expression.includes("getBrowsingContextById(\"P2\")") &&
+            expression.includes("bc.allowJavascript = true")
+        }),
+        "the surviving tab must receive its default setting"
+      )
+    }))
+
+  it.effect("orders a scoped JavaScript override release after the pending recovery write", () =>
+    Effect.gen(function*() {
+      const counting = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<void, Protocol.ProtocolError>()
+      const writing = yield* Deferred.make<void>()
+      const finish = yield* Deferred.make<void>()
+      const { page, state } = yield* makeBidi((command) => {
+        if (command.method === "browsingContext.getTree") {
+          return Deferred.succeed(counting, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+        }
+        const expression = String(command.params.expression)
+        if (expression.includes("bc.allowJavascript = false")) {
+          return Deferred.succeed(writing, undefined).pipe(
+            Effect.andThen(Deferred.await(finish)),
+            Effect.as({ type: "success", result: { type: "boolean", value: false } })
+          )
+        }
+        return Effect.succeed({ type: "success", result: { type: "boolean", value: true } })
+      })
+      state.systemAccess = { _tag: "Present", chrome: "chrome" as BrowsingContext.BrowsingContext }
+      const close = yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      yield* Deferred.await(counting)
+      const lifetime = yield* Scope.make()
+      yield* BidiDeclare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Override",
+        override: { _tag: "JavaScriptEnabled", enabled: false }
+      }).pipe(Effect.provideService(Scope.Scope, lifetime))
+      yield* Deferred.fail(reply, refused("browsingContext.getTree"))
+      yield* Deferred.await(writing)
+      const release = yield* Scope.close(lifetime, Exit.void).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.succeed(finish, undefined)
+      yield* Fiber.join(close).pipe(Effect.flip)
+      yield* Fiber.join(release)
+      assert.strictEqual(page.scriptsWritten, true)
+    }))
+
   it.effect("keeps the last tab's spare when a prompt stays during a forced close", () =>
     Effect.gen(function*() {
       const prompted = yield* Deferred.make<void>()
