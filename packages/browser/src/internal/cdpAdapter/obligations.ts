@@ -16,7 +16,6 @@ import * as NetworkResponse from "../../NetworkResponse.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
-import * as BrowserClock from "../browserClock.ts"
 import * as Declarations from "../declarations.ts"
 import * as HeaderFields from "../headerFields.ts"
 import * as Proxy from "../proxy.ts"
@@ -33,6 +32,7 @@ import {
   endObligations,
   type Event,
   frameOf,
+  hasDedicatedWorkers,
   type ObligationEntry,
   pendingHop,
   placementOf,
@@ -42,13 +42,9 @@ import {
   requestKey,
   requestOfPause,
   requestPausedAs,
-  requestScope,
   type State,
   type TargetEntry
 } from "./state.ts"
-
-// Chromium reports a worker's Network event independently of its page's Fetch pause. It may be absent altogether.
-const workerAttributionWaitMillis = 50
 
 const pausedRequest = (
   state: State,
@@ -181,8 +177,9 @@ const onlyForWorkerScripts = (state: State, target: TargetEntry, params: Fetch.R
  * Handles a pause. Whether a request is the browser's own ask for the site's icon (`Urls.siteIcon`) only its `Network`
  * event says, with its type and initiator: a pause names no initiator, and its resource type differs from the
  * event's, as a page's `<embed>` of an image is `Other` here and `Image` there. A pause of a request that event left
- * unreported goes on unseen, and one for the icon's path that came before its event waits for it
- * (`State.undecidedPauses`), unless it is that wait's resumption, `decided`.
+ * unreported goes on unseen. An icon-path pause without its Network event waits for it. A routed page or frame pause
+ * also waits when a dedicated worker could report the matching hop on its own session. A resumed pause (`decided`)
+ * can use the attribution it has when an observable end to the wait arrives.
  */
 const paused = (
   state: State,
@@ -221,6 +218,7 @@ const paused = (
   if (!decided && key !== undefined && known === undefined && Urls.iconPath(params.request.url)) {
     state.undecidedPauses.set(key, {
       target,
+      reason: "icon",
       resume: () => paused(state, target, params, true, fromCatchAll)
     })
     return
@@ -261,23 +259,17 @@ const paused = (
       Declarations.glob(pattern).test(params.request.url)
     )
   // A page or frame's Fetch pause can name its own frame even for a worker's request. Only a matching Network
-  // event in the shared request scope can establish the worker. Bound the wait in case that event never comes.
+  // event in the shared request scope can establish the worker. The two sessions can deliver it in either order.
   if (
     !decided && wanted && request === undefined && key !== undefined &&
     (target.kind === "page" || target.kind === "iframe") &&
-    Array.from(state.targets.values()).some((candidate) =>
-      candidate.kind === "worker" && !candidate.ended && requestScope(candidate) === target
-    )
+    hasDedicatedWorkers(state, target)
   ) {
-    const waiting = { target, resume: () => paused(state, target, params, true, fromCatchAll) }
-    state.undecidedPauses.set(key, waiting)
-    state.buffer.later(
-      BrowserClock.sleep(workerAttributionWaitMillis).pipe(Effect.andThen(state.buffer.run(() => {
-        if (state.undecidedPauses.get(key) !== waiting) return
-        state.undecidedPauses.delete(key)
-        waiting.resume()
-      })))
-    )
+    state.undecidedPauses.set(key, {
+      target,
+      reason: "worker",
+      resume: () => paused(state, target, params, true, fromCatchAll)
+    })
     return
   }
   if (phase === "response") target.unroutedAuthPauses?.delete(params.requestId)

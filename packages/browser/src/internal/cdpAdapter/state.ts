@@ -787,10 +787,13 @@ export interface State extends Kit.Ending {
   /**
    * Pauses waiting for the matching `Network` event, keyed as that event will be. The event distinguishes the
    * browser's own site icon request and identifies a dedicated worker's request paused on its page or frame.
-   * Worker attribution has a bounded wait. At expiry or on event loss (`settleUndecided`), a pause with no
-   * matching event goes on with the frame attribution from its Fetch session or frame id.
+   * If request end or event loss makes the wait unnecessary, the pause uses the available frame attribution.
+   * When the last worker detaches, only pauses waiting for worker attribution resume.
    */
-  readonly undecidedPauses: Map<string, { readonly target: TargetEntry; readonly resume: () => void }>
+  readonly undecidedPauses: Map<
+    string,
+    { readonly target: TargetEntry; readonly reason: "icon" | "worker"; readonly resume: () => void }
+  >
   /** Requests a route failed, by their `Network` key: an abort a route made has nothing after it to end it. */
   readonly routeFailed: Set<string>
   /**
@@ -1004,6 +1007,14 @@ export const requestScope = (target: TargetEntry): TargetEntry => {
   return scope
 }
 
+/** Whether a live dedicated worker can send a Network event in this page or frame's request scope. */
+export const hasDedicatedWorkers = (state: State, scope: TargetEntry): boolean => {
+  for (const target of state.targets.values()) {
+    if (target.kind === "worker" && !target.ended && requestScope(target) === scope) return true
+  }
+  return false
+}
+
 /** A request's key: its `Network` id, in the space of ids its target shares (`requestScope`). */
 export const requestKey = (target: TargetEntry, requestId: string) =>
   `${requestScope(target).session.key ?? ""}|${requestId}`
@@ -1200,6 +1211,21 @@ export const settleUndecided = (state: State, session: ProtocolClient.Session) =
   const pausedOn = lost?.kind === "worker" ? requestScope(lost) : undefined
   for (const [key, undecided] of state.undecidedPauses) {
     if (undecided.target.session !== session && (pausedOn === undefined || undecided.target !== pausedOn)) continue
+    state.undecidedPauses.delete(key)
+    undecided.resume()
+  }
+}
+
+/** Resumes pauses held for worker attribution when the last worker in their scope detaches. */
+export const settleWithoutWorkers = (state: State, worker: TargetEntry) => {
+  const scope = requestScope(worker)
+  if (
+    scope === worker || scope.ended || scope.page?.ended || rendererGone(scope) || hasDedicatedWorkers(state, scope)
+  ) {
+    return
+  }
+  for (const [key, undecided] of state.undecidedPauses) {
+    if (undecided.target !== scope || undecided.reason !== "worker") continue
     state.undecidedPauses.delete(key)
     undecided.resume()
   }

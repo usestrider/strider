@@ -69,6 +69,7 @@ import {
   rendererGone,
   requestScope,
   settleUndecided,
+  settleWithoutWorkers,
   type State,
   type TargetEntry,
   type WindowSize,
@@ -546,6 +547,7 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
   state.targets.delete(session)
   if (state.targetsById.get(target.targetId) === target) state.targetsById.delete(target.targetId)
+  if (target.kind === "worker") settleWithoutWorkers(state, target)
   // A service worker Strider let go of runs until Chromium ends it, which `Target.targetDestroyed` reports
   if (target.released === true && reason.why === "detached") {
     state.releasedWorkers.set(target.targetId, target)
