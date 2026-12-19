@@ -1,6 +1,17 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Diagnostics, Frame, Locator, Page, PageNavigation, Target, Trace, Url } from "@usestrider/browser"
+import {
+  Browser,
+  Diagnostics,
+  Expect,
+  Frame,
+  Locator,
+  Page,
+  PageNavigation,
+  Target,
+  Trace,
+  Url
+} from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Zip from "effect/encoding/Zip"
 import * as FileSystem from "effect/FileSystem"
@@ -88,6 +99,29 @@ const traceEvents = Effect.fnUntraced(function*(archive: string) {
   if (traceText === undefined) return assert.fail("Missing trace.trace")
   return traceText.trim().split("\n").map((line) => JSON.parse(line))
 })
+
+const invalidSelectorLayer = (selector: string) =>
+  BrowserImpl.layer((sink) =>
+    Fake.connect([], {
+      info: new Browser.Info(Fake.info),
+      capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+    })(sink).pipe(Effect.map((fake): Adapter.AdapterConnection => ({
+      ...fake,
+      realm: () => Effect.succeed(Target.RealmId.make("locator-realm")),
+      evaluate: (_realm, call) =>
+        Effect.succeed({
+          _tag: "Value",
+          value: {
+            type: "string",
+            value: call.functionDeclaration === Engine.install ? "installed" : JSON.stringify({
+              _tag: "InvalidSelector",
+              selector,
+              message: `Invalid selector: ${selector}`
+            })
+          }
+        })
+    })))
+  )
 
 describe("diagnostics for navigation and tag failures", () => {
   for (const preset of ["strict", "local"] as const) {
@@ -220,27 +254,7 @@ describe("diagnostics for navigation and tag failures", () => {
     const selector = `a[href='${fullUrl}'], img[src='${dataUrl}'], a[href="${scriptUrl}"] [`
     const strictSelector = `a[href='${strictUrl}'], img[src='data:REDACTED'], a[href="REDACTED"] [`
     const description = (css: string) => `page.locator(${JSON.stringify(css)})`
-    const layer = BrowserImpl.layer((sink) =>
-      Fake.connect([], {
-        info: new Browser.Info(Fake.info),
-        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
-      })(sink).pipe(Effect.map((fake): Adapter.AdapterConnection => ({
-        ...fake,
-        realm: () => Effect.succeed(Target.RealmId.make("locator-realm")),
-        evaluate: (_realm, call) =>
-          Effect.succeed({
-            _tag: "Value",
-            value: {
-              type: "string",
-              value: call.functionDeclaration === Engine.install ? "installed" : JSON.stringify({
-                _tag: "InvalidSelector",
-                selector,
-                message: `Invalid selector: ${selector}`
-              })
-            }
-          })
-      })))
-    )
+    const layer = invalidSelectorLayer(selector)
     return Effect.gen(function*() {
       const fs = yield* FileSystem.FileSystem
       const path = yield* Path.Path
@@ -297,5 +311,38 @@ describe("diagnostics for navigation and tag failures", () => {
         }
       }
     }).pipe(Effect.scoped, Effect.provide(layer.pipe(Layer.provideMerge(NodeServices.layer))))
+  })
+
+  it.effect("expectations on a locator redact URLs in its description in live errors and trace parameters", () => {
+    const dataUrl = "data:text/plain,private data payload"
+    const selector = `a[href='${fullUrl}'], img[src='${dataUrl}'] [`
+    const strictSelector = `a[href='${strictUrl}'], img[src='data:REDACTED'] [`
+    const description = (css: string) => `page.locator(${JSON.stringify(css)})`
+    const secrets = ["example-password", "example-token", "example-fragment", "private data"]
+    return Effect.gen(function*() {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const page = yield* Browser.newPage()
+      const locator = page.locator(selector)
+      const strictError = yield* Expect.toBeVisible(locator).pipe(Diagnostics.withPreset("strict"), Effect.flip)
+      for (const secret of secrets) expect.soft(String(strictError), secret).not.toContain(secret)
+
+      const trace = yield* Trace.record(page).pipe(Diagnostics.withPreset("local"))
+      yield* Expect.toBeVisible(locator).pipe(Diagnostics.withPreset("local"), Effect.flip)
+      for (const preset of ["strict", "local"] as const) {
+        const archive = path.join(directory, `${preset}.zip`)
+        yield* trace.exportTrace(archive).pipe(Diagnostics.withPreset(preset))
+        const events = yield* traceEvents(archive)
+        const before = events.find((event) => event.type === "before" && event.title === "Expect.toBeVisible")
+        expect.soft(before?.params["browser.subject"], preset).toBe(
+          description(preset === "strict" ? strictSelector : selector)
+        )
+        if (preset === "strict") {
+          const output = JSON.stringify(events)
+          for (const secret of secrets) expect.soft(output, secret).not.toContain(secret)
+        }
+      }
+    }).pipe(Effect.scoped, Effect.provide(invalidSelectorLayer(selector).pipe(Layer.provideMerge(NodeServices.layer))))
   })
 })
