@@ -225,6 +225,8 @@ export type Preset = typeof Preset.Type
  * withheld tag URL is `REDACTED`, and keywords such as `inline` stay visible. Locator descriptions in spans,
  * errors, capture hints, handler diagnostics, and expectation subjects and diagnostic observations follow the
  * preset. Under `"strict"`, URL details follow the same rules and locator RegExp arguments become `REDACTED`.
+ * URL-bearing selector attributes such as `href` and `src` give scheme-prefixed values URL context. In
+ * ordinary text, a label such as `Tel:` or `About: our team` stays visible.
  * Exported traces read the preset at `exportTrace` time for step params and recorded step error messages.
  *
  * @stability unstable

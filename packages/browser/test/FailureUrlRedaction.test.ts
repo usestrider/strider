@@ -393,9 +393,12 @@ describe("diagnostics for navigation and tag failures", () => {
           page.locator(`div[style="color:red"]`),
           page.locator(`[title="Note: hello"]`),
           page.locator(`[data-state='open:true']`),
+          page.locator(`[data-href="urn:note"][title='Tel:']`),
           page.getByText("About: our team"),
           page.getByLabel("Tel:"),
-          page.getByText("SMS: 555")
+          page.getByText("SMS: 555"),
+          page.getByText("Pricing data: monthly"),
+          page.locator("#drop").describe("Drop zone: about: the target")
         ]
       ) {
         const local = yield* locator.readText.pipe(Diagnostics.withPreset("local"), Effect.flip)
@@ -421,5 +424,17 @@ describe("diagnostics for navigation and tag failures", () => {
       )
       expect.soft(Redaction.attribute("browser.locator", description, "local"), href).toBe(description)
     }
+  })
+
+  it("locator descriptions redact recognizable URLs alongside labels and in URL attributes", () => {
+    const selector =
+      `[title="About: our team"][HREF ^= 'urn:private-destination'][xlink\\:href=" javascript: private()"][class='${fullUrl}']`
+    expect(Redaction.locatorText(selector, "strict")).toBe(
+      `[title="About: our team"][HREF ^= 'REDACTED'][xlink\\:href=" REDACTED"][class='${strictUrl}']`
+    )
+    expect(Redaction.locatorDescription("Tel: tel:+15550100", "strict")).toBe("Tel: REDACTED")
+    expect(Redaction.locatorDescription(`About: our team at ${fullUrl}`, "strict")).toBe(
+      `About: our team at ${strictUrl}`
+    )
   })
 })

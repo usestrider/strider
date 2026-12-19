@@ -241,7 +241,20 @@ export const endpoint = (endpoint: string, preset: Diagnostics.Preset): string =
 }
 
 const locatorUrlStart =
-  /(?<attribute>=\s*["'])(?=[a-zA-Z][a-zA-Z\d+.-]*:)|\b(?<scheme>[a-zA-Z][a-zA-Z\d+.-]*):(?<authority>\/\/)?/
+  /(?<attribute>(?<![\w.:\\|-])(?<name>[a-zA-Z][\w.-]*(?:(?:\\?:|\|)[a-zA-Z][\w.-]*)?)\s*[~|^$*]?=\s*(?<quote>["'])\s*)(?=[a-zA-Z][a-zA-Z\d+.-]*:)|\b(?<scheme>[a-zA-Z][a-zA-Z\d+.-]*):(?<authority>\/\/)?/
+const locatorUrlAttributes = new Set([
+  "action",
+  "background",
+  "cite",
+  "data",
+  "formaction",
+  "href",
+  "ping",
+  "poster",
+  "src",
+  "srcset",
+  "xlink:href"
+])
 const opaqueLocatorSchemes = new Set(["data", "javascript", "about", "blob", "view-source", "mailto", "tel", "sms"])
 // oxlint-disable-next-line no-control-regex -- JSON requires these characters to be escaped inside string literals
 const locatorString = /"(?:\\(?:["\\/bfnrt]|u[\da-fA-F]{4})|[^"\\\x00-\x1f])*"/
@@ -266,10 +279,18 @@ const redactLocator = (value: string, decodeStrings: boolean, selector = false):
       continue
     }
     const rest = value.slice(start)
-    const quote = value[start - 1]
-    const attribute = match.groups?.attribute !== undefined
+    const quote = match.groups?.quote ?? value[start - 1]
+    const attributeName = match.groups?.name?.toLowerCase().replace("\\:", ":").replace("|", ":")
+    const attribute = attributeName !== undefined && locatorUrlAttributes.has(attributeName)
+    if (attributeName !== undefined && !attribute) {
+      // A non-URL attribute can still contain a URL that is recognizable on its own.
+      starts.lastIndex = from = start
+      continue
+    }
     const authority = match.groups?.authority !== undefined
-    const opaque = opaqueLocatorSchemes.has(match.groups?.scheme?.toLowerCase() ?? "")
+    const afterColon = value[starts.lastIndex]
+    const opaque = opaqueLocatorSchemes.has(match.groups?.scheme?.toLowerCase() ?? "") &&
+      afterColon !== undefined && afterColon !== quote && !/\s/.test(afterColon)
     if (!attribute && !authority && (!opaque || selector && quote !== "'" && quote !== "\"" && quote !== "(")) {
       result += match[0]
       from = starts.lastIndex
