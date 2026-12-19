@@ -20,6 +20,77 @@ export const replaceAnchor = (source: string, anchor: string, replacement: strin
 export const traceCategories =
   "v8,devtools.timeline,disabled-by-default-devtools.timeline,disabled-by-default-v8.runtime_stats,blink.console"
 
+export const traceClockSyncId = "query-profile"
+
+export const traceStartOptions = {
+  traceConfig: {
+    recordMode: "recordAsMuchAsPossible" as const,
+    includedCategories: traceCategories.split(",")
+  },
+  transferMode: "ReportEvents" as const
+}
+
+export interface TraceCompletion {
+  readonly dataLossOccurred?: unknown
+  readonly stream?: unknown
+  readonly traceFormat?: unknown
+  readonly streamCompression?: unknown
+}
+
+export interface TraceClockSync {
+  readonly before: number
+  readonly after: number
+}
+
+export interface TraceCapture {
+  readonly label: string
+  readonly completion: TraceCompletion | undefined
+  readonly events: ReadonlyArray<unknown>
+  readonly clockSync: TraceClockSync | undefined
+}
+
+export const verifyCdpReply = (method: string, reply: unknown): void => {
+  assert.ok(reply !== null && typeof reply === "object", `Missing CDP reply for ${method}`)
+  const error = (reply as { readonly error?: unknown }).error
+  assert.equal(error, undefined, `CDP command ${method} failed: ${JSON.stringify(error)}`)
+}
+
+export const verifyTrace = (capture: TraceCapture): void => {
+  const prefix = `${capture.label}: `
+  assert.ok(
+    capture.completion !== undefined && capture.completion !== null && typeof capture.completion === "object",
+    `${prefix}Missing Tracing.tracingComplete event`
+  )
+  assert.equal(
+    typeof capture.completion.dataLossOccurred,
+    "boolean",
+    `${prefix}Missing boolean dataLossOccurred in Tracing.tracingComplete`
+  )
+  assert.equal(capture.completion.dataLossOccurred, false, `${prefix}Trace dataLossOccurred was true`)
+  assert.ok(capture.events.length > 0, `${prefix}Empty trace events`)
+  assert.ok(
+    capture.clockSync !== undefined &&
+      capture.clockSync !== null &&
+      typeof capture.clockSync === "object" &&
+      typeof capture.clockSync.before === "number" &&
+      typeof capture.clockSync.after === "number" &&
+      Number.isFinite(capture.clockSync.before) &&
+      Number.isFinite(capture.clockSync.after) &&
+      capture.clockSync.before >= 0 &&
+      capture.clockSync.before <= capture.clockSync.after,
+    `${prefix}Missing or invalid clockSync metadata`
+  )
+  const hasMarker = capture.events.some((event) => {
+    if (event === null || typeof event !== "object") return false
+    const record = event as { readonly name?: unknown; readonly ts?: unknown; readonly args?: unknown }
+    if (record.name !== "clock_sync") return false
+    if (typeof record.ts !== "number" || !Number.isFinite(record.ts)) return false
+    if (record.args === null || typeof record.args !== "object") return false
+    return (record.args as { readonly sync_id?: unknown }).sync_id === traceClockSyncId
+  })
+  assert.ok(hasMarker, `${prefix}Missing valid clock_sync marker event in trace`)
+}
+
 export const profileOptions = (
   args: ReadonlyArray<string>,
   installed: ReadonlySet<string> = new Set()
