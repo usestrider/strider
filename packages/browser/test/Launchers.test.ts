@@ -6,6 +6,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it, layer } from "@effect/vitest"
 import { Browser, Deadline } from "@usestrider/browser"
+import { Firefox } from "@usestrider/browser/firefox"
 import { WebKit } from "@usestrider/browser/webkit"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
@@ -479,7 +480,12 @@ describe("Chromium launcher", () => {
           Effect.scoped,
           flipLaunch
         )
-        assert.strictEqual(failure.reason._tag, "ConnectionFailed")
+        assert(failure.reason._tag === "ProfileUnavailable")
+        assert.strictEqual(failure.reason.path, "/profile/DevToolsActivePort")
+        assert.include(failure.reason.hint, "Couldn't read the previous DevToolsActivePort")
+        assert.strictEqual(failure.reason.cause, error)
+        assert.strictEqual(failure.cause, failure.reason.cause)
+        assert.deepStrictEqual(failure.diagnostics.progress.map((step) => step.step), ["read the profile"])
         assert.isFalse(spawned)
         assert.isFalse(connected)
       }))
@@ -1994,13 +2000,153 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
           const fs = yield* FileSystem.FileSystem
           for (const name of ["user.js", "prefs.js"]) {
             const profile = yield* profileOf
-            yield* write(`${profile}/${name}`, `user_pref("a.mine", 1);\n`)
-            yield* fs.chmod(`${profile}/${name}`, 0o200)
-            const error = yield* session(profile, {}, {})
-            assert(error.reason._tag === "ConnectionFailed", name)
-            assert.strictEqual(error.reason.stage, "refused")
+            const file = `${profile}/${name}`
+            let spawned = false
+            const noSpawn = ChildProcessSpawner.make(() => {
+              spawned = true
+              return Effect.die("must not spawn")
+            })
+            yield* write(file, `user_pref("a.mine", 1);\n`)
+            yield* Effect.addFinalizer(() => Effect.ignore(fs.chmod(file, 0o600)))
+            yield* fs.chmod(file, 0o200)
+            const error = yield* FirefoxLauncher.launch({
+              executablePath: process.execPath,
+              userDataDir: profile
+            }).pipe(
+              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+              Effect.scoped,
+              flipLaunch
+            )
+            assert.strictEqual(error._tag, "BrowserError")
+            assert(error.reason._tag === "ProfileUnavailable", name)
+            assert.strictEqual(error.reason.path, file)
+            assert.include(error.reason.hint, `Couldn't read the profile's ${name}`)
+            assert.notInclude(error.reason.hint.toLowerCase(), "write")
+            assert.isTrue(PlatformError.isPlatformError(error.reason.cause))
+            assert.strictEqual(error.cause, error.reason.cause)
+            assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["read the profile"])
+            assert.isFalse(spawned)
             assert.deepStrictEqual(yield* fs.readDirectory(profile), [name])
           }
+        }).pipe(Effect.scoped))
+
+      it.effect("reports ProfileUnavailable for an unwritable userDataDir before spawning, including through Firefox.layer", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const profile = yield* profileOf
+          yield* Effect.addFinalizer(() => Effect.ignore(fs.chmod(profile, 0o700)))
+          yield* fs.chmod(profile, 0o555)
+          let spawned = false
+          const noSpawn = ChildProcessSpawner.make(() => {
+            spawned = true
+            return Effect.die("must not spawn")
+          })
+          const direct = yield* FirefoxLauncher.launch({
+            executablePath: process.execPath,
+            userDataDir: profile
+          }).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+            Effect.scoped,
+            flipLaunch
+          )
+          const throughLayer = yield* Layer.build(
+            Firefox.layer({ executablePath: process.execPath, userDataDir: profile })
+          ).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+            Effect.scoped,
+            Effect.flip
+          )
+          for (const error of [direct, throughLayer]) {
+            assert(error._tag === "BrowserError")
+            assert(error.reason._tag === "ProfileUnavailable")
+            assert.strictEqual(error.reason.path, `${profile}/user.js`)
+            assert.include(error.reason.hint, "Couldn't write the profile's user.js")
+            assert.isTrue(PlatformError.isPlatformError(error.reason.cause))
+            assert.strictEqual(error.cause, error.reason.cause)
+            assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["write the profile"])
+          }
+          assert.isFalse(spawned)
+        }).pipe(Effect.scoped))
+
+      it.effect("reports ProfileUnavailable when restoring a leftover prefs.js fails before spawning", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const profile = yield* profileOf
+          yield* Effect.addFinalizer(() => Effect.ignore(fs.chmod(profile, 0o700)))
+          yield* write(`${profile}/prefs.js`, `user_pref("a.overridden", 2);\n`)
+          yield* write(
+            `${profile}/user.js`,
+            FirefoxLauncher.profileUserJs(
+              "",
+              { "a.overridden": 2 },
+              {},
+              new Map([["a.overridden", `user_pref("a.overridden", 1);`]])
+            )
+          )
+          yield* fs.chmod(profile, 0o555)
+          let spawned = false
+          const noSpawn = ChildProcessSpawner.make(() => {
+            spawned = true
+            return Effect.die("must not spawn")
+          })
+          const error = yield* FirefoxLauncher.launch({
+            executablePath: process.execPath,
+            userDataDir: profile
+          }).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+            Effect.scoped,
+            flipLaunch
+          )
+          assert.strictEqual(error._tag, "BrowserError")
+          assert(error.reason._tag === "ProfileUnavailable")
+          assert.strictEqual(error.reason.path, `${profile}/prefs.js`)
+          assert.include(error.reason.hint, "Couldn't restore the profile's prefs.js")
+          assert.isTrue(PlatformError.isPlatformError(error.reason.cause))
+          assert.strictEqual(error.cause, error.reason.cause)
+          assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["restore the profile"])
+          assert.isFalse(spawned)
+        }).pipe(Effect.scoped))
+
+      it.effect("reports ProfileUnavailable when writing user.js in a temporary profile fails before spawning", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          let spawned = false
+          let writtenPath = ""
+          let writeError: PlatformError.PlatformError | undefined
+          const noSpawn = ChildProcessSpawner.make(() => {
+            spawned = true
+            return Effect.die("must not spawn")
+          })
+          const error = yield* FirefoxLauncher.launch({ executablePath: process.execPath }).pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              writeFileString: (path, data, options) => {
+                if (path.endsWith("/user.js")) {
+                  writtenPath = path
+                  writeError = PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "writeFileString",
+                    pathOrDescriptor: path
+                  })
+                  return Effect.fail(writeError)
+                }
+                return fs.writeFileString(path, data, options)
+              }
+            }),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+            Effect.scoped,
+            flipLaunch
+          )
+          assert.strictEqual(error._tag, "BrowserError")
+          assert(error.reason._tag === "ProfileUnavailable")
+          assert.isTrue(writtenPath.endsWith("/user.js"))
+          assert.strictEqual(error.reason.path, writtenPath)
+          assert.include(error.reason.hint, "Couldn't write the profile's user.js")
+          assert.strictEqual(error.reason.cause, writeError)
+          assert.strictEqual(error.cause, error.reason.cause)
+          assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["write the profile"])
+          assert.isFalse(spawned)
         }).pipe(Effect.scoped))
 
       it.effect("writes startup page defaults when a kept profile sets neither, and takes them back on close", () =>
@@ -3452,6 +3598,29 @@ describe("WebKit launcher", () => {
           assert.deepStrictEqual(yield* fs.readDirectory(temporaryDirectory), [])
         })
     )
+
+    it.effect("reports ProfileUnavailable when WebKit cannot create its temporary profile before spawning", () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-test-" })
+        const executablePath = `${directory}/MiniBrowser`
+        const temporaryDirectory = `${directory}/file`
+        yield* fs.writeFileString(executablePath, "")
+        yield* fs.chmod(executablePath, 0o755)
+        yield* fs.writeFileString(temporaryDirectory, "")
+        const noSpawn = ChildProcessSpawner.make(() => Effect.die("must not spawn"))
+        const error = yield* WebKitAutomation.start({ executablePath, temporaryDirectory }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+          onPlatform("linux"),
+          Effect.scoped,
+          flipLaunch
+        )
+        assert(error.reason._tag === "ProfileUnavailable")
+        assert.strictEqual(error.reason.path, temporaryDirectory)
+        assert.include(error.reason.hint, "Couldn't create a temporary profile")
+        assert.isTrue(PlatformError.isPlatformError(error.reason.cause))
+        assert.strictEqual(error.cause, error.reason.cause)
+      }))
   })
 
   // A browser that never starts its inspector server: each connection is refused
@@ -3780,11 +3949,179 @@ describe("Launch profile location and environment", () => {
         )
         // One that can't be made fails before anything starts
         yield* fs.writeFileString(`${directory}/file`, "")
-        const error = yield* Effect.scoped(
-          Launch.profileDirectory({ userDataDir: `${directory}/file/kept` }, "strider-chromium-")
-        ).pipe(Effect.flip)
-        assert(error.reason._tag === "ConnectionFailed")
+        const badUserDataDir = `${directory}/file/kept`
+        let spawned = false
+        const noSpawn = ChildProcessSpawner.make(() => {
+          spawned = true
+          return Effect.die("must not spawn")
+        })
+        const error = yield* ChromiumLauncher.launch({
+          startupWindow: true,
+          executablePath: process.execPath,
+          userDataDir: badUserDataDir
+        }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+          Effect.scoped,
+          flipLaunch
+        )
+        assert.strictEqual(error._tag, "BrowserError")
+        assert(error.reason._tag === "ProfileUnavailable")
+        assert.strictEqual(error.reason.path, badUserDataDir)
         assert.include(error.reason.hint, "Couldn't create the profile directory")
+        assert.isTrue(PlatformError.isPlatformError(error.reason.cause))
+        assert.strictEqual(error.cause, error.reason.cause)
+        assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["create the profile"])
+        assert.isFalse(spawned)
+      }))
+
+    it.effect("reports ProfileUnavailable when resolving a relative userDataDir fails before spawning", () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        let spawned = false
+        const noSpawn = ChildProcessSpawner.make(() => {
+          spawned = true
+          return Effect.die("must not spawn")
+        })
+        const realPathError = PlatformError.systemError({
+          _tag: "PermissionDenied",
+          module: "FileSystem",
+          method: "realPath",
+          pathOrDescriptor: "./profiles/kept"
+        })
+        const error = yield* ChromiumLauncher.launch({
+          startupWindow: true,
+          executablePath: process.execPath,
+          userDataDir: "./profiles/kept"
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            exists: () => Effect.succeed(true),
+            makeDirectory: () => Effect.void,
+            realPath: () => Effect.fail(realPathError)
+          }),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+          Effect.scoped,
+          flipLaunch
+        )
+        assert.strictEqual(error._tag, "BrowserError")
+        assert(error.reason._tag === "ProfileUnavailable")
+        assert.strictEqual(error.reason.path, "./profiles/kept")
+        assert.include(error.reason.hint, "Couldn't resolve the profile directory")
+        assert.strictEqual(error.reason.cause, realPathError)
+        assert.strictEqual(error.cause, error.reason.cause)
+        assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["create the profile"])
+        assert.isFalse(spawned)
+      }))
+
+    it.effect("reports ProfileUnavailable when creating a temporary profile fails before spawning", () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-test-" })
+        const badTempDir = `${directory}/file`
+        yield* fs.writeFileString(badTempDir, "")
+        let spawned = false
+        const noSpawn = ChildProcessSpawner.make(() => {
+          spawned = true
+          return Effect.die("must not spawn")
+        })
+        // Explicit temporaryDirectory
+        const explicitError = yield* ChromiumLauncher.launch({
+          startupWindow: true,
+          executablePath: process.execPath,
+          temporaryDirectory: badTempDir
+        }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+          Effect.scoped,
+          flipLaunch
+        )
+        assert.strictEqual(explicitError._tag, "BrowserError")
+        assert(explicitError.reason._tag === "ProfileUnavailable")
+        assert.strictEqual(explicitError.reason.path, badTempDir)
+        assert.include(explicitError.reason.hint, "Couldn't create a temporary profile")
+        assert.isTrue(PlatformError.isPlatformError(explicitError.reason.cause))
+        assert.strictEqual(explicitError.cause, explicitError.reason.cause)
+        assert.strictEqual(
+          explicitError.message,
+          `Browser profile unavailable at ${badTempDir} (${explicitError.reason.hint})`
+        )
+        assert.deepStrictEqual(explicitError.diagnostics.progress.map((step) => step.step), ["create the profile"])
+
+        // Default system temporary directory with a string pathOrDescriptor
+        const withPathError = PlatformError.systemError({
+          _tag: "PermissionDenied",
+          module: "FileSystem",
+          method: "makeTempDirectoryScoped",
+          pathOrDescriptor: "/tmp/strider-chromium-"
+        })
+        const systemWithPath = yield* ChromiumLauncher.launch({
+          startupWindow: true,
+          executablePath: process.execPath
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            exists: () => Effect.succeed(true),
+            makeTempDirectoryScoped: () => Effect.fail(withPathError)
+          }),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+          Effect.scoped,
+          flipLaunch
+        )
+        assert.strictEqual(systemWithPath._tag, "BrowserError")
+        assert(systemWithPath.reason._tag === "ProfileUnavailable")
+        assert.strictEqual(systemWithPath.reason.path, "/tmp/strider-chromium-")
+        assert.include(systemWithPath.reason.hint, "Couldn't create a temporary profile")
+        assert.strictEqual(systemWithPath.reason.cause, withPathError)
+        assert.strictEqual(systemWithPath.cause, systemWithPath.reason.cause)
+        assert.strictEqual(
+          systemWithPath.message,
+          `Browser profile unavailable at /tmp/strider-chromium- (${systemWithPath.reason.hint})`
+        )
+        assert.deepStrictEqual(systemWithPath.diagnostics.progress.map((step) => step.step), ["create the profile"])
+
+        // Default system temporary directory without a string pathOrDescriptor (both SystemError and BadArgument)
+        for (
+          const withoutPathError of [
+            PlatformError.systemError({
+              _tag: "PermissionDenied",
+              module: "FileSystem",
+              method: "makeTempDirectoryScoped"
+            }),
+            PlatformError.badArgument({
+              module: "FileSystem",
+              method: "makeTempDirectoryScoped",
+              description: "unavailable temp directory"
+            })
+          ]
+        ) {
+          const systemWithoutPath = yield* ChromiumLauncher.launch({
+            startupWindow: true,
+            executablePath: process.execPath
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              exists: () => Effect.succeed(true),
+              makeTempDirectoryScoped: () => Effect.fail(withoutPathError)
+            }),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+            Effect.scoped,
+            flipLaunch
+          )
+          assert.strictEqual(systemWithoutPath._tag, "BrowserError")
+          assert(systemWithoutPath.reason._tag === "ProfileUnavailable")
+          assert.strictEqual(systemWithoutPath.reason.path, "")
+          assert.include(systemWithoutPath.reason.hint, "Couldn't create a temporary profile")
+          assert.strictEqual(systemWithoutPath.reason.cause, withoutPathError)
+          assert.strictEqual(systemWithoutPath.cause, systemWithoutPath.reason.cause)
+          assert.strictEqual(
+            systemWithoutPath.message,
+            `Browser profile unavailable (${systemWithoutPath.reason.hint})`
+          )
+          assert.deepStrictEqual(
+            systemWithoutPath.diagnostics.progress.map((step) => step.step),
+            ["create the profile"]
+          )
+        }
+        assert.isFalse(spawned)
       }))
 
     const printEnvironment = ["-e", "process.stderr.write(`env ${JSON.stringify(process.env)}\\n`)"]

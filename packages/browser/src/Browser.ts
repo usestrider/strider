@@ -570,8 +570,11 @@ export interface LaunchOptions {
    * `prefs.js`, including the startup page's `browser.startup.page` `0` and `browser.startup.homepage` `"about:blank"`
    * when written: each gets the value it had before, or is unset. A preference changed to another value while Firefox
    * ran stays, as do cookies, storage, and history. If the program is killed first, or taking them back fails, which
-   * doesn't fail the close, the next launch in the directory takes them back. A launch reads both files first, so it
-   * fails with `ConnectionFailed`, at the stage `refused`, when one is there and can't be read.
+   * doesn't fail the close, the next launch in the directory takes them back.
+   *
+   * A launch fails with `ProfileUnavailable` before the browser starts if the directory can't be created or resolved,
+   * on Firefox if `user.js` or `prefs.js` can't be read, leftover `prefs.js` can't be restored, or `user.js` can't be
+   * written, or on port-mode Chromium if an existing `DevToolsActivePort` can't be read.
    *
    * On Chromium and Firefox, this is the only way to name the profile directory: the launch manages the profile, so a
    * switch in `args` that names one, such as Chromium's `--user-data-dir`, fails with `InvalidInput`.
@@ -599,9 +602,10 @@ export interface LaunchOptions {
    *
    * **Gotchas**
    *
-   * A relative path fails with `InvalidInput` before the browser starts, and so does a Chromium or Firefox launch that
-   * sets `userDataDir` too, since that profile is never temporary (on WebKit, `userDataDir` fails with `Unsupported`).
-   * Downloads go to their own directory, which the default context's `downloads` option sets.
+   * A relative path fails with `InvalidInput` before the browser starts. On Chromium and Firefox, combining
+   * `temporaryDirectory` with `userDataDir` also fails with `InvalidInput`. On stock WebKit, setting `userDataDir`
+   * fails with `Unsupported`. If the temporary profile directory can't be created, the launch fails with
+   * `ProfileUnavailable` before the browser starts. The default context's `downloads` option sets the downloads directory.
    *
    * **Example** (Making the temporary profile on a larger disk)
    *
@@ -910,6 +914,36 @@ export const TracerDisabledWhen: Context.Reference<Predicate.Predicate<Operation
 export const TraceProtocolCommands: Context.Reference<boolean> = Tracing.TraceProtocolCommands
 
 /**
+ * Reason for a launch that couldn't create or resolve the profile directory or read, restore, or write a profile
+ * file before the browser started.
+ *
+ * **Details**
+ *
+ * `path` identifies the directory or file involved. If temporary profile creation fails, `path` is the parent
+ * supplied as `temporaryDirectory`, if set. Otherwise, it is the path reported by the filesystem, which can be a
+ * name prefix, or an empty string if the filesystem reports no path. `cause` carries the underlying filesystem
+ * error when available.
+ *
+ * @stability unstable
+ * @category reasons
+ * @since 0.1.0
+ */
+export class ProfileUnavailable extends Schema.Error<ProfileUnavailable>(
+  "@usestrider/browser/Browser/ProfileUnavailable"
+)({
+  _tag: Schema.tag("ProfileUnavailable"),
+  path: Schema.String,
+  hint: Schema.String,
+  cause: Schema.optional(Schema.Defect())
+}) {
+  override get message(): string {
+    return this.path === ""
+      ? `Browser profile unavailable (${this.hint})`
+      : `Browser profile unavailable at ${this.path} (${this.hint})`
+  }
+}
+
+/**
  * Reason for a launch whose `executablePath` names no file.
  *
  * **Details**
@@ -1009,6 +1043,7 @@ export class ConnectionFailed extends Schema.Error<ConnectionFailed>("@usestride
  */
 export const BrowserErrorReason = Schema.Union([
   ExecutableNotFound,
+  ProfileUnavailable,
   ProcessExited,
   IncompatibleRevision,
   ConnectionFailed,

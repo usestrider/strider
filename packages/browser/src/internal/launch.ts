@@ -278,13 +278,26 @@ export const profileDirectory = Effect.fnUntraced(function*(location: ProfileLoc
   const fs = yield* FileSystem.FileSystem
   const { userDataDir } = location
   if (userDataDir !== undefined) {
-    return yield* fs.makeDirectory(userDataDir, { recursive: true }).pipe(
-      Effect.flatMap(() => isAbsolute(userDataDir) ? Effect.succeed(userDataDir) : fs.realPath(userDataDir)),
+    yield* fs.makeDirectory(userDataDir, { recursive: true }).pipe(
       Effect.catch((error) =>
         fail(
-          new Browser.ConnectionFailed({
-            stage: "refused",
-            hint: `Couldn't create the profile directory ${JSON.stringify(userDataDir)}: ${error.message}`
+          new Browser.ProfileUnavailable({
+            path: userDataDir,
+            hint: `Couldn't create the profile directory: ${error.message}`,
+            cause: error
+          }),
+          "create the profile"
+        )
+      )
+    )
+    if (isAbsolute(userDataDir)) return userDataDir
+    return yield* fs.realPath(userDataDir).pipe(
+      Effect.catch((error) =>
+        fail(
+          new Browser.ProfileUnavailable({
+            path: userDataDir,
+            hint: `Couldn't resolve the profile directory: ${error.message}`,
+            cause: error
           }),
           "create the profile"
         )
@@ -301,9 +314,14 @@ export const profileDirectory = Effect.fnUntraced(function*(location: ProfileLoc
   }).pipe(
     Effect.catch((error) =>
       fail(
-        new Browser.ConnectionFailed({
-          stage: "refused",
-          hint: `Couldn't create a temporary profile: ${error.message}`
+        new Browser.ProfileUnavailable({
+          path: location.temporaryDirectory ?? (
+            error.reason._tag !== "BadArgument" && typeof error.reason.pathOrDescriptor === "string"
+              ? error.reason.pathOrDescriptor
+              : ""
+          ),
+          hint: `Couldn't create a temporary profile: ${error.message}`,
+          cause: error
         }),
         "create the profile"
       )
