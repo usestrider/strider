@@ -323,7 +323,7 @@ export interface State extends Kit.Ending {
   readonly automation: WebKitAutomation.Group | undefined
   /** Launched stock WebKit's pages being made, by context, so the page announced next in it is the one made. */
   readonly creating: Map<string, number>
-  /** Each page's Automation handle, once paired, and the handles paired (QUIRKS.md, Q219). */
+  /** Each page's Automation handle, once confirmed by a window mark, and the handles already paired. */
   readonly pageHandles: Map<PageEntry, Automation.BrowsingContextHandle>
   readonly pairedHandles: Set<string>
   readonly pairing: Semaphore.Semaphore

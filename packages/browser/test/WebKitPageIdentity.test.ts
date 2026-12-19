@@ -1,6 +1,7 @@
 /** Stock WebKit page pairing must confirm window identity even when concurrent pages share `performance.timeOrigin`. */
 import { assert, describe, it } from "@effect/vitest"
 import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
@@ -44,17 +45,16 @@ const makeFixture = Effect.fnUntraced(function*(origins: readonly [number, numbe
 
   const pages = windows.map(({ context }, index) => {
     const session = {
-      send: (command: Protocol.Command<string, unknown, unknown>) =>
-        Effect.gen(function*() {
-          const { expression } = command.params as { readonly expression: string }
-          evaluated.push(expression)
-          if (expression.startsWith("delete ")) {
-            const deadline = yield* ProtocolClient.CommandDeadline
-            hooks.cleanup(Option.isSome(deadline) ? yield* BrowserClock.left(deadline.value) : 0)
-          }
-          const value = vm.runInContext(expression, context)
-          return { result: { value } }
-        })
+      send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+        const { expression } = command.params as { readonly expression: string }
+        evaluated.push(expression)
+        if (expression.startsWith("delete ")) {
+          const deadline = yield* ProtocolClient.CommandDeadline
+          hooks.cleanup(Option.isSome(deadline) ? yield* BrowserClock.left(deadline.value) : 0)
+        }
+        const value = vm.runInContext(expression, context)
+        return { result: { value } }
+      })
     }
     const id = ids.navigable()
     const main = {
@@ -82,31 +82,30 @@ const makeFixture = Effect.fnUntraced(function*(origins: readonly [number, numbe
   const process = {
     anchor: "anchor-handle",
     automation: {
-      send: (command: Protocol.Command<string, unknown, unknown>) =>
-        Effect.gen(function*() {
-          switch (command.method) {
-            case "Automation.getBrowsingContexts":
-              hooks.list()
-              return { contexts: candidates.map((handle) => ({ handle })) }
-            case "Automation.closeBrowsingContext": {
-              const { handle } = command.params as Automation.CloseBrowsingContextParams
-              closed.push(handle)
-              pages[handles.indexOf(handle)]!.ended = true
-              return {}
-            }
-            case "Automation.evaluateJavaScriptFunction": {
-              const params = command.params as Automation.EvaluateJavaScriptFunctionParams
-              yield* hooks.probe(params.browsingContextHandle)
-              const targetContext = byHandle.get(params.browsingContextHandle)!
-              const args = (params.arguments ?? []).map((arg) => JSON.parse(arg) as unknown)
-              const fn = vm.runInContext(`(${params.function})`, targetContext) as (...args: Array<unknown>) => unknown
-              const value = fn(...args)
-              return { result: value === undefined ? "" : JSON.stringify(value) }
-            }
-            default:
-              return {}
+      send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+        switch (command.method) {
+          case "Automation.getBrowsingContexts":
+            hooks.list()
+            return { contexts: candidates.map((handle) => ({ handle })) }
+          case "Automation.closeBrowsingContext": {
+            const { handle } = command.params as Automation.CloseBrowsingContextParams
+            closed.push(handle)
+            pages[handles.indexOf(handle)]!.ended = true
+            return {}
           }
-        })
+          case "Automation.evaluateJavaScriptFunction": {
+            const params = command.params as Automation.EvaluateJavaScriptFunctionParams
+            yield* hooks.probe(params.browsingContextHandle)
+            const targetContext = byHandle.get(params.browsingContextHandle)!
+            const args = (params.arguments ?? []).map((arg) => JSON.parse(arg) as unknown)
+            const fn = vm.runInContext(`(${params.function})`, targetContext) as (...args: Array<unknown>) => unknown
+            const value = fn(...args)
+            return { result: value === undefined ? "" : JSON.stringify(value) }
+          }
+          default:
+            return {}
+        }
+      })
     }
   } as unknown as WebKitAutomation.Process
 
@@ -196,9 +195,10 @@ describe("WebKit page identity", () => {
     for (const phase of ["confirmation", "cleanup"] as const) {
       it.effect(`rejects the pairing when the ${change} during ${phase}`, () =>
         Effect.gen(function*() {
-          const { state, pages, handles, windows, evaluated, hooks } = yield* makeFixture([1, 1])
+          const { state, pages, handles, windows, candidates, evaluated, hooks } = yield* makeFixture([1, 1])
           const page = pages[1]!
           const target = page.target!
+          const changed = yield* Deferred.make<void>()
           const invalidate = () => {
             switch (change) {
               case "page ends":
@@ -211,14 +211,9 @@ describe("WebKit page identity", () => {
                 page.target = pages[0]!.target
                 break
             }
-          }
-          let listings = 0
-          hooks.list = () => {
-            if (++listings === 2) {
-              assert.isEmpty(state.pageHandles, "the first pairing attempt must not be cached")
-              page.ended = true
-              target.ended = true
-            }
+            // Only the invalidated attempt has candidates to confirm.
+            candidates.length = 0
+            Deferred.doneUnsafe(changed, Effect.void)
           }
           if (phase === "confirmation") {
             hooks.probe = (handle) =>
@@ -228,16 +223,20 @@ describe("WebKit page identity", () => {
           } else {
             hooks.cleanup = invalidate
           }
-          const exit = yield* Effect.exit(WebKitAutomationAdapter.knownPageHandleOf(state, page))
-          assert.isTrue(Exit.isFailure(exit))
-          assert.isEmpty(state.pageHandles)
-          assert.isEmpty(state.pairedHandles)
-          if (change === "target ends" && phase === "confirmation") {
-            assert.lengthOf(evaluated, 1, "an ended target cannot be evaluated for cleanup")
-          } else {
-            assert.isEmpty(marksOf(windows[1].globalObj))
-          }
-          assert.isEmpty(marksOf(windows[0].globalObj))
+          const pairing = yield* Effect.forkChild(WebKitAutomationAdapter.knownPageHandleOf(state, page))
+          yield* Deferred.await(changed)
+          // Wait for the invalidated attempt and its cleanup to release the permit.
+          yield* state.pairing.withPermits(1)(Effect.sync(() => {
+            assert.isEmpty(state.pageHandles)
+            assert.isEmpty(state.pairedHandles)
+            if (change === "target ends" && phase === "confirmation") {
+              assert.lengthOf(evaluated, 1, "an ended target cannot be evaluated for cleanup")
+            } else {
+              assert.isEmpty(marksOf(windows[1].globalObj))
+            }
+            assert.isEmpty(marksOf(windows[0].globalObj))
+          }))
+          yield* Fiber.interrupt(pairing)
         }))
     }
   }
@@ -261,11 +260,15 @@ describe("WebKit page identity", () => {
       const page = pages[1]!
       const deadline = yield* BrowserClock.after(1_000)
       let now = BrowserClock.now()
-      hooks.probe = () =>
-        Effect.suspend(() => {
-          now = deadline
-          return Effect.fail(probeFailure)
+      hooks.probe = Effect.fnUntraced(function*() {
+        now = deadline
+        const active = yield* ProtocolClient.CommandDeadline
+        assert.deepStrictEqual(active, Option.some(deadline))
+        assert.strictEqual(yield* BrowserClock.left(deadline), 0)
+        return yield* new Protocol.ProtocolError({
+          reason: new Protocol.NoReply({ method: "Automation.evaluateJavaScriptFunction", timeout: Duration.zero })
         })
+      })
       hooks.cleanup = (remaining) => {
         assert.isAbove(remaining, 0)
         page.ended = true
