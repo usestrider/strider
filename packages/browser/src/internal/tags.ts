@@ -42,6 +42,7 @@ import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import type * as Deadline from "../Deadline.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import type * as JSHandle from "../JSHandle.ts"
 import * as Reason from "../Reason.ts"
 import type * as ScriptTag from "../ScriptTag.ts"
@@ -53,6 +54,7 @@ import * as Events from "./events.ts"
 import * as FunctionSource from "./functionSource.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import type * as Runtime from "./runtime.ts"
 
 /** Why adding an element failed, before a module names the operation in its own error. */
@@ -311,23 +313,31 @@ function settleInline(state: Inline, reported: boolean): Element | string | Prom
   return reported ? state.refusal.then(done) : done(state.element)
 }
 
-const outcome = (text: string): Failure => {
+// Strings the CSP violation resource can carry in place of a URL.
+// https://www.w3.org/TR/CSP3/#violation-resource
+const blockedKeywords = new Set(["inline", "eval", "wasm-eval", "trusted-types-policy", "trusted-types-sink"])
+
+const outcome = (text: string, preset: Diagnostics.Preset): Failure => {
   const parsed = JSON.parse(text) as
     | { readonly _tag: "Refused"; readonly directive: string; readonly blocked: string }
     | { readonly _tag: "Failed"; readonly url: string }
-  return {
-    _tag: "Reason",
-    reason: parsed._tag === "Refused"
+  const make = (p: Diagnostics.Preset) =>
+    parsed._tag === "Refused"
       ? new Reason.RefusedByPolicy({
         directive: parsed.directive,
-        blocked: parsed.blocked,
+        blocked: blockedKeywords.has(parsed.blocked)
+          ? parsed.blocked
+          : Redaction.urlValue(parsed.blocked, p) ?? "REDACTED",
         hint: "The page's Content-Security-Policy refused it; the element stays in the document"
       })
       : new Reason.ResourceFailed({
-        url: parsed.url,
+        url: Redaction.urlValue(parsed.url, p) ?? "REDACTED",
         hint:
           "The element's error event fired: unreachable, an error status, or not a script or stylesheet; it stays in the document"
       })
+  return {
+    _tag: "Reason",
+    reason: Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset)
   }
 }
 
@@ -383,7 +393,7 @@ export const insert = <A>(
     })
     const settled = (value: Adapter.RemoteValue) =>
       value.type === "string"
-        ? Effect.fail(outcome(value.value))
+        ? Effect.flatMap(Diagnostics.CurrentPreset, (preset) => Effect.fail(outcome(value.value, preset)))
         : Evaluation.own<A>(runtime, realm, value, Option.some(page))
     // Names the in-page insertion, so a call that ends before it settles, by its deadline or an interruption, ends it
     const key = globalThis.crypto.randomUUID()

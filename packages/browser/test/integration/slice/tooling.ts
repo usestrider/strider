@@ -817,7 +817,9 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
         "reports a beforeunload dialog with the browser's message when goto leaves the page",
         () =>
           Effect.gen(function*() {
-            // A browser that doesn't name a dialog's kind reports no `BeforeUnload`
+            // A browser that doesn't name a dialog's kind reports no `BeforeUnload`, and launched stock WebKit also
+            // never opens `beforeunload` prompts, answering leave for every automated page on navigation, reload, and
+            // close
             if (!(yield* supports("prompts.kind"))) return
             const url = yield* fixture(
               `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "Unsaved changes" })</script>`
@@ -903,6 +905,28 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             yield* closesWith(false)
             if (yield* supports("close.runBeforeUnload")) yield* closesWith(true)
           }),
+        timeout
+      )
+
+      it.effect(
+        "succeeds when the same page is closed twice at once and again after, keeping the first close's reason",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const first = yield* page.close({ reason: "First close" }).pipe(
+              Effect.forkChild({ startImmediately: true })
+            )
+            const second = yield* page.close().pipe(
+              Effect.forkChild({ startImmediately: true })
+            )
+            yield* Fiber.join(first)
+            yield* Fiber.join(second)
+            yield* page.close()
+            const closed = yield* page.closed
+            assert(closed._tag === "PageClosed", String(closed))
+            assert.strictEqual(closed.by, "command")
+            assert.strictEqual(closed.reason, "First close")
+          })),
         timeout
       )
 

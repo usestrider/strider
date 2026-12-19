@@ -6,6 +6,9 @@ import { assert } from "@effect/vitest"
 import { Deadline, Expect } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
+import * as BrowserClock from "../../../src/internal/browserClock.ts"
+import * as Engine from "../../../src/internal/engine.ts"
+import { LocatorImpl } from "../../../src/internal/locator.ts"
 import { site } from "../adapter/harness.ts"
 import type * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
@@ -259,4 +262,66 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
       const target = page.frame(page.locator("iframe")).locator("button").filter({ visible: true })
       yield* target.click()
     }).pipe(Deadline.within("5 seconds"), Effect.scoped))
+
+  it.effect("wakes waiting toBeVisible and click promptly when an outer document unhides an iframe", () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      yield* page.goto(
+        fixtureUrl(
+          origin,
+          `<iframe id="hidden-wait" style="visibility:hidden" src="${fixtureUrl(origin, counter("Hidden"))}"></iframe>
+<iframe id="transparent-wait" style="opacity:0" src="${fixtureUrl(origin, counter("Transparent"))}"></iframe>
+<iframe id="hidden-click" style="visibility:hidden" src="${fixtureUrl(origin, counter("Click"))}"></iframe>
+<iframe id="boxless-click" style="display:none" src="${fixtureUrl(origin, counter("Boxless"))}"></iframe>`
+        ),
+        { waitUntil: "load" }
+      )
+      const locator = page.locator("iframe")
+      assert(locator instanceof LocatorImpl)
+      const adapter = locator.owner.runtime.model.adapter
+      const evaluate = adapter.evaluate
+      let started: ReturnType<typeof BrowserClock.now> | undefined
+      const evaluateAndReveal: typeof evaluate = (realm, call) => {
+        const argument = call.arguments[0]
+        const request = call.functionDeclaration === Engine.run && argument?._tag === "Value" &&
+            argument.value.type === "string"
+          ? JSON.parse(argument.value.value) as Engine.Request
+          : undefined
+        if (request?.op !== "frameVisibility") return evaluate(realm, call)
+        const step = request.steps[0]
+        assert(step?._tag === "Css")
+        assert.strictEqual(request.cap, 1000)
+        started = BrowserClock.now()
+        // Reveal only once the real watch has taken its initial sample and installed its observers.
+        // Scheduling in the parent realm keeps the reveal independent of protocol latency.
+        return evaluate(realm, {
+          ...call,
+          functionDeclaration: `function(request) {
+            const pending = (${Engine.run})(request);
+            queueMicrotask(() => document.querySelector(${JSON.stringify(step.selector)}).removeAttribute("style"));
+            return pending;
+          }`
+        })
+      }
+      yield* Effect.acquireRelease(
+        Effect.sync(() => Object.assign(adapter, { evaluate: evaluateAndReveal })),
+        () => Effect.sync(() => Object.assign(adapter, { evaluate }))
+      )
+      for (const id of ["hidden-wait", "transparent-wait", "hidden-click", "boxless-click"]) {
+        const frame = page.frame(page.locator(`#${id}`))
+        const button = frame.getByRole("button", { name: "Add" })
+        started = undefined
+        const within = Deadline.within("3 seconds")
+        if (id === "hidden-click") yield* within(button.click())
+        else if (id === "boxless-click") yield* within(button.click({ checks: { visible: false } }))
+        else yield* within(Expect.toBeVisible(button))
+        assert(started !== undefined, `${id} must watch the blocked iframe`)
+        assert.isBelow((BrowserClock.now() - started) / 1e6, 1000, `${id} must wake before the round cap`)
+      }
+      for (const id of ["hidden-click", "boxless-click"]) {
+        const clickFrame = page.frame(page.locator(`#${id}`))
+        assert.strictEqual(yield* clickFrame.locator("#count").readText, "1")
+      }
+    }).pipe(Effect.scoped))
 }

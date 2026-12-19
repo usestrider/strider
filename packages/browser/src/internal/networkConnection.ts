@@ -21,9 +21,9 @@ export const { history, next, stream } = EventModule.make<
 >({
   name: "NetworkConnection",
   noun: "a connection",
-  describe: (filter) =>
+  describe: (filter, preset) =>
     Filters.described([
-      Filters.describeUrl(filter?.url),
+      Filters.describeUrl(filter?.url, preset),
       Filters.describeAmong("of kind", filter?.kind),
       Filters.describeAmong("observed by", filter?.observedBy)
     ]),

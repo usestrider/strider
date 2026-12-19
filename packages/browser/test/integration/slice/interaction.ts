@@ -6,6 +6,7 @@
 import { assert, describe, layer } from "@effect/vitest"
 import {
   Browser,
+  Capability,
   Condition,
   Deadline,
   Dialog,
@@ -1574,6 +1575,26 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      // A frame of the page's origin takes the page's coordinates as they are, with no lookup on any backend
+      it.effect("clicks by coordinates into a frame of the page's origin", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const inner =
+            `<!doctype html><style>body{margin:0}</style><button id="go" style="width:100px;height:40px">Go</button><script>document.getElementById("go").addEventListener("click", (e) => parent.postMessage(e.target.id + ":" + e.isTrusted, "*"))</script>`
+          const html =
+            `<style>body{margin:0}iframe{position:absolute;left:20px;top:20px;width:300px;height:150px;border:0}</style><iframe src="${
+              fixtureUrl(origin, inner)
+            }"></iframe><output id="out"></output><script>addEventListener("message", (e) => { ${
+              say("String(e.data)")
+            } })</script>`
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
+            yield* page.mouse.click({ x: 70, y: 40 })
+            yield* page.locator("#out").pipe(Expect.toHaveText("go:true"))
+          }))
+        }), timeout)
+
       for (const mode of ["visible control", "explicit scroll control", "automatic scroll"] as const) {
         it.effect(`clicks a wholly hidden nested-scroller link: ${mode}`, () =>
           Effect.scoped(Effect.gen(function*() {
@@ -2758,7 +2779,134 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               assert.strictEqual(yield* page.locator("#out").readText, "down up click")
             }))
           }), timeout)
+
+        it.effect("finishes a dblclick whose mousedown opens a dialog", () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="go" onmousedown="if (!window.__asked) { window.__asked = true; confirm('Go?'); } out.textContent += 'down '" onmouseup="out.textContent += 'up '" onclick="out.textContent += 'click '" ondblclick="out.textContent += 'dblclick'">Go</button><p id="out"></p>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#go").dblclick()
+              assert.strictEqual(yield* page.locator("#out").readText, "down up click down up click dblclick")
+            }))
+          }), timeout)
       }
+
+      it.effect("reuses same-frame stability across dblclick, hover, and scrollIntoView", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<button id="go" ondblclick="out.textContent += 'dbl '" onmouseenter="out.textContent += 'hover '">Go</button><p id="out"></p>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            const go = page.locator("#go")
+            assert(go instanceof LocatorImpl)
+            const rounds = yield* observeChecks(go)
+            for (const action of ["dblclick", "hover", "scrollIntoView"] as const) {
+              rounds.length = 0
+              yield* go[action]()
+              assert.strictEqual(rounds.length, 2)
+              assert.strictEqual(rounds[0]!.request.stability, "capture")
+              const first = rounds[0]!.response
+              assert(first._tag === "Ready" && typeof first.stability === "string")
+              assert.strictEqual(rounds[1]!.request.stability, first.stability)
+              assert.strictEqual(rounds[0]!.frames, 2)
+            }
+            rounds.length = 0
+            yield* go.dblclick({ checks: { stable: false } })
+            assert.strictEqual(rounds.length, 2)
+            assert.strictEqual(rounds[0]!.request.stability, undefined)
+            assert.strictEqual(rounds[1]!.request.stability, undefined)
+            assert.include(yield* page.locator("#out").readText, "hover")
+            assert.include(yield* page.locator("#out").readText, "dbl")
+          }))
+        }), timeout)
+
+      it.effect(
+        "withholds stability reuse when dblclick queues, expires across a frame, or annotates",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="go" ondblclick="out.textContent += 'dbl '">Go</button><p id="out"></p>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const go = page.locator("#go")
+              assert(go instanceof LocatorImpl)
+              const rounds = yield* observeChecks(go)
+              const input = go.owner.page.input
+
+              // 1. Queued behind another permit holder
+              const originalWithPermit = input.withPermit
+              const waiting = yield* Deferred.make<void>()
+              yield* Effect.acquireRelease(
+                Effect.sync(() => {
+                  input.withPermit = (effect) =>
+                    Effect.andThen(Deferred.succeed(waiting, undefined), originalWithPermit(effect))
+                }),
+                () =>
+                  Effect.sync(() => {
+                    input.withPermit = originalWithPermit
+                  })
+              )
+              const queued = yield* originalWithPermit(Effect.gen(function*() {
+                const fiber = yield* go.dblclick().pipe(Effect.forkScoped)
+                yield* Deferred.await(waiting)
+                return fiber
+              }))
+              yield* Fiber.join(queued)
+              assert.strictEqual(rounds.length, 2)
+              assert.strictEqual(rounds[0]!.request.stability, "capture")
+              assert.strictEqual(rounds[1]!.request.stability, undefined)
+              assert.isAtLeast(rounds[1]!.frames, 2)
+
+              // 2. Token expires across a rendering frame before the check under the immediate permit
+              rounds.length = 0
+              const originalAvailable = input.withPermitsIfAvailable
+              const available = originalAvailable.bind(input)
+              yield* Effect.acquireRelease(
+                Effect.sync(() => {
+                  input.withPermitsIfAvailable = (permits) => (effect) =>
+                    available(permits)(Effect.andThen(
+                      page.evaluateInMainWorld(() =>
+                        new Promise<void>((resolve) =>
+                          requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+                        )
+                      ).pipe(Effect.orDie),
+                      effect
+                    ))
+                }),
+                () =>
+                  Effect.sync(() => {
+                    input.withPermitsIfAvailable = originalAvailable
+                  })
+              )
+              yield* go.dblclick()
+              assert.strictEqual(rounds.length, 2)
+              assert.strictEqual(rounds[0]!.request.stability, "capture")
+              assert.strictEqual(typeof rounds[1]!.request.stability, "string")
+              assert.isAtLeast(rounds[1]!.frames, 2)
+              input.withPermitsIfAvailable = originalAvailable
+
+              // 3. overlay.actions annotates the attempt before the permit check
+              rounds.length = 0
+              const overlay = yield* page.capability(Capability.Overlay)
+              yield* Effect.scoped(Effect.gen(function*() {
+                yield* overlay.actions({ duration: "0 millis", cursor: "none" })
+                yield* go.dblclick()
+              }))
+              assert.strictEqual(rounds.length, 2)
+              assert.strictEqual(rounds[1]!.request.stability, undefined)
+              assert.isAtLeast(rounds[1]!.frames, 2)
+              assert.strictEqual(yield* page.locator("#out").readText, "dbl dbl dbl")
+            }))
+          }),
+        timeout
+      )
 
       it.effect("serializes competing clicks and delivers each gesture once", () =>
         Effect.gen(function*() {

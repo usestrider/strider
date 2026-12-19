@@ -264,10 +264,11 @@ export interface UserContext extends ObservedUserContext {
    * virtual authenticators refuse before mutation: their credentials are outside StorageState, and replacement does
    * not invalidate their live scoped handles. Non-HTTP(S) storage and opaque ancestor partitions refuse. Clears cookies, localStorage, IndexedDB, and available origin-private
    * files for incoming and previously visited origins and partitions, then writes the supplied state, its
-   * origin-private files included. A state with files refuses before mutation, with `Unsupported`
-   * (`storageState.opfs`), where the browser has none (stock WebKit), and for an origin that can't be a secure
-   * context: one that isn't HTTPS or HTTP on a loopback host such as `localhost` or `127.0.0.1`, or, for a
-   * partitioned origin, whose top-level origin isn't. A cookie with an empty name refuses before mutation, with
+   * origin-private files included. Strider refuses a state containing origin-private files before mutation, with
+   * `Unsupported` (`storageState.opfs`), on stock WebKit (where `storageState.opfs` is `unsupported`, including on a
+   * persistent attach where the page exposes them), and for an origin that can't be a secure context: one that isn't
+   * HTTPS or HTTP on a loopback host such as `localhost` or `127.0.0.1`, or, for a partitioned origin, whose top-level
+   * origin isn't. A cookie with an empty name refuses before mutation, with
    * `Unsupported` (`cookies.nameless`), where the browser can't set one (Firefox). A `SameSite=None` cookie that
    * isn't `Secure`, which browsers refuse, refuses before mutation with `InvalidInput`, on every browser.
    * Existing-page sessionStorage, HTTP cache, and service-worker registrations are unchanged.
@@ -593,8 +594,9 @@ export interface UserContext extends ObservedUserContext {
    *
    * Removing one leaves the others in force, and a later `deny` of the same permission, for its origin or every
    * origin, overrides it while the denial lives. A name the browser doesn't know fails with `InvalidInput`
-   * naming it: Firefox's list is shorter than Chromium's. WebKit can't grant permissions, so there `grant` fails
-   * with `Unsupported` (`permissions`).
+   * naming it: Firefox's list is shorter than Chromium's. An invalid `origin` fails with `InvalidInput`, formatted
+   * under `Diagnostics.CurrentPreset`. WebKit can't grant permissions, so there `grant` fails with `Unsupported`
+   * (`permissions`).
    *
    * **Example** (Geolocation for one origin)
    *
@@ -624,7 +626,8 @@ export interface UserContext extends ObservedUserContext {
    * For each permission and origin, the latest grant or denial in force that covers it wins, whether it names that
    * origin or every origin. Removing a denial restores what the others say, or `prompt` when none is left: there is no separate
    * way to set a permission back to `prompt`. Only the permissions named are denied. A name the browser doesn't know
-   * fails with `InvalidInput` naming it. WebKit can't set permissions, so there `deny` fails with `Unsupported`
+   * fails with `InvalidInput` naming it, and an invalid `origin` fails with `InvalidInput`, formatted under
+   * `Diagnostics.CurrentPreset`. WebKit can't set permissions, so there `deny` fails with `Unsupported`
    * (`permissions`).
    *
    * **Example** (Notifications refused for one origin)
@@ -697,8 +700,12 @@ export interface Options {
    *
    * **Gotchas**
    *
-   * On Chromium the override is sent to the context's pages, not to its service workers, so a service worker's
-   * own requests may still fail on a certificate error.
+   * On Chromium the override is sent to the context's pages, not to service workers or shared workers (CDP exposes
+   * no `Security` domain on worker sessions and has no per-context certificate override, while browser-wide
+   * `Security.setIgnoreCertificateErrors` would leak across sibling contexts). Dedicated workers inherit their
+   * owning page's override and work. Registering a service worker on an untrusted HTTPS origin fails on the script
+   * fetch, a service worker's fetches to untrusted HTTPS origins fail, and a shared worker's fetches to untrusted
+   * HTTPS origins its creating page hasn't already loaded fail.
    *
    * **Example** (A local HTTPS test site)
    *
@@ -741,8 +748,12 @@ export interface Options {
    * Chromium and a Firefox Strider launched support this. A Firefox Strider connected to, stock WebKit, a
    * reclaimable context, and a context that also sets `proxy` refuse it with `Unsupported`. Pages connect to
    * the site over HTTP/1.1.
-   * On Chromium the proxy's certificate is accepted by the context's pages, not its service workers, so a
-   * service worker's own HTTPS requests in the context may fail.
+   * On Chromium the certificate override for the proxy's self-signed certificate is sent to the context's pages, not
+   * to service workers or shared workers (CDP has no per-worker or per-context certificate override). Dedicated
+   * workers inherit their owning page's override and work. Registering a service worker on a proxied HTTPS origin
+   * fails on the script fetch, a service worker's HTTPS fetches fail, and a shared worker's fetches to HTTPS origins
+   * its creating page hasn't already loaded fail (fetches on an origin the creating page already loaded reuse the
+   * page's accepted certificate state).
    *
    * **Example** (A site that requires a client certificate)
    *
@@ -1022,7 +1033,7 @@ export interface Options {
    *   `http://localhost:3000/`, `"/api/**"` matches what `"http://localhost:3000/api/**"` would.
    * - A WebSocket route's pattern takes the base's scheme as `ws:` for `http:`, and `wss:` for `https:`.
    *
-   * A base that isn't an absolute URL fails with `InvalidInput`.
+   * A base that isn't an absolute URL fails with `InvalidInput`, formatted under `Diagnostics.CurrentPreset`.
    *
    * **Example** (Navigating and routing against a local server)
    *

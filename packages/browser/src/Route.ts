@@ -16,9 +16,9 @@
  *
  * **Gotchas**
  *
- * A `data:` or `blob:` URL can't be routed: the browser answers it without the network, so no route sees it. Nor
- * does a route see the request the browser makes on its own for a site's `/favicon.ico`, which goes to the network
- * untouched; a page's own request for that URL is routed.
+ * A `data:`, `blob:`, or `about:` URL can't be routed: the browser answers it without the network, so no route sees
+ * it. Nor does a route see the request the browser makes on its own for a site's `/favicon.ico`, which goes to the
+ * network untouched; a page's own request for that URL is routed.
  *
  * This module uses `effect/http`'s types, which Effect marks unstable, so it can change when they do.
  *
@@ -454,6 +454,10 @@ export const continueWith: {
  * (`interception.fulfillCharset`). A response with no `Content-Type` is `text/plain` there, so an HTML body shows as
  * text, where Chromium and Firefox read the type from the body.
  *
+ * Stock WebKit doesn't follow a redirect a route fulfills (`interception.redirects`), so it never requests the
+ * `Location` target. A document navigation can fail with `Frame load interrupted`, and a redirected script's
+ * target doesn't load.
+ *
  * **Example** (Stubbing an API response)
  *
  * ```ts import.meta.vitest
@@ -661,6 +665,10 @@ export interface FromHarOptions {
  * Bodies are matched only where the HAR has them: an export writes requests' bodies when it includes
  * `"requestBodies"`. A response recorded with `content: "omit"` is replayed with an empty body.
  *
+ * Replay fulfills redirects as recorded. Stock WebKit doesn't follow those redirects (`interception.redirects`),
+ * so it never requests the `Location` target. A document navigation can fail with `Frame load interrupted`, and a
+ * redirected script's target doesn't load from the HAR.
+ *
  * **Example** (Answering a page's API calls from a recording)
  *
  * ```ts import.meta.vitest
@@ -816,6 +824,14 @@ const RouteErrorTypeId = "~@usestrider/browser/Route/RouteError"
 
 /**
  * Error for a route that couldn't be registered, or a body a handler couldn't read.
+ *
+ * **Details**
+ *
+ * `pattern`, pattern-validation `InvalidInput` hints, and the `browser.route.pattern` span and trace attribute follow
+ * `Diagnostics.CurrentPreset`—read at registration time for registration failures and spans, at body-read time when
+ * `requestBody` or `responseBody` fails, and at `exportTrace` time for exported traces. Under `"strict"`, credentials,
+ * query values, fragments, `data:` payloads, unparseable strings, non-hierarchical `URLPattern` objects, and `RegExp`
+ * patterns are redacted or withheld.
  *
  * @stability unstable
  * @category errors
