@@ -332,7 +332,8 @@ const bodyError = (owner: Owner, pattern: Redaction.RoutePattern) =>
           reason: mapped.reason,
           diagnostics: Operation.diagnostics(id)
         }),
-        (p) => `${Redaction.routePattern(pattern, p)}: ${mapped.reason.message}`
+        (p) => `${Redaction.routePattern(pattern, p)}: ${mapped.reason.message}`,
+        preset
       )
     return Effect.fail(failure)
   })
@@ -403,13 +404,15 @@ export const register = <E, R, P extends Route.Phase>(
       return Redaction.withErrorMessage(
         routeError,
         (p) =>
-          `${Redaction.routePattern(snapshot, p)}: ${formatReason === undefined ? reason.message : formatReason(p)}`
+          `${Redaction.routePattern(snapshot, p)}: ${formatReason === undefined ? reason.message : formatReason(p)}`,
+        preset
       )
     }
     // A relative pattern resolves against the context's base URL, or the page's context's; a RegExp or a URLPattern
     // object is used as given
     const filter = typeof given === "string" ? BaseUrl.pattern(given, BaseUrl.of(owner.routes)) : given
-    const pattern = UrlPattern.describe(filter)
+    const filterSnapshot = typeof given === "string" ? UrlPattern.snapshot(filter) : snapshot
+    const pattern = Redaction.routePattern(filterSnapshot, "local")
     const matches = yield* Effect.try({
       try: () => UrlPattern.compile(filter),
       catch: (error) => {
@@ -417,7 +420,7 @@ export const register = <E, R, P extends Route.Phase>(
           new Reason.InvalidInput({
             input: "pattern",
             expected: "a glob such as https://*.example.com/api/**, a URLPattern, a URL, or a RegExp",
-            hint: UrlPattern.compileHint(filter, error, p)
+            hint: UrlPattern.compileHint(filterSnapshot, error, p)
           })
         return fail(invalid(preset), (p) => invalid(p).message)
       }

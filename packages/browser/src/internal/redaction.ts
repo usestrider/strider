@@ -168,13 +168,18 @@ const errorMessages = new WeakMap<object, { readonly strict: string; readonly lo
 
 /**
  * Evaluates and freezes both preset messages (`"strict"` and `"local"`) at error creation so trace exports select
- * between two immutable strings and never re-read caller-owned objects, options, or getters.
+ * between two immutable strings and never re-read caller-owned objects, options, or getters. When `activePreset` is
+ * supplied, `error.message` is reused for that preset so stateful non-string inputs are not formatted twice.
  */
-export const withErrorMessage = <E extends object>(
+export const withErrorMessage = <E extends { readonly message: string }>(
   error: E,
-  format: (preset: Diagnostics.Preset) => string
+  format: (preset: Diagnostics.Preset) => string,
+  activePreset?: Diagnostics.Preset
 ): E => {
-  errorMessages.set(error, { strict: format("strict"), local: format("local") })
+  errorMessages.set(error, {
+    strict: activePreset === "strict" ? error.message : format("strict"),
+    local: activePreset === "local" ? error.message : format("local")
+  })
   return error
 }
 

@@ -117,20 +117,22 @@ export const snapshot = (filter: unknown): Redaction.RoutePattern => {
 export const describe = (filter: unknown): string => Redaction.routePattern(snapshot(filter), "local")
 
 /**
- * Hint for a pattern that failed `compile` or `compileString`, formatted under the active diagnostics preset. Under
- * `"strict"`, raw runtime `URLPattern` exception text is omitted so runtimes that echo the input in `TypeError`
- * cannot leak it.
+ * Hint for a pattern that failed `compile` or `compileString`, formatted from a captured `RoutePattern` snapshot
+ * under the active diagnostics preset. Under `"strict"`, raw runtime `URLPattern` exception text is omitted so
+ * runtimes that echo the input in `TypeError` cannot leak it.
  */
-export const compileHint = (filter: unknown, error: unknown, preset: Diagnostics.Preset): string => {
+export const compileHint = (pattern: Redaction.RoutePattern, error: unknown, preset: Diagnostics.Preset): string => {
   if (preset === "local") {
-    const subject = typeof filter === "string" ? JSON.stringify(filter) : describe(filter)
+    const subject = pattern._tag === "String"
+      ? JSON.stringify(pattern.value)
+      : Redaction.routePattern(pattern, "local")
     const detail = error instanceof Error ? error.message : guardedString(error)
     return `${subject} doesn't compile: ${detail}`
   }
-  const subject = typeof filter === "string"
-    ? Redaction.describeUrl(filter, "strict", "the pattern")
-    : isUrlPatternObject(filter)
-    ? Redaction.routePattern(snapshot(filter), "strict")
+  const subject = pattern._tag === "String"
+    ? Redaction.describeUrl(pattern.value, "strict", "the pattern")
+    : pattern._tag === "URLPattern"
+    ? Redaction.routePattern(pattern, "strict")
     : "the pattern"
   return error instanceof CompileError
     ? `${subject} doesn't compile: ${error.message}`

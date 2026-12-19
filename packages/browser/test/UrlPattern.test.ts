@@ -91,26 +91,39 @@ describe("A URLPattern filter", () => {
     }
     assert.instanceOf(caught, Error)
     assert.strictEqual((caught as Error).message, "Expected a string, a RegExp, or a URLPattern")
+    const runtimeUrlSnapshot = UrlPattern.snapshot(runtimeUrl)
     assert.strictEqual(
-      UrlPattern.compileHint(runtimeUrl, caught, "strict"),
+      UrlPattern.compileHint(runtimeUrlSnapshot, caught, "strict"),
       "the pattern doesn't compile: Expected a string, a RegExp, or a URLPattern"
     )
     assert.strictEqual(
-      UrlPattern.compileHint(runtimeUrl, caught, "local"),
+      UrlPattern.compileHint(runtimeUrlSnapshot, caught, "local"),
       `${runtimeUrl.href} doesn't compile: Expected a string, a RegExp, or a URLPattern`
     )
 
     const echoingRuntimeError = new TypeError("Failed to construct URLPattern: https://reader:secret@shop.example/:id(")
     assert.strictEqual(
-      UrlPattern.compileHint("https://reader:secret@shop.example/:id(", echoingRuntimeError, "strict"),
+      UrlPattern.compileHint(
+        UrlPattern.snapshot("https://reader:secret@shop.example/:id("),
+        echoingRuntimeError,
+        "strict"
+      ),
       `"https://shop.example/:id(" doesn't compile`
     )
     assert.strictEqual(
-      UrlPattern.compileHint("https://reader:secret@shop.example:badport/(", echoingRuntimeError, "strict"),
+      UrlPattern.compileHint(
+        UrlPattern.snapshot("https://reader:secret@shop.example:badport/("),
+        echoingRuntimeError,
+        "strict"
+      ),
       "the pattern doesn't compile"
     )
     assert.strictEqual(
-      UrlPattern.compileHint("https://reader:secret@shop.example/:id(", echoingRuntimeError, "local"),
+      UrlPattern.compileHint(
+        UrlPattern.snapshot("https://reader:secret@shop.example/:id("),
+        echoingRuntimeError,
+        "local"
+      ),
       `"https://reader:secret@shop.example/:id(" doesn't compile: ${echoingRuntimeError.message}`
     )
     const patternObj = new URLPattern({
@@ -123,7 +136,7 @@ describe("A URLPattern filter", () => {
       hash: "frag"
     })
     assert.strictEqual(
-      UrlPattern.compileHint(patternObj, echoingRuntimeError, "strict"),
+      UrlPattern.compileHint(UrlPattern.snapshot(patternObj), echoingRuntimeError, "strict"),
       `URLPattern { protocol: "https", hostname: "shop.example", pathname: "/api", search: "REDACTED" } doesn't compile`
     )
 
@@ -140,7 +153,7 @@ describe("A URLPattern filter", () => {
       assert.strictEqual((missingError as Error).message, "This runtime has no URLPattern")
       assert.strictEqual(
         UrlPattern.compileHint(
-          "https://reader:secret@shop.example/api/:id?token=abc#frag",
+          UrlPattern.snapshot("https://reader:secret@shop.example/api/:id?token=abc#frag"),
           missingError,
           "strict"
         ),

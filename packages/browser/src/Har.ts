@@ -367,15 +367,16 @@ export const record = (
         matches = UrlPattern.compile(resolved)
       } catch (error) {
         const preset = yield* Diagnostics.CurrentPreset
+        const snapshot = UrlPattern.snapshot(resolved)
         const make = (p: Diagnostics.Preset) =>
           fail(
             new Reason.InvalidInput({
               input: "url",
               expected: "a URL pattern, a RegExp, or a URLPattern",
-              hint: UrlPattern.compileHint(resolved, error, p)
+              hint: UrlPattern.compileHint(snapshot, error, p)
             })
           )
-        return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message))
+        return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
       }
     }
     if (options.resourcesDir !== undefined && options.content !== "attach") {

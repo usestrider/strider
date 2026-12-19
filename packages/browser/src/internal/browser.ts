@@ -421,7 +421,11 @@ const makeDeniedContext = (
           diagnostics: Operation.diagnostics(id())
         })
         return Effect.fail(
-          Redaction.withErrorMessage(routeError, (p) => `${Redaction.routePattern(snapshot, p)}: ${reason.message}`)
+          Redaction.withErrorMessage(
+            routeError,
+            (p) => `${Redaction.routePattern(snapshot, p)}: ${reason.message}`,
+            preset
+          )
         )
       })
     },
@@ -683,11 +687,12 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
             expected: "an absolute URL, such as \"http://localhost:3000/\"",
             hint: `${Redaction.describeUrl(rawBaseURL, p)} doesn't parse as an absolute URL`
           })
-        const reason = Redaction.withErrorMessage(invalid(preset), (p) => invalid(p).message)
+        const reason = Redaction.withErrorMessage(invalid(preset), (p) => invalid(p).message, preset)
         return yield* Effect.fail(
           Redaction.withErrorMessage(
             contextError(operation, reason, id),
-            (p) => `${operation}: ${Redaction.errorMessage(reason, reason.message, p)}`
+            (p) => `${operation}: ${Redaction.errorMessage(reason, reason.message, p)}`,
+            preset
           )
         )
       }

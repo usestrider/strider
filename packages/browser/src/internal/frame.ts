@@ -249,7 +249,7 @@ export const make = (owner: Owner): Frame.Frame => {
       return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
         const id = Operation.idNow()
         const make = (p: Diagnostics.Preset) => frameError(operation, PageImpl.invalidGotoUrl(url, base, p), id)
-        return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message))
+        return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
       })
     }
     const navigation = PageImpl.navigateOptions(options)
@@ -258,7 +258,7 @@ export const make = (owner: Owner): Frame.Frame => {
       return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
         const id = Operation.idNow()
         const make = (p: Diagnostics.Preset) => frameError(operation, PageImpl.invalidReferer(referer, p), id)
-        return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message))
+        return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
       })
     }
     const href = parsed.href

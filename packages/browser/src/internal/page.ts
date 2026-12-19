@@ -590,7 +590,7 @@ export const make = (owner: PageOwner): Page.Page => {
         return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
           const id = Operation.idNow()
           const make = (p: Diagnostics.Preset) => pageError("Page.goto", invalidGotoUrl(url, base, p), id)
-          return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message))
+          return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
         })
       }
       const navigation = navigateOptions(options)
@@ -599,7 +599,7 @@ export const make = (owner: PageOwner): Page.Page => {
         return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
           const id = Operation.idNow()
           const make = (p: Diagnostics.Preset) => pageError("Page.goto", invalidReferer(referer, p), id)
-          return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message))
+          return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
         })
       }
       return navigateIn(

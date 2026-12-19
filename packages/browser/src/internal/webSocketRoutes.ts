@@ -168,15 +168,16 @@ export const register = <E, R>(
     const matches = yield* Effect.try({
       try: () => UrlPattern.compileString(pattern),
       catch: (error) => {
+        const snapshot = UrlPattern.snapshot(pattern)
         const make = (p: Diagnostics.Preset) =>
           fail(
             new Reason.InvalidInput({
               input: "pattern",
               expected: "a valid URL pattern",
-              hint: UrlPattern.compileHint(pattern, error, p)
+              hint: UrlPattern.compileHint(snapshot, error, p)
             })
           )
-        return Redaction.withErrorMessage(make(preset), (p) => make(p).message)
+        return Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset)
       }
     })
     const context = yield* Effect.context<R>()

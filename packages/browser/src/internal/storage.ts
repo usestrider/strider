@@ -132,13 +132,13 @@ const fromInput = (input: CookieJar.Input, preset: Diagnostics.Preset): Adapter.
     if (Result.isFailure(parsed)) {
       const make = (p: Diagnostics.Preset) =>
         invalid("scope", "an http or https URL", `${Redaction.describeUrl(rawUrl, p)} doesn't parse`)
-      return Redaction.withErrorMessage(make(preset), (p) => make(p).message)
+      return Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset)
     }
     const url = parsed.success
     if (url.protocol !== "http:" && url.protocol !== "https:") {
       const make = (p: Diagnostics.Preset) =>
         invalid("scope", "an http or https URL", `${Redaction.describeUrl(rawUrl, p)} isn't one`)
-      return Redaction.withErrorMessage(make(preset), (p) => make(p).message)
+      return Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset)
     }
     domain = url.hostname
     path = defaultPath(url.pathname)
@@ -281,7 +281,7 @@ export const cookieJar = (
             }),
             id
           )
-        return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message))
+        return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
       }
       const parsed = result.success
       const now = Date.now()

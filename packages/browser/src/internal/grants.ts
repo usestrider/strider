@@ -129,7 +129,7 @@ export const grant = (
             hint: `${Redaction.describeUrl(rawOrigin, p, "the origin")} isn't one`
           })
         )
-      return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message))
+      return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
     }
     const mapped = (error: Parameters<typeof Operation.fromAdapter>[0], name?: string) => {
       const failure = Operation.fromAdapter(error, id, runtime.backend)

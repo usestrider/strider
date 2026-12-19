@@ -51,9 +51,10 @@ export const url = (
         return Option.some(UrlPattern.compileString(resolved))
       } catch (error) {
         const preset = yield* Diagnostics.CurrentPreset
+        const snapshot = UrlPattern.snapshot(resolved)
         const make = (p: Diagnostics.Preset) =>
-          invalid(operation, input, "a URL, a glob, or a URLPattern", UrlPattern.compileHint(resolved, error, p))
-        return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message))
+          invalid(operation, input, "a URL, a glob, or a URLPattern", UrlPattern.compileHint(snapshot, error, p))
+        return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
       }
     })
 
