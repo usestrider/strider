@@ -512,15 +512,34 @@ describe("diagnostics for navigation and tag failures", () => {
     )
   })
 
-  it("strict locator text withholds opaque URLs quoted in other attributes and redacts any-namespace URL attributes", () => {
+  it("strict locator text redacts quoted opaque URLs and URL attributes with wildcard or empty namespaces", () => {
     const selector =
       `[title="tel:+15550100;ext=private-tel"][aria-label='mailto:alice@example.test?body=private-mail']` +
-      `a[*|href="/reset?token=private-any-namespace"]`
-    expect(Redaction.locatorText(selector, "strict")).toBe(
-      `[title="REDACTED"][aria-label='REDACTED']a[*|href="/reset?token=REDACTED"]`
-    )
-    expect(Redaction.locatorDescription(`page.locator(${JSON.stringify(selector)})`, "strict")).not.toContain(
-      "private-"
-    )
+      `a[*|href="/reset?token=private-any-namespace"][|href^="../path?token=private-empty-namespace"]` +
+      `[data-label="Tel:"][title="About: our team"]`
+    const shown = `[title="REDACTED"][aria-label='REDACTED']a[*|href="/reset?token=REDACTED"]` +
+      `[|href^="../path?token=REDACTED"][data-label="Tel:"][title="About: our team"]`
+    const description = (value: string) => `page.locator(${JSON.stringify(value)})`
+    expect.soft(Redaction.locatorText(selector, "strict")).toBe(shown)
+    expect.soft(Redaction.locatorDescription(description(selector), "strict")).toBe(description(shown))
+    expect.soft(Redaction.locatorText(selector, "local")).toBe(selector)
+    expect.soft(Redaction.locatorDescription(description(selector), "local")).toBe(description(selector))
+  })
+
+  it.effect("XPath contains redacts a relative URL for a URL-bearing attribute", () => {
+    const expression =
+      `//a[contains(@href, '/reset?token=private-xpath#private-fragment')][contains(@title, "About: our team")]`
+    const shown = `//a[contains(@href, '/reset?token=REDACTED')][contains(@title, "About: our team")]`
+    return Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const locator = page.locator(Locator.xpath(expression))
+      for (const preset of ["strict", "local"] as const) {
+        const error = yield* locator.readText.pipe(Diagnostics.withPreset(preset), Effect.flip)
+        assert(Locator.isLocatorError(error))
+        const expected = preset === "strict" ? shown : expression
+        expect.soft(error.locator).toBe(`page.locator(Locator.xpath(${JSON.stringify(expected)}))`)
+        expect.soft(error.message).toContain(`Invalid selector: ${expected}`)
+      }
+    }).pipe(Effect.scoped, Effect.provide(invalidSelectorLayer(expression)))
   })
 })
