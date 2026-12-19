@@ -93,8 +93,9 @@ export const OpfsEntry = Schema.Union([
  * from a frame below a frame on another site. Stock WebKit keys that frame's storage as the site's own, so there a
  * state with such a partition fails `newContext` and `setStorageState` with `Incompatible` before anything changes.
  *
- * `opfs` holds the origin's private file system, where it has entries. It is absent for an origin with none, for
- * one whose browser has no private file system (stock WebKit), and in a state saved before Strider carried it.
+ * `opfs` holds the origin's private file system, where it has entries. It is absent for an origin with none, where
+ * the page exposes no origin-private file system (such as stock WebKit by default), and in a state saved before
+ * Strider carried it.
  *
  * **Example** (Saving an origin with a private file)
  *

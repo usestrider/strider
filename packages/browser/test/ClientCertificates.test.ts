@@ -127,6 +127,7 @@ describe("ClientCertificates", () => {
           Effect.callback<http.Server>((resume) => {
             const server = http.createServer()
             server.on("upgrade", (_, socket) => {
+              socket.on("error", () => socket.destroy())
               socket.end("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
             })
             server.listen(0, "127.0.0.1", () => resume(Effect.succeed(server)))

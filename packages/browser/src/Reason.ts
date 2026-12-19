@@ -352,6 +352,7 @@ export class ViewportMismatch extends Schema.Error<ViewportMismatch>("@usestride
  * `error` preserves the original typed error, including its identity and custom fields, in this process.
  * Serialized diagnostics are a projection and do not promise lossless transport of arbitrary callback values.
  * Defects and interruption propagate as causes; step timeouts and ended targets retain their error types.
+ * The trigger description and diagnostic hint follow the active diagnostics preset.
  *
  * **Example** (Recovering a handler's original error)
  *
@@ -397,6 +398,9 @@ export class LocatorHandlerFailed extends Schema.Error<LocatorHandlerFailed>(
  * The browser fired the element's `error` event: the URL was unreachable, answered with an error status, or
  * wasn't a script it could run. It names no cause, since the page isn't told one.
  *
+ * `url` and the message follow `Diagnostics.CurrentPreset` when the load fails. A URL the preset withholds is
+ * shown as `REDACTED`.
+ *
  * **Example** (Falling back when a library doesn't load)
  *
  * ```ts import.meta.vitest
@@ -434,7 +438,8 @@ export class ResourceFailed extends Schema.Error<ResourceFailed>("@usestrider/br
  * **Details**
  *
  * `directive` is the one the browser reports as refusing it, such as `script-src-elem`, and `blocked` is what it
- * refused: the URL, or `inline`.
+ * refused. URLs in `blocked` and the message follow `Diagnostics.CurrentPreset` when the browser refuses the
+ * element. A URL the preset withholds is shown as `REDACTED`. Keywords such as `inline` stay visible.
  *
  * **Example** (Logging the directive that refused a script)
  *

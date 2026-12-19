@@ -1,9 +1,29 @@
 {
   "recordings": [
     {
+      "name": "books-toscrape",
+      "sha256": "0d35a68ec5e4a7a30c01461ac0205326989c1fb77fedf9c111f26b2be5407abd",
+      "size": 4209449
+    },
+    {
+      "name": "saucedemo",
+      "sha256": "427b90d25106b721f34395d8161f67f5152e3b19b8e6c929efb77f9a900f95bc",
+      "size": 978802
+    },
+    {
       "name": "the-internet",
       "sha256": "9f24d5f732b7fba32fce126a35635454d55cdee87af9c7f3bd885f1deca4bdbf",
       "size": 4002950
+    },
+    {
+      "name": "the-internet-workflows",
+      "sha256": "441c9cf8295eaeb003a67391d05e0a3b55aba0a660d6514bee209b8a9c1485ac",
+      "size": 6459343
+    },
+    {
+      "name": "todomvc",
+      "sha256": "676b60f63e669def2116237dedf53ffafe96a821c3b9be928b25bcc46af1f623",
+      "size": 932506
     }
   ]
 }
