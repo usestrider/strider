@@ -8,9 +8,9 @@
  * and a worker's reach its page or context. Firefox attributes a dedicated worker's requests to the document that
  * started the worker, as `initiator` shows, and `frame` reads the frame on every backend.
  *
- * `data:` and `blob:` URLs are never reported as requests, on any backend: the browser answers them without the
- * network. Nor is the request the browser makes on its own for a site's `/favicon.ico` after a page loads; a page's
- * own `fetch` or `<img>` of that URL is reported.
+ * `data:`, `blob:`, and `about:` URLs (such as `about:blank` and `about:srcdoc`) are never reported as requests, on
+ * any backend: the browser answers them without the network. Nor is the request the browser makes on its own for a
+ * site's `/favicon.ico` after a page loads; a page's own `fetch` or `<img>` of that URL is reported.
  *
  * @stability unstable
  * @since 0.1.0

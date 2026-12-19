@@ -21,8 +21,10 @@ import {
   type PageEntry,
   type RealmEntry,
   type RequestEntry,
+  retiredTransferKey,
   settleInitialization,
-  type State
+  type State,
+  type TargetEntry
 } from "./state.ts"
 
 // ── Ending things ─────────────────────────────────────────────────────────────────────────────────────────
@@ -86,6 +88,7 @@ const dropDocument = (state: State, document: DocumentEntry, reason: L1Target.Cl
 export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.CloseReason, evidence: string) =>
   Kit.removeNavigable(state.buffer, frame, reason, evidence, (frame, reason) => {
     deleteOwnedCollectors(frame.page.context, frame.id)
+    state.errorPageFor.delete(frame)
     if (state.frames.get(frame.frameId) === frame) state.frames.delete(frame.frameId)
     state.navigables.delete(frame.id)
     if (frame.document !== undefined) dropDocument(state, frame.document, reason)
@@ -106,11 +109,40 @@ export const releaseContextRequests = (state: State, belongs: (request: RequestE
   }
 }
 
+/**
+ * Drops a parked transferred document load without emitting facts, as when the page is already closing:
+ * fails `finished`, retires its hops under a unique key so `state.hops` stays bounded, and removes its navigation.
+ */
+export const discardTransferred = (state: State, target: TargetEntry | undefined) => {
+  const transferred = target?.transferred
+  if (target === undefined || transferred === undefined) return
+  target.transferred = undefined
+  transferred.request.context?.requestTiming?.delete(transferred.request.hop)
+  transferred.request.context?.requestSizes?.delete(transferred.request.hop)
+  Deferred.doneUnsafe(transferred.request.finished, Effect.fail(transferred.errorText))
+  const retiredKey = retiredTransferKey(transferred.request)
+  state.requests.set(retiredKey, transferred.request)
+  state.retire(retiredKey)
+  transferred.navigation.ended = true
+  if (transferred.navigation.frame.navigations.get(transferred.navigation.loaderId) === transferred.navigation) {
+    transferred.navigation.frame.navigations.delete(transferred.navigation.loaderId)
+  }
+  if (state.navigations.get(transferred.navigation.loaderId) === transferred.navigation) {
+    state.navigations.delete(transferred.navigation.loaderId)
+  }
+}
+
 export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseReason, evidence: string) => {
   if (page.ended) return
   page.ended = true
   const sessions = [page.target?.session, page.provisional?.session]
   releaseContextRequests(state, (request) => sessions.includes(request.session))
+  discardTransferred(state, page.provisional)
+  if (state.targets !== undefined) {
+    for (const target of state.targets.values()) {
+      if (target.page === page) discardTransferred(state, target)
+    }
+  }
   for (const [frameId, frame] of Array.from(state.frames)) {
     if (frame === page.main) state.frames.delete(frameId)
   }
@@ -152,6 +184,7 @@ export const commit = (
   for (const child of Array.from(frame.children)) {
     removeFrame(state, child, new L1Target.FrameDetached({}), "webkit: the parent's document was replaced")
   }
+  if (createdBy._tag !== "ErrorPage") state.errorPageFor.delete(frame)
   const old = frame.document
   if (old !== undefined && frame.parent === undefined) endWorkers(state, frame.page, new L1Target.RealmDestroyed({}))
   const document: DocumentEntry = {

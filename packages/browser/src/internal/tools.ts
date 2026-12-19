@@ -11,6 +11,7 @@ import * as Tool from "effect/ai/Tool"
 import * as Toolkit from "effect/ai/Toolkit"
 import * as Schema from "effect/Schema"
 import * as Snapshot from "../Snapshot.ts"
+import * as NavigationOptions from "./navigationOptions.ts"
 
 /** Why a tool call failed: the library error's tag, its reason's, and its message with the hint. */
 export class ToolFailure extends Schema.Class<ToolFailure>("@usestrider/browser/ai/BrowserToolkit/ToolFailure")({
@@ -79,7 +80,7 @@ export const pages = tool(
 )
 
 /** How far a navigation goes before the tool returns: the document committed, parsed, or loaded. */
-export const WaitUntil = Schema.Literals(["commit", "domContentLoaded", "load"]).annotate({
+export const WaitUntil = NavigationOptions.LoadState.annotate({
   default: "domContentLoaded",
   description:
     "When the navigation returns: commit, when the new document exists but may have no content yet; domContentLoaded (the default), once its HTML is parsed; or load, once its images and other resources have loaded too"

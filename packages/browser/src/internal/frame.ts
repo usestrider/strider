@@ -8,7 +8,7 @@ import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Deadline from "../Deadline.ts"
-import type * as Diagnostics from "../Diagnostics.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as Frame from "../Frame.ts"
 import type * as JSHandle from "../JSHandle.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
@@ -22,9 +22,11 @@ import * as BaseUrl from "./baseUrl.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Evaluation from "./evaluation.ts"
 import type * as Model from "./model.ts"
+import * as NavigationOptions from "./navigationOptions.ts"
 import * as Operation from "./operation.ts"
 import * as PageImpl from "./page.ts"
 import type { Readable } from "./readable.ts"
+import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
 import * as Urls from "./urls.ts"
 import * as Watchable from "./watchable.ts"
@@ -116,7 +118,7 @@ const pageError = (operation: string, reason: Page.PageErrorReason, id: Diagnost
   new Page.PageError({ operation, reason, diagnostics: Operation.diagnostics(id) })
 
 const frameError = (operation: string, reason: Frame.FrameErrorReason, id: Diagnostics.OperationId) =>
-  new Frame.FrameError({ operation, reason, diagnostics: Operation.diagnostics(id) })
+  Redaction.withReasonMessage(new Frame.FrameError({ operation, reason, diagnostics: Operation.diagnostics(id) }))
 
 /** A handle on one frame of a page, at the access the page was reached with. */
 export const make = (owner: Owner): Frame.Frame => {
@@ -245,24 +247,26 @@ export const make = (owner: Owner): Frame.Frame => {
     const base = BaseUrl.of(entry)
     const parsed = BaseUrl.url(url, base)
     if (parsed === undefined) {
-      return Effect.fail(frameError(
-        operation,
-        new Reason.InvalidInput({
-          input: "url",
-          expected: base === undefined ? "an absolute URL" : `a URL, absolute or relative to ${base}`,
-          hint: base === undefined
-            ? `${JSON.stringify(url)} doesn't parse; a context's baseURL would resolve a relative one`
-            : `${JSON.stringify(url)} doesn't parse`
-        }),
-        Operation.idNow()
-      ))
+      return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
+        const id = Operation.idNow()
+        const make = (p: Diagnostics.Preset) => frameError(operation, PageImpl.invalidGotoUrl(url, base, p), id)
+        return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
+      })
     }
-    const navigation = PageImpl.navigateOptions(options)
-    if (navigation instanceof Reason.InvalidInput) {
-      return Effect.fail(frameError(operation, navigation, Operation.idNow()))
+    const validated = NavigationOptions.gotoOptions(options)
+    if (validated instanceof Reason.InvalidInput) {
+      return Effect.fail(frameError(operation, validated, Operation.idNow()))
     }
+    if ("_tag" in validated) {
+      const referer = validated.referer
+      return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
+        const id = Operation.idNow()
+        const make = (p: Diagnostics.Preset) => frameError(operation, PageImpl.invalidReferer(referer, p), id)
+        return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
+      })
+    }
+    const { accept, navigation, waitUntil } = validated
     const href = parsed.href
-    const waitUntil = options?.waitUntil ?? "commit"
     // A child frame's readiness is only waited for where the browser reports it
     const ready = Effect.gen(function*() {
       if (frame !== entry.id && waitUntil !== "commit") {
@@ -298,7 +302,7 @@ export const make = (owner: Owner): Frame.Frame => {
           })
         ),
       waitUntil,
-      options?.accept ?? []
+      accept
     ).pipe(Effect.map(Option.getOrThrow))
   }
 

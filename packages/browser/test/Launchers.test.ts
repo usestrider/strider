@@ -6,6 +6,9 @@ import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it, layer } from "@effect/vitest"
 import { Browser, Deadline } from "@usestrider/browser"
+import { Chromium } from "@usestrider/browser/chromium"
+import { Firefox } from "@usestrider/browser/firefox"
+import { WebKit } from "@usestrider/browser/webkit"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -32,10 +35,12 @@ import { relative as relativePath } from "node:path"
 import { inspect } from "node:util"
 import { vi } from "vitest"
 import type * as Adapter from "../src/internal/adapter.ts"
+import * as BidiAdapter from "../src/internal/bidiAdapter.ts"
 import * as BidiContexts from "../src/internal/bidiAdapter/contexts.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
+import * as CdpAdapter from "../src/internal/cdpAdapter.ts"
 import * as ChromiumLauncher from "../src/internal/chromiumLauncher.ts"
 import * as DevToolsActivePort from "../src/internal/devToolsActivePort.ts"
 import * as Fake from "../src/internal/fake.ts"
@@ -45,6 +50,7 @@ import * as Launch from "../src/internal/launch.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as WebKitAutomation from "../src/internal/webkitAutomation.ts"
 import * as SocketConnector from "../src/protocol/SocketConnector.ts"
+import * as Transport from "../src/protocol/Transport.ts"
 import type * as UserContext from "../src/UserContext.ts"
 
 /** A child process's argument or environment value as the test wrote it. */
@@ -478,7 +484,12 @@ describe("Chromium launcher", () => {
           Effect.scoped,
           flipLaunch
         )
-        assert.strictEqual(failure.reason._tag, "ConnectionFailed")
+        assert(failure.reason._tag === "ProfileUnavailable")
+        assert.strictEqual(failure.reason.path, "/profile/DevToolsActivePort")
+        assert.include(failure.reason.hint, "Couldn't read the previous DevToolsActivePort")
+        assert.strictEqual(failure.reason.cause, error)
+        assert.strictEqual(failure.cause, failure.reason.cause)
+        assert.deepStrictEqual(failure.diagnostics.progress.map((step) => step.step), ["read the profile"])
         assert.isFalse(spawned)
         assert.isFalse(connected)
       }))
@@ -812,13 +823,13 @@ describe("Chromium launcher", () => {
           startupWindow: true,
           executablePath: "/fake/chromium",
           userDataDir: "/fake/profile",
-          timeout: "5 seconds"
+          timeout: "1 second"
         }).pipe(
           Effect.provideService(FileSystem.FileSystem, partialWrites),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.provideService(Socket.WebSocketConstructor, (url) => {
             events.push({ connect: url })
-            // Stop at the connection attempt; no browser or real socket is involved.
+            // Refuse the connection without opening a real socket.
             throw new Error("scripted socket refusal")
           }),
           Effect.scoped,
@@ -894,6 +905,19 @@ describe("Chromium launcher", () => {
         assert(error.reason._tag === "ProcessExited")
         assert.deepStrictEqual(error.reason.code, Option.some(3))
         assert.include(error.reason.stderrTail, "broken profile")
+      }))
+
+    it.effect("reports ProcessExited with exit code and stderr when Chromium.layer's executable exits at once", () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-bad-chromium-" })
+        const executablePath = `${directory}/chromium`
+        yield* fs.writeFileString(executablePath, "#!/bin/sh\necho \"bad chromium executable\" >&2\nexit 17\n")
+        yield* fs.chmod(executablePath, 0o755)
+        const error = yield* Layer.build(Chromium.layer({ executablePath })).pipe(Effect.scoped, Effect.flip)
+        assert(error._tag === "BrowserError" && error.reason._tag === "ProcessExited", String(error))
+        assert.deepStrictEqual(error.reason.code, Option.some(17))
+        assert.include(error.reason.stderrTail, "bad chromium executable")
       }))
 
     it.effect("hands a nonempty exited process group to the release after five seconds", () =>
@@ -1343,7 +1367,7 @@ describe("Chromium launcher", () => {
         yield* Effect.scoped(Effect.gen(function*() {
           const launched = yield* withStderr(stderr, true, Effect.never)
           yield* Deferred.await(started)
-          const error = yield* Launch.notReady(launched, "connecting", Launch.readinessDeadline("5 seconds")).pipe(
+          const error = yield* Launch.notReady(launched, "connecting", Launch.readinessDeadline(0)).pipe(
             flipLaunch
           )
           assert(error.reason._tag === "ConnectionFailed")
@@ -1351,6 +1375,678 @@ describe("Chromium launcher", () => {
         }))
         assert.isTrue(yield* Deferred.isDone(stopped))
       }))
+
+    it.effect("notReady awaits exit reaping when isRunning is still true and budget remains", () =>
+      Effect.gen(function*() {
+        const exitDeferred = yield* Deferred.make<ChildProcessSpawner.ExitCode>()
+        let running = true
+        const stderr = Stream.make(new TextEncoder().encode("reaped after eof\n"))
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(9000010),
+            exitCode: Deferred.await(exitDeferred),
+            isRunning: Effect.sync(() => running),
+            kill: () => Effect.void,
+            stdin: Sink.drain,
+            stdout: Stream.empty,
+            stderr,
+            all: stderr,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+            unref: Effect.succeed(Effect.void)
+          }))
+        )
+        const launched = yield* Launch.spawn("/fake/chromium", [], "/fake/profile", {}).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)
+        )
+        yield* Effect.forkChild(
+          BrowserClock.live.sleep(25).pipe(
+            Effect.andThen(Effect.sync(() => {
+              running = false
+            })),
+            Effect.andThen(Deferred.succeed(exitDeferred, ChildProcessSpawner.ExitCode(21)))
+          )
+        )
+        const error = yield* Launch.notReady(launched, "connecting", Launch.readinessDeadline("5 seconds")).pipe(
+          flipLaunch
+        )
+        assert(error.reason._tag === "ProcessExited", String(error))
+        assert.deepStrictEqual(error.reason.code, Option.some(21))
+        assert.include(error.reason.stderrTail, "reaped after eof")
+      }))
+
+    it.effect("notReady falls back to unanswered once a live process exhausts the remaining budget", () =>
+      Effect.gen(function*() {
+        const launched = yield* withStderr(Stream.never, true, Effect.never)
+        const started = BrowserClock.live.now()
+        const error = yield* Launch.notReady(launched, "connecting", Launch.readinessDeadline("80 millis")).pipe(
+          flipLaunch
+        )
+        const elapsedMs = (BrowserClock.live.now() - started) / 1e6
+        assert.isAtLeast(elapsedMs, 70)
+        assert(error.reason._tag === "ConnectionFailed", String(error))
+        assert.strictEqual(error.reason.stage, "handshake")
+        assert.include(error.reason.hint, "The browser didn't answer: connecting")
+      }))
+
+    it.effect("handshake reports ProcessExited when fd4 hits EOF before exit reaping", () =>
+      Effect.gen(function*() {
+        const exitDeferred = yield* Deferred.make<ChildProcessSpawner.ExitCode>()
+        const pipeClosed = yield* Deferred.make<void>()
+        let running = true
+        const stderr = Stream.make(new TextEncoder().encode("profile locked before reaping\n"))
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(9000011),
+            exitCode: Deferred.await(exitDeferred),
+            isRunning: Effect.sync(() => running),
+            kill: () => Effect.void,
+            stdin: Sink.drain,
+            stdout: Stream.empty,
+            stderr,
+            all: stderr,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+            unref: Effect.succeed(Effect.void)
+          }))
+        )
+        const launched = yield* Launch.spawn("/fake/chromium", [], "/fake/profile", {}).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)
+        )
+        const lost = new Transport.ConnectionLost({ initiator: "remote", description: "The browser closed its pipe" })
+        const transport: Transport.Transport = {
+          send: () => Deferred.succeed(pipeClosed, undefined).pipe(Effect.asVoid),
+          messages: Stream.fromEffect(Deferred.await(pipeClosed)).pipe(
+            Stream.flatMap(() => Stream.fail(new Transport.TransportError({ reason: lost })))
+          ),
+          closed: Deferred.await(pipeClosed).pipe(Effect.as(lost))
+        }
+        yield* Effect.forkChild(
+          Deferred.await(pipeClosed).pipe(
+            Effect.andThen(BrowserClock.live.sleep(25)),
+            Effect.andThen(Effect.sync(() => {
+              running = false
+            })),
+            Effect.andThen(Deferred.succeed(exitDeferred, ChildProcessSpawner.ExitCode(21)))
+          )
+        )
+        const error = yield* Effect.gen(function*() {
+          const record = yield* Operation.record
+          return yield* Launch.bound(
+            record,
+            CdpAdapter.connect(transport, { sink: () => Effect.void, ownership: "launched", launched })
+          )
+        }).pipe(Operation.named("Browser.launch"), Deadline.within("2 seconds"), Effect.flip)
+        assert(error._tag === "BrowserError" && error.reason._tag === "ProcessExited", String(error))
+        assert.deepStrictEqual(error.reason.code, Option.some(21))
+        assert.include(error.reason.stderrTail, "profile locked before reaping")
+      }))
+
+    it.effect("handshake reports ProcessExited with code None when the browser exits by signal", () =>
+      Effect.gen(function*() {
+        const signalError = PlatformError.badArgument({
+          module: "ChildProcess",
+          method: "exitCode",
+          description: "terminated by SIGSEGV"
+        })
+        const launched = yield* withStderr(
+          Stream.make(new TextEncoder().encode("killed by signal\n")),
+          false,
+          Effect.fail(signalError)
+        )
+        const lost = new Transport.ConnectionLost({ initiator: "remote", description: "The browser closed its pipe" })
+        const transport: Transport.Transport = {
+          send: () => Effect.fail(new Transport.TransportError({ reason: lost })),
+          messages: Stream.fail(new Transport.TransportError({ reason: lost })),
+          closed: Effect.succeed(lost)
+        }
+        const error = yield* CdpAdapter.connect(transport, {
+          sink: () => Effect.void,
+          ownership: "launched",
+          launched
+        }).pipe(Effect.flip)
+        assert(error._tag === "BrowserError" && error.reason._tag === "ProcessExited", String(error))
+        assert.isTrue(Option.isNone(error.reason.code))
+        assert.include(error.reason.stderrTail, "killed by signal")
+      }))
+
+    it.effect("handshake reports ProcessExited rather than Timeout when a descendant holds stderr open past deadline", () =>
+      Effect.gen(function*() {
+        const stderr = Stream.make(new TextEncoder().encode("descendant holds stderr\n")).pipe(
+          Stream.concat(Stream.never)
+        )
+        const launched = yield* withStderr(stderr, false, Effect.succeed(ChildProcessSpawner.ExitCode(17)))
+        assert.isTrue(Option.isSome(yield* launched.stderrLine(/descendant holds stderr/)))
+        const lost = new Transport.ConnectionLost({ initiator: "remote", description: "The browser closed its pipe" })
+        const transport: Transport.Transport = {
+          send: () => Effect.fail(new Transport.TransportError({ reason: lost })),
+          messages: Stream.fail(new Transport.TransportError({ reason: lost })),
+          closed: Effect.succeed(lost)
+        }
+        const error = yield* Effect.gen(function*() {
+          const record = yield* Operation.record
+          return yield* Launch.bound(
+            record,
+            CdpAdapter.connect(transport, { sink: () => Effect.void, ownership: "launched", launched })
+          )
+        }).pipe(Operation.named("Browser.launch"), Deadline.within("120 millis"), Effect.flip)
+        assert(!Deadline.isTimeout(error) && error.reason._tag === "ProcessExited", String(error))
+        assert.deepStrictEqual(error.reason.code, Option.some(17))
+        assert.include(error.reason.stderrTail, "descendant holds stderr")
+      }))
+
+    it.effect("duringHandshake reports ProcessExited rather than Timeout when a descendant holds pipe and stderr fds open", () =>
+      Effect.gen(function*() {
+        const exitDeferred = yield* Deferred.make<ChildProcessSpawner.ExitCode>()
+        const sent = yield* Deferred.make<void>()
+        let running = true
+        const stderr = Stream.make(new TextEncoder().encode("descendant holds pipe and stderr\n")).pipe(
+          Stream.concat(Stream.never)
+        )
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(9000012),
+            exitCode: Deferred.await(exitDeferred),
+            isRunning: Effect.sync(() => running),
+            kill: () => Effect.void,
+            stdin: Sink.drain,
+            stdout: Stream.empty,
+            stderr,
+            all: stderr,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+            unref: Effect.succeed(Effect.void)
+          }))
+        )
+        const launched = yield* Launch.spawn("/fake/chromium", [], "/fake/profile", {}).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)
+        )
+        assert.isTrue(Option.isSome(yield* launched.stderrLine(/descendant holds pipe and stderr/)))
+        // Transport never closes or answers, modeling a descendant inheriting fd3/fd4
+        const transport: Transport.Transport = {
+          send: () => Deferred.succeed(sent, undefined).pipe(Effect.asVoid),
+          messages: Stream.never,
+          closed: Effect.never
+        }
+        yield* Effect.forkChild(
+          Deferred.await(sent).pipe(
+            Effect.andThen(BrowserClock.live.sleep(20)),
+            Effect.andThen(Effect.sync(() => {
+              running = false
+            })),
+            Effect.andThen(Deferred.succeed(exitDeferred, ChildProcessSpawner.ExitCode(19)))
+          )
+        )
+        const error = yield* Effect.gen(function*() {
+          const record = yield* Operation.record
+          return yield* Launch.bound(
+            record,
+            CdpAdapter.connect(transport, { sink: () => Effect.void, ownership: "launched", launched })
+          )
+        }).pipe(Operation.named("Browser.launch"), Deadline.within("120 millis"), Effect.flip)
+        assert(!Deadline.isTimeout(error) && error.reason._tag === "ProcessExited", String(error))
+        assert.deepStrictEqual(error.reason.code, Option.some(19))
+        assert.include(error.reason.stderrTail, "descendant holds pipe and stderr")
+      }))
+
+    it.effect("handshake reports ConnectionFailed rather than Timeout when a live process closes its pipe", () =>
+      Effect.gen(function*() {
+        const launched = yield* withStderr(Stream.never, true, Effect.never)
+        const lost = new Transport.ConnectionLost({ initiator: "remote", description: "The browser closed its pipe" })
+        const transport: Transport.Transport = {
+          send: () => Effect.fail(new Transport.TransportError({ reason: lost })),
+          messages: Stream.fail(new Transport.TransportError({ reason: lost })),
+          closed: Effect.succeed(lost)
+        }
+        const error = yield* Effect.gen(function*() {
+          const record = yield* Operation.record
+          return yield* Launch.bound(
+            record,
+            CdpAdapter.connect(transport, { sink: () => Effect.void, ownership: "launched", launched })
+          )
+        }).pipe(Operation.named("Browser.launch"), Deadline.within("120 millis"), Effect.flip)
+        assert(!Deadline.isTimeout(error) && error.reason._tag === "ConnectionFailed", String(error))
+        assert.strictEqual(error.reason.stage, "handshake")
+      }))
+
+    it.effect("handshake keeps non-connectionLost protocol errors as ConnectionFailed without waiting for exit", () =>
+      Effect.gen(function*() {
+        const launched = yield* withStderr(Stream.never, true, Effect.never)
+        const reply = yield* Deferred.make<string>()
+        const transport: Transport.Transport = {
+          send: (message) => {
+            const { id } = JSON.parse(message) as { id: number }
+            return Deferred.succeed(
+              reply,
+              JSON.stringify({ id, error: { code: -32602, message: "Invalid parameters" } })
+            ).pipe(Effect.asVoid)
+          },
+          messages: Stream.fromEffect(Deferred.await(reply)).pipe(Stream.concat(Stream.never)),
+          closed: Effect.never
+        }
+        const started = BrowserClock.live.now()
+        const error = yield* Effect.gen(function*() {
+          const record = yield* Operation.record
+          return yield* Launch.bound(
+            record,
+            CdpAdapter.connect(transport, { sink: () => Effect.void, ownership: "launched", launched })
+          )
+        }).pipe(Operation.named("Browser.launch"), Deadline.within("5 seconds"), Effect.flip)
+        assert.isBelow((BrowserClock.live.now() - started) / 1e6, 1000)
+        assert(!Deadline.isTimeout(error) && error.reason._tag === "ConnectionFailed", String(error))
+        assert.strictEqual(error.reason.stage, "handshake")
+      }))
+
+    it.effect("attached browser keeps handshake connectionLost as ConnectionFailed", () =>
+      Effect.gen(function*() {
+        const lost = new Transport.ConnectionLost({ initiator: "remote", description: "socket closed" })
+        const transport: Transport.Transport = {
+          send: () => Effect.fail(new Transport.TransportError({ reason: lost })),
+          messages: Stream.fail(new Transport.TransportError({ reason: lost })),
+          closed: Effect.succeed(lost)
+        }
+        const error = yield* CdpAdapter.connect(transport, {
+          sink: () => Effect.void,
+          ownership: "attached"
+        }).pipe(Effect.flip)
+        assert(error._tag === "BrowserError" && error.reason._tag === "ConnectionFailed", String(error))
+        assert.strictEqual(error.reason.stage, "handshake")
+      }))
+
+    it.effect("BiDi handshake reports ProcessExited when a launched browser exits on connection loss or with held socket", () =>
+      Effect.gen(function*() {
+        // 1. Socket closes before exit reaping
+        const exit1 = yield* Deferred.make<ChildProcessSpawner.ExitCode>()
+        const closed1 = yield* Deferred.make<void>()
+        let running1 = true
+        const spawner1 = ChildProcessSpawner.make(() =>
+          Effect.succeed(ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(9000013),
+            exitCode: Deferred.await(exit1),
+            isRunning: Effect.sync(() => running1),
+            kill: () => Effect.void,
+            stdin: Sink.drain,
+            stdout: Stream.empty,
+            stderr: Stream.make(new TextEncoder().encode("firefox died during session.new\n")),
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+            unref: Effect.succeed(Effect.void)
+          }))
+        )
+        const launched1 = yield* Launch.spawn("/fake/firefox", [], "/fake/profile", {}).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner1)
+        )
+        const lost = new Transport.ConnectionLost({ initiator: "remote", description: "WebSocket closed" })
+        const transport1: Transport.Transport = {
+          send: () => Deferred.succeed(closed1, undefined).pipe(Effect.asVoid),
+          messages: Stream.fromEffect(Deferred.await(closed1)).pipe(
+            Stream.flatMap(() => Stream.fail(new Transport.TransportError({ reason: lost })))
+          ),
+          closed: Deferred.await(closed1).pipe(Effect.as(lost))
+        }
+        yield* Effect.forkChild(
+          Deferred.await(closed1).pipe(
+            Effect.andThen(BrowserClock.live.sleep(20)),
+            Effect.andThen(Effect.sync(() => {
+              running1 = false
+            })),
+            Effect.andThen(Deferred.succeed(exit1, ChildProcessSpawner.ExitCode(5)))
+          )
+        )
+        const error1 = yield* Effect.gen(function*() {
+          const record = yield* Operation.record
+          return yield* Launch.bound(
+            record,
+            BidiAdapter.connect(transport1, { sink: () => Effect.void, ownership: "launched", launched: launched1 })
+          )
+        }).pipe(Operation.named("Browser.launch"), Deadline.within("2 seconds"), Effect.flip)
+        assert(!Deadline.isTimeout(error1) && error1.reason._tag === "ProcessExited", String(error1))
+        assert.deepStrictEqual(error1.reason.code, Option.some(5))
+        assert.include(error1.reason.stderrTail, "firefox died during session.new")
+
+        // 2. Process exits while a descendant holds the socket open (`duringHandshake`)
+        const exit2 = yield* Deferred.make<ChildProcessSpawner.ExitCode>()
+        const sent2 = yield* Deferred.make<void>()
+        let running2 = true
+        const spawner2 = ChildProcessSpawner.make(() =>
+          Effect.succeed(ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(9000014),
+            exitCode: Deferred.await(exit2),
+            isRunning: Effect.sync(() => running2),
+            kill: () => Effect.void,
+            stdin: Sink.drain,
+            stdout: Stream.empty,
+            stderr: Stream.make(new TextEncoder().encode("firefox died with held socket\n")),
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+            unref: Effect.succeed(Effect.void)
+          }))
+        )
+        const launched2 = yield* Launch.spawn("/fake/firefox", [], "/fake/profile", {}).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner2)
+        )
+        const transport2: Transport.Transport = {
+          send: () => Deferred.succeed(sent2, undefined).pipe(Effect.asVoid),
+          messages: Stream.never,
+          closed: Effect.never
+        }
+        yield* Effect.forkChild(
+          Deferred.await(sent2).pipe(
+            Effect.andThen(BrowserClock.live.sleep(20)),
+            Effect.andThen(Effect.sync(() => {
+              running2 = false
+            })),
+            Effect.andThen(Deferred.succeed(exit2, ChildProcessSpawner.ExitCode(6)))
+          )
+        )
+        const error2 = yield* Effect.gen(function*() {
+          const record = yield* Operation.record
+          return yield* Launch.bound(
+            record,
+            BidiAdapter.connect(transport2, { sink: () => Effect.void, ownership: "launched", launched: launched2 })
+          )
+        }).pipe(Operation.named("Browser.launch"), Deadline.within("2 seconds"), Effect.flip)
+        assert(!Deadline.isTimeout(error2) && error2.reason._tag === "ProcessExited", String(error2))
+        assert.deepStrictEqual(error2.reason.code, Option.some(6))
+        assert.include(error2.reason.stderrTail, "firefox died with held socket")
+      }))
+
+    it.effect("awaitStderrLine reports ProcessExited rather than Timeout inside Launch.bound when a descendant holds stderr open", () =>
+      Effect.gen(function*() {
+        const stderr = Stream.make(new TextEncoder().encode("exited before listening\n")).pipe(
+          Stream.concat(Stream.never)
+        )
+        const launched = yield* withStderr(stderr, false, Effect.succeed(ChildProcessSpawner.ExitCode(7)))
+        assert.isTrue(Option.isSome(yield* launched.stderrLine(/exited before listening/)))
+        const error = yield* Effect.gen(function*() {
+          const record = yield* Operation.record
+          return yield* Launch.bound(
+            record,
+            Effect.gen(function*() {
+              const deadline = yield* Launch.deadlineOf(undefined)
+              const matched = yield* Launch.awaitStderrLine(
+                launched,
+                /WebDriver BiDi listening on (ws:\/\/\S+)/,
+                "It didn't report a WebDriver BiDi endpoint before the launch's deadline",
+                deadline
+              )
+              if (Option.isNone(matched)) {
+                return yield* Launch.notReady(
+                  launched,
+                  "It didn't report a WebDriver BiDi endpoint before the launch's deadline",
+                  deadline
+                )
+              }
+              return matched.value
+            })
+          )
+        }).pipe(Operation.named("Browser.launch"), Deadline.within("120 millis"), Effect.flip)
+        assert(!Deadline.isTimeout(error) && error.reason._tag === "ProcessExited", String(error))
+        assert.deepStrictEqual(error.reason.code, Option.some(7))
+        assert.include(error.reason.stderrTail, "exited before listening")
+      }))
+
+    it.effect("port launch preserves buffered port-bind refusal on stderr even when Chromium exits at once", () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        const stderr = Stream.make(new TextEncoder().encode("Cannot start http server for devtools\n"))
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(9000015),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            stdin: Sink.drain,
+            stdout: Stream.empty,
+            stderr,
+            all: stderr,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+            unref: Effect.succeed(Effect.void)
+          }))
+        )
+        const error = yield* ChromiumLauncher.launchWithPort({
+          startupWindow: false,
+          executablePath: "/fake/chromium",
+          userDataDir: "/fake/profile",
+          args: ["--remote-debugging-port=9222"]
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            exists: () => Effect.succeed(true),
+            makeDirectory: () => Effect.void,
+            readFileString: () =>
+              Effect.fail(PlatformError.systemError({
+                _tag: "NotFound",
+                module: "FileSystem",
+                method: "readFileString",
+                pathOrDescriptor: "/fake/profile/DevToolsActivePort"
+              }))
+          }),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provideService(Socket.WebSocketConstructor, () => {
+            throw new Error("must not connect")
+          }),
+          Effect.scoped,
+          flipLaunch
+        )
+        assert(error.reason._tag === "ConnectionFailed", String(error))
+        assert.strictEqual(error.reason.stage, "refused")
+        assert.include(error.reason.hint, "port 9222")
+      }))
+
+    it.effect("reports the WebSocket refusal at the launch deadline if the browser stays alive, or ProcessExited if it exits", () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        const fakeFs: FileSystem.FileSystem = {
+          ...fs,
+          exists: () => Effect.succeed(true),
+          makeDirectory: () => Effect.void,
+          readFileString: (path) =>
+            path.endsWith("/DevToolsActivePort")
+              ? Effect.fail(PlatformError.systemError({
+                _tag: "NotFound",
+                module: "FileSystem",
+                method: "readFileString",
+                pathOrDescriptor: path
+              }))
+              : Effect.succeed(""),
+          writeFileString: () => Effect.void
+        }
+        const refusingSocket: Socket.WebSocketConstructor["Service"] = () => {
+          throw new Error("ECONNREFUSED")
+        }
+
+        // 1. Chromium port launch: exits after reporting listening endpoint
+        const chromiumStderr = Stream.make(
+          new TextEncoder().encode(
+            "DevTools listening on ws://127.0.0.1:9222/devtools/browser/abc\nexited after listening\n"
+          )
+        )
+        const chromiumSpawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(9000016),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(9)),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            stdin: Sink.drain,
+            stdout: Stream.empty,
+            stderr: chromiumStderr,
+            all: chromiumStderr,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+            unref: Effect.succeed(Effect.void)
+          }))
+        )
+        const chromiumError = yield* ChromiumLauncher.launchWithPort({
+          startupWindow: false,
+          executablePath: "/fake/chromium",
+          userDataDir: "/fake/profile",
+          args: ["--remote-debugging-port=9222"]
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fakeFs),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, chromiumSpawner),
+          Effect.provideService(Socket.WebSocketConstructor, refusingSocket),
+          Effect.scoped,
+          flipLaunch
+        )
+        assert(chromiumError.reason._tag === "ProcessExited", String(chromiumError))
+        assert.deepStrictEqual(chromiumError.reason.code, Option.some(9))
+        assert.include(chromiumError.reason.stderrTail, "exited after listening")
+
+        // 2. Firefox launch: exits after reporting BiDi endpoint
+        const firefoxStderr = Stream.make(
+          new TextEncoder().encode("WebDriver BiDi listening on ws://127.0.0.1:9222\nfirefox exited after listening\n")
+        )
+        const firefoxSpawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(9000017),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(11)),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            stdin: Sink.drain,
+            stdout: Stream.empty,
+            stderr: firefoxStderr,
+            all: firefoxStderr,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+            unref: Effect.succeed(Effect.void)
+          }))
+        )
+        const firefoxError = yield* FirefoxLauncher.launch({
+          executablePath: "/fake/firefox",
+          userDataDir: "/fake/profile"
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fakeFs),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, firefoxSpawner),
+          Effect.provideService(Socket.WebSocketConstructor, refusingSocket),
+          Effect.scoped,
+          flipLaunch
+        )
+        assert(firefoxError.reason._tag === "ProcessExited", String(firefoxError))
+        assert.deepStrictEqual(firefoxError.reason.code, Option.some(11))
+        assert.include(firefoxError.reason.stderrTail, "firefox exited after listening")
+
+        // 3. The live-process refusal must survive the operation deadline
+        const liveStderr = Stream.make(
+          new TextEncoder().encode("WebDriver BiDi listening on ws://127.0.0.1:9222\n")
+        ).pipe(Stream.concat(Stream.never))
+        const liveSpawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(9000018),
+            exitCode: Effect.never,
+            isRunning: Effect.succeed(true),
+            kill: () => Effect.void,
+            stdin: Sink.drain,
+            stdout: Stream.empty,
+            stderr: liveStderr,
+            all: liveStderr,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+            unref: Effect.succeed(Effect.void)
+          }))
+        )
+        const started = BrowserClock.live.now()
+        const liveError = yield* Effect.gen(function*() {
+          const record = yield* Operation.record
+          return yield* Launch.bound(
+            record,
+            FirefoxLauncher.launch({ executablePath: "/fake/firefox", userDataDir: "/fake/profile" })
+          )
+        }).pipe(
+          Operation.named("Browser.launch"),
+          Deadline.within("120 millis"),
+          Effect.provideService(FileSystem.FileSystem, fakeFs),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, liveSpawner),
+          Effect.provideService(Socket.WebSocketConstructor, refusingSocket),
+          Effect.scoped,
+          Effect.flip
+        )
+        assert.isAtLeast((BrowserClock.live.now() - started) / 1e6, 100)
+        assert(!Deadline.isTimeout(liveError) && liveError.reason._tag === "ConnectionFailed", String(liveError))
+        assert.strictEqual(liveError.reason.stage, "refused")
+        assert.strictEqual(liveError.reason.hint, "Couldn't connect: ECONNREFUSED")
+      }))
+
+    it.effect.each(["Chromium", "Firefox"] as const)(
+      "reports ProcessExited when WebSocket connect is refused before %s's exit is reaped",
+      (browser) =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const fakeFs: FileSystem.FileSystem = {
+            ...fs,
+            exists: () => Effect.succeed(true),
+            makeDirectory: () => Effect.void,
+            readFileString: (path) =>
+              path.endsWith("/DevToolsActivePort")
+                ? Effect.fail(PlatformError.systemError({
+                  _tag: "NotFound",
+                  module: "FileSystem",
+                  method: "readFileString",
+                  pathOrDescriptor: path
+                }))
+                : Effect.succeed(""),
+            writeFileString: () => Effect.void
+          }
+          // The process has died, so the kernel has closed its listening socket and the dial is refused, but its exit
+          // is reaped (SIGCHLD) a moment after the refusal, as on POSIX when the two arrive in the same poll.
+          let running = true
+          let reap: (code: ChildProcessSpawner.ExitCode) => void = () => {}
+          const reaped = new Promise<ChildProcessSpawner.ExitCode>((resolve) => {
+            reap = resolve
+          })
+          const refusedBeforeReaping: Socket.WebSocketConstructor["Service"] = () => {
+            setTimeout(() => {
+              running = false
+              reap(ChildProcessSpawner.ExitCode(9))
+            }, 20)
+            throw new Error("ECONNREFUSED")
+          }
+          const endpoint = browser === "Chromium"
+            ? "DevTools listening on ws://127.0.0.1:9222/devtools/browser/abc"
+            : "WebDriver BiDi listening on ws://127.0.0.1:9222"
+          const stderr = Stream.make(new TextEncoder().encode(`${endpoint}\nexited after listening\n`))
+          const spawner = ChildProcessSpawner.make(() =>
+            Effect.succeed(ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(9000019),
+              exitCode: Effect.promise(() => reaped),
+              isRunning: Effect.sync(() => running),
+              kill: () => Effect.void,
+              stdin: Sink.drain,
+              stdout: Stream.empty,
+              stderr,
+              all: stderr,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+              unref: Effect.succeed(Effect.void)
+            }))
+          )
+          const options = {
+            executablePath: "/fake/browser",
+            userDataDir: "/fake/profile",
+            timeout: "500 millis" as const
+          }
+          const launch = browser === "Chromium"
+            ? ChromiumLauncher.launchWithPort({
+              ...options,
+              startupWindow: false,
+              args: ["--remote-debugging-port=9222"]
+            })
+            : FirefoxLauncher.launch(options)
+          const error = yield* launch.pipe(
+            Effect.provideService(FileSystem.FileSystem, fakeFs),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provideService(Socket.WebSocketConstructor, refusedBeforeReaping),
+            Effect.scoped,
+            flipLaunch
+          )
+          assert(error.reason._tag === "ProcessExited", String(error))
+          assert.deepStrictEqual(error.reason.code, Option.some(9))
+          assert.include(error.reason.stderrTail, "exited after listening")
+        })
+    )
 
     it.effect("interrupts an exited-process wait when inherited stderr stays open and cleans up the collector", () =>
       Effect.gen(function*() {
@@ -1993,13 +2689,153 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
           const fs = yield* FileSystem.FileSystem
           for (const name of ["user.js", "prefs.js"]) {
             const profile = yield* profileOf
-            yield* write(`${profile}/${name}`, `user_pref("a.mine", 1);\n`)
-            yield* fs.chmod(`${profile}/${name}`, 0o200)
-            const error = yield* session(profile, {}, {})
-            assert(error.reason._tag === "ConnectionFailed", name)
-            assert.strictEqual(error.reason.stage, "refused")
+            const file = `${profile}/${name}`
+            let spawned = false
+            const noSpawn = ChildProcessSpawner.make(() => {
+              spawned = true
+              return Effect.die("must not spawn")
+            })
+            yield* write(file, `user_pref("a.mine", 1);\n`)
+            yield* Effect.addFinalizer(() => Effect.ignore(fs.chmod(file, 0o600)))
+            yield* fs.chmod(file, 0o200)
+            const error = yield* FirefoxLauncher.launch({
+              executablePath: process.execPath,
+              userDataDir: profile
+            }).pipe(
+              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+              Effect.scoped,
+              flipLaunch
+            )
+            assert.strictEqual(error._tag, "BrowserError")
+            assert(error.reason._tag === "ProfileUnavailable", name)
+            assert.strictEqual(error.reason.path, file)
+            assert.include(error.reason.hint, `Couldn't read the profile's ${name}`)
+            assert.notInclude(error.reason.hint.toLowerCase(), "write")
+            assert.isTrue(PlatformError.isPlatformError(error.reason.cause))
+            assert.strictEqual(error.cause, error.reason.cause)
+            assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["read the profile"])
+            assert.isFalse(spawned)
             assert.deepStrictEqual(yield* fs.readDirectory(profile), [name])
           }
+        }).pipe(Effect.scoped))
+
+      it.effect("reports ProfileUnavailable for an unwritable userDataDir before spawning, including through Firefox.layer", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const profile = yield* profileOf
+          yield* Effect.addFinalizer(() => Effect.ignore(fs.chmod(profile, 0o700)))
+          yield* fs.chmod(profile, 0o555)
+          let spawned = false
+          const noSpawn = ChildProcessSpawner.make(() => {
+            spawned = true
+            return Effect.die("must not spawn")
+          })
+          const direct = yield* FirefoxLauncher.launch({
+            executablePath: process.execPath,
+            userDataDir: profile
+          }).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+            Effect.scoped,
+            flipLaunch
+          )
+          const throughLayer = yield* Layer.build(
+            Firefox.layer({ executablePath: process.execPath, userDataDir: profile })
+          ).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+            Effect.scoped,
+            Effect.flip
+          )
+          for (const error of [direct, throughLayer]) {
+            assert(error._tag === "BrowserError")
+            assert(error.reason._tag === "ProfileUnavailable")
+            assert.strictEqual(error.reason.path, `${profile}/user.js`)
+            assert.include(error.reason.hint, "Couldn't write the profile's user.js")
+            assert.isTrue(PlatformError.isPlatformError(error.reason.cause))
+            assert.strictEqual(error.cause, error.reason.cause)
+            assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["write the profile"])
+          }
+          assert.isFalse(spawned)
+        }).pipe(Effect.scoped))
+
+      it.effect("reports ProfileUnavailable when restoring a leftover prefs.js fails before spawning", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const profile = yield* profileOf
+          yield* Effect.addFinalizer(() => Effect.ignore(fs.chmod(profile, 0o700)))
+          yield* write(`${profile}/prefs.js`, `user_pref("a.overridden", 2);\n`)
+          yield* write(
+            `${profile}/user.js`,
+            FirefoxLauncher.profileUserJs(
+              "",
+              { "a.overridden": 2 },
+              {},
+              new Map([["a.overridden", `user_pref("a.overridden", 1);`]])
+            )
+          )
+          yield* fs.chmod(profile, 0o555)
+          let spawned = false
+          const noSpawn = ChildProcessSpawner.make(() => {
+            spawned = true
+            return Effect.die("must not spawn")
+          })
+          const error = yield* FirefoxLauncher.launch({
+            executablePath: process.execPath,
+            userDataDir: profile
+          }).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+            Effect.scoped,
+            flipLaunch
+          )
+          assert.strictEqual(error._tag, "BrowserError")
+          assert(error.reason._tag === "ProfileUnavailable")
+          assert.strictEqual(error.reason.path, `${profile}/prefs.js`)
+          assert.include(error.reason.hint, "Couldn't restore the profile's prefs.js")
+          assert.isTrue(PlatformError.isPlatformError(error.reason.cause))
+          assert.strictEqual(error.cause, error.reason.cause)
+          assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["restore the profile"])
+          assert.isFalse(spawned)
+        }).pipe(Effect.scoped))
+
+      it.effect("reports ProfileUnavailable when writing user.js in a temporary profile fails before spawning", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          let spawned = false
+          let writtenPath = ""
+          let writeError: PlatformError.PlatformError | undefined
+          const noSpawn = ChildProcessSpawner.make(() => {
+            spawned = true
+            return Effect.die("must not spawn")
+          })
+          const error = yield* FirefoxLauncher.launch({ executablePath: process.execPath }).pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              writeFileString: (path, data, options) => {
+                if (path.endsWith("/user.js")) {
+                  writtenPath = path
+                  writeError = PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "writeFileString",
+                    pathOrDescriptor: path
+                  })
+                  return Effect.fail(writeError)
+                }
+                return fs.writeFileString(path, data, options)
+              }
+            }),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+            Effect.scoped,
+            flipLaunch
+          )
+          assert.strictEqual(error._tag, "BrowserError")
+          assert(error.reason._tag === "ProfileUnavailable")
+          assert.isTrue(writtenPath.endsWith("/user.js"))
+          assert.strictEqual(error.reason.path, writtenPath)
+          assert.include(error.reason.hint, "Couldn't write the profile's user.js")
+          assert.strictEqual(error.reason.cause, writeError)
+          assert.strictEqual(error.cause, error.reason.cause)
+          assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["write the profile"])
+          assert.isFalse(spawned)
         }).pipe(Effect.scoped))
 
       it.effect("writes startup page defaults when a kept profile sets neither, and takes them back on close", () =>
@@ -2532,6 +3368,7 @@ describe("WebKit launcher", () => {
       behavior: (spawn: number) => {
         readonly held: boolean
         readonly silentSession?: boolean | undefined
+        readonly completeHandshake?: boolean | undefined
         readonly closeHandshake?:
           | "before session reply"
           | "before automation target"
@@ -2566,6 +3403,7 @@ describe("WebKit launcher", () => {
       const connected: Array<number> = []
       const closed: Array<number> = []
       const written: Array<number> = []
+      const setupTargets: Array<bigint> = []
       const base = 9100000
       const gone = new Set<number>()
       const stderrClosed = yield* Deferred.make<void>()
@@ -2683,19 +3521,23 @@ describe("WebKit launcher", () => {
           connected.push(port)
           yield* Effect.addFinalizer(() => Effect.sync(() => closed.push(port)))
           yield* connect
-          const handshake = behavior(ports.indexOf(port)).closeHandshake
+          const spawnBehavior = behavior(ports.lastIndexOf(port))
+          const handshake = spawnBehavior.completeHandshake === true ? "complete" : spawnBehavior.closeHandshake
           if (handshake !== undefined) {
             const sent = yield* Deferred.make<void>()
             const commands = [
               yield* Deferred.make<number>(),
               yield* Deferred.make<number>(),
+              yield* Deferred.make<number>(),
               yield* Deferred.make<number>()
             ]
-            // The session's contexts before the first window is claimed, then the two windows the launch takes
+            // The session's contexts before the first window is claimed, then the two windows the launch takes,
+            // and hiding the anchor window once it is announced.
             const methods = [
               "Automation.getBrowsingContexts",
               "Automation.createBrowsingContext",
-              "Automation.createBrowsingContext"
+              "Automation.createBrowsingContext",
+              "Automation.hideWindowOfBrowsingContext"
             ]
             const results = [
               {
@@ -2708,7 +3550,8 @@ describe("WebKit launcher", () => {
                 }]
               },
               { handle: "window-2", presentation: "Window" },
-              { handle: "window-3", presentation: "Window" }
+              { handle: "window-3", presentation: "Window" },
+              {}
             ]
             let command = 0
             let read = 0
@@ -2727,7 +3570,7 @@ describe("WebKit launcher", () => {
               if (handshake !== "before session reply" && step === 0) {
                 return Effect.succeed(frame("DidStartAutomationSession", "(ss)", ["MiniBrowser", "2.54.1"]))
               }
-              if (handshake === "before anchor announcement") {
+              if (handshake === "before anchor announcement" || handshake === "complete") {
                 if (step === 1) {
                   return Effect.succeed(frame("SetTargetList", "(ta(tsssb))", [
                     1n,
@@ -2746,6 +3589,30 @@ describe("WebKit launcher", () => {
                   )
                 }
               }
+              if (handshake === "complete") {
+                if (step === 5) {
+                  return Effect.succeed(frame("SetTargetList", "(ta(tsssb))", [
+                    1n,
+                    [
+                      [1n, "Automation", "", "", false],
+                      [2n, "WebPage", "", "", false],
+                      [3n, "WebPage", "", "", false]
+                    ]
+                  ]))
+                }
+                if (step === 6) {
+                  return Deferred.await(commands[3]!).pipe(
+                    Effect.map((id) =>
+                      frame("SendMessageToFrontend", "(tts)", [
+                        1n,
+                        1n,
+                        JSON.stringify({ id, result: results[3] })
+                      ])
+                    )
+                  )
+                }
+                return Effect.never
+              }
               return Effect.fail(
                 new Socket.SocketError({
                   reason: new Socket.SocketReadError({ cause: "controlled handshake closure" })
@@ -2759,7 +3626,13 @@ describe("WebKit launcher", () => {
                 Deferred.doneUnsafe(sent, Effect.void)
                 const nul = bytes.indexOf(0, 5)
                 const name = new TextDecoder().decode(bytes.subarray(5, nul))
-                if (name === "SendMessageToBackend") {
+                if (name === "Setup") {
+                  const [, target] = GVariant.decode("(tt)", bytes.subarray(nul + 1), true) as ReadonlyArray<
+                    GVariant.Value
+                  >
+                  assert(typeof target === "bigint")
+                  setupTargets.push(target)
+                } else if (name === "SendMessageToBackend") {
                   const values = GVariant.decode("(tts)", bytes.subarray(nul + 1), true) as ReadonlyArray<
                     GVariant.Value
                   >
@@ -2779,7 +3652,7 @@ describe("WebKit launcher", () => {
           const write = () =>
             Effect.andThen(
               Effect.sync(() => written.push(port)),
-              behavior(ports.indexOf(port)).silentSession === true ? Effect.void : Effect.fail(
+              spawnBehavior.silentSession === true ? Effect.void : Effect.fail(
                 new Socket.SocketError({
                   reason: new Socket.SocketWriteError({ cause: "stop after the first write" })
                 })
@@ -2789,14 +3662,24 @@ describe("WebKit launcher", () => {
           return { pull: Effect.never, upgrade: () => Effect.void, write, writeAll: write, close: Effect.void }
         })
       }
-      const exit = yield* around(WebKitAutomation.start({ executablePath, timeout }).pipe(onPlatform("linux"))).pipe(
+      let stoppedOnSuccess: ReadonlyArray<number> | undefined
+      const exit = yield* around(
+        WebKitAutomation.start({ executablePath, timeout }).pipe(
+          onPlatform("linux"),
+          Effect.tap(() =>
+            Effect.sync(() => {
+              stoppedOnSuccess = [...stopped]
+            })
+          )
+        )
+      ).pipe(
         Effect.scoped,
         Effect.provideService(FileSystem.FileSystem, procfs),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(SocketConnector.SocketConnector, connector),
         Effect.exit
       )
-      return { exit, ports, stopped, connected, closed, written }
+      return { exit, ports, stopped, stoppedOnSuccess, connected, closed, written, setupTargets }
     })
 
     for (const stage of ["before session reply", "before automation target", "before anchor announcement"] as const) {
@@ -2830,6 +3713,26 @@ describe("WebKit launcher", () => {
         assert.deepStrictEqual(result.connected, [result.ports[1]])
         assert.deepStrictEqual(result.written, [result.ports[1]])
         assert.include(result.stopped, 0)
+      }).pipe(Random.withSeed("port-in-use")))
+
+    it.effect("succeeds on the fifth owned attempt after four foreign-listener collisions", () =>
+      Effect.gen(function*() {
+        const result = yield* scriptedLaunch((spawn) =>
+          spawn < 4
+            ? { held: false, foreign: true, collides: true }
+            : { held: true, completeHandshake: true }
+        )
+        assert.isTrue(Exit.isSuccess(result.exit))
+        assert.strictEqual(result.ports.length, 5)
+        assert.strictEqual(new Set(result.ports).size, 5)
+        const fifth = result.ports[4]!
+        assert.deepStrictEqual(result.connected, [fifth])
+        assert.strictEqual(result.written.length, 8)
+        assert.deepStrictEqual(result.setupTargets, [1n, 2n, 3n], "Automation, first tab, and anchor")
+        assert.isTrue(result.written.every((port) => port === fifth))
+        assert.deepStrictEqual(result.stoppedOnSuccess, [0, 1, 2, 3])
+        assert.deepStrictEqual(result.stopped, [0, 1, 2, 3, 4])
+        assert.deepStrictEqual(result.closed, [fifth])
       }).pipe(Random.withSeed("port-in-use")))
 
     it.effect("reports only the last port attempt after a collision", () =>
@@ -3347,6 +4250,74 @@ describe("WebKit launcher", () => {
         ).pipe(flipLaunch)
         assert.deepInclude(headless.reason, { _tag: "InvalidInput", input: "headless" })
       }))
+
+    it.effect(
+      "fails with Unsupported before creating a userDataDir or spawning MiniBrowser, through WebKitAutomation.start and WebKit.layer",
+      () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-test-" })
+          const marker = `${directory}/spawned`
+          const executablePath = `${directory}/MiniBrowser`
+          yield* fs.writeFileString(executablePath, `#!/bin/sh\ntouch ${JSON.stringify(marker)}\nexit 1\n`)
+          yield* fs.chmod(executablePath, 0o755)
+          const userDataDir = `${directory}/kept-profile`
+          const temporaryDirectory = `${directory}/scratch`
+          yield* fs.makeDirectory(temporaryDirectory)
+          const noSocket = SocketConnector.layer(() => Effect.die(new Error("no socket in these tests")))
+          const assertRefused = (error: Browser.BrowserError) => {
+            assert.strictEqual(error._tag, "BrowserError")
+            assert(error.reason._tag === "Unsupported")
+            assert.strictEqual(error.reason.capability, "userDataDir")
+            assert.strictEqual(error.reason.backend, "WebKit")
+            assert.include(error.reason.hint, "StorageState")
+            assert.include(error.reason.hint, "WebKit.layerAttach")
+            assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["check the options"])
+          }
+          for (
+            const options of [
+              { executablePath, userDataDir },
+              { executablePath, userDataDir, temporaryDirectory }
+            ]
+          ) {
+            const fromStart = yield* Effect.scoped(
+              WebKitAutomation.start(options).pipe(onPlatform("linux"))
+            ).pipe(flipLaunch)
+            assertRefused(fromStart)
+            const fromLayer = yield* Effect.scoped(
+              Layer.build(WebKit.layer(options).pipe(Layer.provide(noSocket))).pipe(onPlatform("linux"))
+            ).pipe(Effect.flip)
+            assert(fromLayer._tag === "BrowserError")
+            assertRefused(fromLayer)
+          }
+          assert.isFalse(yield* fs.exists(userDataDir))
+          assert.isFalse(yield* fs.exists(marker))
+          assert.deepStrictEqual(yield* fs.readDirectory(temporaryDirectory), [])
+        })
+    )
+
+    it.effect("reports ProfileUnavailable when WebKit cannot create its temporary profile before spawning", () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-test-" })
+        const executablePath = `${directory}/MiniBrowser`
+        const temporaryDirectory = `${directory}/file`
+        yield* fs.writeFileString(executablePath, "")
+        yield* fs.chmod(executablePath, 0o755)
+        yield* fs.writeFileString(temporaryDirectory, "")
+        const noSpawn = ChildProcessSpawner.make(() => Effect.die("must not spawn"))
+        const error = yield* WebKitAutomation.start({ executablePath, temporaryDirectory }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+          onPlatform("linux"),
+          Effect.scoped,
+          flipLaunch
+        )
+        assert(error.reason._tag === "ProfileUnavailable")
+        assert.strictEqual(error.reason.path, temporaryDirectory)
+        assert.include(error.reason.hint, "Couldn't create a temporary profile")
+        assert.isTrue(PlatformError.isPlatformError(error.reason.cause))
+        assert.strictEqual(error.cause, error.reason.cause)
+      }))
   })
 
   // A browser that never starts its inspector server: each connection is refused
@@ -3599,20 +4570,29 @@ describe("Launch profile location and environment", () => {
         }
       ]
       for (const { accepted, backend, launch, refused } of launches) {
-        it.effect(`on ${backend}, fails with InvalidInput naming userDataDir before starting`, () =>
-          Effect.gen(function*() {
-            for (const args of refused) {
-              const error = yield* launch(args).pipe(flipLaunch)
-              assert(error.reason._tag === "InvalidInput", args.join(" "))
-              assert.strictEqual(error.reason.input, "args")
-              assert.include(error.reason.hint, "userDataDir")
-              assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["check the arguments"])
-            }
-            for (const args of accepted) {
-              const error = yield* launch(args).pipe(flipLaunch)
-              assert.strictEqual(error.reason._tag, "ExecutableNotFound", args.join(" "))
-            }
-          }))
+        it.effect(
+          `on ${backend}, fails with InvalidInput before starting`,
+          () =>
+            Effect.gen(function*() {
+              for (const args of refused) {
+                const error = yield* launch(args).pipe(flipLaunch)
+                assert(error.reason._tag === "InvalidInput", args.join(" "))
+                assert.strictEqual(error.reason.input, "args")
+                if (backend === "WebKit") {
+                  assert.include(error.reason.hint, "StorageState")
+                  assert.include(error.reason.hint, "WebKit.layerAttach")
+                  assert.notInclude(error.reason.hint, "userDataDir")
+                } else {
+                  assert.include(error.reason.hint, "userDataDir")
+                }
+                assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["check the arguments"])
+              }
+              for (const args of accepted) {
+                const error = yield* launch(args).pipe(flipLaunch)
+                assert.strictEqual(error.reason._tag, "ExecutableNotFound", args.join(" "))
+              }
+            })
+        )
       }
     })
 
@@ -3666,11 +4646,179 @@ describe("Launch profile location and environment", () => {
         )
         // One that can't be made fails before anything starts
         yield* fs.writeFileString(`${directory}/file`, "")
-        const error = yield* Effect.scoped(
-          Launch.profileDirectory({ userDataDir: `${directory}/file/kept` }, "strider-chromium-")
-        ).pipe(Effect.flip)
-        assert(error.reason._tag === "ConnectionFailed")
+        const badUserDataDir = `${directory}/file/kept`
+        let spawned = false
+        const noSpawn = ChildProcessSpawner.make(() => {
+          spawned = true
+          return Effect.die("must not spawn")
+        })
+        const error = yield* ChromiumLauncher.launch({
+          startupWindow: true,
+          executablePath: process.execPath,
+          userDataDir: badUserDataDir
+        }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+          Effect.scoped,
+          flipLaunch
+        )
+        assert.strictEqual(error._tag, "BrowserError")
+        assert(error.reason._tag === "ProfileUnavailable")
+        assert.strictEqual(error.reason.path, badUserDataDir)
         assert.include(error.reason.hint, "Couldn't create the profile directory")
+        assert.isTrue(PlatformError.isPlatformError(error.reason.cause))
+        assert.strictEqual(error.cause, error.reason.cause)
+        assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["create the profile"])
+        assert.isFalse(spawned)
+      }))
+
+    it.effect("reports ProfileUnavailable when resolving a relative userDataDir fails before spawning", () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        let spawned = false
+        const noSpawn = ChildProcessSpawner.make(() => {
+          spawned = true
+          return Effect.die("must not spawn")
+        })
+        const realPathError = PlatformError.systemError({
+          _tag: "PermissionDenied",
+          module: "FileSystem",
+          method: "realPath",
+          pathOrDescriptor: "./profiles/kept"
+        })
+        const error = yield* ChromiumLauncher.launch({
+          startupWindow: true,
+          executablePath: process.execPath,
+          userDataDir: "./profiles/kept"
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            exists: () => Effect.succeed(true),
+            makeDirectory: () => Effect.void,
+            realPath: () => Effect.fail(realPathError)
+          }),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+          Effect.scoped,
+          flipLaunch
+        )
+        assert.strictEqual(error._tag, "BrowserError")
+        assert(error.reason._tag === "ProfileUnavailable")
+        assert.strictEqual(error.reason.path, "./profiles/kept")
+        assert.include(error.reason.hint, "Couldn't resolve the profile directory")
+        assert.strictEqual(error.reason.cause, realPathError)
+        assert.strictEqual(error.cause, error.reason.cause)
+        assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["create the profile"])
+        assert.isFalse(spawned)
+      }))
+
+    it.effect("reports ProfileUnavailable when creating a temporary profile fails before spawning", () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-test-" })
+        const badTempDir = `${directory}/file`
+        yield* fs.writeFileString(badTempDir, "")
+        let spawned = false
+        const noSpawn = ChildProcessSpawner.make(() => {
+          spawned = true
+          return Effect.die("must not spawn")
+        })
+        // Explicit temporaryDirectory
+        const explicitError = yield* ChromiumLauncher.launch({
+          startupWindow: true,
+          executablePath: process.execPath,
+          temporaryDirectory: badTempDir
+        }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+          Effect.scoped,
+          flipLaunch
+        )
+        assert.strictEqual(explicitError._tag, "BrowserError")
+        assert(explicitError.reason._tag === "ProfileUnavailable")
+        assert.strictEqual(explicitError.reason.path, badTempDir)
+        assert.include(explicitError.reason.hint, "Couldn't create a temporary profile")
+        assert.isTrue(PlatformError.isPlatformError(explicitError.reason.cause))
+        assert.strictEqual(explicitError.cause, explicitError.reason.cause)
+        assert.strictEqual(
+          explicitError.message,
+          `Browser profile unavailable at ${badTempDir} (${explicitError.reason.hint})`
+        )
+        assert.deepStrictEqual(explicitError.diagnostics.progress.map((step) => step.step), ["create the profile"])
+
+        // Default system temporary directory with a string pathOrDescriptor
+        const withPathError = PlatformError.systemError({
+          _tag: "PermissionDenied",
+          module: "FileSystem",
+          method: "makeTempDirectoryScoped",
+          pathOrDescriptor: "/tmp/strider-chromium-"
+        })
+        const systemWithPath = yield* ChromiumLauncher.launch({
+          startupWindow: true,
+          executablePath: process.execPath
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            exists: () => Effect.succeed(true),
+            makeTempDirectoryScoped: () => Effect.fail(withPathError)
+          }),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+          Effect.scoped,
+          flipLaunch
+        )
+        assert.strictEqual(systemWithPath._tag, "BrowserError")
+        assert(systemWithPath.reason._tag === "ProfileUnavailable")
+        assert.strictEqual(systemWithPath.reason.path, "/tmp/strider-chromium-")
+        assert.include(systemWithPath.reason.hint, "Couldn't create a temporary profile")
+        assert.strictEqual(systemWithPath.reason.cause, withPathError)
+        assert.strictEqual(systemWithPath.cause, systemWithPath.reason.cause)
+        assert.strictEqual(
+          systemWithPath.message,
+          `Browser profile unavailable at /tmp/strider-chromium- (${systemWithPath.reason.hint})`
+        )
+        assert.deepStrictEqual(systemWithPath.diagnostics.progress.map((step) => step.step), ["create the profile"])
+
+        // Default system temporary directory without a string pathOrDescriptor (both SystemError and BadArgument)
+        for (
+          const withoutPathError of [
+            PlatformError.systemError({
+              _tag: "PermissionDenied",
+              module: "FileSystem",
+              method: "makeTempDirectoryScoped"
+            }),
+            PlatformError.badArgument({
+              module: "FileSystem",
+              method: "makeTempDirectoryScoped",
+              description: "unavailable temp directory"
+            })
+          ]
+        ) {
+          const systemWithoutPath = yield* ChromiumLauncher.launch({
+            startupWindow: true,
+            executablePath: process.execPath
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              exists: () => Effect.succeed(true),
+              makeTempDirectoryScoped: () => Effect.fail(withoutPathError)
+            }),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+            Effect.scoped,
+            flipLaunch
+          )
+          assert.strictEqual(systemWithoutPath._tag, "BrowserError")
+          assert(systemWithoutPath.reason._tag === "ProfileUnavailable")
+          assert.strictEqual(systemWithoutPath.reason.path, "")
+          assert.include(systemWithoutPath.reason.hint, "Couldn't create a temporary profile")
+          assert.strictEqual(systemWithoutPath.reason.cause, withoutPathError)
+          assert.strictEqual(systemWithoutPath.cause, systemWithoutPath.reason.cause)
+          assert.strictEqual(
+            systemWithoutPath.message,
+            `Browser profile unavailable (${systemWithoutPath.reason.hint})`
+          )
+          assert.deepStrictEqual(
+            systemWithoutPath.diagnostics.progress.map((step) => step.step),
+            ["create the profile"]
+          )
+        }
+        assert.isFalse(spawned)
       }))
 
     const printEnvironment = ["-e", "process.stderr.write(`env ${JSON.stringify(process.env)}\\n`)"]

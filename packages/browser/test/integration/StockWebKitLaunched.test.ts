@@ -5,7 +5,17 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, layer } from "@effect/vitest"
-import { AutoResolution, Browser, Dialog, Expect, FileChooser, FileInput, Route } from "@usestrider/browser"
+import {
+  AutoResolution,
+  Browser,
+  Deadline,
+  Dialog,
+  Expect,
+  FileChooser,
+  FileInput,
+  Page,
+  Route
+} from "@usestrider/browser"
 import { SocketConnector } from "@usestrider/browser/protocol"
 import { WebKit } from "@usestrider/browser/webkit"
 import * as Cause from "effect/Cause"
@@ -21,7 +31,10 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import type * as CommandLine from "effect/process/CommandLine"
 import * as Random from "effect/Random"
 import * as Redacted from "effect/Redacted"
+import { execFileSync } from "node:child_process"
+import * as http from "node:http"
 import { createServer, type Server, type Socket } from "node:net"
+import { pathToFileURL } from "node:url"
 import * as BrowserImpl from "../../src/internal/browser.ts"
 import * as GVariant from "../../src/internal/gvariant.ts"
 import * as Launch from "../../src/internal/launch.ts"
@@ -80,6 +93,26 @@ const launched = Effect.fnUntraced(function*<A, E, R>(effect: Effect.Effect<A, E
   )
 }, Effect.scoped)
 
+/** Thread names from the WebKit web processes descended from this test worker. */
+const webProcessThreads = Effect.fnUntraced(function*(
+  fs: FileSystem.FileSystem,
+  pid: string
+): Effect.fn.Return<ReadonlyArray<string>> {
+  const command = yield* fs.readFileString(`/proc/${pid}/cmdline`).pipe(Effect.orElseSucceed(() => ""))
+  if (command.split("\0", 1)[0]?.endsWith("/WebKitWebProcess")) {
+    const tids = yield* fs.readDirectory(`/proc/${pid}/task`).pipe(Effect.orElseSucceed(() => []))
+    return yield* Effect.forEach(tids, (tid) =>
+      fs.readFileString(`/proc/${pid}/task/${tid}/comm`).pipe(
+        Effect.map((name) => name.trim()),
+        Effect.orElseSucceed(() => "")
+      ))
+  }
+  const children = yield* fs.readFileString(`/proc/${pid}/task/${pid}/children`).pipe(
+    Effect.orElseSucceed(() => "")
+  )
+  return (yield* Effect.forEach(children.match(/\d+/g) ?? [], (child) => webProcessThreads(fs, child))).flat()
+})
+
 /** Register cleanup before binding, including failed or interrupted binds. */
 const listen = Effect.fnUntraced(function*(server: Server, port: number) {
   yield* Effect.addFinalizer(() => Effect.sync(() => server.close()))
@@ -121,27 +154,18 @@ const silentListener = Effect.fnUntraced(function*(
 })
 
 const silentListenerCases = [
-  { name: "sends 1 real silent listener nothing", collisions: 1, before: 0, after: 0, repeat: false },
-  { name: "sends 2 real silent listeners nothing", collisions: 2, before: 0, after: 0, repeat: false },
+  { name: "sends 1 real silent listener nothing", collisions: 1, before: 0, repeat: false },
+  { name: "sends 2 real silent listeners nothing", collisions: 2, before: 0, repeat: false },
   {
     name: "sends 1 real silent listener nothing, its first fixture candidate and launch choice already taken",
     collisions: 1,
     before: 1,
-    after: 0,
-    repeat: false
-  },
-  {
-    name: "sends 2 real silent listeners nothing, with two other ports taken after them",
-    collisions: 2,
-    before: 0,
-    after: 2,
     repeat: false
   },
   {
     name: "sends 1 real silent listener nothing when its occupied port is chosen twice",
     collisions: 1,
     before: 0,
-    after: 0,
     repeat: true
   }
 ]
@@ -456,7 +480,7 @@ describe("Stock WebKit, launched in automation mode", () => {
       timeout
     )
 
-    for (const { after, before, collisions, name, repeat } of silentListenerCases) {
+    for (const { before, collisions, name, repeat } of silentListenerCases) {
       it.effect(
         `${name}, and starts the real MiniBrowser owned on another port`,
         () =>
@@ -473,16 +497,14 @@ describe("Stock WebKit, launched in automation mode", () => {
             }
             const earlier: Array<number> = []
             const listeners: Array<number> = []
-            const later: Array<number> = []
             for (let i = 0; i < before; i++) earlier.push(yield* silentListener(contact))
             for (let i = 0; i < collisions; i++) {
               // The regression deliberately makes fixture allocation encounter an occupied candidate too.
               listeners.push(yield* silentListener(contact, i === 0 ? earlier[0] : undefined))
             }
-            for (let i = 0; i < after; i++) later.push(yield* silentListener(contact))
-            const held = new Set([...earlier, ...listeners, ...later])
-            assert.strictEqual(held.size, before + collisions + after, "all held ports are distinct")
-            const occupiedChoices = [...earlier, ...listeners, ...(repeat ? [listeners[0]!] : []), ...later]
+            const held = new Set([...earlier, ...listeners])
+            assert.strictEqual(held.size, before + collisions, "all held ports are distinct")
+            const occupiedChoices = [...earlier, ...listeners, ...(repeat ? [listeners[0]!] : [])]
             let choice = 0
             const observing = ChildProcessSpawner.make(Effect.fnUntraced(function*(command) {
               if (command._tag === "StandardCommand") {
@@ -515,6 +537,68 @@ describe("Stock WebKit, launched in automation mode", () => {
         timeout
       )
     }
+
+    it.effect(
+      "stops after 5 real silent listeners without connecting, stops every collided child, and refuses launch",
+      () =>
+        Effect.gen(function*() {
+          yield* useXvfb()
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+          const received: Array<number> = []
+          let accepted = 0
+          const ports: Array<number> = []
+          const children: Array<ChildProcessSpawner.ChildProcessHandle> = []
+          const random = yield* Random.Random
+          const contact = (socket: Socket) => {
+            accepted++
+            socket.on("data", (data) => received.push(data.length))
+          }
+          const occupiedChoices: Array<number> = []
+          for (let i = 0; i < 5; i++) occupiedChoices.push(yield* silentListener(contact))
+          assert.strictEqual(new Set(occupiedChoices).size, 5, "all held ports are distinct")
+          let draws = 0
+          const observing = ChildProcessSpawner.make(Effect.fnUntraced(function*(command) {
+            const handle = yield* spawner.spawn(command)
+            if (command._tag === "StandardCommand") {
+              const endpoint = command.options.env?.["WEBKIT_INSPECTOR_SERVER"]
+              if (endpoint !== undefined) {
+                ports.push(Number(plain(endpoint).split(":")[1]))
+                children.push(handle)
+              }
+            }
+            return handle
+          }))
+          const exit = yield* WebKitAutomation.start({ executablePath: webkitgtk.executable }).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, observing),
+            Effect.provideService(Random.Random, {
+              nextIntUnsafe: () => random.nextIntUnsafe(),
+              nextDoubleUnsafe: () => {
+                const port = occupiedChoices[draws++]
+                // nextIntBetween includes both ends of 49152–65535.
+                return port === undefined ? random.nextDoubleUnsafe() : (port - 49152 + 0.5) / 16384
+              }
+            }),
+            Effect.provide(socketConnector),
+            Effect.exit
+          )
+          assert.strictEqual(draws, 5, "no sixth port is drawn")
+          assert.deepStrictEqual(ports, occupiedChoices)
+          assert.strictEqual(children.length, 5)
+          for (const child of children) {
+            assert.isFalse(yield* child.isRunning, "every collided child is stopped")
+          }
+          assert.deepStrictEqual(received, [], "nothing is written to the foreign listeners")
+          assert.strictEqual(accepted, 0, "nor is any foreign listener connected to")
+          assert.isTrue(Exit.isFailure(exit))
+          const error = Exit.isFailure(exit) ? Option.getOrUndefined(Exit.findErrorOption(exit)) : undefined
+          assert(error !== undefined && error._tag === "BrowserError")
+          assert(error.reason._tag === "ConnectionFailed")
+          assert.strictEqual(error.reason.stage, "refused")
+          assert.include(error.reason.hint, "Five ports in a row were taken")
+          assert.include(error.reason.hint, "WebKit.layerAttach")
+        }).pipe(Effect.scoped),
+      timeout
+    )
 
     it.effect("fails a listener bind error and closes its scoped listeners", () =>
       Effect.gen(function*() {
@@ -814,16 +898,62 @@ describe("Stock WebKit, launched in automation mode", () => {
       })), timeout)
 
     it.effect(
-      "names itself, has its first tab, and drives a page with input the page trusts",
+      "keeps concurrent page navigation and closure on their own windows",
       () =>
         launched(Effect.gen(function*() {
           const { origin } = yield* site
+          const context = yield* Browser.newContext()
+          const openPages = yield* Effect.forEach([1, 2, 3, 4, 5], (index) =>
+            Effect.gen(function*() {
+              const page = yield* context.newPage
+              const marks = page.evaluateInMainWorld(() =>
+                Object.getOwnPropertyNames(window).filter((name) => name.startsWith("__strider_page_"))
+              )
+              assert.isEmpty(yield* marks)
+              const title = `page ${index}`
+              yield* page.goto(fixtureUrl(origin, `<title>${title}</title>`), { waitUntil: "load" })
+              assert.strictEqual(yield* page.title, title)
+              assert.isEmpty(yield* marks)
+              return { page, title }
+            }), { concurrency: "unbounded" })
+          const [closed, ...peers] = openPages
+          yield* closed!.page.close()
+          assert.sameMembers((yield* context.pages).map(({ id }) => id), peers.map(({ page }) => page.id))
+          yield* Effect.forEach(peers, ({ page, title }) =>
+            Effect.gen(function*() {
+              yield* page.goto(fixtureUrl(origin, `<title>${title} again</title>`), { waitUntil: "load" })
+              assert.strictEqual(yield* page.title, `${title} again`)
+            }), { concurrency: "unbounded", discard: true })
+        })),
+      timeout
+    )
+
+    it.effect(
+      "names itself, has its first tab, and drives a page with input the page trusts",
+      () =>
+        launched(Effect.gen(function*() {
+          const { origin, crossSite } = yield* site
           const browser = yield* Browser.Browser
           assert.strictEqual(browser.info.product, "MiniBrowser (stock WebKit)")
           assert.strictEqual(browser.info.version, webkitgtk.version)
           // The browser's own first window, observed, as on every backend (Q141)
-          assert.strictEqual((yield* browser.defaultContext.pages).length, 1)
+          const pages = yield* browser.defaultContext.pages
+          assert.strictEqual(pages.length, 1)
+          const [first] = pages
+          assert(first !== undefined)
           yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* browser.defaultContext.control
+            yield* context.cookies.set({ name: "defaultHost", value: "yes", scope: { url: crossSite } })
+            const initial = yield* first.control
+            yield* initial.goto(crossSite, { waitUntil: "load" })
+            assert.deepStrictEqual(
+              (yield* context.cookies.list).map(({ domain, name }) => ({ domain, name })),
+              [{ domain: "localhost", name: "defaultHost" }]
+            )
+            assert.strictEqual(yield* initial.evaluateInMainWorld(() => document.cookie), "defaultHost=yes")
+            yield* context.cookies.clear
+            assert.strictEqual(yield* initial.evaluateInMainWorld(() => document.cookie), "")
+
             const page = yield* Browser.newPage()
             yield* page.goto(fixtureUrl(
               origin,
@@ -949,6 +1079,31 @@ describe("Stock WebKit, launched in automation mode", () => {
       timeout
     )
 
+    it.effect("emulates more contrast and no preference on stock WebKit", () =>
+      launched(Effect.gen(function*() {
+        const context = yield* Browser.newContext({ emulation: { media: { contrast: "more" } } })
+        const page = yield* context.newPage
+        assert.isTrue(yield* page.evaluateInMainWorld(() => matchMedia("(prefers-contrast: more)").matches))
+        const registration = yield* page.emulate({ media: { contrast: "noPreference" } })
+        assert.isTrue(yield* page.evaluateInMainWorld(() => matchMedia("(prefers-contrast: no-preference)").matches))
+        yield* registration.remove
+        assert.isTrue(yield* page.evaluateInMainWorld(() => matchMedia("(prefers-contrast: more)").matches))
+      })), timeout)
+
+    it.effect(
+      "returns a 100 MiB string from evaluateInMainWorld within the default deadline",
+      () =>
+        launched(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const length = 100 * 1024 * 1024
+          const value = yield* page.evaluateInMainWorld((size) => "a".repeat(size), length)
+          assert.strictEqual(value.length, length)
+          assert.strictEqual(value[0], "a")
+          assert.strictEqual(value[length - 1], "a")
+        })),
+      timeout
+    )
+
     it.effect("refuses what stock WebKit can't do, saying so", () =>
       launched(Effect.gen(function*() {
         const { origin } = yield* site
@@ -971,5 +1126,252 @@ describe("Stock WebKit, launched in automation mode", () => {
           assert.strictEqual(yield* page.evaluateInMainWorld(() => document.title), "two")
         }))
       })), timeout)
+
+    it.effect(
+      "gives a popup its context's declared viewport under default system focus",
+      () =>
+        launched(Effect.gen(function*() {
+          const { origin } = yield* site
+          const context = yield* Browser.newContext({ emulation: { viewport: { width: 400, height: 500 } } })
+          const page = yield* context.newPage
+          yield* page.goto(fixtureUrl(origin, "<title>opener</title>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            ;(window as unknown as { _popup: Window | null })._popup = window.open("about:blank")
+          }).pipe(Page.withUserGesture)
+          const pages = yield* context.pages.waitFor((listed) => listed.length >= 2)
+          const popup = pages.find((each) => each !== page)!
+          assert.deepStrictEqual(yield* popup.viewportSize, Option.some({ width: 400, height: 500 }))
+          assert.deepStrictEqual(yield* popup.evaluateInMainWorld(() => [innerWidth, innerHeight]), [400, 500])
+        })),
+      timeout
+    )
+
+    it.effect(
+      "applies a context's extra headers, init script, and route when a discovered popup navigates",
+      () =>
+        launched(Effect.gen(function*() {
+          const served = yield* site
+          const context = yield* Browser.newContext({ emulation: { extraHTTPHeaders: { foo: "bar" } } })
+          yield* context.addInitScript(() => {
+            ;(window as unknown as { injected?: number }).injected = 123
+          })
+          const page = yield* context.newPage
+          yield* page.goto(fixtureUrl(served.origin, "<title>opener</title>"), { waitUntil: "load" })
+          const targetPath = `/fixture?html=${
+            encodeURIComponent("<title>popup</title><script>window.__seenAtParse = window.injected</script>")
+          }`
+          let routed = 0
+          yield* context.route(`${served.origin}/fixture*`, () =>
+            Effect.sync(() => {
+              routed++
+            }).pipe(Effect.andThen(Route.continue)))
+          yield* page.evaluateInMainWorld(() => {
+            window.open("about:blank")
+          }).pipe(Page.withUserGesture)
+          const pages = yield* context.pages.waitFor((listed) => listed.length >= 2)
+          const popup = pages.find((each) => each !== page)!
+          yield* popup.goto(`${served.origin}${targetPath}`, { waitUntil: "load" })
+          const request = served.served.find((each) => each.path === targetPath)
+          const values = yield* popup.evaluateInMainWorld(() => ({
+            injected: (window as unknown as { injected?: number }).injected,
+            seenAtParse: (window as unknown as { __seenAtParse?: number }).__seenAtParse
+          }))
+          assert.deepStrictEqual(
+            { foo: request?.headers["foo"], ...values, routed },
+            { foo: "bar", injected: 123, seenAtParse: 123, routed: 1 }
+          )
+        })),
+      timeout
+    )
+
+    it.effect(
+      "loads a file: HTML page, renders WebGL/WebGL2 screenshots, and plays local HTTP MP3/MP4 media",
+      () =>
+        launched(Effect.gen(function*() {
+          assert.strictEqual(process.env["GSK_RENDERER"], "cairo")
+          const fs = yield* FileSystem.FileSystem
+          const dir = yield* fs.makeTempDirectoryScoped({ prefix: "strider-webkit-env-" })
+          const htmlFile = `${dir}/page.html`
+          const mp3File = `${dir}/tone.mp3`
+          const mp4File = `${dir}/clip.mp4`
+          yield* fs.writeFileString(htmlFile, "<title>Local file</title><p>loaded</p>")
+          const ffmpeg = process.env["STRIDER_FFMPEG"]!
+          execFileSync(ffmpeg, [
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "64k",
+            mp3File
+          ])
+          execFileSync(ffmpeg, [
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=green:s=64x64:d=1:r=10",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            mp4File
+          ])
+          const mp3 = yield* fs.readFile(mp3File)
+          const mp4 = yield* fs.readFile(mp4File)
+          const serveMedia = (
+            request: http.IncomingMessage,
+            response: http.ServerResponse,
+            contentType: string,
+            body: Uint8Array
+          ) => {
+            const range = request.headers.range
+            if (range !== undefined) {
+              const match = /^bytes=(\d+)-(\d*)$/.exec(range)
+              if (match !== null) {
+                const start = Number(match[1])
+                const end = match[2] === "" ? body.length - 1 : Math.min(Number(match[2]), body.length - 1)
+                const slice = body.subarray(start, end + 1)
+                response.writeHead(206, {
+                  "accept-ranges": "bytes",
+                  "content-length": slice.length,
+                  "content-range": `bytes ${start}-${end}/${body.length}`,
+                  "content-type": contentType
+                })
+                response.end(slice)
+                return
+              }
+            }
+            response.writeHead(200, {
+              "accept-ranges": "bytes",
+              "content-length": body.length,
+              "content-type": contentType
+            })
+            response.end(body)
+          }
+          const server = http.createServer((request, response) => {
+            if (request.url === "/gl") {
+              response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+              response.end(
+                `<!DOCTYPE html><body style="margin:0">
+                  <canvas id="gl" width="64" height="64" style="display:block"></canvas>
+                  <canvas id="gl-default" width="64" height="64" style="display:block"></canvas>
+                  <canvas id="gl2" width="64" height="64" style="display:block"></canvas>
+                  <div id="ref" style="width:64px;height:64px;background:rgb(0,255,0)"></div>
+                </body>`
+              )
+            } else if (request.url === "/media") {
+              response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+              response.end(
+                `<!DOCTYPE html><audio id="audio" src="/tone.mp3" muted></audio><video id="video" src="/clip.mp4" muted playsinline></video>`
+              )
+            } else if (request.url === "/tone.mp3") {
+              serveMedia(request, response, "audio/mpeg", mp3)
+            } else if (request.url === "/clip.mp4") {
+              serveMedia(request, response, "video/mp4", mp4)
+            } else {
+              response.writeHead(404)
+              response.end()
+            }
+          })
+          yield* Effect.addFinalizer(() => Effect.sync(() => server.close()))
+          yield* Effect.callback<void, Error>((resume) => {
+            server.once("error", (error) => resume(Effect.fail(error)))
+            server.listen(0, "127.0.0.1", () => resume(Effect.void))
+          })
+          const address = server.address() as { port: number }
+          const origin = `http://127.0.0.1:${address.port}`
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            // Load local HTML in the integration shell, which provides the MIME database.
+            yield* page.goto(pathToFileURL(htmlFile).href, { waitUntil: "load" })
+            assert.strictEqual(yield* page.title, "Local file")
+            assert.strictEqual(yield* page.locator("p").readText, "loaded")
+
+            // WebGL and WebGL2 rendering + screenshot under software GL
+            yield* page.goto(`${origin}/gl`, { waitUntil: "load" })
+            const glInfo = yield* page.evaluateInMainWorld(() => {
+              const c1 = document.getElementById("gl") as HTMLCanvasElement
+              const c2 = document.getElementById("gl2") as HTMLCanvasElement
+              const defaultCanvas = document.getElementById("gl-default") as HTMLCanvasElement
+              const gl = c1.getContext("webgl", { preserveDrawingBuffer: true })
+              const gl2 = c2.getContext("webgl2", { preserveDrawingBuffer: true })
+              const defaultGl = defaultCanvas.getContext("webgl")
+              const pixel = new Uint8Array(4)
+              if (gl !== null) {
+                gl.clearColor(0, 1, 0, 1)
+                gl.clear(gl.COLOR_BUFFER_BIT)
+                gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel)
+              }
+              if (gl2 !== null) {
+                gl2.clearColor(0, 1, 0, 1)
+                gl2.clear(gl2.COLOR_BUFFER_BIT)
+              }
+              if (defaultGl !== null) {
+                defaultGl.clearColor(0, 1, 0, 1)
+                defaultGl.clear(defaultGl.COLOR_BUFFER_BIT)
+              }
+              return {
+                hasWebGL: gl !== null,
+                hasWebGL2: gl2 !== null,
+                pixel: [...pixel]
+              }
+            }).pipe(Deadline.within("15 seconds"))
+            assert.isTrue(glInfo.hasWebGL, `WebGL unavailable: ${JSON.stringify(glInfo)}`)
+            assert.isTrue(glInfo.hasWebGL2, `WebGL2 unavailable: ${JSON.stringify(glInfo)}`)
+            // WebKit masks the actual driver even in WEBGL_debug_renderer_info.
+            const threads = yield* webProcessThreads(fs, String(process.pid))
+            assert.isTrue(
+              threads.some((name) => /^llvmpipe-\d+$/.test(name)),
+              `Expected llvmpipe workers in WebKitWebProcess. Found: ${threads.join(", ")}`
+            )
+            assert.deepStrictEqual(glInfo.pixel, [0, 255, 0, 255])
+            const divPng = yield* page.screenshot({ area: { element: page.locator("#ref") } }).pipe(
+              Deadline.within("15 seconds")
+            )
+            assert.deepStrictEqual([...divPng.subarray(1, 4)], [0x50, 0x4e, 0x47])
+            for (const selector of ["#gl", "#gl-default"]) {
+              const canvasPng = yield* page.screenshot({ area: { element: page.locator(selector) } }).pipe(
+                Deadline.within("15 seconds")
+              )
+              assert.isTrue(
+                Buffer.from(canvasPng).equals(Buffer.from(divPng)),
+                `WebGL canvas ${selector} screenshot should match green div`
+              )
+            }
+
+            // Local-HTTP MP3/MP4 playback requires pinned GStreamer plugins on GST_PLUGIN_SYSTEM_PATH_1_0
+            yield* page.goto(`${origin}/media`, { waitUntil: "load" }).pipe(Deadline.within("15 seconds"))
+            const media = yield* page.evaluateInMainWorld(async () => {
+              const audio = document.getElementById("audio") as HTMLAudioElement
+              const video = document.getElementById("video") as HTMLVideoElement
+              await audio.play()
+              await video.play()
+              const deadline = Date.now() + 10_000
+              while (Date.now() < deadline && !(audio.currentTime > 0.1 && video.readyState >= 3)) {
+                await new Promise((resolve) => setTimeout(resolve, 50))
+              }
+              return {
+                audioCurrentTime: audio.currentTime,
+                videoReadyState: video.readyState,
+                audioError: audio.error?.message ?? null,
+                videoError: video.error?.message ?? null
+              }
+            }).pipe(Deadline.within("15 seconds"))
+            assert.isAbove(media.audioCurrentTime, 0.1, JSON.stringify(media))
+            assert.isAtLeast(media.videoReadyState, 3, JSON.stringify(media))
+          }))
+        })),
+      timeout
+    )
   })
 })

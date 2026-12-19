@@ -5,7 +5,7 @@
  * for a context still being created.
  */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, UserContext } from "@usestrider/browser"
+import { Browser, Page, UserContext } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -24,7 +24,12 @@ import * as Fake from "../src/internal/fake.ts"
  * and, with a `gate`, each context's creation held after the browser reports it until the gate opens.
  */
 const withSink = (
-  kept: { sink?: Adapter.Sink; gate?: Deferred.Deferred<void>; reported?: Deferred.Deferred<void> }
+  kept: {
+    sink?: Adapter.Sink
+    gate?: Deferred.Deferred<void>
+    reported?: Deferred.Deferred<void>
+    onCreate?: () => void
+  }
 ): Layer.Layer<Browser.Browser> =>
   Layer.unwrap(Clock.clockWith((clock) =>
     Effect.sync(() =>
@@ -38,14 +43,16 @@ const withSink = (
             })(sink),
             (fake) => ({
               ...fake,
-              createUserContext: (options: Parameters<typeof fake.createUserContext>[0]) =>
-                Effect.tap(
+              createUserContext: (options: Parameters<typeof fake.createUserContext>[0]) => {
+                kept.onCreate?.()
+                return Effect.tap(
                   fake.createUserContext(options),
                   () =>
                     kept.gate === undefined
                       ? Effect.void
                       : Effect.andThen(Deferred.succeed(kept.reported!, undefined), Deferred.await(kept.gate))
                 )
+              }
             })
           )
         }),
@@ -245,5 +252,32 @@ describe("Browser.contexts", () => {
       assert(error.reason._tag === "InvalidInput", String(error))
       assert.strictEqual(error.reason.input, "downloads")
       assert.include(error.reason.hint, "without Effect's Path")
+    }).pipe(Effect.provide(Browser.layerTest(""))))
+
+  it.effect("refuses an out-of-range geolocation before creating a context", () => {
+    let createCalls = 0
+    return Effect.gen(function*() {
+      const error = yield* Effect.scoped(
+        Browser.newContext({ emulation: { geolocation: { latitude: 10, longitude: 200 } } })
+      ).pipe(Effect.flip)
+      assert(UserContext.isUserContextError(error), String(error))
+      assert(error.reason._tag === "InvalidInput", String(error))
+      assert.strictEqual(error.reason.input, "geolocation.longitude")
+      assert.strictEqual(createCalls, 0)
+    }).pipe(Effect.provide(withSink({
+      onCreate: () => {
+        createCalls++
+      }
+    })))
+  })
+
+  it.effect("reports an out-of-range geolocation on page creation as a page error", () =>
+    Effect.gen(function*() {
+      const error = yield* Effect.scoped(
+        Browser.newPage({ emulation: { geolocation: { latitude: 10, longitude: 200 } } })
+      ).pipe(Effect.flip)
+      assert(Page.isPageError(error), String(error))
+      assert(error.reason._tag === "InvalidInput", String(error))
+      assert.strictEqual(error.reason.input, "geolocation.longitude")
     }).pipe(Effect.provide(Browser.layerTest(""))))
 })

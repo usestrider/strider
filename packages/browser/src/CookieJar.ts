@@ -132,10 +132,20 @@ export interface Input {
   readonly name: Name | string
   readonly value: string | Redacted.Redacted<string>
   /**
-   * Where the cookie applies: `{ url }`, or `{ domain, path }`.
+   * Where the cookie applies: `{ url }`, or `{ domain, path }`. A `{ url }` scope accepts only `http:` and `https:`
+   * URLs (taking the URL's host and RFC 6265's default path), and fails with `InvalidInput` for any other scheme or
+   * an unparseable URL.
    */
   readonly scope:
-    | { readonly url: Url.Url | string; readonly domain?: never; readonly path?: never }
+    | {
+      /**
+       * An `http:` or `https:` URL. Any other scheme (such as `about:blank`, `data:`, `file:`, `ftp:`, or `ws:`) or an
+       * unparseable URL fails with `InvalidInput`.
+       */
+      readonly url: Url.Url | string
+      readonly domain?: never
+      readonly path?: never
+    }
     | { readonly domain: Domain | string; readonly path: string; readonly url?: never }
   /**
    * When it expires.
@@ -284,7 +294,8 @@ export interface CookieJar {
    *
    * A `Secure` cookie is sent to an `https:` or `wss:` URL, and, as browsers send it, to any URL on a local host, such
    * as plain http: `localhost`, a host under `localhost`, either written with a final dot (`localhost.`),
-   * 127.0.0.0/8 and `[::1]`.
+   * 127.0.0.0/8 and `[::1]`. A URL that doesn't parse fails with `InvalidInput`, formatted under
+   * `Diagnostics.CurrentPreset`.
    *
    * **Example** (Listing what a request would send)
    *
@@ -306,8 +317,15 @@ export interface CookieJar {
    *
    * **Gotchas**
    *
-   * A cookie with an empty name is set, and sent as its value alone, on Chromium and WebKit; Firefox refuses it as
-   * `Unsupported` (`cookies.nameless`). A cookie whose name and value are both empty is `InvalidInput`, since a
+   * A `{ url }` scope accepts only `http:` and `https:` URLs; any other scheme (such as `about:blank`, `data:`,
+   * `file:`, `ftp:`, or `ws:`) or an unparseable URL fails with `InvalidInput` before reaching the browser. The
+   * rejected URL in the error hint is redacted under `Diagnostics.CurrentPreset`: under `"strict"` (the default),
+   * every `data:` URL is replaced with `data:REDACTED`, only non-authority `about:blank` and `about:srcdoc` keep their
+   * names, other authority URLs (excluding `javascript:`) drop credentials, fragments, and query values, and
+   * `javascript:`, other `about:`, unparseable, and other non-authority URLs are omitted.
+   *
+   * A cookie with an empty name is set on Chromium and sent as its value alone. Firefox and stock WebKit refuse it
+   * with `Unsupported` (`cookies.nameless`). A cookie whose name and value are both empty is `InvalidInput`, since a
    * browser ignores one, and so is a `sameSite: "none"` cookie that isn't `secure`, which browsers refuse.
    *
    * A partitioned cookie is `Unsupported` on WebKit (`cookies.partitioned`). Firefox sets one in its top-level site's
@@ -336,7 +354,8 @@ export interface CookieJar {
    *
    * **Details**
    *
-   * A match that gives no field removes every cookie, as `clear` does.
+   * A match that gives no field matches every listed cookie. On stock WebKit, if any match has an empty name,
+   * the operation fails with `Unsupported` (`cookies.nameless`) before deleting any cookie.
    *
    * **Example** (Forgetting a cookie consent)
    *
@@ -368,6 +387,10 @@ export interface CookieJar {
   remove(match: Match): Effect.Effect<void, CookieJarError | Target.TargetGone | Deadline.Timeout>
   /**
    * Removes every cookie in the context.
+   *
+   * **Details**
+   *
+   * On stock WebKit, clears the cookies listed for the context's open pages, including cookies with empty names.
    *
    * **Example** (Visiting an account page signed out)
    *

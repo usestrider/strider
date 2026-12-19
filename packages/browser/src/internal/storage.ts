@@ -7,7 +7,7 @@
  *   reports `Lax` for it. `set` without one leaves it unset too, so a listed cookie sets back unchanged.
  *   `priority` is Chromium's alone, and only CDP reports a partition.
  * - **`remove`** reads the jar, filters it by the match, and has the adapter delete each cookie that matches, in its
- *   own partition: a browser by setting it again with an expiry in the past, the test backend by dropping it.
+ *   own partition.
  * - **`listFor`** filters the context's cookies as a top-level request to the URL would send them: by domain, path,
  *   `Secure` and expiry, and a partitioned cookie only in its own top-level site. `Secure` admits an `https:` or `wss:`
  *   URL, and any URL to a local host, as the browsers do: `localhost`, a host under it, either with a final dot,
@@ -22,7 +22,7 @@ import * as Result from "effect/Result"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as CookieJar from "../CookieJar.ts"
 import type * as Deadline from "../Deadline.ts"
-import type * as Diagnostics from "../Diagnostics.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as OriginStorage from "../OriginStorage.ts"
 import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
@@ -32,12 +32,20 @@ import type * as Adapter from "./adapter.ts"
 import * as Evaluation from "./evaluation.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
 
 // ── Cookies ───────────────────────────────────────────────────────────────────────────────────────────────
 
-const cookieError = (operation: string, reason: CookieJar.CookieJarErrorReason, id: Diagnostics.OperationId) =>
-  new CookieJar.CookieJarError({ operation, reason, diagnostics: Operation.diagnostics(id) })
+const cookieError = (operation: string, reason: CookieJar.CookieJarErrorReason, id: Diagnostics.OperationId) => {
+  const error = new CookieJar.CookieJarError({ operation, reason, diagnostics: Operation.diagnostics(id) })
+  return Redaction.hasErrorMessage(reason)
+    ? Redaction.withErrorMessage(
+      error,
+      (p) => `${operation}: ${Redaction.errorMessage(reason, reason.message, p)}`
+    )
+    : error
+}
 
 /** An adapter's failure, as a cookie jar's: a context that ended is `TargetGone` (QUIRKS.md, Q131). */
 const cookieFailure = (runtime: Runtime.Runtime, operation: string, id: Diagnostics.OperationId) =>
@@ -100,7 +108,7 @@ const defaultPath = (pathname: string) => {
 }
 
 /** A cookie to set, as the adapter takes it, or why it can't be one. */
-const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput => {
+const fromInput = (input: CookieJar.Input, preset: Diagnostics.Preset): Adapter.Cookie | Reason.InvalidInput => {
   const invalid = (field: string, expected: string, hint: string) =>
     new Reason.InvalidInput({ input: field, expected, hint })
   if (/[\s;=,]/.test(input.name)) {
@@ -117,19 +125,28 @@ const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput
   let domain: string
   let path: string
   let secure = input.secure ?? false
-  if (input.scope.url !== undefined) {
-    const parsed = HttpUrl.fromString(input.scope.url)
+  const scope = input.scope
+  const rawUrl = scope.url
+  if (rawUrl !== undefined) {
+    const parsed = typeof rawUrl === "string" ? HttpUrl.fromString(rawUrl) : Result.fail(undefined)
     if (Result.isFailure(parsed)) {
-      return invalid("scope", "an absolute URL", `${JSON.stringify(input.scope.url)} doesn't parse`)
+      const make = (p: Diagnostics.Preset) =>
+        invalid("scope", "an http or https URL", `${Redaction.describeUrl(rawUrl, p)} doesn't parse`)
+      return Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset)
     }
     const url = parsed.success
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      const make = (p: Diagnostics.Preset) =>
+        invalid("scope", "an http or https URL", `${Redaction.describeUrl(rawUrl, p)} isn't one`)
+      return Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset)
+    }
     domain = url.hostname
     path = defaultPath(url.pathname)
     // A cookie for an https URL is Secure unless the caller says otherwise, so SameSite=None, which needs Secure, is kept
     secure = input.secure ?? url.protocol === "https:"
   } else {
-    domain = input.scope.domain
-    path = input.scope.path
+    domain = scope.domain ?? ""
+    path = scope.path ?? ""
     if (domain === "" || !path.startsWith("/")) {
       return invalid("scope", "a domain and a path starting with /", `${domain}${path} isn't one`)
     }
@@ -251,17 +268,20 @@ export const cookieJar = (
     },
     listFor: Operation.fn("CookieJar.listFor", attributes)(function*(url: Url.Url | string) {
       const { id } = yield* Operation.record
-      const result = HttpUrl.fromString(url)
+      const result = typeof url === "string" ? HttpUrl.fromString(url) : Result.fail(undefined)
       if (Result.isFailure(result)) {
-        return yield* Effect.fail(cookieError(
-          "CookieJar.listFor",
-          new Reason.InvalidInput({
-            input: "url",
-            expected: "an absolute URL",
-            hint: `${JSON.stringify(url)} doesn't parse`
-          }),
-          id
-        ))
+        const preset = yield* Diagnostics.CurrentPreset
+        const make = (p: Diagnostics.Preset) =>
+          cookieError(
+            "CookieJar.listFor",
+            new Reason.InvalidInput({
+              input: "url",
+              expected: "an absolute URL",
+              hint: `${Redaction.describeUrl(url, p)} doesn't parse`
+            }),
+            id
+          )
+        return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
       }
       const parsed = result.success
       const now = Date.now()
@@ -269,7 +289,8 @@ export const cookieJar = (
     }),
     set: Operation.fn("CookieJar.set", attributes)(function*(input: CookieJar.Input) {
       const { id } = yield* Operation.record
-      const cookie = fromInput(input)
+      const preset = yield* Diagnostics.CurrentPreset
+      const cookie = fromInput(input, preset)
       if (cookie instanceof Reason.InvalidInput) return yield* Effect.fail(cookieError("CookieJar.set", cookie, id))
       if (Option.isSome(cookie.partitionKey)) {
         yield* requirePartitions(runtime, "CookieJar.set", id, cookie.partitionKey.value.crossSiteAncestor)

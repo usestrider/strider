@@ -102,6 +102,14 @@ export interface FileInput {
  * `Locator.drop` reads a local file on this machine and transfers it in chunks for launched and attached browsers
  * alike, so none of the above about native paths applies to a drop, and its files mix freely with `bytes`.
  *
+ * **Gotchas**
+ *
+ * When Strider launches a WebKitGTK or WPE 2.54.x MiniBrowser, submitting a native `multipart/form-data` form
+ * with a file set by path can terminate the web process before the request reaches the server. Both ports include
+ * the fix in 2.55.1 ([WebKit bug 330664](https://bugs.webkit.org/show_bug.cgi?id=330664)). Use `FileInput.bytes`
+ * when you need to exercise native form submission. If you can send the upload from page code, keep the path-based
+ * file and send the form with `fetch` and `FormData`.
+ *
  * **Example** (Uploading an avatar)
  *
  * ```ts import.meta.vitest
@@ -129,6 +137,14 @@ export const local = (path: FilePath.Local | string): FileInput => FileInputImpl
  * The browser is given the path as it is, and reads the file on its own machine. The browser supplies its
  * metadata; the MIME type may be empty. `Locator.drop` can't drop one, since its files are built in the page from
  * bytes the library reads, and fails with `InvalidInput`.
+ *
+ * **Gotchas**
+ *
+ * When Strider launches a WebKitGTK or WPE 2.54.x MiniBrowser, submitting a native `multipart/form-data` form
+ * with a file set by path can terminate the web process before the request reaches the server. Both ports include
+ * the fix in 2.55.1 ([WebKit bug 330664](https://bugs.webkit.org/show_bug.cgi?id=330664)). Use `FileInput.bytes`
+ * when you need to exercise native form submission and can supply the contents as bytes. If the file needs to stay
+ * on the browser's host, send the form from page code with `fetch` and `FormData`.
  *
  * **Example** (Uploading a file already on the grid)
  *

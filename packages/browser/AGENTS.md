@@ -24,7 +24,8 @@ test layers (`Browser.layerTest`, and `VitestBrowser.layer` from `@usestrider/vi
 fails with `Unsupported`, naming the capability: an HTML drag anywhere but Chromium, a transparent screenshot, a
 CSS-pixel screenshot at a device pixel ratio below 1 (`screenshot.cssScale` is partial on Firefox, which takes one at a
 ratio of 1 or more), and a PDF's header on Firefox, a partitioned cookie anywhere but Chromium, `Capability.AxTree` anywhere but
-Chromium, `Capability.Screencast` on Firefox, and on WebKit, which is stock WebKit, `evaluate`, a PDF, a screencast,
+Chromium, `Capability.Screencast` on Firefox, and on WebKit, which is stock WebKit, `evaluate`,
+`close({ runBeforeUnload: true })`, a PDF, a screencast,
 waiting for a popup or a download, choosing files for a chooser whose input is in a closed shadow root, and most
 emulation; attached, input, dialogs, file choosers and new pages too (`WebKit.layer`'s and `WebKit.layerAttach`'s documentation list them). Every member the API declares is built.
 
@@ -68,13 +69,20 @@ emulation; attached, input, dialogs, file choosers and new pages too (`WebKit.la
 - **Stock WebKit launched** is `WebKit.layer({ executablePath: ".../MiniBrowser" })`, which needs a display
   (`DISPLAY`; there is no headless mode) and a `SocketConnector` (`@usestrider/browser/protocol`):
   `SocketConnector.layer((endpoint) => NodeSocket.makeNet({ host: endpoint.host, port: endpoint.port }))`. Clicks
-  and typing work, and frame locators; `evaluate` doesn't (use `evaluateInMainWorld`); dialogs arrive as
-  `Dialog.Unknown`, so a `Dialog.handle` handler matching on `_tag` needs that case; `back` and `forward` are refused,
+  and typing work, and frame locators; `evaluate` doesn't (use `evaluateInMainWorld`); `alert`, `confirm`, and `prompt`
+  dialogs arrive as `Dialog.Unknown`, so a `Dialog.handle` handler matching on `_tag` needs that case, while
+  `beforeunload` prompts never open (on navigation, reload, or close, because WebKit answers leave for every automated
+  page) and `close({ runBeforeUnload: true })` fails with `Unsupported`; `back` and `forward` are refused,
   and `Popup` and `Download` waits fail at once with `SubscriptionError{Unsupported}`: a page another opens has no
   opener there. File choosers are reported, but the browser cancels each as it opens, so the input gets `cancel`
   before a handler's files arrive; files for a chooser whose input is in a closed shadow root are refused. A context's cookie list is what its open pages are sent. A MiniBrowser from Nix needs
-  `GIO_EXTRA_MODULES` naming `glib-networking`'s modules, or HTTPS fails with "TLS support is not available", and
-  `shared-mime-info`'s `share` on `XDG_DATA_DIRS`, or a file set from a local path has an empty `type`.
+  `GIO_EXTRA_MODULES` naming `glib-networking`'s modules, or HTTPS fails with "TLS support is not available",
+  `shared-mime-info`'s `share` on `XDG_DATA_DIRS`, or a file set from a local path has an empty `type`,
+  Mesa's driver paths (`LIBGL_DRIVERS_PATH`, `__EGL_VENDOR_LIBRARY_FILENAMES`, `GBM_BACKENDS_PATH`, with `LIBGL_ALWAYS_SOFTWARE=1` and `GALLIUM_DRIVER=llvmpipe` for software GL) when no host OpenGL driver is installed, or WebGL hangs,
+  and GStreamer plugins (`gstreamer.out`, `gst-plugins-base`, `gst-plugins-good`, and `gst-libav` on `GST_PLUGIN_SYSTEM_PATH_1_0`), or `<audio>` and `<video>` playback hangs.
+  With software GL, `GSK_RENDERER=cairo` keeps the MiniBrowser's GTK4 window renderer on Cairo and
+  `WEBKIT_SKIA_ENABLE_CPU_RENDERING=1` makes WebKit paint pages with Skia's CPU backend. The web process
+  still uses llvmpipe for WebGL and WebGL2.
 - **Errors are per module, with a reason.** Recover with
   `Effect.catchReason("LocatorError", "StrictViolation", …)`. Any operation can also fail with `TargetGone` or
   `Timeout`, which says how far it got (`timeout.phase`); a `waitFor` on a value that settled for good, such as a

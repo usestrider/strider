@@ -49,6 +49,7 @@ import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Launch from "./launch.ts"
 import * as Link from "./link.ts"
+import { mediaOverride, refuseWebKitMedia } from "./mediaEmulation.ts"
 import * as Operation from "./operation.ts"
 import * as OperationKey from "./operationKey.ts"
 import * as ProtocolClient from "./protocolClient.ts"
@@ -64,17 +65,25 @@ import * as WebKitWire from "./webkitWire.ts"
 export const automationArguments = (executablePath: string): Option.Option<ReadonlyArray<string>> =>
   executablePath.split(/[\\/]/).at(-1) === "MiniBrowser" ? Option.some(["--automation"]) : Option.none()
 
+const profileMigrationHint =
+  "Clicking and typing require a launched MiniBrowser. Use StorageState to reuse cookies and storage between launches, or strider -s <session> state save <file> and strider start --name <name> --webkit <MiniBrowser> --state <file> in the CLI. To inspect or navigate a persistent profile, start MiniBrowser outside Strider with --profile-dir and attach to its inspector HTTP endpoint with WebKit.layerAttach or strider start --name <name> --attach <endpoint>."
+
 /**
  * MiniBrowser's command line, which GLib parses. A `--` doesn't always end its switches: an option that needs a value
  * takes a `--` after it as that value, as in `--user-agent --`, so arguments after one are checked too. A launch
- * manages the profile directory, through the process's XDG directories. WebKitGTK's and WPE's MiniBrowser read
- * `--profile-dir` only outside automation mode, which a launch always uses, so they would ignore the caller's.
+ * manages each process's temporary XDG directories. WebKitGTK's and WPE's MiniBrowser read `--profile-dir` only
+ * outside automation mode, which a launch always uses, so they would ignore the caller's.
  */
 export const commandLine: Launch.CommandLine = {
   ignoreCase: false,
   trims: false,
   terminator: false,
-  owned: [{ switches: ["--profile-dir"], sets: "the profile directory", option: "userDataDir" }]
+  owned: [{
+    switches: ["--profile-dir"],
+    sets: "the profile directory",
+    instead:
+      `launched stock WebKit is always ephemeral and ignores --profile-dir in automation mode. ${profileMigrationHint}`
+  }]
 }
 
 /** A proxy stock WebKit's process can't take, as a context created with it can't have it either. */
@@ -162,16 +171,19 @@ export const launchScale = (options: ProcessOptions): number => options.deviceSc
 export const wholeScales =
   "a whole number, set as the context is created: each context's MiniBrowser takes its scale at launch (GDK_SCALE)"
 
-/** Refuses a default context whose viewport's scale its process can't launch at, before the browser starts. */
+/** Refuses default context emulation its process can't apply, before the browser starts. */
 export const refuseDefault = (options: UserContext.Options): Reason.Unsupported | undefined => {
   const scale = options.emulation?.viewport?.deviceScaleFactor
-  return scale === undefined || isLaunchScale(scale)
-    ? undefined
-    : new Reason.Unsupported({
+  if (scale !== undefined && !isLaunchScale(scale)) {
+    return new Reason.Unsupported({
       capability: "emulation.viewport.deviceScaleFactor",
       backend: "WebKit",
       hint: wholeScales
     })
+  }
+  const media = options.emulation?.media
+  const refused = media === undefined ? undefined : refuseWebKitMedia(mediaOverride(media))
+  return refused === undefined ? undefined : new Reason.Unsupported({ ...refused, backend: "WebKit" })
 }
 
 /** A context's browser process, and its Automation session. */
@@ -188,6 +200,8 @@ export interface Process {
   readonly automation: Protocol.ProtocolSession
   /** The handle of the window that keeps the process alive. */
   readonly anchor: Automation.BrowsingContextHandle
+  /** The anchor window's UI-process inspector session, before any web-process target wrapping. */
+  readonly anchorInspector: Protocol.ProtocolSession
   /** Ends the process. */
   readonly close: Effect.Effect<void>
   /** Kills the process outright, as a crash would end it. */
@@ -358,7 +372,6 @@ class Startup {
  */
 const spawnProcess = Effect.fnUntraced(function*(
   settings: Settings,
-  index: number,
   options: ProcessOptions,
   deadline: MonotonicInstant.MonotonicInstant,
   startup: Startup
@@ -380,7 +393,7 @@ const spawnProcess = Effect.fnUntraced(function*(
     }, "check the executable")
   }
   const directory = yield* Launch.profileDirectory(
-    { userDataDir: index === 0 ? settings.userDataDir : undefined, temporaryDirectory: settings.temporaryDirectory },
+    { temporaryDirectory: settings.temporaryDirectory },
     "strider-webkit-"
   )
   const args = [
@@ -561,7 +574,7 @@ const startProcess = Effect.fnUntraced(function*(
   // One deadline for the process to start, the operation's that starts it (the launch's, or `newContext`'s), on the
   // live clock: a starved machine's browser is slow at each step
   const deadline = yield* Launch.deadlineOf(settings.timeout)
-  const { connection, launched } = yield* spawnProcess(settings, index, options, deadline, startup)
+  const { connection, launched } = yield* spawnProcess(settings, options, deadline, startup)
   const socket = yield* InspectorSocket.connect(connection)
   startup.mark("inspector")
   const started = yield* Deferred.make<{ readonly browserName: string; readonly browserVersion: string }>()
@@ -577,8 +590,10 @@ const startProcess = Effect.fnUntraced(function*(
       )
     )
   const automationLink = yield* Link.make()
+  const anchorLink = yield* Link.make()
   let connectionId = BigInt("0")
   let automationTarget: bigint | undefined
+  let anchorTarget: bigint | undefined
   // Page targets announced, by target id, and the ones that are this process's anchors
   const announced = new Map<bigint, string>()
   const anchors = new Set<bigint>()
@@ -638,6 +653,7 @@ const startProcess = Effect.fnUntraced(function*(
   const lose = (reason: Transport.ConnectionLost) =>
     Effect.sync(() => {
       automationLink.lose(reason)
+      anchorLink.lose(reason)
       if (index === 0) pages.lose(reason)
       else for (const pageProxyId of announced.values()) pages.destroyed(pageProxyId)
       announced.clear()
@@ -653,6 +669,7 @@ const startProcess = Effect.fnUntraced(function*(
             return yield* onTargets(message.targets)
           case "SendMessageToFrontend": {
             if (message.target === automationTarget) return automationLink.receive(message.message)
+            if (message.target === anchorTarget) return anchorLink.receive(message.message)
             const pageProxyId = announced.get(message.target)
             if (pageProxyId !== undefined) pages.message(pageProxyId, message.message)
             return
@@ -710,18 +727,21 @@ const startProcess = Effect.fnUntraced(function*(
     anchor = tookFirst
       ? (yield* run(Automation.createBrowsingContext({}).pipe(Protocol.on(client.root)))).handle
       : claimed
-    yield* waitFor(opened, "The browser didn't list its anchor")
+    anchorTarget = yield* waitFor(opened, "The browser didn't list its anchor")
   } else {
     for (const page of first) {
       initial.delete(page.id)
       anchors.add(page.id)
     }
     anchor = claimed
-    if (tookFirst) holdNext = undefined
-    else {
+    if (tookFirst) {
+      holdNext = undefined
+      anchorTarget = first[0]?.id
+      if (anchorTarget === undefined) return yield* Launch.refused("The browser didn't list its anchor")
+    } else {
       // The first window, loading the page it was given, belongs to no page of the context: once the window the
       // command opened is held as the anchor, it's closed, and the process lives on in the anchor
-      yield* waitFor(opened, "The browser didn't list its anchor")
+      anchorTarget = yield* waitFor(opened, "The browser didn't list its anchor")
       for (const context of before.contexts) {
         yield* run(Automation.closeBrowsingContext({ handle: context.handle }).pipe(Protocol.on(client.root)))
       }
@@ -729,6 +749,16 @@ const startProcess = Effect.fnUntraced(function*(
   }
   yield* run(Automation.hideWindowOfBrowsingContext({ handle: anchor }).pipe(Protocol.on(client.root)))
     .pipe(Effect.ignore)
+  const inspectorTarget = anchorTarget
+  yield* socket.send({ _tag: "Setup", connection: connectionId, target: inspectorTarget }).pipe(
+    Effect.catch((error) => Launch.refused(error.message))
+  )
+  const anchorInspector = yield* ProtocolClient.make({
+    send: (message) =>
+      socket.send({ _tag: "SendMessageToBackend", connection: connectionId, target: inspectorTarget, message }),
+    messages: anchorLink.messages,
+    closed: anchorLink.closed
+  }, WebKitWire.wire)
 
   return {
     key,
@@ -738,7 +768,8 @@ const startProcess = Effect.fnUntraced(function*(
     browserName: browser.browserName,
     browserVersion: browser.browserVersion,
     automation: client.root,
-    anchor
+    anchor,
+    anchorInspector: anchorInspector.root
   } satisfies Omit<Process, "close">
 })
 
@@ -759,6 +790,16 @@ export const start: (
       expected: "false: WebKitGTK has no headless mode",
       hint: "Its window opens where DISPLAY or WAYLAND_DISPLAY says; give it one, such as Xvfb's"
     }, "check the options")
+  }
+  if (settings.userDataDir !== undefined) {
+    return yield* Launch.fail(
+      new Reason.Unsupported({
+        capability: "userDataDir",
+        backend: "WebKit",
+        hint: `Launched stock WebKit's MiniBrowser automation session is always ephemeral. ${profileMigrationHint}`
+      }),
+      "check the options"
+    )
   }
   yield* Launch.checkArgs([{ input: "args", args: settings.args }], commandLine)
   const scope = yield* Effect.scope

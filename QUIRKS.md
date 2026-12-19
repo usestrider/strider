@@ -740,6 +740,7 @@ An entry with no marker is open.
 - *Seen:* a new context with a storage state's cookies and an origin's storage lost its page as the storage was written; a probe of the raw protocol found the session gone after each `setCookie`.
 - *We:* launched, cookies are set through `addSingleCookie`, on the process's anchor window, so a context with no page open has them set at once; they are listed and removed through the inspector (Q225).
 - *Reconsider:* a host-only cookie, which Automation widens to its domain.
+- **Resolved** in `e00d40b42`. The page proxy's `Storage.setCookie` and `Storage.deleteCookies` preserve the exact domain and keep the Automation session alive. Launched contexts use the anchor window and attached contexts use an open page. The set command rejects empty names and the delete command treats them as a wildcard, so writes and exact removals of those cookies fail with `Unsupported` (`cookies.nameless`). Clearing the jar uses the wildcard to clear cookies at the listed domain and path.
 
 **Q232. Stock WebKit partitions a frame's storage by its top-level origin, port included** (Browser). A cross-site frame's `localStorage` under a page at `http://127.0.0.1:39051` isn't the one it has under `http://127.0.0.1`; Chromium and Firefox key it by the top-level site, which has no port. A storage state records a partition by its site, so restoring it on stock WebKit writes it under the site's default port, where a page at another port doesn't find it.
 - *Seen:* the slices' call site 1 restored a cross-site frame's storage, which its page at the test server's port didn't see; under a page at port 80 it did.
@@ -1191,7 +1192,7 @@ An entry with no marker is open.
 **Q156. The model's own log uses the layer's diagnostics preset** (Ours). A route decision the backend refused is logged by the model's fiber, which runs with the layer's context, so `Diagnostics.withPreset` around an operation doesn't reach it.
 - *We:* as above.
 - *Reconsider:* carrying the preset with the route's declaration.
-- **Kept**: the *We* line is the decision.
+- **Resolved** in `f3ea0b869`: the warning for a refused decision uses the deciding route's registration preset. The warning for unapplied pending changes uses the preset of the last route to update them. Both apply that preset to URLs in the adapter's refusal text.
 
 **Q157. Vitest copies each attached file into `.vitest/attachments`** (Ours, from Vitest). `recordArtifact` with a path copies the file under the project root, named by its hash.
 - *Seen:* the `TestRun.attach` test.

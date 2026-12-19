@@ -84,7 +84,35 @@ export interface PageEntry {
   /** Whether the page's window has been given the system's focus, which its emulated focus checks it kept. */
   focusGiven?: boolean | undefined
   closing: L1Target.CloseReason | undefined
+  /** Serializes forced closes so concurrent calls send one close and keep the first reason. */
+  closeLock?: Semaphore.Semaphore | undefined
+  /** Set once `Automation.closeBrowsingContext` has answered, while the page's end event is still pending. */
+  closeConfirmed?: boolean | undefined
   ended: boolean
+}
+
+/**
+ * A main-frame document load WebKit cancelled in the committed target to transfer across a response-time
+ * process swap (as for a `Cross-Origin-Opener-Policy` change), parked on the provisional target until its
+ * replayed `Network.requestWillBeSent` adopts it or the provisional target ends.
+ */
+export interface TransferredLoad {
+  readonly request: RequestEntry
+  readonly navigation: NavigationEntry
+  readonly errorText: string
+  readonly canceled: boolean
+}
+
+export interface HeldFrameEvent {
+  readonly method: string
+  readonly params: unknown
+  readonly received: number
+}
+
+export interface FrameDiscovery {
+  readonly generation: number
+  readonly held: Array<HeldFrameEvent>
+  readonly done: Deferred.Deferred<void>
 }
 
 export interface TargetEntry {
@@ -92,6 +120,10 @@ export interface TargetEntry {
   readonly targetId: string
   readonly session: ProtocolClient.Session
   readonly page: PageEntry
+  /** Whether this target is still a provisional swap target that has not committed. */
+  provisional: boolean
+  /** A cancelled main-frame document load parked here across a response-time process swap. */
+  transferred?: TransferredLoad | undefined
   /** The main frame's key in this target's process (`frameKey`). */
   mainFrameId: string | undefined
   /** The intercepts last applied, so that a change is applied once. */
@@ -101,6 +133,10 @@ export interface TargetEntry {
   ended: boolean
   /** Held from reading the bootstrap script's bundle through sending it. */
   bootstrapLock?: Semaphore.Semaphore | undefined
+  /** Monotonic generation invalidating in-flight `Page.getResourceTree` discovery runs. */
+  discoveryGeneration: number
+  /** Active per-target frame discovery holding events until unknown frames resolve. */
+  frameDiscovery?: FrameDiscovery | undefined
 }
 
 export interface WorkerEntry {
@@ -156,10 +192,13 @@ export const closingReason = (state: State, page: PageEntry): L1Target.CloseReas
   page.closing ??
     (page.context.removing ? new L1Target.PageClosed({ by: "userContextRemoved" }) : state.browserEnd)
 
+/** Serializes forced closes of `page` so concurrent calls do not clobber `closing` or send duplicate closes. */
+export const closeLock = (page: PageEntry) => page.closeLock ??= Semaphore.makeUnsafe(1)
+
 export interface NavigationEntry extends Kit.NavigationNode {
   readonly frame: FrameEntry
-  /** Its loader's key (`loaderKey`). */
-  readonly loaderId: string
+  /** Its loader's key (`loaderKey`), rebound if the load transfers to a provisional target. */
+  loaderId: string
   readonly url: string
   readonly sameDocument: boolean
   documentHop: NetworkRequest.HopId | undefined
@@ -170,11 +209,11 @@ export interface NavigationEntry extends Kit.NavigationNode {
 
 export interface RequestEntry {
   readonly id: NetworkRequest.Id
-  readonly session: ProtocolClient.Session
-  /** WebKit's id, its target's own. */
-  readonly requestId: string
-  /** The request event’s loader key, when reported. */
-  readonly loaderId: string | undefined
+  session: ProtocolClient.Session
+  /** WebKit's id, its target's own; rebound if the load transfers to a provisional target. */
+  requestId: string
+  /** The request event’s loader key, when reported; rebound if the load transfers to a provisional target. */
+  loaderId: string | undefined
   redirects: number
   /**
    * Whether the current hop's response came over the network as itself, not from a cache, a service worker or a
@@ -191,10 +230,12 @@ export interface RequestEntry {
   url: string
   readonly frame: FrameEntry | undefined
   /**
-   * The context its sizes and timing are kept in: its frame's, its worker's page's, or for a service worker's script
-   * download, which has no frame, the registering page's.
+   * The context that stores the request's size and timing collectors. It comes from the frame when known and from
+   * the target's page otherwise, including for a service worker's script download or a vanished frame's request.
    */
   readonly context: ContextEntry | undefined
+  /** Whether this request is a service worker's script download (attributed to its context alone, never a page). */
+  readonly serviceWorkerScript?: boolean | undefined
   readonly navigation: NavigationEntry | undefined
   readonly worker: WorkerEntry | undefined
   /** Completes when the last hop finishes loading, or fails with the browser's error text. */
@@ -323,7 +364,7 @@ export interface State extends Kit.Ending {
   readonly automation: WebKitAutomation.Group | undefined
   /** Launched stock WebKit's pages being made, by context, so the page announced next in it is the one made. */
   readonly creating: Map<string, number>
-  /** Each page's Automation handle, once paired, and the handles paired (QUIRKS.md, Q219). */
+  /** Each page's Automation handle, once confirmed by a window mark, and the handles already paired. */
   readonly pageHandles: Map<PageEntry, Automation.BrowsingContextHandle>
   readonly pairedHandles: Set<string>
   readonly pairing: Semaphore.Semaphore
@@ -466,6 +507,9 @@ export const eventOf = (state: State, session: ProtocolClient.Session): Event =>
 export const contextKey = (target: TargetEntry, contextId: number) => `${target.session.key ?? ""}|${contextId}`
 
 export const requestKey = (session: ProtocolClient.Session, requestId: string) => `${session.key ?? ""}|${requestId}`
+
+/** A unique retirement key for a transferred request that was never adopted, so `state.hops` stays bounded. */
+export const retiredTransferKey = (request: RequestEntry) => `transferred:${request.id}`
 
 /** A frame's key: its id, which its target's process numbered. */
 export const frameKey = (target: TargetEntry, frameId: string) => `${target.session.key ?? ""}|${frameId}`

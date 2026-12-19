@@ -36,6 +36,7 @@ import * as Dialog from "./Dialog.ts"
 import type * as Emulation from "./Emulation.ts"
 import type * as Frame from "./Frame.ts"
 import type * as InitScript from "./InitScript.ts"
+import * as NavigationOptions from "./internal/navigationOptions.ts"
 import * as ReasonCause from "./internal/reasonCause.ts"
 import type * as RoutePhaseDiagnostic from "./internal/routePhaseDiagnostic.ts"
 import type * as JSHandle from "./JSHandle.ts"
@@ -371,7 +372,9 @@ export type ScreenshotOptions = ScreenshotFormat & {
    */
   readonly scale?: "css" | "device" | undefined
   /**
-   * Make the default white background transparent.
+   * Make the default white background transparent. Applies only to PNG and WebP, and changes nothing on JPEG,
+   * which has no alpha channel; for PNG and WebP it is `Unsupported` on Firefox and stock WebKit
+   * (`screenshot.omitBackground`).
    *
    * @default false
    */
@@ -718,6 +721,10 @@ export interface PdfOptions {
 /**
  * Settings for `goto`.
  *
+ * **Details**
+ *
+ * Invalid `waitUntil`, `referer`, `referrerPolicy`, or `accept` values fail with `InvalidInput` before the browser is contacted.
+ *
  * **Gotchas**
  *
  * While the page's extra headers (`extraHTTPHeaders`, the page's or its context's) set `Referer`, they own it:
@@ -760,7 +767,7 @@ export interface GotoOptions {
   readonly accept?: ReadonlyArray<"download" | "noContent"> | undefined
   /**
    * The absolute URL the navigation's request names as its `Referer`, which the new document reads as
-   * `document.referrer`; a URL that isn't absolute fails with `InvalidInput`. It applies whatever the policy of
+   * `document.referrer`; a value other than an absolute URL string fails with `InvalidInput`. It applies whatever the policy of
    * the page being left, and fails with `InvalidInput` while the page's extra headers set `Referer`.
    * `Unsupported` over WebDriver BiDi and on stock WebKit (`navigation.referrer`).
    *
@@ -778,7 +785,7 @@ export interface GotoOptions {
 }
 
 /**
- * A referrer policy, as the `Referrer-Policy` header spells it: how much of a referrer a request sends.
+ * Schema for referrer policies, using the spellings of the `Referrer-Policy` header.
  *
  * **When to use**
  *
@@ -788,9 +795,9 @@ export interface GotoOptions {
  *
  * ```ts import.meta.vitest
  * import { Page } from "@usestrider/browser"
- * import { Effect } from "effect"
+ * import { Effect, Schema } from "effect"
  *
- * const policy: Page.ReferrerPolicy = "origin"
+ * const policy = Schema.decodeUnknownSync(Page.ReferrerPolicy)("origin")
  *
  * const fromArticle = Effect.fn("fromArticle")(function*(page: Page.Page) {
  *   // The request's Referer is https://blog.example.com/
@@ -805,15 +812,16 @@ export interface GotoOptions {
  * @category models
  * @since 0.1.0
  */
-export type ReferrerPolicy =
-  | "no-referrer"
-  | "no-referrer-when-downgrade"
-  | "origin"
-  | "origin-when-cross-origin"
-  | "same-origin"
-  | "strict-origin"
-  | "strict-origin-when-cross-origin"
-  | "unsafe-url"
+export const ReferrerPolicy = NavigationOptions.ReferrerPolicy
+
+/**
+ * The literals accepted by the {@link ReferrerPolicy} schema.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export type ReferrerPolicy = typeof ReferrerPolicy.Type
 
 /**
  * Settings for `reload`.
@@ -824,21 +832,33 @@ export type ReferrerPolicy =
  */
 export interface ReloadOptions {
   /**
-   * How far the navigation must get before the call returns.
+   * How far the navigation must get before the call returns. An invalid load state fails with `InvalidInput`.
    *
    * @default "commit"
    */
   readonly waitUntil?: PageNavigation.LoadState | undefined
   /**
-   * Reload without the HTTP cache: the document and what it and its frames load as the reload loads them are fetched
-   * from the server again, not taken from the cache. Chromium and Firefox ask for them with
-   * `cache-control: no-cache`; stock WebKit sends that header for the document, not always for what its frames load.
+   * Reloads without using the HTTP cache for the document or the resources it and its frames load during the reload.
+   *
+   * **Details**
+   *
+   * With `bypassCache: true`, Chromium and Firefox request these resources with `Cache-Control: no-cache`.
+   * Stock WebKit skips its memory cache and sends `Cache-Control: no-cache` for the main document and its own
+   * subresources. It also refetches child-frame subresources, even when their requests omit that header. The next
+   * plain `reload()` still sends it for the document because WebKit copies the previous document request.
+   *
+   * On stock WebKit, a plain `reload()` refetches the main document without `If-Modified-Since` or `If-None-Match`.
+   * WebKit can reuse eligible subresources from its memory cache or revalidate them with those conditional headers.
+   * A MiniBrowser launched by `WebKit.layer` has no HTTP disk cache, so neither documents nor `fetch()` responses
+   * can come from that cache.
+   *
    * On Firefox, the page's cache is bypassed until the reloaded document has loaded, whatever `waitUntil` is, then
-   * set back to what the page's routes and overrides say. It is set back sooner when the reload fails, is
-   * interrupted before it starts, or is replaced by another navigation, and it ends with the page. A navigation
-   * Strider starts on the page, such as `goto` or another `reload`, is sent only once the setting is back; one the
-   * page starts itself, such as a link, may still send its first requests past the cache. A restore that fails is
-   * logged as a warning, and the page keeps bypassing the cache until its next cache setting is sent.
+   * set back to what the page's routes and overrides say. It is set back sooner when the reload fails, is interrupted
+   * before it starts, or is replaced by another navigation, and it ends with the page. A navigation Strider starts on
+   * the page, such as `goto` or another `reload`, is sent only once
+   * the setting is back; one the page starts itself, such as a link, may still send its first requests past the cache.
+   * A restore that fails is logged as a warning, and the page keeps bypassing the cache until its next cache setting is
+   * sent.
    *
    * @default false
    */
@@ -854,7 +874,7 @@ export interface ReloadOptions {
  */
 export interface TraverseOptions {
   /**
-   * How far the navigation must get before the call returns.
+   * How far the navigation must get before the call returns. An invalid load state fails with `InvalidInput`.
    *
    * @default "commit"
    */
@@ -908,7 +928,17 @@ export interface ObservedPage extends Pipeable.Pipeable, Equal.Equal, Inspectabl
   readonly [TypeId]: typeof TypeId
   readonly id: Target.NavigableId
   /**
-   * One consistent view of the page's state; ends with `Closed`.
+   * Gives one consistent view of the page's state and ends with `Closed`.
+   *
+   * **Details**
+   *
+   * An open page's URL and readiness describe its current committed document. A new popup's initial
+   * `about:blank` document can already be `interactive` or `complete` before the requested URL commits.
+   * To wait for the destination document to be ready, match its URL and readiness in the same
+   * `status.waitFor` predicate.
+   *
+   * To wait for the destination URL alone, use `popup.url.waitFor`. To capture the navigation at commit,
+   * subscribe with `PageNavigation.next` on the context before the action that opens the popup.
    *
    * **Example** (Checking for an open prompt)
    *
@@ -919,6 +949,22 @@ export interface ObservedPage extends Pipeable.Pipeable, Equal.Equal, Inspectabl
    * const promptOpen = Effect.fn("promptOpen")(function*(page: Page.ObservedPage) {
    *   const status = yield* page.status
    *   return status._tag === "Open" && Option.isSome(status.prompt)
+   * })
+   * ```
+   *
+   * **Example** (Waiting for the popup's receipt document to be parsed)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const waitForReceipt = Effect.fn("waitForReceipt")(function*(popup: Page.ObservedPage) {
+   *   return yield* popup.status.waitFor((status) =>
+   *     status._tag === "Open" &&
+   *     status.url === "https://shop.example.com/receipt" &&
+   *     (status.document.readiness === "interactive" ||
+   *       status.document.readiness === "complete")
+   *   )
    * })
    * ```
    */
@@ -1482,7 +1528,8 @@ export interface Page extends ReadonlyPage {
    * **Details**
    *
    * A URL that isn't absolute, such as `"/cart"`, resolves against the context's `baseURL`, as a link in a page at
-   * the base would. Without a base it fails with `InvalidInput`.
+   * the base would. Without a base, or when `url` or `options.referer` doesn't parse, it fails with `InvalidInput`,
+   * with rejected URLs and the context's `baseURL` formatted under `Diagnostics.CurrentPreset`.
    *
    * **Gotchas**
    *
@@ -1521,7 +1568,8 @@ export interface Page extends ReadonlyPage {
    *
    * `waitUntil` defaults to `"load"`, including child-frame and resource loading. `"domContentLoaded"` waits
    * for parsing and deferred scripts, while `"commit"` returns after writing and closing, without waiting for
-   * readiness. This does not perform a navigation or produce a `PageNavigation`.
+   * readiness. An invalid load state fails with `InvalidInput` before writing.
+   * This does not perform a navigation or produce a `PageNavigation`.
    *
    * The HTML write waits for exclusive page input access, so it cannot remove listeners protecting an
    * in-flight native action. Resource-readiness waiting releases that access.
@@ -1567,6 +1615,13 @@ export interface Page extends ReadonlyPage {
   ): Effect.Effect<void, PageError | Target.TargetGone | Deadline.Timeout>
   /**
    * Reloads the current document.
+   *
+   * **Gotchas**
+   *
+   * On stock WebKit, a plain `reload()` refetches the main document without `If-Modified-Since` or `If-None-Match`.
+   * WebKit can reuse eligible subresources from its memory cache or revalidate them with those conditional headers.
+   * A MiniBrowser launched by `WebKit.layer` has no HTTP disk cache, so neither documents nor `fetch()` responses
+   * can come from that cache.
    *
    * **Example** (Reloading without the cache)
    *
@@ -2206,9 +2261,12 @@ export interface Page extends ReadonlyPage {
    *
    * **Details**
    *
-   * It is done once the browser reports the page ended, whether or not the browser has answered the command yet. If
-   * the page hasn't ended by the deadline, it fails with `Timeout`, and the browser goes on with the command, so the
-   * page may still close.
+   * It is done once the browser reports the page ended, whether or not the browser has answered the command yet.
+   * Closing a page that has already closed succeeds without sending another close; concurrent forced closes serialize
+   * per page so once one succeeds, later calls do not resend (while a forced close still preempts a
+   * `runBeforeUnload` close, and a queued forced close proceeds if an earlier close is refused). If the page hasn't
+   * ended by the deadline, it fails with `Timeout`, and the browser goes on with the command, so the page may still
+   * close.
    *
    * **Example** (Checking a second page, then closing it)
    *
@@ -2234,7 +2292,9 @@ export interface Page extends ReadonlyPage {
    *
    * - `reason` goes on the page's `PageClosed`, which `page.closed` reports and whose message quotes it. An
    *   operation the close interrupts that fails with `TargetGone` carrying `PageClosed`, such as an expectation still
-   *   waiting, says why the page closed.
+   *   waiting, says why the page closed. Concurrent forced closes serialize per page so once one succeeds, later calls
+   *   do not resend and the first successful close keeps its `reason`; closing a page that has already ended succeeds
+   *   without sending another close.
    * - The prompt is decided as any dialog is: by the page's `Dialog.handle`, or else by its context's `dialogs`
    *   policy. `"dismiss"` and `"accept"` both leave; under `"leaveOpen"` the prompt stays open and the close times
    *   out.

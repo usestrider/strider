@@ -94,7 +94,9 @@ A step a backend can't do fails with `Unsupported`, so a program meant for every
 without it. Check the capability first when the answer changes what the program does; recover from `Unsupported`
 when the step can be skipped. [`browser.capabilities`](/docs/api/browser/Browser#Browser.capabilities) is the
 connected browser's list, and `has` says whether an entry is fully supported. It takes a capability's name, the one
-an [`Unsupported` reason's `capability`](/docs/errors#recovering) gives, such as `"emulation.media"`:
+an [`Unsupported` reason's `capability`](/docs/errors#recovering) gives, such as `"emulation.media.colorScheme"`
+for dark mode. Launched stock WebKit supports color scheme emulation, and its overall `emulation.media` capability
+is partial.
 
 ```ts
 import { Browser, Page } from "@usestrider/browser"
@@ -104,7 +106,7 @@ import { Effect } from "effect"
 const darkMode = Effect.fn("darkMode")(function*(page: Page.Page) {
   const browser = yield* Browser.Browser
   const capabilities = yield* browser.capabilities
-  if (capabilities.has("emulation.media")) {
+  if (capabilities.has("emulation.media.colorScheme")) {
     yield* page.emulate({ media: { colorScheme: "dark" } })
   } else {
     yield* page.getByRole("button", { name: "Dark theme" }).click()

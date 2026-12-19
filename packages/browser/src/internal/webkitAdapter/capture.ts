@@ -51,7 +51,7 @@ export const screenshot = Effect.fnUntraced(function*(
       Kit.unsupported("screenshot.clipScale", "stock WebKit's snapshotRect captures a clip at its size")
     )
   }
-  if (options.omitBackground) {
+  if (options.omitBackground && options.format !== "jpeg") {
     return yield* Effect.fail(
       Kit.unsupported("screenshot.omitBackground", "stock WebKit's inspector has no background override")
     )

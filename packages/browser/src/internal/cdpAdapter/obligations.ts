@@ -27,6 +27,7 @@ import { failReasons, fetchHeaders, postData, resourceTypes } from "./mapping.ts
 import {
   type Answer,
   type Attribution,
+  clearCloseRequests,
   credentialsScope,
   dropPendingEntry,
   endObligations,
@@ -531,7 +532,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.obligations.delete(id)
         // A refused beforeunload prompt keeps the page open, so a later end isn't the close's
         if (obligation.beforeUnload && !params.result && target.page !== undefined) {
-          target.page.closeRequested = undefined
+          clearCloseRequests(target.page)
         }
         state.buffer.emit({
           _tag: "PromptClosed",
