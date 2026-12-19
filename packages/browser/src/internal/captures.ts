@@ -643,7 +643,7 @@ export const screenshot = (
         fullPage: area === "fullPage",
         scale: options?.scale ?? "device",
         clipScale,
-        omitBackground: options?.omitBackground ?? false
+        omitBackground: format !== "jpeg" && (options?.omitBackground ?? false)
       }
       record.markSent()
       return yield* runtime.model.adapter.screenshot(page.id, captureOptions).pipe(
