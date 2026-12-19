@@ -5,8 +5,8 @@
  *   pnpm scenarios                 every scenario and measurement, 10 timed runs each
  *   pnpm scenarios --runs 3        fewer runs
  *   pnpm scenarios --only login    one scenario, and no measurements, printed: RESULTS.md keeps the full run
- *   pnpm scenarios --upload        upload the existing recordings and pin them, visiting no site
- *   pnpm scenarios --record        visit the public demo sites once, live, and record them for replay
+ *   pnpm scenarios --upload        upload the existing recordings and pin them, visiting no site (honors --only)
+ *   pnpm scenarios --record        visit the public demo sites once, live, and record them for replay (honors --only)
  *
  * What leaves this machine: `--record` visits the public demo sites and uploads the recordings to the private bucket;
  * `--upload` only uploads the existing ones; an ordinary run fetches the pinned recordings from the bucket when
@@ -33,13 +33,18 @@ import * as Recordings from "./recordings.ts"
 import { type Measurements, writeRunReport } from "./report.ts"
 import { publish, runScenarios } from "./runner.ts"
 import { type Files, recordings, scenarios, type StriderNeeds } from "./scenarios.ts"
-import { selectScenarios, supportedOn } from "./selection.ts"
+import { selectRecordings, selectScenarios, supportedOn } from "./selection.ts"
 import { start } from "./site.ts"
 
 const argv = process.argv.slice(2)
 const option = (name: string) => {
-  const index = argv.indexOf(name)
-  return index === -1 ? undefined : argv[index + 1]
+  const prefix = `${name}=`
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!
+    if (arg === name) return argv[i + 1]
+    if (arg.startsWith(prefix)) return arg.slice(prefix.length)
+  }
+  return undefined
 }
 const runs = Number(option("--runs") ?? "10")
 if (!Number.isSafeInteger(runs) || runs < 1) throw new Error("--runs must be a positive integer")
@@ -51,6 +56,27 @@ if (engine === "firefox" && patchedFirefox === undefined) {
   throw new Error("Firefox requires --playwright-firefox pointing to the provisioned patched executable")
 }
 const only = option("--only")
+let onlyCount = 0
+for (let i = 0; i < argv.length; i++) {
+  const arg = argv[i]!
+  let value: string | undefined
+  if (arg === "--only") {
+    onlyCount++
+    value = argv[i + 1]
+    if (value !== undefined && !value.startsWith("--")) i++
+  } else if (arg.startsWith("--only=")) {
+    onlyCount++
+    value = arg.slice("--only=".length)
+  } else {
+    continue
+  }
+  if (onlyCount > 1) {
+    throw new Error("--only may only be passed once")
+  }
+  if (value === undefined || value.startsWith("--") || value.split(",").every((name) => name.trim() === "")) {
+    throw new Error("--only requires one or more comma-separated scenario names")
+  }
+}
 
 // The focused Q82 path uses the same fixture and profiler without requiring demo recordings.
 if (argv.includes("--q82")) {
@@ -152,6 +178,7 @@ const onAttempt = (scenario: string, sample: Measurements["scenarios"][number]["
 
 // Pins the recordings already in .data/scenarios/, as measured, without visiting any site
 if (argv.includes("--upload")) {
+  const names = selectRecordings(scenarios, Object.keys(recordings) as Array<keyof typeof recordings>, only)
   const store = Recordings.storeFromEnvironment()
   if (store === undefined) {
     process.stderr.write(`--upload needs ${Recordings.credentialNames.join(", ")} (write access).\n`)
@@ -159,7 +186,7 @@ if (argv.includes("--upload")) {
   }
   try {
     Recordings.writeManifest(
-      await Recordings.upload(Object.keys(recordings), {
+      await Recordings.upload(names, {
         manifest: Recordings.readManifest(),
         file: files.recording,
         store
@@ -169,15 +196,16 @@ if (argv.includes("--upload")) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
     process.exit(1)
   }
-  log("uploaded the existing recordings and updated packages/scenarios/recordings.json")
+  log(`uploaded the existing recordings (${names.join(", ")}) and updated packages/scenarios/recordings.json`)
   process.exit(0)
 }
 
 if (argv.includes("--record")) {
+  const names = selectRecordings(scenarios, Object.keys(recordings) as Array<keyof typeof recordings>, only)
   const runtime = ManagedRuntime.make(layer)
-  for (const [name, record] of Object.entries(recordings)) {
+  for (const name of names) {
     log(`recording ${name}, live`)
-    await runtime.runPromise(Effect.scoped(record(files.recording(name))))
+    await runtime.runPromise(Effect.scoped(recordings[name](files.recording(name))))
   }
   await runtime.dispose()
   const store = Recordings.storeFromEnvironment()
@@ -190,13 +218,13 @@ if (argv.includes("--record")) {
     process.exit(1)
   }
   Recordings.writeManifest(
-    await Recordings.upload(Object.keys(recordings), {
+    await Recordings.upload(names, {
       manifest: Recordings.readManifest(),
       file: files.recording,
       store
     })
   )
-  log("uploaded the recordings and updated packages/scenarios/recordings.json")
+  log(`uploaded the recordings (${names.join(", ")}) and updated packages/scenarios/recordings.json`)
   log(`recorded into ${path.relative(root, recordingsDirectory)}`)
   process.exit(0)
 }

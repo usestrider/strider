@@ -138,11 +138,18 @@ export interface ConnectOptions extends Browser.ConnectOptions {
  *   MiniBrowser started outside Strider with `--profile-dir`.
  * - Stock WebKit has no isolated worlds: `evaluate` fails with `Unsupported`, so use `evaluateInMainWorld`. The
  *   locator engine and init scripts run in the page's own world, where its scripts can see them.
- * - Every dialog is an `Unknown` one, with its message: stock WebKit doesn't say which kind it is.
+ * - `alert`, `confirm`, and `prompt` dialogs arrive as `Unknown`, with their message: stock WebKit's Automation
+ *   doesn't say which kind is open. `beforeunload` prompts never open on navigation, reload, or close (WebKit answers
+ *   leave for every automated page per WebDriver), and `close({ runBeforeUnload: true })` fails with `Unsupported`
+ *   (`close.runBeforeUnload`).
  * - A page another page opens has no opener, so `Popup.next` fails with `Unsupported`; find the page in the
  *   context's `pages`.
  * - A context's cookie list is the cookies its open pages are sent, and a host-only cookie is set as a domain
  *   cookie.
+ * - MiniBrowser's automation session is always ephemeral, so `CacheStorage` entries do not survive a reload (and
+ *   subsequent writes to the same cache name read back empty), and the origin-private file system
+ *   (`storageState.opfs`) is unavailable both because WebKitGTK disables `StorageAPI` and `FileSystem` by default
+ *   and because ephemeral sessions reject `navigator.storage.getDirectory()`.
  * - Each new context starts a browser process, which takes about 0.6 seconds.
  * - History traversal, the locale, the time zone, the user agent, a mobile viewport, touch, keyboard layouts,
  *   permissions, downloads, screencasts, PDFs, and JPEG screenshots fail with `Unsupported`.

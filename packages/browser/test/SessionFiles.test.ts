@@ -164,6 +164,7 @@ describe("session files", () => {
       response.writeHead(404).end()
     })
     server.on("upgrade", (request, socket) => {
+      socket.on("error", () => socket.destroy())
       see(request.url)
       socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
     })
@@ -232,6 +233,7 @@ describe("session files", () => {
         }))
       })
       server.on("upgrade", (request, socket) => {
+        socket.on("error", () => socket.destroy())
         asked.push(request.url)
         socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
       })
