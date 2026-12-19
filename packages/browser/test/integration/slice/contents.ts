@@ -5238,11 +5238,46 @@ register(function (self, n) {
             const width = yield* page.evaluateInMainWorld(() =>
               innerWidth
             )
+            const clip = cssRect({ x: 0, y: 200, width: 20, height: 20 })
+            const firstPixel = (bytes: Uint8Array, type: string) =>
+              page.evaluateInMainWorld(
+                async ([base64, mime]: readonly [string, string]) => {
+                  const binary = atob(base64)
+                  const data = new Uint8Array(binary.length)
+                  for (let i = 0; i < binary.length; i++) {
+                    data[i] = binary.charCodeAt(i)
+                  }
+                  const bitmap = await createImageBitmap(new Blob([data], { type: mime }))
+                  try {
+                    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
+                    const ctx = canvas.getContext("2d")!
+                    ctx.drawImage(bitmap, 0, 0)
+                    return Array.from(ctx.getImageData(0, 0, 1, 1).data)
+                  } finally {
+                    bitmap.close()
+                  }
+                },
+                [Buffer.from(bytes).toString("base64"), type] as const
+              )
             const css = yield* Effect.exit(page.screenshot({ scale: "css" }))
             const clear = yield* Effect.exit(
               page.screenshot({
                 omitBackground: true,
-                area: { clip: cssRect({ x: 0, y: 200, width: 20, height: 20 }) }
+                area: { clip }
+              })
+            )
+            const jpeg = yield* page.screenshot({
+              format: "jpeg",
+              quality: 90,
+              omitBackground: true,
+              area: { clip }
+            })
+            const webp = yield* Effect.exit(
+              page.screenshot({
+                format: "webp",
+                quality: 90,
+                omitBackground: true,
+                area: { clip }
               })
             )
             if (yield* supports("screenshot.cssScale")) {
@@ -5253,20 +5288,32 @@ register(function (self, n) {
                 capability: "screenshot.cssScale"
               })
             }
+            assert.deepStrictEqual([...jpeg.subarray(0, 3)], [0xff, 0xd8, 0xff])
+            assert.deepStrictEqual(yield* firstPixel(jpeg, "image/jpeg"), [255, 255, 255, 255])
             if (yield* supports("screenshot.omitBackground")) {
               assert.isTrue(Exit.isSuccess(clear))
               if (Exit.isSuccess(clear)) {
                 assert.strictEqual(firstAlpha(clear.value), 0)
+              }
+              assert.isTrue(Exit.isSuccess(webp))
+              if (Exit.isSuccess(webp)) {
+                assert.strictEqual(new TextDecoder().decode(webp.value.subarray(0, 4)), "RIFF")
+                assert.strictEqual(new TextDecoder().decode(webp.value.subarray(8, 12)), "WEBP")
+                assert.strictEqual((yield* firstPixel(webp.value, "image/webp"))[3], 0)
               }
             } else {
               assert.deepInclude((reasonOf(clear) as unknown as Page.PageError).reason, {
                 _tag: "Unsupported",
                 capability: "screenshot.omitBackground"
               })
+              assert.deepInclude((reasonOf(webp) as unknown as Page.PageError).reason, {
+                _tag: "Unsupported",
+                capability: "screenshot.omitBackground"
+              })
             }
             // The background is back afterwards
             const after = yield* page.screenshot({
-              area: { clip: cssRect({ x: 0, y: 200, width: 20, height: 20 }) }
+              area: { clip }
             })
             assert.strictEqual(firstAlpha(after), 255)
           }))

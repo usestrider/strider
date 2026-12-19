@@ -44,6 +44,40 @@ it.effect("refuses screenshot checks on an area that isn't an element", () =>
     }
   })).pipe(Effect.provide(Browser.layerTest(""))))
 
+it.effect("forwards omitBackground as false for JPEG and true for PNG and WebP", () =>
+  Effect.gen(function*() {
+    const received: Array<Adapter.ScreenshotOptions> = []
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        screenshot: (_id, options) =>
+          Effect.sync(() => {
+            received.push(options)
+            return new Uint8Array([1])
+          })
+      })))
+    )
+    yield* Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* page.screenshot({ caret: "initial", omitBackground: true })
+      yield* page.screenshot({ caret: "initial", format: "png", omitBackground: true })
+      yield* page.screenshot({ caret: "initial", format: "webp", quality: 80, omitBackground: true })
+      yield* page.screenshot({ caret: "initial", format: "jpeg", quality: 80, omitBackground: true })
+    }).pipe(Effect.scoped, Effect.provide(layer))
+    assert.deepStrictEqual(
+      received.map((options) => ({ format: options.format, omitBackground: options.omitBackground })),
+      [
+        { format: "png", omitBackground: true },
+        { format: "png", omitBackground: true },
+        { format: "webp", omitBackground: true },
+        { format: "jpeg", omitBackground: false }
+      ]
+    )
+  }))
+
 /** A browser whose engine answers an element capture's requests with `answer`, keeping each request it is sent. */
 const measuring = (answer: (request: Engine.Request) => Effect.Effect<unknown>) => {
   const requests: Array<Engine.Request> = []
