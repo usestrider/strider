@@ -51,7 +51,7 @@ it.effect("bounds target resolution at the input phase independently of the acti
       screenshots: "off",
       screencast: "off",
       domSnapshots: true,
-      network: false,
+      responseBodyLimit: undefined,
       scriptBodies: false
     }, yield* Effect.scope)
     yield* Effect.gen(function*() {

@@ -115,7 +115,7 @@ export const scenario = Effect.fnUntraced(
       screenshots: "off",
       screencast: "native",
       domSnapshots: false,
-      network: false,
+      responseBodyLimit: undefined,
       scriptBodies: false
     }, yield* Effect.scope)
     yield* Effect.yieldNow

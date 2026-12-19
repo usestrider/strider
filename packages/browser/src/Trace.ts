@@ -181,9 +181,11 @@ export interface Recording extends Declaration.Registration {
  *   more than one same-URL socket whose handshakes can't be told apart by frame, script observation keeps their
  *   handshake entries with no messages rather than guessing. On Firefox and WebKit, a textual response body is the
  *   text the browser decoded, not always the bytes the server sent, as in a `Har` (`network.responseBody.textBytes`).
+ *   The trace uses the `NetworkResponse.BodyLimit` in effect when it starts and leaves out bodies over that limit.
  * - The network leaves out the bodies of the scripts a page loads, such as a `<script src>`'s, which the viewer
  *   never runs, unless `includeScriptBodies` is set; their entries stay, with their headers and sizes. JavaScript
- *   fetched with `fetch` or `XMLHttpRequest` keeps its body. A `Har` recorded beside the trace keeps every body.
+ *   fetched with `fetch` or `XMLHttpRequest` can still include its body. A `Har` recorded beside the trace can
+ *   also include scripts' bodies.
  * - `domSnapshots` adds a snapshot of each frame of the page before and after each action, navigation, and
  *   `Page.screenshot`, and as an action writes its input, which the viewer renders with the recorded network and
  *   the action's target highlighted in the snapshots at its input and after it.
@@ -297,9 +299,10 @@ export const record = (
         })
       ))
     }
-    if (options?.network === true) {
-      const skip = options.includeScriptBodies === true ? undefined : TraceImpl.scriptResources
-      yield* HarImpl.collect(runtime, found, ["response"], yield* NetworkResponse.BodyLimit, id, skip).pipe(
+    const responseBodyLimit = options?.network === true ? yield* NetworkResponse.BodyLimit : undefined
+    if (responseBodyLimit !== undefined) {
+      const skip = options?.includeScriptBodies === true ? undefined : TraceImpl.scriptResources
+      yield* HarImpl.collect(runtime, found, ["response"], responseBodyLimit, id, skip).pipe(
         Effect.mapError((error) => Deadline.isTimeout(error) ? error : fail(error))
       )
     }
@@ -311,7 +314,7 @@ export const record = (
       {
         screenshots: options?.screenshots ?? "off",
         screencast,
-        network: options?.network === true,
+        responseBodyLimit,
         scriptBodies: options?.includeScriptBodies === true,
         domSnapshots: options?.domSnapshots === true
       },

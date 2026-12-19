@@ -148,6 +148,7 @@ describe("A HAR recording", () => {
     const target = found.behind.entry as Model.ContextEntry
     const started = yield* HarImpl.start(found.behind.runtime, target, {
       content: "omit",
+      responseBodyLimit: yield* NetworkResponse.BodyLimit,
       requestBodies: false,
       readTitles: false,
       matches: () => true,
@@ -372,6 +373,7 @@ describe("HarRecorder", () => {
             found.behind.entry as Model.PageEntry,
             {
               content: "omit",
+              responseBodyLimit: yield* NetworkResponse.BodyLimit,
               requestBodies: false,
               readTitles: false,
               matches: () => true,
