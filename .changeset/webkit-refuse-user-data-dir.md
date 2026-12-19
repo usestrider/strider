@@ -6,8 +6,8 @@ Launching stock WebKit (`WebKit.layer`, `WebKit.layerConfig`, or `strider start 
 with `BrowserError` (`Reason.Unsupported`, `capability: "userDataDir"`, `backend: "WebKit"`) before creating the
 directory or starting MiniBrowser. WebKitGTK's `MiniBrowser --automation` unconditionally uses an ephemeral network
 session, so `userDataDir` previously accepted the path without persisting cookies or storage, taking a profile lock, or
-failing on an unwritable directory. `--profile-dir` in `args` remains refused with `InvalidInput`, and its hint now
-points to `StorageState` and `WebKit.layerAttach` instead of `userDataDir`. When `strider start --webkit` omits
+failing on an unwritable directory. `--profile-dir` in `args` remains refused with `InvalidInput`. Both refusals now
+explain how to reuse cookies and storage or attach to an existing profile. When `strider start --webkit` omits
 `--user-data-dir`, the CLI now passes the session's `profile/` directory as `temporaryDirectory` instead of
 `userDataDir`.
 
@@ -16,8 +16,8 @@ points to `StorageState` and `WebKit.layerAttach` instead of `userDataDir`. When
 ephemeral session.
 
 **How to migrate:**
-- Use `StorageState` (or `strider state save` / `strider start --state`) to reuse cookies and storage across stock
-  WebKit sessions.
+- Clicking and typing require a launched MiniBrowser. Use `StorageState` (or `strider state save <file>` and
+  `strider start --webkit <MiniBrowser> --state <file>`) to reuse cookies and storage between launches.
 - Use `temporaryDirectory` to choose where launched MiniBrowser processes create their temporary XDG directories.
-- Use `WebKit.layerAttach` (or `strider start --attach`) with an externally started browser launched with
-  `--profile-dir` when a persistent profile is required.
+- To inspect or navigate a persistent profile, start MiniBrowser outside Strider with `--profile-dir` and attach to
+  its inspector HTTP endpoint with `WebKit.layerAttach` or `strider start --attach`.

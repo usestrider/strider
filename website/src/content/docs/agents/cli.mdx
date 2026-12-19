@@ -376,9 +376,10 @@ wrote 4 steps to /home/ada/shop/mail.test.ts
 
 Stopping an attached session leaves the browser and its tabs running. An HTTP endpoint is looked up through the
 environment's proxy (`HTTP_PROXY`, or `HTTPS_PROXY` for `https:`), unless `NO_PROXY` lists its host.
-Both flags take a Chromium's debugging
-endpoint or a WebDriver BiDi endpoint, such as Firefox's; it can't reach stock WebKit, which a program reaches with
-[`WebKit.layerAttach`](/docs/browsers/webkit#attaching).
+Both flags accept Chromium's debugging endpoint, a WebDriver BiDi endpoint such as Firefox's, or a
+[WebKit inspector HTTP endpoint](/docs/browsers/webkit#attaching). With an attached WebKit session you can inspect
+and navigate existing tabs. To click or type, launch MiniBrowser with `strider start --webkit <MiniBrowser>` and reuse
+cookies and storage with [`--state`](#sessions-and-state).
 
 ## Segments
 

@@ -132,9 +132,10 @@ export interface ConnectOptions extends Browser.ConnectOptions {
  *
  * - WebKitGTK has no headless mode: `headless: true` fails with `InvalidInput`. Give it a display, such as Xvfb's.
  * - `MiniBrowser --automation` is always ephemeral: `userDataDir` fails with `Unsupported` before directory creation or
- *   launch, and `--profile-dir` in `args` fails with `InvalidInput`. Use `StorageState` to reuse cookies and storage,
- *   `temporaryDirectory` to choose where temporary directories live, or `layerAttach` with an externally started
- *   browser using `--profile-dir`.
+ *   launch, and `--profile-dir` in `args` fails with `InvalidInput`. Clicking and typing require a launched
+ *   MiniBrowser. Use `StorageState` to reuse cookies and storage between launches, and `temporaryDirectory` to
+ *   choose where temporary directories live. To inspect or navigate a persistent profile, use `layerAttach` with a
+ *   MiniBrowser started outside Strider with `--profile-dir`.
  * - Stock WebKit has no isolated worlds: `evaluate` fails with `Unsupported`, so use `evaluateInMainWorld`. The
  *   locator engine and init scripts run in the page's own world, where its scripts can see them.
  * - Every dialog is an `Unknown` one, with its message: stock WebKit doesn't say which kind it is.

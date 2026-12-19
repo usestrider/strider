@@ -64,6 +64,9 @@ import * as WebKitWire from "./webkitWire.ts"
 export const automationArguments = (executablePath: string): Option.Option<ReadonlyArray<string>> =>
   executablePath.split(/[\\/]/).at(-1) === "MiniBrowser" ? Option.some(["--automation"]) : Option.none()
 
+const profileMigrationHint =
+  "Clicking and typing require a launched MiniBrowser. Use StorageState to reuse cookies and storage between launches, or strider state save <file> and strider start --webkit <MiniBrowser> --state <file> in the CLI. To inspect or navigate a persistent profile, start MiniBrowser outside Strider with --profile-dir and attach to its inspector HTTP endpoint with WebKit.layerAttach or strider start --attach <endpoint>."
+
 /**
  * MiniBrowser's command line, which GLib parses. A `--` doesn't always end its switches: an option that needs a value
  * takes a `--` after it as that value, as in `--user-agent --`, so arguments after one are checked too. A launch
@@ -78,7 +81,7 @@ export const commandLine: Launch.CommandLine = {
     switches: ["--profile-dir"],
     sets: "the profile directory",
     instead:
-      "launched stock WebKit is always ephemeral and ignores --profile-dir in automation mode; use StorageState to reuse cookies and storage, or WebKit.layerAttach with an externally started browser using --profile-dir"
+      `launched stock WebKit is always ephemeral and ignores --profile-dir in automation mode. ${profileMigrationHint}`
   }]
 }
 
@@ -769,8 +772,7 @@ export const start: (
       new Reason.Unsupported({
         capability: "userDataDir",
         backend: "WebKit",
-        hint:
-          "Launched stock WebKit's MiniBrowser automation session is always ephemeral and cannot persist a profile; use StorageState to reuse cookies and storage, or WebKit.layerAttach with an externally started browser using --profile-dir"
+        hint: `Launched stock WebKit's MiniBrowser automation session is always ephemeral. ${profileMigrationHint}`
       }),
       "check the options"
     )

@@ -480,9 +480,10 @@ export interface LaunchOptions {
    * The launch manages the browser's profile, so an argument that names one fails with `InvalidInput` before the
    * browser starts: `--user-data-dir` on Chromium, `-profile` or `-P` on Firefox, and `--profile-dir` on WebKit. A
    * Chromium launch profile's `args` are checked the same way. On Chromium and Firefox, name a profile directory of
-   * your own with `userDataDir` instead; launched stock WebKit is always ephemeral and ignores `--profile-dir` in
-   * automation mode, so use `StorageState` to reuse cookies and storage, or `WebKit.layerAttach` with an externally
-   * started browser.
+   * your own with `userDataDir`. Launched stock WebKit is always ephemeral and ignores `--profile-dir` in
+   * automation mode. Clicking and typing require a launched MiniBrowser. Use `StorageState` to reuse cookies and
+   * storage between launches. To inspect or navigate a persistent profile, use `WebKit.layerAttach` with a
+   * MiniBrowser started outside Strider with `--profile-dir`.
    *
    * An argument spelled as one of those switches is refused even where the browser would read it as the value of
    * the option before it, as in `["--cookies-file", "--profile-dir"]`. Join such a value to its option with `=`
@@ -558,9 +559,10 @@ export interface LaunchOptions {
    * they run, so two browsers can't share one. Closing `Chromium.layer` or `Firefox.layer` closes the browser it
    * launched cleanly to preserve recent writes to this profile, stopping it if it does not exit within five seconds.
    * Unsupported on launched stock WebKit, where `MiniBrowser --automation` is always ephemeral: setting `userDataDir`
-   * fails with `Unsupported` before creating the directory or starting the browser. Use `StorageState` to reuse
-   * cookies and storage, `temporaryDirectory` to choose where temporary directories go, or `WebKit.layerAttach` with
-   * an externally started browser using `--profile-dir`.
+   * fails with `Unsupported` before creating the directory or starting the browser. Clicking and typing require a
+   * launched MiniBrowser. Use `StorageState` to reuse cookies and storage between launches, and
+   * `temporaryDirectory` to choose where temporary directories go. To inspect or navigate a persistent profile, use
+   * `WebKit.layerAttach` with a MiniBrowser started outside Strider with `--profile-dir`.
    *
    * **Gotchas**
    *
