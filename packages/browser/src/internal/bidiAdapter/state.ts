@@ -158,7 +158,11 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
    * a defect naming the switch when it found scripts on. `createPage` waits on it.
    */
   confirmation?: Deferred.Deferred<void> | undefined
-  /** Whether the last finished write of this tab's scripts switch, through Firefox's privileged channel, set it on. */
+  /**
+   * Whether this tab's scripts switch is last known to be on through Firefox's privileged channel: set by explicit
+   * writes (`applyScriptsSwitch`, `recoverScripts`) and recorded as `false` when observer confirmation
+   * (`confirmNewPage`) confirms the observer turned scripts off.
+   */
   scriptsWritten?: boolean | undefined
 }
 
