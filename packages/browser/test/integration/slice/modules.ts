@@ -57,6 +57,7 @@ import * as path from "node:path"
 import * as Handles from "../../../src/internal/handles.ts"
 import { site } from "../adapter/harness.ts"
 import {
+  attributesDedicatedWorkerRequests,
   emptyErrorMessageReads,
   emptyErrorNameReads,
   fullySupports,
@@ -2070,8 +2071,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
-      // Firefox BiDi reports dedicated-worker requests against the starting document rather than the worker realm
-      if (name !== "Firefox") {
+      if (attributesDedicatedWorkerRequests[name]) {
         it.effect(
           "attributes a dedicated worker's requests to its worker realm on page, context and routes",
           () =>

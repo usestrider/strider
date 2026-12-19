@@ -6316,8 +6316,8 @@ describe("CDP request attribution snapshots", () => {
   for (const order of ["pause first", "network first", "missing network event", "missing network id"] as const) {
     it.effect(`publishes the first dedicated-worker route snapshot with ${order}`, () =>
       Effect.gen(function*() {
-        const { state, target, page, facts } = yield* withPage()
-        target.page = page
+        const { state, target: initialTarget, page, facts } = yield* withPage()
+        const target: State.TargetEntry = { ...initialTarget, page }
         const worker: State.TargetEntry = {
           ...target,
           kind: "worker",
@@ -6340,8 +6340,9 @@ describe("CDP request attribution snapshots", () => {
           phases: ["request"]
         }, state.ids.registration())
         const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-        const request = { ...sent(`${origin}/data`), frameId: undefined, requestId: "38910.4" }
-        const network = () => handlers.apply("Network.requestWillBeSent", request, { state, target: worker, received: 0 })
+        const request = { ...sent(`${origin}/data`), loaderId: "", frameId: undefined, requestId: "38910.4" }
+        const network = () =>
+          handlers.apply("Network.requestWillBeSent", request, { state, target: worker, received: 0 })
         if (order === "network first") network()
         // Chromium pauses on the page with its frameId and reports the same Network id on the worker without a frameId.
         handlers.apply("Fetch.requestPaused", {
@@ -6360,7 +6361,17 @@ describe("CDP request attribution snapshots", () => {
           network()
           yield* state.buffer.flush
         }
-        if (order === "missing network event") yield* TestClock.adjust("50 millis")
+        if (order === "missing network event") {
+          // An independent worker fetch of the same URL does not identify the paused request.
+          handlers.apply("Network.requestWillBeSent", { ...request, requestId: "38910.5" }, {
+            state,
+            target: worker,
+            received: 0
+          })
+          yield* state.buffer.flush
+          assert.lengthOf(snapshots(), 0)
+          yield* TestClock.adjust("50 millis")
+        }
         const published = facts.find((fact) => fact._tag === "RequestSent")
         const matching = order === "pause first" || order === "network first"
         assert.lengthOf(snapshots(), 1)

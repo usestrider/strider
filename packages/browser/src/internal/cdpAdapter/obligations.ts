@@ -16,6 +16,7 @@ import * as NetworkResponse from "../../NetworkResponse.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as BrowserClock from "../browserClock.ts"
 import * as Declarations from "../declarations.ts"
 import * as HeaderFields from "../headerFields.ts"
 import * as Proxy from "../proxy.ts"
@@ -41,9 +42,13 @@ import {
   requestKey,
   requestOfPause,
   requestPausedAs,
+  requestScope,
   type State,
   type TargetEntry
 } from "./state.ts"
+
+// Chromium reports a worker's Network event independently of its page's Fetch pause. It may be absent altogether.
+const workerAttributionWaitMillis = 50
 
 const pausedRequest = (
   state: State,
@@ -210,9 +215,11 @@ const paused = (
   }
   const fromCatchAll = widened || hasCatchAll(state, target) ||
     (params.redirectedRequestId !== undefined && target.unroutedAuthPauses?.has(params.redirectedRequestId) === true)
-  const known = params.networkId === undefined ? undefined : requestOfPause(state, target, params.networkId)
-  if (!decided && known === undefined && params.networkId !== undefined && Urls.iconPath(params.request.url)) {
-    state.undecidedPauses.set(requestKey(target, params.networkId), {
+  const networkId = params.networkId
+  const known = networkId === undefined ? undefined : requestOfPause(state, target, networkId)
+  const key = networkId === undefined ? undefined : requestKey(target, networkId)
+  if (!decided && key !== undefined && known === undefined && Urls.iconPath(params.request.url)) {
+    state.undecidedPauses.set(key, {
       target,
       resume: () => paused(state, target, params, true, fromCatchAll)
     })
@@ -225,7 +232,6 @@ const paused = (
       target.proxyAuth.set(params.requestId, { networkId: params.networkId, attempted: false })
     }
   }
-  const key = params.networkId === undefined ? undefined : requestKey(target, params.networkId)
   let queue = key === undefined ? undefined : state.pendingAttribution.get(key)
   const queuedPredecessor = params.redirectedRequestId !== undefined &&
     queue?.some((entry) => entry.fetchId === params.redirectedRequestId) === true
@@ -246,6 +252,34 @@ const paused = (
   const phase = params.responseStatusCode !== undefined || params.responseErrorReason !== undefined
     ? "response"
     : "request"
+  // Authentication intercepts every request so the browser asks about its challenges; a request no intercept
+  // of this phase wants goes on at once.
+  const where = placementOf(state, target)
+  const intercepts = where === undefined ? undefined : state.registry.intercepts(where)
+  const wanted = intercepts === undefined ||
+    (phase === "request" ? intercepts.request : intercepts.response).some((pattern) =>
+      Declarations.glob(pattern).test(params.request.url)
+    )
+  // A page or frame's Fetch pause can name its own frame even for a worker's request. Only a matching Network
+  // event in the shared request scope can establish the worker. Bound the wait in case that event never comes.
+  if (
+    !decided && wanted && request === undefined && key !== undefined &&
+    (target.kind === "page" || target.kind === "iframe") &&
+    Array.from(state.targets.values()).some((candidate) =>
+      candidate.kind === "worker" && !candidate.ended && requestScope(candidate) === target
+    )
+  ) {
+    const waiting = { target, resume: () => paused(state, target, params, true, fromCatchAll) }
+    state.undecidedPauses.set(key, waiting)
+    state.buffer.later(
+      BrowserClock.sleep(workerAttributionWaitMillis).pipe(Effect.andThen(state.buffer.run(() => {
+        if (state.undecidedPauses.get(key) !== waiting) return
+        state.undecidedPauses.delete(key)
+        waiting.resume()
+      })))
+    )
+    return
+  }
   if (phase === "response") target.unroutedAuthPauses?.delete(params.requestId)
   else if (
     fromCatchAll &&
@@ -275,14 +309,6 @@ const paused = (
     attribution.fetchId = params.requestId
     attribution.pausedOn = target
   }
-  // Authentication intercepts every request so the browser asks about its challenges; a request no intercept
-  // of this phase wants goes on at once
-  const where = placementOf(state, target)
-  const intercepts = where === undefined ? undefined : state.registry.intercepts(where)
-  const wanted = intercepts === undefined ||
-    (phase === "request" ? intercepts.request : intercepts.response).some((pattern) =>
-      Declarations.glob(pattern).test(params.request.url)
-    )
   // A later hop of a chain whose headers a continue changed carries the change, applied to the headers the
   // browser gives this hop
   const carriedEntry = phase === "request" && params.networkId !== undefined

@@ -785,12 +785,10 @@ export interface State extends Kit.Ending {
    */
   readonly unreported: Map<string, Set<string>>
   /**
-   * Pauses that came before their request's `Network` event, for a URL the browser may be asking for on its own
-   * (`Urls.iconPath`), by the request key that event will have. A pause doesn't say whose request it is, so each waits
-   * for that event (`resumeUndecided`), and goes on as it says. When events on the session that would carry it are
-   * lost (`settleUndecided`), each pause waiting on that session, or held under the key of the target a dedicated
-   * worker was attached through, leaves the wait once and goes on as a pause whose request event is missing does: as
-   * the page's request, routed if an intercept matches or continued otherwise, since only the event's mark hides one.
+   * Pauses waiting for the matching `Network` event, keyed as that event will be. The event distinguishes the
+   * browser's own site icon request and identifies a dedicated worker's request paused on its page or frame.
+   * Worker attribution has a bounded wait. At expiry or on event loss (`settleUndecided`), a pause with no
+   * matching event goes on with the frame attribution from its Fetch session or frame id.
    */
   readonly undecidedPauses: Map<string, { readonly target: TargetEntry; readonly resume: () => void }>
   /** Requests a route failed, by their `Network` key: an abort a route made has nothing after it to end it. */
