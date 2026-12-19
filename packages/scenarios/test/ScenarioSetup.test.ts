@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process"
 import * as fs from "node:fs"
 import { stripTypeScriptTypes } from "node:module"
 import * as os from "node:os"
@@ -98,7 +99,31 @@ it("copies the scenario comparison driver into a benchmark checkout", () => {
     })
     expect(fs.readFileSync(path.join(root, "packages/scenarios/src/bin.ts"), "utf8"))
       .toBe(fs.readFileSync(path.resolve(directory, "../bin.ts"), "utf8"))
+    const expectedManifest = fs.readFileSync(path.resolve(directory, "../../recordings.json"), "utf8")
+    expect(fs.readFileSync(path.join(root, "packages/scenarios/recordings.json"), "utf8")).toBe(expectedManifest)
+    expect(fs.readFileSync(path.join(root, "evidence/driver/recordings.json"), "utf8")).toBe(expectedManifest)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+it("rejects --upload and --record when --only selects scenarios with no recording", () => {
+  for (const flag of ["--upload", "--record"]) {
+    const child = spawnSync(process.execPath, [
+      path.resolve(import.meta.dirname, "../src/bin.ts"),
+      flag,
+      "--only",
+      "login"
+    ], {
+      env: {
+        STRIDER_ENVIRONMENT: "nix-integration",
+        STRIDER_CHROMIUM: process.execPath,
+        STRIDER_FFMPEG: process.execPath
+      },
+      encoding: "utf8",
+      timeout: 15_000
+    })
+    expect(child.status).not.toBe(0)
+    expect(child.stderr).toContain("None of the selected scenarios use a recording: login")
   }
 })
