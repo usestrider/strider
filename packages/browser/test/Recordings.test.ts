@@ -261,7 +261,9 @@ describe("Trace.exportTrace", () => {
         "Refused to run javascript:'script payload'",
         "Refused to load data:, data payload",
         "Refused to load “data:;base64,c2NyaXB0” and run 'javascript:;void(0)'.",
-        "Refused to load “blob:https://example.test/trace-id” and blob:null/trace-id."
+        "Refused to load “data: text/plain , trace payload”.",
+        "Refused to load “blob:https://example.test/trace-id” and blob:null/trace-id.",
+        "Refused to load about:!trace-payload."
       ]
       const exceptions = [...prose, ...scripts].map((message) => ({ name: "Error", message }))
       const { local, strict } = yield* exportedPageErrors(exceptions)
@@ -274,7 +276,9 @@ describe("Trace.exportTrace", () => {
           "Refused to run REDACTED",
           "Refused to load data:REDACTED",
           "Refused to load “data:REDACTED” and run 'REDACTED'.",
-          "Refused to load “REDACTED” and REDACTED."
+          "Refused to load “data:REDACTED”.",
+          "Refused to load “REDACTED” and REDACTED.",
+          "Refused to load REDACTED."
         ].map((message) => ({ name: "Error", message }))
       )
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest("").pipe(Layer.provideMerge(NodeServices.layer)))))
