@@ -47,11 +47,15 @@ const isUrlPattern = (pattern: string): boolean =>
 export const normalize = (pattern: Url.Pattern | string): string =>
   pattern.includes("*") || isUrlPattern(pattern) ? pattern : URL.parse(pattern)?.href ?? pattern
 
-const brandOf = (value: unknown): string | undefined => {
+type BrandResult =
+  | { readonly _tag: "Ok"; readonly value: string }
+  | { readonly _tag: "Failed"; readonly error: unknown }
+
+const brandOf = (value: unknown): BrandResult => {
   try {
-    return Object.prototype.toString.call(value)
-  } catch {
-    return undefined
+    return { _tag: "Ok", value: Object.prototype.toString.call(value) }
+  } catch (error) {
+    return { _tag: "Failed", error }
   }
 }
 
@@ -69,26 +73,106 @@ const isOwnUrlPatternObject = (filter: unknown): filter is URLPattern => {
 
 /**
  * Whether a filter is a `RegExp`, told by its brand rather than `instanceof`, so one made in another realm, such as
- * a `vm` context, is one too. Guarded against revoked proxies.
+ * a `vm` context, is one too. Guarded against revoked proxies and throwing `Symbol.toStringTag` getters.
  */
-export const isRegExp = (filter: unknown): filter is RegExp => brandOf(filter) === "[object RegExp]"
+export const isRegExp = (filter: unknown): filter is RegExp => {
+  if (typeof filter !== "object" || filter === null) return false
+  const brand = brandOf(filter)
+  return brand._tag === "Ok" && brand.value === "[object RegExp]"
+}
 
 /**
- * Whether a filter is a `URLPattern` object: one tagged as one, as in another realm, or one this runtime's
- * `URLPattern` accepts as its own. Node before 24.22 doesn't tag its `URLPattern`, so a getter of its prototype is
- * called on the filter, which throws for anything else. Guarded against revoked proxies.
+ * Whether a filter is a `URLPattern` object: one this runtime's `URLPattern` accepts as its own, or one tagged as
+ * one, as in another realm. Node before 24.22 doesn't tag its `URLPattern`, so a getter of its prototype is called
+ * on the filter, which throws for anything else. Guarded against revoked proxies and throwing `Symbol.toStringTag`
+ * getters.
  */
-export const isUrlPatternObject = (filter: unknown): filter is URLPattern =>
-  brandOf(filter) === "[object URLPattern]" || isOwnUrlPatternObject(filter)
-
-type FilterKind = "String" | "RegExp" | "URLPattern" | "Other"
-
-const classify = (filter: unknown): FilterKind => {
-  if (typeof filter === "string") return "String"
+export const isUrlPatternObject = (filter: unknown): filter is URLPattern => {
+  if (typeof filter !== "object" || filter === null) return false
+  if (isOwnUrlPatternObject(filter)) return true
   const brand = brandOf(filter)
-  if (brand === "[object RegExp]") return "RegExp"
-  if (brand === "[object URLPattern]" || isOwnUrlPatternObject(filter)) return "URLPattern"
-  return "Other"
+  return brand._tag === "Ok" && brand.value === "[object URLPattern]"
+}
+
+type Classified =
+  | { readonly _tag: "String"; readonly value: string }
+  | { readonly _tag: "RegExp"; readonly value: RegExp }
+  | { readonly _tag: "URLPattern"; readonly value: URLPattern; readonly native: boolean }
+  | { readonly _tag: "Other"; readonly value: unknown; readonly brand: string | undefined }
+  | { readonly _tag: "Failed"; readonly error: unknown }
+
+const classify = (filter: unknown): Classified => {
+  if (typeof filter === "string") return { _tag: "String", value: filter }
+  if (typeof filter !== "object" || filter === null) return { _tag: "Other", value: filter, brand: undefined }
+  if (isOwnUrlPatternObject(filter)) return { _tag: "URLPattern", value: filter, native: true }
+  const brand = brandOf(filter)
+  if (brand._tag === "Failed") return { _tag: "Failed", error: brand.error }
+  if (brand.value === "[object RegExp]") return { _tag: "RegExp", value: filter as RegExp }
+  if (brand.value === "[object URLPattern]") return { _tag: "URLPattern", value: filter as URLPattern, native: false }
+  return { _tag: "Other", value: filter, brand: brand.value }
+}
+
+const nativeToStringSource = Function.prototype.toString.call(Object.prototype.toString)
+
+const isRootObjectToString = (value: object, fn: unknown): boolean => {
+  if (fn === Object.prototype.toString) return true
+  if (typeof fn !== "function") return false
+  try {
+    const seen = new Set<object>()
+    let current: object | null = value
+    let rootProto: object | null = null
+    while (current !== null) {
+      if (seen.has(current)) return false
+      seen.add(current)
+      const next = Object.getPrototypeOf(current)
+      if (next === null) {
+        rootProto = current === value ? null : current
+        break
+      }
+      current = next
+    }
+    if (rootProto === null) return false
+    if (Object.getOwnPropertyDescriptor(rootProto, "toString")?.value !== fn) return false
+    if (Function.prototype.toString.call(fn) !== nativeToStringSource) return false
+    return Reflect.apply(fn, null, []) === "[object Null]"
+  } catch {
+    return false
+  }
+}
+
+const isPrimitive = (value: unknown): boolean =>
+  value === null || (typeof value !== "object" && typeof value !== "function")
+
+const primitiveToString = (value: unknown): string => typeof value === "symbol" ? "[Unreadable]" : String(value)
+
+/**
+ * Formats a rejected non-string/non-pattern value without re-reading `Symbol.toStringTag` when `toString` is the
+ * root `Object.prototype.toString` (in this realm or another), mirroring `ToString(ToPrimitive(value, "string"))`.
+ */
+const formatOther = (value: unknown, brand: string | undefined): string => {
+  if (brand === undefined || typeof value !== "object" || value === null) return guardedString(value)
+  try {
+    const exotic = (value as Record<PropertyKey, unknown>)[Symbol.toPrimitive]
+    if (exotic !== undefined && exotic !== null) {
+      if (typeof exotic !== "function") return "[Unreadable]"
+      const result = Reflect.apply(exotic, value, ["string"])
+      return isPrimitive(result) ? primitiveToString(result) : "[Unreadable]"
+    }
+    const toString = (value as Record<PropertyKey, unknown>).toString
+    if (typeof toString === "function") {
+      if (isRootObjectToString(value, toString)) return brand
+      const result = Reflect.apply(toString, value, [])
+      if (isPrimitive(result)) return primitiveToString(result)
+    }
+    const valueOf = (value as Record<PropertyKey, unknown>).valueOf
+    if (typeof valueOf === "function") {
+      const result = Reflect.apply(valueOf, value, [])
+      if (isPrimitive(result)) return primitiveToString(result)
+    }
+    return "[Unreadable]"
+  } catch {
+    return "[Unreadable]"
+  }
 }
 
 const components = ["protocol", "username", "password", "hostname", "port", "pathname", "search", "hash"] as const
@@ -137,9 +221,22 @@ const compileCapturedRegExp = (captured: CapturedRegExp): (url: string) => boole
   return (url) => regex.test(url)
 }
 
-const snapshotUrlPattern = (filter: URLPattern): Redaction.RoutePattern => {
+const snapshotUrlPattern = (filter: URLPattern, native: boolean): Redaction.RoutePattern => {
   try {
     const entries: Array<readonly [Redaction.PatternComponent, string]> = []
+    if (native) {
+      const own = (globalThis as { URLPattern?: typeof URLPattern }).URLPattern
+      if (own === undefined) return unreadableSnapshot()
+      for (const name of components) {
+        const getter = Object.getOwnPropertyDescriptor(own.prototype, name)?.get
+        if (getter === undefined) continue
+        const raw: unknown = getter.call(filter)
+        if (raw === undefined) continue
+        const value = typeof raw === "string" ? raw : String(raw)
+        if (value !== "*") entries.push([name, value])
+      }
+      return Redaction.makeRoutePattern({ _tag: "URLPattern", entries })
+    }
     for (const name of components) {
       const raw: unknown = filter[name]
       if (raw === undefined) continue
@@ -152,20 +249,35 @@ const snapshotUrlPattern = (filter: URLPattern): Redaction.RoutePattern => {
   }
 }
 
+const compileUrlPattern = (pattern: URLPattern, native: boolean): (url: string) => boolean => {
+  if (native) {
+    const own = (globalThis as { URLPattern?: typeof URLPattern }).URLPattern
+    const test = own === undefined ? undefined : Object.getOwnPropertyDescriptor(own.prototype, "test")?.value
+    if (typeof test !== "function") throw invalidFilterError()
+    return (url) => Boolean(Reflect.apply(test, pattern, [url]))
+  }
+  const test: unknown = pattern.test
+  if (typeof test !== "function") throw invalidFilterError()
+  return (url) => Boolean(Reflect.apply(test, pattern, [url]))
+}
+
 /**
  * Captures a branded `Redaction.RoutePattern` snapshot of `filter`, guarded against revoked proxies and throwing
  * getters/`toString` so formatting and strict redaction preserve its original type without re-parsing display text.
  */
 export const snapshot = (filter: unknown): Redaction.RoutePattern => {
-  switch (classify(filter)) {
+  const classified = classify(filter)
+  switch (classified._tag) {
     case "String":
-      return Redaction.makeRoutePattern({ _tag: "String", value: filter as string })
+      return Redaction.makeRoutePattern({ _tag: "String", value: classified.value })
     case "RegExp":
-      return readRegExp(filter as RegExp).snapshot
+      return readRegExp(classified.value).snapshot
     case "URLPattern":
-      return snapshotUrlPattern(filter as URLPattern)
+      return snapshotUrlPattern(classified.value, classified.native)
     case "Other":
-      return Redaction.makeRoutePattern({ _tag: "Other", description: guardedString(filter) })
+      return Redaction.makeRoutePattern({ _tag: "Other", description: formatOther(classified.value, classified.brand) })
+    case "Failed":
+      return unreadableSnapshot()
   }
 }
 
@@ -224,33 +336,40 @@ export const compileString = (pattern: unknown): (url: string) => boolean => {
 export const prepare = (
   filter: Url.Filter
 ): { readonly snapshot: Redaction.RoutePattern; readonly compile: () => (url: string) => boolean } => {
-  switch (classify(filter)) {
-    case "String": {
-      const value = filter as string
+  const classified = classify(filter)
+  switch (classified._tag) {
+    case "String":
       return {
-        snapshot: Redaction.makeRoutePattern({ _tag: "String", value }),
-        compile: () => compileString(value)
+        snapshot: Redaction.makeRoutePattern({ _tag: "String", value: classified.value }),
+        compile: () => compileString(classified.value)
       }
-    }
     case "RegExp": {
-      const captured = readRegExp(filter as RegExp)
+      const captured = readRegExp(classified.value)
       return {
         snapshot: captured.snapshot,
         compile: () => compileCapturedRegExp(captured)
       }
     }
-    case "URLPattern": {
-      const pattern = filter as URLPattern
+    case "URLPattern":
       return {
-        snapshot: snapshotUrlPattern(pattern),
-        compile: () => (url) => pattern.test(url)
+        snapshot: snapshotUrlPattern(classified.value, classified.native),
+        compile: () => compileUrlPattern(classified.value, classified.native)
       }
-    }
     case "Other":
       return {
-        snapshot: Redaction.makeRoutePattern({ _tag: "Other", description: guardedString(filter) }),
+        snapshot: Redaction.makeRoutePattern({
+          _tag: "Other",
+          description: formatOther(classified.value, classified.brand)
+        }),
         compile: () => {
           throw invalidFilterError()
+        }
+      }
+    case "Failed":
+      return {
+        snapshot: unreadableSnapshot(),
+        compile: () => {
+          throw classified.error
         }
       }
   }
@@ -266,36 +385,50 @@ export const tryCompile = (
   | { readonly _tag: "Success"; readonly matches: (url: string) => boolean }
   | { readonly _tag: "Failure"; readonly snapshot: Redaction.RoutePattern; readonly error: unknown } =>
 {
-  switch (classify(filter)) {
-    case "String": {
-      const value = filter as string
+  const classified = classify(filter)
+  switch (classified._tag) {
+    case "String":
       try {
-        return { _tag: "Success", matches: compileString(value) }
+        return { _tag: "Success", matches: compileString(classified.value) }
       } catch (error) {
         return {
           _tag: "Failure",
-          snapshot: Redaction.makeRoutePattern({ _tag: "String", value }),
+          snapshot: Redaction.makeRoutePattern({ _tag: "String", value: classified.value }),
           error
         }
       }
-    }
     case "RegExp": {
-      const captured = readRegExp(filter as RegExp)
+      const captured = readRegExp(classified.value)
       try {
         return { _tag: "Success", matches: compileCapturedRegExp(captured) }
       } catch (error) {
         return { _tag: "Failure", snapshot: captured.snapshot, error }
       }
     }
-    case "URLPattern": {
-      const pattern = filter as URLPattern
-      return { _tag: "Success", matches: (url) => pattern.test(url) }
-    }
+    case "URLPattern":
+      try {
+        return { _tag: "Success", matches: compileUrlPattern(classified.value, classified.native) }
+      } catch (error) {
+        return {
+          _tag: "Failure",
+          snapshot: snapshotUrlPattern(classified.value, classified.native),
+          error
+        }
+      }
     case "Other":
       return {
         _tag: "Failure",
-        snapshot: Redaction.makeRoutePattern({ _tag: "Other", description: guardedString(filter) }),
+        snapshot: Redaction.makeRoutePattern({
+          _tag: "Other",
+          description: formatOther(classified.value, classified.brand)
+        }),
         error: invalidFilterError()
+      }
+    case "Failed":
+      return {
+        _tag: "Failure",
+        snapshot: unreadableSnapshot(),
+        error: classified.error
       }
   }
 }
@@ -305,16 +438,17 @@ export const tryCompile = (
  * is copied without its `g` and `y` flags, whose `lastIndex` would otherwise carry from one URL to the next.
  */
 export const compile = (pattern: Url.Filter): (url: string) => boolean => {
-  switch (classify(pattern)) {
+  const classified = classify(pattern)
+  switch (classified._tag) {
     case "String":
-      return compileString(pattern as string)
+      return compileString(classified.value)
     case "RegExp":
-      return compileCapturedRegExp(readRegExp(pattern as RegExp))
-    case "URLPattern": {
-      const urlPattern = pattern as URLPattern
-      return (url) => urlPattern.test(url)
-    }
+      return compileCapturedRegExp(readRegExp(classified.value))
+    case "URLPattern":
+      return compileUrlPattern(classified.value, classified.native)
     case "Other":
       throw invalidFilterError()
+    case "Failed":
+      throw classified.error
   }
 }
