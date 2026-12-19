@@ -55,19 +55,7 @@ const brandOf = (value: unknown): string | undefined => {
   }
 }
 
-/**
- * Whether a filter is a `RegExp`, told by its brand rather than `instanceof`, so one made in another realm, such as
- * a `vm` context, is one too. Guarded against revoked proxies.
- */
-export const isRegExp = (filter: unknown): filter is RegExp => brandOf(filter) === "[object RegExp]"
-
-/**
- * Whether a filter is a `URLPattern` object: one tagged as one, as in another realm, or one this runtime's
- * `URLPattern` accepts as its own. Node before 24.22 doesn't tag its `URLPattern`, so a getter of its prototype is
- * called on the filter, which throws for anything else. Guarded against revoked proxies.
- */
-export const isUrlPatternObject = (filter: unknown): filter is URLPattern => {
-  if (brandOf(filter) === "[object URLPattern]") return true
+const isOwnUrlPatternObject = (filter: unknown): filter is URLPattern => {
   const own = (globalThis as { URLPattern?: typeof URLPattern }).URLPattern
   const protocol = own === undefined ? undefined : Object.getOwnPropertyDescriptor(own.prototype, "protocol")?.get
   if (protocol === undefined || typeof filter !== "object" || filter === null) return false
@@ -79,34 +67,106 @@ export const isUrlPatternObject = (filter: unknown): filter is URLPattern => {
   }
 }
 
+/**
+ * Whether a filter is a `RegExp`, told by its brand rather than `instanceof`, so one made in another realm, such as
+ * a `vm` context, is one too. Guarded against revoked proxies.
+ */
+export const isRegExp = (filter: unknown): filter is RegExp => brandOf(filter) === "[object RegExp]"
+
+/**
+ * Whether a filter is a `URLPattern` object: one tagged as one, as in another realm, or one this runtime's
+ * `URLPattern` accepts as its own. Node before 24.22 doesn't tag its `URLPattern`, so a getter of its prototype is
+ * called on the filter, which throws for anything else. Guarded against revoked proxies.
+ */
+export const isUrlPatternObject = (filter: unknown): filter is URLPattern =>
+  brandOf(filter) === "[object URLPattern]" || isOwnUrlPatternObject(filter)
+
+type FilterKind = "String" | "RegExp" | "URLPattern" | "Other"
+
+const classify = (filter: unknown): FilterKind => {
+  if (typeof filter === "string") return "String"
+  const brand = brandOf(filter)
+  if (brand === "[object RegExp]") return "RegExp"
+  if (brand === "[object URLPattern]" || isOwnUrlPatternObject(filter)) return "URLPattern"
+  return "Other"
+}
+
 const components = ["protocol", "username", "password", "hostname", "port", "pathname", "search", "hash"] as const
+
+const unreadableSnapshot = (): Redaction.RoutePattern =>
+  Redaction.makeRoutePattern({ _tag: "Other", description: "[Unreadable]" })
+
+const invalidFilterError = () => new CompileError("Expected a string, a RegExp, or a URLPattern")
+
+type CapturedRegExp =
+  | {
+    readonly _tag: "Captured"
+    readonly source: string
+    readonly flags: string
+    readonly snapshot: Redaction.RoutePattern
+  }
+  | {
+    readonly _tag: "Failed"
+    readonly error: unknown
+    readonly snapshot: Redaction.RoutePattern
+  }
+
+const readRegExp = (filter: RegExp): CapturedRegExp => {
+  let source: unknown
+  let flags: unknown
+  try {
+    source = filter.source
+    flags = filter.flags
+  } catch (error) {
+    return { _tag: "Failed", error, snapshot: unreadableSnapshot() }
+  }
+  if (typeof source !== "string" || typeof flags !== "string") {
+    return { _tag: "Failed", error: invalidFilterError(), snapshot: unreadableSnapshot() }
+  }
+  return {
+    _tag: "Captured",
+    source,
+    flags,
+    snapshot: Redaction.makeRoutePattern({ _tag: "RegExp", source, flags })
+  }
+}
+
+const compileCapturedRegExp = (captured: CapturedRegExp): (url: string) => boolean => {
+  if (captured._tag === "Failed") throw captured.error
+  const regex = new RegExp(captured.source, captured.flags.replace(/[gy]/g, ""))
+  return (url) => regex.test(url)
+}
+
+const snapshotUrlPattern = (filter: URLPattern): Redaction.RoutePattern => {
+  try {
+    const entries: Array<readonly [Redaction.PatternComponent, string]> = []
+    for (const name of components) {
+      const raw: unknown = filter[name]
+      if (raw === undefined) continue
+      const value = typeof raw === "string" ? raw : String(raw)
+      if (value !== "*") entries.push([name, value])
+    }
+    return Redaction.makeRoutePattern({ _tag: "URLPattern", entries })
+  } catch {
+    return unreadableSnapshot()
+  }
+}
 
 /**
  * Captures a branded `Redaction.RoutePattern` snapshot of `filter`, guarded against revoked proxies and throwing
  * getters/`toString` so formatting and strict redaction preserve its original type without re-parsing display text.
  */
 export const snapshot = (filter: unknown): Redaction.RoutePattern => {
-  if (typeof filter === "string") return Redaction.makeRoutePattern({ _tag: "String", value: filter })
-  if (isRegExp(filter)) {
-    try {
-      return Redaction.makeRoutePattern({ _tag: "RegExp", source: filter.source, flags: filter.flags })
-    } catch {
-      return Redaction.makeRoutePattern({ _tag: "Other", description: "[Unreadable]" })
-    }
+  switch (classify(filter)) {
+    case "String":
+      return Redaction.makeRoutePattern({ _tag: "String", value: filter as string })
+    case "RegExp":
+      return readRegExp(filter as RegExp).snapshot
+    case "URLPattern":
+      return snapshotUrlPattern(filter as URLPattern)
+    case "Other":
+      return Redaction.makeRoutePattern({ _tag: "Other", description: guardedString(filter) })
   }
-  if (isUrlPatternObject(filter)) {
-    try {
-      const entries: Array<readonly [Redaction.PatternComponent, string]> = []
-      for (const name of components) {
-        const value = filter[name]
-        if (value !== "*") entries.push([name, value])
-      }
-      return Redaction.makeRoutePattern({ _tag: "URLPattern", entries })
-    } catch {
-      return Redaction.makeRoutePattern({ _tag: "Other", description: "[Unreadable]" })
-    }
-  }
-  return Redaction.makeRoutePattern({ _tag: "Other", description: guardedString(filter) })
 }
 
 /**
@@ -158,15 +218,103 @@ export const compileString = (pattern: unknown): (url: string) => boolean => {
 }
 
 /**
+ * Captures a filter's `RoutePattern` snapshot and prepares its compiler in one pass so `RegExp` getters (`source`,
+ * `flags`) and `Symbol.toStringTag` are read once and the snapshot matches what `compile` builds.
+ */
+export const prepare = (
+  filter: Url.Filter
+): { readonly snapshot: Redaction.RoutePattern; readonly compile: () => (url: string) => boolean } => {
+  switch (classify(filter)) {
+    case "String": {
+      const value = filter as string
+      return {
+        snapshot: Redaction.makeRoutePattern({ _tag: "String", value }),
+        compile: () => compileString(value)
+      }
+    }
+    case "RegExp": {
+      const captured = readRegExp(filter as RegExp)
+      return {
+        snapshot: captured.snapshot,
+        compile: () => compileCapturedRegExp(captured)
+      }
+    }
+    case "URLPattern": {
+      const pattern = filter as URLPattern
+      return {
+        snapshot: snapshotUrlPattern(pattern),
+        compile: () => (url) => pattern.test(url)
+      }
+    }
+    case "Other":
+      return {
+        snapshot: Redaction.makeRoutePattern({ _tag: "Other", description: guardedString(filter) }),
+        compile: () => {
+          throw invalidFilterError()
+        }
+      }
+  }
+}
+
+/**
+ * Compiles a filter in one pass, returning either the compiled matcher or both the failure and a `RoutePattern`
+ * snapshot captured from the same read (without reading `URLPattern` component getters on the success path).
+ */
+export const tryCompile = (
+  filter: Url.Filter
+):
+  | { readonly _tag: "Success"; readonly matches: (url: string) => boolean }
+  | { readonly _tag: "Failure"; readonly snapshot: Redaction.RoutePattern; readonly error: unknown } =>
+{
+  switch (classify(filter)) {
+    case "String": {
+      const value = filter as string
+      try {
+        return { _tag: "Success", matches: compileString(value) }
+      } catch (error) {
+        return {
+          _tag: "Failure",
+          snapshot: Redaction.makeRoutePattern({ _tag: "String", value }),
+          error
+        }
+      }
+    }
+    case "RegExp": {
+      const captured = readRegExp(filter as RegExp)
+      try {
+        return { _tag: "Success", matches: compileCapturedRegExp(captured) }
+      } catch (error) {
+        return { _tag: "Failure", snapshot: captured.snapshot, error }
+      }
+    }
+    case "URLPattern": {
+      const pattern = filter as URLPattern
+      return { _tag: "Success", matches: (url) => pattern.test(url) }
+    }
+    case "Other":
+      return {
+        _tag: "Failure",
+        snapshot: Redaction.makeRoutePattern({ _tag: "Other", description: guardedString(filter) }),
+        error: invalidFilterError()
+      }
+  }
+}
+
+/**
  * A predicate over URLs for a filter; an invalid one throws, which the caller reports as `InvalidInput`. A `RegExp`
  * is copied without its `g` and `y` flags, whose `lastIndex` would otherwise carry from one URL to the next.
  */
 export const compile = (pattern: Url.Filter): (url: string) => boolean => {
-  if (isRegExp(pattern)) {
-    const regex = new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ""))
-    return (url) => regex.test(url)
+  switch (classify(pattern)) {
+    case "String":
+      return compileString(pattern as string)
+    case "RegExp":
+      return compileCapturedRegExp(readRegExp(pattern as RegExp))
+    case "URLPattern": {
+      const urlPattern = pattern as URLPattern
+      return (url) => urlPattern.test(url)
+    }
+    case "Other":
+      throw invalidFilterError()
   }
-  if (isUrlPatternObject(pattern)) return (url) => pattern.test(url)
-  if (typeof pattern !== "string") throw new CompileError("Expected a string, a RegExp, or a URLPattern")
-  return compileString(pattern)
 }

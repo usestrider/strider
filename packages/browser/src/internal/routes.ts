@@ -390,7 +390,8 @@ export const register = <E, R, P extends Route.Phase>(
   phase: P,
   times: number | undefined
 ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R> => {
-  const snapshot = UrlPattern.snapshot(given)
+  const prepared = UrlPattern.prepare(given)
+  const snapshot = prepared.snapshot
   return Effect.gen(function*() {
     const { id } = yield* Operation.record
     const preset = yield* Diagnostics.CurrentPreset
@@ -414,7 +415,7 @@ export const register = <E, R, P extends Route.Phase>(
     const filterSnapshot = typeof given === "string" ? UrlPattern.snapshot(filter) : snapshot
     const pattern = Redaction.routePattern(filterSnapshot, "local")
     const matches = yield* Effect.try({
-      try: () => UrlPattern.compile(filter),
+      try: () => typeof given === "string" ? UrlPattern.compileString(filter) : prepared.compile(),
       catch: (error) => {
         const invalid = (p: Diagnostics.Preset) =>
           new Reason.InvalidInput({

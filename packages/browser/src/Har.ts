@@ -363,21 +363,20 @@ export const record = (
     const rawUrl = options.url
     if (rawUrl !== undefined) {
       const resolved = typeof rawUrl === "string" ? BaseUrl.pattern(rawUrl, BaseUrl.of(found.behind.entry)) : rawUrl
-      try {
-        matches = UrlPattern.compile(resolved)
-      } catch (error) {
+      const compiled = UrlPattern.tryCompile(resolved)
+      if (compiled._tag === "Failure") {
         const preset = yield* Diagnostics.CurrentPreset
-        const snapshot = UrlPattern.snapshot(resolved)
         const make = (p: Diagnostics.Preset) =>
           fail(
             new Reason.InvalidInput({
               input: "url",
               expected: "a URL pattern, a RegExp, or a URLPattern",
-              hint: UrlPattern.compileHint(snapshot, error, p)
+              hint: UrlPattern.compileHint(compiled.snapshot, compiled.error, p)
             })
           )
         return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset))
       }
+      matches = compiled.matches
     }
     if (options.resourcesDir !== undefined && options.content !== "attach") {
       return yield* Effect.fail(fail(
