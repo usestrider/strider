@@ -3138,8 +3138,8 @@ const LocatorErrorTypeId = "~@usestrider/browser/Locator/LocatorError"
  * **Details**
  *
  * `operation` names what was attempted, such as `Locator.click`, and `locator` describes the query, or its
- * `describe` label. Ambiguity, a bad selector, and a stale ref fail at once; only waiting for checks to pass
- * uses the deadline.
+ * `describe` label. URLs in the description and selector hints follow the active diagnostics preset.
+ * Ambiguity, a bad selector, and a stale ref fail at once. Waiting for checks to pass uses the deadline.
  *
  * **Example** (Recovering from an ambiguous locator)
  *

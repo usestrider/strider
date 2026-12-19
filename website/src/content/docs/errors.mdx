@@ -227,6 +227,11 @@ encoded reason fields show the same URL. Under `strict`, a withheld navigation U
 is `REDACTED`. CSP keywords such as `inline` stay visible. A trace uses the preset active at export for the recorded
 error message.
 
+Locator descriptions in errors, span attributes, and trace step parameters also follow the preset. Under
+`strict`, network URLs keep their origin and path with redacted query values, `data:` becomes `data:REDACTED`,
+and `javascript:` becomes `REDACTED`. Under `local`, the description includes the whole URL. A trace applies
+the export preset to both the locator parameters and the recorded error message.
+
 To see URLs and patterns whole while debugging on your own machine, apply `Diagnostics.withPreset("local")` where a
 debug run starts:
 

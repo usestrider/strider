@@ -260,7 +260,9 @@ describe("diagnostics for navigation and tag failures", () => {
       assert.strictEqual(localError.locator, description(selector))
       assert.include(localError.reason.message, JSON.stringify(selector))
       assert.include(localError.reason.message, `Invalid selector: ${selector}`)
-      const target = page.locator(`[src='${dataUrl}']`)
+      const targetLabel =
+        `Drop target https://example.test/drop?token=example-token'continued ${dataUrl} "quoted payload"`
+      const target = page.locator("#drop").describe(targetLabel)
       yield* locator.dragTo(target).pipe(Diagnostics.withPreset("local"), Effect.flip)
 
       for (const preset of ["strict", "local"] as const) {
@@ -270,16 +272,25 @@ describe("diagnostics for navigation and tag failures", () => {
         const read = events.find((event) => event.type === "before" && event.title === "Locator.readText")
         const drag = events.find((event) => event.type === "before" && event.title === "Locator.dragTo")
         const expected = preset === "strict" ? strictSelector : selector
-        const targetUrl = preset === "strict" ? "data:REDACTED" : dataUrl
         expect.soft(read?.params["browser.locator"], preset).toBe(description(expected))
         expect.soft(drag?.params["browser.locator"], preset).toBe(description(expected))
-        expect.soft(drag?.params["browser.locator.target"], preset).toBe(description(`[src='${targetUrl}']`))
+        expect.soft(drag?.params["browser.locator.target"], preset).toBe(
+          preset === "strict" ? "Drop target https://example.test/drop?token=REDACTED data:REDACTED" : targetLabel
+        )
         const after = events.find((event) => event.type === "after" && event.callId === read?.callId)
         expect.soft(after?.error?.message, preset).toBe(preset === "strict" ? strictError.message : localError.message)
         if (preset === "strict") {
           const output = JSON.stringify(events)
           for (
-            const secret of ["example-password", "example-token", "example-fragment", "private data", "private script"]
+            const secret of [
+              "example-password",
+              "example-token",
+              "example-fragment",
+              "continued",
+              "private data",
+              "private script",
+              "quoted payload"
+            ]
           ) {
             expect.soft(output).not.toContain(secret)
           }
