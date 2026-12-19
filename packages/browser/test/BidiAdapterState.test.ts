@@ -14574,7 +14574,7 @@ describe("BiDi sandbox realms across cross-process and aborted navigations", () 
         result: "value",
         userActivation: false
       })
-      assert.strictEqual(first._tag, "Value")
+      assert(first._tag === "Value")
       assert.strictEqual(first.value.type, "node")
       assert.deepStrictEqual(first.value.node, { document: document.id, binding: "shared-node-1" })
 
@@ -14585,7 +14585,7 @@ describe("BiDi sandbox realms across cross-process and aborted navigations", () 
         result: "value",
         userActivation: false
       })
-      assert.strictEqual(second._tag, "Value")
+      assert(second._tag === "Value")
       assert.strictEqual(second.value.type, "array")
       assert.strictEqual(second.value.value?.length, 3)
       assert.deepStrictEqual(second.value.value?.[0]?.node, { document: document.id, binding: "shared-node-2" })
