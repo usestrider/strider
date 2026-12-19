@@ -411,15 +411,20 @@ const makeDeniedContext = (
       setTime: () => notInstalled("PageClock.setTime"),
       resume: Effect.suspend(() => notInstalled("PageClock.resume"))
     },
-    route: (pattern: Url.Filter) =>
-      Effect.flatMap(Diagnostics.CurrentPreset, (preset) =>
-        Effect.fail(
-          new Route.RouteError({
-            pattern: Url.Pattern.make(Redaction.routePattern(UrlPattern.describe(pattern), preset)),
-            reason: notPermitted("UserContext.route"),
-            diagnostics: Operation.diagnostics(id())
-          })
-        )),
+    route: (pattern: Url.Filter) => {
+      const snapshot = UrlPattern.snapshot(pattern)
+      const reason = notPermitted("UserContext.route")
+      return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
+        const routeError = new Route.RouteError({
+          pattern: Url.Pattern.make(Redaction.routePattern(snapshot, preset)),
+          reason,
+          diagnostics: Operation.diagnostics(id())
+        })
+        return Effect.fail(
+          Redaction.withErrorMessage(routeError, (p) => `${Redaction.routePattern(snapshot, p)}: ${reason.message}`)
+        )
+      })
+    },
     routeWebSocket: () =>
       Effect.fail(
         new WebSocketRoute.WebSocketRouteError({
@@ -671,15 +676,19 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
         : undefined
       if (options?.baseURL !== undefined && baseURL === undefined) {
         const preset = yield* Diagnostics.CurrentPreset
-        return yield* Effect.fail(contextError(
-          operation,
+        const invalid = (p: Diagnostics.Preset) =>
           new Reason.InvalidInput({
             input: "baseURL",
             expected: "an absolute URL, such as \"http://localhost:3000/\"",
-            hint: `${Redaction.describeUrl(options.baseURL, preset)} doesn't parse as an absolute URL`
-          }),
-          id
-        ))
+            hint: `${Redaction.describeUrl(options.baseURL, p)} doesn't parse as an absolute URL`
+          })
+        const reason = Redaction.withErrorMessage(invalid(preset), (p) => invalid(p).message)
+        return yield* Effect.fail(
+          Redaction.withErrorMessage(
+            contextError(operation, reason, id),
+            (p) => `${operation}: ${invalid(p).message}`
+          )
+        )
       }
       const credentials = options?.httpCredentials
       if (
@@ -1144,15 +1153,22 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
     newContext,
     newPage: Operation.fn("Browser.newPage")(function*(options?: UserContext.Options) {
       const context = yield* newContext(options).pipe(
-        Effect.mapError((error) =>
-          Deadline.isTimeout(error) ? error : new Page.PageError({
+        Effect.mapError((error) => {
+          if (Deadline.isTimeout(error)) return error
+          const pageError = new Page.PageError({
             operation: "Browser.newPage",
             reason: error.reason._tag === "Incompatible" || error.reason._tag === "PartiallyApplied"
               ? new Page.InitializationFailed({ step: "create the context", hint: error.reason.message })
               : error.reason,
             diagnostics: error.diagnostics
           })
-        )
+          return Redaction.hasErrorMessage(error.reason)
+            ? Redaction.withErrorMessage(
+              pageError,
+              (p) => `Browser.newPage: ${Redaction.errorMessage(error.reason, error.reason.message, p)}`
+            )
+            : pageError
+        })
       )
       return yield* context.newPage
     }),

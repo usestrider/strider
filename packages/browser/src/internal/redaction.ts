@@ -63,101 +63,130 @@ export const describeUrl = (
   return value === undefined ? fallback : JSON.stringify(value)
 }
 
-const patternComponents = [
-  "protocol",
-  "username",
-  "password",
-  "hostname",
-  "port",
-  "pathname",
-  "search",
-  "hash"
-] as const
-type PatternComponent = (typeof patternComponents)[number]
-
-/** Strictly parses `UrlPattern.describe`'s `URLPattern { key: "json", ... }` format, or `undefined` if malformed. */
-const parseUrlPatternDescription = (described: string): Map<PatternComponent, string> | undefined => {
-  if (described === "URLPattern {}") return new Map()
-  if (!described.startsWith("URLPattern { ") || !described.endsWith(" }")) return undefined
-  const body = described.slice("URLPattern { ".length, -2)
-  if (body.length === 0) return undefined
-  const entries = new Map<PatternComponent, string>()
-  let i = 0
-  while (i < body.length) {
-    const keyMatch = /^(protocol|username|password|hostname|port|pathname|search|hash): /.exec(body.slice(i))
-    if (keyMatch === null) return undefined
-    const key = keyMatch[1] as PatternComponent
-    if (entries.has(key)) return undefined
-    i += keyMatch[0].length
-    if (body[i] !== "\"") return undefined
-    const start = i
-    i++
-    let closed = false
-    while (i < body.length) {
-      const ch = body[i]
-      if (ch === "\\") {
-        i += 2
-        continue
-      }
-      if (ch === "\"") {
-        i++
-        closed = true
-        break
-      }
-      i++
-    }
-    if (!closed) return undefined
-    let value: unknown
-    try {
-      value = JSON.parse(body.slice(start, i))
-    } catch {
-      return undefined
-    }
-    if (typeof value !== "string") return undefined
-    entries.set(key, value)
-    if (i < body.length) {
-      if (!body.startsWith(", ", i)) return undefined
-      i += 2
-      if (i >= body.length) return undefined
-    }
-  }
-  return entries
-}
+/** Components of a `URLPattern` object kept in a `RoutePattern` snapshot. */
+export type PatternComponent =
+  | "protocol"
+  | "username"
+  | "password"
+  | "hostname"
+  | "port"
+  | "pathname"
+  | "search"
+  | "hash"
 
 /**
- * A described route pattern (`UrlPattern.describe`) as the preset shows it in `RouteError.pattern`, spans, and
- * exported traces. Under `"strict"`, `URLPattern { ... }` descriptions drop `username`, `password`, and `hash`,
- * redact `search`, collapse `protocol: "data"` payloads, and withhold `javascript` and unsafe `about` patterns;
- * other strings keep only `strictUrlValue` or collapse to `"REDACTED"`.
+ * Structured snapshot of a route filter captured at registration time so display formatting and strict redaction
+ * preserve the distinction between raw strings, `RegExp`s, `URLPattern` objects, and other runtime values.
  */
-export const routePattern = (described: string, preset: Diagnostics.Preset): string => {
-  if (preset === "local") return described
-  if (described.startsWith("URLPattern {")) {
-    const entries = parseUrlPatternDescription(described)
-    if (entries === undefined) return "REDACTED"
-    const protocol = entries.get("protocol")?.toLowerCase()
-    if (protocol === "data") return `URLPattern { protocol: "data", pathname: "REDACTED" }`
-    if (protocol === "javascript") return "REDACTED"
-    if (protocol === "about") {
-      const host = entries.get("hostname")
-      const port = entries.get("port")
-      const pathname = entries.get("pathname")
-      if (
-        (host !== undefined && host !== "") ||
-        (port !== undefined && port !== "") ||
-        (pathname !== "blank" && pathname !== "srcdoc")
-      ) {
-        return "REDACTED"
-      }
+export type RoutePattern =
+  | { readonly _tag: "String"; readonly value: string }
+  | { readonly _tag: "RegExp"; readonly source: string; readonly flags: string }
+  | { readonly _tag: "URLPattern"; readonly entries: ReadonlyArray<readonly [PatternComponent, string]> }
+  | { readonly _tag: "Other"; readonly description: string }
+
+const isRoutePattern = (value: unknown): value is RoutePattern =>
+  typeof value === "object" &&
+  value !== null &&
+  "_tag" in value &&
+  (value._tag === "String" || value._tag === "RegExp" || value._tag === "URLPattern" || value._tag === "Other")
+
+const hierarchicalSchemes = new Set(["http", "https", "ws", "wss", "ftp", "file"])
+
+const formatUrlPatternEntries = (entries: ReadonlyArray<readonly [PatternComponent, string]>): string =>
+  entries.length === 0
+    ? "URLPattern {}"
+    : `URLPattern { ${entries.map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join(", ")} }`
+
+/**
+ * A structured `RoutePattern` snapshot as the preset shows it in `RouteError.pattern`, spans, and exported traces.
+ * Under `"strict"`:
+ * - `"String"` keeps only `strictUrlValue(value)` or collapses to `"REDACTED"` (never parsed as a `URLPattern`).
+ * - `"RegExp"` and `"Other"` collapse to `"REDACTED"`.
+ * - `"URLPattern"` applies an explicit scheme allowlist: empty components (or only `username`/`password`/`hash`)
+ *   render as `"URLPattern {}"`; `protocol: "data"` collapses to `URLPattern { protocol: "data", pathname: "REDACTED" }`;
+ *   `protocol: "about"` is kept only for non-host/non-port `blank`/`srcdoc` (redacting `search`); explicit
+ *   hierarchical schemes (`http`, `https`, `ws`, `wss`, `ftp`, `file`) keep safe components with `search` redacted;
+ *   any other `URLPattern` (including unrestricted `"*"`, wildcards such as `"data*"`/`"javascript*"`, `"blob"`, or
+ *   `"user"`) collapses to `"REDACTED"`.
+ */
+export const routePattern = (pattern: RoutePattern, preset: Diagnostics.Preset): string => {
+  if (preset === "local") {
+    switch (pattern._tag) {
+      case "String":
+        return pattern.value
+      case "RegExp":
+        return `/${pattern.source}/${pattern.flags}`
+      case "URLPattern":
+        return formatUrlPatternEntries(pattern.entries)
+      case "Other":
+        return pattern.description
     }
-    const kept: Array<string> = []
-    for (const [key, value] of entries) {
-      if (key === "username" || key === "password" || key === "hash") continue
-      kept.push(`${key}: ${JSON.stringify(key === "search" ? "REDACTED" : value)}`)
-    }
-    return kept.length === 0 ? "URLPattern {}" : `URLPattern { ${kept.join(", ")} }`
   }
-  return strictUrlValue(described) ?? "REDACTED"
+  switch (pattern._tag) {
+    case "String":
+      return strictUrlValue(pattern.value) ?? "REDACTED"
+    case "RegExp":
+    case "Other":
+      return "REDACTED"
+    case "URLPattern": {
+      const visible = pattern.entries.filter(([key]) => key !== "username" && key !== "password" && key !== "hash")
+      if (visible.length === 0) return "URLPattern {}"
+      const byKey = new Map(visible)
+      const protocol = byKey.get("protocol")?.toLowerCase()
+      if (protocol === "data") return `URLPattern { protocol: "data", pathname: "REDACTED" }`
+      if (protocol === "about") {
+        const host = byKey.get("hostname")
+        const port = byKey.get("port")
+        const pathname = byKey.get("pathname")
+        if (
+          (host !== undefined && host !== "") ||
+          (port !== undefined && port !== "") ||
+          (pathname !== "blank" && pathname !== "srcdoc")
+        ) {
+          return "REDACTED"
+        }
+        return formatUrlPatternEntries(
+          visible.map(([key, value]) => [key, key === "search" ? "REDACTED" : value] as const)
+        )
+      }
+      if (protocol !== undefined && hierarchicalSchemes.has(protocol)) {
+        return formatUrlPatternEntries(
+          visible.map(([key, value]) => [key, key === "search" ? "REDACTED" : value] as const)
+        )
+      }
+      return "REDACTED"
+    }
+  }
+}
+
+const errorFormatters = new WeakMap<object, (preset: Diagnostics.Preset) => string>()
+
+/**
+ * Attaches a preset-dependent message formatter to an error or reason object so trace exports can format recorded
+ * step errors under the export preset.
+ */
+export const withErrorMessage = <E extends object>(
+  error: E,
+  format: (preset: Diagnostics.Preset) => string
+): E => {
+  errorFormatters.set(error, format)
+  return error
+}
+
+/** Whether an error or reason object carries a preset-dependent message formatter. */
+export const hasErrorMessage = (error: unknown): boolean =>
+  typeof error === "object" && error !== null && errorFormatters.has(error)
+
+/**
+ * Formats a recorded error's message under `preset`: using its attached preset formatter when present, or falling
+ * back to `text(fallback, preset)`.
+ */
+export const errorMessage = (error: unknown, fallback: string, preset: Diagnostics.Preset): string => {
+  if (typeof error === "object" && error !== null) {
+    const format = errorFormatters.get(error)
+    if (format !== undefined) return format(preset)
+  }
+  return text(fallback, preset)
 }
 
 /**
@@ -172,14 +201,17 @@ export const endpoint = (endpoint: string, preset: Diagnostics.Preset): string =
 
 /** An operation's attribute as the preset shows it: one that holds a URL, an endpoint, or a route pattern by its rule, any other as is. */
 export const attribute = (name: string, value: unknown, preset: Diagnostics.Preset): unknown => {
+  if (name === "browser.route.pattern") {
+    if (isRoutePattern(value)) return routePattern(value, preset)
+    if (typeof value === "string") return routePattern({ _tag: "String", value }, preset)
+    return value
+  }
   if (typeof value !== "string") return value
   switch (name) {
     case "url.full":
       return url(value, preset)
     case "browser.endpoint":
       return endpoint(value, preset)
-    case "browser.route.pattern":
-      return routePattern(value, preset)
     default:
       return value
   }

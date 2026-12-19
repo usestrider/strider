@@ -30,6 +30,7 @@ import * as Operation from "./internal/operation.ts"
 import * as Paths from "./internal/paths.ts"
 import * as ReasonCause from "./internal/reasonCause.ts"
 import * as Recordings from "./internal/recordings.ts"
+import * as Redaction from "./internal/redaction.ts"
 import * as Spans from "./internal/spans.ts"
 import * as UrlPattern from "./internal/urlPattern.ts"
 import * as Watchable from "./internal/watchable.ts"
@@ -366,13 +367,15 @@ export const record = (
         matches = UrlPattern.compile(resolved)
       } catch (error) {
         const preset = yield* Diagnostics.CurrentPreset
-        return yield* Effect.fail(fail(
-          new Reason.InvalidInput({
-            input: "url",
-            expected: "a URL pattern, a RegExp, or a URLPattern",
-            hint: UrlPattern.compileHint(resolved, error, preset)
-          })
-        ))
+        const make = (p: Diagnostics.Preset) =>
+          fail(
+            new Reason.InvalidInput({
+              input: "url",
+              expected: "a URL pattern, a RegExp, or a URLPattern",
+              hint: UrlPattern.compileHint(resolved, error, p)
+            })
+          )
+        return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message))
       }
     }
     if (options.resourcesDir !== undefined && options.content !== "attach") {

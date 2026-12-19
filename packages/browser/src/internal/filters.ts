@@ -13,6 +13,7 @@ import * as Reason from "../Reason.ts"
 import * as Subscription from "../Subscription.ts"
 import * as BaseUrl from "./baseUrl.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import type * as Runtime from "./runtime.ts"
 import * as UrlPattern from "./urlPattern.ts"
 
@@ -47,12 +48,12 @@ export const url = (
     : Effect.gen(function*() {
       const resolved = typeof pattern === "string" ? BaseUrl.pattern(pattern, base) : pattern
       try {
-        return Option.some(UrlPattern.compile(resolved))
+        return Option.some(UrlPattern.compileString(resolved))
       } catch (error) {
         const preset = yield* Diagnostics.CurrentPreset
-        return yield* Effect.fail(
-          invalid(operation, input, "a URL, a glob, or a URLPattern", UrlPattern.compileHint(resolved, error, preset))
-        )
+        const make = (p: Diagnostics.Preset) =>
+          invalid(operation, input, "a URL, a glob, or a URLPattern", UrlPattern.compileHint(resolved, error, p))
+        return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message))
       }
     })
 

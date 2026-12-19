@@ -47,20 +47,27 @@ const isUrlPattern = (pattern: string): boolean =>
 export const normalize = (pattern: Url.Pattern | string): string =>
   pattern.includes("*") || isUrlPattern(pattern) ? pattern : URL.parse(pattern)?.href ?? pattern
 
+const brandOf = (value: unknown): string | undefined => {
+  try {
+    return Object.prototype.toString.call(value)
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Whether a filter is a `RegExp`, told by its brand rather than `instanceof`, so one made in another realm, such as
- * a `vm` context, is one too.
+ * a `vm` context, is one too. Guarded against revoked proxies.
  */
-export const isRegExp = (filter: unknown): filter is RegExp =>
-  Object.prototype.toString.call(filter) === "[object RegExp]"
+export const isRegExp = (filter: unknown): filter is RegExp => brandOf(filter) === "[object RegExp]"
 
 /**
  * Whether a filter is a `URLPattern` object: one tagged as one, as in another realm, or one this runtime's
  * `URLPattern` accepts as its own. Node before 24.22 doesn't tag its `URLPattern`, so a getter of its prototype is
- * called on the filter, which throws for anything else.
+ * called on the filter, which throws for anything else. Guarded against revoked proxies.
  */
 export const isUrlPatternObject = (filter: unknown): filter is URLPattern => {
-  if (Object.prototype.toString.call(filter) === "[object URLPattern]") return true
+  if (brandOf(filter) === "[object URLPattern]") return true
   const own = (globalThis as { URLPattern?: typeof URLPattern }).URLPattern
   const protocol = own === undefined ? undefined : Object.getOwnPropertyDescriptor(own.prototype, "protocol")?.get
   if (protocol === undefined || typeof filter !== "object" || filter === null) return false
@@ -75,25 +82,44 @@ export const isUrlPatternObject = (filter: unknown): filter is URLPattern => {
 const components = ["protocol", "username", "password", "hostname", "port", "pathname", "search", "hash"] as const
 
 /**
- * A filter as text, for errors and spans: a string as it is, a `RegExp` as its literal (`/api/i`), and a
- * `URLPattern` object as `URLPattern { … }` with the components that aren't `*`, which no string pattern starts
- * with. Anything else falls back to a guarded `String(filter)` without reading component properties.
+ * Captures a structured `Redaction.RoutePattern` snapshot of `filter`, guarded against revoked proxies and throwing
+ * getters/`toString` so formatting and strict redaction preserve its original type without re-parsing display text.
  */
-export const describe = (filter: unknown): string => {
-  if (typeof filter === "string") return filter
-  if (isRegExp(filter)) return `/${filter.source}/${filter.flags}`
-  if (isUrlPatternObject(filter)) {
-    const fixed = components.filter((name) => filter[name] !== "*")
-    return fixed.length === 0
-      ? "URLPattern {}"
-      : `URLPattern { ${fixed.map((name) => `${name}: ${JSON.stringify(filter[name])}`).join(", ")} }`
+export const snapshot = (filter: unknown): Redaction.RoutePattern => {
+  if (typeof filter === "string") return { _tag: "String", value: filter }
+  if (isRegExp(filter)) {
+    try {
+      return { _tag: "RegExp", source: filter.source, flags: filter.flags }
+    } catch {
+      return { _tag: "Other", description: "[Unreadable]" }
+    }
   }
-  return guardedString(filter)
+  if (isUrlPatternObject(filter)) {
+    try {
+      const entries: Array<readonly [Redaction.PatternComponent, string]> = []
+      for (const name of components) {
+        const value = filter[name]
+        if (value !== "*") entries.push([name, value])
+      }
+      return { _tag: "URLPattern", entries }
+    } catch {
+      return { _tag: "Other", description: "[Unreadable]" }
+    }
+  }
+  return { _tag: "Other", description: guardedString(filter) }
 }
 
 /**
- * Hint for a pattern that failed `compile`, formatted under the active diagnostics preset. Under `"strict"`, raw
- * runtime `URLPattern` exception text is omitted so runtimes that echo the input in `TypeError` cannot leak it.
+ * A filter as text, for local errors and spans: a string as it is, a `RegExp` as its literal (`/api/i`), and a
+ * `URLPattern` object as `URLPattern { … }` with the components that aren't `*`, which no string pattern starts
+ * with. Anything else falls back to a guarded `String(filter)` without reading component properties.
+ */
+export const describe = (filter: unknown): string => Redaction.routePattern(snapshot(filter), "local")
+
+/**
+ * Hint for a pattern that failed `compile` or `compileString`, formatted under the active diagnostics preset. Under
+ * `"strict"`, raw runtime `URLPattern` exception text is omitted so runtimes that echo the input in `TypeError`
+ * cannot leak it.
  */
 export const compileHint = (filter: unknown, error: unknown, preset: Diagnostics.Preset): string => {
   if (preset === "local") {
@@ -104,11 +130,29 @@ export const compileHint = (filter: unknown, error: unknown, preset: Diagnostics
   const subject = typeof filter === "string"
     ? Redaction.describeUrl(filter, "strict", "the pattern")
     : isUrlPatternObject(filter)
-    ? Redaction.routePattern(describe(filter), "strict")
+    ? Redaction.routePattern(snapshot(filter), "strict")
     : "the pattern"
   return error instanceof CompileError
     ? `${subject} doesn't compile: ${error.message}`
     : `${subject} doesn't compile`
+}
+
+/**
+ * A predicate over URLs for a string-only URL pattern (event URL filters and WebSocket routes); any non-string —
+ * including `RegExp`, `URLPattern`, or a revoked proxy — throws `CompileError`.
+ */
+export const compileString = (pattern: unknown): (url: string) => boolean => {
+  if (typeof pattern !== "string") throw new CompileError("Expected a string URL pattern")
+  if (pattern.includes("*")) {
+    const regex = glob(pattern)
+    return (url) => regex.test(url)
+  }
+  if (isUrlPattern(pattern)) {
+    const compiled = urlPattern(pattern)
+    return (url) => compiled.test(url)
+  }
+  const exact = normalize(pattern)
+  return (url) => url === exact
 }
 
 /**
@@ -122,14 +166,5 @@ export const compile = (pattern: Url.Filter): (url: string) => boolean => {
   }
   if (isUrlPatternObject(pattern)) return (url) => pattern.test(url)
   if (typeof pattern !== "string") throw new CompileError("Expected a string, a RegExp, or a URLPattern")
-  if (pattern.includes("*")) {
-    const regex = glob(pattern)
-    return (url) => regex.test(url)
-  }
-  if (isUrlPattern(pattern)) {
-    const compiled = urlPattern(pattern)
-    return (url) => compiled.test(url)
-  }
-  const exact = normalize(pattern)
-  return (url) => url === exact
+  return compileString(pattern)
 }

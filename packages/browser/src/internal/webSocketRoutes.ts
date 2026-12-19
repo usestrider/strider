@@ -27,6 +27,7 @@ import * as Handlers from "./handlers.ts"
 import * as InitScripts from "./initScripts.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import type * as Runtime from "./runtime.ts"
 import * as UrlPattern from "./urlPattern.ts"
 import * as Watchable from "./watchable.ts"
@@ -165,15 +166,18 @@ export const register = <E, R>(
     if (options.workers) yield* InitScripts.inWorkers(runtime).pipe(Effect.mapError(fail))
     const preset = yield* Diagnostics.CurrentPreset
     const matches = yield* Effect.try({
-      try: () => UrlPattern.compile(pattern),
-      catch: (error) =>
-        fail(
-          new Reason.InvalidInput({
-            input: "pattern",
-            expected: "a valid URL pattern",
-            hint: UrlPattern.compileHint(pattern, error, preset)
-          })
-        )
+      try: () => UrlPattern.compileString(pattern),
+      catch: (error) => {
+        const make = (p: Diagnostics.Preset) =>
+          fail(
+            new Reason.InvalidInput({
+              input: "pattern",
+              expected: "a valid URL pattern",
+              hint: UrlPattern.compileHint(pattern, error, p)
+            })
+          )
+        return Redaction.withErrorMessage(make(preset), (p) => make(p).message)
+      }
     })
     const context = yield* Effect.context<R>()
     const environment = yield* Effect.context<never>()

@@ -245,18 +245,21 @@ export const invalidGotoUrl = (
       : `${Redaction.describeUrl(url, preset)} doesn't parse`
   })
 
-/** What `goto`'s options ask of the adapter's navigation, or why its referer isn't one. */
+/** Why a `goto` `referer` didn't parse, formatted under the active diagnostics preset. */
+export const invalidReferer = (referer: unknown, preset: Diagnostics.Preset): Reason.InvalidInput =>
+  new Reason.InvalidInput({
+    input: "referer",
+    expected: "an absolute URL",
+    hint: `${Redaction.describeUrl(referer, preset)} doesn't parse as one`
+  })
+
+/** What `goto`'s options ask of the adapter's navigation, or `undefined` when its referer isn't a valid absolute URL. */
 export const navigateOptions = (
-  options: Page.GotoOptions | undefined,
-  preset: Diagnostics.Preset
-): Adapter.NavigateOptions | Reason.InvalidInput => {
+  options: Page.GotoOptions | undefined
+): Adapter.NavigateOptions | undefined => {
   const referer = options?.referer
   if (referer !== undefined && (typeof referer !== "string" || !URL.canParse(referer))) {
-    return new Reason.InvalidInput({
-      input: "referer",
-      expected: "an absolute URL",
-      hint: `${Redaction.describeUrl(referer, preset)} doesn't parse as one`
-    })
+    return undefined
   }
   return {
     referrer: referer === undefined ? Option.none() : Option.some(new URL(referer).href),
@@ -580,19 +583,26 @@ export const make = (owner: PageOwner): Page.Page => {
       >,
     capability: (capability, options) => Capabilities.acquire(runtime, entry, capability, options, owner.grant),
     context: owner.context,
-    goto: Effect.fnUntraced(function*(url, options) {
+    goto: (url, options) => {
       const base = BaseUrl.of(entry)
       const parsed = BaseUrl.url(url, base)
       if (parsed === undefined) {
-        const preset = yield* Diagnostics.CurrentPreset
-        return yield* Effect.fail(pageError("Page.goto", invalidGotoUrl(url, base, preset), Operation.idNow()))
+        return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
+          const id = Operation.idNow()
+          const make = (p: Diagnostics.Preset) => pageError("Page.goto", invalidGotoUrl(url, base, p), id)
+          return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message))
+        })
       }
-      const preset = yield* Diagnostics.CurrentPreset
-      const navigation = navigateOptions(options, preset)
-      if (navigation instanceof Reason.InvalidInput) {
-        return yield* Effect.fail(pageError("Page.goto", navigation, Operation.idNow()))
+      const navigation = navigateOptions(options)
+      if (navigation === undefined) {
+        const referer = options?.referer
+        return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
+          const id = Operation.idNow()
+          const make = (p: Diagnostics.Preset) => pageError("Page.goto", invalidReferer(referer, p), id)
+          return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message))
+        })
       }
-      return yield* navigateIn(
+      return navigateIn(
         self,
         "Page.goto",
         Option.some(Urls.reported(parsed.href)),
@@ -607,7 +617,7 @@ export const make = (owner: PageOwner): Page.Page => {
         options?.waitUntil ?? "commit",
         options?.accept ?? []
       ).pipe(Effect.map(Option.getOrThrow))
-    }),
+    },
     setContent: (html, options) =>
       Effect.gen(function*() {
         const record = yield* Operation.record

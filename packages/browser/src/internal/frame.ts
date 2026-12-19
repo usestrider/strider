@@ -25,6 +25,7 @@ import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as PageImpl from "./page.ts"
 import type { Readable } from "./readable.ts"
+import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
 import * as Urls from "./urls.ts"
 import * as Watchable from "./watchable.ts"
@@ -240,18 +241,25 @@ export const make = (owner: Owner): Frame.Frame => {
     gone
   }
 
-  const goto = Effect.fnUntraced(function*(url: string, options?: Page.GotoOptions | undefined) {
+  const goto = (url: string, options?: Page.GotoOptions | undefined) => {
     const operation = "Frame.goto"
     const base = BaseUrl.of(entry)
     const parsed = BaseUrl.url(url, base)
     if (parsed === undefined) {
-      const preset = yield* Diagnostics.CurrentPreset
-      return yield* Effect.fail(frameError(operation, PageImpl.invalidGotoUrl(url, base, preset), Operation.idNow()))
+      return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
+        const id = Operation.idNow()
+        const make = (p: Diagnostics.Preset) => frameError(operation, PageImpl.invalidGotoUrl(url, base, p), id)
+        return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message))
+      })
     }
-    const preset = yield* Diagnostics.CurrentPreset
-    const navigation = PageImpl.navigateOptions(options, preset)
-    if (navigation instanceof Reason.InvalidInput) {
-      return yield* Effect.fail(frameError(operation, navigation, Operation.idNow()))
+    const navigation = PageImpl.navigateOptions(options)
+    if (navigation === undefined) {
+      const referer = options?.referer
+      return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
+        const id = Operation.idNow()
+        const make = (p: Diagnostics.Preset) => frameError(operation, PageImpl.invalidReferer(referer, p), id)
+        return Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message))
+      })
     }
     const href = parsed.href
     const waitUntil = options?.waitUntil ?? "commit"
@@ -275,7 +283,7 @@ export const make = (owner: Owner): Frame.Frame => {
         }
       }
     })
-    return yield* PageImpl.navigateIn(
+    return PageImpl.navigateIn(
       { ...driven, check: Effect.andThen(driven.check, ready) },
       operation,
       Option.some(Urls.reported(href)),
@@ -292,7 +300,7 @@ export const make = (owner: Owner): Frame.Frame => {
       waitUntil,
       options?.accept ?? []
     ).pipe(Effect.map(Option.getOrThrow))
-  })
+  }
 
   return {
     id: frame,

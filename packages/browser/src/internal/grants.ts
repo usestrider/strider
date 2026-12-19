@@ -120,13 +120,15 @@ export const grant = (
     const where = origin(options?.origin)
     if (where === undefined) {
       const preset = yield* Diagnostics.CurrentPreset
-      return yield* Effect.fail(fail(
-        new Reason.InvalidInput({
-          input: "origin",
-          expected: "an origin, such as https://maps.example.com",
-          hint: `${Redaction.describeUrl(options?.origin, preset, "the origin")} isn't one`
-        })
-      ))
+      const make = (p: Diagnostics.Preset) =>
+        fail(
+          new Reason.InvalidInput({
+            input: "origin",
+            expected: "an origin, such as https://maps.example.com",
+            hint: `${Redaction.describeUrl(options?.origin, p, "the origin")} isn't one`
+          })
+        )
+      return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message))
     }
     const mapped = (error: Parameters<typeof Operation.fromAdapter>[0], name?: string) => {
       const failure = Operation.fromAdapter(error, id, runtime.backend)

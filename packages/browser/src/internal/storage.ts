@@ -255,15 +255,17 @@ export const cookieJar = (
       const result = typeof url === "string" ? HttpUrl.fromString(url) : Result.fail(undefined)
       if (Result.isFailure(result)) {
         const preset = yield* Diagnostics.CurrentPreset
-        return yield* Effect.fail(cookieError(
-          "CookieJar.listFor",
-          new Reason.InvalidInput({
-            input: "url",
-            expected: "an absolute URL",
-            hint: `${Redaction.describeUrl(url, preset)} doesn't parse`
-          }),
-          id
-        ))
+        const make = (p: Diagnostics.Preset) =>
+          cookieError(
+            "CookieJar.listFor",
+            new Reason.InvalidInput({
+              input: "url",
+              expected: "an absolute URL",
+              hint: `${Redaction.describeUrl(url, p)} doesn't parse`
+            }),
+            id
+          )
+        return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message))
       }
       const parsed = result.success
       const now = Date.now()
