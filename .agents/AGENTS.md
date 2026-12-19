@@ -29,7 +29,8 @@ and stock WebKit, and every member the API declares is built. One declared befor
     155.0.8059.79, Firefox 158.0 and WebKitGTK 2.54.1's MiniBrowser for stock WebKit), fixed fonts, a MIME database
     (shared-mime-info, which WebKitGTK types a local file by), pinned software GL (Mesa llvmpipe, so WebKitGTK and
     Firefox under Xvfb render WebGL without host GPU drivers), `GSK_RENDERER=cairo` for MiniBrowser's GTK4 window
-    renderer while its web process uses llvmpipe, minimal GStreamer plugins (`gstreamer.out`,
+    renderer, `WEBKIT_SKIA_ENABLE_CPU_RENDERING=1` for Skia CPU page painting in WebKit while WebGL still uses
+    llvmpipe, minimal GStreamer plugins (`gstreamer.out`,
     `gst-plugins-base`, `gst-plugins-good`, and `gst-libav` on `GST_PLUGIN_SYSTEM_PATH_1_0` for WebKitGTK media playback),
     UTC, `C.UTF-8`, an empty home that is deleted after, no sound card, and no
     display: the MiniBrowser, which needs one, gets an Xvfb of its own (`test/integration/stockWebKit.ts`). The Linux
