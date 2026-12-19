@@ -359,9 +359,10 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
 /**
  * Connects the CDP adapter over a transport. The connection lives as long as the scope.
  *
- * When `options.launched` is provided, a connection loss or process exit during the protocol handshake fails with
- * `ProcessExited` (with its exit code and stderr) rather than `ConnectionFailed`, and `options.launched.handle.exitCode`
- * supplies `exited` for graceful close when `options.exited` is omitted.
+ * For a launched browser, a lost connection during the handshake waits up to the launch deadline for a confirmed
+ * exit. A confirmed exit fails with `ProcessExited` and includes the exit code and stderr. If no exit is confirmed
+ * by the deadline, the failure is `ConnectionFailed`. Attached connections and other handshake errors fail with
+ * `ConnectionFailed` immediately. When `options.exited` is omitted, the launched process supplies it for graceful close.
  */
 export const connect: (
   transport: Transport.Transport,
