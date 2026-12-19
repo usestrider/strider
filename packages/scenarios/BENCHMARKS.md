@@ -525,11 +525,14 @@ alternating libraries and rotating boundary order. Existing modes and defaults a
 The warmed boundary excludes first-call initialization; it is not a rendering barrier.
 Wire send/reply intervals include scheduling, transport and browser work and cannot identify serialization time.
 Reply-to-next-send intervals include host continuation work, observers and scheduling; their residual is not an Effect cost.
-No renderer traces are required for this host/wire partition. Trace modes (`trace` and `boundary-trace`) now pass the
-identical `traceStartOptions` to both browsers, check `Tracing.start`/`Tracing.end` replies for errors, and validate
-via `verifyTrace` that `Tracing.tracingComplete` arrived with `dataLossOccurred: false`. A report is marked
-`completed` once each trace has valid clock-sync host bounds, the matching `clock_sync` marker, and at least one
-recorded event beyond the marker and `__metadata` events.
+No renderer traces are required for this host/wire partition.
+
+`trace` captures Strider alone. `boundary-trace` captures Strider and Playwright with identical `traceStartOptions`.
+For each trace it collects, the profiler checks `Tracing.start`, `Tracing.recordClockSyncMarker` and `Tracing.end`
+for protocol errors. Before marking the report `completed`, `verifyTrace` requires each trace to have a
+`Tracing.tracingComplete` event with `dataLossOccurred: false`, valid host-clock bounds for the sync marker, a
+matching `clock_sync` marker with a finite timestamp, and at least one named event with a finite timestamp outside
+the `clock_sync` and `__metadata` events.
 
 In these captures Strider's send observer precedes transport enqueueing; Playwright's checked send
 observer precedes its pipe write. Send-to-reply comparisons therefore include different host transport
