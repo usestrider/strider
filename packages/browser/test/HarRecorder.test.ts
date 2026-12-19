@@ -59,7 +59,10 @@ interface RecordedLog {
       readonly _frameref?: string
       readonly _incomplete?: boolean
       readonly request: { readonly url: string }
-      readonly response: { readonly status: number }
+      readonly response: {
+        readonly status: number
+        readonly content: { readonly size: number; readonly text?: string }
+      }
       readonly _webSocketMessages?: ReadonlyArray<{ readonly data: string }>
     }>
   }
@@ -69,6 +72,7 @@ interface HarnessOptions {
   readonly isolatedWorlds?: boolean
   readonly evaluate?: Adapter.AdapterConnection["evaluate"]
   readonly realm?: Adapter.AdapterConnection["realm"]
+  readonly responseBody?: Adapter.AdapterConnection["responseBody"]
 }
 
 const withFakeBrowser = Effect.fnUntraced(function*(
@@ -104,6 +108,7 @@ const withFakeBrowser = Effect.fnUntraced(function*(
       Effect.tap(() => Deferred.succeed(connected, sink)),
       Effect.map((fake): Adapter.AdapterConnection => ({
         ...fake,
+        responseBody: options.responseBody ?? fake.responseBody,
         realm: (document, world) => {
           realms.push({ document, world })
           if (options.realm !== undefined) return options.realm(document, world)
@@ -223,6 +228,75 @@ describe("A HAR recording", () => {
 })
 
 describe("HarRecorder", () => {
+  it.effect.each(["known", "unknown"] as const)(
+    "omits an oversized response body with %s size",
+    (size) => {
+      const body = new TextEncoder().encode("hello")
+      const responseBody = vi.fn(() => Effect.succeed(body))
+      return withFakeBrowser({ responseBody }, ({ publish }) =>
+        Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const har = yield* Har.record(page, { content: "embed" }).pipe(NetworkResponse.withBodyLimit(4))
+          const hop = NetworkRequest.HopId.make("oversized.0")
+          const url = Url.Url.make("https://example.test/oversized")
+          yield* publish({
+            _tag: "RequestSent",
+            request: new NetworkRequest.NetworkRequest({
+              hop,
+              method: "GET",
+              url,
+              headers: Headers.empty,
+              headerFields: [],
+              resourceType: "fetch",
+              initiator: { _tag: "Document", navigable: page.id, navigation: Option.none() },
+              cause: Option.none(),
+              wallTime: 0,
+              at: Adapter.now()
+            })
+          })
+          yield* publish({
+            _tag: "ResponseReceived",
+            response: new NetworkResponse.NetworkResponse({
+              hop,
+              url,
+              status: 200 as NetworkResponse.StatusCode,
+              statusText: "OK",
+              httpVersion: Option.some("http/1.1"),
+              headers: Headers.fromInput({ "content-type": "text/plain" }),
+              headerFields: [{ name: "content-type", value: "text/plain" }],
+              servedBy: "network",
+              serverAddress: Option.none(),
+              securityDetails: Option.none(),
+              at: Adapter.now()
+            })
+          })
+          yield* publish({
+            _tag: "RequestFinished",
+            hop,
+            transferBytes: Option.none(),
+            bodyBytes: size === "known" ? Option.some(body.length) : Option.none(),
+            requestHeadersBytes: Option.none(),
+            responseHeadersBytes: Option.none(),
+            at: Adapter.now()
+          })
+          const dir = yield* Effect.acquireRelease(
+            Effect.sync(directory),
+            (dir) => Effect.sync(() => fs.rmSync(dir, { recursive: true, force: true }))
+          )
+          const file = path.join(dir, "oversized.har")
+          yield* har.exportHar(file)
+          const entries = readHar(file).log.entries
+          assert.strictEqual(entries.length, 1)
+          const { content, status } = entries[0]!.response
+          assert.strictEqual(status, 200)
+          assert.deepStrictEqual(
+            { reads: responseBody.mock.calls.length, size: content.size, text: content.text },
+            { reads: size === "known" ? 0 : 1, size: -1, text: undefined }
+          )
+        }))
+    }
+  )
+
   it.effect("reads titles on full detail, and makes zero title reads on minimal detail or traces", () =>
     Effect.gen(function*() {
       const dir = directory()
