@@ -200,6 +200,8 @@ export interface Process {
   readonly automation: Protocol.ProtocolSession
   /** The handle of the window that keeps the process alive. */
   readonly anchor: Automation.BrowsingContextHandle
+  /** The anchor window's UI-process inspector session, before any web-process target wrapping. */
+  readonly anchorInspector: Protocol.ProtocolSession
   /** Ends the process. */
   readonly close: Effect.Effect<void>
   /** Kills the process outright, as a crash would end it. */
@@ -588,8 +590,10 @@ const startProcess = Effect.fnUntraced(function*(
       )
     )
   const automationLink = yield* Link.make()
+  const anchorLink = yield* Link.make()
   let connectionId = BigInt("0")
   let automationTarget: bigint | undefined
+  let anchorTarget: bigint | undefined
   // Page targets announced, by target id, and the ones that are this process's anchors
   const announced = new Map<bigint, string>()
   const anchors = new Set<bigint>()
@@ -649,6 +653,7 @@ const startProcess = Effect.fnUntraced(function*(
   const lose = (reason: Transport.ConnectionLost) =>
     Effect.sync(() => {
       automationLink.lose(reason)
+      anchorLink.lose(reason)
       if (index === 0) pages.lose(reason)
       else for (const pageProxyId of announced.values()) pages.destroyed(pageProxyId)
       announced.clear()
@@ -664,6 +669,7 @@ const startProcess = Effect.fnUntraced(function*(
             return yield* onTargets(message.targets)
           case "SendMessageToFrontend": {
             if (message.target === automationTarget) return automationLink.receive(message.message)
+            if (message.target === anchorTarget) return anchorLink.receive(message.message)
             const pageProxyId = announced.get(message.target)
             if (pageProxyId !== undefined) pages.message(pageProxyId, message.message)
             return
@@ -721,18 +727,21 @@ const startProcess = Effect.fnUntraced(function*(
     anchor = tookFirst
       ? (yield* run(Automation.createBrowsingContext({}).pipe(Protocol.on(client.root)))).handle
       : claimed
-    yield* waitFor(opened, "The browser didn't list its anchor")
+    anchorTarget = yield* waitFor(opened, "The browser didn't list its anchor")
   } else {
     for (const page of first) {
       initial.delete(page.id)
       anchors.add(page.id)
     }
     anchor = claimed
-    if (tookFirst) holdNext = undefined
-    else {
+    if (tookFirst) {
+      holdNext = undefined
+      anchorTarget = first[0]?.id
+      if (anchorTarget === undefined) return yield* Launch.refused("The browser didn't list its anchor")
+    } else {
       // The first window, loading the page it was given, belongs to no page of the context: once the window the
       // command opened is held as the anchor, it's closed, and the process lives on in the anchor
-      yield* waitFor(opened, "The browser didn't list its anchor")
+      anchorTarget = yield* waitFor(opened, "The browser didn't list its anchor")
       for (const context of before.contexts) {
         yield* run(Automation.closeBrowsingContext({ handle: context.handle }).pipe(Protocol.on(client.root)))
       }
@@ -740,6 +749,16 @@ const startProcess = Effect.fnUntraced(function*(
   }
   yield* run(Automation.hideWindowOfBrowsingContext({ handle: anchor }).pipe(Protocol.on(client.root)))
     .pipe(Effect.ignore)
+  const inspectorTarget = anchorTarget
+  yield* socket.send({ _tag: "Setup", connection: connectionId, target: inspectorTarget }).pipe(
+    Effect.catch((error) => Launch.refused(error.message))
+  )
+  const anchorInspector = yield* ProtocolClient.make({
+    send: (message) =>
+      socket.send({ _tag: "SendMessageToBackend", connection: connectionId, target: inspectorTarget, message }),
+    messages: anchorLink.messages,
+    closed: anchorLink.closed
+  }, WebKitWire.wire)
 
   return {
     key,
@@ -749,7 +768,8 @@ const startProcess = Effect.fnUntraced(function*(
     browserName: browser.browserName,
     browserVersion: browser.browserVersion,
     automation: client.root,
-    anchor
+    anchor,
+    anchorInspector: anchorInspector.root
   } satisfies Omit<Process, "close">
 })
 

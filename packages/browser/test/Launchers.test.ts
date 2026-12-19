@@ -3403,6 +3403,7 @@ describe("WebKit launcher", () => {
       const connected: Array<number> = []
       const closed: Array<number> = []
       const written: Array<number> = []
+      const setupTargets: Array<bigint> = []
       const base = 9100000
       const gone = new Set<number>()
       const stderrClosed = yield* Deferred.make<void>()
@@ -3625,7 +3626,13 @@ describe("WebKit launcher", () => {
                 Deferred.doneUnsafe(sent, Effect.void)
                 const nul = bytes.indexOf(0, 5)
                 const name = new TextDecoder().decode(bytes.subarray(5, nul))
-                if (name === "SendMessageToBackend") {
+                if (name === "Setup") {
+                  const [, target] = GVariant.decode("(tt)", bytes.subarray(nul + 1), true) as ReadonlyArray<
+                    GVariant.Value
+                  >
+                  assert(typeof target === "bigint")
+                  setupTargets.push(target)
+                } else if (name === "SendMessageToBackend") {
                   const values = GVariant.decode("(tts)", bytes.subarray(nul + 1), true) as ReadonlyArray<
                     GVariant.Value
                   >
@@ -3672,7 +3679,7 @@ describe("WebKit launcher", () => {
         Effect.provideService(SocketConnector.SocketConnector, connector),
         Effect.exit
       )
-      return { exit, ports, stopped, stoppedOnSuccess, connected, closed, written }
+      return { exit, ports, stopped, stoppedOnSuccess, connected, closed, written, setupTargets }
     })
 
     for (const stage of ["before session reply", "before automation target", "before anchor announcement"] as const) {
@@ -3720,7 +3727,8 @@ describe("WebKit launcher", () => {
         assert.strictEqual(new Set(result.ports).size, 5)
         const fifth = result.ports[4]!
         assert.deepStrictEqual(result.connected, [fifth])
-        assert.strictEqual(result.written.length, 7)
+        assert.strictEqual(result.written.length, 8)
+        assert.deepStrictEqual(result.setupTargets, [1n, 2n, 3n], "Automation, first tab, and anchor")
         assert.isTrue(result.written.every((port) => port === fifth))
         assert.deepStrictEqual(result.stoppedOnSuccess, [0, 1, 2, 3])
         assert.deepStrictEqual(result.stopped, [0, 1, 2, 3, 4])
