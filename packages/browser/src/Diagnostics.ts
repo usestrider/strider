@@ -4,10 +4,11 @@
  * Every failure carries its operation's record as `diagnostics`, which says, for an action, whether the input was
  * sent. `CurrentPreset` decides how much of a URL or URL pattern is shown: in an operation's span attributes, wherever
  * Effect's logger, formatter, or inspection shows a `NetworkRequest` or `NetworkResponse`, in the errors of connecting
- * to a browser's endpoint, in URL and URL-pattern validation errors, in `RouteError.pattern`, in route warnings and
- * event-wait timeout hints, and in exported traces. Under `"strict"`, the default, `url.full` keeps a URL's origin
- * and path with each query value redacted. URL and pattern diagnostics such as validation errors and event-wait
- * hints also withhold unparseable or unsafe inputs. Under `"local"`, those inputs are shown whole.
+ * to a browser's endpoint, in URL and URL-pattern validation errors, in navigation and tag insertion failures,
+ * in `RouteError.pattern`, in route handler warnings and event-wait timeout hints, and in exported traces.
+ * Under `"strict"`, the default, `url.full` keeps a URL's origin and path with each query value redacted. Diagnostics
+ * such as validation errors, navigation and tag insertion failures, and event-wait hints also withhold unparseable
+ * or unsafe inputs. Under `"local"`, these diagnostics show the full URL or pattern.
  *
  * @stability unstable
  * @since 0.1.0
@@ -182,10 +183,10 @@ export class Diagnostics extends Schema.Class<Diagnostics>("@usestrider/browser/
  * **Details**
  *
  * - `"strict"`: ordinary URLs (`url.full`, logs, inspection) keep their origin and path, with each query value
- *   `REDACTED` and no credentials or fragment. URL and pattern validation diagnostics, route warnings, event-wait
- *   hints, invalid CLI `--site` errors, and toolkit `control` mismatch errors also redact or withhold unparseable or
- *   non-authority URLs, `javascript:` and unsafe `about:` URLs, `data:` payloads, and opaque patterns. For production,
- *   exported traces, and agents.
+ *   `REDACTED` and no credentials or fragment. URL and pattern validation diagnostics, navigation and tag insertion
+ *   failures, route handler warnings, event-wait hints, invalid CLI `--site` errors, and toolkit `control` mismatches
+ *   also redact or withhold unparseable or non-authority URLs, `javascript:` and unsafe `about:` URLs, `data:`
+ *   payloads, and opaque patterns. For production, exported traces, and agents.
  * - `"local"`: URL and pattern redaction is off. For a developer's own machine.
  *
  * Chromium WebUI navigation refusals name the host under both presets.
@@ -221,10 +222,16 @@ export type Preset = typeof Preset.Type
  * reads it at route registration or when a handler's `requestBody`/`responseBody` read fails: under `"strict"`,
  * credentials, query values, fragments, `data:` payloads, unparseable inputs, `javascript:`, unsafe `about:`,
  * non-authority URLs, non-hierarchical `URLPattern` objects, `RegExp` route patterns, and raw runtime `URLPattern`
- * error text are redacted or withheld. Route handler warnings use the preset at registration. Event-wait hints use
- * the preset at subscription. Invalid CLI `--site` values and toolkit `control` mismatches use the preset in force
- * when the command runs. Exported traces read it at `exportTrace` time for step params (including
- * `browser.route.pattern`) and recorded step error messages, including event-wait timeouts.
+ * error text are redacted or withheld.
+ *
+ * Navigation and tag insertion failures use the preset active when they occur for the reason's `url` or `blocked`
+ * field and its message. Under `"strict"`, a withheld navigation URL is `None`, a withheld tag URL is `REDACTED`,
+ * and CSP keywords such as `inline` stay visible.
+ *
+ * Route handler warnings use the preset at registration. Event-wait hints use the preset at subscription. Invalid
+ * CLI `--site` values and toolkit `control` mismatches use the preset in force when the command runs. Exported
+ * traces read it at `exportTrace` time for step params (including `browser.route.pattern`) and recorded step error
+ * messages, including event-wait timeouts.
  *
  * @stability unstable
  * @category references

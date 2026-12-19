@@ -1577,6 +1577,22 @@ rejected: a headless launch's pointer, or a proxy setting, would change what a l
 does there, and a value of the caller's that the launch overrode would be lost. Restoring both files byte for byte, as
 Puppeteer does, was rejected too: it would also undo the preferences the session changed.
 
+## Profile preparation has its own launch failure reason
+
+Strider reports `ProfileUnavailable` when it can't create or resolve a profile directory or read, restore, or write
+a profile file before starting the browser. A valid path can still fail because the filesystem denies access, and
+creating a profile in the system temporary directory can fail without a path supplied by the caller. `InvalidInput`
+is reserved for invalid options. `ConnectionFailed` would describe a connection failure before any browser process
+exists to accept a connection. The dedicated reason carries the path, a hint about the failed operation, and the
+filesystem error when available.
+
+## Chromium reports the process exit when it starts with a read-only profile
+
+Chromium can start with an existing read-only `userDataDir` because preparing the directory can succeed without
+writing to it. If Chromium then exits before it is ready, Strider reports `ProcessExited` and includes available
+stderr. An upfront writability probe was rejected because it would substitute a filesystem check for Chromium's
+own startup result and lose Chromium's diagnostic output.
+
 ## A launch's environment replaces the launching process's
 
 `env` is the browser process's whole environment, as in Playwright and Puppeteer, not variables merged over the

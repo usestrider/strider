@@ -454,6 +454,10 @@ export const continueWith: {
  * (`interception.fulfillCharset`). A response with no `Content-Type` is `text/plain` there, so an HTML body shows as
  * text, where Chromium and Firefox read the type from the body.
  *
+ * Stock WebKit doesn't follow a redirect a route fulfills (`interception.redirects`), so it never requests the
+ * `Location` target. A document navigation can fail with `Frame load interrupted`, and a redirected script's
+ * target doesn't load.
+ *
  * **Example** (Stubbing an API response)
  *
  * ```ts import.meta.vitest
@@ -660,6 +664,10 @@ export interface FromHarOptions {
  *
  * Bodies are matched only where the HAR has them: an export writes requests' bodies when it includes
  * `"requestBodies"`. A response recorded with `content: "omit"` is replayed with an empty body.
+ *
+ * Replay fulfills redirects as recorded. Stock WebKit doesn't follow those redirects (`interception.redirects`),
+ * so it never requests the `Location` target. A document navigation can fail with `Frame load interrupted`, and a
+ * redirected script's target doesn't load from the HAR.
  *
  * **Example** (Answering a page's API calls from a recording)
  *

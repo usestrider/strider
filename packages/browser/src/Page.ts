@@ -832,15 +832,27 @@ export interface ReloadOptions {
    */
   readonly waitUntil?: PageNavigation.LoadState | undefined
   /**
-   * Reload without the HTTP cache: the document and what it and its frames load as the reload loads them are fetched
-   * from the server again, not taken from the cache. Chromium and Firefox ask for them with
-   * `cache-control: no-cache`; stock WebKit sends that header for the document, not always for what its frames load.
+   * Reloads without using the HTTP cache for the document or the resources it and its frames load during the reload.
+   *
+   * **Details**
+   *
+   * With `bypassCache: true`, Chromium and Firefox request these resources with `Cache-Control: no-cache`.
+   * Stock WebKit skips its memory cache and sends `Cache-Control: no-cache` for the main document and its own
+   * subresources. It also refetches child-frame subresources, even when their requests omit that header. The next
+   * plain `reload()` still sends it for the document because WebKit copies the previous document request.
+   *
+   * On stock WebKit, a plain `reload()` refetches the main document without `If-Modified-Since` or `If-None-Match`.
+   * WebKit can reuse eligible subresources from its memory cache or revalidate them with those conditional headers.
+   * A MiniBrowser launched by `WebKit.layer` has no HTTP disk cache, so neither documents nor `fetch()` responses
+   * can come from that cache.
+   *
    * On Firefox, the page's cache is bypassed until the reloaded document has loaded, whatever `waitUntil` is, then
-   * set back to what the page's routes and overrides say. It is set back sooner when the reload fails, is
-   * interrupted before it starts, or is replaced by another navigation, and it ends with the page. A navigation
-   * Strider starts on the page, such as `goto` or another `reload`, is sent only once the setting is back; one the
-   * page starts itself, such as a link, may still send its first requests past the cache. A restore that fails is
-   * logged as a warning, and the page keeps bypassing the cache until its next cache setting is sent.
+   * set back to what the page's routes and overrides say. It is set back sooner when the reload fails, is interrupted
+   * before it starts, or is replaced by another navigation, and it ends with the page. A navigation Strider starts on
+   * the page, such as `goto` or another `reload`, is sent only once
+   * the setting is back; one the page starts itself, such as a link, may still send its first requests past the cache.
+   * A restore that fails is logged as a warning, and the page keeps bypassing the cache until its next cache setting is
+   * sent.
    *
    * @default false
    */
@@ -1570,6 +1582,13 @@ export interface Page extends ReadonlyPage {
   ): Effect.Effect<void, PageError | Target.TargetGone | Deadline.Timeout>
   /**
    * Reloads the current document.
+   *
+   * **Gotchas**
+   *
+   * On stock WebKit, a plain `reload()` refetches the main document without `If-Modified-Since` or `If-None-Match`.
+   * WebKit can reuse eligible subresources from its memory cache or revalidate them with those conditional headers.
+   * A MiniBrowser launched by `WebKit.layer` has no HTTP disk cache, so neither documents nor `fetch()` responses
+   * can come from that cache.
    *
    * **Example** (Reloading without the cache)
    *

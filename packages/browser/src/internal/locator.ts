@@ -63,6 +63,7 @@ import type { Locate, Owner } from "./locatorOwner.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Recorders from "./recorders.ts"
+import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
 import * as Snapshots from "./snapshot.ts"
 import { describeSteps, matcher, place, queries, type Relative, roleStep, selectorStep } from "./steps.ts"
@@ -1774,12 +1775,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     id: Diagnostics.OperationId,
     dispatch?: Diagnostics.DispatchState
   ) {
-    return new Locator.LocatorError({
+    const error = new Locator.LocatorError({
       operation,
       locator: this.displayName,
       reason,
       diagnostics: Operation.diagnostics(id, { dispatch })
     })
+    return Redaction.withReasonMessage(error, `${error.operation} ${error.locator}`)
   }
 
   strict(operation: string, response: Extract<Engine.Response, { _tag: "Strict" }>, id: Diagnostics.OperationId) {

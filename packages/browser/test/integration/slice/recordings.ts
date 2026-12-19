@@ -468,6 +468,45 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
           })),
         timeout
       )
+      it.effect(
+        "exports a frame locator's tag failure under the preset active at export",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const served = yield* site
+            const frameUrl = `${served.origin}/fixture?html=frame&token=locator-prefix-secret#frame`
+            yield* page.goto(
+              `${served.origin}/fixture?html=${encodeURIComponent(`<iframe src="${frameUrl}"></iframe>`)}`,
+              { waitUntil: "load" }
+            )
+            const trace = yield* Trace.record(page).pipe(Diagnostics.withPreset("local"))
+            const payload = "frame-script-payload-secret"
+            const error = yield* page.frame(page.locator(`iframe[src='${frameUrl}']`)).addScriptTag({
+              url: `javascript:void('${payload}')`
+            })
+              .pipe(Diagnostics.withPreset("local"), Effect.flip)
+            assert(error._tag === "LocatorError" && error.reason._tag === "ResourceFailed", String(error))
+            assert.include(error.message, payload)
+            assert.include(error.locator, frameUrl)
+            for (const preset of ["strict", "local"] as const) {
+              const out = path.join(directory(), `${preset}.zip`)
+              yield* trace.exportTrace(out).pipe(Diagnostics.withPreset(preset))
+              const content = text((yield* unzip(out)).get("trace.trace"))
+              const failure = lines(new TextEncoder().encode(content)).find((event) =>
+                event.type === "after" && event.error
+              )
+              assert.isString(failure?.error?.message)
+              if (preset === "local") {
+                assert.strictEqual(failure?.error?.message, error.message)
+              } else {
+                const locator = error.locator.replace(frameUrl, `${served.origin}/fixture?html=REDACTED&token=REDACTED`)
+                assert.include(failure?.error?.message, `FrameLocator.addScriptTag ${locator}: REDACTED didn't load`)
+                assert.notInclude(failure.error.message, payload)
+              }
+            }
+          })),
+        timeout
+      )
 
       for (
         const [source, boundary] of [

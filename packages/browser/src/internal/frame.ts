@@ -117,7 +117,7 @@ const pageError = (operation: string, reason: Page.PageErrorReason, id: Diagnost
   new Page.PageError({ operation, reason, diagnostics: Operation.diagnostics(id) })
 
 const frameError = (operation: string, reason: Frame.FrameErrorReason, id: Diagnostics.OperationId) =>
-  new Frame.FrameError({ operation, reason, diagnostics: Operation.diagnostics(id) })
+  Redaction.withReasonMessage(new Frame.FrameError({ operation, reason, diagnostics: Operation.diagnostics(id) }))
 
 /** A handle on one frame of a page, at the access the page was reached with. */
 export const make = (owner: Owner): Frame.Frame => {
