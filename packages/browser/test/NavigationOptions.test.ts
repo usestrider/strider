@@ -355,7 +355,7 @@ describe("Navigation options validation", () => {
       const stream = yield* Effect.exit(PageNavigation.stream(page, invalidUrl))
       const history = yield* Effect.exit(PageNavigation.history(page, invalidUrl))
       for (const exit of [stream, history]) {
-        assert(Exit.isFailure(exit))
+        assert(Exit.isFailure<unknown, Subscription.SubscriptionError>(exit))
         const error = Cause.squash(exit.cause)
         assert(Subscription.isSubscriptionError(error))
         assert.deepInclude(error.reason, { _tag: "InvalidInput", input: "filter.url" })

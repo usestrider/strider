@@ -157,6 +157,15 @@ export type PageNavigation = typeof PageNavigation.Type
  * `"commit"` ends when the new document is committed, `"domContentLoaded"` and `"load"` when those events
  * fire. The choice is recorded in the operation's span.
  *
+ * **Example** (Decoding a load state)
+ *
+ * ```ts import.meta.vitest
+ * import { PageNavigation } from "@usestrider/browser"
+ * import { Schema } from "effect"
+ *
+ * const waitUntil = Schema.decodeUnknownSync(PageNavigation.LoadState)("domContentLoaded")
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0

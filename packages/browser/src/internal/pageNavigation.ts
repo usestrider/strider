@@ -38,13 +38,16 @@ export const { history, next, stream } = EventModule.make<
       Filters.describeAmong("that reached", Option.getOrUndefined(waitUntil))
     ])
   },
-  prepare: (target, filter, operation) => {
-    const validated = NavigationOptions.checkOptions(filter, "filter") ??
-      NavigationOptions.waitUntil(filter?.waitUntil, "commit", "filter.waitUntil")
-    if (validated instanceof Reason.InvalidInput) {
-      return Effect.fail(Filters.invalid(operation, validated.input, validated.expected, validated.hint))
+  prepare: (target, filter, operation, forNext) => {
+    let waitUntil: PageNavigation.LoadState = "commit"
+    if (forNext) {
+      const validated = NavigationOptions.checkOptions(filter, "filter") ??
+        NavigationOptions.waitUntil(filter?.waitUntil, waitUntil, "filter.waitUntil")
+      if (validated instanceof Reason.InvalidInput) {
+        return Effect.fail(Filters.invalid(operation, validated.input, validated.expected, validated.hint))
+      }
+      waitUntil = validated
     }
-    const waitUntil = validated
     const { behind } = Handles.target(target)
     const all = filter?.frames === "all"
     const { model } = behind.runtime

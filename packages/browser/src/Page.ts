@@ -762,7 +762,7 @@ export interface GotoOptions {
    *
    * @default none
    */
-  readonly accept?: ReadonlyArray<typeof NavigationOptions.GotoAccept.Type> | undefined
+  readonly accept?: ReadonlyArray<"download" | "noContent"> | undefined
   /**
    * The absolute URL the navigation's request names as its `Referer`, which the new document reads as
    * `document.referrer`; a value other than an absolute URL string fails with `InvalidInput`. It applies whatever the policy of
@@ -793,9 +793,9 @@ export interface GotoOptions {
  *
  * ```ts import.meta.vitest
  * import { Page } from "@usestrider/browser"
- * import { Effect } from "effect"
+ * import { Effect, Schema } from "effect"
  *
- * const policy: Page.ReferrerPolicy = "origin"
+ * const policy = Schema.decodeUnknownSync(Page.ReferrerPolicy)("origin")
  *
  * const fromArticle = Effect.fn("fromArticle")(function*(page: Page.Page) {
  *   // The request's Referer is https://blog.example.com/

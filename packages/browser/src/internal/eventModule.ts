@@ -39,11 +39,13 @@ export interface Spec<T, F, A, B, DE = never> {
   /**
    * Resolves the target, checks what the backend must support, and compiles the filter, failing with
    * `SubscriptionError` for either. `operation` is the operation being run: `"Popup.next"`.
+   * `forNext` indicates whether setup is for a one-shot wait, including `nextIn`.
    */
   readonly prepare: (
     target: T,
     filter: F | undefined,
-    operation: string
+    operation: string,
+    forNext: boolean
   ) => Effect.Effect<Prepared<A, B, DE>, Subscription.SubscriptionError>
   /** Span attributes of `next`, from its filter. */
   readonly attributes?: ((filter: F | undefined) => Spans.Options["attributes"]) | undefined
@@ -99,21 +101,21 @@ export interface EventModule<T, F, B, DE = never> {
 
 /** Makes the `next`, `stream` and `history` of an event module. */
 export const make = <T, F, A, B, DE = never>(spec: Spec<T, F, A, B, DE>): EventModule<T, F, B, DE> => {
-  const prepare = (target: T, filter: F | undefined, operation: string) =>
-    Effect.suspend(() => spec.prepare(target, filter, operation)).pipe(
+  const prepare = (target: T, filter: F | undefined, operation: string, forNext = false) =>
+    Effect.suspend(() => spec.prepare(target, filter, operation, forNext)).pipe(
       Effect.map((prepared) => ({
         prepared,
         kind: {
           operation,
           noun: spec.noun,
-          waitingFor: Events.describe(spec.noun, spec.describe?.(filter) ?? []),
+          waitingFor: forNext ? Events.describe(spec.noun, spec.describe?.(filter) ?? []) : undefined,
           deliver: prepared.deliver
         } satisfies Events.Kind<A, B>
       }))
     )
   const nextIn: EventModule<T, F, B, DE>["nextIn"] = (operation, target, filter, where, ended) =>
     Effect.flatMap(
-      prepare(target, filter, operation),
+      prepare(target, filter, operation, true),
       ({ kind, prepared }) =>
         Events.next(kind, prepared.channel, prepared.waitsFor ?? prepared.accepts, where, prepared.delivery, ended)
     )
