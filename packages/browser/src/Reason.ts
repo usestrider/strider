@@ -352,6 +352,7 @@ export class ViewportMismatch extends Schema.Error<ViewportMismatch>("@usestride
  * `error` preserves the original typed error, including its identity and custom fields, in this process.
  * Serialized diagnostics are a projection and do not promise lossless transport of arbitrary callback values.
  * Defects and interruption propagate as causes; step timeouts and ended targets retain their error types.
+ * The trigger description and diagnostic hint follow the active diagnostics preset.
  *
  * **Example** (Recovering a handler's original error)
  *

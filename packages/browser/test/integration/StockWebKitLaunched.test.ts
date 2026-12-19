@@ -1000,6 +1000,20 @@ describe("Stock WebKit, launched in automation mode", () => {
       timeout
     )
 
+    it.effect(
+      "returns a 100 MiB string from evaluateInMainWorld within the default deadline",
+      () =>
+        launched(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const length = 100 * 1024 * 1024
+          const value = yield* page.evaluateInMainWorld((size) => "a".repeat(size), length)
+          assert.strictEqual(value.length, length)
+          assert.strictEqual(value[0], "a")
+          assert.strictEqual(value[length - 1], "a")
+        })),
+      timeout
+    )
+
     it.effect("refuses what stock WebKit can't do, saying so", () =>
       launched(Effect.gen(function*() {
         const { origin } = yield* site

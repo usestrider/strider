@@ -1,6 +1,16 @@
 /** Scoped overlay handlers must validate ownership before doing any browser work. */
+import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Deadline, type Declaration, Expect, type Locator, Target } from "@usestrider/browser"
+import {
+  Browser,
+  Deadline,
+  type Declaration,
+  Diagnostics,
+  Expect,
+  type Locator,
+  Target,
+  Trace
+} from "@usestrider/browser"
 import { Protocol } from "@usestrider/browser/protocol"
 import * as Cause from "effect/Cause"
 import * as Clock from "effect/Clock"
@@ -8,11 +18,15 @@ import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
+import * as Zip from "effect/encoding/Zip"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as FileSystem from "effect/FileSystem"
+import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Result from "effect/Result"
 import * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
 import { TestClock } from "effect/testing"
 import { execFileSync } from "node:child_process"
 import type * as Access from "../src/internal/access.ts"
@@ -501,6 +515,23 @@ await runtime.dispose()
     }).pipe(Effect.scoped, Effect.provide(f.layer))
   })
 
+  it.effect("locator handler trigger and callback hints follow the active diagnostics preset", () => {
+    const f = fixture()
+    const local = "a[href='data:text/plain,handler-payload']"
+    const strict = "a[href='data:REDACTED']"
+    return Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* page.addLocatorHandler(page.locator(local), () => Effect.fail(`Could not dismiss ${local}`))
+      for (const preset of ["strict", "local"] as const) {
+        const error = yield* page.locator("#target").focus().pipe(Diagnostics.withPreset(preset), Effect.flip)
+        assert(error._tag === "LocatorError" && error.reason._tag === "LocatorHandlerFailed")
+        const selector = preset === "strict" ? strict : local
+        assert.strictEqual(error.reason.trigger, `page.locator(${JSON.stringify(selector)})`)
+        assert.strictEqual(error.reason.hint, `Could not dismiss ${selector}`)
+      }
+    }).pipe(Effect.scoped, Effect.provide(f.layer))
+  })
+
   it.effect("preserves typed callback errors whose message getter throws", () => {
     const f = fixture()
     return Effect.gen(function*() {
@@ -719,6 +750,72 @@ await runtime.dispose()
         assert.strictEqual((page.locator("body") as LocatorImpl).owner.page.execution, Execution.ordinary)
       }
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  for (const wait of ["callback", "disappearance"] as const) {
+    for (const deadline of ["direct", "cooperative"] as const) {
+      it.effect(`redacts the trigger in ${wait} timeout hints and trace exports when the ${deadline} deadline fires`, () => {
+        const f = fixture(false, false, true)
+        const steered = steeredClock()
+        return Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const directory = yield* fs.makeTempDirectoryScoped()
+          const page = yield* Browser.newPage()
+          const trace = yield* Trace.record(page).pipe(Diagnostics.withPreset("local"))
+          const query = "handler-query-value"
+          // A relative URL exercises locator redaction even in the exported error message.
+          const selector = `a[href='/overlay?token=${query}']`
+          const strictSelector = selector.replace(query, "REDACTED")
+          const expected = (selector: string) => {
+            const trigger = `page.locator(${JSON.stringify(selector)})`
+            return wait === "callback"
+              ? `Waiting for the locator handler callback for ${trigger}`
+              : `Waiting for the locator handler trigger ${trigger} to disappear`
+          }
+          const timeOut = Effect.fnUntraced(function*(preset?: Diagnostics.Preset) {
+            const entered = yield* Deferred.make<void>()
+            const stall = Effect.andThen(Deferred.succeed(entered, undefined), Effect.never)
+            if (wait === "disappearance") f.waitHidden(stall)
+            yield* page.addLocatorHandler(page.locator(selector), () => wait === "callback" ? stall : Effect.void)
+            const focus = page.locator("#target").focus().pipe(Deadline.within("100 millis"))
+            const action = yield* (preset === undefined ? focus : focus.pipe(Diagnostics.withPreset(preset))).pipe(
+              Effect.flip,
+              Effect.forkChild
+            )
+            yield* Deferred.await(entered)
+            yield* Effect.yieldNow
+            steered.advance(100)
+            // The cooperative timer precedes the handler wait's timer.
+            yield* steered.wake(deadline === "cooperative" ? 0 : 1)
+            const error = yield* Fiber.join(action)
+            assert(Deadline.isTimeout(error), String(error))
+            return error
+          })
+          const local = yield* timeOut("local").pipe(Effect.scoped)
+          assert.deepStrictEqual(local.hint, Option.some(expected(selector)))
+          const archive = yield* trace.exportTrace(`${directory}/strict.zip`).pipe(Diagnostics.withPreset("strict"))
+          const exported = yield* fs.stream(archive).pipe(
+            Stream.pipeThroughChannel(Zip.decode()),
+            Stream.filter((entry) => entry.header.path === "trace.trace"),
+            Stream.flatMap((entry) => Stream.decodeText(entry.body)),
+            Stream.mkString
+          )
+          assert.notInclude(exported, query)
+          const after = exported.trim().split("\n").map((line) => JSON.parse(line))
+            .find((event) => event.type === "after" && event.error?.message.includes(expected(strictSelector)))
+          assert.isDefined(after, exported)
+
+          const strict = yield* timeOut("strict").pipe(Effect.scoped)
+          assert.deepStrictEqual(strict.hint, Option.some(expected(strictSelector)))
+          const byDefault = yield* timeOut().pipe(Effect.scoped)
+          assert.deepStrictEqual(byDefault.hint, Option.some(expected(strictSelector)))
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(f.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+          Effect.provideService(BrowserClock.CurrentClock, steered.clock)
+        )
+      })
+    }
+  }
 
   it.effect(
     "keeps the locator handler disappearance hint when cooperative deadline interrupts an in-flight hidden check",

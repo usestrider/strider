@@ -131,39 +131,81 @@ const incomingOf = (name: string, parameters: GVariant.Value): Incoming | undefi
 /** The smallest body: a one-character name and its nul (`SocketConnection.cpp`). */
 const minimumBody = 2
 const maximumBody = 512 * 1024 * 1024
+const headerSize = 5
 
 /**
  * Reads frames from the bytes as they arrive: each call gives the messages the bytes so far complete. A message
  * whose name it doesn't know is skipped; a frame that doesn't parse throws `GVariant.GVariantError`.
+ *
+ * Framing takes linear time. Complete bodies in the current chunk are decoded in place. For a split body, copy
+ * the bytes retained across calls so the caller can reuse its buffer, then join the pieces once when it completes.
  */
 export const makeFrameReader = () => {
-  let buffer = new Uint8Array(0)
+  const header = new Uint8Array(headerSize)
+  let headerLength = 0
+  let bodySize = 0
+  let littleEndian = false
+  let pieces: Array<Uint8Array> = []
+  let bufferedSize = 0
   return (chunk: Uint8Array): ReadonlyArray<Incoming> => {
-    const joined = new Uint8Array(buffer.length + chunk.length)
-    joined.set(buffer)
-    joined.set(chunk, buffer.length)
-    buffer = joined
     const messages: Array<Incoming> = []
     let at = 0
-    while (buffer.length - at >= 5) {
-      const view = new DataView(buffer.buffer, buffer.byteOffset + at)
-      const size = view.getUint32(0, false)
-      if (size < minimumBody || size > maximumBody) throw new GVariant.GVariantError(`A frame of ${size} bytes`)
-      if (buffer.length - at < 5 + size) break
-      const littleEndian = (view.getUint8(4) & 1) === 1
-      const body = buffer.subarray(at + 5, at + 5 + size)
+    while (at < chunk.length) {
+      if (bodySize === 0) {
+        let view: DataView
+        if (headerLength === 0 && chunk.length - at >= headerSize) {
+          view = new DataView(chunk.buffer, chunk.byteOffset + at, headerSize)
+          at += headerSize
+        } else {
+          const take = Math.min(headerSize - headerLength, chunk.length - at)
+          header.set(chunk.subarray(at, at + take), headerLength)
+          at += take
+          headerLength += take
+          if (headerLength < headerSize) break
+          view = new DataView(header.buffer)
+          headerLength = 0
+        }
+        const size = view.getUint32(0, false)
+        if (size < minimumBody || size > maximumBody) throw new GVariant.GVariantError(`A frame of ${size} bytes`)
+        bodySize = size
+        littleEndian = (view.getUint8(4) & 1) === 1
+      }
+
+      const needed = bodySize - bufferedSize
+      if (chunk.length - at < needed) {
+        if (at < chunk.length) {
+          // The constructor copies even when the chunk is a Node Buffer, whose slice would alias it.
+          pieces.push(new Uint8Array(chunk.subarray(at)))
+          bufferedSize += chunk.length - at
+        }
+        break
+      }
+
+      const last = chunk.subarray(at, at + needed)
+      let body = last
+      if (bufferedSize > 0) {
+        body = new Uint8Array(bodySize)
+        let offset = 0
+        for (const piece of pieces) {
+          body.set(piece, offset)
+          offset += piece.length
+        }
+        body.set(last, offset)
+        pieces = []
+        bufferedSize = 0
+      }
+      at += needed
+      bodySize = 0
       const nul = body.indexOf(0)
       if (nul < 0) throw new GVariant.GVariantError("A frame without a name")
       const name = decoder.decode(body.subarray(0, nul))
-      if (name in incomingTypes) {
+      if (Object.hasOwn(incomingTypes, name)) {
         const type = incomingTypes[name]
         const parameters = type === undefined ? [] : GVariant.decode(type, body.subarray(nul + 1), littleEndian)
         const message = incomingOf(name, parameters)
         if (message !== undefined) messages.push(message)
       }
-      at += 5 + size
     }
-    buffer = buffer.slice(at)
     return messages
   }
 }
