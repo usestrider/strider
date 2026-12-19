@@ -937,7 +937,7 @@ export interface ScreenshotOptions {
   readonly scale: "css" | "device"
   /** A multiplier of a clip's image pixels, over `scale`: 1 unless a clip is given (`screenshot.clipScale`). */
   readonly clipScale: number
-  /** The default white background made transparent (`screenshot.omitBackground`). */
+  /** The default white background made transparent for PNG and WebP; ignored for JPEG (`screenshot.omitBackground`). */
   readonly omitBackground: boolean
 }
 

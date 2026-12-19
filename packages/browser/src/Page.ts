@@ -371,7 +371,9 @@ export type ScreenshotOptions = ScreenshotFormat & {
    */
   readonly scale?: "css" | "device" | undefined
   /**
-   * Make the default white background transparent.
+   * Make the default white background transparent. Applies only to PNG and WebP, and changes nothing on JPEG,
+   * which has no alpha channel; for PNG and WebP it is `Unsupported` on Firefox and stock WebKit
+   * (`screenshot.omitBackground`).
    *
    * @default false
    */
