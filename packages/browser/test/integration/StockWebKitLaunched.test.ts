@@ -868,13 +868,28 @@ describe("Stock WebKit, launched in automation mode", () => {
       "names itself, has its first tab, and drives a page with input the page trusts",
       () =>
         launched(Effect.gen(function*() {
-          const { origin } = yield* site
+          const { origin, crossSite } = yield* site
           const browser = yield* Browser.Browser
           assert.strictEqual(browser.info.product, "MiniBrowser (stock WebKit)")
           assert.strictEqual(browser.info.version, webkitgtk.version)
           // The browser's own first window, observed, as on every backend (Q141)
-          assert.strictEqual((yield* browser.defaultContext.pages).length, 1)
+          const pages = yield* browser.defaultContext.pages
+          assert.strictEqual(pages.length, 1)
+          const [first] = pages
+          assert(first !== undefined)
           yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* browser.defaultContext.control
+            yield* context.cookies.set({ name: "defaultHost", value: "yes", scope: { url: crossSite } })
+            const initial = yield* first.control
+            yield* initial.goto(crossSite, { waitUntil: "load" })
+            assert.deepStrictEqual(
+              (yield* context.cookies.list).map(({ domain, name }) => ({ domain, name })),
+              [{ domain: "localhost", name: "defaultHost" }]
+            )
+            assert.strictEqual(yield* initial.evaluateInMainWorld(() => document.cookie), "defaultHost=yes")
+            yield* context.cookies.clear
+            assert.strictEqual(yield* initial.evaluateInMainWorld(() => document.cookie), "")
+
             const page = yield* Browser.newPage()
             yield* page.goto(fixtureUrl(
               origin,

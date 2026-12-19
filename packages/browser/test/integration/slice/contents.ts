@@ -6954,7 +6954,12 @@ register(function (self, n) {
             })
             yield* context.cookies.clear
             assert.deepStrictEqual(yield* context.cookies.list, [])
-            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.cookie), "")
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                document.cookie
+              ),
+              ""
+            )
           }))
         }), timeout)
 
@@ -6978,13 +6983,13 @@ register(function (self, n) {
             )
 
             const subdomain = `http://sub.localhost:${port}/`
-            yield* page.route(`${subdomain}**`, () =>
-              Route.fulfill(HttpServerResponse.text("<p>sub</p>", { contentType: "text/html" })))
+            yield* page.route(
+              `${subdomain}**`,
+              () => Route.fulfill(HttpServerResponse.text("<p>sub</p>", { contentType: "text/html" }))
+            )
             yield* page.goto(subdomain, { waitUntil: "load" })
             assert.strictEqual(
-              yield* page.evaluateInMainWorld(() =>
-                document.cookie
-              ),
+              yield* page.evaluateInMainWorld(() => document.cookie),
               ""
             )
 
@@ -6994,9 +6999,7 @@ register(function (self, n) {
               { waitUntil: "load" }
             )
             assert.strictEqual(
-              (yield* jar.list).find((cookie) =>
-                cookie.name === "doc"
-              )?.domain,
+              (yield* jar.list).find((cookie) => cookie.name === "doc")?.domain,
               "localhost"
             )
             yield* jar.remove({ name: "doc" })

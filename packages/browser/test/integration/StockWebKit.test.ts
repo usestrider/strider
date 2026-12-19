@@ -309,6 +309,11 @@ describe("Stock WebKit, attached through its remote inspector", () => {
               sameSite: "lax"
             })
             assert.strictEqual(yield* tab.evaluateInMainWorld(() => document.title), title)
+            yield* context.cookies.clear
+            assert.deepStrictEqual(yield* context.cookies.list, [])
+            assert.strictEqual(yield* tab.evaluateInMainWorld(() => document.cookie), "")
+
+            // Clearing the listed cookies leaves the unvisited origin's cookie intact.
             yield* tab.goto(crossSite, { waitUntil: "load" })
             const [remote] = yield* context.cookies.list
             assert.isDefined(remote)

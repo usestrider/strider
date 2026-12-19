@@ -10,7 +10,7 @@ import * as Storage from "../../webkit-stock-protocol/Storage.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import { automationOf, pageHandleOf, processOfContext } from "./automation.ts"
-import { answered, contextOf, type PageEntry, type State, type TargetEntry } from "./state.ts"
+import { answered, contextOf, type PageEntry, type State } from "./state.ts"
 
 // ── Through pages ─────────────────────────────────────────────────────────────────────────────────────────
 
@@ -41,17 +41,16 @@ const cookiesOf = Effect.fnUntraced(function*(pages: ReadonlyArray<PageEntry>) {
   return [...seen.values()]
 })
 
-/** Clears the listed cookies through a page's target, each by a URL it's sent to. */
-const clearListedThrough = (target: TargetEntry, cookies: ReadonlyArray<Adapter.Cookie>) =>
-  Effect.forEach(cookies, (cookie) => {
-    const host = cookie.domain.startsWith(".") ? cookie.domain.slice(1) : cookie.domain
-    return Kit.protocol(
-      Page.deleteCookie({
-        cookieName: cookie.name,
-        url: `${cookie.secure ? "https" : "http"}://${host}${cookie.path}`
-      }).pipe(Protocol.on(target.session))
-    )
-  }, { discard: true })
+/** In a clear, an empty name can match every cookie at the listed domain and path. */
+const deleteListed = (session: Protocol.ProtocolSession, cookies: ReadonlyArray<Adapter.Cookie>) =>
+  Effect.forEach(
+    cookies,
+    ({ domain, name, path }) =>
+      Kit.protocol(Storage.deleteCookies({ filter: { name, domain, path } }).pipe(Protocol.on(session))),
+    {
+      discard: true
+    }
+  )
 
 // ── Attached ──────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -68,8 +67,8 @@ export const cookiesAttached = (state: State, _id: UserContext.Id) => cookiesOf(
 export const inspectorAttached = (state: State) => Effect.map(anyPage(state), (page) => page.session)
 
 export const clearCookiesAttached = Effect.fnUntraced(function*(state: State, id: UserContext.Id) {
-  const page = yield* anyPage(state)
-  yield* clearListedThrough(page.target!, yield* cookiesAttached(state, id))
+  const session = yield* inspectorAttached(state)
+  yield* deleteListed(session, yield* cookiesAttached(state, id))
 })
 
 // ── Launched ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -85,11 +84,11 @@ export const inspectorLaunched = Effect.fnUntraced(function*(state: State, id: U
   return process.anchorInspector
 })
 
-/** What the list shows, removed through a page: a context with none open lists none (QUIRKS.md, Q225). */
+/** What the list shows, removed through the inspector. A context with no open pages lists none. */
 export const clearCookiesLaunched = Effect.fnUntraced(
   function*(state: State, id: UserContext.Id, options?: { readonly page: Target.NavigableId }) {
-    const page = pagesIn(state, id)[0]
-    if (page === undefined) return
+    const pages = pagesIn(state, id)
+    if (pages.length === 0) return
     if (options !== undefined) {
       const seed = state.pages.get(options.page)
       if (seed === undefined || seed.context.id !== id) {
@@ -102,7 +101,8 @@ export const clearCookiesLaunched = Effect.fnUntraced(
       yield* automationOf(process, Automation.getAllCookies({ browsingContextHandle: handle }))
       return
     }
-    yield* clearListedThrough(page.target!, yield* cookiesLaunched(state, id))
+    const session = yield* inspectorLaunched(state, id)
+    yield* deleteListed(session, yield* cookiesOf(pages))
   }
 )
 
@@ -146,8 +146,5 @@ export const setCookies = Effect.fnUntraced(function*(inspector: Inspector, list
 export const deleteCookies = Effect.fnUntraced(function*(inspector: Inspector, list: ReadonlyArray<Adapter.Cookie>) {
   yield* requireNames(list)
   if (list.length === 0) return
-  const session = yield* inspector
-  for (const { domain, name, path } of list) {
-    yield* Kit.protocol(Storage.deleteCookies({ filter: { name, domain, path } }).pipe(Protocol.on(session)))
-  }
+  yield* deleteListed(yield* inspector, list)
 })
