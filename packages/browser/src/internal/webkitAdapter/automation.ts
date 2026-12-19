@@ -26,6 +26,8 @@ import { navigateByScript } from "./navigation.ts"
 import { beforeNavigation } from "./network.ts"
 import { promptClosed, promptOpened } from "./obligations.ts"
 import {
+  closeLock,
+  closingReason,
   type ContextEntry,
   contextOf,
   frameById,
@@ -653,6 +655,18 @@ export const createPageLaunched = Effect.fnUntraced(function*(state: State, id: 
   ))
 })
 
+const isTargetGone = (error: Adapter.AdapterError): boolean =>
+  error.reason._tag === "Protocol" && (
+    error.reason.error.reason._tag === "SessionEnded" ||
+    (error.reason.error.reason._tag === "Rejected" && error.reason.error.reason.reason === "NoSuchTarget")
+  )
+
+const closeGone = (state: State, page: PageEntry): Adapter.AdapterError =>
+  Kit.gone(
+    { _tag: "Page", id: page.id },
+    state.endedPages?.get(page.id) ?? closingReason(state, page) ?? new L1Target.Vanished({})
+  )
+
 export const closePageLaunched = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ClosePage) {
     const page = yield* livePageOf(state, id)
@@ -667,10 +681,26 @@ export const closePageLaunched = Effect.fnUntraced(
         )
       )
     }
-    const handle = yield* knownPageHandleOf(state, page)
-    const process = yield* processOfContext(state, page.context)
-    page.closing = new L1Target.PageClosed({ by: "command", reason: options.reason })
-    yield* automationOf(process, Automation.closeBrowsingContext({ handle }))
+    yield* closeLock(page).withPermits(1)(Effect.gen(function*() {
+      if (page.closeConfirmed) return
+      const live = yield* livePageOf(state, id)
+      const handle = yield* knownPageHandleOf(state, live).pipe(
+        Effect.mapError((error) => isTargetGone(error) ? closeGone(state, live) : error)
+      )
+      yield* livePageOf(state, id)
+      const process = yield* processOfContext(state, live.context)
+      const closing = new L1Target.PageClosed({ by: "command", reason: options.reason })
+      live.closing = closing
+      yield* automationOf(process, Automation.closeBrowsingContext({ handle })).pipe(
+        Effect.onError(() =>
+          Effect.sync(() => {
+            if (live.closing === closing) live.closing = undefined
+          })
+        ),
+        Effect.mapError((error) => isTargetGone(error) ? closeGone(state, live) : error)
+      )
+      live.closeConfirmed = true
+    }))
   }
 )
 

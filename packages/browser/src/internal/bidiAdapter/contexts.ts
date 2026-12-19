@@ -28,6 +28,7 @@ import * as Cleanup from "./cleanup.ts"
 import { applyCache, applyKind, recoverViewport } from "./declare.ts"
 import * as Preloads from "./preloads.ts"
 import {
+  closeLock,
   closingReason,
   type ContextEntry,
   contextOf,
@@ -590,53 +591,115 @@ const lastTab = (state: State, page: BrowsingContext.BrowsingContext) =>
     )
   )
 
+const isFrameGone = (error: unknown): boolean =>
+  Cleanup.sessionEnded(error) || (
+    error instanceof Protocol.ProtocolError &&
+    error.reason._tag === "Rejected" &&
+    error.reason.reason === "NoSuchFrame"
+  )
+
+const closeGone = (state: State, navigable: NavigableEntry): Adapter.AdapterError =>
+  Kit.gone(
+    { _tag: "Page", id: navigable.id },
+    state.endedPages.get(navigable.id) ?? closingReason(state, navigable) ?? new L1Target.Vanished({})
+  )
+
+const closeProtocol = <A>(
+  state: State,
+  navigable: NavigableEntry,
+  effect: Effect.Effect<A, Protocol.ProtocolError>
+): Effect.Effect<A, Adapter.AdapterError> =>
+  Effect.mapError(effect, (error) => isFrameGone(error) ? closeGone(state, navigable) : Kit.protocolError(error))
+
+const prepareClose = (state: State, navigable: NavigableEntry) => {
+  const windows = Windows.of(state)
+  const addBlank = (last: boolean) =>
+    openBlank(state, navigable.bidi).pipe(
+      Effect.tap((created) =>
+        Effect.sync(() => {
+          windows.pages.set(navigable.bidi, created.context)
+          windows.added.add(navigable.bidi)
+          if (last) windows.last.add(navigable.bidi)
+        })
+      )
+    )
+  // A page alone in a window Strider opened leaves the window idle for the next page, kept by a blank tab, unless
+  // Strider is disconnecting. Any other page, as a launched browser's first tab or an attached browser's, gets a
+  // blank tab too when it is the browser's last tab: Firefox answers the close of its last tab with success and
+  // keeps the tab, so its end would never come (the case is unspecified, w3c/webdriver-bidi#187). Its window is
+  // then idle, like one Strider opened. One close at a time decides, counts and adds its blank tab, on either path,
+  // so a page and a popup in its window closing together add one between them: a count after the page's blank tab
+  // sees it, and a count before it knows the page will add one (`lastTab`). The closes themselves aren't
+  // serialized across pages. A count or a blank tab that fails fails the close, which isn't sent
+  return Effect.suspend(() => {
+    if (windows.ending) return Effect.void
+    if (Windows.owes(state, navigable.bidi)) return addBlank(false)
+    if (windows.pages.has(navigable.bidi)) return Effect.void
+    return lastTab(state, navigable.bidi).pipe(Effect.flatMap((last) => last ? addBlank(true) : Effect.void))
+  }).pipe(windows.lock.withPermits(1))
+}
+
 export const closePage = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ClosePage) {
     const navigable = yield* navigableById(state, id)
-    const reason = new L1Target.PageClosed({ by: "command", reason: options.reason })
-    const closing = options.runBeforeUnload ? undefined : reason
-    if (closing !== undefined) navigable.closing = closing
-    else navigable.closeRequested = reason
-    const windows = Windows.of(state)
-    const addBlank = (last: boolean) =>
-      openBlank(state, navigable.bidi).pipe(
-        Effect.tap((created) =>
-          Effect.sync(() => {
-            windows.pages.set(navigable.bidi, created.context)
-            windows.added.add(navigable.bidi)
-            if (last) windows.last.add(navigable.bidi)
-          })
+    if (options.runBeforeUnload) {
+      if (navigable.closeConfirmed) return
+      const requested = navigable.closeRequested === undefined
+        ? new L1Target.PageClosed({ by: "command", reason: options.reason })
+        : undefined
+      if (requested !== undefined) navigable.closeRequested = requested
+      const clearRequested = Effect.sync(() => {
+        if (requested !== undefined && navigable.closeRequested === requested) {
+          navigable.closeRequested = undefined
+        }
+      })
+      yield* closeProtocol(
+        state,
+        navigable,
+        prepareClose(state, navigable).pipe(Effect.onError(() => clearRequested))
+      )
+      if (navigable.closeConfirmed) {
+        yield* clearRequested
+        return
+      }
+      const close = state.send(
+        BrowsingContext.close({ context: navigable.bidi, promptUnload: true })
+      ).pipe(Effect.onError(() => clearRequested))
+      // With a beforeunload prompt, the reply waits on the prompt's decision, so the close is started apart and the
+      // context's end reports it
+      state.buffer.start(close)
+      return
+    }
+    yield* closeLock(navigable).withPermits(1)(Effect.gen(function*() {
+      if (navigable.closeConfirmed) return
+      const live = yield* navigableById(state, id)
+      const closing = new L1Target.PageClosed({ by: "command", reason: options.reason })
+      live.closing = closing
+      const undo = Effect.fnUntraced(function*(cause: Cause.Cause<unknown>) {
+        if (live.closing !== closing) return
+        live.closing = undefined
+        if (Option.exists(Cause.findErrorOption(cause), isFrameGone)) return
+        if (!live.removed) yield* recoverViewport(state, { _tag: "Page", page: live.id })
+      })
+      yield* closeProtocol(
+        state,
+        live,
+        prepareClose(state, live).pipe(Effect.onError((cause) => Effect.ignore(undo(cause))))
+      )
+      if (live.removed) {
+        if (live.closing === closing) live.closing = undefined
+        return yield* Effect.fail(closeGone(state, live))
+      }
+      // A forced close has no prompt to wait on, and returns once Firefox answers it
+      yield* closeProtocol(
+        state,
+        live,
+        state.send(BrowsingContext.close({ context: live.bidi, promptUnload: false })).pipe(
+          Effect.onError((cause) => undo(cause))
         )
       )
-    // A page alone in a window Strider opened leaves the window idle for the next page, kept by a blank tab, unless
-    // Strider is disconnecting. Any other page, as a launched browser's first tab or an attached browser's, gets a
-    // blank tab too when it is the browser's last tab: Firefox answers the close of its last tab with success and
-    // keeps the tab, so its end would never come (the case is unspecified, w3c/webdriver-bidi#187). Its window is
-    // then idle, like one Strider opened. One close at a time decides, counts and adds its blank tab, on either path,
-    // so a page and a popup in its window closing together add one between them: a count after the page's blank tab
-    // sees it, and a count before it knows the page will add one (`lastTab`). The closes themselves aren't
-    // serialized. A count or a blank tab that fails fails the close, which isn't sent
-    const before = Effect.suspend(() => {
-      if (windows.ending) return Effect.void
-      if (Windows.owes(state, navigable.bidi)) return addBlank(false)
-      if (windows.pages.has(navigable.bidi)) return Effect.void
-      return lastTab(state, navigable.bidi).pipe(Effect.flatMap((last) => last ? addBlank(true) : Effect.void))
-    }).pipe(windows.lock.withPermits(1))
-    const undo = Effect.fnUntraced(function*(cause: Cause.Cause<unknown>) {
-      if (closing === undefined) navigable.closeRequested = undefined
-      if (navigable.closing !== closing) return
-      navigable.closing = undefined
-      if (Option.exists(Cause.findErrorOption(cause), Cleanup.sessionEnded)) return
-      if (!navigable.removed) yield* recoverViewport(state, { _tag: "Page", page: navigable.id })
-    })
-    yield* Kit.protocol(before.pipe(Effect.onError((cause) => Effect.ignore(undo(cause)))))
-    const close = state.send(
-      BrowsingContext.close({ context: navigable.bidi, promptUnload: options.runBeforeUnload })
-    ).pipe(Effect.onError((cause) => undo(cause)))
-    // With a beforeunload prompt, the reply waits on the prompt's decision, so the close is started apart and the
-    // context's end reports it; a forced close has no prompt to wait on, and returns once Firefox answers it
-    if (options.runBeforeUnload) return state.buffer.start(close)
-    yield* Kit.protocol(close)
+      live.closeConfirmed = true
+    }))
   }
 )
 

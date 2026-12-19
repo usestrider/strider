@@ -57,6 +57,10 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   /** The page: itself for a top-level context. */
   readonly page: NavigableEntry
   closing: L1Target.CloseReason | undefined
+  /** Serializes forced closes so concurrent calls send one close and keep the first reason. */
+  closeLock?: Semaphore.Semaphore | undefined
+  /** Set once `browsingContext.close` has answered, while the context's end event is still pending. */
+  closeConfirmed?: boolean | undefined
   /**
    * A close that runs `beforeunload` was sent and its prompt, if any, hasn't refused it: the context's end is the
    * command's, with its reason, unless its context was removed, whose end stays its own. Kept apart from `closing`,
@@ -760,6 +764,9 @@ export const closingReason = (state: State, page: NavigableEntry): L1Target.Clos
   page.closing ?? (page.context.removing
     ? new L1Target.PageClosed({ by: "userContextRemoved" })
     : page.closeRequested ?? state.browserEnd)
+
+/** Serializes forced closes of `navigable` so concurrent calls do not clobber `closing` or send duplicate closes. */
+export const closeLock = (navigable: NavigableEntry) => navigable.closeLock ??= Semaphore.makeUnsafe(1)
 
 /** Why a realm's page is closing, or its browser, for a call that fails before the realm is seen to end. */
 export const closingOf = (state: State, realm: RealmEntry) => (): L1Target.CloseReason | undefined =>

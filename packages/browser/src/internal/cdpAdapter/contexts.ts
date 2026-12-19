@@ -28,6 +28,8 @@ import { applyDownloads, restoreContext } from "./declare.ts"
 import { whileSwapping } from "./navigation.ts"
 import * as Responses from "./responses.ts"
 import {
+  closeLock,
+  closingReason,
   ContextEntry,
   contextLock,
   contextOf,
@@ -383,6 +385,23 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
   return page.id
 })
 
+const isTargetGone = (error: Protocol.ProtocolError): boolean =>
+  error.reason._tag === "SessionEnded" ||
+  (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchTarget")
+
+const closeGone = (state: State, page: PageEntry): Adapter.AdapterError =>
+  Kit.gone(
+    { _tag: "Page", id: page.id },
+    state.endedPages.get(page.id) ?? closingReason(state, page) ?? new L1Target.Vanished({})
+  )
+
+const closeProtocol = <A>(
+  state: State,
+  page: PageEntry,
+  effect: Effect.Effect<A, Protocol.ProtocolError>
+): Effect.Effect<A, Adapter.AdapterError> =>
+  Effect.mapError(effect, (error) => isTargetGone(error) ? closeGone(state, page) : Kit.protocolError(error))
+
 export const closePage = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ClosePage) {
     // A close that runs `beforeunload` can open a prompt, an event the page's initial sync would hold while Chromium
@@ -390,24 +409,52 @@ export const closePage = Effect.fnUntraced(
     // not wait on a sync a paused request or an open prompt holds up.
     const page = yield* (options.runBeforeUnload ? pageOf : pageNow)(state, id)
     if (options.runBeforeUnload) {
-      page.closeRequested = new L1Target.PageClosed({ by: "command", reason: options.reason })
-      yield* Kit.protocol(whileSwapping(Page.close().pipe(Protocol.on(page.target.session)))).pipe(
-        Effect.onError(() =>
-          Effect.sync(() => {
-            page.closeRequested = undefined
-          })
+      if (page.closeConfirmed) return
+      const requested = page.closeRequested === undefined
+        ? new L1Target.PageClosed({ by: "command", reason: options.reason })
+        : undefined
+      if (requested !== undefined) page.closeRequested = requested
+      yield* closeProtocol(
+        state,
+        page,
+        whileSwapping(Page.close().pipe(Protocol.on(page.target.session))).pipe(
+          Effect.onError(() =>
+            Effect.sync(() => {
+              if (requested !== undefined && page.closeRequested === requested) page.closeRequested = undefined
+            })
+          )
         )
       )
       return
     }
-    // Chromium answers a close sent while the page swaps documents, then drops it (QUIRKS.md, Q149). A page command
-    // it accepts says the swap is over; this one is the browser's, so it is answered with a dialog open or the
-    // page's script stuck
-    yield* Kit.protocol(whileSwapping(Page.getNavigationHistory().pipe(Protocol.on(page.target.session))))
-    page.closing = new L1Target.PageClosed({ by: "command", reason: options.reason })
-    yield* Kit.protocol(
-      Target.closeTarget({ targetId: page.targetId as Target.TargetID }).pipe(Protocol.on(state.root()))
-    )
+    yield* closeLock(page).withPermits(1)(Effect.gen(function*() {
+      if (page.closeConfirmed) return
+      const live = yield* pageNow(state, id)
+      // Chromium answers a close sent while the page swaps documents, then drops it (QUIRKS.md, Q149). A page command
+      // it accepts says the swap is over; this one is the browser's, so it is answered with a dialog open or the
+      // page's script stuck
+      yield* closeProtocol(
+        state,
+        live,
+        whileSwapping(Page.getNavigationHistory().pipe(Protocol.on(live.target.session)))
+      )
+      yield* pageNow(state, id)
+      const closing = new L1Target.PageClosed({ by: "command", reason: options.reason })
+      live.closing = closing
+      yield* closeProtocol(
+        state,
+        live,
+        Target.closeTarget({ targetId: live.targetId as Target.TargetID }).pipe(
+          Protocol.on(state.root()),
+          Effect.onError(() =>
+            Effect.sync(() => {
+              if (live.closing === closing) live.closing = undefined
+            })
+          )
+        )
+      )
+      live.closeConfirmed = true
+    }))
   }
 )
 
