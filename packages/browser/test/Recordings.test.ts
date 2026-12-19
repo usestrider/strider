@@ -233,7 +233,8 @@ describe("Trace.exportTrace", () => {
         {
           name: "Error",
           message: "Loading failed for the <script> with source “https://example.test/script.js#trace-fragment”."
-        }
+        },
+        { name: "Error", message: "Refused “javascript:void('script payload')” and ‘data:text/plain,data payload’." }
       ]
       const { local, strict } = yield* exportedPageErrors(exceptions)
       assert.deepStrictEqual(local, exceptions)
@@ -243,7 +244,8 @@ describe("Trace.exportTrace", () => {
           message: "Loading failed for the <script> with source “https://example.test/script.js?token=REDACTED”."
         },
         { name: "Error", message: "Loading failed for the <script> with source “https://example.test/script.js”." },
-        { name: "Error", message: "Loading failed for the <script> with source “https://example.test/script.js”." }
+        { name: "Error", message: "Loading failed for the <script> with source “https://example.test/script.js”." },
+        { name: "Error", message: "Refused “REDACTED” and ‘data:REDACTED’." }
       ])
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest("").pipe(Layer.provideMerge(NodeServices.layer)))))
 
