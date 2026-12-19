@@ -7,7 +7,7 @@
  *   reports `Lax` for it. `set` without one leaves it unset too, so a listed cookie sets back unchanged.
  *   `priority` is Chromium's alone, and only CDP reports a partition.
  * - **`remove`** reads the jar, filters it by the match, and has the adapter delete each cookie that matches, in its
- *   own partition: a browser by setting it again with an expiry in the past, the test backend by dropping it.
+ *   own partition.
  * - **`listFor`** filters the context's cookies as a top-level request to the URL would send them: by domain, path,
  *   `Secure` and expiry, and a partitioned cookie only in its own top-level site. `Secure` admits an `https:` or `wss:`
  *   URL, and any URL to a local host, as the browsers do: `localhost`, a host under it, either with a final dot,

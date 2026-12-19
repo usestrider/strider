@@ -233,8 +233,8 @@ export const connect: (
           Kit.unsupported("capability.virtualAuthenticator", "Native virtual authenticators require Chromium CDP")
         ),
       cookies: (context) => Storage.cookiesAttached(state, context),
-      setCookies: (context, list) => Storage.setCookiesAttached(state, context, list),
-      deleteCookies: (context, list) => Storage.setCookiesAttached(state, context, Adapter.expired(list)),
+      setCookies: (_context, list) => Storage.setCookies(Storage.inspectorAttached(state), list),
+      deleteCookies: (_context, list) => Storage.deleteCookies(Storage.inspectorAttached(state), list),
       clearCookies: (context) => Storage.clearCookiesAttached(state, context),
       permissionNames: (name) => [name],
       grantPermissions: refuse("permissions", Capabilities.noPermissions),
@@ -273,8 +273,8 @@ export const connect: (
       textInsertion: "editingCommand",
       dispatchInput: (page, events) => Input.dispatchInputLaunched(state, page, events),
       cookies: (context) => Storage.cookiesLaunched(state, context),
-      setCookies: (context, list) => Storage.setCookiesLaunched(state, context, list),
-      deleteCookies: (context, list) => Storage.setCookiesLaunched(state, context, Adapter.expired(list)),
+      setCookies: (context, list) => Storage.setCookies(Storage.inspectorLaunched(state, context), list),
+      deleteCookies: (context, list) => Storage.deleteCookies(Storage.inspectorLaunched(state, context), list),
       clearCookies: (context, options) => Storage.clearCookiesLaunched(state, context, options),
       setInputFiles: (node, files) => Input.setInputFilesLaunched(state, node, files),
       contentFrame: (node) => Input.contentFrameLaunched(state, node)
