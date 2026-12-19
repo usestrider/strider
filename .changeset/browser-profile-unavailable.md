@@ -2,11 +2,8 @@
 "@usestrider/browser": minor
 ---
 
-Added `Browser.ProfileUnavailable` (`{ path, hint, cause? }`) to `Browser.BrowserErrorReason` for pre-spawn profile filesystem failures across all launchers, replacing `Browser.ConnectionFailed` (`stage: "refused"`) at four sites:
+Browser launches now fail with `Browser.ProfileUnavailable` when Strider can't create or resolve a profile directory or read, restore, or write a profile file before the browser starts. This covers both `userDataDir` and temporary profiles.
 
-- Creating or resolving a `userDataDir` before starting Chromium, Firefox, or WebKit.
-- Creating a temporary profile in `temporaryDirectory` or the system temporary directory.
-- Reading `user.js` or `prefs.js`, restoring leftover `prefs.js`, or writing `user.js` before starting Firefox, with accurate read, restore, and write hints and file paths.
-- Reading an existing `DevToolsActivePort` before starting port-mode Chromium.
+If you caught `ConnectionFailed` with `stage: "refused"` for profile failures, handle `ProfileUnavailable` on `BrowserError.reason` for those failures now. Use `reason.path` and `reason.hint` to diagnose the failing operation and `reason.cause` for the underlying filesystem error when available.
 
-An already-existing unwritable `userDataDir` on Chromium still spawns and reports the browser's exit rather than `ProfileUnavailable`.
+If Chromium starts with an existing read-only `userDataDir` and exits before it is ready, the launch reports `ProcessExited`.

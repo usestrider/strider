@@ -907,12 +907,15 @@ export const TracerDisabledWhen: Context.Reference<Predicate.Predicate<Operation
 export const TraceProtocolCommands: Context.Reference<boolean> = Tracing.TraceProtocolCommands
 
 /**
- * Reason for a launch whose profile directory couldn't be created, read, or written before the browser started.
+ * Reason for a launch that couldn't create or resolve the profile directory or read, restore, or write a profile
+ * file before the browser started.
  *
  * **Details**
  *
- * `path` is the directory or profile file that failed (empty when the system temporary directory failed without
- * naming a path), and `cause` is the underlying filesystem error when there is one.
+ * `path` identifies the directory or file involved. If temporary profile creation fails, `path` is the parent
+ * supplied as `temporaryDirectory`, if set. Otherwise, it is the path reported by the filesystem, which can be a
+ * name prefix, or an empty string if the filesystem reports no path. `cause` carries the underlying filesystem
+ * error when available.
  *
  * @stability unstable
  * @category reasons
