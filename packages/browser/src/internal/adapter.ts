@@ -358,7 +358,8 @@ export type Fact =
     readonly request: NetworkRequest.NetworkRequest
     /**
      * The page a request was sent in when its initiator names no frame: a WebSocket handshake's, whose events name
-     * the page's target but not the frame whose document opened the socket.
+     * the page's target but not the frame whose document opened the socket, or a stock WebKit request for a subframe
+     * removed in flight before committing.
      */
     readonly page?: Target.NavigableId | undefined
     /**
