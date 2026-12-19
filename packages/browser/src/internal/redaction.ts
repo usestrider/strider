@@ -245,10 +245,11 @@ export const endpoint = (endpoint: string, preset: Diagnostics.Preset): string =
 }
 
 const locatorAttributeStart =
-  /(?<attribute>(?<![\w.:\\|-])(?<name>(?:\*?\|)?[a-zA-Z][\w.-]*(?:(?:\\?:|\|)[a-zA-Z][\w.-]*)?)\s*[~|^$*]?=\s*(?<quote>["'])\s*)/
-const xpathContainsStart = /(?<contains>\bcontains\s*\(\s*@(?<xpathName>[a-zA-Z][\w.:-]*)\s*,\s*(?<xpathQuote>["'])\s*)/
+  /(?<attribute>(?<![\w.:\\|-])(?<name>(?:\*?\|)?[a-zA-Z][\w.-]*(?:(?:\\?:|\|)[a-zA-Z][\w.-]*)?)\s*(?<operator>[~|^$*]?=)\s*(?<quote>["'])\s*)/
+const xpathAttributeStart =
+  /(?<xpathAttribute>\b(?<xpathMatcher>contains|starts-with)\s*\(\s*@(?<xpathName>[a-zA-Z][\w.:-]*)\s*,\s*(?<xpathQuote>["'])\s*)/
 const locatorUrlStart = /\b(?<scheme>[a-zA-Z][a-zA-Z\d+.-]*):(?<authority>\/\/)?/
-const locatorTokens = [locatorAttributeStart, xpathContainsStart, locatorUrlStart].map((pattern) => pattern.source)
+const locatorTokens = [locatorAttributeStart, xpathAttributeStart, locatorUrlStart].map((pattern) => pattern.source)
   .join("|")
 const locatorUrlAttributes = new Set([
   "action",
@@ -268,7 +269,7 @@ const opaqueLocatorSchemes = new Set(["data", "javascript", "about", "blob", "vi
 const locatorString = /"(?:\\(?:["\\/bfnrt]|u[\da-fA-F]{4})|[^"\\\x00-\x1f])*"/
 
 /** Keeps the spelling of a relative path, which cannot be resolved without the page's base URL. */
-const strictLocatorReference = (raw: string): string => {
+const strictLocatorReference = (raw: string, queryFragment: boolean): string => {
   // oxlint-disable-next-line no-control-regex -- URL parsing trims leading and trailing C0 controls and spaces
   const reference = raw.replace(/[\t\r\n]/g, "").replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, "")
   if (/^[a-z][a-z\d+.-]*:/i.test(reference)) return strictUrlValue(reference) ?? "REDACTED"
@@ -283,11 +284,14 @@ const strictLocatorReference = (raw: string): string => {
     path = reference.slice(authority[0].length)
   }
   const withoutFragment = host + path.split("#", 1)[0]!
+  // Substring and suffix matchers can start inside the query. A slash before the first "=" identifies a path.
+  const barePrefix = queryFragment ? /^(&*)[^&/?#=\s]+=/.exec(withoutFragment)?.[1] : undefined
   const query = withoutFragment.indexOf("?")
-  if (query < 0) return withoutFragment
-  const params = new URLSearchParams(withoutFragment.slice(query + 1))
+  if (barePrefix === undefined && query < 0) return withoutFragment
+  const valuesStart = barePrefix?.length ?? query + 1
+  const params = new URLSearchParams(withoutFragment.slice(valuesStart))
   redactQuery(params)
-  return withoutFragment.slice(0, query + 1) + params.toString()
+  return withoutFragment.slice(0, valuesStart) + params.toString()
 }
 
 // https://html.spec.whatwg.org/multipage/images.html#parsing-a-srcset-attribute
@@ -295,20 +299,22 @@ const strictLocatorReference = (raw: string): string => {
 const srcsetCandidate = /([^,\t\n\f\r ][^\t\n\f\r ]*)(?:(?<!,)([^,]*))?/g
 const srcsetDescriptors = /^(?:[\t\n\f\r ]+(?:\d+[wh]|-?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?x))*[\t\n\f\r ]*$/i
 
-const strictLocatorAttribute = (name: string, value: string): string => {
+const strictLocatorAttribute = (name: string, value: string, queryFragment: boolean): string => {
   // A selector escape can encode a URL delimiter. Withhold the value when its URL syntax is ambiguous.
   if (value.includes("\\")) return "REDACTED"
-  if (name === "ping") return value.replace(/[^\t\n\f\r ]+/g, strictLocatorReference)
+  if (name === "ping") {
+    return value.replace(/[^\t\n\f\r ]+/g, (reference) => strictLocatorReference(reference, queryFragment))
+  }
   if (name === "srcset") {
     let malformed = false
     const shown = value.replace(srcsetCandidate, (_, token: string, descriptors: string | undefined) => {
       if (descriptors !== undefined && !srcsetDescriptors.test(descriptors)) malformed = true
       const reference = token.replace(/,+$/, "")
-      return strictLocatorReference(reference) + token.slice(reference.length) + (descriptors ?? "")
+      return strictLocatorReference(reference, queryFragment) + token.slice(reference.length) + (descriptors ?? "")
     })
     return malformed ? "REDACTED" : shown
   }
-  return strictLocatorReference(value)
+  return strictLocatorReference(value, queryFragment)
 }
 
 /** A quoted attribute can contain spaces and escaped quotes. An unquoted opaque URL can contain the remaining input. */
@@ -318,7 +324,7 @@ const redactLocator = (value: string, decodeStrings: boolean, selector = false):
   let result = ""
   let from = 0
   for (let match = starts.exec(value); match !== null; match = starts.exec(value)) {
-    const start = match.index + (match.groups?.attribute ?? match.groups?.contains ?? "").length
+    const start = match.index + (match.groups?.attribute ?? match.groups?.xpathAttribute ?? "").length
     result += value.slice(from, start)
     if (match[0].startsWith("\"")) {
       const decoded: string = JSON.parse(match[0])
@@ -358,7 +364,9 @@ const redactLocator = (value: string, decodeStrings: boolean, selector = false):
     if (attributeName === undefined) {
       result += strictUrlValue(raw) ?? "REDACTED"
     } else if (locatorUrlAttributes.has(attributeName)) {
-      result += strictLocatorAttribute(attributeName, raw)
+      const operator = match.groups?.operator
+      const queryFragment = operator === "*=" || operator === "$=" || match.groups?.xpathMatcher === "contains"
+      result += strictLocatorAttribute(attributeName, raw, queryFragment)
     } else {
       // The surrounding quotes already identify this as text inside an attribute.
       result += redactLocator(raw, false)
