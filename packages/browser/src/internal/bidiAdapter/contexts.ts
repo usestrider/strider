@@ -25,7 +25,7 @@ import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as Capture from "./capture.ts"
 import * as Cleanup from "./cleanup.ts"
-import { applyCache, applyKind, recoverViewport } from "./declare.ts"
+import { applyCache, applyKind, recoverScripts, recoverViewport } from "./declare.ts"
 import * as Preloads from "./preloads.ts"
 import {
   addCloseRequest,
@@ -467,7 +467,9 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
       context.removing = false
       if (Option.exists(Cause.findErrorOption(cause), Cleanup.sessionEnded)) return
       if (state.contexts.get(id) === context) {
-        yield* recoverViewport(state, { _tag: "UserContext", context: id })
+        const scope: Adapter.DeclarationScope = { _tag: "UserContext", context: id }
+        yield* recoverViewport(state, scope)
+        yield* recoverScripts(state, scope)
       }
     })
   ))
@@ -588,8 +590,12 @@ const lastTab = (state: State, page: BrowsingContext.BrowsingContext) =>
         if (info.context === page) return true
         if (Windows.owes(state, info.context)) return false
         const other = state.navigables.get(info.context)
-        return other !== undefined &&
-          (other.closing !== undefined || other.closePreparing === true || other.closeRequested !== undefined)
+        return other !== undefined && (
+          other.closing !== undefined ||
+          other.closePreparing === true ||
+          (other.promptPreparing ?? 0) > 0 ||
+          other.closeRequested !== undefined
+        )
       })
     )
   )
@@ -616,6 +622,13 @@ const closeProtocol = <A>(
   effect: Effect.Effect<A, Protocol.ProtocolError>
 ): Effect.Effect<A, Adapter.AdapterError> =>
   Effect.mapError(effect, (error) => isFrameGone(error) ? closeGone(state, navigable, error) : Kit.protocolError(error))
+
+const hasCloseActivity = (navigable: NavigableEntry): boolean =>
+  navigable.closeRequested !== undefined ||
+  navigable.closing !== undefined ||
+  navigable.closePreparing === true ||
+  navigable.closeConfirmed === true ||
+  (navigable.promptPreparing ?? 0) > 0
 
 const reclaimBlank = (state: State, navigable: NavigableEntry): Effect.Effect<void> => {
   const blank = Windows.refused(state, navigable.bidi)
@@ -665,35 +678,43 @@ export const closePage = Effect.fnUntraced(
     if (options.runBeforeUnload) {
       if (navigable.closeConfirmed) return
       const requested = new L1Target.PageClosed({ by: "command", reason: options.reason })
-      addCloseRequest(navigable, requested)
-      const rollbackRequest = (cause: Cause.Cause<Protocol.ProtocolError>) =>
-        Effect.suspend(() => {
-          removeCloseRequest(navigable, requested)
-          if (
-            navigable.removed ||
+      const reclaimIfIdle = (cause: Cause.Cause<Protocol.ProtocolError>) =>
+        Effect.suspend(() =>
+          navigable.removed ||
             Option.exists(Cause.findErrorOption(cause), isFrameGone) ||
-            navigable.closeRequested !== undefined ||
-            navigable.closing !== undefined ||
-            navigable.closePreparing === true
-          ) return Effect.void
-          return reclaimBlank(state, navigable)
-        })
+            hasCloseActivity(navigable)
+            ? Effect.void
+            : reclaimBlank(state, navigable)
+        )
+      navigable.promptPreparing = (navigable.promptPreparing ?? 0) + 1
+      let preparing = true
+      const finishPreparing = () => {
+        if (!preparing) return
+        preparing = false
+        const remaining = (navigable.promptPreparing ?? 1) - 1
+        navigable.promptPreparing = remaining > 0 ? remaining : undefined
+      }
       yield* closeProtocol(
         state,
         navigable,
-        prepareClose(state, navigable).pipe(Effect.onError(rollbackRequest))
+        prepareClose(state, navigable).pipe(
+          Effect.ensuring(Effect.sync(finishPreparing)),
+          Effect.onError(reclaimIfIdle)
+        )
       )
-      if (navigable.closeConfirmed) {
-        removeCloseRequest(navigable, requested)
-        return
-      }
-      if (navigable.removed) {
-        removeCloseRequest(navigable, requested)
-        return yield* Effect.fail(closeGone(state, navigable))
-      }
+      if (navigable.closeConfirmed) return
+      if (navigable.removed) return yield* Effect.fail(closeGone(state, navigable))
+      addCloseRequest(navigable, requested)
       const close = state.send(
         BrowsingContext.close({ context: navigable.bidi, promptUnload: true })
-      ).pipe(Effect.onError(rollbackRequest))
+      ).pipe(
+        Effect.onError((cause) =>
+          Effect.suspend(() => {
+            removeCloseRequest(navigable, requested)
+            return reclaimIfIdle(cause)
+          })
+        )
+      )
       // With a beforeunload prompt, the reply waits on the prompt's decision, so the close is started apart and the
       // context's end reports it
       state.buffer.start(close)
@@ -708,8 +729,12 @@ export const closePage = Effect.fnUntraced(
         live.closePreparing = undefined
         if (live.closing === closing) live.closing = undefined
         if (Option.exists(Cause.findErrorOption(cause), isFrameGone)) return
-        if (!live.removed && live.closeRequested === undefined) yield* reclaimBlank(state, live)
-        if (!live.removed) yield* recoverViewport(state, { _tag: "Page", page: live.id })
+        if (!live.removed && !hasCloseActivity(live)) yield* reclaimBlank(state, live)
+        if (!live.removed) {
+          const scope: Adapter.DeclarationScope = { _tag: "Page", page: live.id }
+          yield* recoverViewport(state, scope)
+          yield* recoverScripts(state, scope)
+        }
       })
       yield* closeProtocol(
         state,

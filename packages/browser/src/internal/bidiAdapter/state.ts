@@ -62,6 +62,11 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
    * so `lastTab` and `declare.ts` see the pending close without attributing an independent page end to `"command"`.
    */
   closePreparing?: boolean | undefined
+  /**
+   * Count of `runBeforeUnload: true` closes running `prepareClose` before sending `browsingContext.close`: visible to
+   * `lastTab` and blank-tab reclamation without attributing an external end to `"command"` or skipping declarations.
+   */
+  promptPreparing?: number | undefined
   /** Serializes forced closes so concurrent calls send one close and keep the first reason. */
   closeLock?: Semaphore.Semaphore | undefined
   /** Set once `browsingContext.close` has answered, while the context's end event is still pending. */

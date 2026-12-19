@@ -1297,7 +1297,7 @@ export interface AdapterConnection {
    * the beforeunload prompt returns once the command is sent. Its end is the page's fact, which L1 waits for.
    * Concurrent forced closes (`runBeforeUnload: false`) serialize per page so once one succeeds, later calls return
    * without resending and preserve its `reason`, while a refused or interrupted forced close rolls back its close
-   * state (including any spare tab or skipped viewport state on BiDi) so a queued forced close can proceed.
+   * state (including any spare tab or skipped page declarations on BiDi) so a queued forced close can proceed.
    * `runBeforeUnload` closes run outside that lock so a forced close still preempts an open prompt, keeping ordered
    * active prompt reasons and returning immediately once a forced close has been confirmed. A wire target-gone failure
    * (`NoSuchTarget`, `NoSuchFrame`, or `SessionEnded`) maps to `Gone` (preserving any recorded page end or
