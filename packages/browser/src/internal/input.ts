@@ -429,22 +429,44 @@ export const released = (state: State, definition: Keys.Definition): void => {
 
 const bits: Readonly<Record<Mouse.Button, number>> = { left: 1, right: 2, middle: 4, back: 8, forward: 16 }
 
-/** One move, press and release at the same point, with no other buttons held or modifier transitions. */
+const sameModifiers = (a: Adapter.Modifiers, b: Adapter.Modifiers): boolean =>
+  a.alt === b.alt && a.control === b.control && a.meta === b.meta && a.shift === b.shift
+
+/**
+ * One move followed by one or more press/release pairs at the same point, with the same button and modifiers and
+ * no other buttons held or modifier transitions.
+ */
 export const singleClick = (events: ReadonlyArray<Adapter.InputEvent>) => {
-  const [move, down, up] = events
+  if (events.length < 3 || events.length % 2 === 0) return undefined
+  const move = events[0]
+  const firstDown = events[1]
   if (
-    events.length !== 3 || move?._tag !== "Mouse" || down?._tag !== "Mouse" || up?._tag !== "Mouse" ||
+    move?._tag !== "Mouse" || firstDown?._tag !== "Mouse" ||
     move.type !== "move" || move.buttons !== 0 || move.button !== "none" || move.clickCount !== 0 ||
-    down.type !== "down" || down.button === "none" ||
-    down.buttons !== bits[down.button] || down.clickCount !== 1 ||
-    up.type !== "up" || up.button !== down.button || up.buttons !== 0 || up.clickCount !== 1 ||
-    move.x !== down.x || move.y !== down.y || up.x !== down.x || up.y !== down.y ||
-    [move, up].some((event) =>
-      event.modifiers.alt !== down.modifiers.alt || event.modifiers.control !== down.modifiers.control ||
-      event.modifiers.meta !== down.modifiers.meta || event.modifiers.shift !== down.modifiers.shift
-    )
+    firstDown.type !== "down" || firstDown.button === "none"
   ) return undefined
-  return [move, down, up] as const
+  const button = firstDown.button
+  const mask = bits[button]
+  const pairs: Array<
+    readonly [
+      Extract<Adapter.InputEvent, { readonly _tag: "Mouse" }>,
+      Extract<Adapter.InputEvent, { readonly _tag: "Mouse" }>
+    ]
+  > = []
+  for (let index = 1; index < events.length; index += 2) {
+    const count = (index + 1) / 2
+    const down = events[index]
+    const up = events[index + 1]
+    if (
+      down?._tag !== "Mouse" || up?._tag !== "Mouse" ||
+      down.type !== "down" || down.button !== button || down.buttons !== mask || down.clickCount !== count ||
+      down.x !== move.x || down.y !== move.y || !sameModifiers(down.modifiers, move.modifiers) ||
+      up.type !== "up" || up.button !== button || up.buttons !== 0 || up.clickCount !== count ||
+      up.x !== move.x || up.y !== move.y || !sameModifiers(up.modifiers, move.modifiers)
+    ) return undefined
+    pairs.push([down, up] as const)
+  }
+  return { move, pairs } as const
 }
 
 /** The modifier flags of what is held, with `extra`. */

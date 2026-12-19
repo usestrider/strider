@@ -3072,8 +3072,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const budget = record.budget
       const input = Runtime.inputInFlight()
       const checks = checksFor(defaults, options?.checks)
-      const reuseStability = checks.stable > 0 &&
-        (operation === "Locator.click" || operation === "Locator.check" || operation === "Locator.uncheck")
+      const reuseStability = checks.stable > 0
       const emulatesFocus = yield* Filters.supported(owner.runtime, "emulation.focus")
       // These actions happen in the round that applies them: once it is sent, the action may have happened, and
       // its answer says whether it did
@@ -3383,8 +3382,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           // A page that shows its actions draws this one, and waits, once, before the last check and the input; a trial
           // sends no input, so it has nothing to show
           const annotate = owner.page.execution.annotate
+          let annotatedAttempt = false
           if (annotate !== undefined && !annotated && options?.trial !== true && annotatedActions.has(operation)) {
             annotated = true
+            annotatedAttempt = true
             yield* annotate({
               title: `${operation.slice("Locator.".length)} ${this.displayName}`,
               point: first.value.response.point,
@@ -3692,13 +3693,14 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             )
           }).bind(this)
           const permitted = Effect.gen(function*() {
-            if (reuseStability) {
+            if (reuseStability && !annotatedAttempt) {
               const immediate = yield* owner.page.input.withPermitsIfAvailable(1)(
                 underPermit(first.value.response.stability)
               )
               if (Option.isSome(immediate)) return immediate.value
             }
-            // Queued input always takes new stability samples, even if the page hasn't rendered while waiting.
+            // Queued input, or an attempt that paused to annotate, always takes new stability samples, even if the
+            // page hasn't rendered while waiting.
             return yield* owner.page.input.withPermit(underPermit())
           })
           const outcome = yield* record.bound(permitted, () => hint()).pipe(
