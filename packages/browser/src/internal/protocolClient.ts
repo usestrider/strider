@@ -568,15 +568,17 @@ export const make: (
     )
     state.endedWith = reason
     if (state.key !== undefined && sessions.get(state.key) === state) sessions.delete(state.key)
+    // The reader detaches immediately. Ingestion retains the parent link through the child's folded end.
     state.parent?.children.delete(state)
     for (const child of state.children) end(child, why)
+    // Queue End before rejecting commands that can wake a sync and enqueue SyncFailed.
+    ingestion.end(state.ingest, reason, received)
     for (const entry of state.pending) {
       pending.delete(entry.id)
       settle(entry, "sessionEnded")
       if (entry.late === undefined) Deferred.doneUnsafe(entry.reply, Effect.fail(failure(reason)))
     }
     state.pending.clear()
-    ingestion.end(state.ingest, reason, received)
   }
 
   const failPending = (state: SessionState, why: Protocol.SessionEnded["why"]): void => {
@@ -897,7 +899,7 @@ export const make: (
       pending: new Set(),
       endedWith: undefined,
       handle,
-      ingest: ingestion.track(handle, parent !== undefined, received)
+      ingest: ingestion.track(handle, parent !== undefined, received, parent?.ingest)
     }
     parent?.children.add(state)
     if (key !== undefined) {
