@@ -511,4 +511,16 @@ describe("diagnostics for navigation and tag failures", () => {
       `About: our team at ${strictUrl}`
     )
   })
+
+  it("strict locator text withholds opaque URLs quoted in other attributes and redacts any-namespace URL attributes", () => {
+    const selector =
+      `[title="tel:+15550100;ext=private-tel"][aria-label='mailto:alice@example.test?body=private-mail']` +
+      `a[*|href="/reset?token=private-any-namespace"]`
+    expect(Redaction.locatorText(selector, "strict")).toBe(
+      `[title="REDACTED"][aria-label='REDACTED']a[*|href="/reset?token=REDACTED"]`
+    )
+    expect(Redaction.locatorDescription(`page.locator(${JSON.stringify(selector)})`, "strict")).not.toContain(
+      "private-"
+    )
+  })
 })
