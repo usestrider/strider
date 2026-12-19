@@ -362,6 +362,26 @@ describe("Navigation options validation", () => {
       }
     })).pipe(Effect.provide(Browser.layerTest(""))))
 
+  it.effect("a URL string passed as options or filter isn't echoed under the strict preset", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const frame = yield* page.frameById(page.id)
+      const secret = "https://user:hunter2@example.test/login?token=s3cr3t#frag"
+      const message = (exit: Exit.Exit<unknown, unknown>) => {
+        assert(Exit.isFailure(exit), `expected a failure, got ${String(exit)}`)
+        return (Cause.squash(exit.cause) as Error).message
+      }
+      const messages = [
+        message(yield* Effect.exit(page.goto("https://example.test/", secret as unknown as Page.GotoOptions))),
+        message(yield* Effect.exit(frame.goto("https://example.test/", secret as unknown as Page.GotoOptions))),
+        message(yield* Effect.exit(PageNavigation.next(page, secret as unknown as PageNavigation.NextFilter)))
+      ]
+      for (const text of messages) {
+        assert.include(text, "Invalid")
+        for (const leaked of ["hunter2", "s3cr3t", "#frag"]) assert.notInclude(text, leaked)
+      }
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
   it.live("Expect.toHaveURL dies with an error naming waitUntil on unknown waitUntil", () =>
     Effect.scoped(Effect.gen(function*() {
       const page = yield* Browser.newPage()
