@@ -104,6 +104,8 @@
             # Cairo keeps MiniBrowser's GTK4 window renderer from compiling llvmpipe shaders in each fresh
             # XDG_CACHE_HOME or probing host Vulkan ICDs. WebKitWebProcess still uses llvmpipe for WebGL/WebGL2.
             GSK_RENDERER = "cairo";
+            # Paint pages with Skia's CPU backend while keeping llvmpipe available for WebGL/WebGL2.
+            WEBKIT_SKIA_ENABLE_CPU_RENDERING = "1";
             # Minimal pinned GStreamer plugins for WebKitGTK audio/video playback; omit gst-plugins-bad
             # (its OpenAL plugin stalls on PipeWire and its VA plugin probes host VA-API)
             GST_PLUGIN_SYSTEM_PATH_1_0 = lib.makeSearchPath "lib/gstreamer-1.0" [
