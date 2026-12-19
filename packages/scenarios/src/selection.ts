@@ -27,3 +27,30 @@ export const supportedOn = <S extends { readonly chromiumOnly?: unknown }>(
   engine === "chromium"
     ? scenarios
     : scenarios.filter((scenario) => scenario.chromiumOnly === undefined)
+
+/**
+ * Which recordings `--record` or `--upload` acts on. Without `only`, every recording is selected; with `only`,
+ * the unique recordings of the selected scenarios are returned, failing when `only` has no scenario names or none
+ * of the selected scenarios use a recording.
+ */
+export const selectRecordings = <
+  R extends string,
+  S extends { readonly name: string; readonly recording?: R | undefined }
+>(
+  scenarios: ReadonlyArray<S>,
+  recordingNames: ReadonlyArray<R>,
+  only: string | undefined
+): ReadonlyArray<R> => {
+  if (only === undefined) return recordingNames
+  if (only.split(",").every((name) => name.trim() === "")) {
+    throw new Error("--only requires one or more comma-separated scenario names")
+  }
+  const selected = selectScenarios(scenarios, only, false)
+  const chosen = [
+    ...new Set(selected.flatMap((scenario) => scenario.recording === undefined ? [] : [scenario.recording]))
+  ]
+  if (chosen.length === 0) {
+    throw new Error(`None of the selected scenarios use a recording: ${selected.map((s) => s.name).join(", ")}`)
+  }
+  return chosen
+}

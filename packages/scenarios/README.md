@@ -123,14 +123,13 @@ Firefox omits Chromium's renderer CPU, Fetch interception and automation-tell di
 
 - **The local site** (`src/site.ts`), a page per scenario and the pages the measurements load, served on
   `127.0.0.1` for the run.
-- **A public demo site made for automation practice,** The Internet (`https://the-internet.herokuapp.com`, Sauce
-  Labs' `the-internet`, Apache-2.0): its login and its dynamic controls. It's visited live once by
-  `pnpm scenarios --record`, which records it with Strider's `Har.record`, and replayed by each library's own HAR
-  replay from then on, every request answered from the recording, so a run sends nothing to anyone. Each
-  program opens its own context and routes it to the recording: Strider with `Route.fromHar`, Playwright with
-  `routeFromHAR`.
+- **Public demo sites made for automation and scraping practice,** each visited live once by `pnpm scenarios --record` (recorded with Strider's `Har.record`) and replayed from its HAR by each library's own replay from then on, every request answered from the recording so a run sends nothing to anyone. Each program opens its own context and routes it to the recording: Strider with `Route.fromHar`, Playwright with `routeFromHAR`.
+  - **The Internet** (`https://the-internet.herokuapp.com/`, Sauce Labs' `the-internet`, Apache-2.0, `robots.txt` allows all): login (`the-internet`) and dynamic controls (`controls`) in the `the-internet` recording; TinyMCE iframe editor (`the-internet-iframe`), HTML drag and drop (`the-internet-drag`, Chromium-only because Strider's Firefox backend does not support native HTML drag and drop), infinite scroll (`the-internet-scroll`), and sortable data tables (`the-internet-tables`) in the separate `the-internet-workflows` recording.
+  - **SauceDemo** (`https://www.saucedemo.com/`, Sauce Labs' Swag Labs sample app, MIT, `robots.txt` allows all): login, price sort, cart add/remove, and checkout (`saucedemo`).
+  - **Books to Scrape** (`https://books.toscrape.com/`, Zyte's Web Scraping Sandbox, explicitly open to scraping): paginated scraping across Mystery and Historical Fiction categories (`books-toscrape`).
+  - **TodoMVC** (`https://todomvc.com/examples/react/dist/`, TasteJS TodoMVC React, MIT): adding, editing, toggling, filtering, and clearing todos (`todomvc`).
 
-  The recording is kept in a private R2 bucket, which the repository's public copy can't hold: it has the site's own
+  The recordings are kept in a private R2 bucket, which the repository's public copy can't hold: they have the sites' own
   files, which the repository doesn't redistribute. `recordings.json` commits each recording's name, SHA-256 and size,
   and the bucket holds each under `sha256/<hash>`. A run copies any recording that is missing from `.data/scenarios/`
   (git-ignored) or differs from the manifest out of the bucket, checks it against the manifest, and fails naming the
@@ -164,22 +163,34 @@ Ordinary runs never fetch a missing request live. `--only controls` checks the d
 the login pages used by other scenarios.
 
 `pnpm scenarios --record` visits the live sites, overwrites the ignored working recordings in `.data/scenarios/`,
-uploads each to the bucket under its hash, and rewrites `recordings.json`: commit that file with the refresh. Uploading
-needs the same four variables, which `pnpm scenarios:recorded --record` supplies; without them the recording is kept locally and the command fails
-saying it wasn't uploaded. `pnpm scenarios --upload` does the upload and the manifest alone, for the recordings already in `.data/scenarios/`, without visiting any site: use it to pin the recordings an earlier run was measured on. Run it as `pnpm scenarios:recorded --upload`; it fails naming any recording file that is missing. Preserve the old files outside that directory first, using a new evidence directory for each refresh. For example,
-from the repository root (choose an absolute `evidence` path that does not already exist):
+uploads each to the bucket under its hash, and rewrites `recordings.json`: commit that file with the refresh. Both
+`--record` and `--upload` honor `--only <scenarios>`, selecting only the unique recordings used by those scenarios and
+leaving every other entry in `recordings.json` untouched (failing if `--only` has no scenario names or none of the
+selected scenarios use a recording). Refreshing `the-internet-workflows` produces new server-generated paragraph text
+on `/infinite_scroll`, so update `the-internet-scroll`'s `expected` string in `src/scenarios.ts` (chunk count and the
+opening words of chunks 1 and 5) from the fresh recording and commit it alongside `recordings.json`. Before committing
+a refresh, validate every scenario that uses each refreshed recording so both libraries pass against the new HARs.
+Uploading needs the same four variables, which `pnpm scenarios:recorded --record` supplies; without them the recording
+is kept locally and the command fails saying it wasn't uploaded. `pnpm scenarios --upload` does the upload and the
+manifest alone, for the recordings already in `.data/scenarios/`, without visiting any site: use it to pin the
+recordings an earlier run was measured on. Run it as `pnpm scenarios:recorded --upload`; it fails naming any recording
+file that is missing. Preserve the old files outside that directory first, using a new evidence directory for each
+refresh. For example, from the repository root (choose an absolute `evidence` path that does not already exist):
 
 ```sh
 evidence=/absolute/path/to/recording-refresh
 mkdir -p "$evidence/before" "$evidence/after"
 cp -p .data/scenarios/*.har "$evidence/before/"
 sha256sum "$evidence"/before/*.har > "$evidence/before.sha256"
-pnpm scenarios --record > "$evidence/record.log" 2>&1
+pnpm scenarios:recorded --record > "$evidence/record.log" 2>&1
 cp -p .data/scenarios/*.har "$evidence/after/"
 sha256sum "$evidence"/after/*.har > "$evidence/after.sha256"
 sha256sum --check "$evidence/before.sha256"
-pnpm scenarios --only controls --runs 3 > "$evidence/controls.log" 2>&1
+pnpm scenarios:recorded --only the-internet,controls,saucedemo,books-toscrape,todomvc,the-internet-iframe,the-internet-drag,the-internet-scroll,the-internet-tables --runs 3 > "$evidence/validate.log" 2>&1
 ```
 
 Keep previously retained evidence unchanged. Compare both checksum manifests and retain the refresh log even if the
-live recording fails. The filtered validation prints its report and leaves the full `RESULTS.md` intact.
+live recording fails. For a selective `--only` refresh, validate every scenario backed by the refreshed recording(s)
+(and remember to update `the-internet-scroll`'s `expected` string in `src/scenarios.ts` whenever
+`the-internet-workflows` is refreshed). The filtered validation prints its report and leaves the full `RESULTS.md`
+intact.

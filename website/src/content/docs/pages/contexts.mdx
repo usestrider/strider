@@ -521,6 +521,8 @@ const lastVisit = Effect.fn("lastVisit")(function*(page: Page.Page) {
   `Unpartitioned`, and for a partition when a cookie it matches may be the top-level site's own.
 - Cookie values are `Redacted`.
 - A set cookie stays when the scope closes.
+- A `{ url }` scope accepts only `http:` and `https:` URLs (using the URL's host and default path); any other scheme
+  (such as `about:blank`, `data:`, or `file:`) or an unparseable URL fails `set` with `InvalidInput`.
 - A cookie's name may be empty (`name: ""`), and the browser sends it as its value alone. Firefox can't set one, so
   [`set`](/docs/api/browser/CookieJar#CookieJar) fails there with `Unsupported`, and so do `newContext` and
   `setStorageState` for a saved state that holds one, before they change anything.

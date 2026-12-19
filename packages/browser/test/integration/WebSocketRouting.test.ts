@@ -60,6 +60,7 @@ const closeRecorder = Effect.acquireRelease(
     server.on("upgrade", (request: http.IncomingMessage, socket: net.Socket) => {
       sockets.add(socket)
       socket.on("close", () => sockets.delete(socket))
+      socket.on("error", () => socket.destroy())
       socket.on("end", () => socket.end())
       const key = request.headers["sec-websocket-key"]
       const accept = createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64")

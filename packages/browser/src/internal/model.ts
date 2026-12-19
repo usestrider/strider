@@ -14,7 +14,6 @@
 import type * as DateTime from "effect/DateTime"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
-import type * as Exit from "effect/Exit"
 import type * as Fiber from "effect/Fiber"
 import type * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as Option from "effect/Option"
@@ -445,23 +444,25 @@ export interface PendingNavigation {
  */
 export { childPendingNavigation, pendingNavigation } from "./navigated.ts"
 
-/** An unconfirmed fill-guard removal tracked across pending navigations on its page. */
-export interface PendingFillGuard {
+/** An unconfirmed input-guard removal (fill guard or stray pointer guard) tracked across pending navigations on its page. */
+export interface PendingInputGuard {
   readonly document: Target.DocumentId
   readonly frame: Target.NavigableId
-  readonly removal: Fiber.Fiber<Exit.Exit<void, unknown>>
+  readonly removal: Fiber.Fiber<unknown, unknown>
+  /** Whether an unconfirmed cleanup failure permanently blocks page input (true for fill guards, false for stray pointer guards). */
+  readonly failOnError: boolean
   holding: boolean
   done: boolean
 }
 
 /**
- * Page-level native insertion guard cleanup state: active holds keeping `input` closed, whether an unconfirmed
- * cleanup failure permanently closed `input`, and removals still in flight across pending navigations.
+ * Page-level input guard cleanup state: active holds keeping `input` closed, whether an unconfirmed
+ * fill-guard cleanup failure permanently closed `input`, and removals still in flight across pending navigations.
  */
 export interface InputGuardState {
   holds: number
   broken: boolean
-  readonly pending: Set<PendingFillGuard>
+  readonly pending: Set<PendingInputGuard>
 }
 
 /** Everything about a page that changes: what the browser says of it, and the caller's settings for it. */
