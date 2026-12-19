@@ -5,7 +5,7 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, layer } from "@effect/vitest"
-import { AutoResolution, Browser, Dialog, Expect, FileChooser, FileInput, Route } from "@usestrider/browser"
+import { AutoResolution, Browser, Dialog, Expect, FileChooser, FileInput, Page, Route } from "@usestrider/browser"
 import { SocketConnector } from "@usestrider/browser/protocol"
 import { WebKit } from "@usestrider/browser/webkit"
 import * as Cause from "effect/Cause"
@@ -1078,5 +1078,62 @@ describe("Stock WebKit, launched in automation mode", () => {
           assert.strictEqual(yield* page.evaluateInMainWorld(() => document.title), "two")
         }))
       })), timeout)
+
+    it.effect(
+      "gives a popup its context's declared viewport under default system focus",
+      () =>
+        launched(Effect.gen(function*() {
+          const { origin } = yield* site
+          const context = yield* Browser.newContext({ emulation: { viewport: { width: 400, height: 500 } } })
+          const page = yield* context.newPage
+          yield* page.goto(fixtureUrl(origin, "<title>opener</title>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            ;(window as unknown as { _popup: Window | null })._popup = window.open("about:blank")
+          }).pipe(Page.withUserGesture)
+          const pages = yield* context.pages.waitFor((listed) => listed.length >= 2)
+          const popup = pages.find((each) => each !== page)!
+          assert.deepStrictEqual(yield* popup.viewportSize, Option.some({ width: 400, height: 500 }))
+          assert.deepStrictEqual(yield* popup.evaluateInMainWorld(() => [innerWidth, innerHeight]), [400, 500])
+        })),
+      timeout
+    )
+
+    it.effect(
+      "applies a context's extra headers, init script, and route when a discovered popup navigates",
+      () =>
+        launched(Effect.gen(function*() {
+          const served = yield* site
+          const context = yield* Browser.newContext({ emulation: { extraHTTPHeaders: { foo: "bar" } } })
+          yield* context.addInitScript(() => {
+            ;(window as unknown as { injected?: number }).injected = 123
+          })
+          const page = yield* context.newPage
+          yield* page.goto(fixtureUrl(served.origin, "<title>opener</title>"), { waitUntil: "load" })
+          const targetPath = `/fixture?html=${
+            encodeURIComponent("<title>popup</title><script>window.__seenAtParse = window.injected</script>")
+          }`
+          let routed = 0
+          yield* context.route(`${served.origin}/fixture*`, () =>
+            Effect.sync(() => {
+              routed++
+            }).pipe(Effect.andThen(Route.continue)))
+          yield* page.evaluateInMainWorld(() => {
+            window.open("about:blank")
+          }).pipe(Page.withUserGesture)
+          const pages = yield* context.pages.waitFor((listed) => listed.length >= 2)
+          const popup = pages.find((each) => each !== page)!
+          yield* popup.goto(`${served.origin}${targetPath}`, { waitUntil: "load" })
+          const request = served.served.find((each) => each.path === targetPath)
+          const values = yield* popup.evaluateInMainWorld(() => ({
+            injected: (window as unknown as { injected?: number }).injected,
+            seenAtParse: (window as unknown as { __seenAtParse?: number }).__seenAtParse
+          }))
+          assert.deepStrictEqual(
+            { foo: request?.headers["foo"], ...values, routed },
+            { foo: "bar", injected: 123, seenAtParse: 123, routed: 1 }
+          )
+        })),
+      timeout
+    )
   })
 })

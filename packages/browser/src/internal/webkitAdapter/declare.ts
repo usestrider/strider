@@ -54,6 +54,7 @@ const applyPageOverride = (
         const handle = yield* pageHandleOf(state, page)
         const process = yield* processOfContext(state, page.context)
         yield* resizeWindow(state, page, override)
+        if (page.ended || page.closing !== undefined) return
         if (override?._tag === "Viewport") yield* Viewport.confirm(process, handle, override)
         else {
           // Restoration without an override uses the saved original viewport.
@@ -66,12 +67,25 @@ const applyPageOverride = (
   }
 }
 
+type Sender = <M extends string, P>(
+  command: Protocol.Command<M, P, void>
+) => Effect.Effect<void, Protocol.ProtocolError>
+
+/** Writes a group during setup and runs its completion once all its replies succeed. */
+export type Stage = (
+  write: (send: Sender) => Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError>,
+  applied?: () => void
+) => Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError>
+
+const sendImmediately = (target: TargetEntry): Stage => (write, applied) =>
+  write(Protocol.on(target.session)).pipe(Effect.tap(() => Effect.sync(() => applied?.())))
+
 const applyTargetOverride = (
   target: TargetEntry,
   kind: Adapter.Override["_tag"],
-  override: Adapter.Override | undefined
+  override: Adapter.Override | undefined,
+  on: Sender = Protocol.on(target.session)
 ): Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError> => {
-  const on = Protocol.on(target.session)
   switch (kind) {
     case "Media": {
       const media = override?._tag === "Media" ? override : undefined
@@ -109,10 +123,10 @@ const applyTargetOverride = (
 
 // One application at a time per target reads the registry and sends its bundle, so an older bundle never lands
 // after a newer one
-const applyBootstrap = (state: State, target: TargetEntry) =>
-  (target.bootstrapLock ??= Semaphore.makeUnsafe(1)).withPermits(1)(writeBootstrap(state, target))
+const applyBootstrap = (state: State, target: TargetEntry, on: Sender = Protocol.on(target.session)) =>
+  (target.bootstrapLock ??= Semaphore.makeUnsafe(1)).withPermits(1)(writeBootstrap(state, target, on))
 
-const writeBootstrap = Effect.fnUntraced(function*(state: State, target: TargetEntry) {
+const writeBootstrap = Effect.fnUntraced(function*(state: State, target: TargetEntry, on: Sender) {
   const bundles = state.registry.bundles(placement(target.page))
   const main = bundles.get(Declarations.worldKey({ _tag: "Main" }))
   if (main?.hostBridges !== undefined) {
@@ -124,12 +138,14 @@ const writeBootstrap = Effect.fnUntraced(function*(state: State, target: TargetE
   const source =
     (state.automation === undefined ? "" : Engine.keepConstructors + Engine.keepWindow(true) + FileChooser.source) +
     (main?.source ?? "")
-  return yield* Page.setBootstrapScript(source === "" ? {} : { source }).pipe(
-    Protocol.on(target.session)
-  )
+  return yield* Page.setBootstrapScript(source === "" ? {} : { source }).pipe(on)
 })
 
-const applyIntercepts = Effect.fnUntraced(function*(state: State, target: TargetEntry) {
+const applyIntercepts = Effect.fnUntraced(function*(
+  state: State,
+  target: TargetEntry,
+  stage: Stage = sendImmediately(target)
+) {
   const intercepts = state.registry.intercepts(placement(target.page))
   const wanted = [
     ...intercepts.request.map((glob) => ({ url: Declarations.globSource(glob), stage: "request" as const })),
@@ -139,36 +155,45 @@ const applyIntercepts = Effect.fnUntraced(function*(state: State, target: Target
   const current = new Set(target.intercepts.map(key))
   const next = new Set(wanted.map(key))
   if (current.size === next.size && [...next].every((entry) => current.has(entry))) return
-  const on = Protocol.on(target.session)
-  for (const entry of target.intercepts) {
-    if (!next.has(key(entry))) {
-      yield* Network.removeInterception({ url: entry.url, stage: entry.stage, isRegex: true }).pipe(on)
+  const write = Effect.fnUntraced(function*(on: Sender) {
+    for (const entry of target.intercepts) {
+      if (!next.has(key(entry))) {
+        yield* Network.removeInterception({ url: entry.url, stage: entry.stage, isRegex: true }).pipe(on)
+      }
     }
-  }
-  if (wanted.length > 0 && target.intercepts.length === 0) {
-    yield* Network.setInterceptionEnabled({ enabled: true }).pipe(on)
-  }
-  for (const entry of wanted) {
-    if (!current.has(key(entry))) {
-      yield* Network.addInterception({ url: entry.url, stage: entry.stage, isRegex: true }).pipe(on)
+    if (wanted.length > 0 && target.intercepts.length === 0) {
+      yield* Network.setInterceptionEnabled({ enabled: true }).pipe(on)
     }
-  }
-  // Never disabled while a request is paused: its decision would have nowhere to go
-  if (wanted.length === 0 && (state.pausedRequests.get(target) ?? 0) === 0) {
-    yield* Network.setInterceptionEnabled({ enabled: false }).pipe(on)
-  }
-  target.intercepts = wanted
+    for (const entry of wanted) {
+      if (!current.has(key(entry))) {
+        yield* Network.addInterception({ url: entry.url, stage: entry.stage, isRegex: true }).pipe(on)
+      }
+    }
+    // Never disabled while a request is paused: its decision would have nowhere to go
+    if (wanted.length === 0 && (state.pausedRequests.get(target) ?? 0) === 0) {
+      yield* Network.setInterceptionEnabled({ enabled: false }).pipe(on)
+    }
+  })
+  yield* stage(write, () => {
+    target.intercepts = wanted
+  })
 })
 
-export const configureTarget = Effect.fnUntraced(function*(state: State, target: TargetEntry) {
+export const configureTarget = Effect.fnUntraced(function*(
+  state: State,
+  target: TargetEntry,
+  stage: Stage = sendImmediately(target)
+) {
   const overrides = state.registry.overrides(placement(target.page))
-  yield* Effect.forEach(
-    [...overrides].filter(([kind]) => !pageKinds.has(kind)),
-    ([kind, override]) => applyTargetOverride(target, kind, override),
-    { concurrency: "unbounded", discard: true }
+  yield* stage((on) =>
+    Effect.forEach(
+      [...overrides].filter(([kind]) => !pageKinds.has(kind)),
+      ([kind, override]) => applyTargetOverride(target, kind, override, on),
+      { concurrency: "unbounded", discard: true }
+    )
   )
-  yield* applyBootstrap(state, target)
-  yield* applyIntercepts(state, target)
+  yield* stage((on) => applyBootstrap(state, target, on))
+  yield* applyIntercepts(state, target, stage)
 })
 
 const pagesInScope = (state: State, scope: Adapter.DeclarationScope) =>

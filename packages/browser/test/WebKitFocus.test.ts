@@ -5,7 +5,9 @@ import type * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Semaphore from "effect/Semaphore"
+import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import * as TestClock from "effect/testing/TestClock"
 import * as Deadline from "../src/Deadline.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
@@ -14,6 +16,7 @@ import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Declarations from "../src/internal/declarations.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as WebKitAdapter from "../src/internal/webkitAdapter.ts"
 import * as Focus from "../src/internal/webkitAdapter/automation.ts"
 import { declare } from "../src/internal/webkitAdapter/declare.ts"
 import * as State from "../src/internal/webkitAdapter/state.ts"
@@ -23,6 +26,7 @@ import type * as WebKitAutomation from "../src/internal/webkitAutomation.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import * as L1Target from "../src/Target.ts"
 import type * as Automation from "../src/webkit-automation-protocol/Automation.ts"
+import { makeBrowser, type Sent } from "./utils/FakeBrowser.ts"
 
 const declaration: Adapter.Declaration = { _tag: "Override", override: { _tag: "FocusEmulation", enabled: true } }
 
@@ -51,6 +55,58 @@ const fixture = Effect.fnUntraced(function*(
     automation: { process: () => process }
   } as unknown as State.State
   return { state, process, first, second, handles, scope }
+})
+
+const popupFixture = Effect.fnUntraced(function*(
+  f: Effect.Success<ReturnType<typeof fixture>>,
+  reply: (method: string) => Effect.Effect<void, Protocol.ProtocolError> = () => Effect.void
+) {
+  const popup = {
+    ...f.second,
+    popup: true,
+    ready: yield* Deferred.make<void, Adapter.AdapterError>(),
+    main: { id: f.second.id, children: new Set() }
+  } as State.PageEntry
+  const sent: Array<string> = []
+  const target = {
+    page: popup,
+    ended: false,
+    intercepts: [],
+    session: {
+      key: "popup",
+      send: () => Effect.succeed({ result: { value: 1 } }),
+      start: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.sync(() => {
+          sent.push(command.method)
+          return Effect.suspend(() => reply(command.method)).pipe(
+            Effect.as({
+              result: command.method === "Page.getResourceTree"
+                ? { frameTree: { frame: { id: "frame", loaderId: "loader", url: "about:blank", securityOrigin: "" } } }
+                : { result: { value: "complete" } },
+              received: 9
+            })
+          )
+        })
+    }
+  } as unknown as State.TargetEntry
+  popup.target = target
+  f.state.pages.set(popup.id, popup)
+  let setup: Effect.Effect<unknown, unknown> | undefined
+  const emitted: Array<Parameters<State.State["buffer"]["emit"]>[0]["_tag"]> = []
+  const state = {
+    ...f.state,
+    frames: new Map(),
+    navigations: new Map(),
+    documents: new Map(),
+    buffer: {
+      emit: (event: Parameters<State.State["buffer"]["emit"]>[0]) => emitted.push(event._tag),
+      flush: Effect.void,
+      start: (effect: Effect.Effect<unknown, unknown>) => {
+        setup = effect
+      }
+    }
+  } as unknown as State.State
+  return { popup, target, state, sent, emitted, setup: () => setup }
 })
 
 // A created page whose inspector identity has already arrived and been paired.
@@ -737,47 +793,11 @@ describe("WebKit focus confirmation", () => {
         })
       })
       const f = yield* fixture(() => Effect.fail(error))
-      const popup = {
-        ...f.second,
-        popup: true,
-        ready: yield* Deferred.make<void, Adapter.AdapterError>(),
-        main: { id: f.second.id, children: new Set() }
-      } as State.PageEntry
-      const target = {
-        page: popup,
-        ended: false,
-        session: {
-          key: "popup",
-          send: () => Effect.succeed({ result: { value: 1 } }),
-          start: (command: { readonly definition: { readonly method: string } }) =>
-            Effect.succeed(Effect.succeed({
-              result: command.definition.method === "Page.getResourceTree"
-                ? { frameTree: { frame: { id: "frame", loaderId: "loader", url: "about:blank", securityOrigin: "" } } }
-                : { result: { value: 1 } },
-              received: 0
-            }))
-        }
-      } as unknown as State.TargetEntry
-      popup.target = target
-      f.state.pages.set(popup.id, popup)
-      let setup: Effect.Effect<unknown, unknown> | undefined
-      const state = {
-        ...f.state,
-        frames: new Map(),
-        navigations: new Map(),
-        documents: new Map(),
-        buffer: {
-          emit: () => {},
-          flush: Effect.void,
-          start: (effect: Effect.Effect<unknown, unknown>) => {
-            setup = effect
-          }
-        }
-      } as unknown as State.State
-      const snapshot = yield* Targets.snapshot(state, target, true, Effect.void)
+      const { popup, state, target, setup } = yield* popupFixture(f)
+      const snapshot = yield* Targets.snapshot(state, target, true, false)
       yield* snapshot.apply
-      assert.isDefined(setup)
-      const pairing = yield* Effect.exit(setup!)
+      assert.isDefined(setup())
+      const pairing = yield* Effect.exit(setup()!)
       assert.strictEqual(pairing._tag, "Failure", "the Automation pairing command was rejected")
       assert.include(JSON.stringify(pairing), "InternalError")
       const settled = yield* Deferred.isDone(popup.initialization!)
@@ -785,6 +805,152 @@ describe("WebKit focus confirmation", () => {
       const operation = yield* State.pageOf(state, popup.id).pipe(Effect.exit)
       assert.strictEqual(operation._tag, "Failure", "settling the gate must preserve the pairing failure")
     }))
+
+  it.effect("starts pairing a popup with a declared viewport under system focus", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture(() => Effect.never, false)
+      f.state.registry.add(f.scope, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 400, height: 500, deviceScaleFactor: 1, mobile: false }
+      }, f.state.ids.registration())
+      const { popup, setup, state, target } = yield* popupFixture(f)
+      assert.isFalse(Focus.focusEmulated(state, popup))
+      const snapshot = yield* Targets.snapshot(state, target, true)
+      yield* snapshot.apply
+      assert.isDefined(setup())
+      assert.isDefined(popup.initialization)
+      assert.isFalse(yield* Deferred.isDone(popup.initialization!))
+    }))
+
+  it.effect("writes a popup's initial-load declarations while the page proxy's pause reply is pending", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const connecting = yield* WebKitAdapter.connect(browser.transport, {
+        ownership: "launched",
+        sink: () => Effect.void,
+        automation: {
+          first: {
+            browserName: "MiniBrowser",
+            browserVersion: "2.54.1",
+            automation: { subscribe: () => Effect.succeed(Stream.empty) }
+          }
+        } as unknown as WebKitAutomation.Group
+      }).pipe(Effect.forkChild)
+      const enable = yield* browser.next
+      assert.strictEqual(enable.method, "Envelope.enable")
+      yield* browser.receive({ id: enable.id, result: {} })
+      const connection = yield* Fiber.join(connecting)
+      const scope = { _tag: "UserContext", context: connection.defaultContext } as const
+      yield* connection.declare(scope, {
+        _tag: "Override",
+        override: { _tag: "ExtraHeaders", headers: { foo: "bar" } }
+      })
+      yield* connection.declare(scope, {
+        _tag: "InitScript",
+        source: "window.injected = 123",
+        world: { _tag: "Main" },
+        phase: "user",
+        timing: "beforeAuthorScript",
+        workers: false,
+        after: []
+      })
+      yield* connection.declare(scope, { _tag: "Intercept", patterns: ["*"], phases: ["request"] })
+      yield* browser.receive({
+        method: "Envelope.pageProxyCreated",
+        params: { pageProxyId: "5", browserContextId: "default" }
+      })
+      const pause = yield* browser.next
+      assert.strictEqual(pause.method, "Target.setPauseOnStart")
+      yield* browser.receive({
+        pageProxyId: "5",
+        method: "Target.targetCreated",
+        params: { targetInfo: { targetId: "popup", type: "page" } }
+      })
+      const methods = [
+        "Page.enable",
+        "Page.getResourceTree",
+        "Network.enable",
+        "Network.setExtraHTTPHeaders",
+        "Page.setBootstrapScript",
+        "Network.setInterceptionEnabled",
+        "Network.addInterception",
+        "Runtime.enable",
+        "Console.enable",
+        "Worker.enable",
+        "Runtime.evaluate"
+      ]
+      yield* TestClock.adjust(0)
+      const pending = yield* browser.pending
+      const sentCommands = yield* Effect.replicateEffect(browser.next, pending)
+      yield* browser.lose("End of scripted inspector traffic")
+      yield* connection.closed
+      assert.deepStrictEqual(
+        sentCommands.map((sent) => {
+          assert.strictEqual(sent.method, "Target.sendMessageToTarget")
+          assert.strictEqual(sent.params?.targetId, "popup")
+          return (JSON.parse(sent.params!.message as string) as Sent).method
+        }),
+        methods,
+        "all setup writes must precede every reply"
+      )
+    }))
+
+  for (const reject of [false, true]) {
+    it.effect(`pipelines popup declarations before runtime and console replay (declaration rejection: ${reject})`, () =>
+      Effect.gen(function*() {
+        const f = yield* fixture(() => Effect.never, false)
+        f.state.registry.add(f.scope, {
+          _tag: "Override",
+          override: { _tag: "ExtraHeaders", headers: { foo: "bar" } }
+        }, f.state.ids.registration())
+        f.state.registry.add(f.scope, {
+          _tag: "InitScript",
+          source: "window.injected = 123",
+          world: { _tag: "Main" },
+          phase: "user",
+          timing: "beforeAuthorScript",
+          workers: false,
+          after: []
+        }, f.state.ids.registration())
+        f.state.registry.add(f.scope, {
+          _tag: "Intercept",
+          patterns: ["*"],
+          phases: ["request"]
+        }, f.state.ids.registration())
+        const error = new Protocol.ProtocolError({
+          reason: new Protocol.Rejected({
+            method: "Page.setBootstrapScript",
+            reason: "Unrecognized",
+            code: -32000,
+            description: "InternalError"
+          })
+        })
+        const { emitted, popup, sent, state, target } = yield* popupFixture(f, (method) => {
+          assert.strictEqual(sent.at(-1), "Runtime.evaluate", "setup must write every command before awaiting replies")
+          return reject && method === "Page.setBootstrapScript" ? Effect.fail(error) : Effect.void
+        })
+        const snapshot = yield* Targets.snapshot(state, target, true)
+        assert.strictEqual(snapshot.through, 9)
+        assert.deepStrictEqual(sent, [
+          "Page.enable",
+          "Page.getResourceTree",
+          "Network.enable",
+          "Network.setExtraHTTPHeaders",
+          "Page.setBootstrapScript",
+          "Network.setInterceptionEnabled",
+          "Network.addInterception",
+          "Runtime.enable",
+          "Console.enable",
+          "Worker.enable",
+          "Runtime.evaluate"
+        ])
+        yield* snapshot.apply
+        assert.include(emitted, reject ? "PageInitializationFailed" : "PageReady")
+        assert.notInclude(emitted, reject ? "PageReady" : "PageInitializationFailed")
+        const readiness = yield* Deferred.await(popup.ready).pipe(Effect.exit)
+        assert.strictEqual(readiness._tag, reject ? "Failure" : "Success")
+      }))
+  }
 
   it.effect("fails an operation waiting on a popup's setup once the popup closes", () =>
     Effect.gen(function*() {

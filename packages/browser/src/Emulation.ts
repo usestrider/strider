@@ -142,7 +142,10 @@ export type TimeZoneId = typeof TimeZoneId.Type
  * failure remains visible as a defect alongside the original failure. Ordinary scope release is non-failing:
  * confirmed gone pages need no restoration, and other release failures produce warnings. Cleanup reserves its
  * final second for measurement within the same five-second budget. Creation defaults are confirmed when a
- * page is created by an operation. Popup defaults are attempted but unconfirmed until explicitly emulated.
+ * page is created by an operation. Strider applies a popup's declared viewport as it discovers the window
+ * and attempts to confirm it before operations on the popup proceed. Confirmation failures produce a warning.
+ * On WebKitGTK the opener can read a viewport of 0 by 0 synchronously after `window.open("about:blank")`
+ * while the native window is still opening.
  *
  * A popup gets its context's viewport. On headless Linux and macOS Chromium, a popup whose opener gave `window.open`
  * both a `width` and a `height` (or `innerWidth` and `innerHeight`), and whose window confirms that size, keeps that
@@ -464,7 +467,8 @@ export interface Emulation {
    * Chromium also sends the scope's requests past a worker already registered, so it can be declared at any time
    * (`emulation.serviceWorkers.existing`). Firefox can't: it accepts the block only in the options of a new
    * context, where no worker can exist yet, and refuses it anywhere else with `Unsupported`. WebKit refuses it
-   * everywhere (`emulation.serviceWorkers`), since a popup there doesn't get the context's settings and could register.
+   * everywhere (`emulation.serviceWorkers`), since a popup's synchronous initial `about:blank` document can
+   * register before context init scripts can run.
    *
    * **Example** (Keeping a context's pages off service workers)
    *
