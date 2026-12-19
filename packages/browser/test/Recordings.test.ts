@@ -92,13 +92,18 @@ describe("Trace.exportTrace", () => {
       const prose = [
         "Invalid data: expected a number, got null.",
         "Sources include data: blob:, then other schemes.",
-        "The policy includes data:; it has other sources, too."
+        "The policy includes data:; it has other sources, too.",
+        // A word attached to the scheme in prose, with a later comma on its line
+        "Invalid data:missing field id, expected an object."
       ]
       const corsText = [
         `Access to fetch at '${url}' has been blocked by CORS policy for "data:text/plain,console payload".`,
         "Refused javascript:void('bare payload')",
         "Not allowed to navigate top frame to data URL: data:hello world,trace payload",
         "Not allowed to navigate top frame to data URL: data:text/plain; name=a/b,trace payload",
+        // The URL serializer keeps a header's leading space or semicolon, so the warning names the URL with it
+        "Not allowed to navigate top frame to data URL: data: hello world,trace payload",
+        "Not allowed to navigate top frame to data URL: data:; name=a b,trace payload",
         ...prose
       ].join("\n")
       const stack = [
@@ -158,6 +163,8 @@ describe("Trace.exportTrace", () => {
       const safeCorsText = [
         `Access to fetch at '${safeUrl}' has been blocked by CORS policy for "data:REDACTED".`,
         "Refused REDACTED",
+        "Not allowed to navigate top frame to data URL: data:REDACTED",
+        "Not allowed to navigate top frame to data URL: data:REDACTED",
         "Not allowed to navigate top frame to data URL: data:REDACTED",
         "Not allowed to navigate top frame to data URL: data:REDACTED",
         ...prose
