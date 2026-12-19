@@ -3,6 +3,7 @@ import { assert, describe, it } from "@effect/vitest"
 import {
   AutoResolution,
   Browser,
+  Diagnostics,
   Dialog,
   FileChooser,
   FileInput,
@@ -54,7 +55,7 @@ const routed = (
       }
     })))
   })
-  const pause = Effect.fnUntraced(function*(page: Page.Page) {
+  const pause = Effect.fnUntraced(function*(page: Page.Page, url = "https://example.com/original") {
     yield* send({
       _tag: "ObligationOpened",
       obligation: "request-contract" as Adapter.ObligationId,
@@ -66,7 +67,7 @@ const routed = (
         request: new NetworkRequest.NetworkRequest({
           hop: "Q1.0" as NetworkRequest.HopId,
           method: "GET",
-          url: "https://example.com/original" as NetworkRequest.NetworkRequest["url"],
+          url: url as NetworkRequest.NetworkRequest["url"],
           headerFields: [],
           headers: Headers.fromInput(headers),
           resourceType: "fetch",
@@ -82,6 +83,70 @@ const routed = (
   })
   return { connection, pause }
 }
+
+describe("route diagnostics", () => {
+  const requestUrl = "https://example.test/original?token=request-query-marker"
+  const changedUrl = "http://example.test/replacement?token=changed-query-marker"
+  const invalidUrl = "https://example.test:invalid-port-marker/replacement"
+
+  for (const preset of ["strict", "local"] as const) {
+    for (
+      const { name, pattern, decide, diagnostic, markers } of [
+        {
+          name: "failed handler",
+          pattern: /request-query-marker|pattern-only-marker/,
+          decide: () => Effect.fail("synthetic handler failure"),
+          diagnostic: "it failed",
+          markers: ["request-query-marker", "pattern-only-marker"]
+        },
+        {
+          name: "changed scheme",
+          pattern: "https://example.test/**",
+          decide: () => Route.continueWith(HttpClientRequest.setUrl(changedUrl)),
+          diagnostic: "has another scheme",
+          markers: ["request-query-marker", "changed-query-marker"]
+        },
+        {
+          name: "unparseable rewrite",
+          pattern: "https://example.test/**",
+          decide: () => Route.continueWith(HttpClientRequest.setUrl(invalidUrl)),
+          diagnostic: "its URL doesn't parse",
+          markers: ["request-query-marker"]
+        }
+      ]
+    ) {
+      it.effect(`formats the ${name} warning under ${preset}`, () => {
+        const fixture = routed()
+        const reports: Array<string> = []
+        return Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          // The model fiber handles the paused request outside the registration's preset.
+          yield* page.route(pattern, decide).pipe(Diagnostics.withPreset(preset))
+          assert.deepStrictEqual(yield* fixture.pause(page, requestUrl), [
+            { _tag: "Continue", overrides: Option.none() }
+          ])
+          const report = reports.join("\n")
+          assert.include(report, diagnostic)
+          if (preset === "local") {
+            for (const marker of markers) assert.include(report, marker)
+          } else {
+            assert.deepStrictEqual(
+              [...markers, "invalid-port-marker"].filter((marker) => report.includes(marker)),
+              [],
+              report
+            )
+          }
+        })).pipe(
+          Effect.provide(fixture.connection),
+          Effect.provideService(
+            Logger.CurrentLoggers,
+            new Set([Logger.make((entry) => reports.push(JSON.stringify(Logger.formatStructured.log(entry))))])
+          )
+        )
+      })
+    }
+  }
+})
 
 describe("decision Effects", () => {
   it.effect("resolves every Route constructor to its wire decision", () =>
