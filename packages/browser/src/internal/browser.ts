@@ -755,6 +755,10 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
         }
         preparedCertificates = prepared
       }
+      const emulationFields = Emulation.fields(options?.emulation ?? {}, !(mode !== undefined && "context" in mode))
+      if (emulationFields instanceof Reason.InvalidInput) {
+        return yield* Effect.fail(contextError(operation, emulationFields, id))
+      }
       const ownerScope = yield* Effect.scope
       const reclaimable = mode !== undefined
       const adopt = mode !== undefined && "context" in mode && mode.adopt === true
@@ -1036,14 +1040,10 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
         : undefined
       // The options that are declarations, held for the context's life, before its first page
       if (options?.emulation !== undefined || focus === "emulated" || options?.bypassCSP === true) {
-        const fields = Emulation.fields(options?.emulation ?? {}, !(mode !== undefined && "context" in mode))
-        if (!Array.isArray(fields)) {
-          return yield* Effect.fail(contextError(operation, fields as Reason.InvalidInput, id))
-        }
         yield* Emulation.declare(
           { runtime, scope, operation, retiring: () => retiring },
           [
-            ...fields,
+            ...emulationFields,
             ...(focus === "emulated"
               ? [{ capability: "emulation.focus", override: { _tag: "FocusEmulation", enabled: true } } as const]
               : []),

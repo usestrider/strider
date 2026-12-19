@@ -357,7 +357,7 @@ transport ─► dispatcher ─► per-session ordered fold ─► publisher ─
 interface BackendAdapter {
   readonly info: BackendInfo                                     // product, version, protocol revision
   readonly capabilities: SubscriptionRef<CapabilitySet>          // static profile, refined by probed evidence
-  connect(transport: Transport): Effect<AdapterConnection, BrowserError, Scope>   // ConnectionFailed, IncompatibleRevision
+  connect(transport: Transport): Effect<AdapterConnection, BrowserError, Scope>   // ConnectionFailed, ProcessExited, IncompatibleRevision
 }
 interface AdapterConnection {
   readonly model: ModelSink                                      // feeds the L1 fold: created/ended/changed facts with evidence
@@ -559,6 +559,7 @@ Adapter responsibilities:
     `DevTools listening on ws://…` line names the endpoint (on `[::1]` when IPv4's port is taken), and
     `Cannot start http server for devtools` fails the launch at once with `ConnectionFailed`, naming the port.
     Before spawning for port transport, the launcher snapshots the parsed endpoint; when it reads `DevToolsActivePort`, it waits for a complete endpoint with a different port or browser UUID; formatting changes do not establish readiness. A missing or partial initial file provides no prior endpoint; other snapshot read failures fail launch with `ProfileUnavailable` before spawning. Caller-owned profile files are never removed. The existing launch deadline and child-exit checks bound the wait, including when a profile is already in use. stderr is kept for `ProcessExited`.
+  - **Browser exit during launch.** A Chromium port or Firefox launch that gets a WebSocket refusal, or a launched Chromium or Firefox connection that drops during the protocol handshake, waits up to the launch deadline for confirmation that the browser exited. A confirmed exit fails with `ProcessExited`, including the exit code when available and the stderr collected by the deadline. If the exit is still unconfirmed at the deadline, the launch fails with `ConnectionFailed`, keeping the original refusal or handshake detail. Attached connections and other handshake errors fail with `ConnectionFailed` immediately. The launch also watches for exit while it waits for the browser's listening line or handshake reply, so it can report `ProcessExited` even if another process keeps stderr or the connection open.
 - **Tests:** a conformance suite of 23 tests (24 since history was added) written against the contract, with a local site (`test/integration/adapter/`), and 6 more for Chromium alone. They cover:
   - pages, frames, and out-of-process frames, orphans, and popups with init scripts before author script;
   - outcomes: commit, same-document, no content, failure, redirect hops;
@@ -1096,6 +1097,7 @@ Adapter responsibilities:
 
 - **GVariant** (`internal/gvariant.ts`). Encodes and decodes from type strings, with GVariant's alignment and framing offsets: the basic types, strings, variants, maybes, arrays, tuples, and dictionary entries, as `boolean`, `number`, `bigint`, `string`, `{ type, value }`, `null`, and arrays. Encoding is little-endian; decoding takes either; malformed data throws `GVariantError`.
 - **The socket** (`internal/webkitInspectorSocket.ts`). A frame is the body's size in four big-endian bytes, a flags byte (bit 0, little-endian), the message's name, a nul, and its parameters. `connect` takes an Effect `Socket` the program made, so the library opens no connection of its own, and gives `send`, the server's messages as a stream, and `closed`. It reads `DidStartAutomationSession`, `SetTargetList`, `SendMessageToFrontend`, and `DidClose`, and writes `StartAutomationSession`, `Setup`, `SendMessageToBackend`, and `FrontendDidClose`; a message it doesn't know is skipped, a frame that doesn't parse loses the connection.
+  The reader checks that the unsigned body size is between 2 bytes and 512 MiB as soon as it has the five-byte header. It reads complete bodies directly from the incoming chunk. For a split body, it copies bytes it needs to keep between reads and assembles them once when the body is complete, so framing takes time proportional to the bytes received.
 - **The protocol** (Code generation, Built for WebKit's Automation protocol).
 - **The debugger's cost** (Q207). With the debugger attached, a benchmark page's JavaScript ran about 80% slower, and a symbolic breakpoint can't read a prompt's default value. By the maintainer's decision, the adapter learns no dialog's kind, and reports one as `Dialog.Unknown` (Q206).
 - **Settled while building.** **The socket is the program's,** an Effect `Socket`: Effect has no service that opens a TCP connection to a port chosen at run time, so `WebKit.layer` will need one the program provides, which `NodeSocket.makeNet` satisfies.
