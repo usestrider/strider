@@ -813,6 +813,17 @@ describe("Additional wired APIs, traces, and edge cases", () => {
           )
           if (cookieErr._tag === "CookieJarError") check(cookieErr, "CookieJar.listFor")
 
+          const setCookieErr = yield* context.cookies.set({
+            name: "session",
+            value: "1",
+            scope: { url: bad as unknown as string }
+          }).pipe(
+            Diagnostics.withPreset(preset),
+            Effect.flip
+          )
+          assert.strictEqual(setCookieErr._tag, "CookieJarError")
+          if (setCookieErr._tag === "CookieJarError") check(setCookieErr, "CookieJar.set")
+
           const baseErr = yield* Browser.newContext({ baseURL: bad as unknown as string }).pipe(
             Diagnostics.withPreset(preset),
             Effect.flip
@@ -868,6 +879,28 @@ describe("Additional wired APIs, traces, and edge cases", () => {
       }
     })).pipe(Effect.provide(Browser.layerTest(""))))
 
+  it.effect("CookieJar.set reads a getter-backed scope.url only once", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cookies } = yield* Browser.newContext()
+      for (
+        const raw of [
+          `http://reader:${password}@example.test:badport/app?token=${token}`,
+          `ftp://reader:${password}@example.test/app?token=${token}#frag`,
+          "https://example.test/app"
+        ]
+      ) {
+        let reads = 0
+        const scope = {
+          get url() {
+            reads += 1
+            return raw
+          }
+        }
+        yield* Effect.result(cookies.set({ name: "session", value: "1", scope }))
+        assert.strictEqual(reads, 1, `expected scope.url getter to be read once for ${raw}`)
+      }
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
   it.effect("trace export preserves the options that failed validation", () =>
     Effect.gen(function*() {
       const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-validation-options-"))
@@ -875,12 +908,21 @@ describe("Additional wired APIs, traces, and edge cases", () => {
         const page = yield* Browser.newPage()
         const options = { baseURL: "first relative URL", origin: "first relative origin" }
         const suppliedUrl = new URL("https://example.test/first")
+        const cookieSchemeScope = { url: `ftp://reader:${password}@example.test/first?token=${token}#frag` }
+        const cookieMalformedScope = { url: `http://reader:${password}@example.test:badport/first?token=${token}` }
+        const cookieRuntimeScope = { url: suppliedUrl as unknown as string }
         const attempts: ReadonlyArray<readonly [string, Effect.Effect<unknown, Error, Browser.Browser | Scope.Scope>]> =
           [
             ["createContext", Browser.newContext(options)],
             ["createPage", Browser.newPage(options)],
             ["grant", page.context.grant(["clipboard-read"], options)],
-            ["listFor", page.context.cookies.listFor(suppliedUrl as unknown as string)]
+            ["listFor", page.context.cookies.listFor(suppliedUrl as unknown as string)],
+            ["setCookieScheme", page.context.cookies.set({ name: "session", value: "1", scope: cookieSchemeScope })],
+            [
+              "setCookieMalformed",
+              page.context.cookies.set({ name: "session", value: "1", scope: cookieMalformedScope })
+            ],
+            ["setCookieRuntime", page.context.cookies.set({ name: "session", value: "1", scope: cookieRuntimeScope })]
           ]
         const expected: Record<Diagnostics.Preset, Record<string, string>> = { local: {}, strict: {} }
         for (const [label, attempt] of attempts) {
@@ -899,6 +941,9 @@ describe("Additional wired APIs, traces, and edge cases", () => {
         options.baseURL = "https://example.test/new-base"
         options.origin = "https://example.test"
         suppliedUrl.pathname = "/second"
+        cookieSchemeScope.url = "https://example.test/second"
+        cookieMalformedScope.url = "https://example.test/second"
+        cookieRuntimeScope.url = "https://example.test/second"
         const messages: Record<string, Record<string, string>> = {}
         for (const preset of ["strict", "local"] as const) {
           const file = path.join(folder, `${preset}.zip`)
@@ -948,7 +993,19 @@ describe("Additional wired APIs, traces, and edge cases", () => {
           ["RegExp", page.route(regex, () => Route.fallthrough, { times: 0 })],
           ["unparseable route pattern", page.route(invalidPattern, () => Route.fallthrough)],
           ["schemeless route pattern", page.route(schemeless, () => Route.fallthrough, { times: 0 })],
-          ["malformed CookieJar.listFor", page.context.cookies.listFor(malformedUrl)]
+          ["malformed CookieJar.listFor", page.context.cookies.listFor(malformedUrl)],
+          [
+            "malformed CookieJar.set scope",
+            page.context.cookies.set({ name: "session", value: "1", scope: { url: malformedUrl } })
+          ],
+          [
+            "non-HTTP(S) CookieJar.set scope",
+            page.context.cookies.set({
+              name: "session",
+              value: "1",
+              scope: { url: `ftp://reader:${password}@example.test/app?token=${token}#frag` }
+            })
+          ]
         ]
 
         const expected = new Map<string, string>()
