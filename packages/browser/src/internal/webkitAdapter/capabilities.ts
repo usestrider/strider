@@ -46,7 +46,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("network.sizes.encoded", "unsupported"),
       entry("network.sizes.decoded", "unsupported"),
       entry("network.bodyChunks", "unsupported", ["a streamed body is read whole once it has loaded"]),
-      entry("network.timing.redirect", "unsupported", ["redirect responses omit native timing origins"]),
+      entry("network.timing.redirect", "unsupported", [
+        "the stock WebKit inspector omits timing on redirect responses, so all redirect-hop timing fields are None"
+      ]),
       entry("network.timing", "unsupported", ["timing collection requires a newly created context"]),
       entry("input.topLevelDesignMode", "unsupported", [noInput]),
       entry("input.frameBoundaries", "unsupported", [noInput]),
@@ -362,7 +364,7 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "network.sizes.encoded": ["unsupported", ["received body bytes include transfer framing"]],
     "network.sizes.decoded": ["supported", []],
     "network.timing": ["partial", [
-      "context-creation opt-in; ambiguous zero phases and TLS timing unavailable; redirect end is an observation bound"
+      "context-creation opt-in with ambiguous zero phases and TLS timing unavailable"
     ]],
     acceptInsecureCerts: ["supported", ["native capability in the context-owned process"]],
     userContexts: ["supported", ["each context is a browser process of its own"]],
