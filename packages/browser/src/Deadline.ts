@@ -201,8 +201,10 @@ const TimeoutTypeId = "~@usestrider/browser/Deadline/Timeout"
  * `hint` explains common causes, such as a download that started before `Download.next` subscribed, an element
  * that is inert because of an ancestor with the `inert` attribute and a modal dialog that's open, or a pending
  * cross-document navigation the operation was waiting to end (naming its URL, redacted by
- * `Diagnostics.CurrentPreset`, and its `PageNavigation.Id`). When nothing the
- * operation observed or sent explains it, and the browser left a call unanswered at the deadline, the hint names that
+ * `Diagnostics.CurrentPreset`, and its `PageNavigation.Id`). A locator action's hint can also say whether it
+ * was waiting for another handler to finish, for a handler's callback to finish, or for its trigger to disappear.
+ * The hint for the callback or disappearance wait names the trigger. When nothing the operation observed or sent
+ * explains the timeout, and the browser left a call unanswered at the deadline, the hint names that
  * call, such as "The browser didn't answer the call into the page before the deadline". An event wait's hint always
  * starts with the event it waited for and what its filter asked, such as
  * `waited for a request whose URL matches "**\/foo.css"`, adding when a `where` predicate also had to accept it. When

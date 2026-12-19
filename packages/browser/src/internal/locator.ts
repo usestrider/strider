@@ -3000,6 +3000,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         if (record.dispatch._tag === "MayHaveBeenSent") return Option.some(unconfirmed)
         if (pendingNavigation && noDocument !== undefined) return Option.some(noDocument)
         if (record.pendingNavigation !== undefined) return Option.some(record.pendingNavigation)
+        if (record.handlerHint !== undefined) return Option.some(record.handlerHint)
         const reasons = record.history.map((each) => each.value as Engine.NotReady)
         const last = reasons.at(-1)
         // A page that rendered no frame in some rounds and one in others renders too seldom to tell the element

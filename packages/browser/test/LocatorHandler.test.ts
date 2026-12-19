@@ -1,6 +1,6 @@
 /** Scoped overlay handlers must validate ownership before doing any browser work. */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Deadline, type Declaration, Expect, Target } from "@usestrider/browser"
+import { Browser, Deadline, type Declaration, Expect, type Locator, Target } from "@usestrider/browser"
 import { Protocol } from "@usestrider/browser/protocol"
 import * as Cause from "effect/Cause"
 import * as Clock from "effect/Clock"
@@ -92,6 +92,7 @@ describe("Page.addLocatorHandler", () => {
 const fixture = (expectationMiss = false, isolatedWorlds = false, asyncRounds = false) => {
   let visible = true
   let visibility: (() => boolean) | undefined
+  let nextActionBlocker: Engine.NotReady | undefined
   const decisions: Array<string> = []
   let hiddenWait: Effect.Effect<void> = Effect.void
   let hiddenHandler:
@@ -157,6 +158,22 @@ const fixture = (expectationMiss = false, isolatedWorlds = false, asyncRounds = 
                   : ready
               }
             if (request.command === "resume" && request.decision === "restart") response = { _tag: "Restart" }
+            if (
+              request.command === "resume" && request.decision === "continue" &&
+              sessionOps.get(request.session) === "act" && nextActionBlocker !== undefined
+            ) {
+              response = {
+                _tag: "Done",
+                response: {
+                  _tag: "NotReady",
+                  reason: nextActionBlocker,
+                  history: [],
+                  scrolled: false,
+                  checked: true
+                }
+              }
+              nextActionBlocker = undefined
+            }
           } else if (request.op === "change") {
             response = { _tag: "Watching", changed: false, token: request.next }
           } else if (request.op === "unwatch") {
@@ -188,6 +205,9 @@ const fixture = (expectationMiss = false, isolatedWorlds = false, asyncRounds = 
     layer,
     requests,
     decisions,
+    blockNextAction: (reason: Engine.NotReady) => {
+      nextActionBlocker = reason
+    },
     setVisibility: (read: () => boolean) => {
       visibility = read
     },
@@ -632,6 +652,7 @@ await runtime.dispose()
         } else {
           assert(Expect.isExpectationFailed(error), String(error))
           assert.deepStrictEqual(error.history.map((entry) => entry.value), ["waiting"])
+          assert.isUndefined(error.handlerTrigger)
         }
       }).pipe(Effect.scoped, Effect.provide(f.layer))
     })
@@ -872,4 +893,120 @@ await runtime.dispose()
       }).pipe(Effect.scoped, Effect.provide(f.layer), Effect.provideService(BrowserClock.CurrentClock, steered.clock))
     }
   )
+
+  for (const assertion of [false, true]) {
+    it.effect(
+      assertion
+        ? "leaves handlerTrigger unset when an expectation times out waiting for the handler permit"
+        : "reports a queued handler when the cooperative deadline interrupts permit acquisition",
+      () => {
+        const f = fixture(true, false, true)
+        return Effect.gen(function*() {
+          const clock = BrowserClock.fromClock(yield* Clock.Clock)
+          const entered = yield* Deferred.make<void>()
+          let calls = 0
+          yield* Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            yield* page.addLocatorHandler(page.locator("#overlay"), () =>
+              Effect.gen(function*() {
+                calls++
+                yield* Deferred.succeed(entered, undefined)
+                return yield* Effect.never
+              }))
+            const target = page.locator("#target")
+            const holder = yield* target.focus().pipe(Deadline.within("1 second"), Effect.forkChild)
+            yield* Deferred.await(entered)
+            const wait: Effect.Effect<
+              void,
+              Expect.ExpectationFailed | Locator.LocatorError | Target.TargetGone | Deadline.Timeout
+            > = assertion ? Expect.toBeVisible(target) : target.focus()
+            const pending = yield* wait.pipe(
+              Deadline.within("100 millis"),
+              Effect.flip,
+              Effect.forkChild
+            )
+            yield* TestClock.adjust("100 millis")
+            const error = yield* Fiber.join(pending)
+            assert.isUndefined(holder.pollUnsafe())
+            assert.strictEqual(calls, 1)
+            if (assertion) {
+              assert(Expect.isExpectationFailed(error), String(error))
+              assert.isUndefined(error.handlerTrigger)
+            } else {
+              assert(Deadline.isTimeout(error), String(error))
+              assert.deepStrictEqual(error.hint, Option.some("Waiting for another locator handler"))
+              assert.isTrue(f.requests.some(({ request }) => request === "finish"))
+            }
+            yield* Fiber.interrupt(holder)
+          }).pipe(Effect.scoped, Effect.provide(f.layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+        })
+      }
+    )
+  }
+
+  it.effect("keeps a pending navigation timeout when the hidden wait's timer interrupts it", () => {
+    const f = fixture(false, false, true)
+    const steered = steeredClock()
+    return Effect.gen(function*() {
+      const entered = yield* Deferred.make<void>()
+      const page = yield* Browser.newPage()
+      const navigationHint = "Waiting for the page's pending navigation to https://example.test/next"
+      yield* page.addLocatorHandler(page.locator("#overlay"), () =>
+        Effect.gen(function*() {
+          const record = yield* Operation.record
+          // Like the runtime's navigation wait, record the pending navigation when the deadline interrupts it.
+          f.waitHidden(
+            Effect.andThen(Deferred.succeed(entered, undefined), Effect.never).pipe(
+              Effect.onInterrupt(() => Effect.sync(() => record.notePendingNavigation(navigationHint)))
+            )
+          )
+        }))
+      const action = yield* page.locator("#target").focus().pipe(
+        Deadline.within("100 millis"),
+        Effect.flip,
+        Effect.forkChild
+      )
+      yield* Deferred.await(entered)
+      yield* Effect.yieldNow
+      steered.advance(100)
+      // Leave the outer cooperative deadline asleep and wake the hidden wait's timer.
+      yield* steered.wake(1)
+      const error = yield* Fiber.join(action)
+      assert(Deadline.isTimeout(error), String(error))
+      assert.deepStrictEqual(error.hint, Option.some(navigationHint))
+      assert.isTrue(Operation.isPendingNavigationTimeout(error))
+    }).pipe(Effect.scoped, Effect.provide(f.layer), Effect.provideService(BrowserClock.CurrentClock, steered.clock))
+  })
+
+  it.effect("reports the handler disappearance hint ahead of a blocker observed in an earlier round", () => {
+    const f = fixture(false, false, true)
+    return Effect.gen(function*() {
+      const clock = BrowserClock.fromClock(yield* Clock.Clock)
+      const entered = yield* Deferred.make<void>()
+      const blocker = { _tag: "NotVisible" } as const
+      f.blockNextAction(blocker)
+      let probes = 0
+      f.setVisibility(() => ++probes > 1)
+      f.waitHidden(Effect.andThen(Deferred.succeed(entered, undefined), Effect.never))
+      yield* Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const trigger = page.locator("#overlay") as LocatorImpl
+        yield* page.addLocatorHandler(trigger, () => Effect.void)
+        const action = yield* page.locator("#target").focus().pipe(
+          Deadline.within("100 millis"),
+          Effect.flip,
+          Effect.forkChild
+        )
+        yield* Deferred.await(entered)
+        yield* TestClock.adjust("100 millis")
+        const error = yield* Fiber.join(action)
+        assert(Deadline.isTimeout(error), String(error))
+        assert.deepStrictEqual(error.history.map(({ value }) => value), [blocker])
+        assert.deepStrictEqual(
+          error.hint,
+          Option.some(`Waiting for the locator handler trigger ${trigger.displayName} to disappear`)
+        )
+      }).pipe(Effect.scoped, Effect.provide(f.layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+    })
+  })
 })
