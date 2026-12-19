@@ -5,6 +5,9 @@
 import { assert } from "@effect/vitest"
 import { Deadline, Expect } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
+import * as BrowserClock from "../../../src/internal/browserClock.ts"
+import * as Engine from "../../../src/internal/engine.ts"
+import { LocatorImpl } from "../../../src/internal/locator.ts"
 import { site } from "../adapter/harness.ts"
 import type * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
@@ -244,32 +247,48 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
         ),
         { waitUntil: "load" }
       )
-      // Schedule each unhide ~30 ms in the future after the wait starts, all under a single 500 ms budget.
-      yield* Effect.gen(function*() {
-        yield* page.evaluateInMainWorld(() => {
-          setTimeout(() => {
-            document.getElementById("hidden-wait")!.style.visibility = "visible"
-          }, 30)
+      const locator = page.locator("iframe")
+      assert(locator instanceof LocatorImpl)
+      const adapter = locator.owner.runtime.model.adapter
+      const evaluate = adapter.evaluate
+      let started: ReturnType<typeof BrowserClock.now> | undefined
+      const evaluateAndReveal: typeof evaluate = (realm, call) => {
+        const argument = call.arguments[0]
+        const request = call.functionDeclaration === Engine.run && argument?._tag === "Value" &&
+            argument.value.type === "string"
+          ? JSON.parse(argument.value.value) as Engine.Request
+          : undefined
+        if (request?.op !== "frameVisibility") return evaluate(realm, call)
+        const step = request.steps[0]
+        assert(step?._tag === "Css")
+        assert.strictEqual(request.cap, 1000)
+        started = BrowserClock.now()
+        // Reveal only once the real watch has taken its initial sample and installed its observers.
+        // Scheduling in the parent realm keeps the reveal independent of protocol latency.
+        return evaluate(realm, {
+          ...call,
+          functionDeclaration: `function(request) {
+            const pending = (${Engine.run})(request);
+            queueMicrotask(() => document.querySelector(${JSON.stringify(step.selector)}).removeAttribute("style"));
+            return pending;
+          }`
         })
-        yield* page.frame(page.locator("#hidden-wait")).getByRole("button", { name: "Add" }).pipe(Expect.toBeVisible)
-
-        yield* page.evaluateInMainWorld(() => {
-          setTimeout(() => {
-            document.getElementById("transparent-wait")!.style.opacity = "1"
-          }, 30)
-        })
-        yield* page.frame(page.locator("#transparent-wait")).getByRole("button", { name: "Add" }).pipe(
-          Expect.toBeVisible
-        )
-
-        yield* page.evaluateInMainWorld(() => {
-          setTimeout(() => {
-            document.getElementById("hidden-click")!.style.visibility = "visible"
-          }, 30)
-        })
-        const clickFrame = page.frame(page.locator("#hidden-click"))
-        yield* clickFrame.getByRole("button", { name: "Add" }).click()
-        assert.strictEqual(yield* clickFrame.locator("#count").readText, "1")
-      }).pipe(Deadline.within("500 millis"))
+      }
+      yield* Effect.acquireRelease(
+        Effect.sync(() => Object.assign(adapter, { evaluate: evaluateAndReveal })),
+        () => Effect.sync(() => Object.assign(adapter, { evaluate }))
+      )
+      for (const id of ["hidden-wait", "transparent-wait", "hidden-click"]) {
+        const frame = page.frame(page.locator(`#${id}`))
+        const button = frame.getByRole("button", { name: "Add" })
+        started = undefined
+        const within = Deadline.within("3 seconds")
+        if (id === "hidden-click") yield* within(button.click())
+        else yield* within(Expect.toBeVisible(button))
+        assert(started !== undefined, `${id} must watch the blocked iframe`)
+        assert.isBelow((BrowserClock.now() - started) / 1e6, 1000, `${id} must wake before the round cap`)
+      }
+      const clickFrame = page.frame(page.locator("#hidden-click"))
+      assert.strictEqual(yield* clickFrame.locator("#count").readText, "1")
     }).pipe(Effect.scoped))
 }

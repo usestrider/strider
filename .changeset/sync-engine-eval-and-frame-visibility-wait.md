@@ -2,6 +2,6 @@
 "@usestrider/browser": patch
 ---
 
-Evaluate synchronous internal engine calls (`Engine.element`, `Engine.install`, and direct `document.title` reads) with `awaitPromise: false`, avoiding unnecessary handle settlement and `script.disown` round trips over WebDriver BiDi when resolving iframes and elements.
+Reduce protocol round trips for element and iframe lookups and page title reads in Firefox.
 
-Wake embedded expectations and actions promptly when an initially hidden or transparent ancestor iframe becomes visible mid-round by watching the outermost blocking ancestor iframe via `frameVisibility` instead of spinning inside the child document until the round cap expires.
+Resume waits and actions promptly when an iframe that blocks them becomes visible. This also applies to visibility expectations inside an iframe that starts transparent.

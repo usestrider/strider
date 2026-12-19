@@ -1408,7 +1408,10 @@ const sendRoutedImpl = (
         // Plain title reads need the same isolated world and replay rules, but none of the query engine.
         // Backends without isolated worlds retain the existing shared-world engine path.
         const directTitle = request.op === "title" && !(yield* makesNoWorlds(runtime))
-        const applying = request.op === "act" && request.apply && Engine.appliesInRound(request.action)
+        const blockingIndex = route._tag === "Entered" ? blockingHopIndex(request, last, routed.hops) : undefined
+        const diagnosingBlockedFrame = request.op === "act" && blockingIndex !== undefined && request.cap > 0
+        const applying = request.op === "act" && request.apply && !diagnosingBlockedFrame &&
+          Engine.appliesInRound(request.action)
         let applyingRealm: Target.RealmId | undefined
         if (!directTitle && applying && !waitForNavigation) {
           const readyRealm = yield* prepareApplyingRealm(runtime, page, routed.document, targetFrame, id)
@@ -1416,11 +1419,10 @@ const sendRoutedImpl = (
           if (readyRealm._tag === "Moved") return Option.none()
           applyingRealm = readyRealm.realm
         }
-        const guardedPoint = request.op === "act" && request.apply &&
+        const guardedPoint = request.op === "act" && request.apply && !diagnosingBlockedFrame &&
             request.action._tag === "Point" && request.action.guard && request.action.guardId !== undefined
           ? request.action.guardId
           : undefined
-        const blockingIndex = route._tag === "Entered" ? blockingHopIndex(request, last, routed.hops) : undefined
         let waitCap = 0
         sending?.(routed.document)
         const pending = directTitle
@@ -1451,14 +1453,14 @@ const sendRoutedImpl = (
                 : 0
               const blockedWait = blockingIndex !== undefined && computedCap > 0
               waitCap = blockedWait ? computedCap : 0
-              const current = request.op === "expect"
+              const current: Engine.Request = request.op === "expect"
                 ? {
                   ...request,
                   ...(token === undefined ? {} : { token }),
                   cap: blockedWait ? 0 : computedCap
                 }
-                : request.op === "act" && blockedWait
-                ? { ...request, cap: 0 }
+                : diagnosingBlockedFrame
+                ? { ...request, cap: 0, diagnoseBlockedFrame: true }
                 : request
               return JSON.stringify({
                 ...retarget(

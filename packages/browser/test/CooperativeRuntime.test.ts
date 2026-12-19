@@ -1258,6 +1258,7 @@ describe("cooperative runtime", () => {
           assert.deepStrictEqual(res3.response, childReply)
           assert.strictEqual(childRequests.length, 1)
           assert.strictEqual(childRequests[0]!.cap, 0)
+          assert.strictEqual(childRequests[0]!.diagnoseBlockedFrame, true)
           assert.strictEqual(visibilityRequests.length, 1)
 
           // 4. Skips frameVisibility on Final, InvalidSelector, StaleRef, and under-permit (!waitForNavigation)

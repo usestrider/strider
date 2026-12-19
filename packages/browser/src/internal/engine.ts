@@ -471,6 +471,8 @@ export type Request =
     readonly frameOrigin?: { readonly x: number; readonly y: number }
     /** Milliseconds this round may wait for the checks to pass. */
     readonly cap: number
+    /** Read one sample for a round blocked by an ancestor iframe, without waiting, scrolling, or applying. */
+    readonly diagnoseBlockedFrame?: true
     /**
      * Return after the first permitted readiness sample only when that sample recorded a blocker. Otherwise the
      * round waits like any other, retaining rendering requirements.
@@ -5356,7 +5358,7 @@ export function engine(render: (root: SnapNode) => string) {
       dropSamples(state)
     }
     // Observation is asynchronous only when a clipping check is needed: a synchronous caller sees no extra turn.
-    const observation = element !== undefined && request.checks.inViewport &&
+    const observation = request.diagnoseBlockedFrame !== true && element !== undefined && request.checks.inViewport &&
         visibleFragment(element, request.clip) !== null
       ? clippedByScroller(element, state.end - now(), request.clip, (cancel) => {
         state.cancelObservation = cancel
@@ -5418,7 +5420,7 @@ export function engine(render: (root: SnapNode) => string) {
       else if (checks.notInert && (inert = inertReason(element, shown)) !== null) reason = inert
       else if (checks.inViewport && (visibleFragment(element, request.clip) === null || clipped)) {
         reason = { _tag: "OutsideViewport" }
-        if (!state.scrolled) {
+        if (request.diagnoseBlockedFrame !== true && !state.scrolled) {
           if (position === null) scrollToFragments(element, request.clip)
           else scrollToPoint(element, position, request.clip, request.frameOrigin)
           state.scrolled = true
@@ -5434,7 +5436,8 @@ export function engine(render: (root: SnapNode) => string) {
       }
       // The element is in view, but an explicit position's point may not be: scroll the point itself
       if (
-        reason === null && element !== undefined && position !== null && checks.inViewport &&
+        request.diagnoseBlockedFrame !== true && reason === null && element !== undefined && position !== null &&
+        checks.inViewport &&
         scrollToPoint(element, position, request.clip, request.frameOrigin)
       ) {
         reason = { _tag: "OutsideViewport" }
@@ -5450,7 +5453,7 @@ export function engine(render: (root: SnapNode) => string) {
           const hit = hitTarget(point.x, point.y)
           if (hit === null || !flatContains(pointerRecipient(element), hit)) {
             reason = missed(element, hit)
-            if (reason._tag === "Covered" && checks.inViewport) {
+            if (request.diagnoseBlockedFrame !== true && reason._tag === "Covered" && checks.inViewport) {
               scrollAside(element, position, request.clip, request.frameOrigin, state)
             }
           }
@@ -5475,6 +5478,7 @@ export function engine(render: (root: SnapNode) => string) {
         }
       }
       if (reason === null && element !== undefined) {
+        if (request.diagnoseBlockedFrame === true) return
         if (
           request.apply && action._tag === "Fill" && dom.designMode(document) === "on" &&
           !(controlTarget(element) instanceof HTMLInputElement || controlTarget(element) instanceof HTMLTextAreaElement)
@@ -5614,13 +5618,14 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   const actRounds = async (request: Extract<Request, { op: "act" }>, state: ActionState): Promise<Response> => {
+    if (request.diagnoseBlockedFrame === true) {
+      return (await checkAction(request, state)) ?? actionTimeout(request, state)
+    }
     while (true) {
       const left = state.end - now()
-      if (state.sampled && left <= 0) return actionTimeout(request, state)
+      if (left <= 0) return actionTimeout(request, state)
       // The baseline is immediate; later samples and the independent rendered check wait for a frame.
-      // A cap: 0 check (such as when a blocking ancestor iframe is watched separately) still takes one immediate
-      // sample so Final, Strict, InvalidSelector, StaleRef, and NotReady history are reported.
-      if (state.sampled || (request.checks.rendered && !(request.checks.stable > 0) && left > 0)) {
+      if (state.sampled || (request.checks.rendered && !(request.checks.stable > 0))) {
         const measure = request.action._tag === "Measure"
         if (measure && state.timed) {
           // Each timer sample is a full interval after the last. One due after the round's end waits for the next
@@ -5652,7 +5657,6 @@ export function engine(render: (root: SnapNode) => string) {
       // The first round returns early only when its first sample observed a blocker; after a stability
       // baseline it keeps waiting like any round, through later samples too.
       if (request.sample === true && first && state.history.length > 0) return actionTimeout(request, state)
-      if (request.cap <= 0) return actionTimeout(request, state)
     }
   }
 
