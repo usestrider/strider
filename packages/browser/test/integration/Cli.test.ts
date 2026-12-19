@@ -605,6 +605,7 @@ describe("strider", () => {
           )
           const browser = yield* Browser.Browser.pipe(Effect.provideContext(services))
           const page = yield* (yield* browser.pages)[0]!.control
+          yield* page.url.waitFor((url) => url === `${served.origin}/`)
           const before = yield* page.evaluateInMainWorld(() => [innerWidth, innerHeight])
           const previous = yield* Scope.make()
           let closed = false
