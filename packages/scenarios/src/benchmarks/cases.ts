@@ -324,6 +324,14 @@ export const viewportCases: ReadonlyArray<Case> = [
   }
 ]
 
+export const queryMeasurementNames = [
+  "evaluate",
+  "evaluate-warm",
+  "locator-read",
+  "locator-values",
+  "read-snapshot-100",
+  "read-snapshot-1000"
+]
 export const viewportMeasurementNames = [
   "viewport-ready",
   "viewport-retry",
@@ -428,6 +436,21 @@ export const cases: ReadonlyArray<Case> = [
   {
     name: "evaluate",
     description: "20 sequential main-world evaluations returning a small object (ms per batch)",
+    strider: (page) =>
+      Effect.forEach(Array.from({ length: 20 }), () => page.evaluateInMainWorld(() => ({ answer: 42 }))),
+    playwright: async (page) => {
+      const values = []
+      for (let i = 0; i < 20; i++) values.push(await page.evaluate(() => ({ answer: 42 })))
+      return values
+    },
+    verify: equals(Array.from({ length: 20 }, () => ({ answer: 42 })))
+  },
+  {
+    name: "evaluate-warm",
+    description:
+      "20 sequential main-world evaluations returning a small object after one untimed no-op warmup (ms per batch)",
+    prepareStrider: (page) => page.evaluateInMainWorld(() => 0),
+    preparePlaywright: (page) => page.evaluate(() => 0),
     strider: (page) =>
       Effect.forEach(Array.from({ length: 20 }), () => page.evaluateInMainWorld(() => ({ answer: 42 }))),
     playwright: async (page) => {

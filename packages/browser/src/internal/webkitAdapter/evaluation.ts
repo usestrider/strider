@@ -21,6 +21,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Groups from "../objectGroups.ts"
 import * as Operation from "../operation.ts"
 import * as Utility from "../webkitUtility.ts"
+import { waitFrameDiscovery } from "./frameDiscovery.ts"
 import {
   anchorGroup,
   anchorKey,
@@ -97,13 +98,15 @@ const primitive = (object: Runtime.RemoteObject): Adapter.RemoteValue => {
     case "boolean":
       return { type: "boolean", value: Boolean(object.value) }
     case "number": {
-      const description = object.description ?? String(object.value)
+      // WebKit reports negative zero as value: 0 with description: "-0", so check the description first.
+      const description = object.description ?? (Object.is(object.value, -0) ? "-0" : String(object.value))
       return {
         type: "number",
-        value: typeof object.value === "number" && !Object.is(object.value, -0)
-          ? object.value
-          : description === "-0" || description === "NaN" || description === "Infinity" || description === "-Infinity"
+        value: description === "-0" || description === "NaN" || description === "Infinity" ||
+            description === "-Infinity"
           ? description
+          : typeof object.value === "number"
+          ? object.value
           : Number(description)
       }
     }
@@ -157,7 +160,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Runtime.executionContextCreated, (params, { state, target }) => {
       // A provisional target's contexts are its empty first document's, which never commits in the page
-      if (target === undefined || target.page.provisional === target) return
+      if (target === undefined || target.provisional || target.page.provisional === target) return
       const context = params.context
       if (context.type === "internal") return
       const frame = state.frames.get(frameKey(target, context.frameId))
@@ -442,6 +445,7 @@ export const evaluate = Effect.fnUntraced(function*(
       const reply = yield* (parts === undefined
         ? send(undefined)
         : withStaged(state, realm, helper, parts, "unbounded", send))
+      yield* waitFrameDiscovery(state, realm.target)
       const document = realm.document
       const handleOf = (object: Runtime.RemoteObject): Adapter.RemoteValue => {
         const type = remoteType(object)
@@ -643,9 +647,16 @@ export const releaseNodes = (state: State, nodes: ReadonlyArray<Adapter.NodeBind
  * worker folds every event received before it.
  */
 export const settled = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId) {
-  const target = yield* Effect.option(Effect.flatMap(frameById(state, id), (frame) => targetOf(frame.page)))
+  const page = yield* Effect.option(Effect.map(frameById(state, id), (frame) => frame.page))
+  const target = Option.isSome(page) ? yield* Effect.option(targetOf(page.value)) : Option.none()
   if (Option.isSome(target)) {
     yield* Effect.ignore(Console.getLoggingChannels().pipe(Protocol.on(target.value.session)))
   }
   yield* state.buffer.run(() => {})
+  if (Option.isSome(target)) {
+    yield* waitFrameDiscovery(state, target.value)
+  }
+  if (Option.isSome(page) && page.value.target !== undefined && page.value.target !== Option.getOrUndefined(target)) {
+    yield* waitFrameDiscovery(state, page.value.target)
+  }
 })

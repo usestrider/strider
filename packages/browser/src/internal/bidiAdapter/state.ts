@@ -58,11 +58,27 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   readonly page: NavigableEntry
   closing: L1Target.CloseReason | undefined
   /**
+   * Set while a forced close is checking `lastTab` / opening a spare blank tab before sending `browsingContext.close`,
+   * so `lastTab` and `declare.ts` see the pending close without attributing an independent page end to `"command"`.
+   */
+  closePreparing?: boolean | undefined
+  /**
+   * Count of `runBeforeUnload: true` closes running `prepareClose` before sending `browsingContext.close`: visible to
+   * `lastTab` and blank-tab reclamation without attributing an external end to `"command"` or skipping declarations.
+   */
+  promptPreparing?: number | undefined
+  /** Serializes forced closes so concurrent calls send one close and keep the first reason. */
+  closeLock?: Semaphore.Semaphore | undefined
+  /** Set once `browsingContext.close` has answered, while the context's end event is still pending. */
+  closeConfirmed?: boolean | undefined
+  /**
    * A close that runs `beforeunload` was sent and its prompt, if any, hasn't refused it: the context's end is the
    * command's, with its reason, unless its context was removed, whose end stays its own. Kept apart from `closing`,
    * which refuses declarations, since the page stays usable until the prompt is answered.
    */
   closeRequested: L1Target.PageClosed | undefined
+  /** Active `runBeforeUnload` close requests in arrival order, with `closeRequested` kept synced to `[0]`. */
+  closeRequests?: Array<L1Target.PageClosed> | undefined
   document: DocumentEntry | undefined
   /**
    * Realms held off `document.realms`: replacement main realms and their sandboxes awaiting the next commit,
@@ -142,7 +158,11 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
    * a defect naming the switch when it found scripts on. `createPage` waits on it.
    */
   confirmation?: Deferred.Deferred<void> | undefined
-  /** Whether the last finished write of this tab's scripts switch, through Firefox's privileged channel, set it on. */
+  /**
+   * Whether this tab's scripts switch is last known to be on through Firefox's privileged channel: set by explicit
+   * writes (`applyScriptsSwitch`, `recoverScripts`) and recorded as `false` when observer confirmation
+   * (`confirmNewPage`) confirms the observer turned scripts off.
+   */
   scriptsWritten?: boolean | undefined
 }
 
@@ -760,6 +780,35 @@ export const closingReason = (state: State, page: NavigableEntry): L1Target.Clos
   page.closing ?? (page.context.removing
     ? new L1Target.PageClosed({ by: "userContextRemoved" })
     : page.closeRequested ?? state.browserEnd)
+
+/** Serializes forced closes of `navigable` so concurrent calls do not clobber `closing` or send duplicate closes. */
+export const closeLock = (navigable: NavigableEntry) => navigable.closeLock ??= Semaphore.makeUnsafe(1)
+
+/** Records an active `runBeforeUnload` close request, keeping the earliest active request in `closeRequested`. */
+export const addCloseRequest = (navigable: NavigableEntry, request: L1Target.PageClosed): void => {
+  const requests = navigable.closeRequests ??= []
+  requests.push(request)
+  navigable.closeRequested = requests[0]
+}
+
+/** Removes a failed or interrupted `runBeforeUnload` close request, falling back to the next active one if any. */
+export const removeCloseRequest = (navigable: NavigableEntry, request: L1Target.PageClosed): void => {
+  const requests = navigable.closeRequests
+  if (requests === undefined) {
+    if (navigable.closeRequested === request) navigable.closeRequested = undefined
+    return
+  }
+  const index = requests.indexOf(request)
+  if (index !== -1) requests.splice(index, 1)
+  if (requests.length === 0) navigable.closeRequests = undefined
+  navigable.closeRequested = requests[0]
+}
+
+/** Clears every pending `runBeforeUnload` close request after a prompt refuses the close. */
+export const clearCloseRequests = (navigable: NavigableEntry): void => {
+  navigable.closeRequests = undefined
+  navigable.closeRequested = undefined
+}
 
 /** Why a realm's page is closing, or its browser, for a call that fails before the realm is seen to end. */
 export const closingOf = (state: State, realm: RealmEntry) => (): L1Target.CloseReason | undefined =>

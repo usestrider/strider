@@ -158,7 +158,14 @@ try {
         const source = path.resolve(import.meta.dirname, "..")
         const target = path.join(root, "packages/scenarios/src")
         const files = values.workload === "bench"
-          ? ["benchmarks/bin.ts", "benchmarks/measure.ts", "benchmarks/remote.ts", "benchmarks/cases.ts", "site.ts"]
+          ? [
+            "benchmarks/bin.ts",
+            "benchmarks/lifecycle.ts",
+            "benchmarks/measure.ts",
+            "benchmarks/remote.ts",
+            "benchmarks/cases.ts",
+            "site.ts"
+          ]
           : [
             "bin.ts",
             "runner.ts",
@@ -185,6 +192,12 @@ try {
           fs.writeFileSync(path.join(target, file), bytes)
           fs.mkdirSync(path.dirname(path.join(output, "driver", manyPagesMode ? role : "", file)), { recursive: true })
           fs.writeFileSync(path.join(output, "driver", manyPagesMode ? role : "", file), bytes)
+        }
+        if (values.workload === "scenarios") {
+          const manifest = path.resolve(source, "../recordings.json")
+          fs.copyFileSync(manifest, path.join(root, "packages/scenarios/recordings.json"))
+          fs.mkdirSync(path.join(output, "driver"), { recursive: true })
+          fs.copyFileSync(manifest, path.join(output, "driver/recordings.json"))
         }
         if (manyPagesMode && role === "head") {
           const file = "benchmarks/many-pages-phases.ts"

@@ -27,6 +27,7 @@ import * as Filter from "effect/Filter"
 import type * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
 import * as Deadline from "../Deadline.ts"
+import type * as Diagnostics from "../Diagnostics.ts"
 import * as NetworkRequest from "../NetworkRequest.ts"
 import type * as NetworkResponse from "../NetworkResponse.ts"
 import type * as Page from "../Page.ts"
@@ -40,9 +41,9 @@ import * as Sizes from "./requestSizes.ts"
 import * as Timing from "./requestTiming.ts"
 
 /** What a filter asks of a request, in words. */
-const describe = (filter: NetworkRequest.Filter | undefined) =>
+const describe = (filter: NetworkRequest.Filter | undefined, preset: Diagnostics.Preset) =>
   Filters.described([
-    Filters.describeUrl(filter?.url),
+    Filters.describeUrl(filter?.url, preset),
     Filters.describeAmong("with method", filter?.method),
     Filters.describeAmong("of type", filter?.resourceType)
   ])
@@ -55,7 +56,7 @@ const plain = EventModule.make<
 >({
   name: "NetworkRequest",
   noun: "a request",
-  describe: (filter) => describe(filter),
+  describe,
   prepare: (target, filter, operation) => {
     const channel = Handles.target(target).behind.entry.events.request
     const method = Filters.among<string>(filter?.method)
@@ -385,7 +386,7 @@ const kind = (
 ): Events.Kind<NetworkRequest.NetworkRequest, NetworkRequest.CapturedRequest<unknown>> => ({
   operation,
   noun: "a request",
-  waitingFor: Events.describe("a request", describe(filter)),
+  waitingFor: Events.describe("a request", (preset) => describe(filter, preset)),
   deliver: (request) => new Captured(request, Option.none())
 })
 

@@ -1,8 +1,8 @@
 /**
  * The console on stock WebKit: what a page or a worker logged, what the browser wrote to its console itself (a CSP
  * violation, a blocked or failed load), and what it threw that nothing caught, which WebKit reports as a console
- * error. A message is attributed to the realm of an object it logged, else its worker's, else the page's main
- * frame's.
+ * error. A worker message uses the worker's realm. A page message uses the realm of an object it logged or the
+ * main frame's realm, when known.
  */
 import * as Option from "effect/Option"
 import * as ConsoleMessage from "../../ConsoleMessage.ts"
@@ -98,18 +98,25 @@ const consoleMessage = (
     uncaught(state, message, target, worker)
     return
   }
-  const realm = worker?.realm ??
-    realmOfObject(state, target, message.parameters?.find((parameter) => parameter.objectId !== undefined)?.objectId) ??
-    mainRealmOf(target)
-  if (realm === undefined) return
+  const realm = worker !== undefined
+    ? worker.realm
+    : realmOfObject(
+      state,
+      target,
+      message.parameters?.find((parameter) => parameter.objectId !== undefined)?.objectId
+    ) ??
+      mainRealmOf(target)
+  if (worker !== undefined && realm === undefined) return
   const stackTrace = stackFrames(message.stackTrace?.callFrames)
-  // Only where a subscriber asked for them does a message keep its arguments, each object as a handle
-  const args = message.parameters !== undefined && state.registry.consoleArguments(placement(target.page))
+  // A closing page can report a message before its realm is known. Its text still belongs to the page.
+  // Keep arguments only when a realm can own their handles and a subscriber asked for them.
+  const args = realm !== undefined && message.parameters !== undefined &&
+      state.registry.consoleArguments(placement(target.page))
     ? consoleArguments(state, realm, message.parameters)
     : undefined
   state.buffer.emit({
     _tag: "ConsoleMessage",
-    realm: Option.some(realm.id),
+    realm: Option.fromUndefinedOr(realm?.id),
     args,
     message: new ConsoleMessage.ConsoleMessage({
       level: Kit.consoleLevel(message.level),
@@ -118,9 +125,9 @@ const consoleMessage = (
         : message.text,
       location: stackTrace.length > 0 ? Kit.topLocation(stackTrace) : messageLocation(message),
       stackTrace,
-      origin: realm.document !== undefined
-        ? { _tag: "Page", page: target.page.id }
-        : { _tag: "Worker", realm: realm.id },
+      origin: worker !== undefined && realm !== undefined
+        ? { _tag: "Worker", realm: realm.id }
+        : { _tag: "Page", page: target.page.id },
       // A message names no frame or execution context, and the realm an object argument was made in needn't be the
       // caller's, so the frame that wrote it is unknown
       frame: Option.none(),

@@ -16,6 +16,7 @@ import * as Redactable from "effect/Redactable"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as Deadline from "../Deadline.ts"
+import type * as Diagnostics from "../Diagnostics.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import type * as NetworkRequest from "../NetworkRequest.ts"
 import * as NetworkResponse from "../NetworkResponse.ts"
@@ -63,9 +64,9 @@ const subscription = (target: Target, filter: AnyFilter | undefined, operation: 
 const deliverResponse = (event: Model.ResponseEvent): NetworkResponse.NetworkResponse => event.response
 
 /** What a filter asks of a response, in words. */
-const describe = (filter: AnyFilter | undefined) =>
+const describe = (filter: AnyFilter | undefined, preset: Diagnostics.Preset) =>
   Filters.described([
-    Filters.describeUrl(filter?.url),
+    Filters.describeUrl(filter?.url, preset),
     Filters.describeAmong("with method", filter?.method),
     filter?.status === undefined
       ? undefined
@@ -80,7 +81,7 @@ const kind = (
 ): Events.Kind<Model.ResponseEvent, NetworkResponse.NetworkResponse> => ({
   operation,
   noun: "a response",
-  waitingFor: Events.describe("a response", describe(filter)),
+  waitingFor: Events.describe("a response", (preset) => describe(filter, preset)),
   deliver: deliverResponse
 })
 
@@ -361,7 +362,8 @@ const delivery = <B, DE, DR>(
     const body = yield* Effect.provideContext(decoder(message), context)
     return new Captured(response, bytes, body)
   }),
-  unfinished: ({ response }) => `A response from ${response.url} matched, but its body hadn't finished loading`
+  unfinished: ({ response }, preset) =>
+    `A response from ${Redaction.describeUrl(response.url, preset)} matched, but its body hadn't finished loading`
 })
 
 /**
@@ -396,7 +398,8 @@ const streamedDelivery = (
           )
       )
     ),
-  unfinished: ({ response }) => `A response from ${response.url} matched, but wasn't delivered`
+  unfinished: ({ response }, preset) =>
+    `A response from ${Redaction.describeUrl(response.url, preset)} matched, but wasn't delivered`
 })
 
 /** Declares body collection for the target in the caller's scope, before the subscription returns. */

@@ -1,12 +1,14 @@
 /**
- * Stock WebKit's transport, without a browser: the inspector server's list, the envelope a page's messages reach
- * the adapter in, and the endpoint both transports share (QUIRKS.md, Q196).
+ * Stock WebKit's transport and capabilities, without a browser: the inspector server's list, the envelope a page's
+ * messages reach the adapter in, the endpoint both transports share (QUIRKS.md, Q196), and the capability table.
  */
 import { assert, describe, it } from "@effect/vitest"
 import * as Effect from "effect/Effect"
 import * as Result from "effect/Result"
 import * as Stream from "effect/Stream"
+import * as Browser from "../src/Browser.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as WebKit from "../src/internal/webkitAdapter/capabilities.ts"
 import * as Envelope from "../src/internal/webkitEnvelope.ts"
 import * as WebKitStockTransport from "../src/internal/webkitStockTransport.ts"
 import * as WebKitWire from "../src/internal/webkitWire.ts"
@@ -99,4 +101,24 @@ describe("Stock WebKit's transport", () => {
       const lost = yield* client.closed
       assert.strictEqual(lost.description, gone().description)
     }).pipe(Effect.scoped))
+})
+
+describe("Stock WebKit's capabilities", () => {
+  it.each([
+    { mode: "attached", capabilities: WebKit.attachedCapabilities },
+    { mode: "launched", capabilities: WebKit.launchedCapabilities }
+  ])("reports both redirect interception limits for $mode WebKit", ({ capabilities }) => {
+    const info = new Browser.Info({ protocol: "webkit", product: "WebKit", version: "test", revision: "test" })
+    const entry = capabilities(info).entries.find((e) => e.name === "interception.redirects")
+    assert.isDefined(entry)
+    assert.strictEqual(entry.status, "partial")
+    assert.isTrue(
+      entry.limitations.some((limitation) => limitation.includes("only a redirect's first hop pauses")),
+      "documents that only the first hop pauses"
+    )
+    assert.isTrue(
+      entry.limitations.some((limitation) => limitation.includes("doesn't follow a redirect a route fulfills")),
+      "documents that WebKit doesn't follow a fulfilled redirect"
+    )
+  })
 })
