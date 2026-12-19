@@ -51,6 +51,13 @@ if (engine === "firefox" && patchedFirefox === undefined) {
   throw new Error("Firefox requires --playwright-firefox pointing to the provisioned patched executable")
 }
 const only = option("--only")
+for (let i = 0; i < argv.length; i++) {
+  if (argv[i] !== "--only") continue
+  const value = argv[i + 1]
+  if (value === undefined || value.startsWith("--") || value.split(",").every((name) => name.trim() === "")) {
+    throw new Error("--only requires one or more comma-separated scenario names")
+  }
+}
 
 // The focused Q82 path uses the same fixture and profiler without requiring demo recordings.
 if (argv.includes("--q82")) {

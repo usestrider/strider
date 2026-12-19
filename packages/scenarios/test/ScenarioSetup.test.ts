@@ -181,3 +181,36 @@ it.each([{ example: "missing", args: ["--only"] }, { example: "empty", args: ["-
     expect(child.stderr).not.toContain("--upload needs")
   }
 )
+
+it.each([
+  { mode: "--record", example: "missing", args: ["--record", "--only"] },
+  { mode: "--record", example: "empty", args: ["--record", "--only", ""] },
+  { mode: "--record", example: "blank", args: ["--record", "--only", "  "] },
+  { mode: "--record", example: "comma-only", args: ["--record", "--only", ", ,"] },
+  { mode: "--record", example: "flag-like", args: ["--only", "--record"] },
+  { mode: "--upload", example: "flag-like", args: ["--only", "--upload"] },
+  { mode: "run", example: "missing", args: ["--only"] },
+  { mode: "run", example: "empty", args: ["--only", ""] },
+  { mode: "run", example: "flag-like", args: ["--only", "--runs", "1"] }
+])(
+  "rejects $mode with a $example --only value before running",
+  ({ args }) => {
+    const child = spawnSync(
+      process.execPath,
+      [path.resolve(import.meta.dirname, "../src/bin.ts"), ...args],
+      {
+        env: {
+          STRIDER_ENVIRONMENT: "nix-integration",
+          STRIDER_CHROMIUM: process.execPath,
+          STRIDER_FFMPEG: process.execPath
+        },
+        encoding: "utf8",
+        timeout: 15_000
+      }
+    )
+    expect(child.status).toBe(1)
+    expect(child.stderr).toMatch(/--only|scenario names/i)
+    expect(child.stderr).not.toContain("--upload needs")
+    expect(child.stdout).not.toContain("recording ")
+  }
+)

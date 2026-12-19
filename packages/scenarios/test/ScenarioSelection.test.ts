@@ -25,9 +25,13 @@ describe("scenario selection", () => {
 
 describe("recording selection", () => {
   const recordingNames = ["site-one", "site-two"] as const
-  it("takes every recording when --only is omitted or empty", () => {
+  it("takes every recording when --only is omitted", () => {
     expect(selectRecordings(all, recordingNames, undefined)).toEqual(["site-one", "site-two"])
-    expect(selectRecordings(all, recordingNames, "")).toEqual(["site-one", "site-two"])
+  })
+  it("rejects empty, blank, or comma-only --only values", () => {
+    for (const value of ["", "   ", ",", " , , "]) {
+      expect(() => selectRecordings(all, recordingNames, value)).toThrow(/--only|scenario names/i)
+    }
   })
   it("returns unique recording names for the selected scenarios", () => {
     expect(selectRecordings(all, recordingNames, "b, c")).toEqual(["site-one"])
