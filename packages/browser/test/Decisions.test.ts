@@ -300,6 +300,9 @@ describe("decision Effects", () => {
 
   for (const pendingRefused of [false, true]) {
     it.effect(`preserves pending changes after a refusal, with pending changes refused: ${pendingRefused}`, () => {
+      const requestUrl = "https://example.com/original?token=request-query-marker"
+      const strictUrl = "https://example.com/original?token=REDACTED"
+      const reports: Array<string> = []
       const fixture = routed((decision) =>
         decision._tag === "Continue" && Option.isSome(decision.overrides) &&
         (pendingRefused || decision.overrides.value.url !== undefined)
@@ -308,14 +311,14 @@ describe("decision Effects", () => {
         const page = yield* Browser.newPage()
         const missed = yield* page.route("https://example.com/miss", () => Route.abort())
         yield* page.route(
-          "https://example.com/original",
+          requestUrl,
           () => Route.continueWith(HttpClientRequest.setUrl("https://example.com/changed"))
-        )
+        ).pipe(Diagnostics.withPreset(pendingRefused ? "local" : "strict"))
         yield* page.route(
-          "https://example.com/original",
+          requestUrl,
           () => Route.fallthroughWith(HttpClientRequest.setHeader("x-pending", "yes"))
-        )
-        const calls = yield* fixture.pause(page)
+        ).pipe(Diagnostics.withPreset(pendingRefused ? "strict" : "local"))
+        const calls = yield* fixture.pause(page, requestUrl)
         assert.strictEqual(calls.length, pendingRefused ? 3 : 2)
         const retry = calls[1]!
         assert(retry._tag === "Continue")
@@ -325,7 +328,24 @@ describe("decision Effects", () => {
         if (pendingRefused) assert.deepStrictEqual(calls[2], { _tag: "Continue", overrides: Option.none() })
         assert.strictEqual(yield* missed.hits, 0)
         assert.strictEqual((yield* AutoResolution.history(page)).entries.length, 1)
-      })).pipe(Effect.provide(fixture.connection))
+
+        const terminalWarning = reports.find((report) => report.includes("A route's decision for"))
+        assert.include(terminalWarning ?? "", pendingRefused ? requestUrl : strictUrl)
+        if (pendingRefused) {
+          const pendingWarning = reports.find((report) => report.includes("The changes routes made to"))
+          assert.include(pendingWarning ?? "", strictUrl)
+          assert.notInclude(pendingWarning ?? "", "request-query-marker")
+        } else {
+          assert.notInclude(terminalWarning ?? "", "request-query-marker")
+        }
+      })).pipe(
+        Effect.provide(fixture.connection),
+        Diagnostics.withPreset("local"),
+        Effect.provideService(
+          Logger.CurrentLoggers,
+          new Set([Logger.make((entry) => reports.push(JSON.stringify(Logger.formatStructured.log(entry))))])
+        )
+      )
     })
   }
 
