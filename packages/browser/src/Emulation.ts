@@ -203,6 +203,21 @@ export interface Viewport {
  * reduced motion, and contrast values `"more"` and `"noPreference"`. It refuses forced colors and the
  * other contrast values with `Unsupported` before any overrides in the call are applied.
  *
+ * **Example** (Emulating dark mode when supported)
+ *
+ * ```ts import.meta.vitest
+ * import { Browser, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const emulateDarkMode = Effect.fn("emulateDarkMode")(function*(page: Page.Page) {
+ *   const browser = yield* Browser.Browser
+ *   const capabilities = yield* browser.capabilities
+ *   if (capabilities.has("emulation.media.colorScheme")) {
+ *     yield* page.emulate({ media: { colorScheme: "dark" } })
+ *   }
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
