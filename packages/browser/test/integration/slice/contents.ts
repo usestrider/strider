@@ -6608,7 +6608,12 @@ register(function (self, n) {
               waitUntil: "load"
             })
             const jar = page.context.cookies
-            for (const url of ["about:blank", "data:,Hello%2C%20World!"]) {
+            for (
+              const { expectedHint, omitted, url } of [
+                { url: "about:blank", expectedHint: `"about:blank" isn't one` },
+                { url: "data:,Hello%2C%20World!", expectedHint: `"data:REDACTED" isn't one`, omitted: "Hello" }
+              ]
+            ) {
               const rejected = yield* Effect.result(jar.set({ name: "bad", value: "1", scope: { url } }))
               assert.isTrue(Result.isFailure(rejected), `expected ${url} to fail`)
               if (Result.isFailure(rejected)) {
@@ -6617,7 +6622,10 @@ register(function (self, n) {
                   assert.strictEqual(rejected.failure.reason._tag, "InvalidInput")
                   if (rejected.failure.reason._tag === "InvalidInput") {
                     assert.strictEqual(rejected.failure.reason.input, "scope")
-                    assert.include(rejected.failure.reason.message, url)
+                    assert.strictEqual(rejected.failure.reason.hint, expectedHint)
+                    if (omitted !== undefined) {
+                      assert.notInclude(rejected.failure.message, omitted)
+                    }
                   }
                 }
               }

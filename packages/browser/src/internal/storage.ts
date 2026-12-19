@@ -22,7 +22,7 @@ import * as Result from "effect/Result"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as CookieJar from "../CookieJar.ts"
 import type * as Deadline from "../Deadline.ts"
-import type * as Diagnostics from "../Diagnostics.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as OriginStorage from "../OriginStorage.ts"
 import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
@@ -32,6 +32,7 @@ import type * as Adapter from "./adapter.ts"
 import * as Evaluation from "./evaluation.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
 
 // ── Cookies ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -99,8 +100,24 @@ const defaultPath = (pathname: string) => {
   return last <= 0 ? "/" : pathname.slice(0, last)
 }
 
+/**
+ * How a rejected scope URL appears in an `InvalidInput` hint under `preset`: whole under `"local"`, and under
+ * `"strict"` redacted via `Redaction.url` for authority URLs, `"about:blank"`/`"about:srcdoc"` or `"data:REDACTED"`
+ * for those browser URLs, and `"the URL"` for unparseable or other non-authority inputs.
+ */
+const describeScopeUrl = (raw: string, parsed: URL | undefined, preset: Diagnostics.Preset): string => {
+  if (preset === "local") return JSON.stringify(raw)
+  if (parsed === undefined) return "the URL"
+  if (Redaction.hasAuthority(parsed)) return JSON.stringify(Redaction.url(raw, preset))
+  if (parsed.protocol === "about:" && (parsed.pathname === "blank" || parsed.pathname === "srcdoc")) {
+    return JSON.stringify(`${parsed.protocol}${parsed.pathname}`)
+  }
+  if (parsed.protocol === "data:") return JSON.stringify("data:REDACTED")
+  return "the URL"
+}
+
 /** A cookie to set, as the adapter takes it, or why it can't be one. */
-const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput => {
+const fromInput = (input: CookieJar.Input, preset: Diagnostics.Preset): Adapter.Cookie | Reason.InvalidInput => {
   const invalid = (field: string, expected: string, hint: string) =>
     new Reason.InvalidInput({ input: field, expected, hint })
   if (/[\s;=,]/.test(input.name)) {
@@ -120,11 +137,19 @@ const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput
   if (input.scope.url !== undefined) {
     const parsed = HttpUrl.fromString(input.scope.url)
     if (Result.isFailure(parsed)) {
-      return invalid("scope", "an http or https URL", `${JSON.stringify(input.scope.url)} doesn't parse`)
+      return invalid(
+        "scope",
+        "an http or https URL",
+        `${describeScopeUrl(input.scope.url, undefined, preset)} doesn't parse`
+      )
     }
     const url = parsed.success
     if (url.protocol !== "http:" && url.protocol !== "https:") {
-      return invalid("scope", "an http or https URL", `${JSON.stringify(input.scope.url)} isn't one`)
+      return invalid(
+        "scope",
+        "an http or https URL",
+        `${describeScopeUrl(input.scope.url, url, preset)} isn't one`
+      )
     }
     domain = url.hostname
     path = defaultPath(url.pathname)
@@ -272,7 +297,8 @@ export const cookieJar = (
     }),
     set: Operation.fn("CookieJar.set", attributes)(function*(input: CookieJar.Input) {
       const { id } = yield* Operation.record
-      const cookie = fromInput(input)
+      const preset = yield* Diagnostics.CurrentPreset
+      const cookie = fromInput(input, preset)
       if (cookie instanceof Reason.InvalidInput) return yield* Effect.fail(cookieError("CookieJar.set", cookie, id))
       if (Option.isSome(cookie.partitionKey)) {
         yield* requirePartitions(runtime, "CookieJar.set", id, cookie.partitionKey.value.crossSiteAncestor)
