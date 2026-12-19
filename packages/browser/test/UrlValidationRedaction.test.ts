@@ -990,6 +990,281 @@ describe("Additional wired APIs, traces, and edge cases", () => {
       })).pipe(Diagnostics.withPreset("local"), Effect.provide(Browser.layerTest(""))))
   }
 
+  it.effect("UserContext.route reports the RegExp source it tried to compile", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      let reads = 0
+      class ChangingPattern extends RegExp {
+        override get source() {
+          return ++reads === 1 ? "first(" : "second["
+        }
+      }
+      const error = yield* context.route(new ChangingPattern("original"), () => Route.fallthrough).pipe(Effect.flip)
+      assert.include(error.message, "/first(/")
+      assert.notInclude(error.message, "second[")
+      assert.strictEqual(reads, 1)
+    })).pipe(Diagnostics.withPreset("local"), Effect.provide(Browser.layerTest(""))))
+
+  for (const operation of ["Page.route", "UserContext.route", "Har.record"] as const) {
+    it.effect(`${operation} reports the RegExp flags it tried to compile`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        let reads = 0
+        class ChangingFlags extends RegExp {
+          override get flags() {
+            return ++reads === 1 ? "z" : "i"
+          }
+        }
+        const pattern = new ChangingFlags("api")
+        const error = operation === "Page.route"
+          ? yield* page.route(pattern, () => Route.fallthrough).pipe(Effect.flip)
+          : operation === "UserContext.route"
+          ? yield* page.context.route(pattern, () => Route.fallthrough).pipe(Effect.flip)
+          : yield* Har.record(page, { content: "omit", url: pattern }).pipe(Effect.flip)
+        assert.include(error.message, "/api/z")
+        assert.notInclude(error.message, "/api/i")
+        assert.strictEqual(reads, 1)
+      })).pipe(Diagnostics.withPreset("local"), Effect.provide(Browser.layerTest(""))))
+  }
+
+  it.effect("valid stateful RegExp reads source and flags once and aligns matcher with trace pattern", () =>
+    Effect.gen(function*() {
+      const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-valid-stateful-regex-"))
+      yield* Effect.scoped(Effect.gen(function*() {
+        let mockSourceReads = 0
+        let mockFlagsReads = 0
+        class ValidChanging extends RegExp {
+          override get source() {
+            return ++mockSourceReads === 1 ? "first" : "second"
+          }
+          override get flags() {
+            return ++mockFlagsReads === 1 ? "i" : ""
+          }
+        }
+        let registered: Model.RouteEntry | undefined
+        const owner: Routes.Owner = {
+          runtime: {
+            backend: "test",
+            model: {
+              adapter: {
+                declare: () => Effect.succeed("reg-1" as Adapter.RegistrationId)
+              },
+              route: (_target: unknown, entry: Model.RouteEntry) =>
+                Effect.sync(() => {
+                  registered = entry
+                })
+            }
+          } as unknown as Runtime.Runtime,
+          scope: { _tag: "Page", page: "page-1" as never },
+          routes: {
+            contextEntry: { state: { getUnsafe: () => ({ settings: { baseURL: undefined } }) } }
+          } as unknown as Model.PageEntry,
+          target: { _tag: "Page", id: "page-1" as never },
+          operation: "Page.route"
+        }
+        yield* Routes.register(owner, new ValidChanging("original"), () => Route.fallthrough, "request", undefined)
+        assert.strictEqual(mockSourceReads, 1)
+        assert.strictEqual(mockFlagsReads, 1)
+        assert.isDefined(registered)
+        assert.isTrue(registered!.matches("https://example.test/FIRST"))
+        assert.isFalse(registered!.matches("https://example.test/second"))
+
+        const page = yield* Browser.newPage()
+        const trace = yield* Trace.record(page)
+        let traceSourceReads = 0
+        let traceFlagsReads = 0
+        class TracedChanging extends RegExp {
+          override get source() {
+            return ++traceSourceReads === 1 ? "first" : "second"
+          }
+          override get flags() {
+            return ++traceFlagsReads === 1 ? "i" : ""
+          }
+        }
+        yield* page.route(new TracedChanging("original"), () => Route.fallthrough).pipe(
+          Diagnostics.withPreset("local")
+        )
+        assert.strictEqual(traceSourceReads, 1)
+        assert.strictEqual(traceFlagsReads, 1)
+
+        for (const preset of ["local", "strict"] as const) {
+          const file = path.join(folder, `${preset}.zip`)
+          yield* trace.exportTrace(file).pipe(Diagnostics.withPreset(preset))
+          const files = yield* unzip(file)
+          const events = files.get("trace.trace")!.trim().split("\n").map((line) => JSON.parse(line))
+          const step = events.find((event) => event.type === "before" && event.title === "Page.route")
+          assert.isDefined(step)
+          assert.strictEqual(step.params["browser.route.pattern"], preset === "local" ? "/first/i" : "REDACTED")
+        }
+      })).pipe(
+        Effect.provide(Browser.layerTest("")),
+        Effect.ensuring(Effect.sync(() => fs.rmSync(folder, { recursive: true, force: true })))
+      )
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("throwing RegExp source and flags getters fail once without leaking secrets under strict or trace export", () =>
+    Effect.gen(function*() {
+      const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-throwing-regex-"))
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+
+        const makeThrowing = (which: "source" | "flags") => {
+          let reads = 0
+          const regex = new RegExp("ok")
+          Object.defineProperty(regex, which, {
+            get() {
+              reads += 1
+              throw new Error(`secret-${which}-${password}`)
+            }
+          })
+          return {
+            regex,
+            get reads() {
+              return reads
+            }
+          }
+        }
+
+        const ops: ReadonlyArray<
+          readonly [string, (pattern: RegExp) => Effect.Effect<unknown, Error, Scope.Scope>]
+        > = [
+          ["Page.route", (pattern) => page.route(pattern, () => Route.fallthrough)],
+          ["UserContext.route", (pattern) => page.context.route(pattern, () => Route.fallthrough)],
+          ["Har.record", (pattern) => Har.record(page, { content: "omit", url: pattern })]
+        ]
+
+        const expected: Record<Diagnostics.Preset, Record<string, string>> = { strict: {}, local: {} }
+        for (const [opName, run] of ops) {
+          for (const which of ["source", "flags"] as const) {
+            const label = `${opName}:${which}`
+            const strictCase = makeThrowing(which)
+            const strictErr = yield* run(strictCase.regex).pipe(Diagnostics.withPreset("strict"), Effect.flip)
+            assert.strictEqual(strictCase.reads, 1, `strict ${label} read getter ${strictCase.reads} times`)
+            assertNoSecrets(strictErr.message, `strict ${label}`)
+            assert.notInclude(strictErr.message, `secret-${which}`)
+            assert.include(strictErr.message, "the pattern doesn't compile")
+            expected.strict[label] = strictErr.message
+          }
+        }
+
+        const trace = yield* Trace.record(page.context)
+        for (const [opName, run] of ops) {
+          for (const which of ["source", "flags"] as const) {
+            const label = `${opName}:${which}`
+            const localCase = makeThrowing(which)
+            const localErr = yield* run(localCase.regex).pipe(
+              Operation.named(label, { attributes: { "browser.page.id": page.id } }),
+              Diagnostics.withPreset("local"),
+              Effect.flip
+            )
+            assert.strictEqual(localCase.reads, 1, `local ${label} read getter ${localCase.reads} times`)
+            assert.include(localErr.message, "[Unreadable]")
+            assert.include(localErr.message, `secret-${which}-${password}`)
+            expected.local[label] = localErr.message
+          }
+        }
+
+        const exportedMessages: Record<string, Record<string, string>> = {}
+        for (const preset of ["strict", "local"] as const) {
+          const file = path.join(folder, `${preset}.zip`)
+          yield* trace.exportTrace(file).pipe(Diagnostics.withPreset(preset))
+          const files = yield* unzip(file)
+          const traceText = files.get("trace.trace")!
+          if (preset === "strict") assertNoSecrets(traceText, "strict trace for throwing RegExp getters")
+          const events = traceText.trim().split("\n").map((line) => JSON.parse(line))
+          const exported: Record<string, string> = {}
+          for (const label of Object.keys(expected.local)) {
+            const step = events.find((event) => event.type === "before" && event.title === label)
+            assert.isDefined(step, `missing ${preset} step for ${label}`)
+            exported[label] = events.find((event) =>
+              event.type === "after" && event.callId === step.callId
+            ).error.message
+          }
+          exportedMessages[preset] = exported
+        }
+        assert.deepStrictEqual(exportedMessages, expected)
+      })).pipe(
+        Effect.provide(Browser.layerTest("")),
+        Effect.ensuring(Effect.sync(() => fs.rmSync(folder, { recursive: true, force: true })))
+      )
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("non-string RegExp getters and overridden non-string URLPattern getters fail or format cleanly", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+
+      let toStringCalls = 0
+      const badSource = new RegExp("ok")
+      Object.defineProperty(badSource, "source", { get: () => undefined })
+      const badFlags = new RegExp("ok")
+      Object.defineProperty(badFlags, "flags", {
+        get: () => ({
+          toString: () => {
+            toStringCalls += 1
+            return "i"
+          }
+        })
+      })
+
+      for (const bad of [badSource, badFlags]) {
+        for (const preset of ["strict", "local"] as const) {
+          const pageErr = yield* page.route(bad, () => Route.fallthrough).pipe(
+            Diagnostics.withPreset(preset),
+            Effect.flip
+          )
+          assert.strictEqual(pageErr._tag, "RouteError")
+          if (pageErr._tag === "RouteError") {
+            assert.strictEqual(pageErr.reason._tag, "InvalidInput")
+            assert.strictEqual(pageErr.pattern, preset === "strict" ? "REDACTED" : "[Unreadable]")
+          }
+
+          const ctxErr = yield* page.context.route(bad, () => Route.fallthrough).pipe(
+            Diagnostics.withPreset(preset),
+            Effect.flip
+          )
+          assert.strictEqual(ctxErr._tag, "RouteError")
+          if (ctxErr._tag === "RouteError") assert.strictEqual(ctxErr.reason._tag, "InvalidInput")
+
+          const harErr = yield* Har.record(page, { content: "omit", url: bad }).pipe(
+            Diagnostics.withPreset(preset),
+            Effect.flip
+          )
+          assert.strictEqual(harErr._tag, "HarError")
+          if (harErr._tag === "HarError") assert.strictEqual(harErr.reason._tag, "InvalidInput")
+        }
+      }
+      assert.strictEqual(toStringCalls, 0)
+
+      const numericProtocol = new URLPattern({ pathname: "/api" })
+      Object.defineProperty(numericProtocol, "protocol", { get: () => 42 })
+      const strictNumErr = yield* page.route(numericProtocol, () => Route.fallthrough, { times: 0 }).pipe(
+        Diagnostics.withPreset("strict"),
+        Effect.flip
+      )
+      assert.strictEqual(strictNumErr._tag, "RouteError")
+      if (strictNumErr._tag === "RouteError") assert.strictEqual(strictNumErr.pattern, "REDACTED")
+      const localNumErr = yield* page.route(numericProtocol, () => Route.fallthrough, { times: 0 }).pipe(
+        Diagnostics.withPreset("local"),
+        Effect.flip
+      )
+      assert.strictEqual(localNumErr._tag, "RouteError")
+      if (localNumErr._tag === "RouteError") {
+        assert.strictEqual(localNumErr.pattern, `URLPattern { protocol: "42", pathname: "/api" }`)
+      }
+
+      const coercedProtocol = new URLPattern({ protocol: "https", hostname: "example.test", pathname: "/api" })
+      Object.defineProperty(coercedProtocol, "protocol", { get: () => ({ toString: () => "https" }) })
+      Object.defineProperty(coercedProtocol, "pathname", { get: () => undefined })
+      const strictCoercedErr = yield* page.route(coercedProtocol, () => Route.fallthrough, { times: 0 }).pipe(
+        Diagnostics.withPreset("strict"),
+        Effect.flip
+      )
+      assert.strictEqual(strictCoercedErr._tag, "RouteError")
+      if (strictCoercedErr._tag === "RouteError") {
+        assert.strictEqual(strictCoercedErr.pattern, `URLPattern { protocol: "https", hostname: "example.test" }`)
+      }
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
   it.effect("stateful non-string inputs are formatted once across all wired validation sites", () =>
     Effect.gen(function*() {
       const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-stateful-validation-"))

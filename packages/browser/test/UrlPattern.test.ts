@@ -1,6 +1,7 @@
 /** `Url.Pattern`'s exact URLs, compared as the browser writes a URL. */
 import { assert, describe, it } from "@effect/vitest"
 import * as vm from "node:vm"
+import * as Redaction from "../src/internal/redaction.ts"
 import * as UrlPattern from "../src/internal/urlPattern.ts"
 
 describe("An exact URL pattern", () => {
@@ -162,5 +163,118 @@ describe("A URLPattern filter", () => {
     } finally {
       ;(globalThis as { URLPattern?: unknown }).URLPattern = saved
     }
+  })
+
+  it("prepare and tryCompile capture stateful RegExp once and avoid reading URLPattern getters on success", () => {
+    let sourceReads = 0
+    let flagsReads = 0
+    let tagReads = 0
+    class StatefulRegExp extends RegExp {
+      override get source() {
+        return ++sourceReads === 1 ? "first" : "second"
+      }
+      override get flags() {
+        return ++flagsReads === 1 ? "i" : ""
+      }
+      get [Symbol.toStringTag]() {
+        tagReads += 1
+        return undefined
+      }
+    }
+    const regex = new StatefulRegExp("original")
+    const prepared = UrlPattern.prepare(regex)
+    const matches = prepared.compile()
+    assert.strictEqual(sourceReads, 1)
+    assert.strictEqual(flagsReads, 1)
+    assert.strictEqual(tagReads, 1)
+    assert.strictEqual(Redaction.routePattern(prepared.snapshot, "local"), "/first/i")
+    assert.isTrue(matches("https://shop.example/FIRST"))
+    assert.isFalse(matches("https://shop.example/second"))
+
+    let componentReads = 0
+    const urlPattern = new URLPattern({ pathname: "/api/*" })
+    Object.defineProperty(urlPattern, "pathname", {
+      get() {
+        componentReads += 1
+        return "/api/*"
+      }
+    })
+    const compiled = UrlPattern.tryCompile(urlPattern)
+    assert.strictEqual(compiled._tag, "Success")
+    assert.strictEqual(componentReads, 0)
+    if (compiled._tag === "Success") {
+      assert.isTrue(compiled.matches("https://shop.example/api/items"))
+    }
+  })
+
+  it("rejects non-string RegExp source/flags and coerces overridden URLPattern getters once", () => {
+    let stringified = 0
+    const nonStringFlags = {
+      toString: () => {
+        stringified += 1
+        return "i"
+      }
+    }
+    const badSource = Object.create(RegExp.prototype) as RegExp
+    Object.defineProperty(badSource, "source", { get: () => undefined })
+    Object.defineProperty(badSource, "flags", { get: () => "" })
+    const badSourceReal = new RegExp("ok")
+    Object.defineProperty(badSourceReal, "source", { get: () => undefined })
+    const badFlagsReal = new RegExp("ok")
+    Object.defineProperty(badFlagsReal, "flags", { get: () => nonStringFlags })
+
+    for (const bad of [badSourceReal, badFlagsReal]) {
+      const prepared = UrlPattern.prepare(bad)
+      assert.deepStrictEqual(prepared.snapshot, { _tag: "Other", description: "[Unreadable]" })
+      assert.throws(() => prepared.compile(), /Expected a string, a RegExp, or a URLPattern/)
+      const tried = UrlPattern.tryCompile(bad)
+      assert.strictEqual(tried._tag, "Failure")
+      if (tried._tag === "Failure") {
+        assert.deepStrictEqual(tried.snapshot, { _tag: "Other", description: "[Unreadable]" })
+        assert.strictEqual(
+          UrlPattern.compileHint(tried.snapshot, tried.error, "strict"),
+          "the pattern doesn't compile: Expected a string, a RegExp, or a URLPattern"
+        )
+      }
+    }
+    assert.strictEqual(stringified, 0)
+    assert.strictEqual(UrlPattern.tryCompile(badSource)._tag, "Failure")
+
+    let protocolToStrings = 0
+    const coercedPattern = new URLPattern({ protocol: "https", hostname: "shop.example", pathname: "/api" })
+    Object.defineProperty(coercedPattern, "protocol", {
+      get: () => ({
+        toString: () => {
+          protocolToStrings += 1
+          return "https"
+        }
+      })
+    })
+    Object.defineProperty(coercedPattern, "pathname", { get: () => undefined })
+    const coercedSnap = UrlPattern.snapshot(coercedPattern)
+    assert.strictEqual(protocolToStrings, 1)
+    assert.strictEqual(
+      Redaction.routePattern(coercedSnap, "strict"),
+      `URLPattern { protocol: "https", hostname: "shop.example" }`
+    )
+    assert.strictEqual(
+      Redaction.routePattern(coercedSnap, "local"),
+      `URLPattern { protocol: "https", hostname: "shop.example" }`
+    )
+    assert.strictEqual(protocolToStrings, 1)
+
+    const numericProtocol = new URLPattern({ pathname: "/api" })
+    Object.defineProperty(numericProtocol, "protocol", { get: () => 42 })
+    const numericSnap = UrlPattern.snapshot(numericProtocol)
+    assert.strictEqual(Redaction.routePattern(numericSnap, "strict"), "REDACTED")
+    assert.strictEqual(Redaction.routePattern(numericSnap, "local"), `URLPattern { protocol: "42", pathname: "/api" }`)
+
+    const throwingComponent = new URLPattern({ pathname: "/api" })
+    Object.defineProperty(throwingComponent, "pathname", {
+      get: () => {
+        throw new Error("secret-component")
+      }
+    })
+    assert.deepStrictEqual(UrlPattern.snapshot(throwingComponent), { _tag: "Other", description: "[Unreadable]" })
   })
 })
