@@ -253,13 +253,13 @@ export const invalidReferer = (referer: unknown, preset: Diagnostics.Preset): Re
     hint: `${Redaction.describeUrl(referer, preset)} doesn't parse as one`
   })
 
-/** What `goto`'s options ask of the adapter's navigation, or `undefined` when its referer isn't a valid absolute URL. */
+/** What `goto`'s options ask of the adapter's navigation, or the rejected `referer` when it isn't a valid absolute URL. */
 export const navigateOptions = (
   options: Page.GotoOptions | undefined
-): Adapter.NavigateOptions | undefined => {
+): Adapter.NavigateOptions | { readonly _tag: "InvalidReferer"; readonly referer: unknown } => {
   const referer = options?.referer
   if (referer !== undefined && (typeof referer !== "string" || !URL.canParse(referer))) {
-    return undefined
+    return { _tag: "InvalidReferer", referer }
   }
   return {
     referrer: referer === undefined ? Option.none() : Option.some(new URL(referer).href),
@@ -594,8 +594,8 @@ export const make = (owner: PageOwner): Page.Page => {
         })
       }
       const navigation = navigateOptions(options)
-      if (navigation === undefined) {
-        const referer = options?.referer
+      if ("_tag" in navigation) {
+        const referer = navigation.referer
         return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
           const id = Operation.idNow()
           const make = (p: Diagnostics.Preset) => pageError("Page.goto", invalidReferer(referer, p), id)

@@ -84,11 +84,16 @@ export type RoutePattern =
   | { readonly _tag: "URLPattern"; readonly entries: ReadonlyArray<readonly [PatternComponent, string]> }
   | { readonly _tag: "Other"; readonly description: string }
 
+const routePatterns = new WeakSet<object>()
+
+/** Creates a branded internal `RoutePattern` snapshot recognized by `attribute("browser.route.pattern", ...)`. */
+export const makeRoutePattern = (pattern: RoutePattern): RoutePattern => {
+  routePatterns.add(pattern)
+  return pattern
+}
+
 const isRoutePattern = (value: unknown): value is RoutePattern =>
-  typeof value === "object" &&
-  value !== null &&
-  "_tag" in value &&
-  (value._tag === "String" || value._tag === "RegExp" || value._tag === "URLPattern" || value._tag === "Other")
+  typeof value === "object" && value !== null && routePatterns.has(value)
 
 const hierarchicalSchemes = new Set(["http", "https", "ws", "wss", "ftp", "file"])
 
@@ -159,32 +164,32 @@ export const routePattern = (pattern: RoutePattern, preset: Diagnostics.Preset):
   }
 }
 
-const errorFormatters = new WeakMap<object, (preset: Diagnostics.Preset) => string>()
+const errorMessages = new WeakMap<object, { readonly strict: string; readonly local: string }>()
 
 /**
- * Attaches a preset-dependent message formatter to an error or reason object so trace exports can format recorded
- * step errors under the export preset.
+ * Evaluates and freezes both preset messages (`"strict"` and `"local"`) at error creation so trace exports select
+ * between two immutable strings and never re-read caller-owned objects, options, or getters.
  */
 export const withErrorMessage = <E extends object>(
   error: E,
   format: (preset: Diagnostics.Preset) => string
 ): E => {
-  errorFormatters.set(error, format)
+  errorMessages.set(error, { strict: format("strict"), local: format("local") })
   return error
 }
 
-/** Whether an error or reason object carries a preset-dependent message formatter. */
+/** Whether an error or reason object carries frozen preset-dependent messages. */
 export const hasErrorMessage = (error: unknown): boolean =>
-  typeof error === "object" && error !== null && errorFormatters.has(error)
+  typeof error === "object" && error !== null && errorMessages.has(error)
 
 /**
- * Formats a recorded error's message under `preset`: using its attached preset formatter when present, or falling
+ * Formats a recorded error's message under `preset`: selecting its frozen preset message when present, or falling
  * back to `text(fallback, preset)`.
  */
 export const errorMessage = (error: unknown, fallback: string, preset: Diagnostics.Preset): string => {
   if (typeof error === "object" && error !== null) {
-    const format = errorFormatters.get(error)
-    if (format !== undefined) return format(preset)
+    const frozen = errorMessages.get(error)
+    if (frozen !== undefined) return frozen[preset]
   }
   return text(fallback, preset)
 }

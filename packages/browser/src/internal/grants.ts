@@ -117,7 +117,8 @@ export const grant = (
     const context = entry.id
     const fail = (reason: Declaration.DeclarationErrorReason) =>
       new Declaration.DeclarationError({ declaration: operation, reason, diagnostics: Operation.diagnostics(id) })
-    const where = origin(options?.origin)
+    const rawOrigin = options?.origin
+    const where = origin(rawOrigin)
     if (where === undefined) {
       const preset = yield* Diagnostics.CurrentPreset
       const make = (p: Diagnostics.Preset) =>
@@ -125,7 +126,7 @@ export const grant = (
           new Reason.InvalidInput({
             input: "origin",
             expected: "an origin, such as https://maps.example.com",
-            hint: `${Redaction.describeUrl(options?.origin, p, "the origin")} isn't one`
+            hint: `${Redaction.describeUrl(rawOrigin, p, "the origin")} isn't one`
           })
         )
       return yield* Effect.fail(Redaction.withErrorMessage(make(preset), (p) => make(p).message))

@@ -182,10 +182,10 @@ describe("Diagnostics presets", () => {
 
   it("redacts route patterns and browser.route.pattern attributes across structured snapshots, authority strings, and opaque forms", () => {
     const parseable = "https://reader:secret@*.shop.example.com/api/**?token=abc#frag"
-    const asString = (value: string): Redaction.RoutePattern => ({ _tag: "String", value })
+    const asString = (value: string): Redaction.RoutePattern => Redaction.makeRoutePattern({ _tag: "String", value })
     const asUrlPattern = (
       entries: ReadonlyArray<readonly [Redaction.PatternComponent, string]>
-    ): Redaction.RoutePattern => ({ _tag: "URLPattern", entries })
+    ): Redaction.RoutePattern => Redaction.makeRoutePattern({ _tag: "URLPattern", entries })
 
     assert.strictEqual(Redaction.attribute("browser.route.pattern", parseable, "local"), parseable)
     assert.strictEqual(
@@ -296,6 +296,11 @@ describe("Diagnostics presets", () => {
     ) {
       assert.strictEqual(Redaction.routePattern(asUrlPattern(entries), "strict"), "REDACTED")
     }
+    const unbranded = { _tag: "URLPattern" }
+    assert.strictEqual(Redaction.attribute("browser.route.pattern", unbranded, "strict"), unbranded)
+    const { proxy, revoke } = Proxy.revocable({}, {})
+    revoke()
+    assert.strictEqual(Redaction.attribute("browser.route.pattern", proxy, "strict"), proxy)
   })
 
   it.effect("a caller's tagged operation attribute cannot be mistaken for an internal route snapshot", () =>

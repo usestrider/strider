@@ -253,8 +253,8 @@ export const make = (owner: Owner): Frame.Frame => {
       })
     }
     const navigation = PageImpl.navigateOptions(options)
-    if (navigation === undefined) {
-      const referer = options?.referer
+    if ("_tag" in navigation) {
+      const referer = navigation.referer
       return Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
         const id = Operation.idNow()
         const make = (p: Diagnostics.Preset) => frameError(operation, PageImpl.invalidReferer(referer, p), id)

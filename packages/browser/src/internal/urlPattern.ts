@@ -82,16 +82,16 @@ export const isUrlPatternObject = (filter: unknown): filter is URLPattern => {
 const components = ["protocol", "username", "password", "hostname", "port", "pathname", "search", "hash"] as const
 
 /**
- * Captures a structured `Redaction.RoutePattern` snapshot of `filter`, guarded against revoked proxies and throwing
+ * Captures a branded `Redaction.RoutePattern` snapshot of `filter`, guarded against revoked proxies and throwing
  * getters/`toString` so formatting and strict redaction preserve its original type without re-parsing display text.
  */
 export const snapshot = (filter: unknown): Redaction.RoutePattern => {
-  if (typeof filter === "string") return { _tag: "String", value: filter }
+  if (typeof filter === "string") return Redaction.makeRoutePattern({ _tag: "String", value: filter })
   if (isRegExp(filter)) {
     try {
-      return { _tag: "RegExp", source: filter.source, flags: filter.flags }
+      return Redaction.makeRoutePattern({ _tag: "RegExp", source: filter.source, flags: filter.flags })
     } catch {
-      return { _tag: "Other", description: "[Unreadable]" }
+      return Redaction.makeRoutePattern({ _tag: "Other", description: "[Unreadable]" })
     }
   }
   if (isUrlPatternObject(filter)) {
@@ -101,18 +101,18 @@ export const snapshot = (filter: unknown): Redaction.RoutePattern => {
         const value = filter[name]
         if (value !== "*") entries.push([name, value])
       }
-      return { _tag: "URLPattern", entries }
+      return Redaction.makeRoutePattern({ _tag: "URLPattern", entries })
     } catch {
-      return { _tag: "Other", description: "[Unreadable]" }
+      return Redaction.makeRoutePattern({ _tag: "Other", description: "[Unreadable]" })
     }
   }
-  return { _tag: "Other", description: guardedString(filter) }
+  return Redaction.makeRoutePattern({ _tag: "Other", description: guardedString(filter) })
 }
 
 /**
  * A filter as text, for local errors and spans: a string as it is, a `RegExp` as its literal (`/api/i`), and a
- * `URLPattern` object as `URLPattern { … }` with the components that aren't `*`, which no string pattern starts
- * with. Anything else falls back to a guarded `String(filter)` without reading component properties.
+ * `URLPattern` object as `URLPattern { … }` with the components that aren't `*`. Anything else falls back to a
+ * guarded `String(filter)` without reading component properties.
  */
 export const describe = (filter: unknown): string => Redaction.routePattern(snapshot(filter), "local")
 

@@ -669,24 +669,25 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
           id
         ))
       }
-      const baseURL = options?.baseURL === undefined
+      const rawBaseURL = options?.baseURL
+      const baseURL = rawBaseURL === undefined
         ? undefined
-        : typeof options.baseURL === "string"
-        ? URL.parse(options.baseURL)?.href
+        : typeof rawBaseURL === "string"
+        ? URL.parse(rawBaseURL)?.href
         : undefined
-      if (options?.baseURL !== undefined && baseURL === undefined) {
+      if (rawBaseURL !== undefined && baseURL === undefined) {
         const preset = yield* Diagnostics.CurrentPreset
         const invalid = (p: Diagnostics.Preset) =>
           new Reason.InvalidInput({
             input: "baseURL",
             expected: "an absolute URL, such as \"http://localhost:3000/\"",
-            hint: `${Redaction.describeUrl(options.baseURL, p)} doesn't parse as an absolute URL`
+            hint: `${Redaction.describeUrl(rawBaseURL, p)} doesn't parse as an absolute URL`
           })
         const reason = Redaction.withErrorMessage(invalid(preset), (p) => invalid(p).message)
         return yield* Effect.fail(
           Redaction.withErrorMessage(
             contextError(operation, reason, id),
-            (p) => `${operation}: ${invalid(p).message}`
+            (p) => `${operation}: ${Redaction.errorMessage(reason, reason.message, p)}`
           )
         )
       }

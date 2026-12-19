@@ -360,9 +360,9 @@ export const record = (
     const fail = (reason: HarErrorReason) => new HarError({ reason, diagnostics: Operation.diagnostics(id) })
     yield* Access.check(grant)
     let matches: (url: string) => boolean = () => true
-    if (options.url !== undefined) {
-      const url = options.url
-      const resolved = typeof url === "string" ? BaseUrl.pattern(url, BaseUrl.of(found.behind.entry)) : url
+    const rawUrl = options.url
+    if (rawUrl !== undefined) {
+      const resolved = typeof rawUrl === "string" ? BaseUrl.pattern(rawUrl, BaseUrl.of(found.behind.entry)) : rawUrl
       try {
         matches = UrlPattern.compile(resolved)
       } catch (error) {
