@@ -260,6 +260,11 @@ export interface NetworkConditions {
 /**
  * An emulated position, in degrees and metres.
  *
+ * **Details**
+ *
+ * Latitude is a finite number in `[-90, 90]` and longitude is a finite number
+ * in `[-180, 180]`. If supplied, accuracy is a finite number at least 0.
+ *
  * **Example** (Finding stores near Berlin)
  *
  * ```ts import.meta.vitest
@@ -419,6 +424,13 @@ export interface Emulation {
   /**
    * A position, or `"unavailable"` to make position requests fail. A page still needs the `geolocation`
    * permission to ask (`UserContext.grant`).
+   *
+   * **Details**
+   *
+   * A position is an object with finite latitude in `[-90, 90]`, finite longitude in
+   * `[-180, 180]`, and optional finite accuracy at least 0, which defaults to 0 metres.
+   * Invalid values fail with `InvalidInput` naming `geolocation`, `geolocation.latitude`,
+   * `geolocation.longitude`, or `geolocation.accuracy` before any emulation field is applied.
    */
   readonly geolocation?: Geolocation | "unavailable" | undefined
   readonly media?: Media | undefined

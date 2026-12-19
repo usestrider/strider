@@ -145,26 +145,49 @@ export const fields = (settings: Emulation.Emulation, fresh = false): ReadonlyAr
     }
     list.push({ capability: "emulation.timezone", override: { _tag: "TimeZone", timeZone: timeZone.value } })
   }
-  if (settings.geolocation !== undefined) {
-    const geolocation = settings.geolocation
-    list.push(
-      geolocation === "unavailable"
-        ? {
-          capability: "emulation.geolocation.unavailable",
-          override: { _tag: "Geolocation", position: Option.none() }
-        }
-        : {
-          capability: "emulation.geolocation",
-          override: {
-            _tag: "Geolocation",
-            position: Option.some({
-              latitude: geolocation.latitude,
-              longitude: geolocation.longitude,
-              accuracy: geolocation.accuracy ?? 0
-            })
-          }
-        }
-    )
+  const geolocation = settings.geolocation
+  if (geolocation === "unavailable") {
+    list.push({
+      capability: "emulation.geolocation.unavailable",
+      override: { _tag: "Geolocation", position: Option.none() }
+    })
+  } else if (geolocation !== undefined) {
+    if (typeof geolocation !== "object" || geolocation === null || Array.isArray(geolocation)) {
+      return invalid(
+        "geolocation",
+        "a position object or \"unavailable\"",
+        "Supply an object with latitude and longitude, and optionally accuracy"
+      )
+    }
+    const { accuracy, latitude, longitude } = geolocation
+    if (typeof latitude !== "number" || !Number.isFinite(latitude) || latitude < -90 || latitude > 90) {
+      return invalid(
+        "geolocation.latitude",
+        "a finite number from -90 to 90",
+        `Received ${String(typeof latitude === "number" ? latitude : typeof latitude)}`
+      )
+    }
+    if (typeof longitude !== "number" || !Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
+      return invalid(
+        "geolocation.longitude",
+        "a finite number from -180 to 180",
+        `Received ${String(typeof longitude === "number" ? longitude : typeof longitude)}`
+      )
+    }
+    if (accuracy !== undefined && (typeof accuracy !== "number" || !Number.isFinite(accuracy) || accuracy < 0)) {
+      return invalid(
+        "geolocation.accuracy",
+        "a finite number at least 0",
+        `Received ${String(typeof accuracy === "number" ? accuracy : typeof accuracy)}`
+      )
+    }
+    list.push({
+      capability: "emulation.geolocation",
+      override: {
+        _tag: "Geolocation",
+        position: Option.some({ latitude, longitude, accuracy: accuracy ?? 0 })
+      }
+    })
   }
   if (settings.media !== undefined) {
     list.push({ capability: "emulation.media", override: mediaOverride(settings.media) })

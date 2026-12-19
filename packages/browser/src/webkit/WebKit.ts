@@ -97,7 +97,9 @@ export interface ConnectOptions extends Browser.ConnectOptions {
  * `ChildProcessSpawner` and `FileSystem`, which `NodeServices.layer` from `@effect/platform-node` provides. The
  * browser's inspector server listens on a local port, which Strider reaches through the `SocketConnector` in
  * context: provide one with `SocketConnector.layer` (`@usestrider/browser/protocol`). Each context is a browser
- * process of its own, with an ephemeral profile; the default context's process holds the browser's first tab.
+ * process of its own, with an ephemeral automation profile; the default context's process holds the browser's first
+ * tab. `userDataDir` fails with `Unsupported` before creating the directory or starting MiniBrowser (`temporaryDirectory`
+ * still chooses where each process's temporary XDG directories go).
  * The launch is the `Browser.launch` operation, from starting the browser to configuring its default context, so it
  * has the deadline around it, from `Deadline.within`, or else the default budget; a new context's process has its
  * `newContext`'s. A process still starting when that deadline passes fails with `Deadline.Timeout` and is stopped. The
@@ -129,13 +131,29 @@ export interface ConnectOptions extends Browser.ConnectOptions {
  * **Gotchas**
  *
  * - WebKitGTK has no headless mode: `headless: true` fails with `InvalidInput`. Give it a display, such as Xvfb's.
+ * - `MiniBrowser --automation` is always ephemeral: `userDataDir` fails with `Unsupported` before directory creation or
+ *   launch, and `--profile-dir` in `args` fails with `InvalidInput`. Clicking and typing require a launched
+ *   MiniBrowser. Use `StorageState` to reuse cookies and storage between launches, and `temporaryDirectory` to
+ *   choose where temporary directories live. To inspect or navigate a persistent profile, use `layerAttach` with a
+ *   MiniBrowser started outside Strider with `--profile-dir`.
  * - Stock WebKit has no isolated worlds: `evaluate` fails with `Unsupported`, so use `evaluateInMainWorld`. The
  *   locator engine and init scripts run in the page's own world, where its scripts can see them.
- * - Every dialog is an `Unknown` one, with its message: stock WebKit doesn't say which kind it is.
+ * - `alert`, `confirm`, and `prompt` dialogs arrive as `Unknown`, with their message: stock WebKit's Automation
+ *   doesn't say which kind is open. `beforeunload` prompts never open on navigation, reload, or close (WebKit answers
+ *   leave for every automated page per WebDriver), and `close({ runBeforeUnload: true })` fails with `Unsupported`
+ *   (`close.runBeforeUnload`).
  * - A page another page opens has no opener, so `Popup.next` fails with `Unsupported`; find the page in the
  *   context's `pages`.
  * - A context's cookie list is the cookies its open pages are sent, and a host-only cookie is set as a domain
  *   cookie.
+ * - A plain `page.reload()` refetches the main document without `If-Modified-Since` or `If-None-Match`. WebKit can
+ *   reuse eligible subresources from its memory cache or revalidate them with those conditional headers. The
+ *   launched MiniBrowser has no HTTP disk cache, so neither documents nor `fetch()` responses can come from that
+ *   cache.
+ * - MiniBrowser's automation session is always ephemeral, so `CacheStorage` entries do not survive a reload (and
+ *   subsequent writes to the same cache name read back empty), and the origin-private file system
+ *   (`storageState.opfs`) is unavailable both because WebKitGTK disables `StorageAPI` and `FileSystem` by default
+ *   and because ephemeral sessions reject `navigator.storage.getDirectory()`.
  * - Each new context starts a browser process, which takes about 0.6 seconds.
  * - History traversal, the locale, the time zone, the user agent, a mobile viewport, touch, keyboard layouts,
  *   permissions, downloads, screencasts, PDFs, and JPEG screenshots fail with `Unsupported`.
@@ -319,6 +337,8 @@ export const layerConfig = (
  * - `goto` navigates by setting `location.href`, and fails with `Unsupported` for a fragment of the current
  *   document. Stock WebKit reports no same-document navigation, so `page.url` doesn't follow `history.pushState`
  *   either.
+ * - A plain `page.reload()` refetches the main document without `If-Modified-Since` or `If-None-Match`. WebKit can
+ *   reuse eligible subresources from its memory cache or revalidate them with those conditional headers.
  * - After a failed load, the failed navigation's document is the browser's error page, at `about:blank`.
  * - `screenshot` writes PNG, and JPEG or WebP re-encoded from it in the page by WebKit's own encoder.
  * - An `alert` the page opens stops its scripts, unreported, until a person dismisses it.

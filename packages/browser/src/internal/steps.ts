@@ -3,8 +3,10 @@
  * the relative locators `filter({ has })` takes. It imports only types, so `Locator` can use it too.
  */
 import type * as AriaRole from "../AriaRole.ts"
+import type * as Diagnostics from "../Diagnostics.ts"
 import type * as Locator from "../Locator.ts"
 import type * as Engine from "./engine.ts"
+import * as Redaction from "./redaction.ts"
 
 // ── Describing ────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -13,8 +15,12 @@ export const matcher = (text: string | RegExp, exact: boolean | undefined): Engi
     ? { _tag: "String", value: text, exact: exact ?? false }
     : { _tag: "RegExp", source: text.source, flags: text.flags.replace("g", "") }
 
-const quote = (matcher: Engine.TextMatcher) =>
-  matcher._tag === "String" ? JSON.stringify(matcher.value) : `/${matcher.source}/${matcher.flags}`
+const quote = (matcher: Engine.TextMatcher, preset: Diagnostics.Preset) =>
+  matcher._tag === "String"
+    ? JSON.stringify(Redaction.locatorDescription(matcher.value, preset))
+    : preset === "strict"
+    ? "REDACTED"
+    : `/${matcher.source}/${matcher.flags}`
 
 const exactly = (matcher: Engine.TextMatcher) => matcher._tag === "String" && matcher.exact ? ", { exact: true }" : ""
 
@@ -22,24 +28,27 @@ const exactly = (matcher: Engine.TextMatcher) => matcher._tag === "String" && ma
  * How steps read in code, for errors and traces, after `page.`: a frame boundary reads as the `page.frame(…)` that
  * made it.
  */
-export const describeSteps = (steps: ReadonlyArray<Engine.Step>): string => {
+export const describeSteps = (
+  steps: ReadonlyArray<Engine.Step>,
+  preset: Diagnostics.Preset = "local"
+): string => {
   const boundary = steps.findLastIndex((step) => step._tag === "Frame" || step._tag === "AnyFrame")
-  if (boundary < 0) return describePlain(steps)
-  const rest = describePlain(steps.slice(boundary + 1))
+  if (boundary < 0) return describePlain(steps, preset)
+  const rest = describePlain(steps.slice(boundary + 1), preset)
   const after = rest === "" ? "" : `.${rest}`
   if (steps[boundary]!._tag === "AnyFrame") {
-    return boundary === 0 ? `anyFrame${after}` : `${describeSteps(steps.slice(0, boundary))}.anyFrame${after}`
+    return boundary === 0 ? `anyFrame${after}` : `${describeSteps(steps.slice(0, boundary), preset)}.anyFrame${after}`
   }
-  return `frame(page.${describeSteps(steps.slice(0, boundary))})${after}`
+  return `frame(page.${describeSteps(steps.slice(0, boundary), preset)})${after}`
 }
 
-const describePlain = (steps: ReadonlyArray<Engine.Step>): string =>
+const describePlain = (steps: ReadonlyArray<Engine.Step>, preset: Diagnostics.Preset): string =>
   steps.map((step) => {
     switch (step._tag) {
       case "Role": {
         const options = [
-          ...(step.name === null ? [] : [`name: ${quote(step.name)}`]),
-          ...(step.description === null ? [] : [`description: ${quote(step.description)}`]),
+          ...(step.name === null ? [] : [`name: ${quote(step.name, preset)}`]),
+          ...(step.description === null ? [] : [`description: ${quote(step.description, preset)}`]),
           ...([step.name, step.description].some((matcher) =>
               matcher !== null && matcher._tag === "String" && matcher.exact
             )
@@ -53,21 +62,21 @@ const describePlain = (steps: ReadonlyArray<Engine.Step>): string =>
         return `getByRole(${JSON.stringify(step.role)}${options.length === 0 ? "" : `, { ${options.join(", ")} }`})`
       }
       case "Text":
-        return `getByText(${quote(step.matcher)}${exactly(step.matcher)})`
+        return `getByText(${quote(step.matcher, preset)}${exactly(step.matcher)})`
       case "Label":
-        return `getByLabel(${quote(step.matcher)}${exactly(step.matcher)})`
+        return `getByLabel(${quote(step.matcher, preset)}${exactly(step.matcher)})`
       case "Placeholder":
-        return `getByPlaceholder(${quote(step.matcher)}${exactly(step.matcher)})`
+        return `getByPlaceholder(${quote(step.matcher, preset)}${exactly(step.matcher)})`
       case "AltText":
-        return `getByAltText(${quote(step.matcher)}${exactly(step.matcher)})`
+        return `getByAltText(${quote(step.matcher, preset)}${exactly(step.matcher)})`
       case "Title":
-        return `getByTitle(${quote(step.matcher)}${exactly(step.matcher)})`
+        return `getByTitle(${quote(step.matcher, preset)}${exactly(step.matcher)})`
       case "TestId":
-        return `getByTestId(${quote(step.matcher)})`
+        return `getByTestId(${quote(step.matcher, preset)})`
       case "Css":
-        return `locator(${JSON.stringify(step.selector)})`
+        return `locator(${JSON.stringify(Redaction.locatorText(step.selector, preset))})`
       case "XPath":
-        return `locator(Locator.xpath(${JSON.stringify(step.expression)}))`
+        return `locator(Locator.xpath(${JSON.stringify(Redaction.locatorText(step.expression, preset))}))`
       case "Nth":
         return `nth(${step.index})`
       case "First":
@@ -76,20 +85,20 @@ const describePlain = (steps: ReadonlyArray<Engine.Step>): string =>
         return "last"
       case "Filter": {
         const parts = [
-          ...(step.hasText === null ? [] : [`hasText: ${quote(step.hasText)}`]),
-          ...(step.hasNotText === null ? [] : [`hasNotText: ${quote(step.hasNotText)}`]),
-          ...(step.has === null ? [] : [`has: ${describeSteps(step.has)}`]),
-          ...(step.hasNot === null ? [] : [`hasNot: ${describeSteps(step.hasNot)}`]),
+          ...(step.hasText === null ? [] : [`hasText: ${quote(step.hasText, preset)}`]),
+          ...(step.hasNotText === null ? [] : [`hasNotText: ${quote(step.hasNotText, preset)}`]),
+          ...(step.has === null ? [] : [`has: ${describeSteps(step.has, preset)}`]),
+          ...(step.hasNot === null ? [] : [`hasNot: ${describeSteps(step.hasNot, preset)}`]),
           ...(step.visible === null ? [] : [`visible: ${step.visible}`])
         ]
         return `filter({ ${parts.join(", ")} })`
       }
       case "And":
-        return `and(page.${describeSteps(step.other)})`
+        return `and(page.${describeSteps(step.other, preset)})`
       case "Or":
-        return `or(page.${describeSteps(step.other)})`
+        return `or(page.${describeSteps(step.other, preset)})`
       case "Chain":
-        return `locator(page.${describeSteps(step.steps)})`
+        return `locator(page.${describeSteps(step.steps, preset)})`
       case "Frame":
         return "frame()"
       case "AnyFrame":

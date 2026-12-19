@@ -14,6 +14,7 @@ import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Deadline from "../Deadline.ts"
+import * as Diagnostics from "../Diagnostics.ts"
 import * as Reason from "../Reason.ts"
 import * as Target from "../Target.ts"
 import * as Url from "../Url.ts"
@@ -26,6 +27,7 @@ import * as Handlers from "./handlers.ts"
 import * as InitScripts from "./initScripts.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import * as Redaction from "./redaction.ts"
 import type * as Runtime from "./runtime.ts"
 import * as UrlPattern from "./urlPattern.ts"
 import * as Watchable from "./watchable.ts"
@@ -133,7 +135,7 @@ export const register = <E, R>(
     const record = yield* Operation.record
     const adapter = runtime.model.adapter
     // A relative pattern resolves against the context's base URL, with its scheme made a WebSocket one
-    const pattern = BaseUrl.webSocketPattern(given, BaseUrl.of(entry))
+    const pattern = typeof given === "string" ? BaseUrl.webSocketPattern(given, BaseUrl.of(entry)) : given
     if (options?.implementation !== "script") {
       return yield* Effect.fail(
         fail(
@@ -162,10 +164,21 @@ export const register = <E, R>(
       )
     }
     if (options.workers) yield* InitScripts.inWorkers(runtime).pipe(Effect.mapError(fail))
+    const preset = yield* Diagnostics.CurrentPreset
     const matches = yield* Effect.try({
-      try: () => UrlPattern.compile(pattern),
-      catch: (error) =>
-        fail(new Reason.InvalidInput({ input: "pattern", expected: "a valid URL pattern", hint: String(error) }))
+      try: () => UrlPattern.compileString(pattern),
+      catch: (error) => {
+        const snapshot = UrlPattern.snapshot(pattern)
+        const make = (p: Diagnostics.Preset) =>
+          fail(
+            new Reason.InvalidInput({
+              input: "pattern",
+              expected: "a valid URL pattern",
+              hint: UrlPattern.compileHint(snapshot, error, p)
+            })
+          )
+        return Redaction.withErrorMessage(make(preset), (p) => make(p).message, preset)
+      }
     })
     const context = yield* Effect.context<R>()
     const environment = yield* Effect.context<never>()

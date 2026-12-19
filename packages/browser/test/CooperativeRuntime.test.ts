@@ -881,4 +881,476 @@ describe("cooperative runtime", () => {
         assert.strictEqual(frameRequests[0]!.visible, true)
       }).pipe(Effect.scoped, Effect.provide(layer))
     }))
+
+  it.effect("uses awaitPromise: false for synchronous internal engine calls while keeping Engine.run async", () =>
+    Effect.gen(function*() {
+      const seen: Array<{ readonly kind: string; readonly awaitPromise: boolean; readonly releaseResult?: boolean }> =
+        []
+      const layer = BrowserImpl.layer((sink) =>
+        Fake.connect([], {
+          info: new Browser.Info(Fake.info),
+          capabilities: new Browser.CapabilitySet({
+            entries: Fake.capabilities.filter((entry) => entry.name !== "isolatedWorlds")
+          })
+        })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+          ...adapter,
+          realm: (document) => Effect.succeed(Target.RealmId.make(`realm-${document}`)),
+          evaluate: (_realm, call) =>
+            Effect.sync(() => {
+              const release = call.releaseResult
+              if (call.functionDeclaration === Engine.install) {
+                seen.push({ kind: "install", awaitPromise: call.awaitPromise })
+                return { _tag: "Value", value: { type: "string", value: "installed" } } as const
+              }
+              if (call.functionDeclaration === Engine.element) {
+                const arg = call.arguments[0]
+                assert(arg?._tag === "Value" && arg.value.type === "string")
+                const parsed = JSON.parse(arg.value.value) as { readonly all?: boolean; readonly identify?: boolean }
+                seen.push({
+                  kind: parsed.all ? "elements" : "elementIn",
+                  awaitPromise: call.awaitPromise,
+                  ...(release === undefined ? {} : { releaseResult: release })
+                })
+                const node: Adapter.RemoteValue = {
+                  type: "node",
+                  node: { document: Target.DocumentId.make("doc-1"), binding: "node-1" }
+                }
+                if (parsed.all) return { _tag: "Value", value: { type: "array", value: [node] } } as const
+                if (parsed.identify) {
+                  return {
+                    _tag: "Value",
+                    value: {
+                      type: "array",
+                      value: [node, { type: "string", value: "id-1" }, { type: "string", value: "visible" }]
+                    }
+                  } as const
+                }
+                return { _tag: "Value", value: node } as const
+              }
+              if (call.functionDeclaration === Engine.run) {
+                seen.push({ kind: "run", awaitPromise: call.awaitPromise })
+                const response: Engine.Response = { _tag: "Read", value: "hello" }
+                return { _tag: "Value", value: { type: "string", value: JSON.stringify(response) } } as const
+              }
+              seen.push({ kind: "titleRead", awaitPromise: call.awaitPromise })
+              const title: Engine.Response = { _tag: "Title", title: "Page" }
+              return { _tag: "Value", value: { type: "string", value: JSON.stringify(title) } } as const
+            })
+        })))
+      )
+
+      yield* Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const owner = (page.locator("#go") as LocatorImpl).owner
+        const open = yield* Runtime.openState(owner.page, Operation.idNow())
+        const doc = open.document.id
+
+        yield* Effect.gen(function*() {
+          const record = yield* Operation.record
+          const title1 = yield* Runtime.readTitle(owner.runtime, owner.page, doc, record.id)
+          assert.deepStrictEqual(title1, Option.some("Page"))
+
+          const title2 = yield* Runtime.sendRouted(
+            owner.runtime,
+            owner.page,
+            { op: "title" },
+            record.id,
+            record.budget.at
+          )
+          assert.deepStrictEqual(title2.response, { _tag: "Title", title: "Page" })
+
+          yield* Runtime.elementIn(
+            owner.runtime,
+            doc,
+            [{ _tag: "Css", selector: "iframe" }],
+            { scroll: false, identify: true },
+            record.id,
+            []
+          )
+          yield* Runtime.elements(
+            owner.runtime,
+            owner.page,
+            [{ _tag: "Css", selector: "div" }],
+            record.id,
+            record.budget.at
+          )
+          yield* Runtime.sendRouted(
+            owner.runtime,
+            owner.page,
+            { op: "read", steps: [{ _tag: "Css", selector: "#go" }], read: { _tag: "Text" } },
+            record.id,
+            record.budget.at
+          )
+        }).pipe(Operation.named("Test.syncInternalEvaluate"))
+
+        assert.deepStrictEqual(seen, [
+          { kind: "titleRead", awaitPromise: false },
+          { kind: "titleRead", awaitPromise: false },
+          { kind: "install", awaitPromise: false },
+          { kind: "elementIn", awaitPromise: false, releaseResult: true },
+          { kind: "elements", awaitPromise: false, releaseResult: true },
+          { kind: "run", awaitPromise: true }
+        ])
+      }).pipe(Effect.scoped, Effect.provide(layer))
+    }))
+
+  it.effect("watches the outermost blocking ancestor hop via frameVisibility instead of waiting inside a hidden iframe", () =>
+    Effect.gen(function*() {
+      const outerFrame = Target.NavigableId.make("frame-outer")
+      const outerDoc = Target.DocumentId.make("doc-outer")
+      const innerFrame = Target.NavigableId.make("frame-inner")
+      const innerDoc = Target.DocumentId.make("doc-inner")
+      const realmToDoc = new Map<Target.RealmId, Target.DocumentId>()
+
+      let outerShown: Engine.FrameShown = "hidden"
+      let innerShown: Engine.FrameShown = "hidden"
+      let childReply: Engine.Response = {
+        _tag: "Expected",
+        passed: false,
+        observed: { matches: 1, visible: 0 },
+        changed: false
+      }
+      let frameVisResults: Array<{ readonly changed: boolean; readonly onCall?: () => void }> = []
+      const childRequests: Array<Record<string, unknown>> = []
+      const visibilityRequests: Array<{ readonly doc: Target.DocumentId; readonly req: Record<string, unknown> }> = []
+
+      const layer = BrowserImpl.layer((sink) =>
+        Fake.connect([], {
+          info: new Browser.Info(Fake.info),
+          capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+        })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+          ...adapter,
+          createPage: (context) =>
+            adapter.createPage(context).pipe(
+              Effect.tap((pageId) =>
+                Effect.forEach([
+                  { _tag: "FrameAdded" as const, frame: outerFrame, parent: pageId, page: pageId },
+                  {
+                    _tag: "DocumentCommitted" as const,
+                    document: outerDoc,
+                    navigable: outerFrame,
+                    url: Urls.reported("https://example.test/outer"),
+                    origin: "https://example.test",
+                    name: Option.none(),
+                    createdBy: { _tag: "InitialBlank" as const },
+                    replaced: Option.none(),
+                    evidence: "test: outer frame"
+                  },
+                  { _tag: "FrameAdded" as const, frame: innerFrame, parent: outerFrame, page: pageId },
+                  {
+                    _tag: "DocumentCommitted" as const,
+                    document: innerDoc,
+                    navigable: innerFrame,
+                    url: Urls.reported("https://example.test/inner"),
+                    origin: "https://example.test",
+                    name: Option.none(),
+                    createdBy: { _tag: "InitialBlank" as const },
+                    replaced: Option.none(),
+                    evidence: "test: inner frame"
+                  }
+                ], (fact) => sink(fact))
+              )
+            ),
+          realm: (document) =>
+            Effect.sync(() => {
+              const id = Target.RealmId.make(`realm-${document}`)
+              realmToDoc.set(id, document)
+              return id
+            }),
+          contentFrame: (node) =>
+            Effect.succeed(
+              node.binding === "outer-iframe"
+                ? Option.some(outerFrame)
+                : node.binding === "inner-iframe"
+                ? Option.some(innerFrame)
+                : Option.none()
+            ),
+          evaluate: (realm, call) =>
+            Effect.sync(() => {
+              const doc = realmToDoc.get(realm)!
+              if (call.functionDeclaration === Engine.install) {
+                return { _tag: "Value", value: { type: "string", value: "installed" } } as const
+              }
+              const arg = call.arguments[0]
+              assert(arg?._tag === "Value" && arg.value.type === "string")
+              if (call.functionDeclaration === Engine.element) {
+                const isOuterDoc = doc === outerDoc
+                return {
+                  _tag: "Value",
+                  value: {
+                    type: "array",
+                    value: [
+                      { type: "node", node: { document: doc, binding: isOuterDoc ? "inner-iframe" : "outer-iframe" } },
+                      { type: "string", value: isOuterDoc ? "id-inner" : "id-outer" },
+                      { type: "string", value: isOuterDoc ? innerShown : outerShown }
+                    ]
+                  }
+                } as const
+              }
+              const parsed = JSON.parse(arg.value.value) as Record<string, unknown>
+              if (parsed.op === "frameVisibility") {
+                visibilityRequests.push({ doc, req: parsed })
+                const next = frameVisResults.shift() ?? { changed: false }
+                next.onCall?.()
+                return {
+                  _tag: "Value",
+                  value: { type: "string", value: JSON.stringify({ _tag: "FrameVisibility", changed: next.changed }) }
+                } as const
+              }
+              if (parsed.op === "frame") {
+                const response: Engine.Response = {
+                  _tag: "Frame",
+                  origin: { x: 0, y: 0 },
+                  viewport: { left: 0, top: 0, right: 200, bottom: 200 },
+                  scrolled: false,
+                  covered: null,
+                  scroll: { x: 0, y: 0 },
+                  held: true,
+                  shown: doc === outerDoc ? innerShown : outerShown
+                }
+                return { _tag: "Value", value: { type: "string", value: JSON.stringify(response) } } as const
+              }
+              childRequests.push(parsed)
+              const passed = parsed.frameShown === "visible" && parsed.op === "expect"
+              const ready = parsed.frameShown !== "hidden" && parsed.op === "act"
+              const response: Engine.Response = passed
+                ? { _tag: "Expected", passed: true, observed: { matches: 1, visible: 1 }, changed: false }
+                : ready
+                ? {
+                  _tag: "Ready",
+                  element: "button#go",
+                  scrolled: false,
+                  point: { x: 10, y: 10 },
+                  draggable: false,
+                  checked: null,
+                  fill: null,
+                  selected: null
+                }
+                : childReply
+              return { _tag: "Value", value: { type: "string", value: JSON.stringify(response) } } as const
+            })
+        })))
+      )
+
+      const singleFrameSteps: ReadonlyArray<Engine.Step> = [
+        { _tag: "Css", selector: "iframe#outer" },
+        { _tag: "Frame" },
+        { _tag: "Css", selector: "#go" }
+      ]
+      const filteredSteps: ReadonlyArray<Engine.Step> = [
+        { _tag: "Css", selector: "iframe#outer" },
+        { _tag: "Frame" },
+        { _tag: "Css", selector: "#go" },
+        { _tag: "Filter", hasText: null, hasNotText: null, has: null, hasNot: null, visible: true }
+      ]
+      const nestedSteps: ReadonlyArray<Engine.Step> = [
+        { _tag: "Css", selector: "iframe#outer" },
+        { _tag: "Frame" },
+        { _tag: "Css", selector: "iframe#inner" },
+        { _tag: "Frame" },
+        { _tag: "Css", selector: "#go" }
+      ]
+      const makeAct = (
+        steps: ReadonlyArray<Engine.Step>,
+        visible: boolean
+      ): Extract<Engine.Request, { readonly op: "act" }> => ({
+        op: "act",
+        steps,
+        cap: 1000,
+        apply: false,
+        checks: {
+          rendered: visible,
+          visible,
+          enabled: true,
+          editable: false,
+          notInert: true,
+          inViewport: true,
+          stable: 0,
+          receivesPointer: true
+        },
+        action: { _tag: "Point", position: null, guard: false }
+      })
+
+      yield* Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const owner = (page.locator("#go") as LocatorImpl).owner
+        const topDoc = (yield* Runtime.openState(owner.page, Operation.idNow())).document.id
+
+        yield* Effect.gen(function*() {
+          const record = yield* Operation.record
+
+          // 1. Expect Visible on hidden hop: child cap: 0 -> ancestor frameVisibility -> immediate re-route on changed: true
+          childRequests.length = 0
+          visibilityRequests.length = 0
+          outerShown = "hidden"
+          childReply = { _tag: "Expected", passed: false, observed: { matches: 1, visible: 0 }, changed: false }
+          frameVisResults = [{
+            changed: true,
+            onCall: () => {
+              outerShown = "visible"
+            }
+          }]
+          const res1 = yield* Runtime.sendRouted(
+            owner.runtime,
+            owner.page,
+            { op: "expect", steps: singleFrameSteps, expectation: { _tag: "Visible" }, cap: 1000 },
+            record.id,
+            record.budget.at
+          )
+          assert.deepStrictEqual(res1.response, {
+            _tag: "Expected",
+            passed: true,
+            observed: { matches: 1, visible: 1 },
+            changed: false
+          })
+          assert.strictEqual(childRequests.length, 2)
+          assert.strictEqual(childRequests[0]!.cap, 0)
+          assert.strictEqual(childRequests[0]!.frameShown, "hidden")
+          assert.strictEqual(childRequests[1]!.frameShown, "visible")
+          assert.strictEqual(visibilityRequests.length, 1)
+          assert.strictEqual(visibilityRequests[0]!.doc, topDoc)
+          assert.strictEqual(visibilityRequests[0]!.req.current, "hidden")
+          assert.strictEqual(visibilityRequests[0]!.req.identity, "id-outer")
+          assert.isAbove(visibilityRequests[0]!.req.cap as number, 0)
+
+          // 2. Expect positive (Attached) with Filter { visible: true } on rendered (opacity: 0) hop
+          childRequests.length = 0
+          visibilityRequests.length = 0
+          outerShown = "rendered"
+          childReply = { _tag: "Expected", passed: false, observed: { matches: 0 }, changed: false }
+          frameVisResults = [{
+            changed: true,
+            onCall: () => {
+              outerShown = "visible"
+            }
+          }]
+          const res2 = yield* Runtime.sendRouted(
+            owner.runtime,
+            owner.page,
+            { op: "expect", steps: filteredSteps, expectation: { _tag: "Attached" }, cap: 1000 },
+            record.id,
+            record.budget.at
+          )
+          assert.strictEqual(res2.response._tag, "Expected")
+          assert.strictEqual(childRequests[0]!.cap, 0)
+          assert.strictEqual(visibilityRequests.length, 1)
+          assert.strictEqual(visibilityRequests[0]!.req.current, "rendered")
+
+          // 3. Act checks.visible on hidden hop: changed: false returns child's cap: 0 NotReady observation
+          childRequests.length = 0
+          visibilityRequests.length = 0
+          outerShown = "hidden"
+          childReply = {
+            _tag: "NotReady",
+            reason: { _tag: "NotVisible" },
+            history: [{ _tag: "NotVisible" }],
+            scrolled: false,
+            checked: true
+          }
+          frameVisResults = [{ changed: false }]
+          const res3 = yield* Runtime.sendRouted(
+            owner.runtime,
+            owner.page,
+            makeAct(singleFrameSteps, true),
+            record.id,
+            record.budget.at
+          )
+          assert.deepStrictEqual(res3.response, childReply)
+          assert.strictEqual(childRequests.length, 1)
+          assert.strictEqual(childRequests[0]!.cap, 0)
+          assert.strictEqual(childRequests[0]!.diagnoseBlockedFrame, true)
+          assert.strictEqual(visibilityRequests.length, 1)
+
+          // 4. Skips frameVisibility on Final, InvalidSelector, StaleRef, and under-permit (!waitForNavigation)
+          for (
+            const terminal of [
+              { _tag: "Final", final: { _tag: "NotEditable", element: "div" } } as Engine.Response,
+              { _tag: "InvalidSelector", selector: "[[", message: "bad" } as Engine.Response,
+              { _tag: "StaleRef", why: "Detached" } as Engine.Response
+            ]
+          ) {
+            childRequests.length = 0
+            visibilityRequests.length = 0
+            outerShown = "hidden"
+            childReply = terminal
+            const res = yield* Runtime.sendRouted(
+              owner.runtime,
+              owner.page,
+              makeAct(singleFrameSteps, true),
+              record.id,
+              record.budget.at
+            )
+            assert.deepStrictEqual(res.response, terminal)
+            assert.strictEqual(childRequests[0]!.cap, 0)
+            assert.strictEqual(visibilityRequests.length, 0)
+          }
+
+          // Under permit (sendAction final = true => waitForNavigation = false): returns NotReady immediately without frameVisibility
+          childRequests.length = 0
+          visibilityRequests.length = 0
+          outerShown = "hidden"
+          childReply = {
+            _tag: "NotReady",
+            reason: { _tag: "NotVisible" },
+            history: [{ _tag: "NotVisible" }],
+            scrolled: false,
+            checked: true
+          }
+          const permitRes = yield* Runtime.sendAction(
+            owner.runtime,
+            owner.page,
+            makeAct(singleFrameSteps, true),
+            record.id,
+            record.budget.at,
+            true
+          )
+          assert(!("_tag" in permitRes))
+          assert.deepStrictEqual(permitRes.response, childReply)
+          assert.strictEqual(childRequests[0]!.cap, 0)
+          assert.strictEqual(visibilityRequests.length, 0)
+
+          // 5. Nested hidden iframes: watches outermost blocking hop (topDoc) first, then inner (outerDoc)
+          childRequests.length = 0
+          visibilityRequests.length = 0
+          outerShown = "hidden"
+          innerShown = "hidden"
+          childReply = { _tag: "Expected", passed: false, observed: { matches: 1, visible: 0 }, changed: false }
+          frameVisResults = [
+            {
+              changed: true,
+              onCall: () => {
+                outerShown = "visible"
+              }
+            },
+            {
+              changed: true,
+              onCall: () => {
+                innerShown = "visible"
+              }
+            }
+          ]
+          const nestedRes = yield* Runtime.sendRouted(
+            owner.runtime,
+            owner.page,
+            { op: "expect", steps: nestedSteps, expectation: { _tag: "Visible" }, cap: 1000 },
+            record.id,
+            record.budget.at
+          )
+          assert.deepStrictEqual(nestedRes.response, {
+            _tag: "Expected",
+            passed: true,
+            observed: { matches: 1, visible: 1 },
+            changed: false
+          })
+          assert.strictEqual(visibilityRequests.length, 2)
+          assert.strictEqual(visibilityRequests[0]!.doc, topDoc)
+          assert.strictEqual(visibilityRequests[0]!.req.identity, "id-outer")
+          assert.strictEqual(visibilityRequests[0]!.req.current, "hidden")
+          assert.strictEqual(visibilityRequests[1]!.doc, outerDoc)
+          assert.strictEqual(visibilityRequests[1]!.req.identity, "id-inner")
+          assert.strictEqual(visibilityRequests[1]!.req.current, "hidden")
+          assert.strictEqual(visibilityRequests[1]!.req.frameShown, "visible")
+        }).pipe(Operation.named("Test.frameVisibilityWatch"))
+      }).pipe(Effect.scoped, Effect.provide(layer))
+    }))
 })
