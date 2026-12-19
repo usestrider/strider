@@ -1605,7 +1605,7 @@ describe("BidiAdapter state", () => {
       const first = yield* Contexts.closePage(state, opened.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
       yield* Deferred.await(counting)
       const second = yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
-      while (state.navigables.get("C1")!.closing === undefined) yield* Effect.yieldNow
+      while (state.navigables.get("C1")!.closePreparing !== true) yield* Effect.yieldNow
       yield* Deferred.succeed(answer, undefined)
       yield* Fiber.join(first)
       yield* Fiber.join(second)
@@ -9396,6 +9396,45 @@ describe("BidiAdapter state", () => {
         clipScale: 1
       }).pipe(Effect.flip)
       assert.strictEqual(error.reason._tag, "Protocol")
+    }))
+
+  it.effect("ignores omitBackground for JPEG screenshots and keeps refusing it for PNG and WebP", () =>
+    Effect.gen(function*() {
+      const { commands, page, sent, state } = yield* withPage({
+        "browsingContext.captureScreenshot": { data: "AA==" }
+      })
+      const jpeg = yield* Capture.screenshot(state, page.id, {
+        format: "jpeg",
+        quality: Option.some(90),
+        clip: Option.none(),
+        fullPage: false,
+        scale: "device",
+        omitBackground: true,
+        clipScale: 1
+      })
+      assert.deepStrictEqual(Array.from(jpeg), [0])
+      assert.deepStrictEqual(sent, ["browsingContext.captureScreenshot"])
+      assert.deepInclude(commands[0]!.params as Record<string, unknown>, {
+        format: { type: "image/jpeg", quality: 0.9 }
+      })
+      for (
+        const [format, quality] of [
+          ["png", Option.none()],
+          ["webp", Option.some(90)]
+        ] as const
+      ) {
+        const error = yield* Capture.screenshot(state, page.id, {
+          format,
+          quality,
+          clip: Option.none(),
+          fullPage: false,
+          scale: "device",
+          omitBackground: true,
+          clipScale: 1
+        }).pipe(Effect.flip)
+        assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "screenshot.omitBackground" })
+      }
+      assert.lengthOf(sent, 1)
     }))
 })
 

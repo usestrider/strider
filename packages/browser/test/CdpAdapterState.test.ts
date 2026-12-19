@@ -5952,6 +5952,361 @@ describe("CDP click cleanup", () => {
       assert.deepStrictEqual(sent, ["mouseMoved", "mousePressed", "mouseReleased"])
       assert.isTrue(Option.isNone(input.broken))
     }).pipe(Effect.scoped))
+
+  it.effect("overlaps move and first press of a multi-click sequence, then sends each release and later pair", () =>
+    Effect.gen(function*() {
+      const batches: Array<ReadonlyArray<string>> = []
+      const protocolSession = {
+        ...session,
+        sendOrdered: (
+          commands: ReadonlyArray<Protocol.Command<string, { type: string; clickCount?: number }, void>>,
+          onWritten?: () => void
+        ) =>
+          Effect.sync(() => {
+            batches.push(commands.map((command) => `${command.params.type}:${command.params.clickCount ?? 0}`))
+            onWritten?.()
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page } = yield* withPage(protocolSession)
+      const input = Input.make()
+      yield* CdpInput.dispatchInput(state, page.id, Input.click(input, { x: 10, y: 20 }, "left", 2))
+      assert.deepStrictEqual(batches, [
+        ["mouseMoved:0", "mousePressed:1"],
+        ["mouseReleased:1"],
+        ["mousePressed:2"],
+        ["mouseReleased:2"]
+      ])
+    }).pipe(Effect.scoped))
+
+  it.effect("does not dispatch a release when interrupted before the first click batch writes", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const protocolSession = {
+        ...session,
+        sendOrdered: (
+          commands: ReadonlyArray<Protocol.Command<string, { type: string }, void>>,
+          onWritten?: () => void
+        ) =>
+          Effect.suspend(() => {
+            if (commands[0]?.params.type === "mouseMoved") return Effect.interrupt
+            sent.push(...commands.map((command) => command.params.type))
+            onWritten?.()
+            return Effect.void
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page } = yield* withPage(protocolSession)
+      const input = Input.make()
+      const events = Input.click(input, { x: 10, y: 20 }, "left", 2)
+      const exit = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.exit)
+      assert(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))
+      Input.uncertain(input, "dblclick", events)
+      yield* Input.recover(input, (owed) => CdpInput.dispatchInput(state, page.id, owed))
+      assert.deepStrictEqual(sent, [])
+    }).pipe(Effect.scoped))
+
+  it.effect("releases first press of a multi-click when interrupted before up(1) writes", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      let calls = 0
+      const protocolSession = {
+        ...session,
+        sendOrdered: (
+          commands: ReadonlyArray<Protocol.Command<string, { type: string; clickCount?: number }, void>>,
+          onWritten?: () => void
+        ) =>
+          Effect.suspend(() => {
+            calls++
+            if (calls === 2) return Effect.interrupt
+            sent.push(...commands.map((command) => `${command.params.type}:${command.params.clickCount ?? 0}`))
+            onWritten?.()
+            return Effect.void
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page } = yield* withPage(protocolSession)
+      const input = Input.make()
+      const events = Input.click(input, { x: 10, y: 20 }, "left", 2)
+      const exit = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.exit)
+      assert(Exit.isFailure(exit))
+      assert.isTrue(Cause.hasInterruptsOnly(exit.cause))
+      Input.uncertain(input, "dblclick", events)
+      const recovered: Array<Adapter.InputEvent> = []
+      yield* Input.recover(input, (release) => Effect.sync(() => void recovered.push(...release)))
+      assert.deepStrictEqual(sent, ["mouseMoved:0", "mousePressed:1", "mouseReleased:1"])
+      assert.deepStrictEqual(recovered, [])
+      assert.isTrue(Option.isNone(input.broken))
+    }).pipe(Effect.scoped))
+
+  it.effect("settles cleanly without extra release when interrupted between completed up(1) and unwritten down(2)", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      let calls = 0
+      const protocolSession = {
+        ...session,
+        sendOrdered: (
+          commands: ReadonlyArray<Protocol.Command<string, { type: string; clickCount?: number }, void>>,
+          onWritten?: () => void
+        ) =>
+          Effect.suspend(() => {
+            calls++
+            if (calls === 3) return Effect.interrupt
+            sent.push(...commands.map((command) => `${command.params.type}:${command.params.clickCount ?? 0}`))
+            onWritten?.()
+            return Effect.void
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page } = yield* withPage(protocolSession)
+      const input = Input.make()
+      const events = Input.click(input, { x: 10, y: 20 }, "left", 2)
+      const exit = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.exit)
+      assert(Exit.isFailure(exit))
+      assert.isTrue(Cause.hasInterruptsOnly(exit.cause))
+      Input.uncertain(input, "dblclick", events)
+      assert.isTrue(Option.isNone(input.broken))
+      assert.deepStrictEqual(sent, ["mouseMoved:0", "mousePressed:1", "mouseReleased:1"])
+    }).pipe(Effect.scoped))
+
+  for (const stage of ["after down(2) writes", "before up(2) writes"] as const) {
+    it.effect(`releases second press of a multi-click when interrupted ${stage}`, () =>
+      Effect.gen(function*() {
+        const sent: Array<string> = []
+        let calls = 0
+        const protocolSession = {
+          ...session,
+          sendOrdered: (
+            commands: ReadonlyArray<Protocol.Command<string, { type: string; clickCount?: number }, void>>,
+            onWritten?: () => void
+          ) =>
+            Effect.suspend(() => {
+              calls++
+              if (stage === "before up(2) writes" && calls === 4) return Effect.interrupt
+              sent.push(...commands.map((command) => `${command.params.type}:${command.params.clickCount ?? 0}`))
+              onWritten?.()
+              if (stage === "after down(2) writes" && calls === 3) return Effect.interrupt
+              return Effect.void
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page } = yield* withPage(protocolSession)
+        const input = Input.make()
+        const events = Input.click(input, { x: 10, y: 20 }, "left", 2)
+        const exit = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.exit)
+        assert(Exit.isFailure(exit))
+        assert.isTrue(Cause.hasInterruptsOnly(exit.cause))
+        Input.uncertain(input, "dblclick", events)
+        const recovered: Array<Adapter.InputEvent> = []
+        yield* Input.recover(input, (release) => Effect.sync(() => void recovered.push(...release)))
+        assert.deepStrictEqual(sent, [
+          "mouseMoved:0",
+          "mousePressed:1",
+          "mouseReleased:1",
+          "mousePressed:2",
+          "mouseReleased:2"
+        ])
+        assert.deepStrictEqual(recovered, [])
+        assert.isTrue(Option.isNone(input.broken))
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("retries the second release with its click count when detached cleanup fails", () =>
+    Effect.gen(function*() {
+      const releases: Array<number> = []
+      let attempts = 0
+      const protocolSession = {
+        ...session,
+        sendOrdered: (
+          commands: ReadonlyArray<Protocol.Command<string, { type: string; clickCount?: number }, void>>,
+          onWritten?: () => void
+        ) =>
+          Effect.suspend(() => {
+            for (const command of commands) {
+              if (command.params.type !== "mouseReleased") continue
+              if (command.params.clickCount === 2) {
+                attempts++
+                // The original action ends before its release writes. The detached release gets rejected.
+                if (attempts === 1) return Effect.interrupt
+                if (attempts === 2) {
+                  onWritten?.()
+                  return Effect.fail(
+                    new Protocol.ProtocolError({
+                      reason: new Protocol.Rejected({
+                        method: command.method,
+                        reason: "Unrecognized",
+                        code: -32000,
+                        description: "release rejected"
+                      })
+                    })
+                  )
+                }
+              }
+              releases.push(command.params.clickCount!)
+            }
+            onWritten?.()
+            return Effect.void
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page } = yield* withPage(protocolSession)
+      const input = Input.make()
+      const events = Input.click(input, { x: 10, y: 20 }, "left", 2)
+      const exit = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.exit)
+      assert(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))
+      Input.uncertain(input, "dblclick", events)
+      yield* Input.recover(input, (owed) => CdpInput.dispatchInput(state, page.id, owed))
+      assert.deepStrictEqual(releases, [1, 2])
+      assert.isTrue(Option.isNone(input.broken))
+    }).pipe(Effect.scoped))
+
+  it.effect("doesn't release again and leaves input uncertain when interrupted after up(2) writes", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      let calls = 0
+      const protocolSession = {
+        ...session,
+        sendOrdered: (
+          commands: ReadonlyArray<Protocol.Command<string, { type: string; clickCount?: number }, void>>,
+          onWritten?: () => void
+        ) =>
+          Effect.suspend(() => {
+            calls++
+            sent.push(...commands.map((command) => `${command.params.type}:${command.params.clickCount ?? 0}`))
+            onWritten?.()
+            return calls === 4 ? Effect.interrupt : Effect.void
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page } = yield* withPage(protocolSession)
+      const input = Input.make()
+      const events = Input.click(input, { x: 10, y: 20 }, "left", 2)
+      const exit = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.exit)
+      assert(Exit.isFailure(exit))
+      assert.isTrue(Cause.hasInterruptsOnly(exit.cause))
+      Input.uncertain(input, "dblclick", events)
+      assert.isTrue(Option.isSome(input.broken))
+      assert.deepStrictEqual(sent, [
+        "mouseMoved:0",
+        "mousePressed:1",
+        "mouseReleased:1",
+        "mousePressed:2",
+        "mouseReleased:2"
+      ])
+    }).pipe(Effect.scoped))
+
+  it.effect("retries the second release with its click count when a written up(2) loses its reply", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      let calls = 0
+      const protocolSession = {
+        ...session,
+        sendOrdered: (
+          commands: ReadonlyArray<Protocol.Command<string, { type: string; clickCount?: number }, void>>,
+          onWritten?: () => void
+        ) =>
+          Effect.suspend(() => {
+            calls++
+            sent.push(...commands.map((command) => `${command.params.type}:${command.params.clickCount ?? 0}`))
+            onWritten?.()
+            if (calls === 4) {
+              return Effect.fail(
+                new Protocol.ProtocolError({
+                  reason: new Protocol.NoReply({ method: commands[0]!.method, timeout: Duration.zero })
+                })
+              )
+            }
+            return Effect.void
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page } = yield* withPage(protocolSession)
+      const input = Input.make()
+      const events = Input.click(input, { x: 10, y: 20 }, "left", 2)
+      const exit = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.exit)
+      assert(Exit.isFailure(exit))
+      assert.deepStrictEqual(sent, [
+        "mouseMoved:0",
+        "mousePressed:1",
+        "mouseReleased:1",
+        "mousePressed:2",
+        "mouseReleased:2"
+      ])
+      Input.uncertain(input, "dblclick", events)
+      assert.isTrue(Option.isSome(input.broken))
+      yield* Input.recover(input, (owed) => CdpInput.dispatchInput(state, page.id, owed))
+      assert.deepStrictEqual(sent, [
+        "mouseMoved:0",
+        "mousePressed:1",
+        "mouseReleased:1",
+        "mousePressed:2",
+        "mouseReleased:2",
+        "mouseReleased:2"
+      ])
+      assert.isTrue(Option.isNone(input.broken))
+    }).pipe(Effect.scoped))
+
+  it.effect("fails with Gone on SessionEnded after written up(1) of a double click and succeeds after written up(2)", () =>
+    Effect.gen(function*() {
+      const ended = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
+      for (const failAt of [2, 4] as const) {
+        const sent: Array<string> = []
+        let calls = 0
+        const protocolSession = {
+          ...session,
+          sendOrdered: (
+            commands: ReadonlyArray<Protocol.Command<string, { type: string; clickCount?: number }, void>>,
+            onWritten?: () => void
+          ) =>
+            Effect.suspend(() => {
+              calls++
+              sent.push(...commands.map((command) => `${command.params.type}:${command.params.clickCount ?? 0}`))
+              onWritten?.()
+              return calls === failAt ? Effect.fail(ended) : Effect.void
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page } = yield* withPage(protocolSession)
+        const input = Input.make()
+        const events = Input.click(input, { x: 10, y: 20 }, "left", 2)
+        const exit = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.exit)
+        if (failAt === 2) {
+          assert(Exit.isFailure(exit))
+          const error = Cause.squash(exit.cause) as Adapter.AdapterError
+          assert.strictEqual(error.reason._tag, "Gone")
+          assert.deepStrictEqual(sent, ["mouseMoved:0", "mousePressed:1", "mouseReleased:1"])
+        } else {
+          assert(Exit.isSuccess(exit))
+          assert.deepStrictEqual(sent, [
+            "mouseMoved:0",
+            "mousePressed:1",
+            "mouseReleased:1",
+            "mousePressed:2",
+            "mouseReleased:2"
+          ])
+        }
+      }
+    }).pipe(Effect.scoped))
+
+  it.effect("tracks post-dispatch delivery wait and acknowledgment on multi-click", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { state, page } = yield* withPage()
+        const input = Input.make()
+        const first = Input.click(input, { x: 10, y: 20 }, "left", 2)
+        const releaseFirst = state.buffer.hold()
+        const succeeding = yield* CdpInput.dispatchInput(state, page.id, first).pipe(Effect.forkChild)
+        yield* drain
+        assert.isUndefined(succeeding.pollUnsafe())
+        releaseFirst(() => {})
+        yield* state.buffer.flush
+        yield* Fiber.join(succeeding)
+        assert.isFalse(Input.isAcknowledged(first))
+
+        const second = Input.click(input, { x: 10, y: 20 }, "left", 2)
+        const releaseSecond = state.buffer.hold()
+        const interrupted = yield* CdpInput.dispatchInput(state, page.id, second).pipe(Effect.forkChild)
+        yield* drain
+        assert.isUndefined(interrupted.pollUnsafe())
+        yield* Fiber.interrupt(interrupted)
+        assert.isTrue(Input.isAcknowledged(second))
+        Input.uncertain(input, "interrupted delivery wait", second)
+        assert.isTrue(Option.isNone(input.broken))
+        releaseSecond(() => {})
+        yield* state.buffer.flush
+      })
+    ).pipe(Effect.scoped))
 })
 
 // ── A redirect's headers ──
@@ -6188,9 +6543,13 @@ describe("CdpAdapter headers of a document response", () => {
           const second: ProtocolClient.Session = {
             ...session,
             key: "S2" as Protocol.SessionKey,
-            sendOrdered: (_commands, onWritten) => {
-              if (onWritten === undefined) return Effect.void
-              return Effect.sync(onWritten).pipe(
+            sendOrdered: (commands, onWritten) => {
+              const terminal = commands.some((command) => {
+                const type = (command.params as { readonly type?: string }).type
+                return type === "mouseReleased" || type === "keyUp"
+              })
+              if (!terminal) return Effect.sync(() => onWritten?.())
+              return Effect.sync(() => onWritten?.()).pipe(
                 Effect.andThen(Deferred.succeed(written, undefined)),
                 Effect.andThen(Deferred.await(reply))
               )
@@ -6236,12 +6595,17 @@ describe("CdpAdapter headers of a document response", () => {
         const second: ProtocolClient.Session = {
           ...session,
           key: "S2" as Protocol.SessionKey,
-          sendOrdered: (_commands, onWritten) =>
-            onWritten === undefined
-              ? Effect.void
-              : Effect.sync(onWritten).pipe(
+          sendOrdered: (commands, onWritten) => {
+            const terminal = commands.some((command) => {
+              const type = (command.params as { readonly type?: string }).type
+              return type === "mouseReleased" || type === "keyUp"
+            })
+            return !terminal
+              ? Effect.sync(() => onWritten?.())
+              : Effect.sync(() => onWritten?.()).pipe(
                 Effect.andThen(Effect.fail(new Protocol.ProtocolError({ reason })))
               )
+          }
         }
         const state = { ...fixture.state, control: { ...control, session: () => second } }
         Targets.register(Kit.handlers<State.Event>()).apply("Target.attachedToTarget", {

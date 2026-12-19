@@ -94,21 +94,46 @@ describe("Input.recover", () => {
 })
 
 describe("Input.singleClick", () => {
-  const click = () => Input.click(Input.make(), { x: 10, y: 20 }, "left", 1)
+  const click = (count = 1) => Input.click(Input.make(), { x: 10, y: 20 }, "left", count)
 
-  it("recognizes one move, press and release at the same point", () => {
-    assert.isDefined(Input.singleClick(click()))
+  it("recognizes plain click sequences of one, two, or three clicks at the same point", () => {
+    for (const count of [1, 2, 3] as const) {
+      assert.isDefined(Input.singleClick(click(count)))
+    }
+    const heldModifier = Input.make()
+    heldModifier.keys.push(Keys.modifier("Shift"))
+    assert.isDefined(Input.singleClick(Input.click(heldModifier, { x: 10, y: 20 }, "right", 2)))
   })
 
-  it("leaves held buttons, modifier transitions, double clicks and moved releases to the sequential path", () => {
+  it("rejects held buttons, modifier transitions, stepped moves, moved points, and mismatched buttons or counts", () => {
     const held = Input.make()
     held.buttons.add("right")
+    const doubleClick = click(2)
     for (
       const gesture of [
         Input.click(held, { x: 10, y: 20 }, "left", 1),
+        Input.click(held, { x: 10, y: 20 }, "left", 2),
         Input.click(Input.make(), { x: 10, y: 20 }, "left", 1, ["Shift"]),
-        Input.click(Input.make(), { x: 10, y: 20 }, "left", 2),
-        click().map((event, index) => index === 2 && event._tag === "Mouse" ? { ...event, x: 50 } : event)
+        Input.click(Input.make(), { x: 10, y: 20 }, "left", 2, ["Shift"]),
+        Input.click(Input.make(), { x: 10, y: 20 }, "left", 1, [], 2),
+        Input.click(Input.make(), { x: 10, y: 20 }, "left", 2, [], 2),
+        click().map((event, index) => index === 2 && event._tag === "Mouse" ? { ...event, x: 50 } : event),
+        doubleClick.map((event, index) => index === 3 && event._tag === "Mouse" ? { ...event, x: 50 } : event),
+        doubleClick.map((event, index) => index === 4 && event._tag === "Mouse" ? { ...event, y: 50 } : event),
+        doubleClick.map((event, index) =>
+          index === 3 && event._tag === "Mouse" ? { ...event, button: "right" as const, buttons: 2 } : event
+        ),
+        doubleClick.map((event, index) =>
+          index === 4 && event._tag === "Mouse" ? { ...event, button: "right" as const } : event
+        ),
+        doubleClick.map((event, index) => index === 3 && event._tag === "Mouse" ? { ...event, clickCount: 1 } : event),
+        doubleClick.map((event, index) => index === 4 && event._tag === "Mouse" ? { ...event, clickCount: 3 } : event),
+        doubleClick.map((event, index) =>
+          index === 4 && event._tag === "Mouse"
+            ? { ...event, modifiers: { ...event.modifiers, shift: true } }
+            : event
+        ),
+        doubleClick.slice(0, 4)
       ]
     ) assert.isUndefined(Input.singleClick(gesture))
   })
@@ -242,6 +267,23 @@ describe("Input handover settlement", () => {
     Input.finished(first)
     assert.deepStrictEqual(Option.getOrThrow(state.broken).release, [later])
   })
+
+  for (const finishedBefore of [false, true]) {
+    it(`records explicit handover owed releases when unsettled cleanup finishes ${finishedBefore ? "before" : "after"} accounting`, () => {
+      const state = Input.make()
+      const events = Input.click(state, { x: 3, y: 4 }, "left", 2)
+      const secondRelease = events[4]!
+      const owed = Input.owing([secondRelease])
+      Input.handOver(events, owed)
+      if (finishedBefore) Input.finished(events)
+      Input.uncertain(state, "dblclick", events)
+      if (!finishedBefore) Input.finished(events)
+      assert.deepStrictEqual(Option.getOrThrow(state.broken), {
+        description: "dblclick",
+        release: owed
+      })
+    })
+  }
 })
 
 it.effect("keeps an in-flight cleanup when a recovery waiter is interrupted", () =>
