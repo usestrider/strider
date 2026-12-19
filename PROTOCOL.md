@@ -1355,8 +1355,11 @@ already-tracked requests), `Network.requestServedFromMemoryCache`, or `Page.fram
 - A non-worker, non-service-worker-script request whose frame vanished before committing (removed in flight before
   `Page.getResourceTree()` ran) falls back to `initiator: Unattributed` with `page: target.page.id` (retaining context
   cleanup) without leaking a frame; service-worker script downloads remain context-only.
-- `Target.didCommitProvisionalTarget` and `endedEvent` flush held events before swap or target end; `lostEvent` discards
-  them before `snapshot` rebuilds the tree. `Evaluation.evaluate`, `Evaluation.settled`, `Input.contentFrameLaunched`,
+- A provisional target's main-frame document `Network.requestWillBeSent` flushes the committed target's held events
+  before processing the replay. This applies any queued cancellation first, so the replay can adopt the original
+  request. `Target.didCommitProvisionalTarget` still flushes held events on the committed target before the swap,
+  and `endedEvent` flushes them before a target ends. `lostEvent` discards held events before `snapshot` rebuilds
+  the tree. `Evaluation.evaluate`, `Evaluation.settled`, `Input.contentFrameLaunched`,
   and `Input.dispatchInputLaunched` wait for active discovery completion, signaled through `FactBuffer.onDelivered` after
   L1's sink applies every drained fact.
 - `Urls.answeredLocally` covers `about:` alongside `data:` and `blob:` so stock WebKit's `about:srcdoc` (`status: 0`)
