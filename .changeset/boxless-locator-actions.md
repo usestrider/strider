@@ -1,5 +1,5 @@
 ---
-"@usestrider/browser": patch
+"@usestrider/browser": minor
 ---
 
 Pointer actions, `scrollIntoView`, and the `inViewport` and `receivesPointer` checks now wait with `NotVisible`
