@@ -249,6 +249,24 @@ describe("Trace.exportTrace", () => {
       ])
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest("").pipe(Layer.provideMerge(NodeServices.layer)))))
 
+  it.effect("keeps standalone schemes and redacts script payloads starting with punctuation", () =>
+    Effect.gen(function*() {
+      const prose = ["Unexpected data:", "Sources (data:) [blob:] 'javascript:' and “data:”."]
+      const scripts = [
+        "Refused to run javascript:!flag",
+        "Refused to run javascript:'script payload'",
+        "Refused to load data:,data payload"
+      ]
+      const exceptions = [...prose, ...scripts].map((message) => ({ name: "Error", message }))
+      const { local, strict } = yield* exportedPageErrors(exceptions)
+      assert.deepStrictEqual(local, exceptions)
+      assert.deepStrictEqual(
+        strict,
+        [...prose, "Refused to run REDACTED", "Refused to run REDACTED", "Refused to load data:REDACTED"]
+          .map((message) => ({ name: "Error", message }))
+      )
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest("").pipe(Layer.provideMerge(NodeServices.layer)))))
+
   it.effect("applies the export preset to a URL in a page error's name", () =>
     Effect.gen(function*() {
       // Firefox sends `The resource from “…” was blocked due to MIME type (“text/html”) mismatch
