@@ -831,7 +831,7 @@ export const summarizeCaseAttribution = (samples: ReadonlyArray<SampleAttributio
   if (mode !== "trace") {
     return {
       caseName: measured[0]!.caseName,
-      mode,
+      mode: mode as Exclude<ProfileMode, "trace">,
       count: measured.length,
       wall,
       preCapture,
@@ -846,7 +846,7 @@ export const summarizeCaseAttribution = (samples: ReadonlyArray<SampleAttributio
       responseBytes,
       chunkCount,
       maxAbsResidualMs
-    }
+    } as const
   }
 
   const subSplitAvailableCount =
@@ -854,7 +854,7 @@ export const summarizeCaseAttribution = (samples: ReadonlyArray<SampleAttributio
   const allSubSplit = subSplitAvailableCount === measured.length
   return {
     caseName: measured[0]!.caseName,
-    mode,
+    mode: "trace" as const,
     count: measured.length,
     wall,
     preCapture,
@@ -882,5 +882,5 @@ export const summarizeCaseAttribution = (samples: ReadonlyArray<SampleAttributio
     chunkCount,
     clockUncertaintyMs: summarizeDistribution(measured.map((s) => s.traceValidation!.calibration.uncertaintyMs)),
     maxAbsResidualMs
-  }
+  } as const
 }

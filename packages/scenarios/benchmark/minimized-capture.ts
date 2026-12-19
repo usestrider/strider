@@ -393,53 +393,51 @@ try {
           })
         )
 
-        const readProof = () =>
-          Effect.gen(function*() {
-            const { bounds } = yield* Effect.promise(() =>
-              sidecarSend<{ bounds: NativeMinimizedProof["cdpBounds"] }>("Browser.getWindowBounds", { windowId })
-            )
-            const xpropNetWmState = xprop(["-id", windowXid, "_NET_WM_STATE"]).trim()
-            const xpropWmState = xprop(["-id", windowXid, "WM_STATE"]).trim()
-            const xpropPid = xprop(["-id", windowXid, "_NET_WM_PID"]).trim()
-            const dom = yield* page.evaluateInMainWorld(() => ({
-              visibilityState: document.visibilityState,
-              documentHidden: document.hidden
-            }))
-            return {
-              windowId,
-              xid: windowXid,
-              browserPid,
-              cdpBounds: bounds,
-              xpropNetWmState,
-              xpropWmState,
-              xpropPid,
-              visibilityState: dom.visibilityState,
-              documentHidden: dom.documentHidden
-            } satisfies NativeMinimizedProof
-          })
+        const readProof = Effect.fnUntraced(function*() {
+          const { bounds } = yield* Effect.promise(() =>
+            sidecarSend<{ bounds: NativeMinimizedProof["cdpBounds"] }>("Browser.getWindowBounds", { windowId })
+          )
+          const xpropNetWmState = xprop(["-id", windowXid, "_NET_WM_STATE"]).trim()
+          const xpropWmState = xprop(["-id", windowXid, "WM_STATE"]).trim()
+          const xpropPid = xprop(["-id", windowXid, "_NET_WM_PID"]).trim()
+          const dom = yield* page.evaluateInMainWorld(() => ({
+            visibilityState: document.visibilityState,
+            documentHidden: document.hidden
+          }))
+          return {
+            windowId,
+            xid: windowXid,
+            browserPid,
+            cdpBounds: bounds,
+            xpropNetWmState,
+            xpropWmState,
+            xpropPid,
+            visibilityState: dom.visibilityState,
+            documentHidden: dom.documentHidden
+          } satisfies NativeMinimizedProof
+        })
 
-        const readMetrics = () =>
-          Effect.gen(function*() {
-            const dom = yield* page.evaluateInMainWorld(() => {
-              const el = document.getElementById("target-element")!
-              const r = el.getBoundingClientRect()
-              return {
-                innerWidth: window.innerWidth,
-                innerHeight: window.innerHeight,
-                dpr: window.devicePixelRatio,
-                elementRect: { x: r.x, y: r.y, width: r.width, height: r.height }
-              }
-            })
-            const layout = yield* Effect.promise(() =>
-              sidecarSend<{
-                cssVisualViewport: { pageX: number; pageY: number; clientWidth: number; clientHeight: number }
-              }>("Page.getLayoutMetrics", {}, sidecarPageSession)
-            )
+        const readMetrics = Effect.fnUntraced(function*() {
+          const dom = yield* page.evaluateInMainWorld(() => {
+            const el = document.getElementById("target-element")!
+            const r = el.getBoundingClientRect()
             return {
-              ...dom,
-              cssVisualViewport: layout.cssVisualViewport
-            } satisfies RuntimeViewportMetrics
+              innerWidth: window.innerWidth,
+              innerHeight: window.innerHeight,
+              dpr: window.devicePixelRatio,
+              elementRect: { x: r.x, y: r.y, width: r.width, height: r.height }
+            }
           })
+          const layout = yield* Effect.promise(() =>
+            sidecarSend<{
+              cssVisualViewport: { pageX: number; pageY: number; clientWidth: number; clientHeight: number }
+            }>("Page.getLayoutMetrics", {}, sidecarPageSession)
+          )
+          return {
+            ...dom,
+            cssVisualViewport: layout.cssVisualViewport
+          } satisfies RuntimeViewportMetrics
+        })
 
         const mutateFixture = (state: FixtureState) =>
           page.evaluateInMainWorld(
@@ -499,59 +497,63 @@ try {
           }
         }
 
-        const runStep = (label: string, state: FixtureState, kind: CaptureKind, expectMinimized: boolean) =>
-          Effect.gen(function*() {
-            const proofBefore = yield* readProof()
-            if (expectMinimized) verifyMinimizedProof(proofBefore, `${label} (before)`)
-            else verifyVisibleProof(proofBefore, `${label} (before)`)
-            const metrics = yield* readMetrics()
-            const t0 = performance.now()
-            let png: Uint8Array | undefined
-            let verification: CaptureVerificationResult | undefined
-            let failure: string | undefined
-            try {
-              png = yield* captureFor(kind).pipe(Deadline.within("15 seconds"))
-              verification = verifyCaptureGeometryAndPixels(png, kind, state, metrics, CLIP_RECT)
-            } catch (error) {
-              failure = error instanceof Error ? error.stack ?? error.message : String(error)
-              if (!config.continueOnError) throw error
-            }
-            const captureMs = performance.now() - t0
-            const proofAfter = yield* readProof()
-            if (expectMinimized) verifyMinimizedProof(proofAfter, `${label} (after)`)
-            else verifyVisibleProof(proofAfter, `${label} (after)`)
+        const runStep = Effect.fnUntraced(function*(
+          label: string,
+          state: FixtureState,
+          kind: CaptureKind,
+          expectMinimized: boolean
+        ) {
+          const proofBefore = yield* readProof()
+          if (expectMinimized) verifyMinimizedProof(proofBefore, `${label} (before)`)
+          else verifyVisibleProof(proofBefore, `${label} (before)`)
+          const metrics = yield* readMetrics()
+          const t0 = performance.now()
+          let png: Uint8Array | undefined
+          let verification: CaptureVerificationResult | undefined
+          let failure: string | undefined
+          try {
+            png = yield* captureFor(kind).pipe(Deadline.within("15 seconds"))
+            verification = verifyCaptureGeometryAndPixels(png, kind, state, metrics, CLIP_RECT)
+          } catch (error) {
+            failure = error instanceof Error ? error.stack ?? error.message : String(error)
+            if (!config.continueOnError) throw error
+          }
+          const captureMs = performance.now() - t0
+          const proofAfter = yield* readProof()
+          if (expectMinimized) verifyMinimizedProof(proofAfter, `${label} (after)`)
+          else verifyVisibleProof(proofAfter, `${label} (after)`)
 
-            let pngFile: string | undefined
-            if (png !== undefined && config.pngDir !== undefined) {
-              pngFile = path.join(config.pngDir, `${label}.png`)
-              fs.writeFileSync(pngFile, png)
-            }
-            const stepRecord: StepRecord = {
-              label,
-              stateId: state.id,
-              kind,
-              minimized: expectMinimized,
-              captureMs,
-              pngBytes: png?.byteLength,
-              pngSha256: png === undefined ? undefined : createHash("sha256").update(png).digest("hex"),
-              pngFile,
-              proofBefore,
-              proofAfter,
-              verification,
-              error: failure
-            }
-            ;(report["steps"] as Array<StepRecord>).push(stepRecord)
-            saveReport()
-            process.stdout.write(
-              `[${config.profile}/${config.screenshotSurface}] ${label} (${kind}, ${state.id}, min=${expectMinimized}): ${
-                failure === undefined
-                  ? `OK ${verification!.actualWidth}x${verification!.actualHeight} (dpr=${metrics.dpr}, ${
-                    verification!.totalVerifiedPixels
-                  } px, ${captureMs.toFixed(1)} ms)`
-                  : `FAIL ${failure.split("\n")[0]}`
-              }\n`
-            )
-          })
+          let pngFile: string | undefined
+          if (png !== undefined && config.pngDir !== undefined) {
+            pngFile = path.join(config.pngDir, `${label}.png`)
+            fs.writeFileSync(pngFile, png)
+          }
+          const stepRecord: StepRecord = {
+            label,
+            stateId: state.id,
+            kind,
+            minimized: expectMinimized,
+            captureMs,
+            pngBytes: png?.byteLength,
+            pngSha256: png === undefined ? undefined : createHash("sha256").update(png).digest("hex"),
+            pngFile,
+            proofBefore,
+            proofAfter,
+            verification,
+            error: failure
+          }
+          ;(report["steps"] as Array<StepRecord>).push(stepRecord)
+          saveReport()
+          process.stdout.write(
+            `[${config.profile}/${config.screenshotSurface}] ${label} (${kind}, ${state.id}, min=${expectMinimized}): ${
+              failure === undefined
+                ? `OK ${verification!.actualWidth}x${verification!.actualHeight} (dpr=${metrics.dpr}, ${
+                  verification!.totalVerifiedPixels
+                } px, ${captureMs.toFixed(1)} ms)`
+                : `FAIL ${failure.split("\n")[0]}`
+            }\n`
+          )
+        })
 
         // 1. Bring page to front and verify visible baseline before minimizing
         yield* Effect.promise(() => sidecarSend("Page.bringToFront", {}, sidecarPageSession))

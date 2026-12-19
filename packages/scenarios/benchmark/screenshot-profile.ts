@@ -311,6 +311,7 @@ if (config.mode === "uninstrumented") {
   process.stdout.write(`Report: ${config.output}\n`)
 } else {
   // Instrumented wire or trace mode
+  const instrumentedMode: Exclude<ProfileMode, "uninstrumented"> = config.mode
   const collector: ActiveHookCollector = {
     active: false,
     pipeFrames: [],
@@ -610,7 +611,7 @@ if (config.mode === "uninstrumented") {
                 caseName: entry.name,
                 index: i,
                 warmup: i < 0,
-                mode: config.mode,
+                mode: instrumentedMode,
                 sampleStartAt,
                 sampleEndAt,
                 commands: recordedCommands,
@@ -620,7 +621,7 @@ if (config.mode === "uninstrumented") {
                 calibrationPings,
                 nativeTrace,
                 tracingComplete,
-                minCalibrationMatches: config.mode === "trace" ? 4 : 0
+                minCalibrationMatches: instrumentedMode === "trace" ? 4 : 0
               })
               samples.push(attributed)
             }))
@@ -680,7 +681,7 @@ if (config.mode === "uninstrumented") {
   fs.writeFileSync(config.output, `${JSON.stringify(payload, null, 2)}\n`)
 
   for (const [name, stats] of Object.entries(summary)) {
-    if ("encodePng" in stats) {
+    if (stats.mode === "trace") {
       process.stdout.write(
         `[trace] ${name}: wall=${stats.wall.median.toFixed(2)} ms | pre=${
           stats.preCapture.median.toFixed(2)
