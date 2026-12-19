@@ -63,7 +63,7 @@ it("accepts boundary geolocation coordinates and unavailable", () => {
   }
 })
 
-it("rejects out-of-range, non-finite, and non-object geolocation values with dotted field names", () => {
+it("rejects invalid geolocation values and names the offending field", () => {
   const invalidCases: ReadonlyArray<readonly [unknown, string]> = [
     [{ latitude: -90.001, longitude: 0 }, "geolocation.latitude"],
     [{ latitude: 95, longitude: 10 }, "geolocation.latitude"],
@@ -79,7 +79,15 @@ it("rejects out-of-range, non-finite, and non-object geolocation values with dot
     [{ latitude: 10, longitude: 10, accuracy: Number.NaN }, "geolocation.accuracy"],
     [{ latitude: 10, longitude: 10, accuracy: Number.POSITIVE_INFINITY }, "geolocation.accuracy"],
     [{ latitude: 10, longitude: 10, accuracy: Number.NEGATIVE_INFINITY }, "geolocation.accuracy"],
+    [{}, "geolocation.latitude"],
+    [{ latitude: "10", longitude: 10 }, "geolocation.latitude"],
+    [{ latitude: 10 }, "geolocation.longitude"],
+    [{ latitude: 10, longitude: null }, "geolocation.longitude"],
+    [{ latitude: 10, longitude: Symbol("longitude") }, "geolocation.longitude"],
+    [{ latitude: 10, longitude: 10, accuracy: null }, "geolocation.accuracy"],
+    [{ latitude: 10, longitude: 10, accuracy: { __proto__: null } }, "geolocation.accuracy"],
     [null, "geolocation"],
+    [[], "geolocation"],
     ["other", "geolocation"],
     [42, "geolocation"],
     [true, "geolocation"]
@@ -89,5 +97,6 @@ it("rejects out-of-range, non-finite, and non-object geolocation values with dot
     assert("_tag" in result, `expected InvalidInput for ${JSON.stringify(geolocation)}`)
     assert.strictEqual(result._tag, "InvalidInput")
     assert.strictEqual(result.input, input)
+    assert.include(result.message, input)
   }
 })
