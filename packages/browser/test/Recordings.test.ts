@@ -264,6 +264,49 @@ describe("Trace.exportTrace", () => {
         { name: name("https://example.test/script.js?token=REDACTED"), message: "nosniff)." }
       ])
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest("").pipe(Layer.provideMerge(NodeServices.layer)))))
+
+  it.effect("keeps a Content Security Policy's scheme sources in strict browser console diagnostics", () =>
+    Effect.gen(function*() {
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const page = yield* Browser.newPage()
+      const trace = yield* Trace.record(page)
+      // Chromium logs a violation with the directive it broke, whose last source is often a bare scheme
+      const violation = (url: string, sources: string) =>
+        `Refused to load the script '${url}' because it violates the following Content Security Policy directive: "script-src 'self' ${sources}". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback.`
+      const texts = [
+        violation("https://example.test/script.js?token=trace-token", "data:"),
+        violation("https://example.test/script.js?token=trace-token", "data: blob:")
+      ]
+      for (const text of texts) {
+        Events.publish(
+          Handles.page(page).entry.events.console,
+          new ConsoleMessage.ConsoleMessage({
+            level: "error",
+            text,
+            location: Option.none(),
+            stackTrace: [],
+            origin: { _tag: "Page", page: page.id },
+            frame: Option.none(),
+            source: { _tag: "Browser", category: "security" },
+            timestamp: DateTime.makeUnsafe(0),
+            at: Adapter.now()
+          })
+        )
+      }
+      yield* TestClock.adjust("1 millis")
+      const read = Effect.fnUntraced(function*(preset: Diagnostics.Preset) {
+        const archive = yield* trace.exportTrace(`${directory}/${preset}.zip`).pipe(Diagnostics.withPreset(preset))
+        return (yield* readTraceEvents(fs, archive)).filter((event) => event.type === "console").map((event) =>
+          event.text
+        )
+      })
+      assert.deepStrictEqual(yield* read("local"), texts)
+      assert.deepStrictEqual(yield* read("strict"), [
+        violation("https://example.test/script.js?token=REDACTED", "data:"),
+        violation("https://example.test/script.js?token=REDACTED", "data: blob:")
+      ])
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest("").pipe(Layer.provideMerge(NodeServices.layer)))))
 })
 
 describe("Recordings.writeStream", () => {
