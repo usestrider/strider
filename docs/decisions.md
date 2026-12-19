@@ -2942,3 +2942,17 @@ type, as Firefox doesn't support `week` and `month`, treats the input as `text`,
 HTML-AAM's "no role" for these, which leaves controls a user sees with nothing `getByRole` finds; and each
 browser's own accessibility roles, which differ between Chromium, Firefox, and WebKit and would make the same
 query match differently on each.
+
+## Screenshot dimension limits stay with the browser
+
+`Page.screenshot` enforces no client-side width or height cap and leaves dimension limits to each browser. Chromium
+(`Page.captureScreenshot`) and stock WebKitGTK (`Page.snapshotRect`) capture PNG images well past 32,767 and 65,535
+pixels cleanly — modern WebKitGTK renders with Skia rather than Cairo, so Cairo's 32,767-pixel surface ceiling does not
+apply, and Chromium has no 32,767-pixel cap either — matching `API.md` and the 70,000-row PNG capture test in
+`packages/browser/test/integration/slice/contents.ts`. (On stock WebKit, JPEG and WebP are re-encoded in-page from that
+PNG via `OffscreenCanvas`, whose encoder limits are separate from `Page.snapshotRect`'s own PNG capture.) Where a
+browser itself refuses an oversized capture, Strider surfaces that refusal as `InvalidInput` naming `area` with the
+browser's message, as for Firefox's 65,535-pixel ceiling on `browsingContext.captureScreenshot`. Rejected: adding
+Playwright's 32,767-pixel client-side guard for non-macOS WebKit (a carryover from Cairo-based builds that Playwright
+skips on macOS), which would reject captures stock WebKitGTK renders cleanly and split WebKit from Chromium without
+cause.
