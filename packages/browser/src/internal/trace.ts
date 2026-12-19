@@ -145,10 +145,11 @@ const scriptUrl = /(?:data|javascript):/.source
 const diagnosticUrl = /(?:[a-z][a-z\d+.-]*:\/\/|(?:about|blob|data|javascript|view-source):)/.source
 const scriptPayload = String.raw`${scriptUrl}(?:\\[^\r\n]|[^\\\r\n])*?`
 const quotedScript = String.raw`(?<quote>["'\x60])${scriptPayload}\k<quote>|“${scriptPayload}”|‘${scriptPayload}’`
-// In prose, a bare scheme followed by whitespace is a label. Quoted script URLs can contain whitespace.
+// Treat a closing quote or bracket after a scheme as a delimiter only when it ends the token.
+const bareUrlContent = /(?!(?:["'`”’)\]}>]+[.,:;!?]*)?(?:\s|$))/.source
 const diagnosticUrls = new RegExp(
   String
-    .raw`(${quotedScript})(?=\)*(?:$|[\s,.:;!?\]<>]))|\b(?:(${scriptUrl}(?!\s)[^\r\n]*)|${diagnosticUrl}(?!\s)[^\s"“”‘’<>]*)`,
+    .raw`(${quotedScript})(?=\)*(?:$|[\s,.:;!?\]<>]))|\b(?:(${scriptUrl}${bareUrlContent}[^\r\n]*)|${diagnosticUrl}${bareUrlContent}[^\s"“”‘’<>]*)`,
   "gi"
 )
 const stackFrameUrl = new RegExp(
@@ -161,7 +162,11 @@ const strictDiagnosticUrl = (url: string): string => Redaction.urlValue(url, "st
 /** Quoted script URLs can contain spaces. An unquoted script payload can run to the end of the line. */
 const redactDiagnosticUrls = (line: string, frame = false): string =>
   line.replace(diagnosticUrls, (found, quoted?: string, _quote?: string, bareScript?: string) => {
-    if (quoted !== undefined) return quoted[0] + strictDiagnosticUrl(quoted.slice(1, -1)) + quoted.slice(-1)
+    if (quoted !== undefined) {
+      const url = quoted.slice(1, -1)
+      if (url.slice(url.indexOf(":") + 1).trim() === "") return quoted
+      return quoted[0] + strictDiagnosticUrl(url) + quoted.slice(-1)
+    }
     if (bareScript !== undefined && !frame) return strictDiagnosticUrl(bareScript)
     const end = /[)\]'`.,:;]*$/.exec(found)!.index
     const url = found.slice(0, end)
