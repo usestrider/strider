@@ -1265,7 +1265,7 @@ describe("cooperative runtime", () => {
             const terminal of [
               { _tag: "Final", final: { _tag: "NotEditable", element: "div" } } as Engine.Response,
               { _tag: "InvalidSelector", selector: "[[", message: "bad" } as Engine.Response,
-              { _tag: "StaleRef", why: "gone" } as Engine.Response
+              { _tag: "StaleRef", why: "Detached" } as Engine.Response
             ]
           ) {
             childRequests.length = 0
