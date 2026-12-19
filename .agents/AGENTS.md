@@ -30,7 +30,7 @@ and stock WebKit, and every member the API declares is built. One declared befor
     (shared-mime-info, which WebKitGTK types a local file by), pinned software GL (Mesa llvmpipe, so WebKitGTK and
     Firefox under Xvfb render WebGL without host GPU drivers), `GSK_RENDERER=cairo` for MiniBrowser's GTK4 window
     renderer while its web process uses llvmpipe, minimal GStreamer plugins (`gstreamer.out`,
-    `gst-plugins-base`, `gst-plugins-good`, `gst-libav` on `GST_PLUGIN_SYSTEM_PATH_1_0` for WebKitGTK media playback),
+    `gst-plugins-base`, `gst-plugins-good`, and `gst-libav` on `GST_PLUGIN_SYSTEM_PATH_1_0` for WebKitGTK media playback),
     UTC, `C.UTF-8`, an empty home that is deleted after, no sound card, and no
     display: the MiniBrowser, which needs one, gets an Xvfb of its own (`test/integration/stockWebKit.ts`). The Linux
     entry point rejects other environments; a browser of another version fails the tests too. Extra arguments go to Vitest
