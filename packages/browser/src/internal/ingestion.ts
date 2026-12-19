@@ -12,10 +12,10 @@
  *   not folded until a snapshot of its state is in, and then those after the snapshot are folded on top. A
  *   session that ends during a sync, as a worker that closes at once can, keeps its end until the sync is done,
  *   so its held events are folded before the fold hears of the end: on the snapshot if the sync succeeds, on their
- *   own if it fails. The worker goes on with other work meanwhile, since the sync's replies wait on it. A session's
- *   first sync starts even if its end is already queued, as when its attach and detach come in one read; a resync
- *   after the end doesn't, so if folding the held events loses integrity again, the rest are dropped and the end
- *   is delivered.
+ *   own if it fails. A parent's end also waits until its descendants' ends have folded. The worker goes on with
+ *   other work meanwhile, since the sync's replies wait on it. A session's first sync starts even if its end is
+ *   already queued, as when its attach and detach come in one read. A resync after the end is skipped, so if
+ *   folding the held events loses integrity again, the rest are dropped and the end is delivered.
  * - **Overlapping syncs.** Syncs of one session may overlap, and each snapshot replaces the last one applied, in
  *   the order they complete. Every held event stays held until the last pending sync is done: a snapshot applied
  *   while another sync is pending has the held events after it folded on top, and keeps them for the next, so
