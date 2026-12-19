@@ -2818,7 +2818,15 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         }
       }
       if (strayBlocked === undefined) {
-        const target = yield* Fiber.join(targetFiber)
+        const immediate = yield* settledDecided()
+        if (immediate !== undefined) {
+          if (targetFiber.pollUnsafe() === undefined) yield* Fiber.interrupt(targetFiber)
+          return Option.fromNullishOr(immediate.blocked)
+        }
+        const joined = yield* Fiber.join(targetFiber)
+        const target = joined.blocked !== null || joined.decided
+          ? joined
+          : (yield* settledDecided()) ?? joined
         return Option.fromNullishOr(target.blocked)
       }
       // A stray document stopped a gesture start. Still check the target verdict when available (so an accepted

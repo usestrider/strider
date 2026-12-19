@@ -1758,12 +1758,14 @@ export interface Locator extends ReadonlyLocator {
    *   action checks again. If the page covered the element in its own document between the checks and the input, the
    *   gesture is stopped there too, and the action checks again. With `receivesPointer` disabled the gesture isn't
    *   guarded, and lands on whatever covers the element.
-   * - After the input, the click waits for the guard to report whether it stopped the gesture (on Chromium, through
-   *   its utility-world verdict event or the detached removal's reply, whichever arrives first). It doesn't wait for a
-   *   navigation it starts to finish, so a click on a link whose server is slow to answer returns once the gesture is
-   *   accepted. If a cross-document navigation is already pending in the target frame (or an ancestor) when an action
-   *   runs, the action waits for that navigation to end on every browser and acts on the resulting document, naming
-   *   the pending navigation on `Timeout`.
+   * - After the input, the click waits for the target guard and any non-navigating stray-document guards to report
+   *   whether they stopped the gesture (on Chromium, the target guard's utility-world verdict event takes precedence
+   *   once resolved over an inconclusive detached removal reply; stray removals still in flight on interruption hold
+   *   page input until they settle or their documents end). It doesn't wait for a navigation it starts to finish, so
+   *   a click on a link whose server is slow to answer returns once the gesture is accepted. If a cross-document
+   *   navigation is already pending in the target frame (or an ancestor) when an action runs, the action waits for
+   *   that navigation to end on every browser and acts on the resulting document, naming the pending navigation on
+   *   `Timeout`.
    * - `modifiers` are exactly the gesture's: held modifier keys it leaves out are released before the gesture and
    *   pressed again after, and the ones it lists are pressed before and released after. Without `modifiers`, the
    *   gesture carries the modifiers held. On a backend without `input.pointerModifiers`, an action whose gesture
