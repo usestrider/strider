@@ -224,9 +224,11 @@ const openHelp = Effect.fn("openHelp")(function*(page: Page.Page) {
 **No [`back`](/docs/api/browser/Page#Page.back) or [`forward`](/docs/api/browser/Page#Page.forward):** WebKit
 misreports them.
 
-**Dedicated workers whose scripts fail to load.** In WebKitGTK 2.54.1, if a worker's main script fails to load,
-[`page.workers`](/docs/api/browser/Page#Page.workers) omits the worker and
-[`BrowserWorker.next`](/docs/api/browser/BrowserWorker#next) can time out waiting for it.
+**Dedicated workers whose scripts fail to load.** In WebKitGTK 2.54.1,
+[`page.workers`](/docs/api/browser/Page#Page.workers) omits a classic or module dedicated worker if its main
+script returns HTTP 404. It also omits a classic dedicated worker if its main script returns HTTP 200 with
+a content type of `text/plain` or `text/html`.
+[`BrowserWorker.next`](/docs/api/browser/BrowserWorker#next) can time out waiting for any of these workers.
 
 If a module worker's static import fails to load, the worker stays listed and its
 [`closed`](/docs/api/browser/BrowserWorker#ObservedBrowserWorker.closed) stays pending until the worker ends

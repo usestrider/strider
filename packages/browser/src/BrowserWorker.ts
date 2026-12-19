@@ -232,8 +232,9 @@ export interface Filter {
  *
  * **Gotchas**
  *
- * On stock WebKit (WebKitGTK 2.54.1), when a dedicated worker's main script fails to load, `page.workers`
- * omits the worker and a wait for it can time out.
+ * On stock WebKit (WebKitGTK 2.54.1), `page.workers` omits a classic or module dedicated worker if its main
+ * script returns HTTP 404. It also omits a classic dedicated worker if its main script returns HTTP 200 with
+ * a content type of `text/plain` or `text/html`. Waiting for any of these workers can time out.
  *
  * **Example** (Waiting for the search worker)
  *
