@@ -38,6 +38,7 @@ import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Adapter from "../../../src/internal/adapter.ts"
 import * as BrowserImpl from "../../../src/internal/browser.ts"
+import * as BrowserClock from "../../../src/internal/browserClock.ts"
 import * as CdpAdapter from "../../../src/internal/cdpAdapter.ts"
 import * as ChromiumLauncher from "../../../src/internal/chromiumLauncher.ts"
 import * as DevToolsActivePort from "../../../src/internal/devToolsActivePort.ts"
@@ -50,6 +51,8 @@ import { json, makeRecorder, site } from "./harness.ts"
 
 const executable = chromium.executable
 const timeout = 60_000
+// Blink requires the button to be held for 150 ms before moving selected text on macOS.
+const holdForSelectedTextDrag = process.platform === "darwin" ? BrowserClock.sleep(200) : Effect.void
 
 describe("Chromium adapter, CDP only", () => {
   layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
@@ -1595,6 +1598,13 @@ describe("Chromium adapter, CDP only", () => {
                     droppedReleaseIds.add(wire.id)
                     releasedObjects.add(wire.params.objectId)
                   }
+                  // Keep the native dragTo gesture inside its existing deadline.
+                  if (
+                    wire.method === "Input.dispatchMouseEvent" &&
+                    wire.params.type === "mouseMoved" && wire.params.buttons === 1
+                  ) {
+                    yield* holdForSelectedTextDrag
+                  }
                   yield* transport.send(message)
                 }),
                 messages: transport.messages.pipe(
@@ -1988,6 +1998,9 @@ describe("Chromium adapter, CDP only", () => {
                   yield* page.mouse.move(point)
                   yield* Effect.scoped(Effect.gen(function*() {
                     const held = yield* page.mouse.hold("left")
+                    if (kind === "a text selection inside a closed shadow root") {
+                      yield* holdForSelectedTextDrag
+                    }
                     yield* page.locator("#target").hover()
                     const whileHeld = yield* page.evaluateInMainWorld(() => (window as any).log)
                     assert.strictEqual(whileHeld, "12", heldClosedShadowOrder.join(", "))
