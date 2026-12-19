@@ -188,6 +188,16 @@ it.each([
   { mode: "--record", example: "blank", args: ["--record", "--only", "  "] },
   { mode: "--record", example: "comma-only", args: ["--record", "--only", ", ,"] },
   { mode: "--record", example: "flag-like", args: ["--only", "--record"] },
+  {
+    mode: "--record",
+    example: "attached local-only name",
+    args: ["--record", "--only=login"],
+    message: /none of the selected scenarios use a recording: login/i
+  },
+  { mode: "--record", example: "attached empty value", args: ["--record", "--only="] },
+  { mode: "--record", example: "attached blank/comma-only value", args: ["--record", "--only= , "] },
+  { mode: "--record", example: "attached flag-like value", args: ["--record", "--only=--record"] },
+  { mode: "--record", example: "duplicate", args: ["--record", "--only=saucedemo", "--only=login"] },
   { mode: "--upload", example: "flag-like", args: ["--only", "--upload"] },
   // Accepting the attached value would select a local-only scenario. Rejecting that spelling is also safe.
   {
@@ -196,9 +206,19 @@ it.each([
     args: ["--upload", "--only=login"],
     message: /--only|none of the selected scenarios use a recording/i
   },
+  {
+    mode: "--upload",
+    example: "attached unknown name",
+    args: ["--upload", "--only=missing"],
+    message: /Unknown scenarios: missing/
+  },
   { mode: "--upload", example: "attached empty value", args: ["--upload", "--only="] },
+  { mode: "--upload", example: "attached blank/comma-only value", args: ["--upload", "--only= , "] },
+  { mode: "--upload", example: "attached flag-like value", args: ["--upload", "--only=--upload"] },
+  { mode: "--upload", example: "duplicate", args: ["--upload", "--only", "saucedemo", "--only=todomvc"] },
   { mode: "run", example: "missing", args: ["--only"] },
   { mode: "run", example: "empty", args: ["--only", ""] },
+  { mode: "run", example: "attached empty value", args: ["--only="] },
   { mode: "run", example: "flag-like", args: ["--only", "--runs", "1"] }
 ])(
   "rejects $mode with $example --only input before running",
@@ -222,3 +242,42 @@ it.each([
     expect(child.stdout).not.toContain("recording ")
   }
 )
+
+it("honors attached --only=saucedemo for --upload without falling back to all recordings", () => {
+  const child = spawnSync(
+    process.execPath,
+    [path.resolve(import.meta.dirname, "../src/bin.ts"), "--upload", "--only=saucedemo"],
+    {
+      env: {
+        STRIDER_ENVIRONMENT: "nix-integration",
+        STRIDER_CHROMIUM: process.execPath,
+        STRIDER_FFMPEG: process.execPath
+      },
+      encoding: "utf8",
+      timeout: 15_000
+    }
+  )
+  expect(child.status).toBe(1)
+  expect(child.stderr).toContain("--upload needs")
+  expect(child.stderr).not.toContain("the-internet")
+  expect(child.stdout).not.toContain("the-internet")
+})
+
+it("selects only the attached --only=saucedemo recording in --record", () => {
+  const child = spawnSync(
+    process.execPath,
+    [path.resolve(import.meta.dirname, "../src/bin.ts"), "--record", "--only=saucedemo"],
+    {
+      env: {
+        STRIDER_ENVIRONMENT: "nix-integration",
+        STRIDER_CHROMIUM: "/nonexistent/strider-chromium",
+        STRIDER_FFMPEG: process.execPath
+      },
+      encoding: "utf8",
+      timeout: 15_000
+    }
+  )
+  expect(child.status).not.toBe(0)
+  expect(child.stdout).toContain("recording saucedemo, live")
+  expect(child.stdout).not.toContain("recording the-internet, live")
+})
