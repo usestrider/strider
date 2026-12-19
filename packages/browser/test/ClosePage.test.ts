@@ -1,0 +1,767 @@
+/**
+ * Deterministic `closePage` adapter unit tests across stock WebKit, Chromium (CDP), and Firefox (BiDi):
+ * concurrent forced-close serialization preserving the first close's reason, unpaired-popup concurrent closes on
+ * WebKit, wire target-gone mapping (`NoSuchTarget` / `NoSuchFrame` / `SessionEnded`) with `closing` rollback,
+ * non-gone refusal and interruption rollback allowing a subsequent close, WebKit `runBeforeUnload: true` refusal,
+ * and forced close preempting `runBeforeUnload: true` on Chromium and Firefox.
+ */
+import { assert, describe, it } from "@effect/vitest"
+import * as Deferred from "effect/Deferred"
+import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
+import * as Scope from "effect/Scope"
+import * as Semaphore from "effect/Semaphore"
+import * as SubscriptionRef from "effect/SubscriptionRef"
+import type * as BrowserBidi from "../src/bidi-protocol/Browser.ts"
+import type * as BrowsingContext from "../src/bidi-protocol/BrowsingContext.ts"
+import type * as Adapter from "../src/internal/adapter.ts"
+import * as Kit from "../src/internal/adapterKit.ts"
+import * as BidiContexts from "../src/internal/bidiAdapter/contexts.ts"
+import * as BidiDeclare from "../src/internal/bidiAdapter/declare.ts"
+import * as BidiState from "../src/internal/bidiAdapter/state.ts"
+import * as BidiTree from "../src/internal/bidiAdapter/tree.ts"
+import * as CdpContexts from "../src/internal/cdpAdapter/contexts.ts"
+import * as CdpResponses from "../src/internal/cdpAdapter/responses.ts"
+import * as CdpState from "../src/internal/cdpAdapter/state.ts"
+import * as Declarations from "../src/internal/declarations.ts"
+import type * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as WebKitAutomation from "../src/internal/webkitAdapter/automation.ts"
+import type * as WebKitState from "../src/internal/webkitAdapter/state.ts"
+import type * as WebKitProcess from "../src/internal/webkitAutomation.ts"
+import * as Protocol from "../src/protocol/Protocol.ts"
+import * as Target from "../src/Target.ts"
+import type * as Automation from "../src/webkit-automation-protocol/Automation.ts"
+
+const control: ProtocolClient.FoldControl = {
+  sync: () => {},
+  settled: () => Effect.void,
+  session: () => undefined,
+  received: () => undefined,
+  end: () => {},
+  failPending: () => {},
+  run: (effect) => effect
+}
+
+const sessionEnded = () =>
+  new Protocol.ProtocolError({
+    reason: new Protocol.SessionEnded({ why: "detached" })
+  })
+
+const noSuchTarget = (method: string, description = "WindowNotFound") =>
+  new Protocol.ProtocolError({
+    reason: new Protocol.Rejected({ method, reason: "NoSuchTarget", code: -32000, description })
+  })
+
+const noSuchFrame = (method: string) =>
+  new Protocol.ProtocolError({
+    reason: new Protocol.Rejected({ method, reason: "NoSuchFrame", code: "no such frame", description: "gone" })
+  })
+
+const refused = (method: string) =>
+  new Protocol.ProtocolError({
+    reason: new Protocol.Rejected({
+      method,
+      reason: "Unrecognized",
+      code: -32000,
+      description: "InternalError"
+    })
+  })
+
+// ── Stock WebKit ──────────────────────────────────────────────────────────────────────────────────────────
+
+const makeWebKit = Effect.fnUntraced(function*(
+  send: (command: Protocol.Command<string, unknown, unknown>) => Effect.Effect<unknown, Protocol.ProtocolError>,
+  options: { readonly paired?: boolean; readonly timeOrigin?: number } = {}
+) {
+  const ids = Kit.makeIds()
+  const context = {
+    id: ids.userContext(),
+    browserContextId: "context",
+    isDefault: true,
+    removing: false
+  } as WebKitState.ContextEntry
+  const ready = yield* Deferred.make<void, Adapter.AdapterError>()
+  yield* Deferred.succeed(ready, undefined)
+  const target = {
+    ended: false,
+    session: {
+      send: () => Effect.succeed({ result: { value: options.timeOrigin ?? 42 } }),
+      ended: Effect.never
+    }
+  } as unknown as WebKitState.TargetEntry
+  const page = {
+    id: ids.navigable(),
+    context,
+    popup: options.paired === false,
+    ready,
+    target,
+    closing: undefined,
+    ended: false
+  } as WebKitState.PageEntry
+  const handle = "handle-1" as Automation.BrowsingContextHandle
+  const process = {
+    key: "context",
+    anchor: "anchor" as Automation.BrowsingContextHandle,
+    automation: { send }
+  } as unknown as WebKitProcess.Process
+  const started: Array<Fiber.Fiber<unknown, unknown>> = []
+  yield* Effect.addFinalizer(() => Fiber.interruptAll(started))
+  const state = {
+    ids,
+    registry: Declarations.make(),
+    pages: new Map([[page.id, page]]),
+    endedPages: new Map(),
+    pageHandles: options.paired === false ? new Map() : new Map([[page, handle]]),
+    pairedHandles: options.paired === false ? new Set() : new Set([handle]),
+    pairing: yield* Semaphore.make(1),
+    focusPermit: yield* Semaphore.make(1),
+    capabilities: yield* SubscriptionRef.make({ entries: [] }),
+    automation: { process: () => process },
+    buffer: {
+      run: (effect: () => void) => Effect.sync(effect),
+      start: (effect: Effect.Effect<unknown, unknown>) => {
+        started.push(Effect.runFork(effect))
+      }
+    }
+  } as unknown as WebKitState.State
+  return { state, page, handle }
+})
+
+describe("stock WebKit closePageLaunched", () => {
+  it.effect("serializes concurrent forced closes, sends one command, and keeps the first reason", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const sending = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const { page, state } = yield* makeWebKit((command) => {
+        sent.push(command.method)
+        return Deferred.succeed(sending, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.as({}))
+      })
+      const first = yield* WebKitAutomation.closePageLaunched(state, page.id, {
+        runBeforeUnload: false,
+        reason: "First close"
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(sending)
+      const second = yield* WebKitAutomation.closePageLaunched(state, page.id, {
+        runBeforeUnload: false,
+        reason: "Second close"
+      }).pipe(Effect.forkChild)
+      yield* Effect.yieldNow
+      assert.strictEqual(sent.length, 1)
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(first)
+      yield* Fiber.join(second)
+      // A follow-up close while the page's end event is still pending also returns without resending
+      yield* WebKitAutomation.closePageLaunched(state, page.id, { runBeforeUnload: false, reason: "Third close" })
+      assert.deepStrictEqual(sent, ["Automation.closeBrowsingContext"])
+      assert.deepStrictEqual(page.closing, new Target.PageClosed({ by: "command", reason: "First close" }))
+      assert.strictEqual(page.closeConfirmed, true)
+    }))
+
+  it.effect("serializes concurrent forced closes on an unpaired popup", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const listing = yield* Deferred.make<void>()
+      const releaseListing = yield* Deferred.make<void>()
+      const { page, state } = yield* makeWebKit(
+        (command) => {
+          sent.push(command.method)
+          switch (command.method) {
+            case "Automation.getBrowsingContexts":
+              return Deferred.succeed(listing, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseListing)),
+                Effect.as({ contexts: [{ handle: "handle-1" }] })
+              )
+            case "Automation.evaluateJavaScriptFunction":
+              return Effect.succeed({ result: "42" })
+            case "Automation.isShowingJavaScriptDialog":
+              return Effect.succeed({ result: false })
+            default:
+              return Effect.succeed({})
+          }
+        },
+        { paired: false, timeOrigin: 42 }
+      )
+      const first = yield* WebKitAutomation.closePageLaunched(state, page.id, {
+        runBeforeUnload: false,
+        reason: "Popup first"
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(listing)
+      const second = yield* WebKitAutomation.closePageLaunched(state, page.id, {
+        runBeforeUnload: false,
+        reason: "Popup second"
+      }).pipe(Effect.forkChild)
+      yield* Effect.yieldNow
+      yield* Deferred.succeed(releaseListing, undefined)
+      yield* Fiber.join(first)
+      yield* Fiber.join(second)
+      assert.deepStrictEqual(
+        sent.filter((method) =>
+          method === "Automation.getBrowsingContexts" || method === "Automation.closeBrowsingContext"
+        ),
+        ["Automation.getBrowsingContexts", "Automation.closeBrowsingContext"]
+      )
+      assert.deepStrictEqual(page.closing, new Target.PageClosed({ by: "command", reason: "Popup first" }))
+      assert.strictEqual(page.closeConfirmed, true)
+    }))
+
+  for (
+    const wire of [
+      { name: "NoSuchTarget", make: (method: string) => noSuchTarget(method) },
+      { name: "SessionEnded", make: () => sessionEnded() }
+    ] as const
+  ) {
+    it.effect(`maps ${wire.name} on Automation.closeBrowsingContext to Gone and rolls back closing`, () =>
+      Effect.gen(function*() {
+        const { page, state } = yield* makeWebKit((command) => Effect.fail(wire.make(command.method)))
+        const error = yield* WebKitAutomation.closePageLaunched(state, page.id, {
+          runBeforeUnload: false,
+          reason: "Race"
+        }).pipe(Effect.flip)
+        assert.strictEqual(error.reason._tag, "Gone")
+        assert.strictEqual(page.closing, undefined)
+        assert.strictEqual(page.closeConfirmed, undefined)
+      }))
+
+    it.effect(`maps ${wire.name} during unpaired handle lookup to Gone`, () =>
+      Effect.gen(function*() {
+        const { page, state } = yield* makeWebKit(
+          (command) => Effect.fail(wire.make(command.method)),
+          { paired: false }
+        )
+        const error = yield* WebKitAutomation.closePageLaunched(state, page.id, {
+          runBeforeUnload: false,
+          reason: "Pairing race"
+        }).pipe(Effect.flip)
+        assert.strictEqual(error.reason._tag, "Gone")
+        assert.strictEqual(page.closing, undefined)
+        assert.strictEqual(page.closeConfirmed, undefined)
+      }))
+  }
+
+  it.effect("rolls back closing on non-gone refusal and interruption so a subsequent close succeeds", () =>
+    Effect.gen(function*() {
+      let attempt = 0
+      const stuck = yield* Deferred.make<void>()
+      const { page, state } = yield* makeWebKit((command) => {
+        attempt++
+        if (attempt === 1) return Effect.fail(refused(command.method))
+        if (attempt === 2) return Deferred.succeed(stuck, undefined).pipe(Effect.andThen(Effect.never))
+        return Effect.succeed({})
+      })
+      const first = yield* WebKitAutomation.closePageLaunched(state, page.id, {
+        runBeforeUnload: false,
+        reason: "Refused"
+      }).pipe(Effect.flip)
+      assert.strictEqual(first.reason._tag, "Protocol")
+      assert.strictEqual(page.closing, undefined)
+      assert.strictEqual(page.closeConfirmed, undefined)
+
+      const interrupted = yield* WebKitAutomation.closePageLaunched(state, page.id, {
+        runBeforeUnload: false,
+        reason: "Interrupted"
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(stuck)
+      yield* Fiber.interrupt(interrupted)
+      assert.strictEqual(page.closing, undefined)
+      assert.strictEqual(page.closeConfirmed, undefined)
+
+      yield* WebKitAutomation.closePageLaunched(state, page.id, { runBeforeUnload: false, reason: "Succeeded" })
+      assert.deepStrictEqual(page.closing, new Target.PageClosed({ by: "command", reason: "Succeeded" }))
+      assert.strictEqual(page.closeConfirmed, true)
+    }))
+
+  it.effect("refuses runBeforeUnload: true immediately without waiting on closeLock", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const sending = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const { page, state } = yield* makeWebKit((command) => {
+        sent.push(command.method)
+        return Deferred.succeed(sending, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.as({}))
+      })
+      const forced = yield* WebKitAutomation.closePageLaunched(state, page.id, {
+        runBeforeUnload: false,
+        reason: "Forced"
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(sending)
+      const error = yield* WebKitAutomation.closePageLaunched(state, page.id, {
+        runBeforeUnload: true
+      }).pipe(Effect.flip)
+      assert.strictEqual(error.reason._tag, "Unsupported")
+      if (error.reason._tag === "Unsupported") assert.strictEqual(error.reason.capability, "close.runBeforeUnload")
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(forced)
+      assert.deepStrictEqual(sent, ["Automation.closeBrowsingContext"])
+    }))
+})
+
+// ── Chromium (CDP) ────────────────────────────────────────────────────────────────────────────────────────
+
+const makeCdp = Effect.fnUntraced(function*(
+  send: (
+    session: "root" | "page",
+    command: Protocol.Command<string, unknown, unknown>
+  ) => Effect.Effect<unknown, Protocol.ProtocolError>
+) {
+  const facts: Array<Adapter.Fact> = []
+  const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void facts.push(fact)))
+  buffer.connect(control)
+  const root = {
+    key: undefined,
+    send: (command: Protocol.Command<string, unknown, unknown>) => send("root", command),
+    drainObserved: Effect.void
+  } as unknown as ProtocolClient.Session
+  const pageSession = {
+    key: "S1",
+    send: (command: Protocol.Command<string, unknown, unknown>) => send("page", command),
+    ended: Effect.never,
+    drainObserved: Effect.void
+  } as unknown as ProtocolClient.Session
+  const state = CdpState.make({
+    handlers: Kit.handlers<CdpState.Event>(),
+    cleanupScope: yield* Effect.scope,
+    connect: { sink: () => Effect.void, ownership: "launched" },
+    ids: Kit.makeIds(),
+    buffer,
+    control,
+    root: () => root,
+    release: CdpResponses.release
+  })
+  const context = new CdpState.ContextEntry(state.defaultContext, undefined, true)
+  state.contexts.set(context.id, context)
+  const ready = yield* Deferred.make<void, Adapter.AdapterError>()
+  yield* Deferred.succeed(ready, undefined)
+  const treeRead = yield* Deferred.make<void>()
+  yield* Deferred.succeed(treeRead, undefined)
+  const rendererChecked = yield* Deferred.make<void>()
+  yield* Deferred.succeed(rendererChecked, undefined)
+  const target = {
+    kind: "page",
+    targetId: "T1",
+    session: pageSession,
+    page: undefined,
+    frame: undefined,
+    url: "about:blank",
+    realm: undefined,
+    intercepts: "",
+    scripts: new Map(),
+    ended: false
+  } as unknown as CdpState.TargetEntry
+  const page: CdpState.PageEntry = {
+    id: state.ids.navigable(),
+    targetId: "T1",
+    context,
+    target,
+    ready,
+    treeRead,
+    rendererChecked,
+    closing: undefined,
+    closeRequested: undefined,
+    ended: false
+  }
+  Object.assign(target, { page })
+  state.pages.set(page.id, page)
+  state.targets.set(pageSession, target)
+  state.targetsById.set("T1", target)
+  return { state, page }
+})
+
+describe("CDP closePage", () => {
+  it.effect("serializes concurrent forced closes, sends one command pair, and keeps the first reason", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const closing = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const { page, state } = yield* makeCdp((_, command) => {
+        sent.push(command.method)
+        if (command.method === "Target.closeTarget") {
+          return Deferred.succeed(closing, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.as({}))
+        }
+        return Effect.succeed({ currentIndex: 0, entries: [] })
+      })
+      const first = yield* CdpContexts.closePage(state, page.id, {
+        runBeforeUnload: false,
+        reason: "First close"
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(closing)
+      const second = yield* CdpContexts.closePage(state, page.id, {
+        runBeforeUnload: false,
+        reason: "Second close"
+      }).pipe(Effect.forkChild)
+      yield* Effect.yieldNow
+      assert.deepStrictEqual(sent, ["Page.getNavigationHistory", "Target.closeTarget"])
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(first)
+      yield* Fiber.join(second)
+      // Once confirmed, both forced and runBeforeUnload follow-ups return without resending
+      yield* CdpContexts.closePage(state, page.id, { runBeforeUnload: true, reason: "Late prompt" })
+      assert.deepStrictEqual(sent, ["Page.getNavigationHistory", "Target.closeTarget"])
+      assert.deepStrictEqual(page.closing, new Target.PageClosed({ by: "command", reason: "First close" }))
+      assert.strictEqual(page.closeRequested, undefined)
+      assert.strictEqual(page.closeConfirmed, true)
+    }))
+
+  for (
+    const wire of [
+      { name: "NoSuchTarget", make: (method: string) => noSuchTarget(method, "No target with given id found") },
+      { name: "SessionEnded", make: () => sessionEnded() }
+    ] as const
+  ) {
+    it.effect(`maps ${wire.name} on Page.getNavigationHistory to Gone without sending Target.closeTarget`, () =>
+      Effect.gen(function*() {
+        const sent: Array<string> = []
+        const { page, state } = yield* makeCdp((_, command) => {
+          sent.push(command.method)
+          return Effect.fail(wire.make(command.method))
+        })
+        const error = yield* CdpContexts.closePage(state, page.id, {
+          runBeforeUnload: false,
+          reason: "History race"
+        }).pipe(Effect.flip)
+        assert.strictEqual(error.reason._tag, "Gone")
+        assert.deepStrictEqual(sent, ["Page.getNavigationHistory"])
+        assert.strictEqual(page.closing, undefined)
+        assert.strictEqual(page.closeConfirmed, undefined)
+      }))
+
+    it.effect(`maps ${wire.name} on Target.closeTarget to Gone and rolls back closing`, () =>
+      Effect.gen(function*() {
+        const { page, state } = yield* makeCdp((_, command) =>
+          command.method === "Target.closeTarget"
+            ? Effect.fail(wire.make(command.method))
+            : Effect.succeed({ currentIndex: 0, entries: [] })
+        )
+        const error = yield* CdpContexts.closePage(state, page.id, {
+          runBeforeUnload: false,
+          reason: "Target race"
+        }).pipe(Effect.flip)
+        assert.strictEqual(error.reason._tag, "Gone")
+        assert.strictEqual(page.closing, undefined)
+        assert.strictEqual(page.closeConfirmed, undefined)
+      }))
+
+    it.effect(`maps ${wire.name} on runBeforeUnload Page.close to Gone and rolls back closeRequested`, () =>
+      Effect.gen(function*() {
+        const { page, state } = yield* makeCdp((_, command) => Effect.fail(wire.make(command.method)))
+        const error = yield* CdpContexts.closePage(state, page.id, {
+          runBeforeUnload: true,
+          reason: "Prompt race"
+        }).pipe(Effect.flip)
+        assert.strictEqual(error.reason._tag, "Gone")
+        assert.strictEqual(page.closeRequested, undefined)
+      }))
+  }
+
+  it.effect("rolls back closing on non-gone refusal and interruption so a subsequent close succeeds", () =>
+    Effect.gen(function*() {
+      let closes = 0
+      const stuck = yield* Deferred.make<void>()
+      const { page, state } = yield* makeCdp((_, command) => {
+        if (command.method !== "Target.closeTarget") return Effect.succeed({ currentIndex: 0, entries: [] })
+        closes++
+        if (closes === 1) return Effect.fail(refused(command.method))
+        if (closes === 2) return Deferred.succeed(stuck, undefined).pipe(Effect.andThen(Effect.never))
+        return Effect.succeed({})
+      })
+      const first = yield* CdpContexts.closePage(state, page.id, {
+        runBeforeUnload: false,
+        reason: "Refused"
+      }).pipe(Effect.flip)
+      assert.strictEqual(first.reason._tag, "Protocol")
+      assert.strictEqual(page.closing, undefined)
+      assert.strictEqual(page.closeConfirmed, undefined)
+
+      const interrupted = yield* CdpContexts.closePage(state, page.id, {
+        runBeforeUnload: false,
+        reason: "Interrupted"
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(stuck)
+      yield* Fiber.interrupt(interrupted)
+      assert.strictEqual(page.closing, undefined)
+      assert.strictEqual(page.closeConfirmed, undefined)
+
+      yield* CdpContexts.closePage(state, page.id, { runBeforeUnload: false, reason: "Succeeded" })
+      assert.deepStrictEqual(page.closing, new Target.PageClosed({ by: "command", reason: "Succeeded" }))
+      assert.strictEqual(page.closeConfirmed, true)
+    }))
+
+  it.effect("lets a forced close preempt runBeforeUnload: true and preserves the first closeRequested", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const promptStarted = yield* Deferred.make<void>()
+      const promptReply = yield* Deferred.make<void, Protocol.ProtocolError>()
+      let pageCloses = 0
+      const { page, state } = yield* makeCdp((_, command) => {
+        sent.push(command.method)
+        if (command.method === "Page.close") {
+          pageCloses++
+          if (pageCloses === 1) {
+            return Deferred.succeed(promptStarted, undefined).pipe(Effect.andThen(Deferred.await(promptReply)))
+          }
+          return Effect.fail(refused(command.method))
+        }
+        return Effect.succeed({ currentIndex: 0, entries: [] })
+      })
+      const firstPrompt = yield* CdpContexts.closePage(state, page.id, {
+        runBeforeUnload: true,
+        reason: "Prompt close"
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(promptStarted)
+      assert.deepStrictEqual(page.closeRequested, new Target.PageClosed({ by: "command", reason: "Prompt close" }))
+
+      // A second runBeforeUnload close that fails must not clear the first call's closeRequested
+      const secondError = yield* CdpContexts.closePage(state, page.id, {
+        runBeforeUnload: true,
+        reason: "Second prompt"
+      }).pipe(Effect.flip)
+      assert.strictEqual(secondError.reason._tag, "Protocol")
+      assert.deepStrictEqual(page.closeRequested, new Target.PageClosed({ by: "command", reason: "Prompt close" }))
+
+      // A forced close runs immediately without waiting for Page.close
+      yield* CdpContexts.closePage(state, page.id, { runBeforeUnload: false, reason: "Forced" })
+      assert.deepStrictEqual(page.closing, new Target.PageClosed({ by: "command", reason: "Forced" }))
+      assert.strictEqual(page.closeConfirmed, true)
+      assert.deepStrictEqual(sent, [
+        "Page.close",
+        "Page.close",
+        "Page.getNavigationHistory",
+        "Target.closeTarget"
+      ])
+
+      // When the preempted Page.close fails with SessionEnded, it maps to Gone and keeps page.closing intact
+      yield* Deferred.fail(promptReply, sessionEnded())
+      const promptError = yield* Fiber.join(firstPrompt).pipe(Effect.flip)
+      assert.strictEqual(promptError.reason._tag, "Gone")
+      assert.strictEqual(page.closeRequested, undefined)
+      assert.deepStrictEqual(page.closing, new Target.PageClosed({ by: "command", reason: "Forced" }))
+    }))
+})
+
+// ── Firefox (BiDi) ────────────────────────────────────────────────────────────────────────────────────────
+
+interface BidiSent {
+  readonly method: string
+  readonly params: Record<string, unknown>
+}
+
+const makeBidi = Effect.fnUntraced(function*(
+  send: (command: BidiSent) => Effect.Effect<unknown, Protocol.ProtocolError>
+) {
+  const sent: Array<BidiSent> = []
+  const started: Array<Fiber.Fiber<unknown, unknown>> = []
+  yield* Effect.addFinalizer(() => Fiber.interruptAll(started))
+  const root = {
+    key: undefined,
+    send: (command: Protocol.Command<string, unknown, unknown>) =>
+      Effect.suspend(() => {
+        const entry: BidiSent = { method: command.method, params: (command.params ?? {}) as Record<string, unknown> }
+        sent.push(entry)
+        return send(entry)
+      }),
+    drainObserved: Effect.void
+  } as unknown as ProtocolClient.Session
+  const buffer = yield* Kit.makeFactBuffer(() => Effect.void)
+  buffer.connect(control)
+  Object.assign(buffer, {
+    start: (effect: Effect.Effect<unknown, unknown>) => {
+      started.push(Effect.runFork(effect))
+    }
+  })
+  const state = BidiState.make({
+    cleanupScope: yield* Effect.scope,
+    connect: { sink: () => Effect.void, ownership: "launched" },
+    ids: Kit.makeIds(),
+    buffer,
+    control,
+    root: () => root
+  })
+  const page = BidiTree.addNavigable(state, {
+    context: "P1" as BrowsingContext.BrowsingContext,
+    userContext: "default" as BrowserBidi.UserContext,
+    originalOpener: null,
+    url: "about:blank"
+  }, false)!
+  return { state, page, sent, started }
+})
+
+describe("BiDi closePage", () => {
+  it.effect("serializes concurrent forced closes, sends one close, and keeps the first reason", () =>
+    Effect.gen(function*() {
+      const closing = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const { page, sent, state } = yield* makeBidi((command) => {
+        if (command.method === "browsingContext.getTree") {
+          return Effect.succeed({ contexts: [{ context: "P1" }, { context: "T0" }] })
+        }
+        if (command.method === "browsingContext.close") {
+          return Deferred.succeed(closing, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.as({}))
+        }
+        return Effect.succeed({})
+      })
+      const first = yield* BidiContexts.closePage(state, page.id, {
+        runBeforeUnload: false,
+        reason: "First close"
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(closing)
+      const second = yield* BidiContexts.closePage(state, page.id, {
+        runBeforeUnload: false,
+        reason: "Second close"
+      }).pipe(Effect.forkChild)
+      yield* Effect.yieldNow
+      assert.deepStrictEqual(
+        sent.map((entry) => entry.method),
+        ["browsingContext.getTree", "browsingContext.close"]
+      )
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(first)
+      yield* Fiber.join(second)
+      // Once confirmed, a runBeforeUnload follow-up returns early too
+      yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: true, reason: "Late prompt" })
+      assert.deepStrictEqual(
+        sent.map((entry) => entry.method),
+        ["browsingContext.getTree", "browsingContext.close"]
+      )
+      assert.deepStrictEqual(page.closing, new Target.PageClosed({ by: "command", reason: "First close" }))
+      assert.strictEqual(page.closeRequested, undefined)
+      assert.strictEqual(page.closeConfirmed, true)
+    }))
+
+  for (
+    const wire of [
+      { name: "NoSuchFrame", make: (method: string) => noSuchFrame(method) },
+      { name: "SessionEnded", make: () => sessionEnded() }
+    ] as const
+  ) {
+    for (const step of ["browsingContext.getTree", "browsingContext.create", "browsingContext.close"] as const) {
+      it.effect(`maps ${wire.name} on ${step} to Gone without viewport recovery and rolls back closing`, () =>
+        Effect.gen(function*() {
+          const { page, sent, state } = yield* makeBidi((command) => {
+            if (command.method === step) return Effect.fail(wire.make(command.method))
+            if (command.method === "browsingContext.getTree") {
+              // Single tab so browsingContext.create is exercised when step === "browsingContext.create"
+              return Effect.succeed({
+                contexts: step === "browsingContext.create"
+                  ? [{ context: "P1" }]
+                  : [{ context: "P1" }, { context: "T0" }]
+              })
+            }
+            return Effect.succeed({ context: "BLANK" })
+          })
+          const lifetime = yield* Scope.make()
+          yield* BidiDeclare.declare(state, { _tag: "Page", page: page.id }, {
+            _tag: "Override",
+            override: { _tag: "Viewport", width: 640, height: 480, deviceScaleFactor: 1, mobile: false }
+          }).pipe(Effect.provideService(Scope.Scope, lifetime))
+          sent.length = 0
+          const error = yield* BidiContexts.closePage(state, page.id, {
+            runBeforeUnload: false,
+            reason: "Gone race"
+          }).pipe(Effect.flip)
+          assert.strictEqual(error.reason._tag, "Gone")
+          assert.strictEqual(page.closing, undefined)
+          assert.strictEqual(page.closeConfirmed, undefined)
+          assert.deepStrictEqual(sent.filter((entry) => entry.method === "browsingContext.setViewport"), [])
+          yield* Scope.close(lifetime, Exit.void)
+        }))
+    }
+
+    it.effect(`maps ${wire.name} on before during runBeforeUnload: true to Gone without touching closing or viewport`, () =>
+      Effect.gen(function*() {
+        const { page, sent, state } = yield* makeBidi((command) =>
+          command.method === "browsingContext.getTree"
+            ? Effect.fail(wire.make(command.method))
+            : Effect.succeed({})
+        )
+        const error = yield* BidiContexts.closePage(state, page.id, {
+          runBeforeUnload: true,
+          reason: "Prompt before race"
+        }).pipe(Effect.flip)
+        assert.strictEqual(error.reason._tag, "Gone")
+        assert.strictEqual(page.closeRequested, undefined)
+        assert.strictEqual(page.closing, undefined)
+        assert.deepStrictEqual(sent.filter((entry) => entry.method === "browsingContext.setViewport"), [])
+      }))
+  }
+
+  it.effect("rolls back closing on non-gone refusal and interruption so a subsequent close succeeds", () =>
+    Effect.gen(function*() {
+      let closes = 0
+      const stuck = yield* Deferred.make<void>()
+      const { page, state } = yield* makeBidi((command) => {
+        if (command.method === "browsingContext.getTree") {
+          return Effect.succeed({ contexts: [{ context: "P1" }, { context: "T0" }] })
+        }
+        if (command.method === "browsingContext.close") {
+          closes++
+          if (closes === 1) return Effect.fail(refused(command.method))
+          if (closes === 2) return Deferred.succeed(stuck, undefined).pipe(Effect.andThen(Effect.never))
+          return Effect.succeed({})
+        }
+        return Effect.succeed({})
+      })
+      const first = yield* BidiContexts.closePage(state, page.id, {
+        runBeforeUnload: false,
+        reason: "Refused"
+      }).pipe(Effect.flip)
+      assert.strictEqual(first.reason._tag, "Protocol")
+      assert.strictEqual(page.closing, undefined)
+      assert.strictEqual(page.closeConfirmed, undefined)
+
+      const interrupted = yield* BidiContexts.closePage(state, page.id, {
+        runBeforeUnload: false,
+        reason: "Interrupted"
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(stuck)
+      yield* Fiber.interrupt(interrupted)
+      assert.strictEqual(page.closing, undefined)
+      assert.strictEqual(page.closeConfirmed, undefined)
+
+      yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: false, reason: "Succeeded" })
+      assert.deepStrictEqual(page.closing, new Target.PageClosed({ by: "command", reason: "Succeeded" }))
+      assert.strictEqual(page.closeConfirmed, true)
+    }))
+
+  it.effect("lets a forced close preempt runBeforeUnload: true and preserves the first closeRequested", () =>
+    Effect.gen(function*() {
+      const promptStarted = yield* Deferred.make<void>()
+      const promptReply = yield* Deferred.make<void, Protocol.ProtocolError>()
+      let promptCloses = 0
+      const { page, sent, started, state } = yield* makeBidi((command) => {
+        if (command.method === "browsingContext.getTree") {
+          return Effect.succeed({ contexts: [{ context: "P1" }, { context: "T0" }] })
+        }
+        if (command.method === "browsingContext.close" && command.params.promptUnload === true) {
+          promptCloses++
+          if (promptCloses === 1) {
+            return Deferred.succeed(promptStarted, undefined).pipe(Effect.andThen(Deferred.await(promptReply)))
+          }
+          return Effect.fail(refused(command.method))
+        }
+        return Effect.succeed({})
+      })
+      yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: true, reason: "Prompt close" })
+      yield* Deferred.await(promptStarted)
+      assert.deepStrictEqual(page.closeRequested, new Target.PageClosed({ by: "command", reason: "Prompt close" }))
+
+      // A second runBeforeUnload close whose background close fails must not clear the first closeRequested or recover viewport
+      yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: true, reason: "Second prompt" })
+      yield* Fiber.await(started[1]!)
+      assert.deepStrictEqual(page.closeRequested, new Target.PageClosed({ by: "command", reason: "Prompt close" }))
+      assert.strictEqual(page.closing, undefined)
+      assert.deepStrictEqual(sent.filter((entry) => entry.method === "browsingContext.setViewport"), [])
+
+      // A forced close runs immediately without waiting for the promptUnload: true command
+      yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: false, reason: "Forced" })
+      assert.deepStrictEqual(page.closing, new Target.PageClosed({ by: "command", reason: "Forced" }))
+      assert.strictEqual(page.closeConfirmed, true)
+
+      // When the preempted promptUnload: true close fails, it clears closeRequested without touching closing or viewport
+      yield* Deferred.fail(promptReply, noSuchFrame("browsingContext.close"))
+      yield* Fiber.await(started[0]!)
+      assert.strictEqual(page.closeRequested, undefined)
+      assert.deepStrictEqual(page.closing, new Target.PageClosed({ by: "command", reason: "Forced" }))
+      assert.deepStrictEqual(sent.filter((entry) => entry.method === "browsingContext.setViewport"), [])
+    }))
+})
