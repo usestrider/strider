@@ -94,6 +94,8 @@ export interface Runtime {
   readonly path: Option.Option<Path.Path>
   /** Where the engine is installed, per document (`makeEngineRealms`). */
   readonly engineRealms: EngineRealms
+  /** Unique scope prefix for this connection's stray pointer guards, isolating independent connections. */
+  readonly guardScope: string
   /** The page clocks installed, by the page or context that owns each. */
   readonly timelines: Clock.Timelines
   /**
@@ -315,6 +317,7 @@ export const openState = (page: Model.PageEntry, id: Diagnostics.OperationId) =>
   )
 
 const string = (value: string): Adapter.LocalValue => ({ _tag: "Value", value: { type: "string", value } })
+const number = (value: number): Adapter.LocalValue => ({ _tag: "Value", value: { type: "number", value } })
 
 const call = (
   runtime: Runtime,
@@ -1981,6 +1984,208 @@ export const insertText = (
       document = next.value
     }
   })
+
+/**
+ * Lightweight stray-document pointer guard arm script. Runs in the document's utility world (or main world where the
+ * backend makes no worlds) without installing the full query engine. State lives under
+ * `Symbol.for("@usestrider/browser/strayPointerGuard")` as `{ scopes: Map<string, { active, maxDisarmed }> }`,
+ * keyed by per-connection/per-page `scope` with a monotonic sequence watermark `maxDisarmed` (O(1) memory per scope,
+ * zero eviction) so any out-of-order or delayed `arm(scope, seq)` with `seq <= maxDisarmed` is a no-op and never
+ * leaks listeners. Only trusted gesture-start events (`pointerdown`, `mousedown`, `touchstart`) trigger `blocked`,
+ * so a cross-frame `dragTo` drop (`pointerup`/`mouseup` in the destination document) is not blocked; once blocked,
+ * that event and every remaining guarded event are stopped.
+ */
+export const strayPointerGuardArm = `function(scope, seq) {
+  if (typeof scope !== "string" || typeof seq !== "number" || !Number.isFinite(seq)) return;
+  const key = Symbol.for("@usestrider/browser/strayPointerGuard");
+  let root = globalThis[key];
+  if (!root || !(root.scopes instanceof Map)) {
+    root = { scopes: new Map() };
+    globalThis[key] = root;
+  }
+  let state = root.scopes.get(scope);
+  if (!state || !(state.active instanceof Map) || typeof state.maxDisarmed !== "number") {
+    state = { active: new Map(), maxDisarmed: 0 };
+    root.scopes.set(scope, state);
+  }
+  if (seq <= state.maxDisarmed) return;
+  const previous = state.active.get(seq);
+  if (previous) {
+    previous.remove();
+    state.active.delete(seq);
+  }
+  const GUARDED = [
+    "pointerdown",
+    "mousedown",
+    "pointerup",
+    "mouseup",
+    "click",
+    "dblclick",
+    "auxclick",
+    "contextmenu",
+    "touchstart",
+    "touchend"
+  ];
+  const STARTS = new Set(["pointerdown", "mousedown", "touchstart"]);
+  const safe = (text) => String(text).replace(/[\\u0000-\\u001f\\u007f\\s]+/g, "").slice(0, 64);
+  const describe = (target) => {
+    if (!(target instanceof Element)) return "another document";
+    const tag = typeof target.localName === "string" ? safe(target.localName) : "";
+    let out = tag !== "" ? tag : "element";
+    const idAttr = typeof target.getAttribute === "function" ? target.getAttribute("id") : target.id;
+    if (typeof idAttr === "string") {
+      const elId = safe(idAttr);
+      if (elId !== "") out += "#" + elId;
+    }
+    const classes = target.classList;
+    if (classes && typeof classes.length === "number") {
+      const count = Math.min(classes.length, 2);
+      for (let i = 0; i < count; i++) {
+        const raw = typeof classes.item === "function" ? classes.item(i) : classes[i];
+        if (typeof raw === "string") {
+          const name = safe(raw);
+          if (name !== "") out += "." + name;
+        }
+      }
+    }
+    if (out.length > 180) out = out.slice(0, 180);
+    return out + " (in another document)";
+  };
+  const entry = {
+    blocked: null,
+    remove: () => {
+      for (const type of GUARDED) window.removeEventListener(type, handler, true);
+    }
+  };
+  const handler = (event) => {
+    if (!event.isTrusted) return;
+    if (entry.blocked === null) {
+      if (!STARTS.has(event.type)) return;
+      const target = typeof event.composedPath === "function" ? event.composedPath()[0] : event.target;
+      entry.blocked = describe(target);
+    }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  for (const type of GUARDED) window.addEventListener(type, handler, true);
+  state.active.set(seq, entry);
+}`
+
+/**
+ * Lightweight stray-document pointer guard disarm script. Advances `maxDisarmed` for `scope` to at least `seq`,
+ * removes capture listeners for `seq` and any active entry with `activeSeq <= maxDisarmed`, and returns `seq`'s
+ * intercepted element description (or `null`).
+ */
+export const strayPointerGuardDisarm = `function(scope, seq) {
+  if (typeof scope !== "string" || typeof seq !== "number" || !Number.isFinite(seq)) return null;
+  const key = Symbol.for("@usestrider/browser/strayPointerGuard");
+  let root = globalThis[key];
+  if (!root || !(root.scopes instanceof Map)) {
+    root = { scopes: new Map() };
+    globalThis[key] = root;
+  }
+  let state = root.scopes.get(scope);
+  if (!state || !(state.active instanceof Map) || typeof state.maxDisarmed !== "number") {
+    state = { active: new Map(), maxDisarmed: 0 };
+    root.scopes.set(scope, state);
+  }
+  if (seq > state.maxDisarmed) state.maxDisarmed = seq;
+  let blocked = null;
+  for (const [activeSeq, entry] of Array.from(state.active.entries())) {
+    if (activeSeq <= state.maxDisarmed) {
+      state.active.delete(activeSeq);
+      entry.remove();
+      if (activeSeq === seq && typeof entry.blocked === "string") blocked = entry.blocked;
+    }
+  }
+  return blocked;
+}`
+
+const strayBlockedPattern = /^(?:another document|\S{1,200} \(in another document\))$/
+
+const hasControlChar = (value: string): boolean => {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
+const validateStrayBlocked = (raw: string): Option.Option<string> =>
+  !hasControlChar(raw) && strayBlockedPattern.test(raw) ? Option.some(raw) : Option.none()
+
+const isPageWideGone = (error: Adapter.AdapterError | Deadline.Timeout): boolean =>
+  !Deadline.isTimeout(error) && error.reason._tag === "Gone" &&
+  (error.reason.target._tag === "Page" || error.reason.target._tag === "UserContext" ||
+    error.reason.target._tag === "Browser")
+
+const runStrayPointerGuard = (
+  runtime: Runtime,
+  document: Target.DocumentId,
+  functionDeclaration: string,
+  scope: string,
+  seq: number,
+  id: Diagnostics.OperationId
+): Effect.Effect<Option.Option<Adapter.RemoteValue>, SendFailure> =>
+  Effect.suspend(() => {
+    const entry = runtime.model.document(document)
+    if (Option.isNone(entry)) return Effect.succeedNone
+    const run = Effect.gen(function*() {
+      const world = yield* ownWorld(runtime, utilityWorld)
+      const realm = yield* runtime.model.adapter.realm(document, world)
+      return yield* call(runtime, realm, functionDeclaration, [string(scope), number(seq)])
+    })
+    return Effect.raceFirst(
+      Effect.map(run, (result) => ({ _tag: "Result" as const, result })),
+      Effect.as(Deferred.await(entry.value.ended), { _tag: "Ended" as const })
+    ).pipe(
+      Effect.map((outcome): Option.Option<Adapter.RemoteValue> =>
+        outcome._tag === "Result" && outcome.result._tag === "Value"
+          ? Option.some(outcome.result.value)
+          : Option.none()
+      ),
+      // Per-document failures on unrelated frames (gone document/realm/frame, sandboxed without scripts,
+      // crashed OOP iframe, script exception) never fail a healthy frame's click; Deadline and page closure do.
+      Effect.catch((error: Adapter.AdapterError | Deadline.Timeout) => {
+        if (Deadline.isTimeout(error) || isPageWideGone(error)) {
+          return Effect.fail(fromAdapter(error, id, runtime.backend))
+        }
+        return Effect.succeedNone
+      })
+    )
+  })
+
+/**
+ * Arms a lightweight capture-phase pointer guard in an unrelated live document (`document`), running in
+ * `ownWorld(runtime, utilityWorld)` without installing the full query engine.
+ */
+export const armStrayPointerGuard = (
+  runtime: Runtime,
+  document: Target.DocumentId,
+  scope: string,
+  seq: number,
+  id: Diagnostics.OperationId
+): Effect.Effect<void, SendFailure> =>
+  Effect.asVoid(runStrayPointerGuard(runtime, document, strayPointerGuardArm, scope, seq, id))
+
+/**
+ * Removes the lightweight stray-document pointer guard `(scope, seq)` from `document` and returns a validated
+ * description of the intercepted element if it stopped a trusted gesture start, or `None`.
+ */
+export const disarmStrayPointerGuard = (
+  runtime: Runtime,
+  document: Target.DocumentId,
+  scope: string,
+  seq: number,
+  id: Diagnostics.OperationId
+): Effect.Effect<Option.Option<string>, SendFailure> =>
+  Effect.map(
+    runStrayPointerGuard(runtime, document, strayPointerGuardDisarm, scope, seq, id),
+    (value) =>
+      Option.isSome(value) && value.value.type === "string"
+        ? validateStrayBlocked(value.value.value)
+        : Option.none()
+  )
 
 /**
  * Idempotent engine cleanup in its original document, including while a dialog is open. Unlike a read, release
