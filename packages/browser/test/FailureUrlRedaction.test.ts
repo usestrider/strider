@@ -536,6 +536,29 @@ describe("diagnostics for navigation and tag failures", () => {
     expect.soft(Redaction.locatorDescription(description(expression), "local")).toBe(description(expression))
   })
 
+  it("redacts bare query values for URL substring and suffix matchers while preserving paths and labels", () => {
+    for (
+      const [raw, shown] of [
+        [`a[*|href*="token=private&next=another"]`, `a[*|href*="token=REDACTED&next=REDACTED"]`],
+        [`a[|href$="&token=private#fragment"]`, `a[|href$="&token=REDACTED"]`],
+        [`//a[contains(@href, 'token=private')]`, `//a[contains(@href, 'token=REDACTED')]`],
+        [
+          `a[href*="assets/icon=dark.svg"][href$="../reports/name=value"]`,
+          `a[href*="assets/icon=dark.svg"][href$="../reports/name=value"]`
+        ],
+        [`a[href="report=public"][href^="report=public"]`, `a[href="report=public"][href^="report=public"]`],
+        [`//a[starts-with(@href, 'report=public')]`, `//a[starts-with(@href, 'report=public')]`],
+        [
+          `a[title*="token=example"][aria-label$="About: our team"]`,
+          `a[title*="token=example"][aria-label$="About: our team"]`
+        ]
+      ] as const
+    ) {
+      expect.soft(Redaction.locatorText(raw, "strict"), raw).toBe(shown)
+      expect.soft(Redaction.locatorText(raw, "local"), raw).toBe(raw)
+    }
+  })
+
   it.effect("XPath contains redacts a relative URL for a URL-bearing attribute", () => {
     const expression =
       `//a[contains(@href, '/reset?token=private-xpath#private-fragment')][contains(@title, "About: our team")]`
