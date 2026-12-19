@@ -568,7 +568,8 @@ The page also consumes the fetch body on both sides. Initial navigation, byte ve
 are excluded. Strider closes the collection scope before returning. On Chromium, releasing the last collection
 that keeps response bodies sends `Network.configureDurableMessages({})` and waits for the reply inside the
 end-to-end timer. The 4 MiB case stays below Strider's default 10 MiB collection limit. Playwright has no
-equivalent collection-limit contract here. To measure the release separately, see the
+equivalent collection-limit contract here. These are end-to-end collection cases, not isolated decoder
+measurements or streaming/throughput/memory tests. To measure the release separately, see the
 [hosted transfer reset diagnostic](#hosted-transfer-reset-diagnostic).
 
 For separate critical-path diagnostics (never a speed comparison), use the exact-site loader without overlapping
