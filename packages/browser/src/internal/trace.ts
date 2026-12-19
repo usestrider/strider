@@ -145,14 +145,16 @@ const urlScheme = /[a-z][a-z\d+.-]*:/.source
 const authorityUrl = String.raw`${urlScheme}\/\/`
 // A closing quote or bracket can end a scheme token, with sentence punctuation after it.
 const tokenEnd = /(?:["'`”’)\]}>]+[.,:;!?]*)?(?:\s|$)/.source
-// In prose, require a data header before the comma so a standalone policy source cannot consume later prose.
-const compactDataHeader = /[^\s,"'`“”‘’<>()[\]{}]*/.source
+const dataHeaderChar = /[^\s,"'`“”‘’<>()[\]{}]/.source
+// A header attached to the scheme can contain spaces even when it isn't a media type.
+// A semicolon followed by whitespace can end a standalone scheme source in a policy.
+const attachedDataHeader = String.raw`(?!;[ \t])${dataHeaderChar}+(?:[ \t](?:${dataHeaderChar}|[ \t])*)?`
 const mimeToken = /[!#$%&'*+.^_`|~a-z\d-]+/.source
 // The first literal comma starts the data payload even when it occurs inside a MIME parameter's quotes.
 const mimeValue = String.raw`(?:${mimeToken}|"(?:\\[^,\r\n]|[^"\\,\r\n])*(?:"|\\?(?=,)))`
 const mimeParameter = String.raw`;[ \t]*(?:${mimeToken}[ \t]*=[ \t]*${mimeValue}[ \t]*)?`
 const mediaType = String.raw`[ \t]*(?:${mimeToken}\/${mimeToken}[ \t]*)?(?:${mimeParameter})*(?:;[ \t]*base64[ \t]*)?`
-const dataUrl = String.raw`data:(?:${compactDataHeader}|${mediaType}),`
+const dataUrl = String.raw`data:(?:${attachedDataHeader}|${mediaType}),`
 const diagnosticUrl = String
   .raw`(?:${authorityUrl}|about:(?!;?${tokenEnd})|blob:(?=${authorityUrl}|null\/)|view-source:(?=${urlScheme}))`
 const quoteEnd = /(?=\)*(?:$|[\s,.:;!?\]<>]))/.source
