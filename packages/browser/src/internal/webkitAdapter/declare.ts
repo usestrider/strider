@@ -70,6 +70,7 @@ const applyPageOverride = (
         const handle = yield* pageHandleOf(state, page)
         const process = yield* processOfContext(state, page.context)
         yield* resizeWindow(state, page, override)
+        if (page.ended || page.closing !== undefined) return
         if (override?._tag === "Viewport") yield* Viewport.confirm(process, handle, override)
         else {
           // Restoration without an override uses the saved original viewport.

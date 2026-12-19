@@ -336,7 +336,7 @@ export const afterPairing = Effect.fnUntraced(function*(
       })
     )
   )
-  if (page.popup && page.viewportFailure === undefined) {
+  if (page.popup && !page.ended && page.closing === undefined && page.viewportFailure === undefined) {
     yield* Viewport.confirm(process, handle, viewport).pipe(
       Effect.retry({
         times: 1,
@@ -414,6 +414,8 @@ export const watchDialogs = Effect.fnUntraced(function*(
 
 // ── The viewport ──────────────────────────────────────────────────────────────────────────────────────────
 
+const windowRealizationMillis = 5000
+
 /** The viewport, as the window's size less its toolbar's; a page's own window again when it's released. */
 export const resizeWindow = (
   state: State,
@@ -423,17 +425,40 @@ export const resizeWindow = (
   Effect.gen(function*() {
     const handle = state.pageHandles.get(page)
     const process = state.automation?.process(page.context.browserContextId ?? "default")
-    if (handle === undefined || process === undefined) return
+    const closing = () => page.ended || page.closing !== undefined
+    if (handle === undefined || process === undefined || closing()) return
     const on = Protocol.on(process.automation)
     if (override?._tag !== "Viewport") {
       const natural = state.naturalWindows.get(page)
       if (natural === undefined) return
+      yield* Automation.setWindowFrameOfBrowsingContext({ handle, size: natural }).pipe(on)
       state.naturalWindows.delete(page)
-      return yield* Automation.setWindowFrameOfBrowsingContext({ handle, size: natural }).pipe(on)
+      return
     }
     if (!state.naturalWindows.has(page)) {
-      const { context } = yield* Automation.getBrowsingContext({ handle }).pipe(on)
-      const { windowSize } = context
+      // WebKit GTK can report a popup before its window is realized. Resizing it before this read would lose
+      // its original size, so wait for a positive frame before writing anything.
+      const read = Automation.getBrowsingContext({ handle }).pipe(on, Effect.map(({ context }) => context.windowSize))
+      const realized = yield* Effect.suspend(() => closing() ? Effect.undefined : read).pipe(
+        Effect.repeat({
+          schedule: Schedule.spaced("50 millis"),
+          until: (size) => size === undefined || closing() || (size.width > 0 && size.height > 0)
+        }),
+        BrowserClock.onLive,
+        BrowserClock.timeoutOption(windowRealizationMillis)
+      )
+      if (closing()) return
+      const windowSize = Option.getOrUndefined(realized)
+      if (windowSize === undefined) {
+        return yield* Effect.fail(
+          new Protocol.ProtocolError({
+            reason: new Protocol.NoReply({
+              method: "Automation.getBrowsingContext (realized window)",
+              timeout: Duration.millis(windowRealizationMillis)
+            })
+          })
+        )
+      }
       const viewport = yield* Automation.evaluateJavaScriptFunction({
         browsingContextHandle: handle,
         function: "function() { return [innerWidth, innerHeight] }",
@@ -447,9 +472,10 @@ export const resizeWindow = (
             : Effect.fail(error)
         )
       )
-      // A popup's GTK window may still be unrealized, or its WebProcess may be switching documents.
-      state.naturalViewports.delete(page)
-      if (windowSize.width > 0 && windowSize.height > 0) {
+      if (closing()) return
+      if (!state.naturalWindows.has(page)) {
+        // If the WebProcess is switching documents, keep the cached toolbar dimensions.
+        state.naturalViewports.delete(page)
         state.naturalWindows.set(page, windowSize)
         if (Option.isSome(viewport) && Array.isArray(viewport.value)) {
           const [width, height] = viewport.value as ReadonlyArray<unknown>

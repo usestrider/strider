@@ -103,35 +103,66 @@ const processFor = (
 const measure = (size = requested) => Effect.succeed({ result: JSON.stringify(size) })
 
 describe("WebKit popup viewport setup", () => {
-  for (const reading of ["unrealized", "navigating"] as const) {
-    it.effect(`resizes a ${reading} popup using cached window chrome`, () =>
-      Effect.gen(function*() {
-        const windowSize = reading === "unrealized" ? { width: 0, height: 0 } : { width: 1024, height: 768 }
-        const { frames, override, page, process, state } = popupViewport(
-          windowSize,
-          () => reading === "unrealized" ? Effect.succeed({ result: "[0,0]" }) : Effect.fail(navigating)
-        )
-        yield* WebKitAutomation.resizeWindow(state, page, override)
-        assert.deepStrictEqual(state.chrome.get(process.key), { width: 20, height: 80 })
-        assert.isFalse(state.naturalViewports.has(page))
-        assert.deepStrictEqual(state.naturalWindows.get(page), reading === "unrealized" ? undefined : windowSize)
-        assert.deepStrictEqual(frames, [{ handle, size: { width: 660, height: 560 } }])
-      }))
+  it.effect("resizes a navigating popup using cached window chrome", () =>
+    Effect.gen(function*() {
+      const windowSize = { width: 1024, height: 768 }
+      const { frames, override, page, process, state } = popupViewport(windowSize, () => Effect.fail(navigating))
+      yield* WebKitAutomation.resizeWindow(state, page, override)
+      assert.deepStrictEqual(state.chrome.get(process.key), { width: 20, height: 80 })
+      assert.isFalse(state.naturalViewports.has(page))
+      assert.deepStrictEqual(state.naturalWindows.get(page), windowSize)
+      assert.deepStrictEqual(frames, [{ handle, size: { width: 660, height: 560 } }])
+    }))
+
+  for (const change of [false, true]) {
+    it.effect(
+      change
+        ? "restores an initially unrealized popup after its viewport is changed and removed"
+        : "gives a popup paired before its window is realized its own window back when its viewport is removed",
+      () =>
+        Effect.gen(function*() {
+          const natural = { width: 1024, height: 768 }
+          let reads = 0
+          const { frames, override, page, state, steps } = popupViewport(
+            () => reads++ === 0 ? { width: 0, height: 0 } : natural,
+            () => Effect.succeed({ result: "[1004,688]" })
+          )
+          yield* WebKitAutomation.resizeWindow(state, page, override)
+          if (change) yield* WebKitAutomation.resizeWindow(state, page, { ...override, width: 800, height: 600 })
+          yield* WebKitAutomation.resizeWindow(state, page, undefined)
+          assert.strictEqual(reads, 2)
+          assert.deepStrictEqual(steps.slice(0, 3), [
+            "Automation.getBrowsingContext",
+            "Automation.getBrowsingContext",
+            "Automation.evaluateJavaScriptFunction"
+          ])
+          const first = { handle, size: { width: 660, height: 560 } }
+          const restored = { handle, size: natural }
+          assert.deepStrictEqual(
+            frames,
+            change ? [first, { handle, size: { width: 820, height: 680 } }, restored] : [
+              first,
+              restored
+            ]
+          )
+        })
+    )
   }
 
-  it.effect("gives a popup paired before its window is realized its own window back when its viewport is removed", () =>
+  it.effect("stops viewport setup if a popup closes while its window is unrealized", () =>
     Effect.gen(function*() {
-      // WebKitGTK maps a popup's window after the page exists: the first read finds it unrealized, later reads find
-      // the window it opened at
-      const natural = { width: 1024, height: 768 }
       let reads = 0
-      const { frames, override, page, state } = popupViewport(
-        () => reads++ === 0 ? { width: 0, height: 0 } : natural,
-        () => Effect.succeed({ result: reads <= 1 ? "[0,0]" : "[1004,688]" })
+      const { frames, page, process, state, steps } = popupViewport(
+        () => {
+          if (++reads === 2) page.ended = true
+          return { width: 0, height: 0 }
+        },
+        () => Effect.die(new Error("The closed popup's viewport should not be read"))
       )
-      yield* WebKitAutomation.resizeWindow(state, page, override)
-      yield* WebKitAutomation.resizeWindow(state, page, undefined)
-      assert.deepStrictEqual(frames.at(-1), { handle, size: natural })
+      yield* WebKitAutomation.afterPairing(state, page, handle, process)
+      assert.deepStrictEqual(steps, ["watchDialogs", "Automation.getBrowsingContext", "Automation.getBrowsingContext"])
+      assert.isEmpty(frames)
+      assert.isFalse(state.naturalWindows.has(page))
     }))
 
   for (const outcome of ["navigation", "mismatch"] as const) {
