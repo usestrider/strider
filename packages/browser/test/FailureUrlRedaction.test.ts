@@ -559,6 +559,23 @@ describe("diagnostics for navigation and tag failures", () => {
     }
   })
 
+  it("redacts bare query fragments that start at a value or inside one", () => {
+    for (
+      const [raw, shown] of [
+        [`a[href$="=private"]`, `a[href$="=REDACTED"]`],
+        [`a[href*="=private&next=another"]`, `a[href*="=REDACTED&next=REDACTED"]`],
+        [`//a[contains(@href, '=private')]`, `//a[contains(@href, '=REDACTED')]`]
+      ] as const
+    ) {
+      expect.soft(Redaction.locatorText(raw, "strict"), raw).toBe(shown)
+      expect.soft(Redaction.locatorText(raw, "local"), raw).toBe(raw)
+    }
+    // The text before the first "&" is the end of an earlier value.
+    const midValue = `a[href*="private&next=another"]`
+    expect.soft(Redaction.locatorText(midValue, "strict")).not.toMatch(/private|another/)
+    expect.soft(Redaction.locatorText(midValue, "local")).toBe(midValue)
+  })
+
   it.effect("XPath contains redacts a relative URL for a URL-bearing attribute", () => {
     const expression =
       `//a[contains(@href, '/reset?token=private-xpath#private-fragment')][contains(@title, "About: our team")]`
