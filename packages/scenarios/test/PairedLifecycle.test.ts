@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events"
 import { afterEach, expect, it, vi } from "vitest"
-import { comparisonDeadline, workerMessages } from "../src/benchmarks/lifecycle.ts"
+import { comparisonDeadline, lifecycleRunners, workerMessages } from "../src/benchmarks/lifecycle.ts"
 
 afterEach(() => vi.useRealTimers())
 
@@ -41,4 +41,122 @@ it("clears a completed deadline and retains the first non-timeout failure", () =
   vi.advanceTimersByTime(90 * 60 * 1000)
   expect(abort).not.toHaveBeenCalled()
   expect(deadline.failure(new Error("later"))).toBe(error)
+})
+
+it("records launch arguments outside timed regions for first-page and shutdown", async () => {
+  for (const name of ["first-page", "shutdown"] as const) {
+    const events: Array<string> = []
+    const captured: Array<string> = []
+    let timedActive = false
+    const makeSession = (library: string) => () => ({
+      acquire: async () => {
+        expect(timedActive).toBe(false)
+        events.push(`${library}:acquire`)
+      },
+      firstPage: async () => {
+        expect(timedActive).toBe(true)
+        events.push(`${library}:firstPage`)
+        return `${library}-page`
+      },
+      readUrl: async (page: string) => {
+        expect(timedActive).toBe(false)
+        expect(page).toBe(`${library}-page`)
+        events.push(`${library}:readUrl`)
+        return "about:blank"
+      },
+      ...(library === "strider"
+        ? {
+          closePage: async () => {
+            expect(timedActive).toBe(false)
+            events.push(`${library}:closePage`)
+          }
+        }
+        : {}),
+      shutdown: async () => {
+        events.push(`${library}:shutdown:${timedActive ? "timed" : "cleanup"}`)
+      }
+    })
+    const runners = lifecycleRunners(name, {
+      strider: makeSession("strider"),
+      playwright: makeSession("playwright"),
+      captureArguments: (library) => {
+        expect(timedActive).toBe(false)
+        captured.push(library)
+        events.push(`${library}:captureArguments`)
+      },
+      time: async (run) => {
+        timedActive = true
+        try {
+          return { ms: 12.5, value: await run() }
+        } finally {
+          timedActive = false
+        }
+      }
+    })
+
+    expect(await runners.strider()).toBe(12.5)
+    expect(await runners.playwright()).toBe(12.5)
+    expect(captured).toEqual(["strider", "playwright"])
+    if (name === "first-page") {
+      expect(events).toEqual([
+        "strider:acquire",
+        "strider:firstPage",
+        "strider:readUrl",
+        "strider:captureArguments",
+        "strider:closePage",
+        "strider:shutdown:cleanup",
+        "playwright:acquire",
+        "playwright:firstPage",
+        "playwright:readUrl",
+        "playwright:captureArguments",
+        "playwright:shutdown:cleanup"
+      ])
+    } else {
+      expect(events).toEqual([
+        "strider:acquire",
+        "strider:captureArguments",
+        "strider:shutdown:timed",
+        "strider:shutdown:cleanup",
+        "playwright:acquire",
+        "playwright:captureArguments",
+        "playwright:shutdown:timed",
+        "playwright:shutdown:cleanup"
+      ])
+    }
+  }
+})
+
+it("still cleans up resources if captureArguments throws on first-page or shutdown", async () => {
+  for (const name of ["first-page", "shutdown"] as const) {
+    const cleaned: Array<string> = []
+    const runners = lifecycleRunners(name, {
+      strider: () => ({
+        acquire: async () => {},
+        firstPage: async () => "p",
+        readUrl: async () => "about:blank",
+        closePage: async () => {
+          cleaned.push("closePage")
+        },
+        shutdown: async () => {
+          cleaned.push("shutdown")
+        }
+      }),
+      playwright: () => ({
+        acquire: async () => {},
+        firstPage: async () => "p",
+        readUrl: async () => "about:blank",
+        shutdown: async () => {
+          cleaned.push("pw-shutdown")
+        }
+      }),
+      captureArguments: () => {
+        throw new Error("proc unavailable")
+      }
+    })
+    await expect(runners.strider()).rejects.toThrow("proc unavailable")
+    await expect(runners.playwright()).rejects.toThrow("proc unavailable")
+    expect(cleaned).toEqual(
+      name === "first-page" ? ["closePage", "shutdown", "pw-shutdown"] : ["shutdown", "pw-shutdown"]
+    )
+  }
 })

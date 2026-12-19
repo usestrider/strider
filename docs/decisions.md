@@ -3008,3 +3008,16 @@ Chromium's resolved `GuardDecided` verdict, which could replay an already-accept
 fixed-size eviction set for out-of-order disarms, which could let a delayed arm leak listeners after eviction;
 releasing `page.input` while live stray removals are still in flight after interruption, which could suppress a
 subsequent mouse click; and letting a broken or navigating sibling frame fail a healthy frame's click.
+
+## Screenshot dimension limits stay with the browser
+
+`Page.screenshot` enforces no client-side width or height cap and leaves dimension limits to each browser. Chromium
+(`Page.captureScreenshot`) and stock WebKitGTK (`Page.snapshotRect`) capture PNG images well past 32,767 and 65,535
+pixels cleanly — modern WebKitGTK renders with Skia rather than Cairo, so Cairo's 32,767-pixel surface ceiling does not
+apply, and Chromium has no 32,767-pixel cap either — matching `API.md` and the 70,000-row PNG capture test in
+`packages/browser/test/integration/slice/contents.ts`. (On stock WebKit, JPEG and WebP are re-encoded in-page from that
+PNG via `OffscreenCanvas`, whose encoder limits are separate from `Page.snapshotRect`'s own PNG capture.) Firefox
+refuses images wider or taller than 65,535 pixels on `browsingContext.captureScreenshot`. Strider reports that refusal as
+`InvalidInput` naming `area` and includes Firefox's message. Rejected: adding Playwright's 32,767-pixel client-side
+guard for non-macOS WebKit (a carryover from Cairo-based builds that Playwright skips on macOS), which would reject
+captures stock WebKitGTK renders cleanly and split WebKit from Chromium without cause.

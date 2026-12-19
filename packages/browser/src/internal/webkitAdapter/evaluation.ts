@@ -98,13 +98,15 @@ const primitive = (object: Runtime.RemoteObject): Adapter.RemoteValue => {
     case "boolean":
       return { type: "boolean", value: Boolean(object.value) }
     case "number": {
-      const description = object.description ?? String(object.value)
+      // WebKit reports negative zero as value: 0 with description: "-0", so check the description first.
+      const description = object.description ?? (Object.is(object.value, -0) ? "-0" : String(object.value))
       return {
         type: "number",
-        value: typeof object.value === "number" && !Object.is(object.value, -0)
-          ? object.value
-          : description === "-0" || description === "NaN" || description === "Infinity" || description === "-Infinity"
+        value: description === "-0" || description === "NaN" || description === "Infinity" ||
+            description === "-Infinity"
           ? description
+          : typeof object.value === "number"
+          ? object.value
           : Number(description)
       }
     }
@@ -158,7 +160,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Runtime.executionContextCreated, (params, { state, target }) => {
       // A provisional target's contexts are its empty first document's, which never commits in the page
-      if (target === undefined || target.page.provisional === target) return
+      if (target === undefined || target.provisional || target.page.provisional === target) return
       const context = params.context
       if (context.type === "internal") return
       const frame = state.frames.get(frameKey(target, context.frameId))

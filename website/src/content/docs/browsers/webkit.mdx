@@ -243,6 +243,12 @@ be emulated.
 **Cookies.** [`context.cookies`](/docs/pages/contexts#cookies-and-storage) lists only the cookies its open pages are
 sent, and a host's cookie is set as its domain's.
 
+**Cookies in fulfilled responses.** Launched and attached stock WebKit expose `Set-Cookie` headers in response
+events and skip the cookie store (`interception.fulfillSetCookie`). Call
+[`page.context.cookies.set`](/docs/pages/contexts#cookies-and-storage) in the route handler before returning
+`Route.fulfill` to set a cookie explicitly. For [HAR replay](/docs/events/routes#replaying-a-recording),
+use the same call to seed cookies before requests that depend on them.
+
 **Requests.** No `Cookie` header in request events, nor in
 [`headersSent`](/docs/events/network#sent-headers) except for a request a route continued that finishes; a routed
 request that redirects or fails leaves it out too. Request bodies come as text. A request's
@@ -284,6 +290,11 @@ origin-private file system (`storageState.opfs`) is unavailable both because Web
 
 For WebM files, [enable PNG-polled video explicitly](/docs/browsers/webkit-video). It uses a supplied writer and
 a caller-owned directory, independently of downloads.
+
+**A popup that closes immediately can lose its console messages.** WebKit discovers popups while they are
+already running and can discard buffered messages when one closes before the inspector enables console reporting.
+A message that WebKit does send can still reach the context after the popup closes. If the inspector never
+reported a realm for it, the message has text and a page ID, and its console call has no argument handles.
 
 **One CORS message is an uncaught exception.** WebKit sends "Fetch API cannot load … due to access control
 checks" as a script error, so it arrives as an [`UncaughtException`](/docs/events/events#history), with no

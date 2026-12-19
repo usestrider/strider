@@ -458,6 +458,10 @@ export const continueWith: {
  * `Location` target. A document navigation can fail with `Frame load interrupted`, and a redirected script's
  * target doesn't load.
  *
+ * Stock WebKit exposes the fulfilled response's `Set-Cookie` headers in response events and skips the cookie
+ * store (`interception.fulfillSetCookie`). To set a cookie explicitly, call `page.context.cookies.set` in
+ * the route handler before returning `Route.fulfill`.
+ *
  * **Example** (Stubbing an API response)
  *
  * ```ts import.meta.vitest
@@ -668,6 +672,9 @@ export interface FromHarOptions {
  * Replay fulfills redirects as recorded. Stock WebKit doesn't follow those redirects (`interception.redirects`),
  * so it never requests the `Location` target. A document navigation can fail with `Frame load interrupted`, and a
  * redirected script's target doesn't load from the HAR.
+ *
+ * Stock WebKit skips the cookie store for replayed `Set-Cookie` headers (`interception.fulfillSetCookie`).
+ * Use `page.context.cookies.set` to seed any cookies the replay needs before starting requests that depend on them.
  *
  * **Example** (Answering a page's API calls from a recording)
  *
