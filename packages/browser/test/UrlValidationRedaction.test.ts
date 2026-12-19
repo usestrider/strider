@@ -1478,6 +1478,24 @@ describe("Additional wired APIs, traces, and edge cases", () => {
       }
     })).pipe(Effect.provide(Browser.layerTest(""))))
 
+  it.effect("Page.route reads the tag once when an object borrows another realm's Object.prototype.toString", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      let reads = 0
+      const filter = {
+        toString: vm.runInNewContext("Object.prototype.toString") as () => string,
+        get [Symbol.toStringTag]() {
+          return ++reads === 1 ? "First" : "Second"
+        }
+      }
+      const error = yield* page.route(filter as unknown as RegExp, () => Route.fallthrough).pipe(
+        Diagnostics.withPreset("local"),
+        Effect.flip
+      )
+      assert.strictEqual(reads, 1)
+      assert.include(error.message, "[object First]")
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
   it.effect("forged tagged URLPattern without callable .test fails cleanly as InvalidInput", () =>
     Effect.scoped(Effect.gen(function*() {
       const page = yield* Browser.newPage()
