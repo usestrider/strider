@@ -135,8 +135,9 @@ export const requestTiming = (name: string, backend: Layer.Layer<Browser.Browser
               assert.isTrue(Option.isSome(earlier.responseEnd))
               assert.isAtMost(Option.getOrThrow(earlier.startTime), Option.getOrThrow(after.startTime))
             } else {
-              assert.deepStrictEqual(earlier.startTime, Option.none())
-              assert.deepStrictEqual(earlier.responseEnd, Option.none())
+              for (const field of timingFields) {
+                assert.deepStrictEqual(earlier[field], Option.none(), field)
+              }
             }
             assert.notStrictEqual(first.hop, last.hop)
             assert.deepStrictEqual(before.responseEnd, Option.none())
