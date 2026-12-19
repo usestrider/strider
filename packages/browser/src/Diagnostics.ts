@@ -5,8 +5,9 @@
  * sent. `CurrentPreset` decides how much of a URL or URL pattern is shown: in an operation's span attributes, wherever
  * Effect's logger, formatter, or inspection shows a `NetworkRequest` or `NetworkResponse`, in the errors of connecting
  * to a browser's endpoint, in URL and URL-pattern `InvalidInput` errors, in `RouteError.pattern`, and in exported
- * traces. Under `"strict"`, the default, a URL keeps its origin and path with each query value redacted and unparseable
- * or unsafe inputs withheld; under `"local"` it's shown whole.
+ * traces. Under `"strict"`, the default, `url.full` keeps a URL's origin and path with each query value redacted, and
+ * validation errors, `RouteError.pattern`, and `browser.route.pattern` also withhold unparseable or unsafe inputs;
+ * under `"local"` they're shown whole.
  *
  * @stability unstable
  * @since 0.1.0
@@ -181,10 +182,12 @@ export class Diagnostics extends Schema.Class<Diagnostics>("@usestrider/browser/
  *
  * **Details**
  *
- * - `"strict"`: a URL keeps its origin and path, with each query value `REDACTED` and no credentials or
- *   fragment; unparseable, `javascript:`, unsafe `about:`, and non-authority URLs (as well as `data:` payloads and
- *   opaque route patterns) are redacted or withheld. For production, exported traces, and agents.
- * - `"local"`: a URL or pattern is shown whole. For a developer's own machine.
+ * - `"strict"`: ordinary URLs (`url.full`, logs, inspection) keep their origin and path, with each query value
+ *   `REDACTED` and no credentials or fragment. URL and URL-pattern `InvalidInput` errors, `RouteError.pattern`, and
+ *   `browser.route.pattern` also redact or withhold unparseable, `javascript:`, unsafe `about:`, and non-authority
+ *   URLs, `data:` payloads, opaque route patterns, and raw runtime `URLPattern` error text. For production, exported
+ *   traces, and agents.
+ * - `"local"`: URLs and patterns are shown whole. For a developer's own machine.
  *
  * Text passed as `Redacted` stays redacted under both, except in an exported trace's DOM snapshots: there,
  * `"local"` shows the values of password inputs and of fields filled with `Redacted` text.
@@ -214,9 +217,12 @@ export type Preset = typeof Preset.Type
  * opens, for its `url.full`, a connection's `browser.endpoint`, and a route's `browser.route.pattern`, and so does the
  * operation's `Deadline.Timeout`, for the URL it names in its `url` field and its message. Connecting to a browser
  * reads it for the endpoint its errors name, and for the spans of the HTTP requests that look the browser up. URL and
- * URL-pattern validation (`InvalidInput` hints/expected text) and `RouteError.pattern` read it too: under `"strict"`,
+ * URL-pattern validation (`InvalidInput` hints/expected text) reads it when validation fails, and `RouteError.pattern`
+ * reads it at route registration or when a handler's `requestBody`/`responseBody` read fails: under `"strict"`,
  * credentials, query values, fragments, `data:` payloads, unparseable inputs, `javascript:`, unsafe `about:`,
- * non-authority URLs, `RegExp` route patterns, and raw runtime `URLPattern` error text are redacted or withheld.
+ * non-authority URLs, non-hierarchical `URLPattern` objects, `RegExp` route patterns, and raw runtime `URLPattern`
+ * error text are redacted or withheld. Exported traces read it at `exportTrace` time for step params (including
+ * `browser.route.pattern`) and recorded step error messages.
  *
  * @stability unstable
  * @category references

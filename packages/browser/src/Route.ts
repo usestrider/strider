@@ -820,8 +820,10 @@ const RouteErrorTypeId = "~@usestrider/browser/Route/RouteError"
  * **Details**
  *
  * `pattern`, pattern-validation `InvalidInput` hints, and the `browser.route.pattern` span and trace attribute follow
- * `Diagnostics.CurrentPreset`: under `"strict"`, credentials, query values, fragments, `data:` payloads, unparseable
- * strings, and `RegExp` patterns are redacted or withheld.
+ * `Diagnostics.CurrentPreset`—read at registration time for registration failures and spans, at body-read time when
+ * `requestBody` or `responseBody` fails, and at `exportTrace` time for exported traces. Under `"strict"`, credentials,
+ * query values, fragments, `data:` payloads, unparseable strings, non-hierarchical `URLPattern` objects, and `RegExp`
+ * patterns are redacted or withheld.
  *
  * @stability unstable
  * @category errors
