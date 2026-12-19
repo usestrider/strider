@@ -46,6 +46,7 @@ import * as WebAuthn from "./cdpAdapter/webauthn.ts"
 import * as CdpWire from "./cdpWire.ts"
 import * as Declarations from "./declarations.ts"
 import * as Launch from "./launch.ts"
+import { mediaCapabilities } from "./mediaEmulation.ts"
 import * as ProtocolClient from "./protocolClient.ts"
 
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
@@ -259,6 +260,7 @@ export const capabilities = (
       entry("emulation.geolocation", "supported"),
       entry("emulation.geolocation.unavailable", "supported"),
       entry("emulation.media", "supported"),
+      ...mediaCapabilities.map((name) => entry(name, "supported")),
       entry("emulation.network.offline", "supported"),
       entry("emulation.network.throttling", "supported"),
       entry("emulation.cpuSlowdown", "supported"),

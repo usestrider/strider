@@ -3331,7 +3331,7 @@ export const declarations = (
             ...((yield* supports("emulation.userAgent")) ? { userAgent: "strider-oopif/1" } : {}),
             ...((yield* supports("emulation.locale")) ? { locale: "de-DE" } : {}),
             ...((yield* supports("emulation.timezone")) ? { timezone: "Europe/Berlin" } : {}),
-            ...((yield* supports("emulation.media")) ? { media: { colorScheme: "dark" as const } } : {}),
+            ...((yield* supports("emulation.media.colorScheme")) ? { media: { colorScheme: "dark" as const } } : {}),
             ...((yield* supports("emulation.geolocation")) ? { geolocation: { latitude: 52, longitude: 13 } } : {}),
             ...((yield* supports("emulation.cpuSlowdown")) ? { cpuSlowdown: 2 } : {}),
             ...((yield* supports("emulation.network.throttling"))
@@ -3886,7 +3886,9 @@ export const declarations = (
               viewport: yield* or("emulation.viewport", 640),
               userAgent: yield* or("emulation.userAgent", "Strider/1.0"),
               timezone: yield* or("emulation.timezone", "Asia/Tokyo"),
-              media: yield* or("emulation.media", true),
+              media: (yield* status("emulation.media")) === "unsupported"
+                ? "unsupported emulation.media"
+                : yield* or("emulation.media.colorScheme", true),
               throttling: yield* or("emulation.network.throttling", "applied"),
               cpu: yield* or("emulation.cpuSlowdown", "applied"),
               touch: yield* or("emulation.touch", 5),

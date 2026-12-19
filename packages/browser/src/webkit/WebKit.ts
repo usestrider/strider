@@ -140,6 +140,9 @@ export interface ConnectOptions extends Browser.ConnectOptions {
  * - History traversal, the locale, the time zone, the user agent, a mobile viewport, touch, keyboard layouts,
  *   permissions, downloads, screencasts, PDFs, and JPEG screenshots fail with `Unsupported`.
  *   `Browser.capabilities` lists what it offers.
+ * - Media emulation supports type, color scheme, reduced motion, and contrast values `"more"` and
+ *   `"noPreference"`. Forced colors and other contrast values fail with `Unsupported`. In `defaultContext`,
+ *   the layer refuses them before starting the browser.
  * - File choosers are reported, but the browser cancels each as it opens, so the input gets a `cancel` event
  *   before any decision; the files a handler chooses arrive after it. A chooser opened by an input inside a closed
  *   shadow root, other than by a script's `click` or `showPicker`, is reported without its input, and files for it

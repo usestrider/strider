@@ -949,6 +949,17 @@ describe("Stock WebKit, launched in automation mode", () => {
       timeout
     )
 
+    it.effect("emulates more contrast and no preference on stock WebKit", () =>
+      launched(Effect.gen(function*() {
+        const context = yield* Browser.newContext({ emulation: { media: { contrast: "more" } } })
+        const page = yield* context.newPage
+        assert.isTrue(yield* page.evaluateInMainWorld(() => matchMedia("(prefers-contrast: more)").matches))
+        const registration = yield* page.emulate({ media: { contrast: "noPreference" } })
+        assert.isTrue(yield* page.evaluateInMainWorld(() => matchMedia("(prefers-contrast: no-preference)").matches))
+        yield* registration.remove
+        assert.isTrue(yield* page.evaluateInMainWorld(() => matchMedia("(prefers-contrast: more)").matches))
+      })), timeout)
+
     it.effect("refuses what stock WebKit can't do, saying so", () =>
       launched(Effect.gen(function*() {
         const { origin } = yield* site
