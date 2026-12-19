@@ -91,6 +91,18 @@ export interface PageEntry {
   ended: boolean
 }
 
+/**
+ * A main-frame document load WebKit cancelled in the committed target to transfer across a response-time
+ * process swap (as for a `Cross-Origin-Opener-Policy` change), parked on the provisional target until its
+ * replayed `Network.requestWillBeSent` adopts it or the provisional target ends.
+ */
+export interface TransferredLoad {
+  readonly request: RequestEntry
+  readonly navigation: NavigationEntry
+  readonly errorText: string
+  readonly canceled: boolean
+}
+
 export interface HeldFrameEvent {
   readonly method: string
   readonly params: unknown
@@ -108,6 +120,10 @@ export interface TargetEntry {
   readonly targetId: string
   readonly session: ProtocolClient.Session
   readonly page: PageEntry
+  /** Whether this target is still a provisional swap target that has not committed. */
+  provisional: boolean
+  /** A cancelled main-frame document load parked here across a response-time process swap. */
+  transferred?: TransferredLoad | undefined
   /** The main frame's key in this target's process (`frameKey`). */
   mainFrameId: string | undefined
   /** The intercepts last applied, so that a change is applied once. */
@@ -181,8 +197,8 @@ export const closeLock = (page: PageEntry) => page.closeLock ??= Semaphore.makeU
 
 export interface NavigationEntry extends Kit.NavigationNode {
   readonly frame: FrameEntry
-  /** Its loader's key (`loaderKey`). */
-  readonly loaderId: string
+  /** Its loader's key (`loaderKey`), rebound if the load transfers to a provisional target. */
+  loaderId: string
   readonly url: string
   readonly sameDocument: boolean
   documentHop: NetworkRequest.HopId | undefined
@@ -193,11 +209,11 @@ export interface NavigationEntry extends Kit.NavigationNode {
 
 export interface RequestEntry {
   readonly id: NetworkRequest.Id
-  readonly session: ProtocolClient.Session
-  /** WebKit's id, its target's own. */
-  readonly requestId: string
-  /** The request event’s loader key, when reported. */
-  readonly loaderId: string | undefined
+  session: ProtocolClient.Session
+  /** WebKit's id, its target's own; rebound if the load transfers to a provisional target. */
+  requestId: string
+  /** The request event’s loader key, when reported; rebound if the load transfers to a provisional target. */
+  loaderId: string | undefined
   redirects: number
   /**
    * Whether the current hop's response came over the network as itself, not from a cache, a service worker or a
@@ -491,6 +507,9 @@ export const eventOf = (state: State, session: ProtocolClient.Session): Event =>
 export const contextKey = (target: TargetEntry, contextId: number) => `${target.session.key ?? ""}|${contextId}`
 
 export const requestKey = (session: ProtocolClient.Session, requestId: string) => `${session.key ?? ""}|${requestId}`
+
+/** A unique retirement key for a transferred request that was never adopted, so `state.hops` stays bounded. */
+export const retiredTransferKey = (request: RequestEntry) => `transferred:${request.id}`
 
 /** A frame's key: its id, which its target's process numbered. */
 export const frameKey = (target: TargetEntry, frameId: string) => `${target.session.key ?? ""}|${frameId}`
