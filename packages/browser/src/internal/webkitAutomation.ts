@@ -64,17 +64,25 @@ import * as WebKitWire from "./webkitWire.ts"
 export const automationArguments = (executablePath: string): Option.Option<ReadonlyArray<string>> =>
   executablePath.split(/[\\/]/).at(-1) === "MiniBrowser" ? Option.some(["--automation"]) : Option.none()
 
+const profileMigrationHint =
+  "Clicking and typing require a launched MiniBrowser. Use StorageState to reuse cookies and storage between launches, or strider -s <session> state save <file> and strider start --name <name> --webkit <MiniBrowser> --state <file> in the CLI. To inspect or navigate a persistent profile, start MiniBrowser outside Strider with --profile-dir and attach to its inspector HTTP endpoint with WebKit.layerAttach or strider start --name <name> --attach <endpoint>."
+
 /**
  * MiniBrowser's command line, which GLib parses. A `--` doesn't always end its switches: an option that needs a value
  * takes a `--` after it as that value, as in `--user-agent --`, so arguments after one are checked too. A launch
- * manages the profile directory, through the process's XDG directories. WebKitGTK's and WPE's MiniBrowser read
- * `--profile-dir` only outside automation mode, which a launch always uses, so they would ignore the caller's.
+ * manages each process's temporary XDG directories. WebKitGTK's and WPE's MiniBrowser read `--profile-dir` only
+ * outside automation mode, which a launch always uses, so they would ignore the caller's.
  */
 export const commandLine: Launch.CommandLine = {
   ignoreCase: false,
   trims: false,
   terminator: false,
-  owned: [{ switches: ["--profile-dir"], sets: "the profile directory", option: "userDataDir" }]
+  owned: [{
+    switches: ["--profile-dir"],
+    sets: "the profile directory",
+    instead:
+      `launched stock WebKit is always ephemeral and ignores --profile-dir in automation mode. ${profileMigrationHint}`
+  }]
 }
 
 /** A proxy stock WebKit's process can't take, as a context created with it can't have it either. */
@@ -360,7 +368,6 @@ class Startup {
  */
 const spawnProcess = Effect.fnUntraced(function*(
   settings: Settings,
-  index: number,
   options: ProcessOptions,
   deadline: MonotonicInstant.MonotonicInstant,
   startup: Startup
@@ -382,7 +389,7 @@ const spawnProcess = Effect.fnUntraced(function*(
     }, "check the executable")
   }
   const directory = yield* Launch.profileDirectory(
-    { userDataDir: index === 0 ? settings.userDataDir : undefined, temporaryDirectory: settings.temporaryDirectory },
+    { temporaryDirectory: settings.temporaryDirectory },
     "strider-webkit-"
   )
   const args = [
@@ -563,7 +570,7 @@ const startProcess = Effect.fnUntraced(function*(
   // One deadline for the process to start, the operation's that starts it (the launch's, or `newContext`'s), on the
   // live clock: a starved machine's browser is slow at each step
   const deadline = yield* Launch.deadlineOf(settings.timeout)
-  const { connection, launched } = yield* spawnProcess(settings, index, options, deadline, startup)
+  const { connection, launched } = yield* spawnProcess(settings, options, deadline, startup)
   const socket = yield* InspectorSocket.connect(connection)
   startup.mark("inspector")
   const started = yield* Deferred.make<{ readonly browserName: string; readonly browserVersion: string }>()
@@ -779,6 +786,16 @@ export const start: (
       expected: "false: WebKitGTK has no headless mode",
       hint: "Its window opens where DISPLAY or WAYLAND_DISPLAY says; give it one, such as Xvfb's"
     }, "check the options")
+  }
+  if (settings.userDataDir !== undefined) {
+    return yield* Launch.fail(
+      new Reason.Unsupported({
+        capability: "userDataDir",
+        backend: "WebKit",
+        hint: `Launched stock WebKit's MiniBrowser automation session is always ephemeral. ${profileMigrationHint}`
+      }),
+      "check the options"
+    )
   }
   yield* Launch.checkArgs([{ input: "args", args: settings.args }], commandLine)
   const scope = yield* Effect.scope

@@ -1824,7 +1824,8 @@ const webkitVideoInterval = "100 millis"
 
 const layerOf = (
   browser: ExportTest.Browser,
-  userDataDir: string,
+  explicitUserDataDir: string | undefined,
+  profileDirectory: string,
   connectionEndpoint: string | undefined,
   ffmpeg: string | undefined,
   artifacts: string
@@ -1847,9 +1848,8 @@ const layerOf = (
       ? written(WebKit.layerAttach(browser.endpoint, polled))
       : Bidi.layerConnect(browser.endpoint)
   }
-  const options = {
+  const common = {
     executablePath: browser.executablePath,
-    userDataDir,
     ...(browser.args === undefined ? {} : { args: browser.args }),
     ...(browser.headless === undefined ? {} : { headless: browser.headless })
   }
@@ -1857,12 +1857,24 @@ const layerOf = (
     case "chromium":
       // The session keeps Chromium's first tab, which `tabs` lists, unless its arguments remove the window
       return written(
-        Chromium.layer({ ...options, startupWindow: !ChromiumLauncher.removesStartupWindow(browser.args) })
+        Chromium.layer({
+          ...common,
+          userDataDir: explicitUserDataDir ?? profileDirectory,
+          startupWindow: !ChromiumLauncher.removesStartupWindow(browser.args)
+        })
       )
     case "firefox":
-      return Firefox.layer(options)
+      return Firefox.layer({ ...common, userDataDir: explicitUserDataDir ?? profileDirectory })
     case "webkit":
-      return written(WebKit.layer({ ...options, ...polled }))
+      return written(
+        WebKit.layer({
+          ...common,
+          ...(explicitUserDataDir === undefined
+            ? { temporaryDirectory: profileDirectory }
+            : { userDataDir: explicitUserDataDir }),
+          ...polled
+        })
+      )
   }
 }
 
@@ -1934,7 +1946,7 @@ export const startFlags = {
     Flag.optional
   ),
   userDataDir: Flag.String("user-data-dir").pipe(
-    Flag.withDescription("Use this profile directory; it is kept when the session stops"),
+    Flag.withDescription("Use this profile directory; it is kept when the session stops (unsupported on stock WebKit)"),
     Flag.optional
   ),
   state: Flag.String("state").pipe(
@@ -2125,10 +2137,11 @@ const serve = Effect.fnUntraced(
     for (const dir of [paths.downloads, paths.artifacts]) {
       yield* fs.makeDirectory(dir).pipe(Effect.mapError(failedWith))
     }
-    // The session's own profile directory, made here: a launcher uses a directory it is given as it is
+    // The session's own profile directory, made here: Chromium and Firefox use it as userDataDir, and WebKit uses
+    // it as temporaryDirectory when --user-data-dir is omitted
     if (Option.isNone(flags.userDataDir)) yield* fs.makeDirectory(paths.profile).pipe(Effect.mapError(failedWith))
     const realDir = yield* fs.realPath(paths.dir).pipe(Effect.mapError(failedWith))
-    const userDataDir = Option.getOrElse(flags.userDataDir, () => paths.profile)
+    const explicitUserDataDir = Option.getOrUndefined(flags.userDataDir)
     const forkState = Option.isSome(forkOf) && Option.isNone(stateFile) && Option.isSome(initial)
       ? yield* Schema.encodeEffect(StorageState.Json)(initial.value).pipe(Effect.orDie)
       : undefined
@@ -2137,7 +2150,7 @@ const serve = Effect.fnUntraced(
     const scope = yield* Scope.fork(yield* Effect.scope)
     const ledger = yield* Layer.buildWithScope(Ledger.layer(Session.ledgerRoot(process.env, os.homedir())), scope)
     const services = yield* Layer.buildWithScope(
-      layerOf(browser, userDataDir, connectionEndpoint, ffmpeg, paths.artifacts),
+      layerOf(browser, explicitUserDataDir, paths.profile, connectionEndpoint, ffmpeg, paths.artifacts),
       scope
     ).pipe(
       Effect.provideContext(ledger),

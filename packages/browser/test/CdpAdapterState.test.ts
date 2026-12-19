@@ -1407,6 +1407,7 @@ describe("CDP crash session cleanup", () => {
         state.targets.set(childSession, child)
         state.targetsById.set("child", child)
 
+        state.pressedAt.set(page.id, { x: 40, y: 50, id: 1, watched: false })
         state.pressedOn.set(page.id, { target: child, x: 10, y: 10 })
         state.touchCapture.set(page.id, { target: child, x: 10, y: 10 })
         state.pointerOn.set(page.id, child)
@@ -1415,6 +1416,7 @@ describe("CDP crash session cleanup", () => {
         const handlers = Targets.register(Kit.handlers<State.Event>())
         handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 1 })
         assert.isFalse(state.pressedOn.has(page.id))
+        assert.isFalse(state.pressedAt.has(page.id), "the next held move must not hit-test the lost press")
         assert.isFalse(state.touchCapture.has(page.id))
         assert.isFalse(state.pointerOn.has(page.id))
         assert.deepStrictEqual(state.pressedIn.get(page.id), [mainFrame])
@@ -3260,12 +3262,15 @@ describe("CDP crash session cleanup", () => {
         const childASession = {
           ...session,
           key: "childA",
-          send: (command: Protocol.Command<string, { readonly type?: string }, unknown>) =>
+          send: (
+            command: Protocol.Command<string, { readonly type?: string; readonly returnByValue?: boolean }, unknown>
+          ) =>
             Effect.suspend(() => {
               if (command.method === "Runtime.callFunctionOn") {
                 return Effect.succeed({ result: { type: "undefined" } })
               }
               if (command.method === "Runtime.evaluate") {
+                if (command.params.returnByValue) return Effect.succeed({ result: { type: "undefined" } })
                 childAEvalCount += 1
                 if (childADragStarted) {
                   childADragStarted = false
@@ -4381,6 +4386,699 @@ it.effect("refuses a status-only response change when the response pause has onl
     assert.isTrue(Exit.isFailure(result), "a requested change must not silently resolve as an unchanged response")
   }))
 
+describe("CDP closed-shadow drag watching", () => {
+  const modifiers = { alt: false, control: false, meta: false, shift: false }
+
+  it.effect("waits for dragIntercepted and enters without DOM.describeNode when dragStarted returns true", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const evaluated = yield* Deferred.make<void>()
+        const parentInput: Array<{ readonly type: string; readonly x: number; readonly y: number }> = []
+        let described = false
+        const mainSession = {
+          ...session,
+          key: "main",
+          send: (
+            command: Protocol.Command<
+              string,
+              { readonly type?: string; readonly x?: number; readonly y?: number; readonly returnByValue?: boolean },
+              unknown
+            >
+          ) =>
+            Effect.sync(() => {
+              if (command.method === "Runtime.callFunctionOn") return { result: { type: "undefined" } }
+              if (command.method === "Runtime.evaluate") {
+                if (command.params.returnByValue) return { result: { type: "undefined" } }
+                Deferred.doneUnsafe(evaluated, Exit.void)
+                return { result: { type: "boolean", value: true } }
+              }
+              if (command.method === "DOM.describeNode") {
+                described = true
+                return { node: { shadowRoots: [{ shadowRootType: "closed" }] } }
+              }
+              if (
+                command.params.type !== undefined && command.params.x !== undefined && command.params.y !== undefined
+              ) {
+                parentInput.push({ type: command.params.type, x: command.params.x, y: command.params.y })
+              }
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { page, state, target } = yield* withPage(mainSession)
+        Object.assign(target, { page })
+        state.targets.set(mainSession, target)
+        state.targetsById.set("T1", target)
+        const mainFrame = state.frames.get("T1")!
+        const doc = Tree.commit(
+          state,
+          mainFrame,
+          { loaderId: "main-doc", url: "https://example.test/", origin: "https://example.test" },
+          () => ({ _tag: "InitialBlank" }),
+          undefined,
+          "test"
+        )
+        doc.realms.add(Tree.addRealm(state, {
+          uniqueId: "main-utility",
+          contextId: 10,
+          target,
+          frame: mainFrame,
+          world: CdpInput.utilityWorld,
+          origin: "https://example.test"
+        }))
+        yield* state.buffer.flush
+
+        const handlers = CdpInput.register(Kit.handlers<State.Event>())
+        const move = yield* CdpInput.dispatchInput(
+          state,
+          page.id,
+          [{
+            _tag: "Mouse",
+            type: "move",
+            x: 120,
+            y: 45,
+            button: "left",
+            buttons: 1,
+            clickCount: 0,
+            modifiers
+          }],
+          { frame: page.id, origin: { x: 0, y: 0 }, path: [] },
+          [page.id]
+        ).pipe(Effect.forkChild)
+        yield* drain
+        yield* Deferred.await(evaluated)
+        assert.isUndefined(move.pollUnsafe(), "must wait for Input.dragIntercepted on the watched fast path")
+        handlers.apply("Input.dragIntercepted", { data: { items: [], dragOperationsMask: 1 } }, {
+          state,
+          target,
+          received: 1
+        })
+        yield* state.buffer.flush
+        yield* drain
+        yield* Fiber.join(move)
+        assert.isFalse(described, "watched fast path must skip DOM.describeNode")
+        assert.strictEqual(state.drags.get(page.id)?.source, target)
+        assert.deepStrictEqual(parentInput, [
+          { type: "mouseMoved", x: 120, y: 45 },
+          { type: "dragEnter", x: 120, y: 45 }
+        ])
+
+        parentInput.length = 0
+        yield* CdpInput.dispatchInput(
+          state,
+          page.id,
+          [{
+            _tag: "Mouse",
+            type: "up",
+            x: 120,
+            y: 45,
+            button: "left",
+            buttons: 0,
+            clickCount: 1,
+            modifiers
+          }],
+          { frame: page.id, origin: { x: 0, y: 0 }, path: [] }
+        )
+        assert.deepStrictEqual(parentInput, [{ type: "drop", x: 120, y: 45 }])
+      }).pipe(Effect.scoped)
+    ))
+
+  it.effect("watches pressed shadow roots once per press with scroll offset, includes the hit frame, and clears on release or endPage", () =>
+    Effect.gen(function*() {
+      const hitQueries: Array<Record<string, unknown>> = []
+      const resolvedCalls: Array<Record<string, unknown>> = []
+      const watchCalls: Array<{ readonly objectId?: string; readonly pressId?: unknown }> = []
+      const released: Array<string> = []
+      const evaluatedContexts: Array<number> = []
+      const childSession = {
+        ...session,
+        key: "child",
+        send: (command: Protocol.Command<string, Record<string, unknown>, unknown>) =>
+          Effect.sync(() => {
+            if (command.method === "Runtime.evaluate") {
+              if (command.params.returnByValue) return { result: { type: "object", value: [100, 200] } }
+              evaluatedContexts.push(command.params.contextId as number)
+              return { result: { type: "object", subtype: "null" } }
+            }
+            if (command.method === "DOM.getNodeForLocation") {
+              hitQueries.push(command.params)
+              return { backendNodeId: 77, frameId: "child-sub" }
+            }
+            if (command.method === "DOM.resolveNode") {
+              resolvedCalls.push(command.params)
+              return { object: { type: "object", objectId: "hit-node-77" } }
+            }
+            if (command.method === "Runtime.callFunctionOn") {
+              if (command.params.objectId !== undefined) {
+                const args = command.params.arguments as ReadonlyArray<{ readonly value?: unknown }> | undefined
+                watchCalls.push({ objectId: command.params.objectId as string, pressId: args?.[0]?.value })
+              }
+              return { result: { type: "undefined" } }
+            }
+            if (command.method === "Runtime.releaseObject") {
+              released.push(command.params.objectId as string)
+              return {}
+            }
+            return {}
+          })
+      } as unknown as ProtocolClient.Session
+      const { page, state, target: parent } = yield* withPage()
+      Object.assign(parent, { page })
+      state.targets.set(parent.session, parent)
+      state.targetsById.set("T1", parent)
+      const mainFrame = state.frames.get("T1")!
+      const childFrame = Tree.addFrame(state, "child", mainFrame, parent)
+      const childTarget: State.TargetEntry = {
+        ...parent,
+        kind: "iframe",
+        targetId: "child",
+        session: childSession,
+        frame: childFrame,
+        page,
+        configured: true
+      }
+      childFrame.owner = childTarget
+      state.targets.set(childSession, childTarget)
+      state.targetsById.set("child", childTarget)
+      const childDoc = Tree.commit(
+        state,
+        childFrame,
+        { loaderId: "child-doc", url: "https://child.test/", origin: "https://child.test" },
+        () => ({ _tag: "InitialBlank" }),
+        undefined,
+        "test"
+      )
+      childDoc.realms.add(Tree.addRealm(state, {
+        uniqueId: "child-utility",
+        contextId: 2,
+        target: childTarget,
+        frame: childFrame,
+        world: CdpInput.utilityWorld,
+        origin: "https://child.test"
+      }))
+      const subFrame = Tree.addFrame(state, "child-sub", childFrame, childTarget)
+      const subDoc = Tree.commit(
+        state,
+        subFrame,
+        { loaderId: "sub-doc", url: "https://child.test/sub", origin: "https://child.test" },
+        () => ({ _tag: "InitialBlank" }),
+        undefined,
+        "test"
+      )
+      subDoc.realms.add(Tree.addRealm(state, {
+        uniqueId: "sub-utility",
+        contextId: 3,
+        target: childTarget,
+        frame: subFrame,
+        world: CdpInput.utilityWorld,
+        origin: "https://child.test"
+      }))
+      yield* state.buffer.flush
+
+      const childInputFrame: Adapter.InputFrame = {
+        frame: childFrame.id,
+        origin: { x: 10, y: 20 },
+        path: [{ frame: childFrame.id, origin: { x: 10, y: 20 } }]
+      }
+      // Primary press at (40.7, 50.9) followed by secondary button press: keeps the primary press point and id
+      yield* CdpInput.dispatchInput(
+        state,
+        page.id,
+        [
+          { _tag: "Mouse", type: "down", x: 40.7, y: 50.9, button: "left", buttons: 1, clickCount: 1, modifiers },
+          { _tag: "Mouse", type: "down", x: 99, y: 99, button: "right", buttons: 3, clickCount: 1, modifiers }
+        ],
+        childInputFrame,
+        [childFrame.id]
+      )
+      const firstPress = state.pressedAt.get(page.id)
+      assert.isDefined(firstPress)
+      assert.strictEqual(firstPress!.x, 40.7)
+      assert.strictEqual(firstPress!.y, 50.9)
+      assert.strictEqual(firstPress!.id, 1)
+      assert.isFalse(firstPress!.watched)
+
+      // First held move runs watchPressedShadowRoots with floor(press - captured + scroll) and checks subFrame too
+      yield* CdpInput.dispatchInput(
+        state,
+        page.id,
+        [{ _tag: "Mouse", type: "move", x: 60, y: 70, button: "left", buttons: 3, clickCount: 0, modifiers }],
+        childInputFrame,
+        [childFrame.id]
+      )
+      assert.deepStrictEqual(hitQueries, [{
+        x: 130,
+        y: 230,
+        includeUserAgentShadowDOM: false,
+        ignorePointerEventsNone: false
+      }])
+      assert.deepStrictEqual(resolvedCalls, [{ backendNodeId: 77, executionContextId: 3 }])
+      assert.deepStrictEqual(watchCalls, [{ objectId: "hit-node-77", pressId: 1 }])
+      assert.deepStrictEqual(released, ["hit-node-77"])
+      assert.deepStrictEqual(evaluatedContexts.slice().sort(), [2, 3])
+      assert.isTrue(state.pressedAt.get(page.id)?.watched)
+
+      evaluatedContexts.length = 0
+      // Second held move during the same press does not re-run watchPressedShadowRoots
+      yield* CdpInput.dispatchInput(
+        state,
+        page.id,
+        [{ _tag: "Mouse", type: "move", x: 65, y: 75, button: "left", buttons: 3, clickCount: 0, modifiers }],
+        childInputFrame,
+        [childFrame.id]
+      )
+      assert.deepStrictEqual(
+        evaluatedContexts.slice().sort(),
+        [2, 3],
+        "the hit frame can start the drag on a later move"
+      )
+      assert.strictEqual(hitQueries.length, 1)
+
+      // Releasing primary button (even while secondary stays held) clears pressedAt
+      yield* CdpInput.dispatchInput(
+        state,
+        page.id,
+        [{ _tag: "Mouse", type: "up", x: 65, y: 75, button: "left", buttons: 2, clickCount: 1, modifiers }],
+        childInputFrame,
+        [childFrame.id]
+      )
+      assert.isUndefined(state.pressedAt.get(page.id))
+
+      // Fresh primary press gets a monotonic id and is cleared by releasePress
+      yield* CdpInput.dispatchInput(
+        state,
+        page.id,
+        [{ _tag: "Mouse", type: "down", x: 40, y: 50, button: "left", buttons: 3, clickCount: 1, modifiers }],
+        childInputFrame,
+        [childFrame.id]
+      )
+      assert.strictEqual(state.pressedAt.get(page.id)?.id, 2)
+      assert.isFalse(state.pressedAt.get(page.id)?.watched)
+      CdpInput.releasePress(state, page)
+      assert.isUndefined(state.pressedAt.get(page.id))
+
+      // endPage clears pressedAt too
+      yield* CdpInput.dispatchInput(
+        state,
+        page.id,
+        [
+          { _tag: "Mouse", type: "up", x: 40, y: 50, button: "right", buttons: 0, clickCount: 1, modifiers },
+          { _tag: "Mouse", type: "down", x: 40, y: 50, button: "left", buttons: 1, clickCount: 1, modifiers }
+        ],
+        childInputFrame,
+        [childFrame.id]
+      )
+      assert.strictEqual(state.pressedAt.get(page.id)?.id, 3)
+      Tree.endPage(state, page, new Target.PageClosed({ by: "command" }), "test")
+      assert.isUndefined(state.pressedAt.get(page.id))
+    }).pipe(Effect.scoped))
+
+  it.effect("catches benign getNodeForLocation rejections while propagating NoReply and connectionLost", () =>
+    Effect.gen(function*() {
+      let mode: "rejected" | "noReply" | "connectionLost" = "rejected"
+      const mainSession = {
+        ...session,
+        key: "main",
+        send: (command: Protocol.Command<string, { readonly returnByValue?: boolean }, unknown>) =>
+          Effect.suspend(() => {
+            if (command.method === "Runtime.callFunctionOn") return Effect.succeed({ result: { type: "undefined" } })
+            if (command.method === "Runtime.evaluate") {
+              return Effect.succeed(
+                command.params.returnByValue
+                  ? { result: { type: "object", value: [0, 0] } }
+                  : { result: { type: "object", subtype: "null" } }
+              )
+            }
+            if (command.method === "DOM.getNodeForLocation") {
+              if (mode === "rejected") {
+                return Effect.fail(
+                  new Protocol.ProtocolError({
+                    reason: new Protocol.Rejected({
+                      method: "DOM.getNodeForLocation",
+                      reason: "NoSuchNode",
+                      code: -32000,
+                      description: "No node found at given location"
+                    })
+                  })
+                )
+              }
+              if (mode === "noReply") {
+                return Effect.fail(
+                  new Protocol.ProtocolError({
+                    reason: new Protocol.NoReply({
+                      method: "DOM.getNodeForLocation",
+                      timeout: Duration.seconds(1)
+                    })
+                  })
+                )
+              }
+              return Effect.fail(
+                new Protocol.ProtocolError({
+                  reason: new Protocol.SessionEnded({ why: "connectionLost" })
+                })
+              )
+            }
+            return Effect.succeed({})
+          })
+      } as unknown as ProtocolClient.Session
+      const { page, state, target } = yield* withPage(mainSession)
+      Object.assign(target, { page })
+      state.targets.set(mainSession, target)
+      state.targetsById.set("T1", target)
+      const mainFrame = state.frames.get("T1")!
+      const doc = Tree.commit(
+        state,
+        mainFrame,
+        { loaderId: "main-doc", url: "https://example.test/", origin: "https://example.test" },
+        () => ({ _tag: "InitialBlank" }),
+        undefined,
+        "test"
+      )
+      doc.realms.add(Tree.addRealm(state, {
+        uniqueId: "main-utility",
+        contextId: 10,
+        target,
+        frame: mainFrame,
+        world: CdpInput.utilityWorld,
+        origin: "https://example.test"
+      }))
+      yield* state.buffer.flush
+
+      // Rejected miss is benign and lets the held move proceed
+      yield* CdpInput.dispatchInput(state, page.id, [
+        { _tag: "Mouse", type: "down", x: 10, y: 10, button: "left", buttons: 1, clickCount: 1, modifiers },
+        { _tag: "Mouse", type: "move", x: 30, y: 30, button: "left", buttons: 1, clickCount: 0, modifiers }
+      ])
+      assert.isTrue(state.pressedAt.get(page.id)?.watched)
+
+      // NoReply deadline propagates without marking the press watched
+      mode = "noReply"
+      yield* CdpInput.dispatchInput(state, page.id, [
+        { _tag: "Mouse", type: "up", x: 30, y: 30, button: "left", buttons: 0, clickCount: 1, modifiers },
+        { _tag: "Mouse", type: "down", x: 10, y: 10, button: "left", buttons: 1, clickCount: 1, modifiers }
+      ])
+      const noReplyError = yield* CdpInput.dispatchInput(state, page.id, [
+        { _tag: "Mouse", type: "move", x: 30, y: 30, button: "left", buttons: 1, clickCount: 0, modifiers }
+      ]).pipe(Effect.flip)
+      assert.strictEqual(noReplyError.reason._tag, "Protocol")
+      if (noReplyError.reason._tag === "Protocol") {
+        assert.strictEqual(noReplyError.reason.error.reason._tag, "NoReply")
+      }
+      assert.isFalse(state.pressedAt.get(page.id)?.watched)
+
+      // ConnectionLost propagates instead of being swallowed
+      mode = "connectionLost"
+      const lostError = yield* CdpInput.dispatchInput(state, page.id, [
+        { _tag: "Mouse", type: "move", x: 30, y: 30, button: "left", buttons: 1, clickCount: 0, modifiers }
+      ]).pipe(Effect.flip)
+      assert.strictEqual(lostError.reason._tag, "Protocol")
+      if (lostError.reason._tag === "Protocol") {
+        assert.strictEqual(lostError.reason.error.reason._tag, "SessionEnded")
+        if (lostError.reason.error.reason._tag === "SessionEnded") {
+          assert.strictEqual(lostError.reason.error.reason.why, "connectionLost")
+        }
+      }
+    }).pipe(Effect.scoped))
+
+  for (const arrival of ["inDrags", "inHeldAnnouncements"] as const) {
+    it.effect(`dispatches dragEnter in the ClosedShadow fallback when dragIntercepted already arrived (${arrival})`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const moved = yield* Deferred.make<void>()
+          const moveReply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+          const parentInput: Array<{ readonly type: string; readonly x: number; readonly y: number }> = []
+          const childInput: Array<string> = []
+          const mainSession = {
+            ...session,
+            key: "main",
+            send: (
+              command: Protocol.Command<
+                string,
+                { readonly type?: string; readonly x?: number; readonly y?: number; readonly returnByValue?: boolean },
+                unknown
+              >
+            ) =>
+              Effect.sync(() => {
+                if (command.method === "Runtime.callFunctionOn") return { result: { type: "undefined" } }
+                if (command.method === "Runtime.evaluate") {
+                  return command.params.returnByValue
+                    ? { result: { type: "object", value: [1, [100, 100, 200, 200]] } }
+                    : { result: { type: "object", subtype: "null" } }
+                }
+                if (
+                  command.params.type !== undefined && command.params.x !== undefined && command.params.y !== undefined
+                ) {
+                  parentInput.push({ type: command.params.type, x: command.params.x, y: command.params.y })
+                }
+                return {}
+              })
+          } as unknown as ProtocolClient.Session
+          const childSession = {
+            ...session,
+            key: "child",
+            send: (
+              command: Protocol.Command<string, { readonly type?: string; readonly returnByValue?: boolean }, unknown>
+            ) =>
+              Effect.suspend(() => {
+                if (command.method === "Runtime.callFunctionOn") {
+                  return Effect.succeed({ result: { type: "undefined" } })
+                }
+                if (command.method === "Runtime.evaluate") {
+                  if (command.params.returnByValue) return Effect.succeed({ result: { type: "undefined" } })
+                  return Effect.succeed({ result: { type: "object", objectId: "unwatched-closed-host" } })
+                }
+                if (command.method === "DOM.describeNode") {
+                  return Effect.succeed({ node: { shadowRoots: [{ shadowRootType: "closed" }] } })
+                }
+                if (command.params.type !== undefined) childInput.push(command.params.type)
+                if (command.method === "Input.dispatchMouseEvent" && command.params.type === "mouseMoved") {
+                  Deferred.doneUnsafe(moved, Exit.void)
+                  return Deferred.await(moveReply)
+                }
+                return Effect.succeed({})
+              })
+          } as unknown as ProtocolClient.Session
+          const { page, state, target: parent } = yield* withPage(mainSession)
+          Object.assign(parent, { page })
+          state.targets.set(mainSession, parent)
+          state.targetsById.set("T1", parent)
+          const mainFrame = state.frames.get("T1")!
+          const mainDoc = Tree.commit(
+            state,
+            mainFrame,
+            { loaderId: "main-doc", url: "https://example.test/", origin: "https://example.test" },
+            () => ({ _tag: "InitialBlank" }),
+            undefined,
+            "test"
+          )
+          mainDoc.realms.add(Tree.addRealm(state, {
+            uniqueId: "main-utility",
+            contextId: 10,
+            target: parent,
+            frame: mainFrame,
+            world: CdpInput.utilityWorld,
+            origin: "https://example.test"
+          }))
+          const childFrame = Tree.addFrame(state, "child", mainFrame, parent)
+          const child: State.TargetEntry = {
+            ...parent,
+            kind: "iframe",
+            targetId: "child",
+            session: childSession,
+            frame: childFrame,
+            page,
+            configured: true
+          }
+          childFrame.owner = child
+          state.targets.set(childSession, child)
+          state.targetsById.set("child", child)
+          const childDoc = Tree.commit(
+            state,
+            childFrame,
+            { loaderId: "child-doc", url: "https://child.test/", origin: "https://child.test" },
+            () => ({ _tag: "InitialBlank" }),
+            undefined,
+            "test"
+          )
+          childDoc.realms.add(Tree.addRealm(state, {
+            uniqueId: "child-utility",
+            contextId: 2,
+            target: child,
+            frame: childFrame,
+            world: CdpInput.utilityWorld,
+            origin: "https://child.test"
+          }))
+          state.pressedIn.set(page.id, [childFrame])
+          state.pressedOn.set(page.id, { target: child, x: 100, y: 100 })
+          if (arrival === "inHeldAnnouncements") {
+            state.pendingDrag.set(page.id, { source: child, dead: false })
+          }
+          yield* state.buffer.flush
+
+          const handlers = CdpInput.register(Kit.handlers<State.Event>())
+          // Frameless held move leaves the captured iframe and lands at (20, 20) on the parent
+          const move = yield* CdpInput.dispatchInput(state, page.id, [{
+            _tag: "Mouse",
+            type: "move",
+            x: 20,
+            y: 20,
+            button: "left",
+            buttons: 1,
+            clickCount: 0,
+            modifiers
+          }]).pipe(Effect.forkChild)
+          yield* drain
+          yield* Deferred.await(moved)
+          handlers.apply("Input.dragIntercepted", { data: { items: [], dragOperationsMask: 1 } }, {
+            state,
+            target: parent,
+            received: 1
+          })
+          yield* state.buffer.flush
+          if (arrival === "inHeldAnnouncements") {
+            assert.strictEqual(state.pendingDrag.get(page.id)?.holding?.length, 1)
+          }
+          Deferred.doneUnsafe(moveReply, Exit.succeed({}))
+          yield* drain
+          yield* Fiber.join(move)
+          yield* drain
+
+          assert.isUndefined(state.pendingDrag.get(page.id))
+          assert.strictEqual(state.drags.get(page.id)?.source, child)
+          assert.isTrue(state.drags.get(page.id)?.entered)
+          assert.deepStrictEqual(childInput, ["mouseMoved"])
+          assert.deepStrictEqual(parentInput, [{ type: "dragEnter", x: 20, y: 20 }])
+        }).pipe(Effect.scoped)
+      ))
+  }
+
+  it.effect("evicts pressedAt lazily in pressTarget when the captured session is gone without hit-testing the parent", () =>
+    Effect.gen(function*() {
+      const parentHitTests: Array<unknown> = []
+      const mainSession = {
+        ...session,
+        key: "main",
+        send: (command: Protocol.Command<string, { readonly returnByValue?: boolean }, unknown>) =>
+          Effect.sync(() => {
+            if (command.method === "Runtime.callFunctionOn") return { result: { type: "undefined" } }
+            if (command.method === "Runtime.evaluate") {
+              return command.params.returnByValue
+                ? { result: { type: "object", value: [0, 0] } }
+                : { result: { type: "object", subtype: "null" } }
+            }
+            if (command.method === "DOM.getNodeForLocation") {
+              parentHitTests.push(command.params)
+              return { backendNodeId: 1, frameId: "T1" }
+            }
+            return {}
+          })
+      } as unknown as ProtocolClient.Session
+      const childSession = { ...session, key: "child" } as ProtocolClient.Session
+      const { page, state, target: parent } = yield* withPage(mainSession)
+      Object.assign(parent, { page })
+      state.targets.set(mainSession, parent)
+      state.targetsById.set("T1", parent)
+      const mainFrame = state.frames.get("T1")!
+      const mainDoc = Tree.commit(
+        state,
+        mainFrame,
+        { loaderId: "main-doc", url: "https://example.test/", origin: "https://example.test" },
+        () => ({ _tag: "InitialBlank" }),
+        undefined,
+        "test"
+      )
+      mainDoc.realms.add(Tree.addRealm(state, {
+        uniqueId: "main-utility",
+        contextId: 10,
+        target: parent,
+        frame: mainFrame,
+        world: CdpInput.utilityWorld,
+        origin: "https://example.test"
+      }))
+      const childFrame = Tree.addFrame(state, "child", mainFrame, parent)
+      const child: State.TargetEntry = {
+        ...parent,
+        kind: "iframe",
+        targetId: "child",
+        session: childSession,
+        frame: childFrame,
+        page,
+        configured: true
+      }
+      childFrame.owner = child
+      // Simulate a stale pressedOn entry whose target was already removed from state.targets
+      state.pressedOn.set(page.id, { target: child, x: 100, y: 100 })
+      state.pressedAt.set(page.id, { x: 120, y: 130, id: 1, watched: false })
+      state.heldButtons.set(page.id, 1)
+      yield* state.buffer.flush
+
+      yield* CdpInput.dispatchInput(
+        state,
+        page.id,
+        [{ _tag: "Mouse", type: "move", x: 20, y: 20, button: "left", buttons: 1, clickCount: 0, modifiers }],
+        { frame: page.id, origin: { x: 0, y: 0 }, path: [] },
+        [page.id]
+      )
+      assert.isFalse(state.pressedOn.has(page.id))
+      assert.isFalse(state.pressedAt.has(page.id))
+      assert.deepStrictEqual(parentHitTests, [], "evicted press must not hit-test on the surviving parent session")
+    }).pipe(Effect.scoped))
+
+  it.effect("preserves pressedAt when an unrelated iframe crashes or detaches", () =>
+    Effect.gen(function*() {
+      const childASession = { ...session, key: "childA" } as ProtocolClient.Session
+      const childBSession = { ...session, key: "childB" } as ProtocolClient.Session
+      const { page, state, target: parent } = yield* withPage()
+      Object.assign(parent, { page })
+      state.targets.set(parent.session, parent)
+      state.targetsById.set("T1", parent)
+      const mainFrame = state.frames.get("T1")!
+
+      const frameA = Tree.addFrame(state, "childA", mainFrame, parent)
+      const childA: State.TargetEntry = {
+        ...parent,
+        kind: "iframe",
+        targetId: "childA",
+        session: childASession,
+        frame: frameA,
+        page,
+        configured: true
+      }
+      frameA.owner = childA
+      state.targets.set(childASession, childA)
+      state.targetsById.set("childA", childA)
+
+      const frameB = Tree.addFrame(state, "childB", mainFrame, parent)
+      const childB: State.TargetEntry = {
+        ...parent,
+        kind: "iframe",
+        targetId: "childB",
+        session: childBSession,
+        frame: frameB,
+        page,
+        configured: true
+      }
+      frameB.owner = childB
+      state.targets.set(childBSession, childB)
+      state.targetsById.set("childB", childB)
+
+      const press: State.PressedAt = { x: 40, y: 50, id: 1, watched: false }
+      state.pressedIn.set(page.id, [frameA])
+      state.pressedOn.set(page.id, { target: childA, x: 10, y: 10 })
+      state.pressedAt.set(page.id, press)
+
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      // Unrelated iframe crash preserves pressedOn and pressedAt
+      handlers.apply("Inspector.targetCrashed", {}, { state, target: childB, received: 1 })
+      assert.strictEqual(state.pressedOn.get(page.id)?.target, childA)
+      assert.strictEqual(state.pressedAt.get(page.id), press)
+
+      // Unrelated iframe detach preserves pressedOn and pressedAt
+      Tree.removeFrame(state, frameB, new Target.FrameDetached({}), "cdp:Page.frameDetached")
+      assert.strictEqual(state.pressedOn.get(page.id)?.target, childA)
+      assert.strictEqual(state.pressedAt.get(page.id), press)
+    }).pipe(Effect.scoped))
+})
+
 describe("CDP adopted out-of-process frames", () => {
   it.effect("keeps the adopted frame through target detach and re-attach", () =>
     Effect.gen(function*() {
@@ -5254,6 +5952,361 @@ describe("CDP click cleanup", () => {
       assert.deepStrictEqual(sent, ["mouseMoved", "mousePressed", "mouseReleased"])
       assert.isTrue(Option.isNone(input.broken))
     }).pipe(Effect.scoped))
+
+  it.effect("overlaps move and first press of a multi-click sequence, then sends each release and later pair", () =>
+    Effect.gen(function*() {
+      const batches: Array<ReadonlyArray<string>> = []
+      const protocolSession = {
+        ...session,
+        sendOrdered: (
+          commands: ReadonlyArray<Protocol.Command<string, { type: string; clickCount?: number }, void>>,
+          onWritten?: () => void
+        ) =>
+          Effect.sync(() => {
+            batches.push(commands.map((command) => `${command.params.type}:${command.params.clickCount ?? 0}`))
+            onWritten?.()
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page } = yield* withPage(protocolSession)
+      const input = Input.make()
+      yield* CdpInput.dispatchInput(state, page.id, Input.click(input, { x: 10, y: 20 }, "left", 2))
+      assert.deepStrictEqual(batches, [
+        ["mouseMoved:0", "mousePressed:1"],
+        ["mouseReleased:1"],
+        ["mousePressed:2"],
+        ["mouseReleased:2"]
+      ])
+    }).pipe(Effect.scoped))
+
+  it.effect("does not dispatch a release when interrupted before the first click batch writes", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const protocolSession = {
+        ...session,
+        sendOrdered: (
+          commands: ReadonlyArray<Protocol.Command<string, { type: string }, void>>,
+          onWritten?: () => void
+        ) =>
+          Effect.suspend(() => {
+            if (commands[0]?.params.type === "mouseMoved") return Effect.interrupt
+            sent.push(...commands.map((command) => command.params.type))
+            onWritten?.()
+            return Effect.void
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page } = yield* withPage(protocolSession)
+      const input = Input.make()
+      const events = Input.click(input, { x: 10, y: 20 }, "left", 2)
+      const exit = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.exit)
+      assert(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))
+      Input.uncertain(input, "dblclick", events)
+      yield* Input.recover(input, (owed) => CdpInput.dispatchInput(state, page.id, owed))
+      assert.deepStrictEqual(sent, [])
+    }).pipe(Effect.scoped))
+
+  it.effect("releases first press of a multi-click when interrupted before up(1) writes", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      let calls = 0
+      const protocolSession = {
+        ...session,
+        sendOrdered: (
+          commands: ReadonlyArray<Protocol.Command<string, { type: string; clickCount?: number }, void>>,
+          onWritten?: () => void
+        ) =>
+          Effect.suspend(() => {
+            calls++
+            if (calls === 2) return Effect.interrupt
+            sent.push(...commands.map((command) => `${command.params.type}:${command.params.clickCount ?? 0}`))
+            onWritten?.()
+            return Effect.void
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page } = yield* withPage(protocolSession)
+      const input = Input.make()
+      const events = Input.click(input, { x: 10, y: 20 }, "left", 2)
+      const exit = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.exit)
+      assert(Exit.isFailure(exit))
+      assert.isTrue(Cause.hasInterruptsOnly(exit.cause))
+      Input.uncertain(input, "dblclick", events)
+      const recovered: Array<Adapter.InputEvent> = []
+      yield* Input.recover(input, (release) => Effect.sync(() => void recovered.push(...release)))
+      assert.deepStrictEqual(sent, ["mouseMoved:0", "mousePressed:1", "mouseReleased:1"])
+      assert.deepStrictEqual(recovered, [])
+      assert.isTrue(Option.isNone(input.broken))
+    }).pipe(Effect.scoped))
+
+  it.effect("settles cleanly without extra release when interrupted between completed up(1) and unwritten down(2)", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      let calls = 0
+      const protocolSession = {
+        ...session,
+        sendOrdered: (
+          commands: ReadonlyArray<Protocol.Command<string, { type: string; clickCount?: number }, void>>,
+          onWritten?: () => void
+        ) =>
+          Effect.suspend(() => {
+            calls++
+            if (calls === 3) return Effect.interrupt
+            sent.push(...commands.map((command) => `${command.params.type}:${command.params.clickCount ?? 0}`))
+            onWritten?.()
+            return Effect.void
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page } = yield* withPage(protocolSession)
+      const input = Input.make()
+      const events = Input.click(input, { x: 10, y: 20 }, "left", 2)
+      const exit = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.exit)
+      assert(Exit.isFailure(exit))
+      assert.isTrue(Cause.hasInterruptsOnly(exit.cause))
+      Input.uncertain(input, "dblclick", events)
+      assert.isTrue(Option.isNone(input.broken))
+      assert.deepStrictEqual(sent, ["mouseMoved:0", "mousePressed:1", "mouseReleased:1"])
+    }).pipe(Effect.scoped))
+
+  for (const stage of ["after down(2) writes", "before up(2) writes"] as const) {
+    it.effect(`releases second press of a multi-click when interrupted ${stage}`, () =>
+      Effect.gen(function*() {
+        const sent: Array<string> = []
+        let calls = 0
+        const protocolSession = {
+          ...session,
+          sendOrdered: (
+            commands: ReadonlyArray<Protocol.Command<string, { type: string; clickCount?: number }, void>>,
+            onWritten?: () => void
+          ) =>
+            Effect.suspend(() => {
+              calls++
+              if (stage === "before up(2) writes" && calls === 4) return Effect.interrupt
+              sent.push(...commands.map((command) => `${command.params.type}:${command.params.clickCount ?? 0}`))
+              onWritten?.()
+              if (stage === "after down(2) writes" && calls === 3) return Effect.interrupt
+              return Effect.void
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page } = yield* withPage(protocolSession)
+        const input = Input.make()
+        const events = Input.click(input, { x: 10, y: 20 }, "left", 2)
+        const exit = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.exit)
+        assert(Exit.isFailure(exit))
+        assert.isTrue(Cause.hasInterruptsOnly(exit.cause))
+        Input.uncertain(input, "dblclick", events)
+        const recovered: Array<Adapter.InputEvent> = []
+        yield* Input.recover(input, (release) => Effect.sync(() => void recovered.push(...release)))
+        assert.deepStrictEqual(sent, [
+          "mouseMoved:0",
+          "mousePressed:1",
+          "mouseReleased:1",
+          "mousePressed:2",
+          "mouseReleased:2"
+        ])
+        assert.deepStrictEqual(recovered, [])
+        assert.isTrue(Option.isNone(input.broken))
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("retries the second release with its click count when detached cleanup fails", () =>
+    Effect.gen(function*() {
+      const releases: Array<number> = []
+      let attempts = 0
+      const protocolSession = {
+        ...session,
+        sendOrdered: (
+          commands: ReadonlyArray<Protocol.Command<string, { type: string; clickCount?: number }, void>>,
+          onWritten?: () => void
+        ) =>
+          Effect.suspend(() => {
+            for (const command of commands) {
+              if (command.params.type !== "mouseReleased") continue
+              if (command.params.clickCount === 2) {
+                attempts++
+                // The original action ends before its release writes. The detached release gets rejected.
+                if (attempts === 1) return Effect.interrupt
+                if (attempts === 2) {
+                  onWritten?.()
+                  return Effect.fail(
+                    new Protocol.ProtocolError({
+                      reason: new Protocol.Rejected({
+                        method: command.method,
+                        reason: "Unrecognized",
+                        code: -32000,
+                        description: "release rejected"
+                      })
+                    })
+                  )
+                }
+              }
+              releases.push(command.params.clickCount!)
+            }
+            onWritten?.()
+            return Effect.void
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page } = yield* withPage(protocolSession)
+      const input = Input.make()
+      const events = Input.click(input, { x: 10, y: 20 }, "left", 2)
+      const exit = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.exit)
+      assert(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))
+      Input.uncertain(input, "dblclick", events)
+      yield* Input.recover(input, (owed) => CdpInput.dispatchInput(state, page.id, owed))
+      assert.deepStrictEqual(releases, [1, 2])
+      assert.isTrue(Option.isNone(input.broken))
+    }).pipe(Effect.scoped))
+
+  it.effect("doesn't release again and leaves input uncertain when interrupted after up(2) writes", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      let calls = 0
+      const protocolSession = {
+        ...session,
+        sendOrdered: (
+          commands: ReadonlyArray<Protocol.Command<string, { type: string; clickCount?: number }, void>>,
+          onWritten?: () => void
+        ) =>
+          Effect.suspend(() => {
+            calls++
+            sent.push(...commands.map((command) => `${command.params.type}:${command.params.clickCount ?? 0}`))
+            onWritten?.()
+            return calls === 4 ? Effect.interrupt : Effect.void
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page } = yield* withPage(protocolSession)
+      const input = Input.make()
+      const events = Input.click(input, { x: 10, y: 20 }, "left", 2)
+      const exit = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.exit)
+      assert(Exit.isFailure(exit))
+      assert.isTrue(Cause.hasInterruptsOnly(exit.cause))
+      Input.uncertain(input, "dblclick", events)
+      assert.isTrue(Option.isSome(input.broken))
+      assert.deepStrictEqual(sent, [
+        "mouseMoved:0",
+        "mousePressed:1",
+        "mouseReleased:1",
+        "mousePressed:2",
+        "mouseReleased:2"
+      ])
+    }).pipe(Effect.scoped))
+
+  it.effect("retries the second release with its click count when a written up(2) loses its reply", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      let calls = 0
+      const protocolSession = {
+        ...session,
+        sendOrdered: (
+          commands: ReadonlyArray<Protocol.Command<string, { type: string; clickCount?: number }, void>>,
+          onWritten?: () => void
+        ) =>
+          Effect.suspend(() => {
+            calls++
+            sent.push(...commands.map((command) => `${command.params.type}:${command.params.clickCount ?? 0}`))
+            onWritten?.()
+            if (calls === 4) {
+              return Effect.fail(
+                new Protocol.ProtocolError({
+                  reason: new Protocol.NoReply({ method: commands[0]!.method, timeout: Duration.zero })
+                })
+              )
+            }
+            return Effect.void
+          })
+      } as unknown as ProtocolClient.Session
+      const { state, page } = yield* withPage(protocolSession)
+      const input = Input.make()
+      const events = Input.click(input, { x: 10, y: 20 }, "left", 2)
+      const exit = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.exit)
+      assert(Exit.isFailure(exit))
+      assert.deepStrictEqual(sent, [
+        "mouseMoved:0",
+        "mousePressed:1",
+        "mouseReleased:1",
+        "mousePressed:2",
+        "mouseReleased:2"
+      ])
+      Input.uncertain(input, "dblclick", events)
+      assert.isTrue(Option.isSome(input.broken))
+      yield* Input.recover(input, (owed) => CdpInput.dispatchInput(state, page.id, owed))
+      assert.deepStrictEqual(sent, [
+        "mouseMoved:0",
+        "mousePressed:1",
+        "mouseReleased:1",
+        "mousePressed:2",
+        "mouseReleased:2",
+        "mouseReleased:2"
+      ])
+      assert.isTrue(Option.isNone(input.broken))
+    }).pipe(Effect.scoped))
+
+  it.effect("fails with Gone on SessionEnded after written up(1) of a double click and succeeds after written up(2)", () =>
+    Effect.gen(function*() {
+      const ended = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
+      for (const failAt of [2, 4] as const) {
+        const sent: Array<string> = []
+        let calls = 0
+        const protocolSession = {
+          ...session,
+          sendOrdered: (
+            commands: ReadonlyArray<Protocol.Command<string, { type: string; clickCount?: number }, void>>,
+            onWritten?: () => void
+          ) =>
+            Effect.suspend(() => {
+              calls++
+              sent.push(...commands.map((command) => `${command.params.type}:${command.params.clickCount ?? 0}`))
+              onWritten?.()
+              return calls === failAt ? Effect.fail(ended) : Effect.void
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page } = yield* withPage(protocolSession)
+        const input = Input.make()
+        const events = Input.click(input, { x: 10, y: 20 }, "left", 2)
+        const exit = yield* CdpInput.dispatchInput(state, page.id, events).pipe(Effect.exit)
+        if (failAt === 2) {
+          assert(Exit.isFailure(exit))
+          const error = Cause.squash(exit.cause) as Adapter.AdapterError
+          assert.strictEqual(error.reason._tag, "Gone")
+          assert.deepStrictEqual(sent, ["mouseMoved:0", "mousePressed:1", "mouseReleased:1"])
+        } else {
+          assert(Exit.isSuccess(exit))
+          assert.deepStrictEqual(sent, [
+            "mouseMoved:0",
+            "mousePressed:1",
+            "mouseReleased:1",
+            "mousePressed:2",
+            "mouseReleased:2"
+          ])
+        }
+      }
+    }).pipe(Effect.scoped))
+
+  it.effect("tracks post-dispatch delivery wait and acknowledgment on multi-click", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { state, page } = yield* withPage()
+        const input = Input.make()
+        const first = Input.click(input, { x: 10, y: 20 }, "left", 2)
+        const releaseFirst = state.buffer.hold()
+        const succeeding = yield* CdpInput.dispatchInput(state, page.id, first).pipe(Effect.forkChild)
+        yield* drain
+        assert.isUndefined(succeeding.pollUnsafe())
+        releaseFirst(() => {})
+        yield* state.buffer.flush
+        yield* Fiber.join(succeeding)
+        assert.isFalse(Input.isAcknowledged(first))
+
+        const second = Input.click(input, { x: 10, y: 20 }, "left", 2)
+        const releaseSecond = state.buffer.hold()
+        const interrupted = yield* CdpInput.dispatchInput(state, page.id, second).pipe(Effect.forkChild)
+        yield* drain
+        assert.isUndefined(interrupted.pollUnsafe())
+        yield* Fiber.interrupt(interrupted)
+        assert.isTrue(Input.isAcknowledged(second))
+        Input.uncertain(input, "interrupted delivery wait", second)
+        assert.isTrue(Option.isNone(input.broken))
+        releaseSecond(() => {})
+        yield* state.buffer.flush
+      })
+    ).pipe(Effect.scoped))
 })
 
 // ── A redirect's headers ──
@@ -5490,9 +6543,13 @@ describe("CdpAdapter headers of a document response", () => {
           const second: ProtocolClient.Session = {
             ...session,
             key: "S2" as Protocol.SessionKey,
-            sendOrdered: (_commands, onWritten) => {
-              if (onWritten === undefined) return Effect.void
-              return Effect.sync(onWritten).pipe(
+            sendOrdered: (commands, onWritten) => {
+              const terminal = commands.some((command) => {
+                const type = (command.params as { readonly type?: string }).type
+                return type === "mouseReleased" || type === "keyUp"
+              })
+              if (!terminal) return Effect.sync(() => onWritten?.())
+              return Effect.sync(() => onWritten?.()).pipe(
                 Effect.andThen(Deferred.succeed(written, undefined)),
                 Effect.andThen(Deferred.await(reply))
               )
@@ -5538,12 +6595,17 @@ describe("CdpAdapter headers of a document response", () => {
         const second: ProtocolClient.Session = {
           ...session,
           key: "S2" as Protocol.SessionKey,
-          sendOrdered: (_commands, onWritten) =>
-            onWritten === undefined
-              ? Effect.void
-              : Effect.sync(onWritten).pipe(
+          sendOrdered: (commands, onWritten) => {
+            const terminal = commands.some((command) => {
+              const type = (command.params as { readonly type?: string }).type
+              return type === "mouseReleased" || type === "keyUp"
+            })
+            return !terminal
+              ? Effect.sync(() => onWritten?.())
+              : Effect.sync(() => onWritten?.()).pipe(
                 Effect.andThen(Effect.fail(new Protocol.ProtocolError({ reason })))
               )
+          }
         }
         const state = { ...fixture.state, control: { ...control, session: () => second } }
         Targets.register(Kit.handlers<State.Event>()).apply("Target.attachedToTarget", {
@@ -6209,9 +7271,11 @@ describe("CdpAdapter state", () => {
       state.navigables.set(child.id, child)
       parent.children.add(child)
       state.pressedIn.set(page.id, [child])
+      state.pressedAt.set(page.id, { x: 40, y: 50, id: 1, watched: false })
       state.pressedOn.set(page.id, { target: owner, x: 30, y: 30 })
       Tree.removeFrame(state, child, new Target.FrameDetached({}), "cdp:Page.frameDetached")
       assert.isFalse(state.pressedOn.has(page.id), "the detached target must receive no later mouse input")
+      assert.isFalse(state.pressedAt.has(page.id), "the next held move must not hit-test the lost press")
       assert.isFalse(state.pressedIn.get(page.id)?.includes(child) ?? false)
     }))
 

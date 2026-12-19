@@ -5238,11 +5238,46 @@ register(function (self, n) {
             const width = yield* page.evaluateInMainWorld(() =>
               innerWidth
             )
+            const clip = cssRect({ x: 0, y: 200, width: 20, height: 20 })
+            const firstPixel = (bytes: Uint8Array, type: string) =>
+              page.evaluateInMainWorld(
+                async ([base64, mime]: readonly [string, string]) => {
+                  const binary = atob(base64)
+                  const data = new Uint8Array(binary.length)
+                  for (let i = 0; i < binary.length; i++) {
+                    data[i] = binary.charCodeAt(i)
+                  }
+                  const bitmap = await createImageBitmap(new Blob([data], { type: mime }))
+                  try {
+                    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
+                    const ctx = canvas.getContext("2d")!
+                    ctx.drawImage(bitmap, 0, 0)
+                    return Array.from(ctx.getImageData(0, 0, 1, 1).data)
+                  } finally {
+                    bitmap.close()
+                  }
+                },
+                [Buffer.from(bytes).toString("base64"), type] as const
+              )
             const css = yield* Effect.exit(page.screenshot({ scale: "css" }))
             const clear = yield* Effect.exit(
               page.screenshot({
                 omitBackground: true,
-                area: { clip: cssRect({ x: 0, y: 200, width: 20, height: 20 }) }
+                area: { clip }
+              })
+            )
+            const jpeg = yield* page.screenshot({
+              format: "jpeg",
+              quality: 90,
+              omitBackground: true,
+              area: { clip }
+            })
+            const webp = yield* Effect.exit(
+              page.screenshot({
+                format: "webp",
+                quality: 90,
+                omitBackground: true,
+                area: { clip }
               })
             )
             if (yield* supports("screenshot.cssScale")) {
@@ -5253,20 +5288,32 @@ register(function (self, n) {
                 capability: "screenshot.cssScale"
               })
             }
+            assert.deepStrictEqual([...jpeg.subarray(0, 3)], [0xff, 0xd8, 0xff])
+            assert.deepStrictEqual(yield* firstPixel(jpeg, "image/jpeg"), [255, 255, 255, 255])
             if (yield* supports("screenshot.omitBackground")) {
               assert.isTrue(Exit.isSuccess(clear))
               if (Exit.isSuccess(clear)) {
                 assert.strictEqual(firstAlpha(clear.value), 0)
+              }
+              assert.isTrue(Exit.isSuccess(webp))
+              if (Exit.isSuccess(webp)) {
+                assert.strictEqual(new TextDecoder().decode(webp.value.subarray(0, 4)), "RIFF")
+                assert.strictEqual(new TextDecoder().decode(webp.value.subarray(8, 12)), "WEBP")
+                assert.strictEqual((yield* firstPixel(webp.value, "image/webp"))[3], 0)
               }
             } else {
               assert.deepInclude((reasonOf(clear) as unknown as Page.PageError).reason, {
                 _tag: "Unsupported",
                 capability: "screenshot.omitBackground"
               })
+              assert.deepInclude((reasonOf(webp) as unknown as Page.PageError).reason, {
+                _tag: "Unsupported",
+                capability: "screenshot.omitBackground"
+              })
             }
             // The background is back afterwards
             const after = yield* page.screenshot({
-              area: { clip: cssRect({ x: 0, y: 200, width: 20, height: 20 }) }
+              area: { clip }
             })
             assert.strictEqual(firstAlpha(after), 255)
           }))
@@ -6608,6 +6655,28 @@ register(function (self, n) {
               waitUntil: "load"
             })
             const jar = page.context.cookies
+            for (
+              const { expectedHint, omitted, url } of [
+                { url: "about:blank", expectedHint: `"about:blank" isn't one` },
+                { url: "data:,Hello%2C%20World!", expectedHint: `"data:REDACTED" isn't one`, omitted: "Hello" }
+              ]
+            ) {
+              const rejected = yield* Effect.result(jar.set({ name: "bad", value: "1", scope: { url } }))
+              assert.isTrue(Result.isFailure(rejected), `expected ${url} to fail`)
+              if (Result.isFailure(rejected)) {
+                assert.isTrue(CookieJar.isCookieJarError(rejected.failure), String(rejected.failure))
+                if (CookieJar.isCookieJarError(rejected.failure)) {
+                  assert.strictEqual(rejected.failure.reason._tag, "InvalidInput")
+                  if (rejected.failure.reason._tag === "InvalidInput") {
+                    assert.strictEqual(rejected.failure.reason.input, "scope")
+                    assert.strictEqual(rejected.failure.reason.hint, expectedHint)
+                    if (omitted !== undefined) {
+                      assert.notInclude(rejected.failure.message, omitted)
+                    }
+                  }
+                }
+              }
+            }
             if (!(yield* fullySupports("cookies"))) {
               // Where a context's list is the cookies its pages are sent (QUIRKS.md, Q225), one shows once a page is
               const listed = Effect.map(jar.list, (cookies) =>

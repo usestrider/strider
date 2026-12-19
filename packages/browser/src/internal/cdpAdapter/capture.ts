@@ -190,7 +190,7 @@ export const screenshot = Effect.fnUntraced(
               clip.x >= viewport.pageX && clip.y >= viewport.pageY &&
               clip.x + clip.width <= viewport.pageX + viewport.clientWidth &&
               clip.y + clip.height <= viewport.pageY + viewport.clientHeight
-            if (options.omitBackground) {
+            if (options.omitBackground && options.format !== "jpeg") {
               overridden = true
               yield* Kit.protocol(
                 Emulation.setDefaultBackgroundColorOverride({ color: { r: 0, g: 0, b: 0, a: 0 } }).pipe(on)

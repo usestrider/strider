@@ -314,6 +314,9 @@ export const confirmNewPage = (state: State, page: NavigableEntry) => {
             if (page.removed || (Exit.isSuccess(exit) && exit.value === undefined)) return
             // A declaration that turned this tab's scripts on set the switch and read it back itself
             if (Exit.isSuccess(exit) || page.scriptsWritten === true) {
+              if (Exit.isSuccess(exit) && exit.value !== undefined && page.scriptsWritten === undefined) {
+                page.scriptsWritten = false
+              }
               state.buffer.emit({ _tag: "PageReady", page: page.id })
               return
             }

@@ -4443,6 +4443,71 @@ describe("Chromium screenshot viewport containment", () => {
         yield* Fiber.join(pending)
       }).pipe(onTestClock))
   }
+
+  it.effect("skips the background override and reset for JPEG with omitBackground", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const ready = h.facts.find((fact) => fact._tag === "PageReady")!
+      assert(ready._tag === "PageReady")
+      const pending = yield* Effect.forkScoped(h.connection.screenshot(ready.page, {
+        format: "jpeg",
+        quality: Option.some(90),
+        fullPage: false,
+        scale: "device",
+        omitBackground: true,
+        clipScale: 1,
+        clip: Option.none()
+      }))
+      const capture = yield* Queue.take(h.captures)
+      assert.strictEqual(capture.params?.format, "jpeg")
+      assert.deepStrictEqual(
+        h.commands.filter((command) => command.method === "Emulation.setDefaultBackgroundColorOverride"),
+        []
+      )
+      yield* replyCapture(h.browser, capture)
+      assert.deepStrictEqual(Array.from(yield* Fiber.join(pending)), [0])
+      assert.deepStrictEqual(
+        h.commands.filter((command) => command.method === "Emulation.setDefaultBackgroundColorOverride"),
+        []
+      )
+    }).pipe(onTestClock))
+
+  for (
+    const [format, quality] of [
+      ["png", Option.none()],
+      ["webp", Option.some(90)]
+    ] as const
+  ) {
+    it.effect(`applies and resets the background override for ${format} with omitBackground`, () =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders()
+        const ready = h.facts.find((fact) => fact._tag === "PageReady")!
+        assert(ready._tag === "PageReady")
+        const pending = yield* Effect.forkScoped(h.connection.screenshot(ready.page, {
+          format,
+          quality,
+          fullPage: false,
+          scale: "device",
+          omitBackground: true,
+          clipScale: 1,
+          clip: Option.none()
+        }))
+        const capture = yield* Queue.take(h.captures)
+        assert.strictEqual(capture.params?.format, format)
+        yield* replyCapture(h.browser, capture)
+        let reset = yield* Queue.take(h.preparation)
+        while (reset.method !== "Emulation.setDefaultBackgroundColorOverride") reset = yield* Queue.take(h.preparation)
+        yield* h.browser.receive({ id: reset.id, sessionId: reset.sessionId, result: {} })
+        assert.deepStrictEqual(Array.from(yield* Fiber.join(pending)), [0])
+        const overrides = h.commands.filter((command) =>
+          command.method === "Emulation.setDefaultBackgroundColorOverride"
+        )
+        assert.deepStrictEqual(
+          overrides.map((command) => command.params),
+          [{ color: { r: 0, g: 0, b: 0, a: 0 } }, {}]
+        )
+      }).pipe(onTestClock))
+  }
 })
 
 describe("Chromium screenshot renderer readiness", () => {
@@ -10783,4 +10848,38 @@ describe("CDP worker beforeScriptExecution pause", () => {
         })
       ).pipe(Effect.scoped)
   )
+})
+
+describe("Chromium certificate capability notes", () => {
+  it("reports acceptInsecureCerts and clientCertificates as partial with worker limitations", () => {
+    const info = new Browser.Info({
+      protocol: "cdp",
+      product: "HeadlessChrome/155.0.8059.79",
+      version: "155.0.8059.79",
+      revision: "test"
+    })
+    for (const ownership of ["launched", "attached"] as const) {
+      const capabilities = CdpAdapter.capabilities(info, ownership, true)
+      const acceptInsecure = capabilities.entries.find((entry) => entry.name === "acceptInsecureCerts")
+      assert.isDefined(acceptInsecure)
+      assert.strictEqual(acceptInsecure.status, "partial")
+      const acceptNotes = acceptInsecure.limitations.join(" ")
+      assert.include(acceptNotes, "dedicated workers")
+      assert.include(acceptNotes, "service-worker registration on untrusted HTTPS origins")
+      assert.include(acceptNotes, "service-worker fetches to untrusted HTTPS origins")
+      assert.include(
+        acceptNotes,
+        "shared worker's fetches to untrusted HTTPS origins its creating page hasn't already loaded"
+      )
+
+      const clientCerts = capabilities.entries.find((entry) => entry.name === "clientCertificates")
+      assert.isDefined(clientCerts)
+      assert.strictEqual(clientCerts.status, "partial")
+      const clientNotes = clientCerts.limitations.join(" ")
+      assert.include(clientNotes, "dedicated workers")
+      assert.include(clientNotes, "service-worker registration on proxied HTTPS origins")
+      assert.include(clientNotes, "service-worker HTTPS fetches")
+      assert.include(clientNotes, "shared worker's fetches to HTTPS origins its creating page hasn't already loaded")
+    }
+  })
 })

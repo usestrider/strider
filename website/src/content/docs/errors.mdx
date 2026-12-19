@@ -216,9 +216,13 @@ Errors are Schemas, so they encode as data; the [`strider` CLI](/docs/agents/cli
 ## Secrets and URLs
 
 A failure's message ends up in logs, traces, and bug reports, so `Redacted` values, cookies, and typed passwords are
-left out of it, and of spans and logs. A diagnostics preset sets how much of a URL they show: the default,
-`strict`, keeps the origin and path and redacts query values, which can hold tokens. To see URLs whole while
-debugging on your own machine, apply `Diagnostics.withPreset("local")` where a debug run starts, not inside a step:
+left out of it, and of spans and logs. A diagnostics preset sets how much of a URL or URL pattern they show: under the
+default `strict` preset, ordinary URLs (`url.full`, logs, and inspection) keep the origin and path, redact query values,
+and drop credentials and fragments, while URL and pattern `InvalidInput` errors, `RouteError.pattern`, and
+`browser.route.pattern` span or trace attributes also withhold unparseable inputs, `javascript:` and unsafe `about:`
+URLs, non-authority URLs, `data:` payloads, non-hierarchical `URLPattern` objects, and `RegExp` route patterns. To see
+URLs and patterns whole while debugging on your own machine, apply `Diagnostics.withPreset("local")` where a debug run
+starts, not inside a step:
 
 ```ts title="debug.ts"
 import { NodeRuntime, NodeServices } from "@effect/platform-node"
