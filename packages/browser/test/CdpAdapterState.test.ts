@@ -7429,7 +7429,7 @@ describe("CDP events after a locally answered request", () => {
 /** Plays a redirect's events in the order given, and gives back the responses and hop headers it reported. */
 const play = Effect.fnUntraced(function*(order: ReadonlyArray<readonly [string, unknown]>) {
   const { facts, state, target } = yield* withPage()
-  const handlers = Network.register(Kit.handlers<State.Event>())
+  const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
   for (const [method, params] of order) handlers.apply(method, params, { state, target, received: 0 })
   yield* state.buffer.flush
   const responses = facts.flatMap((fact) => fact._tag === "ResponseReceived" ? [fact.response] : [])
@@ -8343,6 +8343,130 @@ describe("CdpAdapter redirect headers", () => {
         assert.deepStrictEqual(received, [[hop!.hop, "a=1"], [last!.hop, "b=2"]])
       }))
   }
+
+  it.effect("gives the final hop its own headers after a prefetched redirect", () =>
+    Effect.gen(function*() {
+      const start = `${origin}/redirect`
+      const destination = "http://localhost:8000/landed"
+      const startRequest = sent(start)
+      const prefetch = { requestId: "P1", loaderId: "P1", type: "Prefetch" }
+      const navigation = { requestId: "L1", loaderId: "L1", type: "Document" }
+      const next = sent(destination, { location: destination })
+      const redirectResponse = {
+        ...next.redirectResponse,
+        fromDiskCache: false,
+        fromPrefetchCache: false,
+        responseTime: 1005,
+        timing: {
+          requestTime: 1.001,
+          proxyStart: -1,
+          proxyEnd: -1,
+          dnsStart: -1,
+          dnsEnd: -1,
+          connectStart: -1,
+          connectEnd: -1,
+          sslStart: -1,
+          sslEnd: -1,
+          sendStart: 0.1,
+          sendEnd: 0.2,
+          receiveHeadersEnd: 4
+        }
+      }
+      const finalResponse = { ...landed.response, url: destination, mimeType: "text/html" }
+      // Chromium reports the redirect's network headers under the prefetch ID. The later navigation reuses
+      // the redirect response, then fetches the destination again after that site's cookies change.
+      const result = yield* play([
+        ["Network.requestWillBeSent", {
+          ...startRequest,
+          ...prefetch,
+          timestamp: 1,
+          request: { ...startRequest.request, headers: { "Sec-Purpose": "prefetch" } }
+        }],
+        ["Network.requestWillBeSentExtraInfo", {
+          ...sentAs({ "Sec-Purpose": "prefetch", Cookie: "prefetch=yes" }),
+          requestId: "P1"
+        }],
+        ["Network.responseReceivedExtraInfo", {
+          ...received(302, { Location: destination, "Set-Cookie": "redirect=yes" }),
+          requestId: "P1"
+        }],
+        ["Network.requestWillBeSent", { ...next, ...prefetch, timestamp: 1.006, redirectResponse }],
+        ["Network.requestWillBeSentExtraInfo", { ...sentAs({ "Sec-Purpose": "prefetch" }), requestId: "P1" }],
+        ["Network.responseReceivedExtraInfo", { ...received(200, {}), requestId: "P1" }],
+        ["Network.responseReceived", {
+          ...landed,
+          ...prefetch,
+          timestamp: 1.009,
+          response: { ...finalResponse, fromPrefetchCache: true }
+        }],
+        ["Network.loadingFinished", { requestId: "P1", timestamp: 1.01, encodedDataLength: 20 }],
+        ["Page.frameStartedNavigating", {
+          frameId: "T1",
+          url: start,
+          loaderId: "L1",
+          navigationType: "differentDocument"
+        }],
+        ["Network.requestWillBeSent", {
+          ...startRequest,
+          ...navigation,
+          timestamp: 1.05,
+          initiator: { type: "other" }
+        }],
+        ["Network.requestWillBeSent", {
+          ...next,
+          ...navigation,
+          timestamp: 1.051,
+          initiator: { type: "other" },
+          redirectResponse
+        }],
+        ["Network.requestWillBeSentExtraInfo", { ...sentAs({ Cookie: "final=yes" }), requestId: "L1" }],
+        ["Network.responseReceivedExtraInfo", {
+          ...received(200, { "Content-Type": "text/html", "Set-Cookie": "landed=yes" }),
+          requestId: "L1"
+        }],
+        ["Network.responseReceived", { ...landed, ...navigation, timestamp: 1.055, response: finalResponse }],
+        ["Page.frameNavigated", {
+          frame: {
+            id: "T1",
+            loaderId: "L1",
+            url: destination,
+            domainAndRegistry: "",
+            securityOrigin: "http://localhost:8000",
+            mimeType: "text/html",
+            secureContextType: "SecureLocalhost",
+            crossOriginIsolatedContextType: "NotIsolated",
+            gatedAPIFeatures: []
+          },
+          type: "Navigation"
+        }],
+        ["Network.loadingFinished", { requestId: "L1", timestamp: 1.07, encodedDataLength: 20 }]
+      ])
+      assert.deepStrictEqual(result.responses.map(({ status, url }) => [status, url]), [
+        [302, start],
+        [200, destination],
+        [302, start],
+        [200, destination]
+      ])
+      const [prefetched, , redirect, final] = result.responses
+      const cookieFor = (headers: typeof result.sent, hop: Request.HopId) => headers.find(([id]) => id === hop)?.[1]
+      assert.deepStrictEqual({
+        prefetchedSentCookie: cookieFor(result.sent, prefetched!.hop),
+        prefetchedSetCookie: cookieFor(result.received, prefetched!.hop),
+        redirectSentCookie: cookieFor(result.sent, redirect!.hop),
+        redirectReceivedSetCookie: cookieFor(result.received, redirect!.hop),
+        finalSentCookie: cookieFor(result.sent, final!.hop),
+        finalReceivedSetCookie: cookieFor(result.received, final!.hop),
+        finalResponseSetCookie: final!.headers["set-cookie"]
+      }, {
+        prefetchedSentCookie: "prefetch=yes",
+        prefetchedSetCookie: "redirect=yes",
+        redirectSentCookie: undefined,
+        redirectReceivedSetCookie: undefined,
+        finalSentCookie: "final=yes",
+        finalReceivedSetCookie: "landed=yes",
+        finalResponseSetCookie: "landed=yes"
+      })
+    }))
 })
 
 describe("CdpAdapter headers of a hop without ExtraInfo", () => {
