@@ -835,9 +835,9 @@ export interface ReloadOptions {
    * **Details**
    *
    * With `bypassCache: true`, Chromium and Firefox request these resources with `Cache-Control: no-cache`.
-   * Stock WebKit skips its memory cache and sends `Cache-Control: no-cache` for the document. WebKit can also send
-   * that header on requests from frames. The next plain `reload()` still sends it for the document because WebKit
-   * copies the previous document request.
+   * Stock WebKit skips its memory cache and sends `Cache-Control: no-cache` for the main document and its own
+   * subresources. It also refetches child-frame subresources, even when their requests omit that header. The next
+   * plain `reload()` still sends it for the document because WebKit copies the previous document request.
    *
    * On stock WebKit, a plain `reload()` refetches the main document without `If-Modified-Since` or `If-None-Match`.
    * WebKit can reuse eligible subresources from its memory cache or revalidate them with those conditional headers.
